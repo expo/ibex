@@ -410,6 +410,68 @@ mod tests {
         assert!(!e.to_string().contains(f.0.to_str().unwrap()));
         std::fs::remove_dir_all(moved).unwrap();
     }
+    /// A bounded document read reaches a file inside a chosen folder, refuses
+    /// the folder itself and a symlink as `readFile` does, reads nothing once
+    /// cancelled, and holds the provider's lease until the read ends.
+    #[test]
+    fn a_bounded_document_read_holds_its_lease_and_refuses_what_read_file_refuses() {
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("folder")).unwrap();
+        std::fs::write(f.0.join("folder/inside"), b"inside").unwrap();
+        std::os::unix::fs::symlink("folder/inside", f.0.join("link")).unwrap();
+        let root = Arc::new(File::open(&f.0).unwrap());
+        let alive = Arc::new(AtomicBool::new(false));
+        let held = alive.clone();
+        let provider = move |path: &str, access: DocumentAccess| {
+            assert_eq!(access, DocumentAccess::Read);
+            held.store(true, Ordering::SeqCst);
+            DocumentLease::directory(
+                root.clone(),
+                path.strip_prefix("doc:/1/root")
+                    .unwrap()
+                    .trim_start_matches('/')
+                    .into(),
+                Arc::new(Guard(held.clone())),
+            )
+        };
+        let during = AtomicBool::new(false);
+        let read = read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 64, &|| {
+            during.store(alive.load(Ordering::SeqCst), Ordering::SeqCst);
+            false
+        });
+        assert_eq!(read.unwrap(), b"inside");
+        assert!(
+            during.load(Ordering::SeqCst),
+            "the lease was held while the file was read"
+        );
+        assert!(
+            !alive.load(Ordering::SeqCst),
+            "and let go once the read ended"
+        );
+        let refused = |path: &str| {
+            read_document_bounded(Some(&provider), path, 64, &|| false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused("doc:/1/root/folder").contains("EISDIR"));
+        assert!(refused("doc:/1/root/link").starts_with("document "));
+        let cancelled =
+            read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 64, &|| true);
+        assert!(cancelled.is_err());
+        assert!(!alive.load(Ordering::SeqCst));
+        let over =
+            read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 3, &|| false);
+        assert_eq!(
+            over.unwrap_err(),
+            HostError::Failed(super::super::fs::RESULT_LIMIT.into())
+        );
+    }
     #[test]
     fn directory_descendants_refuse_symlinks_and_nonrecursive_remove_respects_selection() {
         let f = Fixture::new();

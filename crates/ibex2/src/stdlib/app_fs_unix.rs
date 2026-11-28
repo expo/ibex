@@ -635,11 +635,10 @@ pub(crate) fn document(
         Some(leaf) => open_at(parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK),
         None => parent.try_clone(),
     };
-    let regular = document_regular;
     match op {
         FsOp::ReadFile => {
             let file = open()?;
-            regular(&file)?;
+            document_regular(&file)?;
             Ok(FsResult::Bytes(crate::stdlib::fs::read_result(file)?))
         }
         FsOp::ReadDir => {
@@ -674,7 +673,7 @@ pub(crate) fn document(
                     0
                 };
             let mut file = open_at_mode(parent, leaf, flags, 0o666)?;
-            regular(&file)?;
+            document_regular(&file)?;
             if op == FsOp::WriteFile {
                 file.set_len(0)?;
             }

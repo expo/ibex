@@ -15,14 +15,7 @@ use std::{
 /// The regular file at `path` beneath a chosen directory, opened for reading,
 /// for a reader that bounds and schedules its own reads.
 pub(crate) fn document_file(root: &File, path: &str) -> io::Result<File> {
-    let parts: Vec<_> = if path.is_empty() {
-        Vec::new()
-    } else {
-        path.split('/').collect()
-    };
-    for part in &parts {
-        windows_directory::validate_name(part)?;
-    }
+    let parts = document_parts(path)?;
     let (leaf, ancestors) = parts
         .split_last()
         .ok_or_else(|| io::Error::new(io::ErrorKind::IsADirectory, "EISDIR"))?;
@@ -33,13 +26,7 @@ pub(crate) fn document_file(root: &File, path: &str) -> io::Result<File> {
     parent.document_file(leaf)
 }
 
-/// Chosen documents use the selected directory's owned Windows handle.
-pub(crate) fn document(
-    root: &File,
-    path: &str,
-    op: FsOp,
-    data: Option<&[u8]>,
-) -> io::Result<FsResult> {
+fn document_parts(path: &str) -> io::Result<Vec<&str>> {
     let parts: Vec<_> = if path.is_empty() {
         Vec::new()
     } else {
@@ -48,6 +35,17 @@ pub(crate) fn document(
     for part in &parts {
         windows_directory::validate_name(part)?;
     }
+    Ok(parts)
+}
+
+/// Chosen documents use the selected directory's owned Windows handle.
+pub(crate) fn document(
+    root: &File,
+    path: &str,
+    op: FsOp,
+    data: Option<&[u8]>,
+) -> io::Result<FsResult> {
+    let parts = document_parts(path)?;
     let mut parents = vec![Directory::selected(root)?];
     if op == FsOp::Mkdir {
         for part in parts {
