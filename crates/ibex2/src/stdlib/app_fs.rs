@@ -8,7 +8,7 @@ mod implementation;
 #[cfg(any(unix, windows))]
 pub use implementation::*;
 #[cfg(any(unix, windows))]
-pub(crate) use implementation::{atomic_native, document};
+pub(crate) use implementation::{atomic_native, document, document_file};
 
 #[cfg(unix)]
 pub(crate) use implementation::remove_native;
@@ -51,6 +51,15 @@ mod implementation {
         _op: FsOp,
         _data: Option<&[u8]>,
     ) -> std::io::Result<FsResult> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "document filesystem unsupported",
+        ))
+    }
+    pub(crate) fn document_file(
+        _root: &std::fs::File,
+        _path: &str,
+    ) -> std::io::Result<std::fs::File> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "document filesystem unsupported",
@@ -109,4 +118,4 @@ mod implementation {
 #[cfg(not(any(unix, windows)))]
 pub use implementation::*;
 #[cfg(not(any(unix, windows)))]
-pub(crate) use implementation::{atomic_native, document};
+pub(crate) use implementation::{atomic_native, document, document_file};

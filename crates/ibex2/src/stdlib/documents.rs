@@ -242,6 +242,37 @@ pub fn run_document(
     }
 }
 
+/// The regular file `path` names, read through the provider's lease to at most
+/// `cap` bytes, observing `canceled` between chunks, as an app file's bounded
+/// read is; the lease is held until the read ends. The caller admits `fs.read`
+/// on `path` first.
+pub(crate) fn read_document_bounded(
+    documents: Option<&Documents>,
+    path: &str,
+    cap: u64,
+    canceled: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, HostError> {
+    let parts = components(path).map_err(|e| e.guest(path))?;
+    let documents =
+        documents.ok_or_else(|| DocumentError::new(DocumentErrorKind::Unsupported).guest(path))?;
+    let lease = documents(path, DocumentAccess::Read).map_err(|e| e.guest(path))?;
+    let file = match &lease.target {
+        Target::File { directory, leaf } if parts.len() == 2 && parts[1] == leaf => {
+            super::app_fs::document_file(directory, leaf).map_err(DocumentError::from)
+        }
+        Target::Directory {
+            directory,
+            relative,
+        } => super::app_fs::document_file(directory, relative).map_err(DocumentError::from),
+        Target::Root(_) | Target::File { .. } => {
+            Err(DocumentError::new(DocumentErrorKind::PermissionDenied))
+        }
+    }
+    .map_err(|e| e.guest(path))?;
+    super::fs::read_bounded_file(file, cap, canceled)
+        .map_err(|e| DocumentError::from(e).guest(path))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
