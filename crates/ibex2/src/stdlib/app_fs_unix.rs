@@ -567,12 +567,23 @@ fn document_metadata(parent: &File, leaf: Option<&str>) -> io::Result<libc::stat
     Ok(info)
 }
 
-pub(crate) fn document(
-    root: &File,
-    path: &str,
-    op: FsOp,
-    data: Option<&[u8]>,
-) -> io::Result<FsResult> {
+/// The regular file at `path` beneath a chosen directory, opened for reading,
+/// for a reader that bounds and schedules its own reads.
+pub(crate) fn document_file(root: &File, path: &str) -> io::Result<File> {
+    let parts = document_parts(path)?;
+    let (leaf, ancestors) = parts
+        .split_last()
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EISDIR))?;
+    let mut parent = root.try_clone()?;
+    for part in ancestors {
+        parent = directory(&parent, part)?;
+    }
+    let file = open_at(&parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    document_regular(&file)?;
+    Ok(file)
+}
+
+fn document_parts(path: &str) -> io::Result<Vec<&str>> {
     let parts: Vec<_> = if path.is_empty() {
         Vec::new()
     } else {
@@ -584,6 +595,32 @@ pub(crate) fn document(
     {
         return Err(io::Error::other("invalid document path"));
     }
+    Ok(parts)
+}
+
+fn document_regular(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if meta.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !meta.is_file() {
+        return Err(io::Error::other("document must be a regular file"));
+    }
+    Ok(())
+}
+
+pub(crate) fn document(
+    root: &File,
+    path: &str,
+    op: FsOp,
+    data: Option<&[u8]>,
+) -> io::Result<FsResult> {
+    // Open a read's file as the bounded document reader does
+    if op == FsOp::ReadFile {
+        let file = document_file(root, path)?;
+        return Ok(FsResult::Bytes(crate::stdlib::fs::read_result(file)?));
+    }
+    let parts = document_parts(path)?;
     let mut parents = vec![root.try_clone()?];
     if op == FsOp::Mkdir {
         for part in parts {
@@ -599,26 +636,7 @@ pub(crate) fn document(
         parents.push(directory(parents.last().unwrap(), part)?);
     }
     let parent = parents.last().unwrap();
-    let open = || match leaf {
-        Some(leaf) => open_at(parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK),
-        None => parent.try_clone(),
-    };
-    let regular = |file: &File| -> io::Result<()> {
-        let meta = file.metadata()?;
-        if meta.is_dir() {
-            return Err(io::Error::from_raw_os_error(libc::EISDIR));
-        }
-        if !meta.is_file() {
-            return Err(io::Error::other("document must be a regular file"));
-        }
-        Ok(())
-    };
     match op {
-        FsOp::ReadFile => {
-            let file = open()?;
-            regular(&file)?;
-            Ok(FsResult::Bytes(crate::stdlib::fs::read_result(file)?))
-        }
         FsOp::ReadDir => {
             let dir = match leaf {
                 Some(leaf) => directory(parent, leaf)?,
@@ -651,7 +669,7 @@ pub(crate) fn document(
                     0
                 };
             let mut file = open_at_mode(parent, leaf, flags, 0o666)?;
-            regular(&file)?;
+            document_regular(&file)?;
             if op == FsOp::WriteFile {
                 file.set_len(0)?;
             }

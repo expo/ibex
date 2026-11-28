@@ -1,6 +1,7 @@
 //! Executor-neutral, bounded image work with an observable publication decision.
 //! @ref LLP 0068.001#5-work-identity-and-the-cancellation-decision — cancellation never waits for publication.
 use super::app_fs::AppDirectories;
+use super::documents::{read_document_bounded, Documents, DOCUMENT_PREFIX};
 use crate::{
     boundary::HostError,
     grant::{GrantSet, Operation},
@@ -394,6 +395,7 @@ pub struct ImageJob {
     handle: WorkHandle,
     service: ImageService,
     directories: Arc<AppDirectories>,
+    documents: Option<Arc<Documents>>,
     grants: Arc<GrantSet>,
     from: String,
     to: String,
@@ -408,7 +410,7 @@ fn source_error(error: HostError, control: &WorkControl) -> HostError {
     // This exact, internal reader marker is the source quota. Arbitrary I/O or
     // provider text containing these words must retain its original meaning.
     if matches!(&error, HostError::Failed(text)
-        if text.strip_prefix("filesystem: ") == Some(crate::stdlib::fs::RESULT_LIMIT))
+        if text.strip_prefix("filesystem: ").unwrap_or(text) == crate::stdlib::fs::RESULT_LIMIT)
     {
         failed("too-large: the source is over 64 MiB")
     } else if !control.canceled() && Instant::now() >= control.deadline {
@@ -443,6 +445,7 @@ impl ImageJob {
         work: &ImageWork,
         service: Option<&ImageService>,
         directories: Option<Arc<AppDirectories>>,
+        documents: Option<Arc<Documents>>,
         grants: Arc<GrantSet>,
         from: &str,
         to: &str,
@@ -457,12 +460,13 @@ impl ImageJob {
         if work.0.limits != service.limits {
             return Err(failed("work registry and codec service limits differ"));
         }
-        if !from.starts_with("app:/")
+        // @ref LLP 0068.001#4-bounded-access-and-image-work — a chosen document may be the source, never the destination
+        if !(from.starts_with("app:/") || from.starts_with(DOCUMENT_PREFIX))
             || !to.starts_with("app:/")
-            || from.len() > 32_768
-            || to.len() > 32_768
         {
-            return Err(failed("requires bounded app:/ paths"));
+            return Err(failed(
+                "needs an app:/ destination and an app:/ or doc: source",
+            ));
         }
         if request.max_dimension == 0
             || request.max_dimension > service.limits.max_dimension
@@ -482,6 +486,7 @@ impl ImageJob {
             worker: Some(worker),
             service: service.clone(),
             directories,
+            documents,
             grants,
             from: from.into(),
             to: to.into(),
@@ -514,12 +519,20 @@ impl ImageJob {
         control.check()?;
         // Pin the destination parent before provider work; no later namespace lookup retargets it.
         let target = self.directories.prepare_atomic(&self.grants, &self.to)?;
-        let source = self
-            .directories
-            .read_bounded(&self.grants, &self.from, MAX_SOURCE_BYTES, &|| {
-                control.check().is_err()
-            })
-            .map_err(|error| source_error(error, &control))?;
+        let canceled = || control.check().is_err();
+        let source = if self.from.starts_with(DOCUMENT_PREFIX) {
+            read_document_bounded(
+                &self.grants,
+                self.documents.as_deref(),
+                &self.from,
+                MAX_SOURCE_BYTES,
+                &canceled,
+            )
+        } else {
+            self.directories
+                .read_bounded(&self.grants, &self.from, MAX_SOURCE_BYTES, &canceled)
+        }
+        .map_err(|error| bounded_error(source_error(error, &control)))?;
         control.check()?;
         let image = self
             .service
@@ -609,6 +622,7 @@ mod tests {
                 work,
                 Some(service),
                 Some(self.dirs.clone()),
+                None,
                 self.grants.clone(),
                 "app:/tmp/in",
                 "app:/data/out",
@@ -661,6 +675,163 @@ mod tests {
         limits: WorkLimits,
     ) -> ImageService {
         ImageService::new(Arc::new(Codec(codec)), limits).unwrap()
+    }
+    /// A provider that leases `doc:/1/photo`, a file chosen in the fixture's
+    /// `chosen` folder holding `bytes`, and answers every other handle as forgotten.
+    fn chosen(f: &Fixture, bytes: &[u8]) -> Arc<Documents> {
+        use super::super::documents::{
+            DocumentAccess, DocumentError, DocumentErrorKind, DocumentLease,
+        };
+        let folder = f.path.join("chosen");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("photo"), bytes).unwrap();
+        let retained = Arc::new(std::fs::File::open(&folder).unwrap());
+        Arc::new(move |path: &str, access: DocumentAccess| {
+            assert_eq!(access, DocumentAccess::Read);
+            if path != "doc:/1/photo" {
+                return Err(DocumentError::new(DocumentErrorKind::NotFound));
+            }
+            DocumentLease::selected_file(retained.clone(), "photo".into(), Arc::new(()))
+        })
+    }
+    const DOCUMENT_GRANTS: &str = "fs.read app:/\nfs.write app:/\nfs.read doc:/1";
+    fn document_job(
+        f: &Fixture,
+        work: &ImageWork,
+        service: &ImageService,
+        documents: Option<Arc<Documents>>,
+        grants: &str,
+        (from, to): (&str, &str),
+    ) -> Result<ImageJob, HostError> {
+        ImageJob::prepare(
+            work,
+            Some(service),
+            Some(f.dirs.clone()),
+            documents,
+            Arc::new(GrantSet::parse(grants).unwrap()),
+            from,
+            to,
+            ImageRequest {
+                max_dimension: 16,
+                max_bytes: 32,
+            },
+        )
+    }
+    #[test]
+    fn a_chosen_document_is_a_source_and_never_a_destination() {
+        let f = Fixture::new();
+        let documents = chosen(&f, b"photo");
+        let limits = WorkLimits::default();
+        let work = ImageWork::new(limits);
+        let service = service(encoded, limits);
+        let job =
+            |documents, grants, paths| document_job(&f, &work, &service, documents, grants, paths);
+        let read = job(
+            Some(documents.clone()),
+            DOCUMENT_GRANTS,
+            ("doc:/1/photo", "app:/data/out"),
+        );
+        assert_eq!(
+            read.unwrap().execute(),
+            Ok(ImageFile {
+                width: 2,
+                height: 1,
+                size: 5
+            })
+        );
+        assert_eq!(f.output(), b"photo");
+        // A handle the provider no longer leases reads nothing, and the target stays
+        std::fs::write(f.path.join("data/out"), b"old").unwrap();
+        let forgotten = job(
+            Some(documents.clone()),
+            DOCUMENT_GRANTS,
+            ("doc:/1/forgotten", "app:/data/out"),
+        );
+        assert_eq!(
+            forgotten.unwrap().execute(),
+            Err(HostError::Failed(
+                "document ENOENT: doc:/1/forgotten".into()
+            ))
+        );
+        assert_eq!(f.output(), b"old");
+        // With no provider the source is unsupported
+        let unprovided = job(None, DOCUMENT_GRANTS, ("doc:/1/photo", "app:/data/out"));
+        assert_eq!(
+            unprovided.unwrap().execute(),
+            Err(HostError::Failed("document ENOTSUP: doc:/1/photo".into()))
+        );
+        // A chosen document is never the destination
+        let written = job(
+            Some(documents.clone()),
+            "fs.read app:/\nfs.write app:/\nfs.read doc:/1\nfs.write doc:/1",
+            ("app:/tmp/in", "doc:/1/photo"),
+        );
+        assert_eq!(
+            written.err(),
+            Some(failed(
+                "needs an app:/ destination and an app:/ or doc: source"
+            ))
+        );
+        // No `fs.read` on the document refuses before the provider is asked
+        let never: Arc<Documents> =
+            Arc::new(|_: &str, _| panic!("a refused grant resolved the document"));
+        let unwritable = job(
+            Some(never.clone()),
+            "fs.read app:/\nfs.read doc:/1",
+            ("doc:/1/photo", "app:/data/out"),
+        );
+        assert!(matches!(
+            unwritable.err(),
+            Some(HostError::Denied {
+                capability: "fs.write"
+            })
+        ));
+        // An admitted destination whose folder is missing fails as its parent is pinned, before the provider is asked
+        let unpinned = job(
+            Some(never.clone()),
+            DOCUMENT_GRANTS,
+            ("doc:/1/photo", "app:/data/missing/out"),
+        );
+        assert!(
+            matches!(unpinned.unwrap().execute(), Err(HostError::Failed(text)) if text.starts_with("filesystem: "))
+        );
+        let denied = job(
+            Some(never),
+            "fs.read app:/\nfs.write app:/",
+            ("doc:/1/photo", "app:/data/out"),
+        );
+        assert!(matches!(
+            denied.err(),
+            Some(HostError::Denied {
+                capability: "fs.read"
+            })
+        ));
+        assert_eq!(work.outstanding_workers(), 0);
+    }
+    #[test]
+    fn an_oversized_document_reports_image_quota_before_the_codec() {
+        let f = Fixture::new();
+        let documents = chosen(&f, b"");
+        std::fs::File::create(f.path.join("chosen/photo"))
+            .unwrap()
+            .set_len(MAX_SOURCE_BYTES + 1)
+            .unwrap();
+        let limits = WorkLimits::default();
+        let work = ImageWork::new(limits);
+        let service = service(|_, _| panic!("over-quota input reached codec"), limits);
+        let job = document_job(
+            &f,
+            &work,
+            &service,
+            Some(documents),
+            DOCUMENT_GRANTS,
+            ("doc:/1/photo", "app:/data/out"),
+        );
+        assert_eq!(
+            job.unwrap().execute(),
+            Err(failed("too-large: the source is over 64 MiB"))
+        );
+        assert_eq!(f.output(), b"old");
     }
     #[test]
     fn oversized_source_reports_image_quota_before_the_codec_and_keeps_the_target() {
@@ -867,6 +1038,7 @@ mod tests {
             &work,
             Some(&service),
             Some(f.dirs.clone()),
+            None,
             f.grants.clone(),
             "app:/tmp/in",
             "app:/data/out",
@@ -929,6 +1101,7 @@ mod tests {
             &work,
             Some(&service),
             Some(f.dirs.clone()),
+            None,
             f.grants.clone(),
             "app:/tmp/in",
             "app:/data/out",
@@ -964,6 +1137,7 @@ mod tests {
             &work,
             Some(&service),
             Some(f.dirs.clone()),
+            None,
             f.grants.clone(),
             "app:/tmp/in",
             "app:/data/out",
@@ -983,6 +1157,7 @@ mod tests {
             &work,
             None,
             Some(f.dirs.clone()),
+            None,
             f.grants.clone(),
             "app:/tmp/missing",
             "app:/data/out",
@@ -1011,6 +1186,7 @@ mod tests {
             &work,
             Some(&service),
             Some(f.dirs.clone()),
+            None,
             Arc::new(GrantSet::parse("fs.read app:/").unwrap()),
             "app:/tmp/missing",
             "app:/data/out",

@@ -542,6 +542,7 @@ impl Fs {
             &self.image_work,
             self.image_service.as_ref(),
             self.directories.clone(),
+            self.documents.clone(),
             self.grants.clone(),
             from,
             to,
