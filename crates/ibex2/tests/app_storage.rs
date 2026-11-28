@@ -144,13 +144,16 @@ fn a_rust_app_compresses_a_chosen_document_into_an_app_file() {
     let chosen = Arc::new(std::fs::File::open(project.0.join("chosen")).unwrap());
     let host = Host::new()
         .with_app_directories(directories(&project))
-        .with_documents(Arc::new(move |_: &str, _: DocumentAccess| {
+        .with_documents(Arc::new(move |_: &str, access: DocumentAccess| {
+            // Every handle leases the one chosen file, whose name is `photo`
+            assert_eq!(access, DocumentAccess::Read);
             DocumentLease::selected_file(chosen.clone(), "photo".into(), Arc::new(()))
         }))
         .with_image_codec(Arc::new(Echo), WorkLimits::default())
         .unwrap();
-    let bindings =
-        host.endow(GrantSet::parse("fs.read doc:/1\nfs.write app:/\nfs.write doc:/1").unwrap());
+    let bindings = host.endow(
+        GrantSet::parse("fs.read app:/\nfs.read doc:/1\nfs.write app:/\nfs.write doc:/1").unwrap(),
+    );
     let request = ImageRequest {
         max_dimension: 16,
         max_bytes: 32,
@@ -171,10 +174,26 @@ fn a_rust_app_compresses_a_chosen_document_into_an_app_file() {
         std::fs::read(project.0.join("data/photo")).unwrap(),
         b"photo"
     );
-    assert!(bindings
+    // A handle whose name is not the chosen file's reads nothing
+    let other = bindings
         .fs
-        .prepare_image("app:/data/photo", "doc:/1/photo", request)
-        .is_err());
+        .prepare_image("doc:/1/other", "app:/data/other", request)
+        .unwrap();
+    assert_eq!(
+        other.execute(),
+        Err(HostError::Failed("document EACCES: doc:/1/other".into()))
+    );
+    assert!(!project.0.join("data/other").exists());
+    // With every grant, the document is still never the destination
+    assert_eq!(
+        bindings
+            .fs
+            .prepare_image("app:/data/photo", "doc:/1/photo", request)
+            .err(),
+        Some(HostError::Failed(
+            "compressImage: needs an app:/ destination and an app:/ or doc: source".into()
+        ))
+    );
     assert_eq!(
         std::fs::read(project.0.join("chosen/photo")).unwrap(),
         b"photo"

@@ -463,8 +463,6 @@ impl ImageJob {
         // @ref LLP 0068.001#4-bounded-access-and-image-work — a chosen document may be the source, never the destination
         if !(from.starts_with("app:/") || from.starts_with(DOCUMENT_PREFIX))
             || !to.starts_with("app:/")
-            || from.len() > 32_768
-            || to.len() > 32_768
         {
             return Err(failed(
                 "needs an app:/ destination and an app:/ or doc: source",
@@ -524,6 +522,7 @@ impl ImageJob {
         let canceled = || control.check().is_err();
         let source = if self.from.starts_with(DOCUMENT_PREFIX) {
             read_document_bounded(
+                &self.grants,
                 self.documents.as_deref(),
                 &self.from,
                 MAX_SOURCE_BYTES,
@@ -533,7 +532,7 @@ impl ImageJob {
             self.directories
                 .read_bounded(&self.grants, &self.from, MAX_SOURCE_BYTES, &canceled)
         }
-        .map_err(|error| source_error(error, &control))?;
+        .map_err(|error| bounded_error(source_error(error, &control)))?;
         control.check()?;
         let image = self
             .service
@@ -776,6 +775,26 @@ mod tests {
         // No `fs.read` on the document refuses before the provider is asked
         let never: Arc<Documents> =
             Arc::new(|_: &str, _| panic!("a refused grant resolved the document"));
+        let unwritable = job(
+            Some(never.clone()),
+            "fs.read app:/\nfs.read doc:/1",
+            ("doc:/1/photo", "app:/data/out"),
+        );
+        assert!(matches!(
+            unwritable.err(),
+            Some(HostError::Denied {
+                capability: "fs.write"
+            })
+        ));
+        // An admitted destination whose folder is missing fails as its parent is pinned, before the provider is asked
+        let unpinned = job(
+            Some(never.clone()),
+            DOCUMENT_GRANTS,
+            ("doc:/1/photo", "app:/data/missing/out"),
+        );
+        assert!(
+            matches!(unpinned.unwrap().execute(), Err(HostError::Failed(text)) if text.starts_with("filesystem: "))
+        );
         let denied = job(
             Some(never),
             "fs.read app:/\nfs.write app:/",

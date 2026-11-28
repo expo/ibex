@@ -244,18 +244,24 @@ pub fn run_document(
 
 /// The regular file `path` names, read through the provider's lease to at most
 /// `cap` bytes, observing `canceled` between chunks, as an app file's bounded
-/// read is; the lease is held until the read ends. The caller admits `fs.read`
-/// on `path` first.
+/// read is; `fs.read` on `path` is admitted first, and the lease is held until
+/// the read ends.
 pub(crate) fn read_document_bounded(
+    grants: &GrantSet,
     documents: Option<&Documents>,
     path: &str,
     cap: u64,
     canceled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>, HostError> {
+    boundary::admit(grants, &Operation::FsRead { path: path.into() })?;
     let parts = components(path).map_err(|e| e.guest(path))?;
     let documents =
         documents.ok_or_else(|| DocumentError::new(DocumentErrorKind::Unsupported).guest(path))?;
-    let lease = documents(path, DocumentAccess::Read).map_err(|e| e.guest(path))?;
+    // Report a provider's own result limit as an I/O failure: only this read's bound is the quota
+    let lease = documents(path, DocumentAccess::Read).map_err(|e| match e.kind {
+        DocumentErrorKind::ResultLimit => DocumentError::new(DocumentErrorKind::Io).guest(path),
+        _ => e.guest(path),
+    })?;
     let file = match &lease.target {
         Target::File { directory, leaf } if parts.len() == 2 && parts[1] == leaf => {
             super::app_fs::document_file(directory, leaf).map_err(DocumentError::from)
@@ -441,10 +447,16 @@ mod tests {
             )
         };
         let during = AtomicBool::new(false);
-        let read = read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 64, &|| {
-            during.store(alive.load(Ordering::SeqCst), Ordering::SeqCst);
-            false
-        });
+        let read = read_document_bounded(
+            &grants(),
+            Some(&provider),
+            "doc:/1/root/folder/inside",
+            64,
+            &|| {
+                during.store(alive.load(Ordering::SeqCst), Ordering::SeqCst);
+                false
+            },
+        );
         assert_eq!(read.unwrap(), b"inside");
         assert!(
             during.load(Ordering::SeqCst),
@@ -455,22 +467,59 @@ mod tests {
             "and let go once the read ended"
         );
         let refused = |path: &str| {
-            read_document_bounded(Some(&provider), path, 64, &|| false)
+            read_document_bounded(&grants(), Some(&provider), path, 64, &|| false)
                 .unwrap_err()
                 .to_string()
         };
         assert!(refused("doc:/1/root/folder").contains("EISDIR"));
-        assert!(refused("doc:/1/root/link").starts_with("document "));
-        let cancelled =
-            read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 64, &|| true);
-        assert!(cancelled.is_err());
+        assert_eq!(
+            refused("doc:/1/root/link"),
+            "document EIO: doc:/1/root/link"
+        );
+        let cancelled = read_document_bounded(
+            &grants(),
+            Some(&provider),
+            "doc:/1/root/folder/inside",
+            64,
+            &|| true,
+        );
+        assert_eq!(
+            cancelled.unwrap_err(),
+            HostError::Failed("document EIO: doc:/1/root/folder/inside".into())
+        );
         assert!(!alive.load(Ordering::SeqCst));
-        let over =
-            read_document_bounded(Some(&provider), "doc:/1/root/folder/inside", 3, &|| false);
+        let over = read_document_bounded(
+            &grants(),
+            Some(&provider),
+            "doc:/1/root/folder/inside",
+            3,
+            &|| false,
+        );
         assert_eq!(
             over.unwrap_err(),
             HostError::Failed(super::super::fs::RESULT_LIMIT.into())
         );
+        // A provider's own result limit is an I/O failure, not this read's quota
+        let claims = |_: &str, _: DocumentAccess| -> Result<DocumentLease, DocumentError> {
+            Err(DocumentError::new(DocumentErrorKind::ResultLimit))
+        };
+        assert_eq!(
+            read_document_bounded(&grants(), Some(&claims), "doc:/1/photo", 64, &|| false)
+                .unwrap_err(),
+            HostError::Failed("document EIO: doc:/1/photo".into())
+        );
+        // `fs.read` is admitted before the provider is asked
+        let never = |_: &str, _: DocumentAccess| -> Result<DocumentLease, DocumentError> {
+            panic!("a refused grant resolved the document")
+        };
+        assert!(matches!(
+            read_document_bounded(&GrantSet::none(), Some(&never), "doc:/1/photo", 64, &|| {
+                false
+            }),
+            Err(HostError::Denied {
+                capability: "fs.read"
+            })
+        ));
     }
     #[test]
     fn directory_descendants_refuse_symlinks_and_nonrecursive_remove_respects_selection() {

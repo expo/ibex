@@ -615,6 +615,11 @@ pub(crate) fn document(
     op: FsOp,
     data: Option<&[u8]>,
 ) -> io::Result<FsResult> {
+    // Open a read's file as the bounded document reader does
+    if op == FsOp::ReadFile {
+        let file = document_file(root, path)?;
+        return Ok(FsResult::Bytes(crate::stdlib::fs::read_result(file)?));
+    }
     let parts = document_parts(path)?;
     let mut parents = vec![root.try_clone()?];
     if op == FsOp::Mkdir {
@@ -631,16 +636,7 @@ pub(crate) fn document(
         parents.push(directory(parents.last().unwrap(), part)?);
     }
     let parent = parents.last().unwrap();
-    let open = || match leaf {
-        Some(leaf) => open_at(parent, leaf, libc::O_RDONLY | libc::O_NONBLOCK),
-        None => parent.try_clone(),
-    };
     match op {
-        FsOp::ReadFile => {
-            let file = open()?;
-            document_regular(&file)?;
-            Ok(FsResult::Bytes(crate::stdlib::fs::read_result(file)?))
-        }
         FsOp::ReadDir => {
             let dir = match leaf {
                 Some(leaf) => directory(parent, leaf)?,
