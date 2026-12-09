@@ -442,8 +442,13 @@
     OP_LABEL(OP_THROW_ERROR, throw_error) { sh_u32 = rd_u16(ip + 2); goto L_throw_error_body; }
     OP_LABEL(OP_THROW_ERROR8, throw_error8) { sh_u32 = ip[2]; goto L_throw_error_body; }
     OP_LABEL(OP_ITER_OPEN, iter_open) {
+        uint64_t r;
+        if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, regs[ip[2]], &r), 1)) {
+            regs[ip[1]] = r;
+            NEXT_AT(ip + OP_LEN_ITER_OPEN);
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
-        uint64_t r = ibex_slow_iter_open(vm, regs[ip[2]]);
+        r = ibex_slow_iter_open(vm, regs[ip[2]]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_ITER_OPEN);
@@ -451,6 +456,9 @@
     OP_LABEL(OP_ITER_NEXT, iter_next) { sh_rel = rd_i16(ip + 4); sh_next = ip + OP_LEN_ITER_NEXT; goto L_iter_next_body; }
     OP_LABEL(OP_ITER_NEXT8, iter_next8) { sh_rel = (int8_t)ip[4]; sh_next = ip + OP_LEN_ITER_NEXT8; goto L_iter_next_body; }
     OP_LABEL(OP_ITER_CLOSE, iter_close) {
+        if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
+            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

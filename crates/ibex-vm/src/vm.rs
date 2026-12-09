@@ -396,7 +396,7 @@ impl Vm {
             bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0, join_active: 0, nursery_epoch_refs: 0,
             c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
             proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: caches.rest_cache.as_mut_ptr(), gen_proto_cache: caches.gen_proto_cache.as_mut_ptr(), instanceof_cache: caches.instanceof_cache.as_ptr(),
-            map_proto_shape: 0, map_set_slot: 0,
+            map_proto_shape: 0, map_set_slot: 0, iter_proto_clean_epoch: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);

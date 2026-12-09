@@ -289,6 +289,10 @@ impl ModuleBuilder {
         idx
     }
 
+    pub fn arr_template_entries(&self, idx: u16) -> Option<&[LiteralConst]> {
+        self.arr_tmpls.get(idx as usize).map(Vec::as_slice)
+    }
+
     pub fn add_function(&mut self, f: FuncBuild) -> u16 {
         let idx = self.funcs.len() as u16;
         self.funcs.push(f);

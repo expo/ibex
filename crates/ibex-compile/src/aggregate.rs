@@ -136,12 +136,34 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.pools.object()?;
             let template = self.module.add_obj_template(entries);
-            self.emit_u16(Opcode::NewObjectWithBuffer, dst, template);
-            for (slot, expression) in dynamic {
-                let mark = self.mark();
-                let value = self.expr(expression)?;
-                self.emit(Opcode::PutOwnBySlot, &[dst, slot, value]);
-                self.release(mark);
+            // @ref LLP 0024.002#22-compiler-pre-evaluation-of-dynamic-literal-values-cratesibex-compilesrcaggregaters--interpreter-adjacent-super-step-dispatch_objincc — pre-evaluate dynamic literal fields before allocation
+            if !dynamic.is_empty()
+                && dynamic.len() <= 8
+                && self.mark() + dynamic.len() as u16 <= 240
+            {
+                let outer_mark = self.mark();
+                let mut evaluated: Vec<(u8, u8)> = Vec::with_capacity(dynamic.len());
+                for (slot, expression) in dynamic {
+                    let tmp = self.alloc()?;
+                    let after_tmp = self.mark();
+                    let val = self.expr(expression)?;
+                    self.mov(tmp, val);
+                    self.release(after_tmp);
+                    evaluated.push((slot, tmp));
+                }
+                self.emit_u16(Opcode::NewObjectWithBuffer, dst, template);
+                for (slot, val) in evaluated {
+                    self.emit(Opcode::PutOwnBySlot, &[dst, slot, val]);
+                }
+                self.release(outer_mark);
+            } else {
+                self.emit_u16(Opcode::NewObjectWithBuffer, dst, template);
+                for (slot, expression) in dynamic {
+                    let mark = self.mark();
+                    let value = self.expr(expression)?;
+                    self.emit(Opcode::PutOwnBySlot, &[dst, slot, value]);
+                    self.release(mark);
+                }
             }
         } else {
             self.emit(
@@ -298,15 +320,37 @@ impl<'a> Lower<'_, '_, 'a> {
                     .collect();
                 self.pools.array()?;
                 let template = self.module.add_arr_template(template_vals);
-                self.emit_u16(Opcode::NewArrayWithBuffer, dst, template);
-                for (index, entry) in parsed.into_iter().enumerate() {
-                    if let Err(expr) = entry {
-                        let mark = self.mark();
-                        let value = self.expr(expr)?;
-                        let key = self.alloc()?;
-                        self.number(key, index as f64)?;
-                        self.emit(Opcode::PutByVal, &[dst, key, value]);
-                        self.release(mark);
+                let dyn_count = parsed.iter().filter(|e| e.is_err()).count();
+                // @ref LLP 0024.002#22-compiler-pre-evaluation-of-dynamic-literal-values-cratesibex-compilesrcaggregaters--interpreter-adjacent-super-step-dispatch_objincc — pre-evaluate dynamic array elements before allocation
+                if (1..=8).contains(&dyn_count) && self.mark() + dyn_count as u16 <= 240 {
+                    let outer_mark = self.mark();
+                    let mut evaluated: Vec<(u8, u8)> = Vec::with_capacity(dyn_count);
+                    for (index, entry) in parsed.into_iter().enumerate() {
+                        if let Err(expr) = entry {
+                            let tmp = self.alloc()?;
+                            let after_tmp = self.mark();
+                            let val = self.expr(expr)?;
+                            self.mov(tmp, val);
+                            self.release(after_tmp);
+                            evaluated.push((index as u8, tmp));
+                        }
+                    }
+                    self.emit_u16(Opcode::NewArrayWithBuffer, dst, template);
+                    for (index, val) in evaluated {
+                        self.emit(Opcode::PutByIdx, &[dst, val, index]);
+                    }
+                    self.release(outer_mark);
+                } else {
+                    self.emit_u16(Opcode::NewArrayWithBuffer, dst, template);
+                    for (index, entry) in parsed.into_iter().enumerate() {
+                        if let Err(expr) = entry {
+                            let mark = self.mark();
+                            let value = self.expr(expr)?;
+                            let key = self.alloc()?;
+                            self.number(key, index as f64)?;
+                            self.emit(Opcode::PutByVal, &[dst, key, value]);
+                            self.release(mark);
+                        }
                     }
                 }
                 return Ok(());

@@ -15,8 +15,8 @@ use crate::shape::{PROP_DEFAULT, PROP_ENUMERABLE, PropDesc, SHAPE_FLAG_ITERATOR}
 use crate::string::string_parts;
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, CollectionCell, ElementsKind, NativeFnCell, ObjectCell,
-    OutOfMemory, SmallValueArrayCell, object_size,
+    ArrayCell, CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_FROZEN,
+    FLAG_IMMUTABLE_PROTO, NativeFnCell, ObjectCell, OutOfMemory, SmallValueArrayCell, object_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::sync::Arc;
@@ -249,6 +249,7 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
     vm.pop_roots(r_sub);
     if let Some(si) = slot_idx {
         vm.state.iter_protos[si] = sub_live;
+        vm.state.iter_proto_clean_epoch = 0;
     }
     Ok((sub_live, shape_id))
 }
@@ -664,6 +665,126 @@ fn lookup_data_prop_pure(vm: &Vm, mut cur: HeapPtr32, atom: u32) -> Option<Value
     None
 }
 
+#[inline(always)]
+fn is_epoch_tracked_or_frozen_proto(vm: &Vm, obj: &ObjectCell) -> bool {
+    let sh = obj.header.extra;
+    vm.shapes.is_proto(sh)
+        || (vm.shapes.is_frozen(sh)
+            && vm.shapes.is_immutable_proto(sh)
+            && (obj.header.meta & (FLAG_FROZEN | FLAG_IMMUTABLE_PROTO))
+                == (FLAG_FROZEN | FLAG_IMMUTABLE_PROTO))
+}
+
+/// Side-effect-free data-property walk over plain `ObjectCell` prototype chains, additionally
+/// requiring every walked object to either carry an `IS_PROTO` shape (so any mutation bumps
+/// `proto_epoch`) or be lockdown-frozen with an immutable prototype (cannot mutate at all).
+fn lookup_data_prop_pure_protos(vm: &Vm, mut cur: HeapPtr32, atom: u32) -> Option<Value> {
+    for _ in 0..16 {
+        if cur.is_null() {
+            return Some(Value::UNDEFINED);
+        }
+        let raw = vm.heap.ptr_to_raw(cur);
+        let obj = unsafe { &*(raw as *const ObjectCell) };
+        if obj.header.kind() != Some(CellKind::Object)
+            || !is_epoch_tracked_or_frozen_proto(vm, obj)
+        {
+            return None;
+        }
+        if let Some(desc) = vm.shapes.lookup(obj.header.extra, atom) {
+            if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                return None;
+            }
+            return Some(read_own_slot(vm, cur, desc.slot));
+        }
+        cur = obj.proto;
+    }
+    None
+}
+
+/// Validate the complete built-in iterator prototype chain and collection `[Symbol.iterator]`
+/// intrinsics before arming `vm.state.iter_proto_clean_epoch` for zero-FFI `OP_ITER_OPEN` /
+/// `OP_ITER_CLOSE` (`LLP 0024.001` §2.1).
+///
+/// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — full-chain iterator epoch validation
+pub(crate) fn refresh_iter_proto_clean_epoch(vm: &mut Vm) {
+    let epoch = vm.state.proto_epoch;
+    if epoch == 0
+        || epoch != vm.shapes.proto_epoch
+        || vm.state.iter_proto_clean_epoch == epoch
+        || vm.state.iter_obj_shape == 0
+    {
+        return;
+    }
+    let base_ip = vm.roots.intrinsics.base_iter_proto;
+    let op = vm.roots.intrinsics.object_proto;
+    if base_ip.is_null() || op.is_null() {
+        return;
+    }
+    let (base_ok, op_ok) = unsafe {
+        let b = &*(vm.heap.ptr_to_raw(base_ip) as *const ObjectCell);
+        let o = &*(vm.heap.ptr_to_raw(op) as *const ObjectCell);
+        (
+            b.header.kind() == Some(CellKind::Object)
+                && is_epoch_tracked_or_frozen_proto(vm, b)
+                && b.proto == op,
+            o.header.kind() == Some(CellKind::Object)
+                && is_epoch_tracked_or_frozen_proto(vm, o)
+                && o.proto.is_null(),
+        )
+    };
+    if !base_ok || !op_ok {
+        return;
+    }
+    let a_sym_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    let a_return = vm.wk.return_;
+    if !lookup_data_prop_pure_protos(vm, base_ip, a_sym_iter)
+        .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::ReturnThis))
+        || lookup_data_prop_pure_protos(vm, base_ip, a_return) != Some(Value::UNDEFINED)
+    {
+        return;
+    }
+    for p in vm.state.iter_protos {
+        if p.is_null() {
+            continue;
+        }
+        let p_ok = unsafe {
+            let po = &*(vm.heap.ptr_to_raw(p) as *const ObjectCell);
+            po.header.kind() == Some(CellKind::Object)
+                && is_epoch_tracked_or_frozen_proto(vm, po)
+                && po.proto == base_ip
+        };
+        if !p_ok
+            || !lookup_data_prop_pure_protos(vm, p, a_sym_iter)
+                .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::ReturnThis))
+            || lookup_data_prop_pure_protos(vm, p, a_return) != Some(Value::UNDEFINED)
+        {
+            return;
+        }
+    }
+    let ap = vm.roots.intrinsics.array_proto;
+    if !ap.is_null()
+        && !lookup_data_prop_pure_protos(vm, ap, a_sym_iter)
+            .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::ArrayValues))
+    {
+        return;
+    }
+    let mp = vm.roots.intrinsics.map_proto;
+    if !mp.is_null()
+        && !lookup_data_prop_pure_protos(vm, mp, a_sym_iter)
+            .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::MapEntries))
+    {
+        return;
+    }
+    let sp = vm.roots.intrinsics.set_proto;
+    if !sp.is_null()
+        && !lookup_data_prop_pure_protos(vm, sp, a_sym_iter)
+            .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::SetValues))
+    {
+        return;
+    }
+    vm.state.iter_proto_clean_epoch = epoch;
+}
+
 pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let ap = vm.roots.intrinsics.array_proto;
@@ -1071,3 +1192,65 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
 #[path = "iter_ops_aux.rs"]
 mod aux;
 pub use aux::*;
+
+#[cfg(test)]
+mod llp0024_001_tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    #[test]
+    fn iter_proto_clean_epoch_arms_in_lockdown_and_no_lockdown() {
+        let ibc = ibex_compile::compile_source(
+            r#"
+            const m = new Map([["a", 1], ["b", 2]]);
+            const s = new Set([3, 4]);
+            const a = [5, 6];
+            let acc = 0;
+            for (let i = 0; i < 4; i++) {
+                for (const k of m.keys()) acc += k.length;
+                for (const [k, v] of m) acc += v;
+                for (const x of s) acc += x;
+                for (const x of a) acc += x;
+            }
+            globalThis.__acc = acc;
+            "#,
+            &ibex_compile::CompileOptions::default(),
+        )
+        .expect("compile");
+
+        for lockdown in [true, false] {
+            let mut vm = Vm::new(VmConfig { lockdown, ..VmConfig::default() }).expect("vm");
+            vm.run_module(ibc.clone()).expect("run");
+            assert_ne!(
+                vm.state.proto_epoch, 0,
+                "proto_epoch must be non-zero (lockdown={lockdown})"
+            );
+            assert_eq!(
+                vm.state.iter_proto_clean_epoch, vm.state.proto_epoch,
+                "iter_proto_clean_epoch failed to arm (lockdown={lockdown}, iter_obj_shape={}, iter_protos={:?})",
+                vm.state.iter_obj_shape, vm.state.iter_protos
+            );
+        }
+
+        // Non-lockdown prototype mutation must disarm `iter_proto_clean_epoch`.
+        let ibc_mut = ibex_compile::compile_source(
+            r#"
+            const m = new Map([["a", 1]]);
+            for (const k of m.keys()) {}
+            const base = Object.getPrototypeOf(Object.getPrototypeOf(m.keys()));
+            const middle = Object.create(Object.prototype);
+            middle.return = function() { return { value: undefined, done: true }; };
+            Object.setPrototypeOf(base, middle);
+            for (const k of m.keys()) { break; }
+            "#,
+            &ibex_compile::CompileOptions::default(),
+        )
+        .expect("compile");
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).expect("vm");
+        vm.run_module(ibc_mut).expect("run");
+        assert_ne!(
+            vm.state.iter_proto_clean_epoch, vm.state.proto_epoch,
+            "mutated %IteratorPrototype% chain must NOT keep iter_proto_clean_epoch armed"
+        );
+    }
+}

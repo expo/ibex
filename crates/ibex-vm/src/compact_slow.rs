@@ -244,7 +244,14 @@ pub unsafe extern "C" fn ibex_slow_require_object(state: *mut VmState) {
 pub unsafe extern "C" fn ibex_slow_iter_open(state: *mut VmState, src_raw: u64) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     let res = iter_open(vm, Value(src_raw));
-    settle_slow_call(vm, res)
+    let out = settle_slow_call(vm, res);
+    if vm.state.status == DISPATCH_OK {
+        vm.sync_epoch_and_caches();
+        if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+            crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+    }
+    out
 }
 
 /// Writes the step value (or `undefined`) to `*out` and returns 1 when the iterator is done.
@@ -277,6 +284,12 @@ pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64
     let vm = unsafe { vm_from_state(state) };
     let res = iter_close(vm, Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
     settle_slow_call(vm, res);
+    if vm.state.status == DISPATCH_OK {
+        vm.sync_epoch_and_caches();
+        if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+            crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

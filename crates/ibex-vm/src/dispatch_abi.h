@@ -128,7 +128,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 3u
+#define IBEX_AOT_ABI_VERSION 4u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -364,6 +364,7 @@ struct VmState {
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
     uint32_t map_proto_shape, map_set_slot;
+    uint32_t iter_proto_clean_epoch;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -413,6 +414,30 @@ extern uint32_t ibex_slow_iter_next(VmState *vm, uint64_t iter, uint64_t next, u
 extern void ibex_slow_iter_close(VmState *vm, uint64_t iter, uint32_t flags);
 extern void ibex_slow_define_own(VmState *vm, uint64_t obj, uint64_t key, uint64_t val, uint32_t flags);
 extern int ibex_try_iter_next_raw(VmState *vm, uint8_t *cage, uint64_t iter_v, uint64_t next_v, uint64_t *out_val);
+extern int ibex_try_iter_open_fast(VmState *vm, uint8_t *cage, uint64_t src, uint64_t *out_iter);
+extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint64_t iter);
+/* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */
+extern uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv);
+extern int ibex_aot_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv);
+extern uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
+extern void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv);
+extern uint64_t ibex_aot_ool_get_upval(const uint8_t *cage, const CallFrame *fp, uint32_t idx);
+extern uint64_t ibex_aot_ool_load_cell(const uint8_t *cage, uint64_t cell);
+extern void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv);
+extern void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv);
+extern void ibex_aot_ool_fill_undef(uint64_t *dst, uint32_t from, uint32_t to);
+extern int ibex_aot_try_mega_get_key(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint32_t mkey, uint64_t *out_val);
+extern int ibex_aot_cold_pic_get_extra(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
+extern int ibex_aot_cold_pic_put_poly(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sh, uint32_t ic, uint32_t atom_id, const Pic4 *pic, uint64_t val);
+extern int ibex_aot_pic_get_synth_cell(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint64_t ohdr, const Pic4 *pic, uint64_t *out_val);
+extern int ibex_aot_compact_get_by_id(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
+extern int ibex_aot_try_put_arr_len(uint8_t *cage, uint8_t *o, uint64_t hdr, const Pic4 *pic, uint64_t val);
+extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t val, uint32_t atom_id, const Pic4 *pic);
+extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
+extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
+extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
+extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t ov, uint16_t atom, Pic4 *pic, uint8_t dst, int gk, uint64_t *io_cr);
+extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
 extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;

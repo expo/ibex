@@ -47,7 +47,7 @@ pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h"
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-pub const IBEX_AOT_ABI_VERSION: u32 = 3;
+pub const IBEX_AOT_ABI_VERSION: u32 = 4;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -256,22 +256,19 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     } else {
         out.push_str("#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n\n");
     }
-    // Shared out-of-line helper wrappers used by large/cold functions to prevent
-    // `always_inline` expansion from blowing up `.text` size and Clang compile time,
-    // plus precise-GC dead-slot clearing for liveness-filtered safepoints.
-    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers & dead-slot clearing
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {{ return unpack_sv(cage, sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) int {prefix}_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {{ return try_pack_sv_fast(vm, cage, v, out_sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint32_t {prefix}_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {{ return inline_truthy(vm, cage, v); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ check_write_barrier(vm, cage, off, sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_get_upval(const uint8_t *cage, const CallFrame *fp, uint32_t idx) {{ uint32_t sv; memcpy(&sv, cage + (uint32_t)fp->closure + 24u + (size_t)idx * 4u, 4); return unpack_sv(cage, sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) uint64_t {prefix}_ool_load_cell(const uint8_t *cage, uint64_t cell) {{ uint32_t sv; memcpy(&sv, cage + (uint32_t)cell + 8u, 4); return unpack_sv(cage, sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {{ uint32_t off = (uint32_t)cell; memcpy(cage + off + 8u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {{ uint32_t off = (uint32_t)cl; memcpy(cage + off + 24u + (size_t)idx * 4u, &sv, 4); check_write_barrier(vm, cage, off, sv); }}");
-    // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — CTZ bit-scan dead-register clearing
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead64(uint64_t *regs, uint32_t nregs, uint64_t keep) {{ uint64_t mask = (nregs >= 64u) ? ~UINT64_C(0) : ((nregs == 0u) ? UINT64_C(0) : ((UINT64_C(1) << nregs) - UINT64_C(1))); uint64_t c = (~keep) & mask; while (c) {{ regs[(uint32_t)__builtin_ctzll(c)] = ETAG_UNDEFINED; c &= c - UINT64_C(1); }} }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_clear_dead256(uint64_t *regs, uint32_t nregs, uint64_t m0, uint64_t m1, uint64_t m2, uint64_t m3) {{ uint64_t m[4] = {{ m0, m1, m2, m3 }}; for (uint32_t w = 0; w < 4u; w++) {{ uint32_t base = w * 64u; if (base >= nregs) break; uint32_t rem = nregs - base; uint64_t mask = (rem >= 64u) ? ~UINT64_C(0) : ((UINT64_C(1) << rem) - UINT64_C(1)); uint64_t c = (~m[w]) & mask; while (c) {{ regs[base + (uint32_t)__builtin_ctzll(c)] = ETAG_UNDEFINED; c &= c - UINT64_C(1); }} }} }}");
-    let _ = writeln!(out, "static __attribute__((noinline, unused)) void {prefix}_ool_fill_undef(uint64_t *dst, uint32_t from, uint32_t to) {{ fill_undef_regs(dst, from, to); }}\n");
+    // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
+    // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
+    // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
+    // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
+    let _ = writeln!(out, "#define {prefix}_ool_unpack_sv ibex_aot_ool_unpack_sv");
+    let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
+    let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
+    let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
+    let _ = writeln!(out, "#define {prefix}_ool_get_upval ibex_aot_ool_get_upval");
+    let _ = writeln!(out, "#define {prefix}_ool_load_cell ibex_aot_ool_load_cell");
+    let _ = writeln!(out, "#define {prefix}_ool_store_cell ibex_aot_ool_store_cell");
+    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval");
+    let _ = writeln!(out, "#define {prefix}_ool_fill_undef ibex_aot_ool_fill_undef\n");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
 

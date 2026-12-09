@@ -340,3 +340,332 @@ fn optimize_cell_block(
         }
     }
 }
+
+/// Extended-basic-block store-to-load forwarding for fresh `NewObjectWithBuffer` and
+/// `NewArrayWithBuffer` literals, including escaping literals (`LLP 0024.002` §2.3).
+///
+/// Walks from each allocation through straight-line code and fall-throughs of strictly pure
+/// conditional branches (`JStrictEq`, `JStrictNeq`, `JFalse`, `JTrue`) up to the next `Label`.
+/// Uses an escape-aware mutation barrier: before `obj_reg` first escapes, unrelated instructions
+/// cannot mutate it; once `obj_reg` escapes via `Mov`/`StoreCell`, only strictly non-invoking,
+/// non-mutating opcodes are crossed (never `*N` arithmetic that can invoke `valueOf`).
+///
+/// @ref LLP 0024.002#23-extended-basic-block-fresh-literal-store-to-load-forwarding-cratesibex-compilesrcoptrs — fresh-literal store-to-load forwarding
+pub(crate) fn forward_fresh_literals(
+    ir: &mut Ir,
+    module: &mut ibex_bc::ModuleBuilder,
+    max_regs: &mut u16,
+) -> bool {
+    #[derive(Clone)]
+    enum LitSlot {
+        Const(ibex_bc::LiteralConst),
+        Reg { reg: u8, put_idx: usize },
+    }
+
+    let count = ir.instructions.len();
+    if count == 0 {
+        return false;
+    }
+
+    let mut replacements: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
+    let mut insert_before: FxHashMap<usize, Vec<Vec<u8>>> = FxHashMap::default();
+    let mut next_snap_reg = *max_regs;
+
+    for alloc_idx in 0..count {
+        let (is_obj_lit, obj_reg, tid) = match &ir.instructions[alloc_idx] {
+            Instruction::Bytes(b)
+                if b.len() >= 4 && b[0] == Opcode::NewObjectWithBuffer as u8 =>
+            {
+                (true, b[1], u16::from_le_bytes([b[2], b[3]]))
+            }
+            Instruction::Bytes(b)
+                if b.len() >= 4 && b[0] == Opcode::NewArrayWithBuffer as u8 =>
+            {
+                (false, b[1], u16::from_le_bytes([b[2], b[3]]))
+            }
+            _ => continue,
+        };
+
+        let mut atom_to_slot: FxHashMap<u16, usize> = FxHashMap::default();
+        let mut slot_vals: Vec<LitSlot> = if is_obj_lit {
+            let Some(entries) = module.obj_template_entries(tid) else {
+                continue;
+            };
+            if entries.is_empty() || entries.len() >= 256 {
+                continue;
+            }
+            let mut valid = true;
+            for (slot_idx, &(str_id, _)) in entries.iter().enumerate() {
+                let Ok(atom) = u16::try_from(str_id) else {
+                    valid = false;
+                    break;
+                };
+                if module.is_proto_key_str(str_id)
+                    || atom_to_slot.insert(atom, slot_idx).is_some()
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            entries.iter().map(|&(_, lit)| LitSlot::Const(lit)).collect()
+        } else {
+            let Some(entries) = module.arr_template_entries(tid) else {
+                continue;
+            };
+            if entries.is_empty() || entries.len() >= 256 {
+                continue;
+            }
+            entries.iter().map(|&lit| LitSlot::Const(lit)).collect()
+        };
+
+        let mut has_escaped = false;
+        let mut snapshots: FxHashMap<usize, (u8, u8)> = FxHashMap::default();
+        let mut get_repls: Vec<(usize, u8, LitSlot)> = Vec::new();
+        let mut local_next_snap = next_snap_reg;
+
+        for k in (alloc_idx + 1)..count {
+            match &ir.instructions[k] {
+                Instruction::Label(_) => break,
+                Instruction::Branch { op, .. } => {
+                    if matches!(
+                        op,
+                        Opcode::JStrictEq | Opcode::JStrictNeq | Opcode::JFalse | Opcode::JTrue
+                    ) {
+                        continue;
+                    }
+                    break;
+                }
+                Instruction::Bytes(b) if b.is_empty() => continue,
+                Instruction::Bytes(b) => {
+                    let op = Opcode::from_u8(b[0]).unwrap();
+                    if matches!(
+                        op,
+                        Opcode::Ret
+                            | Opcode::RetUndef
+                            | Opcode::Throw
+                            | Opcode::ThrowError
+                            | Opcode::ThrowError8
+                    ) {
+                        break;
+                    }
+                    let range_reads_obj = if matches!(op, Opcode::Call | Opcode::Construct) {
+                        let start = b[2] as usize;
+                        let end = start + 2 + b[3] as usize;
+                        (start..end).contains(&(obj_reg as usize))
+                    } else if op == Opcode::CallBuiltin {
+                        let start = b[4] as usize;
+                        let end = start + b[5] as usize;
+                        (start..end).contains(&(obj_reg as usize))
+                    } else {
+                        false
+                    };
+                    if range_reads_obj {
+                        break;
+                    }
+
+                    let (reads, write) = operands(b);
+                    let reads_obj = reads.iter().any(|&pos| b[pos] == obj_reg);
+
+                    if reads_obj {
+                        if is_obj_lit
+                            && op == Opcode::PutOwnBySlot
+                            && b[1] == obj_reg
+                            && b[3] != obj_reg
+                            && (b[2] as usize) < slot_vals.len()
+                        {
+                            slot_vals[b[2] as usize] = LitSlot::Reg {
+                                reg: b[3],
+                                put_idx: k,
+                            };
+                        } else if !is_obj_lit
+                            && matches!(op, Opcode::PutByIdx | Opcode::PutByIdx16)
+                            && b[1] == obj_reg
+                            && b[2] != obj_reg
+                        {
+                            let idx = if op == Opcode::PutByIdx {
+                                b[3] as usize
+                            } else {
+                                u16::from_le_bytes([b[3], b[4]]) as usize
+                            };
+                            if idx < slot_vals.len() {
+                                slot_vals[idx] = LitSlot::Reg {
+                                    reg: b[2],
+                                    put_idx: k,
+                                };
+                            } else {
+                                break;
+                            }
+                        } else if is_obj_lit
+                            && op == Opcode::GetById
+                            && b[2] == obj_reg
+                            && !replacements.contains_key(&k)
+                        {
+                            let atom = u16::from_le_bytes([b[3], b[4]]);
+                            let Some(&slot_idx) = atom_to_slot.get(&atom) else {
+                                break;
+                            };
+                            get_repls.push((k, b[1], slot_vals[slot_idx].clone()));
+                        } else if !is_obj_lit
+                            && matches!(op, Opcode::GetByIdx | Opcode::GetByIdx16)
+                            && b[2] == obj_reg
+                            && !replacements.contains_key(&k)
+                        {
+                            let idx = if op == Opcode::GetByIdx {
+                                b[3] as usize
+                            } else {
+                                u16::from_le_bytes([b[3], b[4]]) as usize
+                            };
+                            if idx < slot_vals.len() {
+                                get_repls.push((k, b[1], slot_vals[idx].clone()));
+                            } else {
+                                break;
+                            }
+                        } else if matches!(
+                            op,
+                            Opcode::StrictEq | Opcode::StrictNeq | Opcode::Not | Opcode::TypeOf
+                        ) {
+                            // Pure identity/type checks neither mutate nor escape `obj_reg`.
+                        } else if matches!(op, Opcode::Mov | Opcode::StoreCell) {
+                            has_escaped = true;
+                        } else {
+                            break;
+                        }
+                    } else if has_escaped {
+                        // Once `obj_reg` has escaped, stop at ANY instruction that could run user
+                        // code or mutate any object (explicitly excludes `*N` arithmetic ops!).
+                        let strictly_pure = matches!(
+                            op,
+                            Opcode::Mov
+                                | Opcode::LoadCell
+                                | Opcode::StoreCell
+                                | Opcode::LoadUndef
+                                | Opcode::LoadNull
+                                | Opcode::LoadTrue
+                                | Opcode::LoadFalse
+                                | Opcode::LoadZero
+                                | Opcode::LoadOne
+                                | Opcode::LoadI8
+                                | Opcode::LoadI16
+                                | Opcode::LoadI32
+                                | Opcode::LoadConstF64
+                                | Opcode::LoadStr
+                                | Opcode::LoadStr8
+                                | Opcode::LoadStr16
+                                | Opcode::StrictEq
+                                | Opcode::StrictNeq
+                                | Opcode::Not
+                                | Opcode::TypeOf
+                        );
+                        if !strictly_pure {
+                            break;
+                        }
+                    }
+
+                    if let Some(wpos) = write {
+                        let wreg = b[wpos];
+                        if wreg == obj_reg {
+                            break;
+                        }
+                        let mut snap_oom = false;
+                        for sv in &mut slot_vals {
+                            if let LitSlot::Reg { reg, put_idx } = sv
+                                && *reg == wreg
+                            {
+                                if let Some(&(snap_r, _)) = snapshots.get(put_idx) {
+                                    *reg = snap_r;
+                                } else if local_next_snap < 256 {
+                                    let snap_r = local_next_snap as u8;
+                                    local_next_snap += 1;
+                                    snapshots.insert(*put_idx, (snap_r, *reg));
+                                    *reg = snap_r;
+                                } else {
+                                    snap_oom = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if snap_oom {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if get_repls.is_empty() {
+            continue;
+        }
+
+        let mut used_snaps: FxHashMap<usize, (u8, u8)> = FxHashMap::default();
+        let mut encoded = Vec::with_capacity(get_repls.len());
+        let mut encode_ok = true;
+        for (get_idx, dst, val) in get_repls {
+            let bytes = match val {
+                LitSlot::Const(lit) => crate::opt::encode_literal_const(dst, lit, module),
+                LitSlot::Reg { reg, put_idx } => {
+                    let actual = if let Some(&(s, orig)) = snapshots.get(&put_idx) {
+                        used_snaps.insert(put_idx, (s, orig));
+                        s
+                    } else {
+                        reg
+                    };
+                    Some(vec![Opcode::Mov as u8, dst, actual])
+                }
+            };
+            if let Some(bytes) = bytes {
+                encoded.push((get_idx, bytes));
+            } else {
+                encode_ok = false;
+                break;
+            }
+        }
+        if !encode_ok {
+            continue;
+        }
+
+        if !used_snaps.is_empty() {
+            next_snap_reg = local_next_snap;
+            for (put_idx, (snap_r, orig_val)) in used_snaps {
+                insert_before
+                    .entry(put_idx)
+                    .or_default()
+                    .push(vec![Opcode::Mov as u8, snap_r, orig_val]);
+            }
+        }
+        for (get_idx, bytes) in encoded {
+            replacements.insert(get_idx, bytes);
+        }
+    }
+
+    if replacements.is_empty() {
+        return false;
+    }
+
+    *max_regs = (*max_regs).max(next_snap_reg);
+    let extra: usize = insert_before.values().map(Vec::len).sum();
+    let old_insts = std::mem::take(&mut ir.instructions);
+    let old_spans = std::mem::take(&mut ir.spans);
+    let mut new_insts = Vec::with_capacity(old_insts.len() + extra);
+    let mut new_spans = Vec::with_capacity(old_spans.len() + extra);
+    for (idx, inst) in old_insts.into_iter().enumerate() {
+        let span = old_spans.get(idx).copied().flatten();
+        if let Some(snaps) = insert_before.remove(&idx) {
+            for sb in snaps {
+                new_insts.push(Instruction::Bytes(sb));
+                new_spans.push(span);
+            }
+        }
+        if let Some(rep) = replacements.remove(&idx) {
+            new_insts.push(Instruction::Bytes(rep));
+        } else {
+            new_insts.push(inst);
+        }
+        new_spans.push(span);
+    }
+    ir.instructions = new_insts;
+    ir.spans = new_spans;
+    true
+}

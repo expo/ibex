@@ -162,11 +162,17 @@ impl Ir {
         if let Some(r_this) = hoisted_this {
             self.revert_unforwarded_load_this(r_this);
         }
-        if let Some(module) = module {
+        let mut module = module;
+        if let Some(module) = module.as_deref_mut() {
             crate::opt::scalar_replace_dead_literals(&mut self, module, max_regs);
             self.forward_moves(temp_start);
         }
         crate::opt::fuse(&mut self);
+        if let Some(module) = module
+            && crate::peephole::forward_fresh_literals(&mut self, module, max_regs)
+        {
+            self.forward_moves(temp_start);
+        }
         crate::opt::peephole(&mut self, temp_start);
         crate::opt::dedupe_constant_loads(&mut self);
         if self.fold_const_branches_and_dce() {

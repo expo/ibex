@@ -828,6 +828,9 @@ fn unwrap_mul_vars(
 /// Searches 1-, 2-, and 3-hypothesis positive integer combinations + Fourier-Motzkin elimination
 /// over intermediate variables, verifying EVERY returned `FarkasCert` with `verify_farkas_cert`!
 pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<FarkasCert> {
+    if crate::verify_farkas_buf::has_global_farkas_countermodel(store, dbm, goal) {
+        return None;
+    }
     prove_farkas_inner(store, dbm, goal, false).or_else(|| {
         if store.facts.is_empty() {
             None
@@ -921,6 +924,9 @@ fn prove_farkas_inner(
     }
     hyps.truncate(if expand_dbm_hop { 240 } else { 96 });
     let m = hyps.len();
+    if crate::verify_farkas_buf::has_farkas_countermodel(&hyps, dbm, goal) {
+        return None;
+    }
 
     // Helper: check a candidate multiplier list without cloning `hyps` on misses,
     // and verify every returned `FarkasCert` with `verify_farkas_cert`.
@@ -943,13 +949,9 @@ fn prove_farkas_inner(
         }
     }
 
-    // Pass 2: 2-hypothesis unit sum (`1*H_i + 1*H_j`) — covers `pos+8+n-len <= 0` + `j-n <= -1`!
-    for i in 0..m {
-        for j in (i + 1)..m {
-            if let Some(cert) = try_cert(vec![(i, 1), (j, 1)]) {
-                return Some(cert);
-            }
-        }
+    // Pass 2: 2-hypothesis unit sum (`1*H_i + 1*H_j`) indexed by coefficient vector (`O(m)`).
+    if let Some(cert) = crate::verify_farkas_buf::search_pass2_indexed(&hyps, goal, &try_cert) {
+        return Some(cert);
     }
 
     // Collect DBM unit bounds (`-x <= -lo` / `x <= hi`) for slack elimination (`LLP 0020.018 §3.1`);
@@ -1132,20 +1134,12 @@ fn prove_farkas_inner(
         return None;
     }
 
-    // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
-    // Filter to hypotheses that actually touch `slice_vars` and have <= 4 vars for microsecond speed.
+    // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) indexed by coefficient vector (`O(small^2)`).
     let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(28).collect();
-    for a in 0..small.len() {
-        let i = small[a];
-        for b in (a + 1)..small.len() {
-            let j = small[b];
-            // Quick pre-filter: combined sum of i and j can cancel or match goal with one more hyp.
-            for &k in small.iter().skip(b + 1) {
-                if let Some(cert) = try_cert(vec![(i, 1), (j, 1), (k, 1)]) {
-                    return Some(cert);
-                }
-            }
-        }
+    if let Some(cert) =
+        crate::verify_farkas_buf::search_pass3_indexed(&hyps, &small, goal, &try_cert)
+    {
+        return Some(cert);
     }
 
     // Pass 4: 2-hypothesis small positive integer multipliers (`a*H_i + b*H_j`, `a,b in 1..=4`).

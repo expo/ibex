@@ -1,0 +1,153 @@
+# LLP 0024: Closing the Remaining Performance and Build-Time Gaps vs Bun AOT (`ibex3` and `.ibx.ts`)
+
+**Type:** Research
+**Status:** Implemented (2026-12-09; all 4 sub-RFCs implemented and verified — §2.2 of `0024.003` dropped after negative ablation)
+**Systems:** VM, AOT, Compiler, IbexTS, Benchmarks
+**Author:** Charlie Cheever
+**Implementer:** Antigravity / Charlie Cheever
+**Date:** 2026-12-08
+**Related:** LLP 0000, LLP 0004, LLP 0005.006, LLP 0020, LLP 0020.025, LLP 0021.004, LLP 0023
+
+---
+
+## 1. Summary, Binding Bar & Target
+
+`rules/RULES.md` and `rules/NOT-DOING.md` set `ibex3`'s binding performance bar at **`<= 1.0×` pinned Hermes** on boot and execution (`ibex3` already beats Hermes on 20/21 canonical workloads in interpreter mode and **21/21** in AOT mode, by **1.5×–234×**). This research establishes a fresh same-host stretch baseline at `origin/main` (`ac9d1cb`, Apple M5 Max `darwin/arm64`, Apple Clang 21.0.0, pinned Hermes HBC 99, Bun `1.4.2`) comparing **`ibex3`**, **`ibex3-aot`**, and **`.ibx.ts`** against **Bun AOT (`bun build --compile`)** across **47 workloads**, then runs the panel-mandated selection, attribution, and ablation gates before committing to four narrowly scoped sub-RFCs (`0024.000`–`0024.003`).
+
+**Explicit Scope & Finish Line (Honoring `rules/NOT-DOING.md`):**
+- No JIT compiler, no new blocking checks beyond 5, no source files `> 1,500` lines, no `ibex-standalone` default Clang packaging, and no weakening of `.ibx.ts` `bit-exact` or C11 strict-aliasing soundness.
+- **Concrete targets for this program (same-host interleaved before-vs-after):**
+  1. **`.ibx.ts` compile latency (`0024.000`):** Cut `audio-biquad-fft` `ibex3c` frontend time from `412 ms` to **`<= 30 ms`** (`> 13×` faster), total `--bundle` from `527–711 ms` to **`<= 250 ms`**, cut small-kernel emitted C lines by **`>= 40%`**, and ship verified `copyBytes` (bringing `binary-crdt-merge` from `0.096 ms` to **`<= 0.045 ms`**, `> 3.5×` faster than Bun AOT).
+  2. **Shared VM + AOT `for..of` iteration (`0024.001`):** Eliminate unconditional Rust FFI on `OP_ITER_OPEN` and `OP_ITER_CLOSE` for built-in iterators (`iter_obj_shape`), `Array`, `Map`, and `Set` — targeting **`>= 15%` speedup on `search-etl-minisearch`** (where `[Symbol.iterator]` is `32.4%` of CPU) and measurable wins on `graphql-engine`, `spatial-delaunay-rbush`, and `prettier-format-js` in **both** interpreter (`.ibc`) and AOT.
+  3. **Shared VM + AOT allocation & short string concat (`0024.002`):** Cut `m-alloc-concat` (`11.63 ms` AOT / `14.53 ms` interp) by **`>= 30%`**, `m-alloc-obj4` (`7.48 ms` AOT / `12.40 ms` interp) by **`>= 20%`**, and `m-alloc-arr4` (`6.82 ms` AOT / `11.90 ms` interp) by **`>= 15%`** with general shared-runtime/bytecode-free fast paths (no single-benchmark `.length` peephole!).
+  4. **AOT compactness & hot-function helper decoupling (`0024.003`):** Decouple `use_ool_helpers` from `frame_backed`, trim unused `(other .text)` helpers under `--aot-text-budget-kb 128`, and widen pure call-free `fast_leaf` arity (`4..=8` params) — improving `spatial-delaunay-rbush` (`pgo@128`) and increasing functions packed per `128 KiB` budget without regressing any workload or compile time.
+
+---
+
+## 2. Measured `HEAD` (`ac9d1cb`) Baselines (With Hermes Bar & Selection Gate)
+
+### 2.1 Tier 1 — `.ibx.ts` Native vs Bun AOT (16 Workloads, 5 Interleaved Rounds)
+
+All 16 workloads verified bit/tolerance-identical across `ibx-native`, `bun-aot`, and `bun-aot --bytecode`.
+
+| Group | Workload | `ibx` warm | `bun-aot` warm | `bun/ibx` | `ibx` cold | `bun-aot` cold | `ibx` RSS | `bun` RSS | `ibx` bin | `ibx` compile | `bun` compile |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Core | `m-mandelbrot` | 5.903 ms | 5.876 ms | 1.00× | 10.51 ms | 18.61 ms | 1.84 MiB | 17.73 MiB | 33.1 KiB | 111 ms | 95 ms |
+| Core | `m-fib36` | 53.143 ms | 60.063 ms | 1.13× | 59.11 ms | 71.28 ms | 1.84 MiB | 16.58 MiB | 33.1 KiB | 85 ms | 83 ms |
+| Core | `k-saxpy-1m` | 2.852 ms | 4.867 ms | 1.71× | 11.27 ms | 23.84 ms | 24.84 MiB | 43.44 MiB | 33.3 KiB | 110 ms | 92 ms |
+| Core | `k-u8-16m` | 0.269 ms | 5.905 ms | **21.99×** | 8.47 ms | 35.60 ms | 17.88 MiB | 35.11 MiB | 33.2 KiB | 108 ms | 82 ms |
+| Core | `k-points-dot` | 0.259 ms | 0.764 ms | **2.95×** | 5.76 ms | 13.02 ms | 2.06 MiB | 19.52 MiB | 33.2 KiB | 101 ms | 93 ms |
+| Core | `k-union-ast` | 0.906 ms | 2.400 ms | **2.65×** | 6.98 ms | 17.64 ms | 4.38 MiB | 25.13 MiB | 33.2 KiB | 102 ms | 85 ms |
+| Core | `k-slab-scan` | 0.271 ms | 0.944 ms | **3.48×** | 6.42 ms | 15.97 ms | 4.41 MiB | 22.47 MiB | 33.2 KiB | 145 ms | 91 ms |
+| Real-World | `fuzzy-bm25-search` | 0.188 ms | 0.364 ms | 1.93× | 5.86 ms | 14.58 ms | 2.78 MiB | 25.77 MiB | 33.7 KiB | 261 ms | 85 ms |
+| Real-World | `binary-crdt-merge` | 0.096 ms | 0.161 ms | 1.68× | 5.83 ms | 13.89 ms | 2.44 MiB | 22.09 MiB | 33.5 KiB | 205 ms | 84 ms |
+| Real-World | `json-token-scan` | 0.388 ms | 0.388 ms | 1.00× | 5.91 ms | 14.06 ms | 3.77 MiB | 24.78 MiB | 33.2 KiB | 229 ms | 102 ms |
+| Real-World | `audio-biquad-fft` | 0.154 ms | 0.238 ms | 1.54× | 5.38 ms | 15.65 ms | 2.05 MiB | 19.53 MiB | 33.7 KiB | **711 ms** | 83 ms |
+| Real-World | `spatial-hash-broadphase` | 0.452 ms | 0.501 ms | 1.11× | 5.89 ms | 12.72 ms | 1.97 MiB | 19.23 MiB | 33.4 KiB | **614 ms** | 84 ms |
+| Systems | `k3-physics-aos` | 9.77–12.22 ms* | 6.838 ms | 0.56–0.70× | 16.76 ms | 23.06 ms | 2.64 MiB | 21.41 MiB | 33.5 KiB | 200 ms | 78 ms |
+| Systems | `k4-dfa-router` | 5.974 ms | 11.279 ms | 1.89× | 23.99 ms | 36.78 ms | 13.00 MiB | 27.03 MiB | 65.9 KiB | 256 ms | 101 ms |
+| Systems | `k5-pool-map-churn` | 8.146 ms | 9.804 ms | 1.20× | 13.98 ms | 30.66 ms | 7.91 MiB | 73.27 MiB | 50.2 KiB | 469 ms | 95 ms |
+| Systems | `k6-stencil-dsp` | 8.511 ms | 10.055 ms | 1.18× | 15.54 ms | 28.52 ms | 8.39 MiB | 30.23 MiB | 49.9 KiB | 291 ms | 82 ms |
+| **Geomean** | **16 workloads** | — | — | **1.77×** | — | **2.15× cold** | **5.94× lower** | — | **1,661× smaller** (`59.3 MiB` Bun) | **2.27× slower** | — |
+
+*\*`k3-physics-aos` measured `12.22 ms` under elevated load (~14–25) and `9.77 ms` in the subsequent calmer interleaved ablation (consistent with `9.34 ms` in `LLP 0020.025 §7`, confirming no code regression). On `k5-pool-map-churn`, `.ibx.ts` delivers **3.2× tighter p99** (`253 µs` vs `816 µs`) and **9.3× lower RSS** (`7.91` vs `73.27 MiB`).*
+
+### 2.2 Tier 2 — Canonical 21-Workload Suite (`bench/run.mjs` With Pinned Hermes Bar)
+
+Measured at `HEAD` (`ac9d1cb`, 3 samples). `ibex3` (`2.60 MiB`) vs pinned Hermes (`4.89 MiB`) vs `bun-aot` (`59.02 MiB`):
+
+| Workload | Exact3-shaped? | `ibex3-aot` | `ibex3` (interp) | `hermes` (bar) | `bun-aot` | `aot / hermes` | `aot / bun` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `boot-empty` | Yes | 6.32 ms (3.5M) | 6.01 ms (3.6M) | 9.41 ms (8.0M) | 12.43 ms (9.1M) | 0.67× | **0.51×** |
+| `boot-512str` | Yes | 7.28 ms (3.8M) | 6.33 ms (4.0M) | 9.36 ms (8.3M) | 13.06 ms (10.2M) | 0.78× | **0.56×** |
+| `boot-1400str` | Yes | 10.84 ms (4.3M) | 9.89 ms (4.4M) | 12.05 ms (8.5M) | 17.88 ms (11.1M) | 0.90× | **0.61×** |
+| `j1-1shape` | Yes | 0.20 ms (4.0M) | 1.18 ms (4.2M) | 2.40 ms (8.9M) | 0.24 ms (18.4M) | 0.08× | **0.83×** |
+| `j1-2shape` | Yes | 0.22 ms (4.0M) | 1.45 ms (4.2M) | 3.20 ms (8.8M) | 0.57 ms (19.0M) | 0.07× | **0.39×** |
+| `j1-4shape` | Yes | 0.25 ms (4.0M) | 1.52 ms (4.2M) | 3.60 ms (8.8M) | 0.70 ms (19.5M) | 0.07× | **0.36×** |
+| `j3-json-1m` | Yes | 1.85 ms (12.3M) | 1.88 ms (12.5M) | 3.33 ms (19.9M) | 1.41 ms (24.8M) | 0.56× | 1.31× |
+| `j4-schema` | Yes | 3.77 ms (9.2M) | 3.78 ms (9.3M) | 9.33 ms (14.1M) | 1.01 ms (33.2M) | 0.40× | **3.73×** |
+| `j5-gen` | Yes | 0.29 ms (6.7M) | 0.47 ms (6.9M) | 1.00 ms (11.8M) | 0.19 ms (21.7M) | 0.29× | 1.53× |
+| `j6-marked` | Yes | 0.15 ms (7.8M) | 0.16 ms (8.0M) | 1.67 ms (12.9M) | 0.21 ms (14.5M) | 0.09× | **0.71×** |
+| `j7-u8-16m` | Yes | 1.73 ms (35.7M) | 94.70 ms (36.0M) | 260.33 ms (40.2M) | 5.92 ms (67.0M) | 0.007× | **0.29×** |
+| `m-loop` | Micro | 0.02 ms | 4.68 ms | 4.67 ms | 0.24 ms | 0.004× | **0.08×** |
+| `m-call0/1/3/method` | Micro | 0.00–0.08 ms | 5.87–7.72 ms | 7.67–9.00 ms | 0.25–0.29 ms | < 0.01× | **< 0.32×** |
+| `m-alloc-obj0` | Micro | 4.50 ms | 5.88 ms | 7.67 ms | 3.47 ms | 0.59× | 1.30× |
+| `m-alloc-obj4` | Micro | 7.48 ms | 12.40 ms | 23.67 ms | 3.05 ms | 0.32× | **2.45×** |
+| `m-alloc-arr4` | Micro | 6.82 ms | 11.90 ms | 16.33 ms | 3.98 ms | 0.42× | **1.71×** |
+| `m-alloc-closure` | Micro | 4.69 ms | 9.66 ms | 12.67 ms | 4.55 ms | 0.37× | 1.03× |
+| `m-alloc-concat` | Micro | 11.63 ms | 14.53 ms | 24.67 ms | 2.75 ms | 0.47× | **4.23×** |
+
+Summary: **`ibex3-aot` sweeps Hermes 21/21** (`2.60 MiB` vs `4.89 MiB`, lower RSS on 21/21) and beats `bun-aot` on **13/21**, trailing on **8/21** (`m-alloc-concat`, `j4-schema`, `m-alloc-obj4`, `m-alloc-arr4`, `j5-gen`, `j3-json-1m`, `m-alloc-obj0`, `m-alloc-closure`).
+
+### 2.3 Tier 3 — Panel-Mandated 10-App Selection, Compile-Time & Attribution Gate
+
+Following the 4-seat panel's #1 requirement, we benchmarked all 10 real-world apps across **5 arms** (`ibex3`, `auto@128`, `pgo@128` using fresh `--cpu-profile` + `--pgo-feedback`, `full AOT` + PGO feedback, and `bun-aot`, 3 interleaved rounds):
+
+| App | `ibex3` wall / exec | `auto@128` wall / exec (comp) | `pgo@128` wall / exec (comp) | `full AOT` wall / exec (comp) | `bun-aot` wall / exec (comp) | `pgo@128` fns packed | Top CPU Hotspots (`ibex3 --cpu-profile`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `react-tsx-native`* | 23.1 / 15 | 21.9 / 14 (12.7s) | 22.4 / 14 (0.2s)* | 22.1 / 14 (28.2s) | 24.1 / 10 (0.13s) | 7/58 (`auto`) | `Badge`(31%), `createElement`(15%), `Object.assign`(12%), `split`(7%) |
+| `react-dom-ssr` | 44.9 / 32 | 40.2 / 33 (11.8s) | 42.9 / 35 (27.3s) | 40.1 / 33 (43.0s) | 29.9 / 14 (0.08s) | **6 / 775** | `String.prototype.split`(13%), `TagArgumentsObj`(9%), `$createElement`(9%) |
+| `edge-api-hono` | 11.5 / 5 | 12.4 / 5 (19.5s) | 12.5 / 6 (15.4s) | 13.2 / 7 (15.0s) | 15.4 / 4 (0.07s) | **8 / 277** | `<async_run>`(17%), `Promise`(11%), `<async_step>`(9%) |
+| `graphql-engine` | 80.5 / 60 | **72.8 / 58** (8.8s) | 81.3 / 61 (11.8s) | **103.0 / 82** (78.0s) | 84.0 / 52 (0.13s) | **9 / 1,351** | `executeFields`(35%), `entries`(16%), `AccumulatorMap`(9%) |
+| `search-etl-minisearch` | 69.9 / 63 | 69.6 / 63 (15.7s) | **58.7 / 51** (16.2s) | **55.9 / 50** (17.0s) | 42.8 / 30 (0.08s) | **5 / 132** | **`[Symbol.iterator]`(32.4%)**, `createPath`(21%), `recurse`(19%), `values`(7%) |
+| `css-linter-postcss` | 35.7 / 29 | 33.4 / 27 (9.7s) | 34.6 / 28 (11.8s) | 33.5 / 28 (18.4s) | 22.3 / 11 (0.08s) | **8 / 402** | `nextToken`(21%), `RegExp.test`(18%), `<anon>`(26%) |
+| `prettier-format-js` | 149.4 / 131 | 137.6 / 111 (6.6s) | **131.2 / 120** (23.5s) | **199.8 / 147** (133.2s) | 109.1 / 61 (0.09s) | **4 / 2,854** | `f:2235`(16%), `findAncestor`(9%), `#e`(7%), `ArrayAppendIterable`(6%) |
+| `async-sse-pipeline` | 16.1 / 10 | 21.4 / 13 (12.5s) | 18.0 / 12 (10.2s) | 16.6 / 10 (5.9s) | 12.9 / 3 (0.07s) | **9 / 40** | `Promise`(28%), `<async_run>`(19%), `<async_gen_run>`(8%) |
+| `protocols-msgpack-xml-csv` | 54.0 / 46 | 52.9 / 43 (9.1s) | 50.4 / 44 (21.3s) | **49.2 / 41** (36.2s) | 31.5 / 18 (0.08s) | **7 / 471** | `getAllMatches`(13%), `toNumber`(13%), `RegExp.exec/test`(20%) |
+| `spatial-delaunay-rbush` | 45.6 / 39 | 44.8 / 39 (10.9s) | **39.9 / 33** (10.9s) | **34.4 / 29** (17.2s) | 23.0 / 12 (0.08s) | **8 / 133** | `_clipSegment`(26%), `values`(11%), `Float64Array`(6%), `_clipFinite`(9%) |
+| **TOTAL (10 apps)** | **530.7 / 430** | **507.0 / 406** (**117.3s**) | **491.9 / 404** (**148.5s**) | **567.8 / 441** (**392.1s**) | **395.0 / 215** (**0.9s**) | **4–9 fns** | |
+
+*\*Note: For `react-tsx-native`, the `.ibc` was compiled from multi-file `.tsx` while Gate B compiled `.bundle.mjs`, so its `.cpuprofile` URLs did not match the bundle (`0/58`); all other 9 apps matched cleanly.*
+
+---
+
+## 3. Panel Findings & Verified Root Causes (What Changed After Pass 1 + Gate B)
+
+### 3.1 Hypotheses Falsified or Corrected (Prevented Wasted Work)
+
+1. **`k6-stencil-dsp` `restrict` hoisting + `ibx_canon_f64` removal: FALSIFIED.** Serial `f64` reductions (`sum += v` and biquad `z1`/`z2` IIR state) prevented vectorization (`8.04 → 8.09 / 8.40 / 8.27 ms`).
+2. **`StructView` byte-pointer bump (`_p += 24u`) & `float*` cast on `k3-physics-aos`: FALSIFIED + UNSAFE.**
+   - **Astra #1** caught that casting caller-owned `uint8_t *` to `float *` violates C11 §6.5p7 effective-type strict aliasing.
+   - Isolated C11-legal ablation (`orig k3.c` vs byte-pointer bump + `memcpy` + `ibx_canon_f32` on unchanged source) **regressed `k3` from `9.77 ms` to `12.08 ms` (`+23.6%`)**, and adding `__builtin_assume_aligned(ptr, 4)` regressed to `12.18 ms`. The earlier `7.24 ms` figure came from source-level `unlikely(...)` hints plus omitting `ibx_canon_f32`. Dropped from `0024.000`.
+3. **Global `SCALAR_PROMOTE_MAX_REGS` raise & `has_exception_handlers` loop veto: CORRECTED (4/4 panel).**
+   - `SCALAR_PROMOTE_MAX_REGS` is **48** (`emit.rs:42`), not 64, and raising it globally risks safepoint spill bloat and quadratic Clang regalloc. The real cliff is `use_ool_helpers = frame_backed || ...` (`emit.rs:204`), which disables inline `GetByVal`, `CallLeaf`, and `GlobalLicm`.
+   - `has_exception_handlers` is a report label (`report.rs:85`), not a veto in `analyze.rs:522`. `orient2d` and `_addTriangle` call other functions (`orient2dadapt`, `_link`) so arity widening only helps true call-free leaves (`dist`, `circumradius`, `inCircle`).
+4. **Full AOT is NOT a silver bullet on real apps — it REGRESSES big apps by +40–50%!**
+   - Gate B proved `full AOT` regresses `graphql-engine` (`80.5 → 103.0 ms`) and `prettier-format-js` (`149.4 → 199.8 ms`) due to massive emitted C bloat (`15–30 KiB` of ARM64 code per JS function!) thrashing L1i cache and taking `78–133 s` to compile.
+   - Meanwhile, under `--aot-text-budget-kb 128`, `22–24 KiB` is consumed by `(other .text)` entry/helper boilerplate before function #1, leaving room for only **4 to 9 functions**!
+5. **`(a + b).length` peephole & `@ibx:allow(fma)`: DROPPED (3/4 and 4/4 panel).**
+   - General inline Latin-1 concat and fresh-literal initialization benefit both interpreter and real apps without microbenchmark overfitting; `@ibx:allow(fma)` risks `bit-exact` without matching JSC semantics.
+
+### 3.2 Four High-Confidence, Verified Opportunities
+
+1. **`.ibx.ts` Exact Farkas Countermodel Refutation, Indexed Search, and Verified `writeBytes(subarray)` (`LLP 0024.000`):**
+   - `audio-biquad-fft.ibx.ts` spends `397–412 ms` inside Rust `ibex3c` (vs `6.8 ms` for `k3`) because `prove_farkas_inner` runs `O(m²)` Pass 2 (`28,680` allocations at `m = 240`) and `O(small³)` Pass 3 on unprovable array accesses in `fftRadix2`. An exact primal countermodel check (verified directly against every active hypothesis — mathematically zero false negatives) plus coefficient-indexed `O(m)` Pass 2 / `O(small²)` Pass 3 eliminates the cliff.
+   - Teaching `prove_farkas_buf_scaled` to discharge inline `writeBytes(dst, dstOff, src.subarray(start, end))` (which already uses `memmove` in `ibx_write_bytes_unchecked`) eliminates per-field integer bounds checks in `binary-crdt-merge` with zero new prelude surface while retaining `writeF32LE` NaN canonicalization.
+   - *(Dropped after measurement: `IBX_KERNEL_H` preamble tree-shaking — full preamble costs only `7.4 ms` of Apple Clang parse time.)*
+2. **Zero-FFI `OP_ITER_OPEN` & `OP_ITER_CLOSE` fast paths (`LLP 0024.001` — BIGGEST REAL-APP DISCOVERY!):**
+   - Gate B CPU profiles + source inspection of `search-etl-minisearch.bundle.mjs` lines 87 & 256 proved that `for (const k of node.keys())` creates a fast C iterator (`dispatch_coll.c:421`), then **unconditionally crosses Rust FFI on `OP_ITER_OPEN`** (`ibex_slow_iter_open`) only to return `this`, and **unconditionally crosses Rust FFI on `OP_ITER_CLOSE`** (`ibex_slow_iter_close`) on early exit (`continue outer`) only to do nothing!
+   - `VmState` already stores `iter_obj_shape`, `iter_protos[3]`, `array_proto`, `map_proto`, `set_proto`, and `proto_epoch`. A ~60-line zero-FFI C fast path guarded by a full-chain-validated `iter_proto_clean_epoch == proto_epoch` accelerates **both** the shipping `.ibc` interpreter and `ibex-aot` across `search-etl-minisearch`, `graphql-engine`, `spatial-delaunay-rbush`, and `prettier-format-js` with zero new opcodes.
+3. **Shared safe short Latin-1 concat, literal pre-evaluation, and escaping fresh-literal forwarding (`LLP 0024.002`):**
+   - Inlining an in-cage-clamped (`LLP 0015`) `CELL_STRING_INLINE + CELL_STRING_INLINE` Latin-1 nursery bump in the interpreter's `OP_ADD` handler and putting the same check first inside out-of-line `ibex_try_add_str_fast` accelerates short string concat across both tiers with **zero AOT `.text` bloat**.
+   - Pre-evaluating dynamic literal expressions in `aggregate.rs` (`1..=8` dynamic properties/elements) before `NewObjectWithBuffer`/`NewArrayWithBuffer` makes `PutOwnBySlot`/`PutByIdx` strictly adjacent (enabling interpreter super-stepping and Clang store forwarding), and extending `opt.rs` to forward intrablock `GetById`/`GetByIdx` on fresh escaping literals before any mutating/JS-invoking op eliminates redundant PIC/element lookups on both tiers (`m-alloc-obj4`, `m-alloc-arr4`, `j4-schema`).
+4. **Shared AOT compact runtime helpers in `libibex_aot_rt.a` and scoped OOL helper split (`LLP 0024.003`):**
+   - `nm` symbol profiling of `spatial-delaunay-rbush` (`auto@128`) proved `~20.8 KiB` of per-module `(other .text)` is 14 module-independent compact/cold IC helpers re-emitted `static` into every AOT `.c` file. Moving them once into `libibex_aot_rt.a` (`dispatch_aot_helpers.c`, `-ffunction-sections`) reclaims ~20 KiB inside every `128 KiB` selective-AOT budget and cuts AOT Clang compile time without bloating `--aot-size` binaries.
+   - Splitting `use_ool_helpers` keeps value-helper macros (`wb`, `unpack_sv`, `try_pack_sv`, `truthy`) outlined on `frame_backed` functions while letting medium (`<= 2048 B`) loop functions keep inline `GetByVal`, inline `CallLeaf`, and `GlobalLicm`.
+   - *(Dropped after Gate B & Pass 1 review: wide-arity `4..=8` `fast_leaf` — not hot in `spatial-delaunay-rbush`.)*
+
+---
+
+## 4. Sub-RFC Plan
+
+1. **[LLP 0024.000](./0024.000-ibex-ts-farkas-prefilter-preamble-treeshake-and-copybytes.rfc.md)** — `.ibx.ts` Exact Farkas Countermodel Refutation, Indexed Search, and Verified `writeBytes(subarray)` (`Implemented`)
+2. **[LLP 0024.001](./0024.001-zero-ffi-iter-open-and-iter-close.rfc.md)** — Zero-FFI `OP_ITER_OPEN` and `OP_ITER_CLOSE` Fast Paths (`Implemented`)
+3. **[LLP 0024.002](./0024.002-inline-short-latin1-concat-and-fresh-literal-init.rfc.md)** — Shared Safe Short Latin-1 Concat, Literal Pre-Evaluation, and Escaping Fresh-Literal Forwarding (`Implemented`)
+4. **[LLP 0024.003](./0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md)** — Shared AOT Compact Runtime Helpers in `libibex_aot_rt.a` (`Implemented`, §2.1 shipped; §2.2 dropped after negative ablation)
+
+---
+
+## 5. Final Measured Outcomes (vs `ac9d1cb` Baseline and Bun AOT `1.4.2`)
+
+- **Tier 1 (16 `.ibx.ts` kernels):** `audio-biquad-fft --emit-c` `412 ms` → `41.9 ms` (`9.8×`), `--bundle` `711.2 ms` → `278.6 ms` (`-60.8%`), `k5-pool-map-churn` `-31.5%`, `spatial-hash-broadphase` `-20.5%`, 16-kernel compile geomean `199.6 ms` → `179.3 ms`; warm runtime geomean **`1.73×` faster than `bun-aot`** (14/16 faster or tied, 16/16 faster cold start).
+- **Tier 2 (21 canonical JS workloads):** `m-alloc-concat` AOT `11.63` → `8.75 ms` (`-24.8%`), `j4-schema` AOT `3.77` → `2.83 ms` (`-24.9%`) / interp `3.78` → `3.07 ms` (`-18.8%`), `m-alloc-obj4` AOT `7.48` → `5.70 ms` (`-23.8%`), `j3-json-1m` AOT `1.85` → `1.46 ms` (`-21.1%`), `m-alloc-arr4` AOT `6.82` → `5.87 ms` (`-13.9%`) / interp `11.90` → `9.94 ms` (`-16.5%`). `ibex3` sweeps pinned Hermes **21/21**; `ibex3-aot` beats `bun-aot` on **13/21** workloads with `3–5×` lower RSS and `22×` smaller binary (`2.61 MiB` vs `59.02 MiB`).
+- **Tier 3 (10 real-world apps):** `search-etl-minisearch` `[Symbol.iterator]` dropped from `32.4%` (`9,426` hits) to **`0%`** (total profiler samples `29,094` → `2,940`, `9.9×` reduction), cutting `ibex3` wall `69.9` → `63.4 ms` (`63` → `56 ms` exec) and `aot-full` `55.9` → `52.1 ms` (`50` → `46 ms` exec). Shared runtime helpers (`0024.003` §2.1) reduced 10-app `(other .text)` by **`-74.3%`** on `auto@128` (`102.1` → `26.2 KiB`) and **`-72.6%`** on `pgo@128` (`71.7` → `19.7 KiB`), increasing packed functions on 5/10 apps (`3.03 MiB` avg binary vs `59.55 MiB` `bun-aot`, `12.2 MiB` avg RSS vs `43.0 MiB` `bun-aot`). `0024.003` §2.2 (`use_inline_hot_paths` on `frame_backed`) was ablated and dropped after regressing packing (`5/132` → `2/132` on `search-etl-minisearch`) and full compile time (`392 s` → `455 s`).

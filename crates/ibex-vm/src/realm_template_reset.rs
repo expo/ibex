@@ -682,6 +682,7 @@ impl Vm {
         self.state.set_proto_shape = 0;
         self.state.map_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
+        self.state.iter_proto_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
         self.state.args_shapes = [0; 9];
         self.state.str_append_ext_id = u32::MAX;

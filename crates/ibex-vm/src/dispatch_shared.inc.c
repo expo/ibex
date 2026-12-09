@@ -297,7 +297,19 @@ L_new_object_buf_body: {
     uint64_t obj_v;
     if (__builtin_expect(inline_new_object_buf_fast(vm, cage, tid, &obj_v), 1)) {
         regs[dst] = obj_v;
-        NEXT_AT(ip + OP_LENGTHS[*ip]);
+        const uint8_t *nip = ip + OP_LENGTHS[*ip];
+        /* Adjacent fresh-nursery `PutOwnBySlot` super-step (`LLP 0024.002` §2.2): fresh nursery
+         * object cannot be frozen or old-gen (`try_pack_sv_fast` never triggers GC).
+         * @ref LLP 0024.002#22-compiler-pre-evaluation-of-dynamic-literal-values-cratesibex-compilesrcaggregaters--interpreter-adjacent-super-step-dispatch_objincc — adjacent PutOwnBySlot super-step */
+        uint8_t *op_p = cage + (uint32_t)obj_v;
+        uint16_t icap = vm->obj_tmpls[tid].inline_cap;
+        while (*nip == OP_PUT_OWN_BY_SLOT && nip[1] == dst && nip[3] != dst && nip[2] < icap) {
+            uint32_t sv;
+            if (__builtin_expect(!try_pack_sv_fast(vm, cage, regs[nip[3]], &sv), 0)) break;
+            memcpy(op_p + 16 + (size_t)nip[2] * 4u, &sv, 4);
+            nip += OP_LEN_PUT_OWN_BY_SLOT;
+        }
+        NEXT_AT(nip);
     }
     PREP_SLOW();
     uint64_t r = ibex_slow_new_object_buf(vm, tid);

@@ -9,7 +9,11 @@ use crate::ir::{Instruction, Ir, Label, operands};
 use crate::pool::{FxHashMap, FxHashSet};
 use crate::scope::Analysis;
 
-fn encode_literal_const(dst: u8, lit: LiteralConst, module: &mut ModuleBuilder) -> Option<Vec<u8>> {
+pub(crate) fn encode_literal_const(
+    dst: u8,
+    lit: LiteralConst,
+    module: &mut ModuleBuilder,
+) -> Option<Vec<u8>> {
     match lit {
         LiteralConst::Undefined => Some(vec![Opcode::LoadUndef as u8, dst]),
         LiteralConst::Null => Some(vec![Opcode::LoadNull as u8, dst]),

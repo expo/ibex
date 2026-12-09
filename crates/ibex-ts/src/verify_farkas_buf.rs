@@ -2,6 +2,8 @@
 //!
 //! Covers dynamic `writeBytes`/`writeJsonStr` capacity bounds and self-updating cursor transfers.
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::ir::*;
 use crate::verify_dbm::Dbm;
 use crate::verify_farkas::{FarkasCert, LinFactStore, LinIneq, eval_lin_form, prove_farkas};
@@ -30,13 +32,6 @@ pub(crate) fn prove_farkas_buf_scaled(
         _ => return None,
     };
     let &len_v = vmap.len_var.get(&bref)?;
-    let src_bref = match src.kind {
-        ExprKind::Local(l) => BufRef::Local(l),
-        ExprKind::Global(g) => BufRef::Global(g),
-        _ => return None,
-    };
-    let &src_len_v = vmap.len_var.get(&src_bref)?;
-
     let form = eval_lin_form(offset, store, dbm, vmap)?;
     // Lower bound: `offset >= 0`.
     let lo_ok = eval_interval(offset, dbm, vmap).is_some_and(|(lo, _)| lo >= 0)
@@ -50,6 +45,62 @@ pub(crate) fn prove_farkas_buf_scaled(
     if !lo_ok {
         return None;
     }
+
+    // Inline proved `subarray` / `strSlice` source (`0 <= start <= end <= base.length` already
+    // discharged by `check_expr`, so `src.length == end - start >= 0` exact).
+    // @ref LLP 0024.000#22-tier-1-farkas-support-for-inline-writebytesbuf-off-srcsubarraystart-end-cratesibex-tssrcverify_farkas_bufrs — inline subarray writeBytes proof
+    if let ExprKind::Subarray {
+        start,
+        end,
+        unchecked: true,
+        ..
+    }
+    | ExprKind::StrSlice {
+        start,
+        end,
+        unchecked: true,
+        ..
+    } = &src.kind
+    {
+        let sf = eval_lin_form(start, store, dbm, vmap)?;
+        let ef = eval_lin_form(end, store, dbm, vmap)?;
+        let len_form = ef.checked_add(&sf, -1)?;
+        let scaled_len = len_form.checked_scale(scale)?;
+        let total = form.checked_add(&scaled_len, 1)?;
+        let c_total = total.constant.checked_add(extra)?;
+        // Fast DBM path when `offset + scale * (end - start)` simplifies to `c` or `v + c`.
+        if total.coeffs.is_empty() {
+            if let Some(bl_lo) = dbm.bounds(len_v).0
+                && c_total <= bl_lo
+            {
+                return Some((format!("fmt-slice-const:{c_total}<={bl_lo}"), None));
+            }
+        } else if total.coeffs.len() == 1
+            && let Some((&v, &cv)) = total.coeffs.iter().next()
+            && cv == 1
+            && let Some(d) = dbm.diff_upper(v, len_v)
+            && d.checked_add(c_total).is_some_and(|s| s <= 0)
+        {
+            return Some((
+                format!("fmt-slice-dbm:{}+{}<={}", vmap.names[v], c_total, vmap.names[len_v]),
+                None,
+            ));
+        }
+        let mut u_coeffs = total.coeffs;
+        let e_len = u_coeffs.entry(len_v).or_insert(0);
+        *e_len = e_len.checked_sub(1)?;
+        let hi_goal = LinIneq::from_terms(u_coeffs, c_total.checked_neg()?);
+        let cert = prove_farkas(store, dbm, &hi_goal)?;
+        let desc = cert.format_human(&vmap.names);
+        return Some((desc, Some(cert)));
+    }
+
+    let src_bref = match src.kind {
+        ExprKind::Local(l) => BufRef::Local(l),
+        ExprKind::Global(g) => BufRef::Global(g),
+        _ => return None,
+    };
+    let &src_len_v = vmap.len_var.get(&src_bref)?;
 
     let c_total = form.constant.checked_add(extra)?;
     // Fast DBM path for constant offset `c`.
@@ -489,4 +540,295 @@ pub(crate) fn apply_buf_format_assign(
     if let Some(blv) = buf_len_v {
         state.add_diff(dv, blv, 0);
     }
+}
+
+/// Evaluate `sum(c_i * x[v_i])` with checked `i128` arithmetic (returns `None` on OOB or overflow).
+fn eval_lin_at(ineq: &LinIneq, x: &[i128]) -> Option<i128> {
+    let mut acc: i128 = 0;
+    for (&v, &c) in &ineq.coeffs {
+        let xv = *x.get(v)?;
+        acc = acc.checked_add(c.checked_mul(xv)?)?;
+    }
+    Some(acc)
+}
+
+/// Build DBM-consistent primal candidate assignments (`x[0] = 0`) designed to satisfy every closed
+/// DBM constraint while pushing `goal` positive (`lo`, `hi`, and goal-var extreme potentials).
+/// @ref LLP 0024.000#21-exact-farkas-countermodel-refutation--indexed-pass-2--pass-3-cratesibex-tssrcverify_farkasrs — primal Farkas countermodel witnesses
+fn build_farkas_candidates(dbm: &Dbm, goal: &LinIneq) -> Vec<Vec<i128>> {
+    let n = dbm.len();
+    if n == 0 || dbm.is_bottom() {
+        return Vec::new();
+    }
+    let mut cands: Vec<Vec<i128>> = Vec::with_capacity(2 + goal.coeffs.len() * 2);
+
+    // Witness 1: all DBM lower bounds (`lo(v)`, 0 if unbounded).
+    let mut x_lo = vec![0i128; n];
+    for (v, slot) in x_lo.iter_mut().enumerate().skip(1) {
+        *slot = dbm.bounds(v).0.unwrap_or(0);
+    }
+    cands.push(x_lo);
+
+    // Witness 2: all DBM upper bounds (`hi(v)`, 0 if unbounded).
+    let mut x_hi = vec![0i128; n];
+    for (v, slot) in x_hi.iter_mut().enumerate().skip(1) {
+        *slot = dbm.bounds(v).1.unwrap_or(0);
+    }
+    cands.push(x_hi);
+
+    // Witnesses 3–5: pin each goal variable to its goal-maximizing extreme while keeping all
+    // other variables DBM-consistent via triangle-inequality potentials.
+    for (&u, &c) in &goal.coeffs {
+        if u == 0 || u >= n {
+            continue;
+        }
+        if c < 0 {
+            let xu = dbm.bounds(u).0.unwrap_or(0);
+            let mut x_max = vec![0i128; n];
+            let mut x_min = vec![0i128; n];
+            for v in 1..n {
+                if v == u {
+                    x_max[v] = xu;
+                    x_min[v] = xu;
+                    continue;
+                }
+                let (lo, hi) = dbm.bounds(v);
+                x_max[v] = match (hi, dbm.diff_upper(v, u)) {
+                    (Some(h), Some(dvu)) => h.min(xu.saturating_add(dvu)),
+                    (Some(h), None) => h,
+                    (None, Some(dvu)) => xu.saturating_add(dvu),
+                    (None, None) => 0,
+                };
+                x_min[v] = match (lo, dbm.diff_upper(u, v)) {
+                    (Some(l), Some(duv)) => l.max(xu.saturating_sub(duv)),
+                    (Some(l), None) => l,
+                    (None, Some(duv)) => xu.saturating_sub(duv),
+                    (None, None) => 0,
+                };
+            }
+            cands.push(x_max);
+            cands.push(x_min);
+        } else if c > 0 {
+            let xu = dbm.bounds(u).1.unwrap_or(0);
+            let mut x_min = vec![0i128; n];
+            for (v, slot) in x_min.iter_mut().enumerate().take(n).skip(1) {
+                if v == u {
+                    *slot = xu;
+                    continue;
+                }
+                let lo = dbm.bounds(v).0;
+                *slot = match (lo, dbm.diff_upper(u, v)) {
+                    (Some(l), Some(duv)) => l.max(xu.saturating_sub(duv)),
+                    (Some(l), None) => l,
+                    (None, Some(duv)) => xu.saturating_sub(duv),
+                    (None, None) => 0,
+                };
+            }
+            cands.push(x_min);
+        }
+    }
+    cands
+}
+
+/// Exact Farkas refutation over the FULL `(store, dbm)` system: returns `true` only when a
+/// concrete assignment `x` satisfies EVERY fact in `store.facts` AND EVERY finite DBM edge in
+/// `dbm` while strictly violating `goal` (`goal(x) > goal.rhs`). By Farkas's Lemma, no
+/// non-negative linear combination of `store ∪ dbm` can imply `goal` (zero false negatives).
+/// @ref LLP 0024.000#21-exact-farkas-countermodel-refutation--indexed-pass-2--pass-3-cratesibex-tssrcverify_farkasrs — global primal countermodel check
+pub(crate) fn has_global_farkas_countermodel(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    goal: &LinIneq,
+) -> bool {
+    let n = dbm.len();
+    if n == 0 || dbm.is_bottom() {
+        return false;
+    }
+    for x in build_farkas_candidates(dbm, goal) {
+        if !eval_lin_at(goal, &x).is_some_and(|v| v > goal.rhs) {
+            continue;
+        }
+        if !store
+            .facts
+            .iter()
+            .all(|f| eval_lin_at(f, &x).is_some_and(|v| v <= f.rhs))
+        {
+            continue;
+        }
+        let mut dbm_ok = true;
+        'edges: for a in 0..n {
+            for b in 0..n {
+                if let Some(c) = dbm.get(a, b)
+                    && !x[a].checked_sub(x[b]).is_some_and(|d| d <= c)
+                {
+                    dbm_ok = false;
+                    break 'edges;
+                }
+            }
+        }
+        if dbm_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact Farkas refutation over a specific sliced hypothesis list `hyps`: returns `true` only
+/// when a concrete assignment `x` satisfies every `h` in `hyps` while strictly violating `goal`.
+/// @ref LLP 0024.000#21-exact-farkas-countermodel-refutation--indexed-pass-2--pass-3-cratesibex-tssrcverify_farkasrs — slice primal countermodel check
+pub(crate) fn has_farkas_countermodel(hyps: &[LinIneq], dbm: &Dbm, goal: &LinIneq) -> bool {
+    if dbm.is_empty() || dbm.is_bottom() {
+        return false;
+    }
+    for x in build_farkas_candidates(dbm, goal) {
+        if !eval_lin_at(goal, &x).is_some_and(|v| v > goal.rhs) {
+            continue;
+        }
+        if hyps
+            .iter()
+            .all(|h| eval_lin_at(h, &x).is_some_and(|v| v <= h.rhs))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Coefficient-indexed Pass 2 (`1*H_i + 1*H_j`, `i != j`) in `O(m)`. Retains the 2 lowest-RHS
+/// distinct indices per coefficient vector so duplicate-row pairs (`x+y<=5` + `x+y<=6` ->
+/// `2x+2y<=11`) preserve the exact Pass 2 proof set bit-for-bit.
+/// @ref LLP 0024.000#21-exact-farkas-countermodel-refutation--indexed-pass-2--pass-3-cratesibex-tssrcverify_farkasrs — indexed Pass 2 lookup
+pub(crate) fn search_pass2_indexed(
+    hyps: &[LinIneq],
+    goal: &LinIneq,
+    try_cert: &impl Fn(Vec<(usize, u64)>) -> Option<FarkasCert>,
+) -> Option<FarkasCert> {
+    let mut by_coeffs: HashMap<&BTreeMap<usize, i128>, [Option<usize>; 2]> =
+        HashMap::with_capacity(hyps.len());
+    for (idx, h) in hyps.iter().enumerate() {
+        let slot = by_coeffs.entry(&h.coeffs).or_insert([None, None]);
+        match *slot {
+            [None, _] => slot[0] = Some(idx),
+            [Some(i0), None] => {
+                if h.rhs < hyps[i0].rhs {
+                    *slot = [Some(idx), Some(i0)];
+                } else {
+                    slot[1] = Some(idx);
+                }
+            }
+            [Some(i0), Some(i1)] => {
+                if h.rhs < hyps[i0].rhs {
+                    *slot = [Some(idx), Some(i0)];
+                } else if h.rhs < hyps[i1].rhs {
+                    slot[1] = Some(idx);
+                }
+            }
+        }
+    }
+    let mut need: BTreeMap<usize, i128> = BTreeMap::new();
+    for (i, hi) in hyps.iter().enumerate() {
+        need.clone_from(&goal.coeffs);
+        let mut ok = true;
+        for (&v, &c) in &hi.coeffs {
+            let e = need.entry(v).or_insert(0);
+            match e.checked_sub(c) {
+                Some(0) => {
+                    need.remove(&v);
+                }
+                Some(nv) => *e = nv,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if let Some(cands) = by_coeffs.get(&need) {
+            for j in cands.iter().flatten().copied() {
+                if j != i
+                    && hi.rhs.checked_add(hyps[j].rhs).is_some_and(|s| s <= goal.rhs)
+                    && let Some(cert) = try_cert(vec![(i, 1), (j, 1)])
+                {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Coefficient-indexed Pass 3 (`1*H_i + 1*H_j + 1*H_k`, pairwise distinct in `small`) in
+/// `O(small^2)`. Retains the 3 lowest-RHS distinct indices in `small` per coefficient vector.
+/// @ref LLP 0024.000#21-exact-farkas-countermodel-refutation--indexed-pass-2--pass-3-cratesibex-tssrcverify_farkasrs — indexed Pass 3 lookup
+pub(crate) fn search_pass3_indexed(
+    hyps: &[LinIneq],
+    small: &[usize],
+    goal: &LinIneq,
+    try_cert: &impl Fn(Vec<(usize, u64)>) -> Option<FarkasCert>,
+) -> Option<FarkasCert> {
+    let mut by_coeffs: HashMap<&BTreeMap<usize, i128>, [Option<usize>; 3]> =
+        HashMap::with_capacity(small.len());
+    for &idx in small {
+        let slot = by_coeffs.entry(&hyps[idx].coeffs).or_insert([None; 3]);
+        let mut cur = Some(idx);
+        for s in slot.iter_mut() {
+            match (cur, *s) {
+                (Some(c), None) => {
+                    *s = Some(c);
+                    break;
+                }
+                (Some(c), Some(old)) if hyps[c].rhs < hyps[old].rhs => {
+                    *s = Some(c);
+                    cur = Some(old);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut need: BTreeMap<usize, i128> = BTreeMap::new();
+    for a in 0..small.len() {
+        let i = small[a];
+        for &j in small.iter().skip(a + 1) {
+            let Some(rhs_ij) = hyps[i].rhs.checked_add(hyps[j].rhs) else {
+                continue;
+            };
+            need.clone_from(&goal.coeffs);
+            let mut ok = true;
+            for h in [&hyps[i], &hyps[j]] {
+                for (&v, &c) in &h.coeffs {
+                    let e = need.entry(v).or_insert(0);
+                    match e.checked_sub(c) {
+                        Some(0) => {
+                            need.remove(&v);
+                        }
+                        Some(nv) => *e = nv,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some(cands) = by_coeffs.get(&need) {
+                for k in cands.iter().flatten().copied() {
+                    if k != i
+                        && k != j
+                        && rhs_ij.checked_add(hyps[k].rhs).is_some_and(|s| s <= goal.rhs)
+                        && let Some(cert) = try_cert(vec![(i, 1), (j, 1), (k, 1)])
+                    {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+    }
+    None
 }

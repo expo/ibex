@@ -53,6 +53,42 @@ pub(crate) fn plan_ta_opt(fa: &FuncAnalysis) -> TaOptPlan {
         return plan;
     }
     let nregs = fa.meta.num_regs;
+    // Skip registers whose every definition in the function is provably non-TypedArray
+    // (plain array/object literals, primitives, closures) so loops over plain `CELL_ARRAY`s
+    // keep the inline array fast path instead of dead TypedArray hoisting + OOL fallback.
+    let mut may_be_ta = crate::analyze::RegSet::EMPTY;
+    for r in 0..fa.meta.num_params.min(nregs).min(256) {
+        may_be_ta.insert(r as u8);
+    }
+    for inst in &fa.insts {
+        let (_, defs) = op_use_def(inst.op, nregs);
+        if defs.is_empty() {
+            continue;
+        }
+        let definitely_non_ta = matches!(
+            inst.op,
+            DecodedOp::LoadUndef(_)
+                | DecodedOp::LoadNull(_)
+                | DecodedOp::LoadTrue(_)
+                | DecodedOp::LoadFalse(_)
+                | DecodedOp::LoadZero(_)
+                | DecodedOp::LoadI8 { .. }
+                | DecodedOp::LoadI32 { .. }
+                | DecodedOp::LoadConstF64 { .. }
+                | DecodedOp::LoadStr { .. }
+                | DecodedOp::LoadGlobal(_)
+                | DecodedOp::NewObject { .. }
+                | DecodedOp::NewObjectWithBuffer { .. }
+                | DecodedOp::NewObjectWithProto { .. }
+                | DecodedOp::NewArray { .. }
+                | DecodedOp::NewArrayWithBuffer { .. }
+                | DecodedOp::NewRestArray { .. }
+                | DecodedOp::NewClosure { .. }
+        );
+        if !definitely_non_ta {
+            may_be_ta = may_be_ta.union(defs);
+        }
+    }
     let mut claimed = BTreeSet::new();
 
     for (back_idx, inst) in fa.insts.iter().enumerate() {
@@ -118,7 +154,7 @@ pub(crate) fn plan_ta_opt(fa: &FuncAnalysis) -> TaOptPlan {
                 DecodedOp::PutByVal { obj, .. } => (obj, true),
                 _ => continue,
             };
-            if loop_defs.contains(obj) {
+            if loop_defs.contains(obj) || !may_be_ta.contains(obj) {
                 continue;
             }
             if let Some(pos) = slots.iter().position(|s| s.obj_reg == obj) {

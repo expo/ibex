@@ -218,11 +218,17 @@ fn property_cse_respects_observable_getters_and_valueof_mutations() {
         "function f(){const o={x:2,y:3,z:4};return o.x*o.y+o.y*o.z+o.z*o.x;}",
     );
     assert_eq!(count(&code(&bytes4, "f"), Opcode::GetById), 0);
-    // Multi-block unescaped plain data object cannot be scalar-replaced intrablock, so CSE reduces 6 reads to 3.
+    // Extended-basic-block unescaped plain data object across pure `if (c)` fallthrough
+    // forwards all 6 GetById reads to constants (`LLP 0024.002` §2.3).
     let bytes5 = compile(
         "function f(c){const o={x:2,y:3,z:4};if(c){return o.x*o.y+o.y*o.z+o.z*o.x;}return 0;}",
     );
-    assert_eq!(count(&code(&bytes5, "f"), Opcode::GetById), 3);
+    assert_eq!(count(&code(&bytes5, "f"), Opcode::GetById), 0);
+    // Across a CFG merge label, extended-basic-block forwarding stops, so property_cse reduces 6 reads to 3.
+    let bytes6 = compile(
+        "function f(c){const o={x:2,y:3,z:4};if(c){void 0;}return o.x*o.y+o.y*o.z+o.z*o.x;}",
+    );
+    assert_eq!(count(&code(&bytes6, "f"), Opcode::GetById), 3);
 }
 
 #[test]

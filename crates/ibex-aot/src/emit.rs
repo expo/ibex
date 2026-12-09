@@ -1156,9 +1156,10 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::IterOpen { dst, src } => {
-            let _ = write!(out, "    {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _it = ibex_slow_iter_open(vm, r{src});"), &format!("r{dst} = _it;"));
-            let _ = writeln!(out, " }}");
+            // @ref LLP 0024.001#24-wiring--deterministic-fuel-parity — zero-FFI AOT OP_ITER_OPEN
+            let _ = write!(out, "    {{ uint64_t _it; if (__builtin_expect(!ibex_try_iter_open_fast(vm, cage, r{src}, &_it), 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_it = ibex_slow_iter_open(vm, r{src});"), "");
+            let _ = writeln!(out, " }} r{dst} = _it; }}");
         }
         DecodedOp::IterNext { dst, iter, next, target } => {
             let _ = writeln!(out, "    {{ uint64_t _iv = ETAG_UNDEFINED; uint32_t _id;");
@@ -1173,7 +1174,8 @@ fn emit_inst(
             let _ = writeln!(out, " goto L_pc_{target}; }} }}");
         }
         DecodedOp::IterClose { iter, flags } => {
-            let _ = write!(out, "    {{ ");
+            // @ref LLP 0024.001#24-wiring--deterministic-fuel-parity — zero-FFI AOT OP_ITER_CLOSE
+            let _ = write!(out, "    if (__builtin_expect(!ibex_try_iter_close_fast(vm, cage, r{iter}), 0)) {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_iter_close(vm, r{iter}, {flags}u);"), "");
             let _ = writeln!(out, " }}");
         }

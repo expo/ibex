@@ -866,6 +866,123 @@ int ibex_try_iter_next_raw(
     return 0;
 }
 
+/*
+ * Zero-FFI C fast path for `OP_ITER_OPEN` (`LLP 0024.001` §2.2).
+ * Case A: built-in Array/Map/Set iterator pass-through (`[Symbol.iterator]() { return this; }`).
+ * Case B: direct Array/Map/Set iterator allocation (zero own props, unmodified prototype).
+ * @ref LLP 0024.001#22-zero-ffi-ibex_try_iter_open_fast-dispatch_fast_w21c — zero-FFI OP_ITER_OPEN
+ */
+int ibex_try_iter_open_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t src,
+    uint64_t *out_iter
+) {
+    if (__builtin_expect(vm->iter_proto_clean_epoch != vm->proto_epoch
+        || vm->proto_epoch == 0u
+        || vm->iter_obj_shape == 0u
+        || (src & PTAG_MASK) != PTAG_OBJECT, 0)) {
+        return 0;
+    }
+    const uint8_t *obj = cage + (uint32_t)src;
+    uint64_t hdr;
+    memcpy(&hdr, obj, 8);
+    uint32_t kind = (uint32_t)hdr & 0xffu;
+    if (__builtin_expect(kind == CELL_OBJECT && (uint32_t)(hdr >> 32) == vm->iter_obj_shape, 1)) {
+        /* Case A: built-in iterator pass-through (ObjectCell.proto at +12). */
+        uint32_t proto;
+        memcpy(&proto, obj + 12, 4);
+        if (__builtin_expect(proto != 0u
+            && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
+            *out_iter = src;
+            return 1;
+        }
+        return 0;
+    }
+    /* Case B: direct Array / Map / Set (`ArrayCell` & `CollectionCell`: proto at +8, props at +16). */
+    if (__builtin_expect(vm->gc_stress != 0u
+        || vm->nursery_ptr > vm->nursery_end
+        || vm->nursery_end - vm->nursery_ptr < 32u, 0)) {
+        return 0;
+    }
+    uint32_t ikind = 255u, iproto = 0u, ep = 0u;
+    if (kind == CELL_MAP) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto == vm->map_proto && vm->iter_protos[1] != 0u) {
+            ikind = 6u;
+            iproto = vm->iter_protos[1];
+            memcpy(&ep, obj + 20, 4);
+            ep &= 0x0fffffffu;
+        }
+    } else if (kind == CELL_SET) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto == vm->set_proto && vm->iter_protos[2] != 0u) {
+            ikind = 7u;
+            iproto = vm->iter_protos[2];
+            memcpy(&ep, obj + 20, 4);
+            ep &= 0x0fffffffu;
+        }
+    } else if (kind == CELL_ARRAY) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto == vm->array_proto && vm->iter_protos[0] != 0u) {
+            ikind = 0u;
+            iproto = vm->iter_protos[0];
+        }
+    }
+    if (ikind == 255u) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 32u;
+    uint8_t *io = cage + off;
+    uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
+    uint64_t w1 = ((uint64_t)iproto) << 32;
+    uint32_t s0 = (uint32_t)src, s1 = STAG_SMI, s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
+    uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
+    uint64_t w3 = (uint64_t)s2 | ((uint64_t)s3 << 32);
+    memcpy(io, &w0, 8);
+    memcpy(io + 8, &w1, 8);
+    memcpy(io + 16, &w2, 8);
+    memcpy(io + 24, &w3, 8);
+    *out_iter = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
+/*
+ * Zero-FFI C fast path for `OP_ITER_CLOSE` (`LLP 0024.001` §2.3).
+ * Built-in iterators have no own `return` and `iter_proto_clean_epoch` guarantees no `return` on chain.
+ * @ref LLP 0024.001#23-zero-ffi-ibex_try_iter_close_fast-dispatch_fast_w21c — zero-FFI OP_ITER_CLOSE
+ */
+int ibex_try_iter_close_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t iter
+) {
+    if (__builtin_expect(vm->iter_proto_clean_epoch != vm->proto_epoch
+        || vm->proto_epoch == 0u
+        || vm->iter_obj_shape == 0u
+        || (iter & PTAG_MASK) != PTAG_OBJECT, 0)) {
+        return 0;
+    }
+    const uint8_t *obj = cage + (uint32_t)iter;
+    uint64_t hdr;
+    memcpy(&hdr, obj, 8);
+    if (__builtin_expect(((uint32_t)hdr & 0xffu) == CELL_OBJECT
+        && (uint32_t)(hdr >> 32) == vm->iter_obj_shape, 1)) {
+        uint32_t proto;
+        memcpy(&proto, obj + 12, 4);
+        if (__builtin_expect(proto != 0u
+            && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Shape-keyed zero-FFI C instanceof fast path (LLP 0023). */
 int ibex_rt_instanceof_fast(
     const VmState *vm,

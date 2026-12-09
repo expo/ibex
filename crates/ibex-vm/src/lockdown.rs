@@ -406,6 +406,7 @@ impl Vm {
         self.state.map_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
+        self.state.iter_proto_clean_epoch = 0;
     }
 
     /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,

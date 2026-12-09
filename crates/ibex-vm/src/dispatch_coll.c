@@ -565,6 +565,7 @@ int ibex_try_add_str_fast(
     uint64_t b,
     uint64_t *out_val
 ) {
+    if (__builtin_expect(inline_latin1_concat_le64(vm, cage, a, b, out_val), 1)) return 1;
     if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
     int a_str = ((a & PTAG_MASK) == PTAG_STRING);
     int b_str = ((b & PTAG_MASK) == PTAG_STRING);

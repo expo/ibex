@@ -257,7 +257,7 @@ pub struct InstanceOfEntry {
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 3;
+pub const IBEX_AOT_ABI_VERSION: u32 = 4;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -693,6 +693,10 @@ pub struct VmState {
     /// Cached `Map.prototype` shape ID + inline slot for live `Map.prototype.set` check (`LLP 0007.027`).
     pub map_proto_shape: u32,
     pub map_set_slot: u32,
+    /// Cached `proto_epoch` where built-in iterator chains (`iter_protos[0..3] -> %IteratorPrototype% -> Object.prototype -> null`)
+    /// and `Array`/`Map`/`Set.prototype[Symbol.iterator]` are unmodified (`LLP 0024.001`).
+    /// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — zero-FFI iter open/close guard
+    pub iter_proto_clean_epoch: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

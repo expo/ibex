@@ -673,3 +673,103 @@ fn pillar4_ts_strip_and_dts_cover_all_embedded_std_modules() {
     assert!(tmp.join("@ibex/std/result.mjs").exists());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// =========================================================================
+// LLP 0024.000: Exact Farkas Countermodel, Indexed Pass 2/3 & Inline writeBytes(subarray)
+// =========================================================================
+
+#[test]
+fn llp0024_000_farkas_completeness_countermodel_and_inline_write_bytes_subarray() {
+    use crate::verify_dbm::Dbm;
+    use crate::verify_farkas::{LinFactStore, LinIneq, prove_farkas};
+    use crate::verify_farkas_buf::has_global_farkas_countermodel;
+    use crate::{CEmitOptions, check_and_certify};
+
+    // 1. Astra/Opus/Grok Pass 2 regression: duplicate-row pair (`x + y <= 5` & `x + y <= 6` ->
+    //    `2x + 2y <= 11`) MUST still be proved by indexed Pass 2 (no dedup loss!).
+    let mut store_dup = LinFactStore::default();
+    store_dup.add_fact(LinIneq::from_terms([(1, 1), (2, 1)], 5));
+    store_dup.add_fact(LinIneq::from_terms([(1, 1), (2, 1)], 6));
+    let dbm_top = Dbm::top(3);
+    let goal_dup = LinIneq::from_terms([(1, 2), (2, 2)], 11);
+    assert!(
+        !has_global_farkas_countermodel(&store_dup, &dbm_top, &goal_dup),
+        "provable duplicate-row goal must NOT be refuted by countermodel check"
+    );
+    assert!(
+        prove_farkas(&store_dup, &dbm_top, &goal_dup).is_some(),
+        "indexed Pass 2 must prove 2x + 2y <= 11 from x + y <= 5 and x + y <= 6"
+    );
+
+    // 2. Fable/Opus/Grok Pass 1 counterexample: non-difference store fact `off + n <= 64` +
+    //    `buf.length >= 64` + `0 <= j < n` MUST still prove `buf[off + j]` bounds-eliminated!
+    let non_diff_src = r#"
+export function sumSlice(buf: BytesView, off: i32, n: i32): i32 {
+    requires(off >= 0 && n >= 0 && off + n <= 64 && buf.length >= 64);
+    let acc: i32 = 0;
+    for (let j: i32 = 0; j < n; j = (j + 1) | 0) {
+        acc = (acc + i32(buf[(off + j) | 0])) | 0;
+    }
+    return acc;
+}
+"#;
+    let checked = check_and_certify("llp0024_nondiff.ibx.ts", non_diff_src, false)
+        .expect("non-difference store fact kernel must check");
+    assert!(
+        checked.report.functions[0].bounds_eliminated,
+        "buf[off + j] must remain bounds-eliminated under non-difference store facts"
+    );
+
+    // 3. Unconstrained `twCos[k]` style goal MUST be refuted immediately by primal countermodel!
+    let mut dbm_uncon = Dbm::top(4); // 1=k, 2=n, 3=len
+    dbm_uncon.add_range(1, 0, i32::MAX as i128);
+    dbm_uncon.add_range(2, 0, i32::MAX as i128);
+    dbm_uncon.add_range(3, 0, i32::MAX as i128);
+    dbm_uncon.add_diff(1, 2, -1); // k < n
+    let store_empty = LinFactStore::default();
+    let goal_uncon = LinIneq::from_terms([(1, 1), (3, -1)], -1); // k - len <= -1
+    assert!(
+        has_global_farkas_countermodel(&store_empty, &dbm_uncon, &goal_uncon),
+        "unconstrained buffer length must be refuted immediately by primal countermodel"
+    );
+    assert!(prove_farkas(&store_empty, &dbm_uncon, &goal_uncon).is_none());
+
+    // 4. Inline `writeBytes(dst, dstOff, src.subarray(srcOff, (srcOff + 12) | 0))` MUST discharge
+    //    BOTH `subarray` and `writeBytes` to `unchecked` (zero bounds checks, `memmove` lowering),
+    //    AND self-overlapping copy (`dst === src`, forward & backward) must match `memmove` == JS!
+    let inline_wb_src = r#"
+export function copy12(
+    src: BytesView,
+    srcOff: i32,
+    dst: Uint8Array,
+    dstOff: i32,
+): i32 {
+    requires(srcOff >= 0 && srcOff + 12 <= src.length);
+    requires(dstOff >= 0 && dstOff + 12 <= dst.length);
+    return writeBytes(dst, dstOff, src.subarray(srcOff, (srcOff + 12) | 0));
+}
+export function overlapShift(buf: Uint8Array, dstOff: i32, srcOff: i32, len: i32): i32 {
+    requires(len >= 0 && srcOff >= 0 && srcOff + len <= buf.length);
+    requires(dstOff >= 0 && dstOff + len <= buf.length);
+    return writeBytes(buf, dstOff, buf.subarray(srcOff, (srcOff + len) | 0));
+}
+"#;
+    let wb_checked = check_and_certify("llp0024_wb.ibx.ts", inline_wb_src, false)
+        .expect("inline writeBytes(subarray) must check");
+    for f in &wb_checked.report.functions {
+        assert!(
+            f.bounds_eliminated,
+            "fn `{}` must have ALL bounds eliminated (subarray + writeBytes)",
+            f.name
+        );
+    }
+    let c_code = emit_c(&wb_checked.module, &CEmitOptions::default());
+    let body = c_code
+        .split_once("ibx_impl_nf_0_copy12")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&c_code);
+    assert!(
+        body.contains("ibx_write_bytes_unchecked") && !body.contains("ibx_write_bytes("),
+        "both functions must emit unchecked writeBytes (memmove), got:\n{body}"
+    );
+}
