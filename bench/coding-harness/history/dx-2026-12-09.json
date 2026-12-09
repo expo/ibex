@@ -1,0 +1,394 @@
+{
+  "timestamp": "2026-12-09T09:16:41.292Z",
+  "elapsedMs": 1134.4,
+  "soundnessGatePass": true,
+  "falseAccepts": [],
+  "validRejected": {
+    "summary": {
+      "total": 10,
+      "verifiedClean": 2,
+      "verifiedPct": 20,
+      "actionableOfRejected": "8/8",
+      "actionablePct": 100,
+      "fixApplied": 1,
+      "fixVerifiedClean": 1,
+      "fixVerifiedPct": 10,
+      "obligations": {
+        "proved": 58,
+        "residual": 29,
+        "refuted": 0,
+        "farkasDischargePct": 66.7
+      }
+    },
+    "items": [
+      {
+        "file": "dx-corpus/valid-rejected/01_myers_diff_nonlinear_trace.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 13,
+        "codes": [
+          "IBX2002",
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 37,
+        "residual": 11,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/02_sliding_window_two_pointer.ibx.ts",
+        "verifiedClean": true,
+        "diagCount": 0,
+        "codes": [],
+        "actionable": true,
+        "proved": 3,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/03_rle_decode_two_cursors.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 5,
+        "codes": [
+          "IBX2002",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 4,
+        "residual": 4,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/04_step2_utf16_scan.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 3,
+        "residual": 1,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/05_binary_search_mid_shift.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 5,
+        "codes": [
+          "IBX2002",
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 3,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/06_ring_buffer_modulo_idx.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 4,
+        "codes": [
+          "IBX1012"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": true,
+        "fixVerifiedClean": true
+      },
+      {
+        "file": "dx-corpus/valid-rejected/07_crc_table_lookup_mask.ibx.ts",
+        "verifiedClean": true,
+        "diagCount": 0,
+        "codes": [],
+        "actionable": true,
+        "proved": 1,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/08_utf8_lead_multibyte_skip.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 6,
+        "codes": [
+          "IBX2002",
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 4,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/09_two_pointer_partition.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 6,
+        "residual": 1,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/valid-rejected/10_kmp_prefix_table_build.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 9,
+        "codes": [
+          "IBX2002",
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 2,
+        "residual": 5,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      }
+    ]
+  },
+  "invalidMustReject": {
+    "summary": {
+      "total": 14,
+      "verifiedClean": 0,
+      "verifiedPct": 0,
+      "actionableOfRejected": "14/14",
+      "actionablePct": 100,
+      "fixApplied": 0,
+      "fixVerifiedClean": 0,
+      "fixVerifiedPct": 0,
+      "obligations": {
+        "proved": 10,
+        "residual": 5,
+        "refuted": 0,
+        "farkasDischargePct": 66.7
+      }
+    },
+    "items": [
+      {
+        "file": "dx-corpus/invalid-must-reject/01_read_write_only_out_meta.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX1044"
+        ],
+        "actionable": true,
+        "proved": 3,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/02_oob_off_by_one_le.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/03_missing_requires_len.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/04_missing_out_cap_requires.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/05_div_by_zero_unconstrained.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX1012"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/06_negative_index_unchecked.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX2002",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 1,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/07_infinite_while_no_progress.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX2007"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/08_wrong_decreases_increases.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX2007",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 2,
+        "residual": 1,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/09_write_to_readonly_in.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX1040"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/10_heap_alloc_in_no_alloc.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX2001",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/11_untyped_param_missing_type.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX1002"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/12_double_stride_oob_write.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 4,
+        "codes": [
+          "IBX2002",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 2,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/13_false_postcondition_ensures.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 2,
+        "codes": [
+          "IBX1009",
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 0,
+        "residual": 1,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      },
+      {
+        "file": "dx-corpus/invalid-must-reject/14_lookahead_plus_one_oob.ibx.ts",
+        "verifiedClean": false,
+        "diagCount": 1,
+        "codes": [
+          "IBX2013"
+        ],
+        "actionable": true,
+        "proved": 1,
+        "residual": 0,
+        "refuted": 0,
+        "fixApplied": false,
+        "fixVerifiedClean": false
+      }
+    ]
+  }
+}

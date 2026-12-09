@@ -1,0 +1,16 @@
+# Panel Review — LLP 0025 (Pass 1, Blind)
+
+- **Seat:** Seat 3 (wt 3) — Astra (`codex exec -s read-only -m gpt-6-astra -c model_reasoning_effort="max"`)
+- **Date:** 2026-12-08
+- **Target:** `llp/0025-coding-harness-benchmark.rfc.md`
+- **Verbatim output:**
+
+---
+
+1. **The shared-source rule does not establish the claimed fairness (§2).** There is a concrete asymmetry: raw `.ibx.ts` executes [`invariant` and `requires` checks](/Users/ccheever/projects/ibex3/crates/ibex-ts/src/prelude_js.rs:274), while Ibex’s [boundary-mode emission removes internal contracts](/Users/ccheever/projects/ibex3/crates/ibex-ts/src/emit_js_rt.rs:1303), including in the interpreter arm. Bun can therefore pay for proof instrumentation absent from Ibex. More broadly, code shaped around Ibex’s subset does not establish idiomatic Bun performance. **Instead:** use the verified emitted JS with equivalent contract settings for the common-code comparison. Support the separate product-performance claim with idiomatic Bun kernels satisfying the same behavioral tests, or narrow that claim.
+
+2. **S5 expands the runtime and security scope substantially (§6.3, Phase 0).** Standalone binaries deliberately [omit the compiler](/Users/ccheever/projects/ibex3/crates/ibex-standalone/src/bin/ibex-stub.rs:1), and [LLP 0019 separates trusted CLI execution from capability sandboxes](/Users/ccheever/projects/ibex3/llp/0019-aot-standalone-runtime.rfc.md:109). Accepting hook *source* requires compiler linkage or another compilation stage, affecting the footprint being measured and introducing compilation-resource containment requirements. Meanwhile, spawning a Bun subprocess alone supplies neither filesystem confinement nor Ibex-equivalent fuel accounting. **Instead:** remove S5 from the initial benchmark’s prerequisites. Develop it separately around the existing sandbox machinery, explicit equivalent security guarantees, and a deliberate choice between precompiled hooks and runtime compilation.
+
+3. **The output-parity contract interferes with the interactive behavior being measured (§4).** Replaying identical SSE bytes does not fix TCP chunk boundaries, timer interleavings, or repaint coalescing. Correct executions can produce different ANSI traces while displaying equivalent content. Requiring identical traces can reject valid scheduling behavior or force artificial rendering synchronization that obscures backpressure and responsiveness. **Instead:** separate deterministic correctness replay from live timing. Compare logical screen states at defined checkpoints, canonical transcripts, and patched files; measure streaming responsiveness from scheduled input arrival to visible update, including backlog and missed deadlines.
+
+4. **Summed RSS cannot support the multi-tab memory-density conclusion (§1, S4).** RSS counts shared resident pages in every process. Summing ten instances can count the same executable and library pages ten times, distorting the comparison between a large shared runtime and a small one. This directly undermines one of the benchmark’s headline motivations. **Instead:** measure the fleet’s incremental physical-memory demand using proportional/private memory accounting or an appropriate system-memory delta, counting shared pages once. Retain summed RSS as a diagnostic rather than the capacity metric.

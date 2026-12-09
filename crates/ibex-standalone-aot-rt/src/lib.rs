@@ -10,9 +10,10 @@ use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host, proc_ops::restore_tty_on_exit,
 };
 use ibex_standalone::trailer::{FLAG_NO_LOCKDOWN, FLAG_WEB_FETCH};
-use ibex_vm::abi::IbexAotFn;
+use ibex_vm::abi::{IBEX_AOT_ABI_VERSION, IbexAotFn};
+use ibex_vm::aot_rt::fnv1a64;
 use ibex_vm::object::put_own_prop_unchecked;
-use ibex_vm::{Vm, VmConfig, VmError, slow};
+use ibex_vm::{Vm, VmConfig, VmError, compact_slow, slow};
 use std::env;
 
 unsafe extern "C" {
@@ -67,6 +68,12 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_construct as *const ()),
     Anchor(slow::ibex_slow_call_builtin as *const ()),
     Anchor(slow::ibex_slow_throw as *const ()),
+    Anchor(compact_slow::ibex_slow_throw_error as *const ()),
+    Anchor(compact_slow::ibex_slow_require_object as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_open as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_next as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_close as *const ()),
+    Anchor(compact_slow::ibex_slow_define_own as *const ()),
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
@@ -162,7 +169,28 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         }
     }
 
-    match vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns) {
+    // @ref LLP 0025#6-phase-0-concrete-ibex-standalone-plumbing — `--aot-leaves-only` runs interpreted JS with native SEAM v3 C11 leaves
+    let run_res = if fns.is_empty() {
+        if abi_version != IBEX_AOT_ABI_VERSION {
+            eprintln!(
+                "ibex-aot-cli: ABI version mismatch: expected {IBEX_AOT_ABI_VERSION}, got {abi_version}"
+            );
+            restore_tty_on_exit();
+            return 1;
+        }
+        let actual_hash = fnv1a64(&ibc_bytes);
+        if actual_hash != expected_hash {
+            eprintln!(
+                "ibex-aot-cli: module hash mismatch: expected 0x{expected_hash:016x}, got 0x{actual_hash:016x}"
+            );
+            restore_tty_on_exit();
+            return 1;
+        }
+        vm.run_module(ibc_bytes)
+    } else {
+        vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns)
+    };
+    match run_res {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);

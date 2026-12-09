@@ -54,22 +54,91 @@ pub(super) fn locate_aot_rt_lib(explicit: Option<PathBuf>, optimize_size: bool) 
     })
 }
 
+pub(super) struct StandaloneAotSelectOpts<'a> {
+    pub leaves_only: bool,
+    pub select: Option<&'a Path>,
+    pub text_budget_kb: Option<u64>,
+    pub feedback: Option<&'a Path>,
+    pub text_report: bool,
+}
+
+/// Compile and link a standalone AOT CLI binary (`ibex build --aot`), supporting
+/// `--aot-leaves-only` (0 JS functions AOT-compiled, only SEAM v3 C11 `.ibx.ts` leaves linked)
+/// as well as `--aot-select`, `--aot-text-budget-kb`, and `--aot-feedback` (`LLP 0025` §6).
+///
+/// @ref LLP 0025#6-phase-0-concrete-ibex-standalone-plumbing — standalone `--aot-leaves-only` & selective AOT
 pub(super) fn build_aot_cli_binary(
     ibc_bytes: &[u8],
     ibx_leaves: &[CompiledIbxLeaf],
     output_path: &Path,
     rt_lib: &Path,
     aot_opts: &CompileAotOptions,
+    sel_opts: &StandaloneAotSelectOpts<'_>,
     flags: u32,
 ) -> Result<u64, String> {
-    let emit_opts = EmitOptions {
-        emit_main: false,
-        embed_abi_header: true,
-        symbol_prefix: "ibex_aot".to_string(),
-        compile_mask: None,
-        ..EmitOptions::default()
+    let ibc_hash = fnv1a64(ibc_bytes);
+    let mut c_src = if sel_opts.leaves_only {
+        String::from("#include <stddef.h>\n#include <stdint.h>\n")
+    } else {
+        let pgo_feedback = match sel_opts.feedback {
+            Some(path) => {
+                let fb = ibex_aot::load_pgo_feedback(path)?;
+                if !fb.matches_hash(ibc_hash) {
+                    eprintln!(
+                        "ibex: warning: PGO feedback {} hash ({:016x}) does not match module ({:016x}); ignoring feedback",
+                        path.display(),
+                        fb.module_hash,
+                        ibc_hash
+                    );
+                    None
+                } else {
+                    Some(std::sync::Arc::new(fb))
+                }
+            }
+            None => None,
+        };
+        let is_auto_select = sel_opts.select == Some(Path::new("auto"));
+        let manifest = match sel_opts.select {
+            Some(_) if is_auto_select => Some(ibex_aot::auto_select_manifest(ibc_bytes)?),
+            Some(path) => Some(ibex_aot::load_selection_manifest(path)?),
+            None => None,
+        };
+        let effective_budget_kb = if is_auto_select {
+            sel_opts.text_budget_kb.or(Some(512))
+        } else {
+            sel_opts.text_budget_kb
+        };
+        let base_emit = EmitOptions {
+            emit_main: false,
+            embed_abi_header: true,
+            symbol_prefix: "ibex_aot".to_string(),
+            pgo_feedback,
+            ..EmitOptions::default()
+        };
+        let compile_mask = if manifest.is_some() || effective_budget_kb.is_some() || sel_opts.text_report {
+            let report = ibex_aot::plan_selective_aot(
+                ibc_bytes,
+                manifest.as_ref(),
+                effective_budget_kb,
+                aot_opts,
+                &base_emit,
+            )?;
+            for sel in &report.unmatched_selectors {
+                eprintln!("ibex: warning: AOT selector \"{sel}\" matched no function in module");
+            }
+            if sel_opts.text_report {
+                eprint!("{}", report.format_report());
+            }
+            Some(report.compile_mask)
+        } else {
+            None
+        };
+        let emit_opts = EmitOptions {
+            compile_mask,
+            ..base_emit
+        };
+        emit_c_module_with_options(ibc_bytes, &emit_opts)?
     };
-    let mut c_src = emit_c_module_with_options(ibc_bytes, &emit_opts)?;
     c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");
     for chunk in ibc_bytes.chunks(16) {
         c_src.push_str("    ");
@@ -85,10 +154,25 @@ pub(super) fn build_aot_cli_binary(
     c_src.push_str(
         "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags, const void *const *leaves_ptr, size_t num_leaves);\nint main(void) {\n",
     );
+    let (hash_expr, abi_expr, fns_expr, num_fns_expr) = if sel_opts.leaves_only {
+        (
+            format!("UINT64_C(0x{ibc_hash:016x})"),
+            format!("{}u", ibex_aot::IBEX_AOT_ABI_VERSION),
+            "NULL".to_string(),
+            "0u".to_string(),
+        )
+    } else {
+        (
+            "ibex_aot_ibc_hash".to_string(),
+            "ibex_aot_abi_version".to_string(),
+            "ibex_aot_fns".to_string(),
+            "ibex_aot_num_fns".to_string(),
+        )
+    };
     if ibx_leaves.is_empty() {
         let _ = writeln!(
             c_src,
-            "    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u, NULL, 0u);\n}}"
+            "    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), {hash_expr}, {abi_expr}, {fns_expr}, {num_fns_expr}, {flags}u, NULL, 0u);\n}}"
         );
     } else {
         let _ = writeln!(
@@ -101,7 +185,7 @@ pub(super) fn build_aot_cli_binary(
         }
         let _ = writeln!(
             c_src,
-            "    }};\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u, ibex_seam_leaves, {}u);\n}}",
+            "    }};\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), {hash_expr}, {abi_expr}, {fns_expr}, {num_fns_expr}, {flags}u, ibex_seam_leaves, {}u);\n}}",
             ibx_leaves.len()
         );
     }
@@ -113,7 +197,7 @@ pub(super) fn build_aot_cli_binary(
     ibex_aot::link_c_with_runtime_and_ibx_leaves(
         &c_src,
         &leaf_sources,
-        fnv1a64(ibc_bytes),
+        ibc_hash,
         output_path,
         rt_lib,
         aot_opts,

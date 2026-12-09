@@ -14,7 +14,7 @@
 
 use super::EVENT_LOOP;
 use super::event_loop::HostEvent;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzDecoder, ZlibDecoder};
 use http::Uri;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -36,20 +36,22 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::future::Future;
-use std::io::{BufReader as StdBufReader, Read};
+use std::io::{BufReader as StdBufReader, Write};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 
 pub const OP_GLOBAL_FETCH: u16 = 80;
 const MAX_REDIRECTS: usize = 20;
 const MAX_COMPRESSED_FETCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECOMPRESSED_FETCH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_STREAM_PULL_WINDOW: usize = 256 * 1024;
+const STREAM_DELIVER_CHUNK_CAP: usize = 64 * 1024;
 const MAX_PROXY_CONNECT_HEADER_LINES: usize = 128;
 const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 
@@ -73,16 +75,142 @@ pub enum NetEvent {
     },
 }
 
+/// Bounded pull-credit gate bridging JS `ReadableStream.pull()` to Tokio hyper reads (`LLP 0025` §6).
+///
+/// @ref LLP 0025#6-phase-0-concrete-ibex-standalone-plumbing — pull-driven HTTP stream backpressure
+struct StreamPullGate {
+    credit: AtomicUsize,
+    notify: Notify,
+}
+
+impl StreamPullGate {
+    fn new() -> Self {
+        Self {
+            credit: AtomicUsize::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn grant(&self, bytes: usize) {
+        let add = bytes.max(16 * 1024);
+        let mut cur = self.credit.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(add).min(MAX_STREAM_PULL_WINDOW);
+            match self
+                .credit
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn consume(&self, sent: usize) {
+        let mut cur = self.credit.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(sent);
+            match self
+                .credit
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    async fn wait_for_credit(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.credit.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct BoundedDecompressSink {
+    buf: Vec<u8>,
+    total: usize,
+    limit: usize,
+}
+
+impl BoundedDecompressSink {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            total: 0,
+            limit,
+        }
+    }
+}
+
+impl Write for BoundedDecompressSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.total.saturating_add(data.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed HTTP body exceeded 128 MiB limit",
+            ));
+        }
+        self.total = next;
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum StreamingDecoder {
+    Gzip(GzDecoder<BoundedDecompressSink>),
+    Deflate(ZlibDecoder<BoundedDecompressSink>),
+}
+
+impl StreamingDecoder {
+    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip(dec) => {
+                dec.write_all(data)?;
+                dec.flush()?;
+                Ok(std::mem::take(&mut dec.get_mut().buf))
+            }
+            Self::Deflate(dec) => {
+                dec.write_all(data)?;
+                dec.flush()?;
+                Ok(std::mem::take(&mut dec.get_mut().buf))
+            }
+        }
+    }
+
+    fn finish(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip(dec) => Ok(dec.finish()?.buf),
+            Self::Deflate(dec) => Ok(dec.finish()?.buf),
+        }
+    }
+}
+
 struct NetTaskCmd {
     id: u64,
     req: HttpRequest,
     cancel_rx: oneshot::Receiver<()>,
+    pull_gate: Arc<StreamPullGate>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
 }
 
 struct PendingFetch {
     promise: Option<HostPromise>,
     signal_root: Option<HostRoot>,
+    headers_delivered: bool,
+    body_refed: bool,
     streaming: bool,
 }
 
@@ -98,13 +226,19 @@ enum NetWorkerMsg {
 static NEXT_FETCH_ID: AtomicU64 = AtomicU64::new(1);
 static NET_CMD_TX: OnceLock<tokio_mpsc::UnboundedSender<NetWorkerMsg>> = OnceLock::new();
 static CANCEL_MAP: OnceLock<Mutex<HashMap<u64, oneshot::Sender<()>>>> = OnceLock::new();
+static PULL_MAP: OnceLock<Mutex<HashMap<u64, Arc<StreamPullGate>>>> = OnceLock::new();
 static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
 fn cancel_map() -> &'static Mutex<HashMap<u64, oneshot::Sender<()>>> {
     CANCEL_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn pull_map() -> &'static Mutex<HashMap<u64, Arc<StreamPullGate>>> {
+    PULL_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn trigger_cancel(id: u64) {
+    pull_map().lock().unwrap().remove(&id);
     if let Some(tx) = cancel_map().lock().unwrap().remove(&id) {
         let _ = tx.send(());
     }
@@ -192,8 +326,23 @@ where
 
 struct StandaloneStreamActions;
 impl HttpStreamHostActions for StandaloneStreamActions {
-    fn on_pull(&mut self, _stream_id: u64, _max_bytes: usize) {
-        // Streaming chunks are pushed directly from hyper frames into the EventLoop channel.
+    fn on_pull(&mut self, stream_id: u64, max_bytes: usize) {
+        let needs_ref = PENDING_FETCHES.with(|m| {
+            let mut map = m.borrow_mut();
+            if let Some(pf) = map.get_mut(&stream_id)
+                && !pf.body_refed
+            {
+                pf.body_refed = true;
+                return true;
+            }
+            false
+        });
+        if needs_ref {
+            EVENT_LOOP.with(|el| el.borrow_mut().inc_net());
+        }
+        if let Some(gate) = pull_map().lock().unwrap().get(&stream_id).cloned() {
+            gate.grant(max_bytes);
+        }
     }
     fn on_cancel(&mut self, stream_id: u64, _reason: String) {
         trigger_cancel(stream_id);
@@ -202,7 +351,15 @@ impl HttpStreamHostActions for StandaloneStreamActions {
 
 /// Install `globalThis.fetch` and register the streaming body host sink on `vm`.
 pub fn install_net_fetch(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
-    PENDING_FETCHES.with(|m| m.borrow_mut().clear());
+    let stale_ids: Vec<u64> = PENDING_FETCHES.with(|m| {
+        let mut map = m.borrow_mut();
+        let ids: Vec<u64> = map.keys().copied().collect();
+        map.clear();
+        ids
+    });
+    for id in stale_ids {
+        trigger_cancel(id);
+    }
     set_http_stream_host(vm, Some(Box::new(StandaloneStreamActions)));
     let fn_ptr =
         alloc_external_native_fn(vm, "fetch", mod_id, OP_GLOBAL_FETCH).map_err(|_| VmError::OutOfMemory)?;
@@ -234,6 +391,8 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
                 PendingFetch {
                     promise: Some(host_promise),
                     signal_root: None,
+                    headers_delivered: false,
+                    body_refed: false,
                     streaming: false,
                 },
             );
@@ -254,6 +413,8 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     cancel_map().lock().unwrap().insert(id, cancel_tx);
+    let pull_gate = Arc::new(StreamPullGate::new());
+    pull_map().lock().unwrap().insert(id, pull_gate.clone());
 
     let signal_root = if let Some(sig) = signal_opt {
         let _ = register_abort_hook(vm, sig, Box::new(move || trigger_cancel(id)));
@@ -268,6 +429,8 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
             PendingFetch {
                 promise: Some(host_promise),
                 signal_root,
+                headers_delivered: false,
+                body_refed: false,
                 streaming: false,
             },
         );
@@ -283,6 +446,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         id,
         req,
         cancel_rx,
+        pull_gate,
         event_tx,
     }));
 
@@ -295,18 +459,20 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
 pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
     match ev {
         NetEvent::Headers { id, head, has_body } => {
-            let (hp_opt, sig_root) = PENDING_FETCHES.with(|m| {
+            let (hp_opt, sig_root, had_header_ref) = PENDING_FETCHES.with(|m| {
                 let mut map = m.borrow_mut();
                 if let Some(pf) = map.get_mut(&id) {
+                    let had_ref = !pf.headers_delivered;
+                    pf.headers_delivered = true;
                     pf.streaming = has_body;
                     let sig = pf.signal_root.take();
                     let hp = pf.promise.take();
                     if !has_body {
                         map.remove(&id);
                     }
-                    (hp, sig)
+                    (hp, sig, had_ref)
                 } else {
-                    (None, None)
+                    (None, None, false)
                 }
             });
             let sig_val = sig_root.and_then(|hr| {
@@ -314,9 +480,12 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                 vm.unpin_host_root(hr);
                 v
             });
-            if !has_body {
+            if had_header_ref {
                 EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
+            }
+            if !has_body {
                 cancel_map().lock().unwrap().remove(&id);
+                pull_map().lock().unwrap().remove(&id);
             }
             if let Some(hp) = hp_opt {
                 let resp_val = if has_body {
@@ -331,15 +500,24 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
             let _ = http_stream_deliver_chunk(vm, id, &bytes);
         }
         NetEvent::Close { id } => {
-            PENDING_FETCHES.with(|m| m.borrow_mut().remove(&id));
+            let pf_opt = PENDING_FETCHES.with(|m| m.borrow_mut().remove(&id));
             cancel_map().lock().unwrap().remove(&id);
-            EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
+            pull_map().lock().unwrap().remove(&id);
+            if pf_opt.is_some_and(|pf| !pf.headers_delivered || pf.body_refed) {
+                EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
+            }
             let _ = http_stream_deliver_close(vm, id);
         }
         NetEvent::Error { id, message } => {
             let pf_opt = PENDING_FETCHES.with(|m| m.borrow_mut().remove(&id));
             cancel_map().lock().unwrap().remove(&id);
-            EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
+            pull_map().lock().unwrap().remove(&id);
+            if pf_opt
+                .as_ref()
+                .is_some_and(|pf| !pf.headers_delivered || pf.body_refed)
+            {
+                EVENT_LOOP.with(|el| el.borrow_mut().dec_net());
+            }
             if let Some(pf) = pf_opt {
                 if let Some(hr) = pf.signal_root {
                     vm.unpin_host_root(hr);
@@ -613,6 +791,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         id,
         req,
         mut cancel_rx,
+        pull_gate,
         event_tx,
     } = cmd;
 
@@ -728,98 +907,32 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         return;
     }
 
-    if is_compressed {
-        let mut raw_all = Vec::new();
-        loop {
-            let next_frame = tokio::select! {
-                _ = &mut cancel_rx => {
-                    let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
-                        id,
-                        message: "The operation was aborted".to_string(),
-                    }));
-                    return;
-                }
-                f = body.frame() => f,
-            };
-            match next_frame {
-                Some(Ok(frame)) => {
-                    if let Some(data) = frame.data_ref() {
-                        if raw_all.len().saturating_add(data.len()) > MAX_COMPRESSED_FETCH_BYTES {
-                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
-                                id,
-                                message: format!(
-                                    "HTTP compressed response exceeded {MAX_COMPRESSED_FETCH_BYTES} byte limit"
-                                ),
-                            }));
-                            return;
-                        }
-                        raw_all.extend_from_slice(data);
-                    }
-                }
-                Some(Err(e)) => {
-                    let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
-                        id,
-                        message: format!("HTTP body read error: {e}"),
-                    }));
-                    return;
-                }
-                None => break,
-            }
+    // Pull-driven wire-level streaming with incremental gzip/deflate decompression (`LLP 0025` §6).
+    let mut decoder = if is_compressed {
+        let sink = BoundedDecompressSink::new(MAX_DECOMPRESSED_FETCH_BYTES);
+        match content_enc.as_deref() {
+            Some("gzip") => Some(StreamingDecoder::Gzip(GzDecoder::new(sink))),
+            Some("deflate") => Some(StreamingDecoder::Deflate(ZlibDecoder::new(sink))),
+            _ => None,
         }
-        let decoded = match content_enc.as_deref() {
-            Some("gzip") => {
-                let dec = GzDecoder::new(&raw_all[..]);
-                let mut out = Vec::new();
-                dec.take((MAX_DECOMPRESSED_FETCH_BYTES + 1) as u64)
-                    .read_to_end(&mut out)
-                    .and_then(|_| {
-                        if out.len() > MAX_DECOMPRESSED_FETCH_BYTES {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "decompressed HTTP body exceeded 128 MiB limit",
-                            ))
-                        } else {
-                            Ok(out)
-                        }
-                    })
-            }
-            Some("deflate") => {
-                let dec = ZlibDecoder::new(&raw_all[..]);
-                let mut out = Vec::new();
-                dec.take((MAX_DECOMPRESSED_FETCH_BYTES + 1) as u64)
-                    .read_to_end(&mut out)
-                    .and_then(|_| {
-                        if out.len() > MAX_DECOMPRESSED_FETCH_BYTES {
-                            Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "decompressed HTTP body exceeded 128 MiB limit",
-                            ))
-                        } else {
-                            Ok(out)
-                        }
-                    })
-            }
-            _ => Ok(raw_all),
-        };
-        match decoded {
-            Ok(bytes) => {
-                if !bytes.is_empty() {
-                    let _ = event_tx.send(HostEvent::Net(NetEvent::Chunk { id, bytes }));
-                }
-                let _ = event_tx.send(HostEvent::Net(NetEvent::Close { id }));
-            }
-            Err(e) => {
+    } else {
+        None
+    };
+    let mut compressed_bytes_read: usize = 0;
+
+    loop {
+        // Wait for JS consumer pull credit before reading the next frame from the TCP socket.
+        tokio::select! {
+            _ = &mut cancel_rx => {
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
                     id,
-                    message: format!("HTTP decompression failed: {e}"),
+                    message: "The operation was aborted".to_string(),
                 }));
+                return;
             }
+            _ = pull_gate.wait_for_credit() => {}
         }
-        return;
-    }
 
-    // Uncompressed wire-level streaming: deliver each hyper frame immediately!
-    loop {
         let next_frame = tokio::select! {
             _ = &mut cancel_rx => {
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
@@ -832,14 +945,47 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
         };
         match next_frame {
             Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref()
-                    && !data.is_empty()
-                    && event_tx
-                        .send(HostEvent::Net(NetEvent::Chunk {
+                let Some(data) = frame.data_ref() else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                let out_bytes = if let Some(ref mut dec) = decoder {
+                    compressed_bytes_read = compressed_bytes_read.saturating_add(data.len());
+                    if compressed_bytes_read > MAX_COMPRESSED_FETCH_BYTES {
+                        let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
                             id,
-                            bytes: data.to_vec(),
-                        }))
-                        .is_err()
+                            message: format!(
+                                "HTTP compressed response exceeded {MAX_COMPRESSED_FETCH_BYTES} byte limit"
+                            ),
+                        }));
+                        return;
+                    }
+                    match dec.push(data) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                                id,
+                                message: format!("HTTP decompression failed: {e}"),
+                            }));
+                            return;
+                        }
+                    }
+                } else {
+                    data.to_vec()
+                };
+                if out_bytes.is_empty() {
+                    continue;
+                }
+                if !deliver_pull_gated(
+                    id,
+                    out_bytes,
+                    &pull_gate,
+                    &mut cancel_rx,
+                    &event_tx,
+                )
+                .await
                 {
                     return;
                 }
@@ -852,9 +998,81 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                 return;
             }
             None => {
+                if let Some(dec) = decoder.take() {
+                    match dec.finish() {
+                        Ok(tail) => {
+                            if !tail.is_empty()
+                                && !deliver_pull_gated(
+                                    id,
+                                    tail,
+                                    &pull_gate,
+                                    &mut cancel_rx,
+                                    &event_tx,
+                                )
+                                .await
+                            {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                                id,
+                                message: format!("HTTP decompression failed: {e}"),
+                            }));
+                            return;
+                        }
+                    }
+                }
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Close { id }));
                 return;
             }
         }
     }
+}
+
+async fn deliver_pull_gated(
+    id: u64,
+    bytes: Vec<u8>,
+    pull_gate: &StreamPullGate,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    event_tx: &std::sync::mpsc::Sender<HostEvent>,
+) -> bool {
+    if bytes.len() <= STREAM_DELIVER_CHUNK_CAP {
+        let len = bytes.len();
+        if event_tx
+            .send(HostEvent::Net(NetEvent::Chunk { id, bytes }))
+            .is_err()
+        {
+            return false;
+        }
+        pull_gate.consume(len);
+        return true;
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if off > 0 {
+            tokio::select! {
+                _ = &mut *cancel_rx => {
+                    let _ = event_tx.send(HostEvent::Net(NetEvent::Error {
+                        id,
+                        message: "The operation was aborted".to_string(),
+                    }));
+                    return false;
+                }
+                _ = pull_gate.wait_for_credit() => {}
+            }
+        }
+        let end = (off + STREAM_DELIVER_CHUNK_CAP).min(bytes.len());
+        let slice = bytes[off..end].to_vec();
+        let len = slice.len();
+        if event_tx
+            .send(HostEvent::Net(NetEvent::Chunk { id, bytes: slice }))
+            .is_err()
+        {
+            return false;
+        }
+        pull_gate.consume(len);
+        off = end;
+    }
+    true
 }

@@ -68,6 +68,11 @@ Build Options:
   --json                     Emit structured JSON build/check report to stdout
   --aot[=speed|size]         Compile via GNU C11 AOT (`--aot=size` / `--aot-size` optimizes size)
   --aot-size                 Implies --aot with -Os and strip
+  --aot-leaves-only          Link native `.ibx.ts` C11 leaves with 0 JS functions AOT-compiled
+  --aot-select <src>         Selective AOT: `auto`, `<manifest.json>`, or `<file.cpuprofile>`
+  --aot-text-budget-kb <N>   Cap selective AOT `.text` size to N KiB (implies --aot)
+  --aot-feedback <file.pgo>  Feed PGO profile into AOT codegen (implies --aot)
+  --aot-text-report          Print per-function AOT `.text` report (implies --aot)
   --target-cpu <cpu>         Target CPU for --aot (e.g. native, apple-m1, x86-64-v3)
   --aot-rt <lib.a>           Explicit path to libibex_standalone_aot_rt.a
   --aot-cc <cc>              C compiler binary for --aot (default: clang)
@@ -128,6 +133,11 @@ struct BuildOpts {
     snapshot_entry: Option<String>,
     aot: bool,
     aot_size: bool,
+    aot_leaves_only: bool,
+    aot_select: Option<PathBuf>,
+    aot_text_budget_kb: Option<u64>,
+    aot_feedback: Option<PathBuf>,
+    aot_text_report: bool,
     target_cpu: Option<String>,
     aot_rt: Option<PathBuf>,
     aot_cc: Option<String>,
@@ -314,6 +324,11 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     let mut snapshot_entry: Option<String> = None;
     let mut aot = false;
     let mut aot_size = false;
+    let mut aot_leaves_only = false;
+    let mut aot_select: Option<PathBuf> = None;
+    let mut aot_text_budget_kb: Option<u64> = None;
+    let mut aot_feedback: Option<PathBuf> = None;
+    let mut aot_text_report = false;
     let mut target_cpu: Option<String> = None;
     let mut aot_rt: Option<PathBuf> = None;
     let mut aot_cc: Option<String> = None;
@@ -379,6 +394,42 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
             "--aot=size" | "--aot-size" => {
                 aot = true;
                 aot_size = true;
+            }
+            "--aot-leaves-only" => {
+                aot = true;
+                aot_leaves_only = true;
+            }
+            "--aot-select" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    "--aot-select requires `auto`, a manifest JSON, or a `.cpuprofile` path"
+                        .to_string()
+                })?;
+                aot_select = Some(PathBuf::from(v));
+                aot = true;
+            }
+            "--aot-text-budget-kb" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    "--aot-text-budget-kb requires a non-negative integer KiB budget".to_string()
+                })?;
+                let kb = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --aot-text-budget-kb value {v:?}"))?;
+                aot_text_budget_kb = Some(kb);
+                aot = true;
+            }
+            "--aot-feedback" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--aot-feedback requires a `.pgo` file path".to_string())?;
+                aot_feedback = Some(PathBuf::from(v));
+                aot = true;
+            }
+            "--aot-text-report" => {
+                aot_text_report = true;
+                aot = true;
             }
             "--target-cpu" => {
                 i += 1;
@@ -465,6 +516,11 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
         snapshot_entry,
         aot,
         aot_size,
+        aot_leaves_only,
+        aot_select,
+        aot_text_budget_kb,
+        aot_feedback,
+        aot_text_report,
         target_cpu,
         aot_rt,
         aot_cc,
@@ -896,6 +952,18 @@ fn execute_build(opts: BuildOpts) -> i32 {
                 &[],
             );
         }
+        if opts.aot_leaves_only
+            && (opts.aot_select.is_some()
+                || opts.aot_text_budget_kb.is_some()
+                || opts.aot_feedback.is_some())
+        {
+            return emit_build_error(
+                json,
+                EXIT_USAGE_OR_IO,
+                "ibex: `--aot-leaves-only` cannot be combined with `--aot-select`, `--aot-text-budget-kb`, or `--aot-feedback`",
+                &[],
+            );
+        }
         let rt_lib = match locate_aot_rt_lib(opts.aot_rt, opts.aot_size) {
             Ok(p) => p,
             Err(e) => {
@@ -917,6 +985,13 @@ fn execute_build(opts: BuildOpts) -> i32 {
             target_cpu: opts.target_cpu.clone(),
             optimize_size: opts.aot_size,
         };
+        let sel_opts = StandaloneAotSelectOpts {
+            leaves_only: opts.aot_leaves_only,
+            select: opts.aot_select.as_deref(),
+            text_budget_kb: opts.aot_text_budget_kb,
+            feedback: opts.aot_feedback.as_deref(),
+            text_report: opts.aot_text_report,
+        };
         let t_aot = Instant::now();
         let final_bytes = match build_aot_cli_binary(
             &compiled.ibc_bytes,
@@ -924,6 +999,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
             &output_path,
             &rt_lib,
             &aot_opts,
+            &sel_opts,
             flags,
         ) {
             Ok(sz) => sz,

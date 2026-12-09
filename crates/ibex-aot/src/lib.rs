@@ -953,6 +953,14 @@ fn compile_aot_sharded(
     {
         cmd.arg("-Wl,-dead_strip");
         cmd.args(["-lm", "-lpthread"]);
+        // Standalone AOT runtime with `+net` links `rustls-platform-verifier` / `security-framework`.
+        if rt_lib
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains("standalone"))
+        {
+            cmd.args(["-framework", "CoreFoundation", "-framework", "Security"]);
+        }
     }
     let out = cmd.output().map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
     if !out.status.success() {
@@ -1156,6 +1164,14 @@ pub fn link_c_with_runtime_and_ibx_leaves(
     {
         cmd.arg("-Wl,-dead_strip");
         cmd.args(["-lm", "-lpthread"]);
+        // Standalone AOT runtime with `+net` links `rustls-platform-verifier` / `security-framework`.
+        if rt_lib
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.contains("standalone"))
+        {
+            cmd.args(["-framework", "CoreFoundation", "-framework", "Security"]);
+        }
     }
 
     let out = cmd
