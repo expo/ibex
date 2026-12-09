@@ -296,6 +296,7 @@ impl Checker {
             brand: None,
             is_capture: false,
             arena_origin: None,
+            ty_span: None,
         });
 
         let mut params = vec![buf_lid];
@@ -325,6 +326,7 @@ impl Checker {
                     brand: None,
                     is_capture: false,
                     arena_origin: None,
+                    ty_span: None,
                 });
             }
             params.push(s_lid);
@@ -579,6 +581,7 @@ impl Checker {
                 brand: None,
                 is_capture: false,
                 arena_origin: None,
+                ty_span: None,
             });
             lid
         };

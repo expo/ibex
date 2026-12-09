@@ -5,7 +5,7 @@
 
 use crate::{CompileAotOptions, EmitOptions};
 pub use crate::select_measure::measure_aot_object_text;
-use crate::select_measure::{JsonVal, parse_json};
+use crate::select_measure::{JsonVal, measure_aot_object_text_and_bytes, parse_json};
 use ibex_bc::verify_module_header;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -150,6 +150,97 @@ pub fn load_selection_manifest(path: &Path) -> Result<SelectionManifest, String>
         .map_err(|e| format!("invalid AOT selection manifest {}: {e}", path.display()))
 }
 
+/// Exact-name synthetic compiler/module/bundler glue filter shared between selective and full AOT
+/// (`LLP 0026.000` §2.1). Never blanket-excludes `<arrow>`, `<driver>`, `<anonymous>`, `<class>`,
+/// `next`, `return`, or `throw` (which can carry real user compute loops).
+pub fn is_cold_runtime_glue(name: &str) -> bool {
+    matches!(
+        name,
+        "<script>"
+            | "<ibex-module-graph>"
+            | "<mod_run_dep>"
+            | "<mod_import_lazy>"
+            | "<mod_resolve_ns>"
+            | "<export_get>"
+            | "<async_run>"
+            | "<async_executor>"
+            | "<async_step>"
+            | "<async_fulfilled>"
+            | "<async_rejected>"
+            | "<async_gen_run>"
+            | "<async_gen_executor>"
+            | "<async_gen_step>"
+            | "__toESM"
+            | "__commonJS"
+            | "__export"
+            | "__copyProps"
+            | "__reExport"
+            | "__ibx_seam_impl"
+    )
+}
+
+/// Identify dead `.seam.mjs` pure-JS fallback kernel bodies and SEAM dispatch wrappers so
+/// `--aot-select auto` never spends AOT budget compiling JS fallbacks shadowed by native C11
+/// leaves (`LLP 0026.000` §2.1).
+fn collect_seam_fallback_fns(
+    view: &ibex_bc::ModuleView<'_>,
+    fas: &[crate::analyze::FuncAnalysis],
+    names: &[String],
+) -> BTreeSet<usize> {
+    use crate::analyze::DecodedOp;
+    let mut fallbacks = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for (fn_id, fa) in fas.iter().enumerate() {
+        if names[fn_id] == "__ibx_seam_impl" {
+            if fallbacks.insert(fn_id) {
+                queue.push_back(fn_id);
+            }
+            continue;
+        }
+        // Mark thin SEAM leaf wrappers that dispatch directly to `globalThis["__ibx_leaf$..."]`
+        // or check `__ibex_seam_strict` (without walking `<script>`'s closures!).
+        if !is_cold_runtime_glue(&names[fn_id]) && fn_id as u32 != view.header.entry_func {
+            let mut is_seam_wrapper = false;
+            for inst in &fa.insts {
+                let atom_opt = match inst.op {
+                    DecodedOp::LoadStr { sid, .. } => Some(sid),
+                    DecodedOp::GetById { atom, .. }
+                    | DecodedOp::GetGlobalById { atom, .. }
+                    | DecodedOp::CallProp0 { atom, .. }
+                    | DecodedOp::CallProp1 { atom, .. }
+                    | DecodedOp::CallProp2 { atom, .. } => Some(u32::from(atom)),
+                    _ => None,
+                };
+                if let Some(a) = atom_opt
+                    && let Some(se) = view.string_entry(a)
+                    && !se.is_two_byte
+                    && (se.raw.starts_with(b"__ibx_leaf$") || se.raw == b"__ibex_seam_strict")
+                {
+                    is_seam_wrapper = true;
+                    break;
+                }
+            }
+            if is_seam_wrapper {
+                fallbacks.insert(fn_id);
+            }
+        }
+    }
+    // Walk `NewClosure` children transitively strictly out of `__ibx_seam_impl` fallback IIFEs!
+    while let Some(fid) = queue.pop_front() {
+        for inst in &fas[fid].insts {
+            if let DecodedOp::NewClosure { fn_id, .. } | DecodedOp::NewClosure1 { fn_id, .. } =
+                inst.op
+            {
+                let cid = fn_id as usize;
+                if cid < fas.len() && fallbacks.insert(cid) {
+                    queue.push_back(cid);
+                }
+            }
+        }
+    }
+    fallbacks
+}
+
 /// Automatically select loop-bearing compute kernels and their hot helper callees from an
 /// `.ibc` module for selective AOT, leaving cold OO/setup glue in bytecode to avoid bloat.
 pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
@@ -171,13 +262,20 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     }
 
     let large_module = nf > 96;
+    let seam_fallbacks = collect_seam_fallback_fns(&view, &fas, &names);
+    let is_selectable = |fn_id: usize, fa: &crate::analyze::FuncAnalysis| -> bool {
+        is_aot_eligible(fa)
+            && fn_id as u32 != view.header.entry_func
+            && !is_cold_runtime_glue(&names[fn_id])
+            && !seam_fallbacks.contains(&fn_id)
+    };
+
+    let mut fn_compute = vec![0u64; nf];
+    let mut fn_calls = vec![0u32; nf];
     let mut base_scores = vec![0u64; nf];
     let mut seed_fns: BTreeSet<usize> = BTreeSet::new();
     for (fn_id, fa) in fas.iter().enumerate() {
-        if !is_aot_eligible(fa) {
-            continue;
-        }
-        if fn_id as u32 == view.header.entry_func || names[fn_id] == "<script>" {
+        if !is_selectable(fn_id, fa) {
             continue;
         }
         let mut compute = 0u64;
@@ -252,10 +350,14 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                         .string_entry(u32::from(atom))
                         .filter(|se| !se.is_two_byte)
                         .is_some_and(|se| {
-                            matches!(
-                                se.raw,
-                                b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice" | b"push"
-                            )
+                            if large_module {
+                                matches!(se.raw, b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice")
+                            } else {
+                                matches!(
+                                    se.raw,
+                                    b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice" | b"push"
+                                )
+                            }
                         }),
                     _ => false,
                 };
@@ -266,22 +368,25 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 }
             }
         }
+        fn_compute[fn_id] = compute;
+        fn_calls[fn_id] = call_count;
         let code_len = fa.meta.code_len as u64;
         let density = ((compute * 256) / code_len.max(64)).min(240);
         // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — size-density weighted AOT auto-select
         if fa.has_loops {
             if large_module {
                 // On large libraries (>96 fns), pack compact compute/scanner loops by value-per-byte
-                // so a single giant fallback function does not exhaust the __TEXT budget.
-                if !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
+                // and skip host/call-dominated I/O loops (`LLP 0026.000` §2.2).
+                let ratio_ok = compute >= (call_count as u64).saturating_mul(12);
+                if ratio_ok && !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
                     let raw = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
                     base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
                     seed_fns.insert(fn_id);
-                } else if compute >= 40 && call_count <= 12 && code_len <= 2048 {
+                } else if ratio_ok && compute >= 40 && call_count <= 12 && code_len <= 2048 {
                     let raw = (fa.counted_loops.len() as u64).min(4) * 600 + 360 + density;
                     base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
                     seed_fns.insert(fn_id);
-                } else if call_count <= 2 && code_len <= 1024 && density >= 25 {
+                } else if ratio_ok && call_count <= 2 && code_len <= 1024 && density >= 25 {
                     let s = 300 + density + ((1024 - code_len) / 4);
                     base_scores[fn_id] = s;
                     seed_fns.insert(fn_id);
@@ -305,17 +410,16 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     }
     if seed_fns.is_empty() && !large_module {
         for (fn_id, fa) in fas.iter().enumerate() {
-            if is_aot_eligible(fa) && fa.has_loops {
+            if is_selectable(fn_id, fa) && fa.has_loops {
                 base_scores[fn_id] = (fa.counted_loops.len() as u64) * 1000 + 200;
                 seed_fns.insert(fn_id);
             }
         }
     }
 
-    // 3-hop call-graph expansion from loop-bearing functions: pull in helper functions
-    // and methods referenced by name or direct closure creation inside loops (eliminates
-    // AOT<->interpreter trampoline overhead on OO/codec kernels like richards & fflate).
-    // Hop 2 is restricted to tiny leaf-sized helpers (<= 192 bytes) to avoid pulling cold code.
+    // Call-graph expansion from loop-bearing seeds: pull in helper functions and methods
+    // referenced by name or direct closure creation inside loops (eliminates AOT<->interpreter
+    // trampoline overhead on OO/codec kernels like richards & fflate).
     let mut frontier = seed_fns.clone();
     let mut visited = seed_fns;
     let max_hops = if large_module { 1u64 } else { 3u64 };
@@ -354,11 +458,22 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             let is_direct = direct_ids.contains(&fn_id);
             let hop_cap = if hop == 0 && is_direct { 2048 } else { max_len };
             if visited.contains(&fn_id)
-                || fn_id as u32 == view.header.entry_func
-                || !is_aot_eligible(fa)
+                || !is_selectable(fn_id, fa)
                 || fa.meta.code_len > hop_cap
             {
                 continue;
+            }
+            if large_module {
+                let c = fn_compute[fn_id];
+                let calls = fn_calls[fn_id];
+                // Skip thin call-forwarding shims (`hrtimeMs`, `writeOut`, `sleepMs`) and
+                // host-call-dominated I/O loops (`walkSorted`) during large-module expansion.
+                let is_thin_shim =
+                    !fa.has_loops && calls >= 1 && c <= (calls as u64) * 6 && fa.insts.len() <= 24;
+                let is_io_loop = fa.has_loops && c < (calls as u64).saturating_mul(12);
+                if is_thin_shim || is_io_loop {
+                    continue;
+                }
             }
             let n = &names[fn_id];
             if is_direct || (!n.is_empty() && called_names.contains(n)) {
@@ -693,6 +808,25 @@ pub fn plan_selective_aot(
     compile_opts: &CompileAotOptions,
     base_emit: &EmitOptions,
 ) -> Result<AotTextReport, String> {
+    let (report, _obj) = plan_selective_aot_with_obj(
+        ibc_bytes,
+        manifest,
+        text_budget_kb,
+        compile_opts,
+        base_emit,
+    )?;
+    Ok(report)
+}
+
+/// Like [`plan_selective_aot`], also returning the final compiled `.o` bytes when at least one
+/// function is selected so standalone builds can link without recompiling (`LLP 0026.000` §2.3).
+pub fn plan_selective_aot_with_obj(
+    ibc_bytes: &[u8],
+    manifest: Option<&SelectionManifest>,
+    text_budget_kb: Option<u64>,
+    compile_opts: &CompileAotOptions,
+    base_emit: &EmitOptions,
+) -> Result<(AotTextReport, Option<Vec<u8>>), String> {
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
     let nf = view.header.num_functions as usize;
     let entry_func = view.header.entry_func;
@@ -790,19 +924,48 @@ pub fn plan_selective_aot(
     cand_emit.compile_mask = Some(candidate_mask.clone());
 
     let cand_count = candidate_mask.iter().filter(|&&b| b).count();
-    let measured_cand = if budget_bytes.is_some()
+    // Clean empty-selection fast path (`LLP 0026.000` §2.3): never invoke `measure_aot_object_text`
+    // on an all-false mask (which has 0 `.text` bytes).
+    if cand_count == 0 {
+        let entries = (0..nf)
+            .map(|id| FnTextEntry {
+                fn_id: id as u32,
+                name: fn_names[id].clone(),
+                compiled: false,
+                weight: weights[id],
+                text_bytes: 0,
+            })
+            .collect();
+        return Ok((
+            AotTextReport {
+                compile_mask: vec![false; nf],
+                entries,
+                other_text_bytes: 0,
+                total_text_bytes: 0,
+                budget_bytes,
+                unmatched_selectors,
+            },
+            None,
+        ));
+    }
+
+    let (measured_cand, mut final_obj_bytes) = if budget_bytes.is_some()
         && cand_count > 24
         && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
     {
-        crate::measure_candidate_fn_sizes_parallel(
-            ibc_bytes,
-            compile_opts,
-            &cand_emit,
-            &candidate_mask,
-            &fn_code_lens,
-        )?
+        (
+            crate::measure_candidate_fn_sizes_parallel(
+                ibc_bytes,
+                compile_opts,
+                &cand_emit,
+                &candidate_mask,
+                &fn_code_lens,
+            )?,
+            None,
+        )
     } else {
-        measure_aot_object_text(ibc_bytes, compile_opts, &cand_emit)?
+        let (m, obj) = measure_aot_object_text_and_bytes(ibc_bytes, compile_opts, &cand_emit)?;
+        (m, Some(obj))
     };
     for (id, &is_cand) in candidate_mask.iter().enumerate() {
         if is_cand {
@@ -851,12 +1014,27 @@ pub fn plan_selective_aot(
         // Measure the exact packed `.o` and shed lowest-priority functions if codegen/helpers pushed
         // actual total `.text` over the strict cap; fail closed if even 0 compiled functions exceed cap.
         loop {
+            if !packed.iter().any(|&b| b) {
+                // Nothing fit within `cap`: return an explicit empty-selection report when cap > 0
+                // only if the budget was strict? Keep fail-closed semantics on `--aot-text-budget-kb 0`!
+                if cap == 0 {
+                    return Err(
+                        "AOT __TEXT budget exceeded: --aot-text-budget-kb 0 allows 0 bytes"
+                            .to_owned(),
+                    );
+                }
+                final_mask = packed;
+                final_measured = MeasuredObjectText::default();
+                final_obj_bytes = None;
+                break;
+            }
             let mut pack_emit = base_emit.clone();
             pack_emit.compile_mask = Some(packed.clone());
-            let m = measure_aot_object_text(ibc_bytes, compile_opts, &pack_emit)?;
+            let (m, obj) = measure_aot_object_text_and_bytes(ibc_bytes, compile_opts, &pack_emit)?;
             if m.total_text_bytes <= cap {
                 final_mask = packed;
                 final_measured = m;
+                final_obj_bytes = Some(obj);
                 break;
             }
             if !repacked && m.other_text_bytes > 0 && m.other_text_bytes <= cap {
@@ -922,14 +1100,17 @@ pub fn plan_selective_aot(
         });
     }
 
-    Ok(AotTextReport {
-        compile_mask: final_mask,
-        entries,
-        other_text_bytes: final_measured.other_text_bytes,
-        total_text_bytes: final_measured.total_text_bytes,
-        budget_bytes,
-        unmatched_selectors,
-    })
+    Ok((
+        AotTextReport {
+            compile_mask: final_mask,
+            entries,
+            other_text_bytes: final_measured.other_text_bytes,
+            total_text_bytes: final_measured.total_text_bytes,
+            budget_bytes,
+            unmatched_selectors,
+        },
+        final_obj_bytes,
+    ))
 }
 
 // ============================================================================
@@ -997,5 +1178,88 @@ mod tests {
         // 5. Reject fractional function IDs and fractional weights
         assert!(parse_selection_manifest(r#"[1.5]"#).is_err());
         assert!(parse_selection_manifest(r#"{"hot": [{"name": "a", "weight": 1.5}]}"#).is_err());
+    }
+
+    #[test]
+    fn llp0026_000_excludes_cold_glue_and_seam_fallbacks() {
+        let src = r#"
+            async function* streamGen(x) {
+                yield x;
+            }
+            const __ibxImpl = (function __ibx_seam_impl() {
+                function fallbackHotLoop(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s = (s + i * 7) | 0;
+                    return s;
+                }
+                return { fallbackHotLoop };
+            })();
+            function realHotCompute(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) s = (s + i * 3 + (i ^ 5)) | 0;
+                return s;
+            }
+            globalThis.__keep = [streamGen, __ibxImpl, realHotCompute];
+        "#;
+        let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
+            .expect("compile_source");
+        let view = verify_module_header(&ibc).unwrap();
+        let manifest = auto_select_manifest(&ibc).expect("auto_select_manifest");
+        let selected_names: BTreeSet<String> = (0..view.header.num_functions)
+            .filter(|id| manifest.weights.contains_key(&format!("fn#{id}")))
+            .map(|id| {
+                let meta = view.function_meta(id).unwrap();
+                view.string_entry(meta.name_str)
+                    .map(|s| String::from_utf8_lossy(s.raw).into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert!(
+            !selected_names.contains("<async_gen_step>")
+                && !selected_names.contains("<async_gen_run>")
+                && !selected_names.contains("<async_gen_executor>"),
+            "cold async_gen glue must never be auto-selected: {selected_names:?}"
+        );
+        assert!(
+            !selected_names.contains("__ibx_seam_impl"),
+            "__ibx_seam_impl fallback IIFE must never be auto-selected: {selected_names:?}"
+        );
+        assert!(
+            !selected_names.contains("fallbackHotLoop"),
+            "closure nested inside __ibx_seam_impl must never be auto-selected: {selected_names:?}"
+        );
+        assert!(
+            selected_names.contains("realHotCompute"),
+            "genuine hot compute loop must be auto-selected: {selected_names:?}"
+        );
+    }
+
+    #[test]
+    fn llp0026_000_empty_selection_fast_path_returns_zero_text() {
+        let src = r#"
+            async function* onlyGlue(x) {
+                yield x;
+            }
+            globalThis.__keep = onlyGlue;
+        "#;
+        let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
+            .expect("compile_source");
+        let manifest = auto_select_manifest(&ibc).expect("auto_select_manifest");
+        assert!(
+            manifest.weights.is_empty(),
+            "expected 0 candidates when only cold glue exists: {:?}",
+            manifest.weights
+        );
+        let (report, obj) = plan_selective_aot_with_obj(
+            &ibc,
+            Some(&manifest),
+            Some(128),
+            &CompileAotOptions::default(),
+            &EmitOptions::default(),
+        )
+        .expect("empty selection must succeed cleanly");
+        assert_eq!(report.total_text_bytes, 0);
+        assert!(obj.is_none());
+        assert!(!report.compile_mask.iter().any(|&b| b));
     }
 }

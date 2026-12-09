@@ -294,6 +294,7 @@ impl Checker {
                     body,
                     req,
                     body_open_brace_end,
+                    from_for_loop,
                     span,
                 } => {
                     let mut b = Vec::new();
@@ -303,6 +304,7 @@ impl Checker {
                         body: b,
                         req,
                         body_open_brace_end,
+                        from_for_loop,
                         span,
                     });
                 }

@@ -161,6 +161,7 @@ pub fn prepare_wasm_module(
             why: why.to_owned(),
             fix_hint: hint.to_owned(),
             edits: Vec::new(),
+            contract_edits: Vec::new(),
             origin: None,
         });
     };

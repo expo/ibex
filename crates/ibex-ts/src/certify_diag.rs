@@ -350,7 +350,16 @@ pub(crate) fn emit_no_trap_diagnostics(
             } else {
                 site.why.clone()
             };
-            diags.error(
+            let contract_edits = if site.category == "hoisted-bounds" {
+                crate::certify_out::build_hoisted_requires_contract_edits_at_span(
+                    func,
+                    site.span,
+                    diags.src(),
+                )
+            } else {
+                Vec::new()
+            };
+            diags.error_with_contract_edits(
                 "IBX2013",
                 site.span,
                 format!(
@@ -359,6 +368,7 @@ pub(crate) fn emit_no_trap_diagnostics(
                 ),
                 why,
                 site.fix.clone(),
+                contract_edits,
             );
             let already_has_pkt = repair_packets
                 .iter()

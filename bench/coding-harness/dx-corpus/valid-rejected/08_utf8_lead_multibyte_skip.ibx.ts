@@ -1,6 +1,6 @@
 import { certify, invariant, decreases, requires, type In, type i32 } from "@ibex/prelude";
 
-// Sound UTF-8 codepoint scanner with variable 1..4 byte stride.
+// Sound overflow-free UTF-8 codepoint scanner with variable 1..4 byte stride.
 export function countUtf8Codepoints(buf: In<Uint8Array>, len: i32): i32 {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates");
     requires(len >= 0 && len <= buf.length);
@@ -15,7 +15,7 @@ export function countUtf8Codepoints(buf: In<Uint8Array>, len: i32): i32 {
         if ((lead & 0xe0) === 0xc0) step = 2;
         else if ((lead & 0xf0) === 0xe0) step = 3;
         else if ((lead & 0xf8) === 0xf0) step = 4;
-        if (i + step > len) {
+        if (step > len - i) {
             i = len;
         } else {
             i = (i + step) | 0;

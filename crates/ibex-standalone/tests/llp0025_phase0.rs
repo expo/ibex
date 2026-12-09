@@ -361,7 +361,7 @@ console.log(JSON.stringify({{ nlTotal, dbSum: row.s, childOut }}));
         "--aot-leaves-only must emit 0 JS AOT functions"
     );
     assert!(
-        emitted.contains("ibex_seam_leaves") && emitted.contains("ibx_leaf_0_"),
+        emitted.contains("ibex_seam_leaves") && emitted.contains("ibx_leaf_"),
         "--aot-leaves-only must link SEAM v3 C11 leaf:\n{emitted}"
     );
 

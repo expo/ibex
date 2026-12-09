@@ -1278,6 +1278,17 @@ impl Vm {
         Ok(())
     }
 
+    /// Return synced idle-reclamation telemetry: `(nursery_dirty_bytes, external_bytes, cumulative_external_alloc_bytes, major_gcs)` (`LLP 0026.001` §2.3).
+    pub fn reclaim_telemetry(&mut self) -> (usize, usize, u64, u64) {
+        self.sync_heap_from_state();
+        (
+            self.heap.nursery_dirty_bytes(),
+            self.heap.external_bytes(),
+            self.heap.cumulative_external_alloc_bytes(),
+            self.heap.major_gcs,
+        )
+    }
+
     /// Host-triggered compacting major GC between turns (without clearing `WeakRef`s).
     /// Refuses execution while a JS frame is active.
     pub fn collect_major(&mut self) -> Result<(), VmError> {

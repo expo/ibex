@@ -13,9 +13,23 @@ pub fn measure_aot_object_text(
     compile_opts: &CompileAotOptions,
     emit_opts: &EmitOptions,
 ) -> Result<MeasuredObjectText, String> {
+    let (measured, _obj) = measure_aot_object_text_and_bytes(ibc_bytes, compile_opts, emit_opts)?;
+    Ok(measured)
+}
+
+/// Like [`measure_aot_object_text`], also returning the compiled `.o` bytes so standalone builds
+/// can link the final packed object directly without recompiling (`LLP 0026.000` §2.3).
+pub(crate) fn measure_aot_object_text_and_bytes(
+    ibc_bytes: &[u8],
+    compile_opts: &CompileAotOptions,
+    emit_opts: &EmitOptions,
+) -> Result<(MeasuredObjectText, Vec<u8>), String> {
     let c_src = emit_c_module_with_options(ibc_bytes, emit_opts)?;
     let (obj_path, _guard) = compile_c_to_object(&c_src, crate::fnv1a64(ibc_bytes), compile_opts)?;
-    measure_object_symbols(&obj_path, &emit_opts.symbol_prefix)
+    let measured = measure_object_symbols(&obj_path, &emit_opts.symbol_prefix)?;
+    let obj_bytes = std::fs::read(&obj_path)
+        .map_err(|e| format!("failed to read compiled AOT object {}: {e}", obj_path.display()))?;
+    Ok((measured, obj_bytes))
 }
 
 fn try_nm_sizes(cmd: &str, args: &[&str], obj_path: &Path) -> Result<String, String> {

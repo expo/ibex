@@ -366,6 +366,7 @@ impl Checker {
                     body,
                     req,
                     body_open_brace_end,
+                    from_for_loop: false,
                     span: w.span.start,
                 });
             }
@@ -547,6 +548,7 @@ impl Checker {
             body,
             req,
             body_open_brace_end,
+            from_for_loop: true,
             span: f.span.start,
         });
     }

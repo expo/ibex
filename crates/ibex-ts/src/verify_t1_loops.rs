@@ -22,6 +22,7 @@ use crate::verify_t1_eval::*;
 pub(crate) fn sim_step_stmts(
     stmts: &mut [Stmt],
     state: Dbm,
+    facts: &mut LinFactStore,
     vmap: &FnVarMap,
     diags: &mut DiagBag,
     fn_summaries: &mut [FnSummary],
@@ -46,7 +47,7 @@ pub(crate) fn sim_step_stmts(
         repair_packets: &mut dummy_rp,
         line_facts: &mut dummy_lf,
         farkas_certs: &mut dummy_fc,
-        facts: LinFactStore::default(),
+        facts: facts.clone(),
         recorded_lines: BTreeSet::new(),
         fn_summaries,
         unproved_while: &mut dummy_unp,
@@ -62,12 +63,14 @@ pub(crate) fn sim_step_stmts(
         has_opaque_branch: false,
     };
     let o = sim.exec_stmts(stmts, state);
+    *facts = sim.facts;
     (o.normal, o.continues)
 }
 
 pub(crate) fn sim_step_stmt(
     stmt: &mut Stmt,
     state: Dbm,
+    facts: &mut LinFactStore,
     vmap: &FnVarMap,
     diags: &mut DiagBag,
     fn_summaries: &mut [FnSummary],
@@ -92,7 +95,7 @@ pub(crate) fn sim_step_stmt(
         repair_packets: &mut dummy_rp,
         line_facts: &mut dummy_lf,
         farkas_certs: &mut dummy_fc,
-        facts: LinFactStore::default(),
+        facts: facts.clone(),
         recorded_lines: BTreeSet::new(),
         fn_summaries,
         unproved_while: &mut dummy_unp,
@@ -108,6 +111,7 @@ pub(crate) fn sim_step_stmt(
         has_opaque_branch: false,
     };
     let o = sim.exec_stmt(stmt, state);
+    *facts = sim.facts;
     (o.normal, o.continues)
 }
 
@@ -703,13 +707,44 @@ impl<'a> FnVerifier<'a> {
         cond: &mut Expr,
         body: &mut [Stmt],
         body_open_brace_end: Option<u32>,
+        from_for_loop: bool,
         span: u32,
         entry: Dbm,
     ) -> FlowOut {
+        // Compute loop-invariant linear facts upfront (`LLP 0026.002` §2.3) so fixpoint stepping,
+        // user `invariant(...)` induction, and `decreases(...)` proofs all see unmodified facts.
+        let mut loop_mod_locals = BTreeSet::new();
+        collect_assigned_locals(body, &mut loop_mod_locals);
+        collect_pushed_locals_expr(cond, &mut loop_mod_locals);
+        let mut loop_mod_vars = BTreeSet::new();
+        let mut loop_touched_param_va = false;
+        for l in &loop_mod_locals {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
+                && self.vmap.param_va_len_vars.contains(&lv)
+            {
+                loop_touched_param_va = true;
+            }
+            collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
+        }
+        if loop_touched_param_va
+            || crate::verify_v010::stmts_touch_global_va(body)
+            || crate::verify_v010::expr_touches_global_va(cond)
+        {
+            for &glv in &self.vmap.global_va_len_vars {
+                loop_mod_vars.insert(glv);
+            }
+            for &plv in &self.vmap.param_va_len_vars {
+                loop_mod_vars.insert(plv);
+            }
+        }
+        let mut loop_inv_facts = self.facts.clone();
+        loop_inv_facts.kill_vars(&loop_mod_vars);
+
         let step_once =
             |body: &mut [Stmt],
              cond: &Expr,
              st: &Dbm,
+             inv_facts: &LinFactStore,
              vmap: &FnVarMap,
              diags: &mut DiagBag,
              summaries: &mut [FnSummary]|
@@ -720,6 +755,11 @@ impl<'a> FnVerifier<'a> {
                 let mut dummy_lf = Vec::new();
                 let mut dummy_fc = Vec::new();
                 let mut dummy_unp = false;
+                let mut cond_st = st.clone();
+                havoc_push_effects(&mut cond_st, cond, vmap);
+                let b_in = crate::verify_v010::refine_cond_after_havoc(&cond_st, cond, true, vmap);
+                let mut sim_facts = inv_facts.clone();
+                sim_facts.refine_cond(cond, true, &b_in, vmap);
                 let mut sim = FnVerifier {
                     fn_name: "",
                     ret_ty: Ty::Void,
@@ -734,7 +774,7 @@ impl<'a> FnVerifier<'a> {
                     repair_packets: &mut dummy_rp,
                     line_facts: &mut dummy_lf,
                     farkas_certs: &mut dummy_fc,
-                    facts: LinFactStore::default(),
+                    facts: sim_facts,
                     recorded_lines: BTreeSet::new(),
                     fn_summaries: summaries,
                     unproved_while: &mut dummy_unp,
@@ -747,11 +787,8 @@ impl<'a> FnVerifier<'a> {
                     in_loop: false,
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
-        has_opaque_branch: false,
+                    has_opaque_branch: false,
                 };
-                let mut cond_st = st.clone();
-                havoc_push_effects(&mut cond_st, cond, vmap);
-                let b_in = crate::verify_v010::refine_cond_after_havoc(&cond_st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);
                 out.normal = out.normal.join(&out.continues);
                 out
@@ -760,7 +797,7 @@ impl<'a> FnVerifier<'a> {
         let mut inv = entry.clone();
         for iter in 0..20 {
             let inv_c = inv.closed();
-            let out = step_once(body, cond, &inv_c, self.vmap, self.diags, self.fn_summaries);
+            let out = step_once(body, cond, &inv_c, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries);
             let next = entry.join(&out.normal);
             if next.le(&inv) {
                 break;
@@ -775,18 +812,18 @@ impl<'a> FnVerifier<'a> {
         }
         inv.close_canonical();
         for _ in 0..2 {
-            let out = step_once(body, cond, &inv, self.vmap, self.diags, self.fn_summaries);
+            let out = step_once(body, cond, &inv, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries);
             let cand = entry.join(&out.normal);
             if cand.le(&inv) {
                 let verify =
-                    step_once(body, cond, &cand, self.vmap, self.diags, self.fn_summaries);
+                    step_once(body, cond, &cand, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries);
                 if entry.le(&cand) && verify.normal.le(&cand) {
                     inv = cand;
                 }
             }
         }
 
-        let check_out = step_once(body, cond, &inv, self.vmap, self.diags, self.fn_summaries);
+        let check_out = step_once(body, cond, &inv, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries);
         let mut inductive = entry.le(&inv) && check_out.normal.le(&inv);
         let mut safe_inv = if inductive {
             inv
@@ -821,7 +858,7 @@ impl<'a> FnVerifier<'a> {
                 &user_invs,
                 self.vmap,
                 &mut |st| {
-                    step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal
+                    step_once(body, cond, st, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries).normal
                 },
             )
         {
@@ -833,7 +870,9 @@ impl<'a> FnVerifier<'a> {
             &safe_inv,
             self.local_ranges,
             self.vmap,
-            &mut |st| step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal,
+            &mut |st| {
+                step_once(body, cond, st, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries).normal
+            },
         ) {
             safe_inv = strengthened;
             inductive = true;
@@ -854,9 +893,12 @@ impl<'a> FnVerifier<'a> {
             .collect();
         if self.discharge {
             let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+            let mut body_facts = loop_inv_facts.clone();
+            body_facts.refine_cond(cond, true, &body_in, self.vmap);
             for (m_expr, m_span) in &dec_exprs {
                 let proved = prove_while_decreases(
                     &body_in,
+                    &body_facts,
                     cond,
                     m_expr,
                     body,
@@ -881,6 +923,36 @@ impl<'a> FnVerifier<'a> {
                     decreases_proved = true;
                 }
             }
+            // Sound auto-inferred termination for non-wrapping stepping `for`-to-`while` loops
+            // (`for (let i = init; i < lim; i = (i + K) | 0)` with proved `init >= 0` &
+            // `lim <= I32_MAX - (K - 1)`, `LLP 0026.002` §2.4).
+            if !decreases_proved
+                && from_for_loop
+                && dec_exprs.is_empty()
+                && let Some(auto_measure) =
+                    try_infer_wrapping_step_measure(cond, body, &safe_inv, &loop_mod_locals, self.vmap)
+                && prove_while_decreases(
+                    &body_in,
+                    &body_facts,
+                    cond,
+                    &auto_measure,
+                    body,
+                    self.vmap,
+                    self.diags,
+                    self.fn_summaries,
+                )
+            {
+                decreases_proved = true;
+                let (line, col) = self.diags.line_col(span);
+                self.push_obligation(
+                    "decreases",
+                    line,
+                    col,
+                    ObligationStatus::Proved,
+                    "auto-inferred non-wrapping step termination",
+                    "dbm-auto-decreases",
+                );
+            }
             if !decreases_proved {
                 *self.unproved_while = true;
             }
@@ -899,35 +971,9 @@ impl<'a> FnVerifier<'a> {
         let prev_hints = std::mem::take(&mut self.houdini_hints);
         if self.discharge && has_any_checked_indexing_stmts(body) {
             self.houdini_hints = run_template_houdini(&entry, self.vmap, &mut |st| {
-                step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal
+                step_once(body, cond, st, &loop_inv_facts, self.vmap, self.diags, self.fn_summaries).normal
             });
         }
-        let mut loop_mod_locals = BTreeSet::new();
-        collect_assigned_locals(body, &mut loop_mod_locals);
-        collect_pushed_locals_expr(cond, &mut loop_mod_locals);
-        let mut loop_mod_vars = BTreeSet::new();
-        let mut loop_touched_param_va = false;
-        for l in &loop_mod_locals {
-            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
-                && self.vmap.param_va_len_vars.contains(&lv)
-            {
-                loop_touched_param_va = true;
-            }
-            collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
-        }
-        if loop_touched_param_va
-            || crate::verify_v010::stmts_touch_global_va(body)
-            || crate::verify_v010::expr_touches_global_va(cond)
-        {
-            for &glv in &self.vmap.global_va_len_vars {
-                loop_mod_vars.insert(glv);
-            }
-            for &plv in &self.vmap.param_va_len_vars {
-                loop_mod_vars.insert(plv);
-            }
-        }
-        let mut loop_inv_facts = self.facts.clone();
-        loop_inv_facts.kill_vars(&loop_mod_vars);
         self.facts = loop_inv_facts.clone();
         let mut cond_post = safe_inv.clone();
         self.check_expr(cond, &mut cond_post);
@@ -956,6 +1002,117 @@ impl<'a> FnVerifier<'a> {
             returns: body_out.returns,
         }
     }
+}
+
+fn expr_references_any_local(e: &Expr, set: &BTreeSet<LocalId>) -> bool {
+    match &e.kind {
+        ExprKind::Local(l) => set.contains(l),
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            expr_references_any_local(left, set) || expr_references_any_local(right, set)
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => expr_references_any_local(arg, set),
+        ExprKind::LengthGet { buf } => expr_references_any_local(buf, set),
+        _ => false,
+    }
+}
+
+fn extract_pos_step_add(e: &Expr, iv: LocalId) -> Option<i128> {
+    let inner = match &e.kind {
+        ExprKind::Bin {
+            op: BinOp::BitOr,
+            left,
+            right,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
+        ExprKind::Cast {
+            to: Ty::I32,
+            mode: CastMode::Wrap,
+            arg,
+        } => arg.as_ref(),
+        _ => e,
+    };
+    let (left, right) = match &inner.kind {
+        ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        _ => return None,
+    };
+    let k = match (&left.kind, &right.kind) {
+        (ExprKind::Local(l), ExprKind::LitI32(k)) | (ExprKind::LitI32(k), ExprKind::Local(l))
+            if *l == iv =>
+        {
+            *k as i128
+        }
+        _ => return None,
+    };
+    (1..=1024).contains(&k).then_some(k)
+}
+
+/// Synthesize a candidate `decreases(lim - iv)` ONLY when a `while` loop matches a monotonic
+/// `i = (i + K) | 0` (`1 <= K <= 1024`) stepping loop AND DBM proves strict non-wrapping
+/// (`iv >= 0` and `lim <= I32_MAX - (K - 1)` for `<`, or `I32_MAX - K` for `<=`, `LLP 0026.002` §2.4).
+fn try_infer_wrapping_step_measure(
+    cond: &Expr,
+    body: &[Stmt],
+    safe_inv: &Dbm,
+    loop_mod_locals: &BTreeSet<LocalId>,
+    vmap: &FnVarMap,
+) -> Option<Expr> {
+    let ExprKind::Bin {
+        op: op @ (BinOp::Lt | BinOp::Le),
+        left,
+        right,
+    } = &cond.kind
+    else {
+        return None;
+    };
+    let ExprKind::Local(iv) = left.kind else {
+        return None;
+    };
+    let &iv_v = vmap.local_var.get(&iv)?;
+    let lim = eval_lin_expr(right, safe_inv, vmap)?;
+    if lim.var == iv_v || expr_references_any_local(right, loop_mod_locals) {
+        return None;
+    }
+    let Some(Stmt::Assign { local, value, .. }) = body.last() else {
+        return None;
+    };
+    if *local != iv {
+        return None;
+    }
+    let step = extract_pos_step_add(value, iv)?;
+    // Mandatory non-wrapping gate: `iv >= 0` and `lim_max <= I32_MAX - (step - 1)` (for `<`)
+    // or `lim_max <= I32_MAX - step` (for `<=`).
+    let iv_min = safe_inv.bounds(iv_v).0?;
+    let lim_max = eval_interval(right, safe_inv, vmap)?.1;
+    let max_safe_lim = if *op == BinOp::Lt {
+        crate::verify_dbm::I32_MAX_128 - (step - 1)
+    } else {
+        crate::verify_dbm::I32_MAX_128 - step
+    };
+    if iv_min < 0 || lim_max > max_safe_lim {
+        return None;
+    }
+    Some(Expr::unbranded(
+        Ty::I53,
+        cond.span,
+        ExprKind::I53Bin {
+            op: BinOp::Sub,
+            left: right.clone(),
+            right: left.clone(),
+            unchecked: true,
+            spec_exact: true,
+        },
+    ))
 }
 
 

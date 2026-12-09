@@ -23,7 +23,7 @@ use ibex_value::Value;
 use ibex_vm::object::put_own_prop_unchecked;
 use ibex_vm::{HostPromise, HostRoot, Vm, VmError, alloc_external_native_fn};
 use ibex_web_core::{
-    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,
+    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk_owned,
     http_stream_deliver_close, http_stream_deliver_error, is_signal_aborted,
     make_streaming_fetch_response, register_abort_hook, set_http_stream_host,
 };
@@ -92,7 +92,9 @@ impl StreamPullGate {
     }
 
     fn grant(&self, bytes: usize) {
-        let add = bytes.max(16 * 1024);
+        // Pipeline up to 128 KiB per active pull (hard-capped at MAX_STREAM_PULL_WINDOW = 256 KiB)
+        // so Tokio reads ahead while JS scans, eliminating 16 KiB lock-step ping-pongs (`LLP 0026.001` §2.1).
+        let add = bytes.max(128 * 1024);
         let mut cur = self.credit.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_add(add).min(MAX_STREAM_PULL_WINDOW);
@@ -100,11 +102,15 @@ impl StreamPullGate {
                 .credit
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => break,
+                Ok(_) => {
+                    if next > cur {
+                        self.notify.notify_one();
+                    }
+                    break;
+                }
                 Err(actual) => cur = actual,
             }
         }
-        self.notify.notify_one();
     }
 
     fn consume(&self, sent: usize) {
@@ -497,7 +503,7 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
             }
         }
         NetEvent::Chunk { id, bytes } => {
-            let _ = http_stream_deliver_chunk(vm, id, &bytes);
+            let _ = http_stream_deliver_chunk_owned(vm, id, bytes);
         }
         NetEvent::Close { id } => {
             let pf_opt = PENDING_FETCHES.with(|m| m.borrow_mut().remove(&id));

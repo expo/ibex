@@ -739,4 +739,118 @@ mod tests {
             assert_eq!((*b).value, 42.25);
         }
     }
+
+    #[test]
+    fn llp0026_001_external_gc_floor_does_not_thrash_above_4mib_live() {
+        let mut heap = Heap::new(32 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+        assert_eq!(heap.external_gc_bytes(), 512 * 1024);
+
+        // Pin 6 MiB of live external ArrayBuffers (> 4 MiB).
+        for _ in 0..6 {
+            let (ext_id, ept_handle) = heap
+                .alloc_external_gc(
+                    vec![0xABu8; 1024 * 1024].into_boxed_slice(),
+                    EPT_KIND_BUFFER,
+                    &mut roots,
+                )
+                .unwrap();
+            let ab = heap
+                .alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots)
+                .unwrap();
+            unsafe {
+                let p = heap.ptr_to_raw(ab) as *mut ArrayBufferCell;
+                (*p).header =
+                    CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 1024 * 1024);
+                (*p).proto = HeapPtr32::NULL;
+                (*p).ext_id = ext_id;
+                (*p).ept_handle = ept_handle;
+                (*p).ept_pad = 0;
+                (*p).props = HeapPtr32::NULL;
+                (*p).pad = 0;
+            }
+            roots.0.push(Value::from_object(ab));
+        }
+
+        // One major GC scales external_gc_bytes to ~12 MiB (2x live, NOT capped at 4 MiB!).
+        heap.collect_major(&mut roots).unwrap();
+        assert!(
+            heap.external_gc_bytes() >= 10 * 1024 * 1024,
+            "external_gc_bytes must scale with 2x live ({})",
+            heap.external_gc_bytes()
+        );
+        let major_before = heap.major_gcs;
+
+        // Allocate 100 transient 32 KiB external buffers (~3.2 MiB total); must NOT thrash!
+        for _ in 0..100 {
+            let _ = heap
+                .alloc_external_gc(
+                    vec![0x55u8; 32 * 1024].into_boxed_slice(),
+                    EPT_KIND_BUFFER,
+                    &mut roots,
+                )
+                .unwrap();
+        }
+        let major_delta = heap.major_gcs - major_before;
+        assert!(
+            major_delta <= 2,
+            "O(N^2) thrashing detected: {major_delta} major GCs for 100 transient 32 KiB allocs"
+        );
+    }
+
+    #[test]
+    fn llp0026_001_nursery_hwm_advise_preserves_live_old_a_tospace() {
+        let mut heap = Heap::new(16 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+
+        // Allocate a live object and promote it across two major GCs so to-space lands in old_a
+        // (`old_in_b == false`, immediately adjacent to `nursery_end`).
+        let live = heap.alloc_gc(16, &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(live) as *mut BoxedDoubleCell;
+            (*p).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+            (*p).value = 12345.625;
+        }
+        roots.0.push(Value::from_cell(live));
+
+        // Dirty > 512 KiB of the nursery, collect minor (so nursery_ptr resets to 0 while
+        // nursery_hwm still tracks the dirty pages!), then collect major twice so old_a is live.
+        for _ in 0..64 {
+            let s = heap.alloc_gc(12 * 1024, &mut roots).unwrap();
+            unsafe {
+                let p = heap.ptr_to_raw(s) as *mut StringInlineCell;
+                (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, (12 * 1024 - 16) as u32);
+                (*p).hash = 0;
+                (*p).byte_len = (12 * 1024 - 16) as u32;
+            }
+        }
+        assert!(heap.nursery_dirty_bytes() >= 512 * 1024);
+        heap.collect_minor(&mut roots).unwrap();
+        assert!(
+            heap.nursery_dirty_bytes() >= 512 * 1024,
+            "minor GC must retain nursery_dirty_bytes until major GC advises pages"
+        );
+        heap.collect_major(&mut roots).unwrap();
+        assert_eq!(heap.nursery_dirty_bytes(), 0);
+        // Dirty again and major-GC back into old_a (`old_in_b == false`).
+        for _ in 0..64 {
+            let s = heap.alloc_gc(12 * 1024, &mut roots).unwrap();
+            unsafe {
+                let p = heap.ptr_to_raw(s) as *mut StringInlineCell;
+                (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, (12 * 1024 - 16) as u32);
+                (*p).hash = 0;
+                (*p).byte_len = (12 * 1024 - 16) as u32;
+            }
+        }
+        heap.collect_major(&mut roots).unwrap();
+        assert!(!heap.old_in_b, "expected to-space back in old_a");
+        assert_eq!(heap.nursery_dirty_bytes(), 0);
+
+        let moved = roots.0[0].as_ptr().unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(moved) as *const BoxedDoubleCell;
+            assert_eq!((*p).header.kind(), Some(CellKind::BoxedDouble));
+            assert_eq!((*p).value, 12345.625);
+        }
+    }
 }

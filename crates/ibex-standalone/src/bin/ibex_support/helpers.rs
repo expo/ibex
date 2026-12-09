@@ -77,7 +77,12 @@ pub(super) fn build_aot_cli_binary(
     flags: u32,
 ) -> Result<u64, String> {
     let ibc_hash = fnv1a64(ibc_bytes);
+    let mut driver_o0 = false;
+    let mut extra_aot_obj: Option<Vec<u8>> = None;
+    let mut empty_aot = sel_opts.leaves_only;
+
     let mut c_src = if sel_opts.leaves_only {
+        driver_o0 = true;
         String::from("#include <stddef.h>\n#include <stdint.h>\n")
     } else {
         let pgo_feedback = match sel_opts.feedback {
@@ -115,29 +120,48 @@ pub(super) fn build_aot_cli_binary(
             pgo_feedback,
             ..EmitOptions::default()
         };
-        let compile_mask = if manifest.is_some() || effective_budget_kb.is_some() || sel_opts.text_report {
-            let report = ibex_aot::plan_selective_aot(
-                ibc_bytes,
-                manifest.as_ref(),
-                effective_budget_kb,
-                aot_opts,
-                &base_emit,
-            )?;
-            for sel in &report.unmatched_selectors {
-                eprintln!("ibex: warning: AOT selector \"{sel}\" matched no function in module");
-            }
-            if sel_opts.text_report {
-                eprint!("{}", report.format_report());
-            }
-            Some(report.compile_mask)
+        let (compile_mask, packed_obj) =
+            if manifest.is_some() || effective_budget_kb.is_some() || sel_opts.text_report {
+                let (report, obj) = ibex_aot::plan_selective_aot_with_obj(
+                    ibc_bytes,
+                    manifest.as_ref(),
+                    effective_budget_kb,
+                    aot_opts,
+                    &base_emit,
+                )?;
+                for sel in &report.unmatched_selectors {
+                    eprintln!("ibex: warning: AOT selector \"{sel}\" matched no function in module");
+                }
+                if sel_opts.text_report {
+                    eprint!("{}", report.format_report());
+                }
+                (Some(report.compile_mask), obj)
+            } else {
+                (None, None)
+            };
+
+        if compile_mask.as_ref().is_some_and(|m| !m.iter().any(|&b| b)) {
+            // 0 JS functions selected (`LLP 0026.000` §2.3): compile only the tiny `-O0` driver TU.
+            empty_aot = true;
+            driver_o0 = true;
+            String::from("#include <stddef.h>\n#include <stdint.h>\n")
+        } else if let Some(obj) = packed_obj
+            && aot_opts.emit_c_path.is_none()
+        {
+            // Reuse the final packed AOT `.o` from budget verification directly (`LLP 0026.000` §2.3),
+            // eliminating the redundant second Clang `-O2`/`-Os` pass over the JS AOT C source.
+            driver_o0 = true;
+            extra_aot_obj = Some(obj);
+            String::from(
+                "#include <stddef.h>\n#include <stdint.h>\nextern const uint64_t ibex_aot_ibc_hash;\nextern const uint32_t ibex_aot_abi_version;\nextern const void *const ibex_aot_fns[];\nextern const size_t ibex_aot_num_fns;\n",
+            )
         } else {
-            None
-        };
-        let emit_opts = EmitOptions {
-            compile_mask,
-            ..base_emit
-        };
-        emit_c_module_with_options(ibc_bytes, &emit_opts)?
+            let emit_opts = EmitOptions {
+                compile_mask,
+                ..base_emit
+            };
+            emit_c_module_with_options(ibc_bytes, &emit_opts)?
+        }
     };
     c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");
     for chunk in ibc_bytes.chunks(16) {
@@ -154,7 +178,7 @@ pub(super) fn build_aot_cli_binary(
     c_src.push_str(
         "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags, const void *const *leaves_ptr, size_t num_leaves);\nint main(void) {\n",
     );
-    let (hash_expr, abi_expr, fns_expr, num_fns_expr) = if sel_opts.leaves_only {
+    let (hash_expr, abi_expr, fns_expr, num_fns_expr) = if empty_aot {
         (
             format!("UINT64_C(0x{ibc_hash:016x})"),
             format!("{}u", ibex_aot::IBEX_AOT_ABI_VERSION),
@@ -194,8 +218,10 @@ pub(super) fn build_aot_cli_binary(
         .iter()
         .map(|l| (l.stem.as_str(), l.c_source.as_str()))
         .collect();
-    ibex_aot::link_c_with_runtime_and_ibx_leaves(
+    ibex_aot::link_driver_and_objs_with_ibx_leaves(
         &c_src,
+        driver_o0,
+        extra_aot_obj.as_deref(),
         &leaf_sources,
         ibc_hash,
         output_path,

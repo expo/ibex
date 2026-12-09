@@ -118,7 +118,8 @@ mod verify_v010;
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
 pub use diag::{
-    Diagnostic, Severity, TextEdit, apply_diagnostic_fixes, format_diagnostics_human,
+    Diagnostic, Severity, TextEdit, apply_diagnostic_fixes, apply_diagnostic_fixes_with_contracts,
+    format_diagnostics_human,
     format_diagnostics_json,
 };
 pub use emit_bundle::{
@@ -129,7 +130,10 @@ pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_module_to_binary, compile_c_to_binary, emit_h, emit_h_named};
 pub use emit_js::{JsEmitOptions, emit_js};
 pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
-pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
+pub use emit_rs::{
+    emit_dts, emit_rs, module_content_hash, module_content_hash_from_emitted,
+    module_content_hash_v2,
+};
 pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
 pub use emit_seam_c::{classify_seam_exports, emit_seam_c_bridge, seam_c_leaf_accessor_symbol};
 pub use emit_swift::{emit_modulemap, emit_swift};
@@ -388,6 +392,8 @@ mod v018_redteam_tests;
 mod agent_dx_tests;
 #[cfg(test)]
 mod v019_track1_tests;
+#[cfg(test)]
+mod llp0026_prover_tests;
 #[cfg(test)]
 mod v020_ergonomics_tests;
 #[cfg(test)]

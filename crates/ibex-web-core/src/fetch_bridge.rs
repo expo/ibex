@@ -94,12 +94,17 @@ fn web_data_err_to_js(vm: &mut Vm, err: WebDataError) -> Value {
 }
 
 fn alloc_u8_array(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
+    alloc_u8_array_owned(vm, bytes.to_vec())
+}
+
+fn alloc_u8_array_owned(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
+    let len = bytes.len();
     let mut scope = vm.root_scope();
-    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.to_vec().into_boxed_slice())
+    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.into_boxed_slice())
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     let h_ab = scope.root(Value::from_object(ab));
     let ab_ptr = scope.get_ptr(h_ab);
-    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())
+    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, len)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     Ok(Value::from_object(ta))
 }
@@ -631,12 +636,21 @@ pub fn make_streaming_fetch_response(
 
 /// Deliver an inbound body chunk to an open streaming `Response.body`.
 pub fn http_stream_deliver_chunk(vm: &mut Vm, stream_id: u64, bytes: &[u8]) -> Result<(), VmError> {
+    http_stream_deliver_chunk_owned(vm, stream_id, bytes.to_vec())
+}
+
+/// Zero-copy variant of [`http_stream_deliver_chunk`] taking ownership of the inbound `Vec<u8>`.
+pub fn http_stream_deliver_chunk_owned(
+    vm: &mut Vm,
+    stream_id: u64,
+    bytes: Vec<u8>,
+) -> Result<(), VmError> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
         return Err(VmError::Internal("web-fetch tier not installed".into()));
     }
     let mut scope = vm.root_scope();
-    let u8_v = alloc_u8_array(scope.vm(), bytes).map_err(|_| VmError::OutOfMemory)?;
+    let u8_v = alloc_u8_array_owned(scope.vm(), bytes).map_err(|_| VmError::OutOfMemory)?;
     let h_u8 = scope.root(u8_v);
     let a_fn = scope.vm().roots.atoms.intern("streamDeliverChunk");
     let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);

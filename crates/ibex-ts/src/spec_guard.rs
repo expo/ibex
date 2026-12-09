@@ -485,6 +485,7 @@ fn push_lock_viol(
         why: "The locked contract surface cannot be weakened silently during implementation repair.".to_owned(),
         fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without altering `requires`/`ensures`, or regenerate the lock baseline if the contract change is intentional.".to_owned(),
         edits: Vec::new(),
+        contract_edits: Vec::new(),
         origin: None,
     });
     violations.push(LockViolation {

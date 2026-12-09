@@ -14,7 +14,7 @@ use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a
 use ibex_compile::CompileDiagnostic;
 use ibex_standalone::bundler::{
     BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed,
-    compile_entry_detailed_with_mode, detect_stub_format,
+    compile_entry_detailed_with_opts, detect_stub_format,
 };
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
@@ -88,6 +88,7 @@ Build Options:
   --no-minify                Skip minification when bundling with Bun
   --no-lockdown              Disable CapSec intrinsic lockdown in built binary
   --no-web                   Disable Web Fetch globals in built binary
+  --no-cache                 Bypass persistent `.ibx.ts` leaf verification/object cache
 
 General:
   -h, --help                 Show this help
@@ -142,6 +143,7 @@ struct BuildOpts {
     aot_rt: Option<PathBuf>,
     aot_cc: Option<String>,
     emit_c: Option<PathBuf>,
+    no_cache: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -333,6 +335,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     let mut aot_rt: Option<PathBuf> = None;
     let mut aot_cc: Option<String> = None;
     let mut emit_c: Option<PathBuf> = None;
+    let mut no_cache = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -476,6 +479,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
             "--no-minify" => minify = false,
             "--no-lockdown" => no_lockdown = true,
             "--no-web" => web_fetch = false,
+            "--no-cache" => no_cache = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag:?} for `ibex build`"));
             }
@@ -525,6 +529,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
         aot_rt,
         aot_cc,
         emit_c,
+        no_cache,
     })))
 }
 
@@ -862,12 +867,13 @@ fn execute_build(opts: BuildOpts) -> i32 {
     } else {
         IbxLinkMode::Js
     };
-    let compiled = match compile_entry_detailed_with_mode(
+    let compiled = match compile_entry_detailed_with_opts(
         &opts.entry,
         opts.minify,
         opts.bundler,
         opts.snapshot,
         ibx_mode,
+        opts.no_cache,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -984,6 +990,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
             cc: opts.aot_cc.clone(),
             target_cpu: opts.target_cpu.clone(),
             optimize_size: opts.aot_size,
+            no_cache: opts.no_cache,
         };
         let sel_opts = StandaloneAotSelectOpts {
             leaves_only: opts.aot_leaves_only,

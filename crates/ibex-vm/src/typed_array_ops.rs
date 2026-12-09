@@ -475,11 +475,43 @@ pub fn builtin_typed_array_slice(
             typed_array_effective_len(scope.vm_ref(), ta_check)
         };
         let copy_count = count.min(cur_len.saturating_sub(begin as usize));
-        for i in 0..copy_count {
-            let sp = scope.get_ptr(h_this);
-            let v = typed_array_get_val(scope.vm(), sp, begin as usize + i)?;
-            let dp = scope.get_ptr(h_out);
-            typed_array_set_val(scope.vm(), dp, i, v)?;
+        // ES2024 §23.2.3.26 Step 22: fast `CopyDataBlockBytes` (`memmove`) when source and target
+        // share the same TypedArrayKind and both resolve to non-detached, writable raw byte ranges.
+        let fast_copied = {
+            let vm_ref = scope.vm_ref();
+            let sp_ptr = scope.get_ptr(h_this);
+            let dp_ptr = scope.get_ptr(h_out);
+            let s_cell = unsafe { &*(vm_ref.heap.ptr_to_raw(sp_ptr) as *const TypedArrayCell) };
+            let d_hdr = unsafe { *(vm_ref.heap.ptr_to_raw(dp_ptr) as *const CellHeader) };
+            if d_hdr.kind() == Some(CellKind::TypedArray) && d_hdr.aux() == s_cell.header.aux() {
+                let d_cell = unsafe { &*(vm_ref.heap.ptr_to_raw(dp_ptr) as *const TypedArrayCell) };
+                let elem_size = typed_array_elem_size(kind);
+                let nbytes = copy_count.saturating_mul(elem_size);
+                if !is_typed_array_detached(vm_ref, d_cell)
+                    && typed_array_effective_len(vm_ref, d_cell) >= copy_count
+                    && let (Some(src_b), Some(dst_b)) = (
+                        ta_resolve_bytes_ro(vm_ref, s_cell, (begin as usize) * elem_size, nbytes),
+                        ta_resolve_bytes_rw(vm_ref, d_cell, 0, nbytes),
+                    )
+                {
+                    unsafe {
+                        core::ptr::copy(src_b, dst_b, nbytes);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !fast_copied {
+            for i in 0..copy_count {
+                let sp = scope.get_ptr(h_this);
+                let v = typed_array_get_val(scope.vm(), sp, begin as usize + i)?;
+                let dp = scope.get_ptr(h_out);
+                typed_array_set_val(scope.vm(), dp, i, v)?;
+            }
         }
     }
     Ok(scope.get(h_out))

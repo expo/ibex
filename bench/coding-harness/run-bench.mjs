@@ -26,6 +26,7 @@ function parseFlags(argv) {
     arms: DEFAULT_ARMS.slice(),
     scenarios: DEFAULT_SCENARIOS.slice(),
     save: false,
+    runs: 5,
     s1Runs: 10,
     s4Ms: 4500,
     s2bDelayMs: 5,
@@ -36,6 +37,7 @@ function parseFlags(argv) {
     if (a === "--arms" && argv[i + 1]) cfg.arms = argv[++i].split(",").filter(Boolean);
     else if (a === "--scenarios" && argv[i + 1]) cfg.scenarios = argv[++i].split(",").filter(Boolean);
     else if (a === "--save") cfg.save = true;
+    else if (a === "--runs" && argv[i + 1]) cfg.runs = Math.max(1, Number(argv[++i]) || 5);
     else if (a === "--s1-runs" && argv[i + 1]) cfg.s1Runs = Math.max(1, Number(argv[++i]) || 10);
     else if (a === "--s4-ms" && argv[i + 1]) cfg.s4Ms = Math.max(2000, Number(argv[++i]) || 4500);
     else if (a === "--s2b-delay-ms" && argv[i + 1]) cfg.s2bDelayMs = Number(argv[++i]) || 5;
@@ -405,21 +407,28 @@ async function startMockServer() {
   };
 }
 
-// --- Build all 5 isolated headless arms ---
+// --- Build all 5 isolated headless arms (measuring both cold --no-cache and warm rebuilds) ---
 function buildArm(arm, buildDir, cfg) {
   const ibexBin = path.join(REPO_ROOT, "target/release/ibex");
   const ibexStub = path.join(REPO_ROOT, "target/release/ibex-stub");
   const ibexAotRt = path.join(REPO_ROOT, "target/release/libibex_standalone_aot_rt.a");
   const ibex3c = path.join(REPO_ROOT, "target/release/ibex3c");
   const outBin = path.join(buildDir, arm);
+  const cacheDir = path.join(buildDir, `cache-${arm}`);
+  fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(cacheDir, 0o700);
+  const envWithCache = { ...process.env, IBEX_LEAF_CACHE_DIR: cacheDir };
   const t0 = process.hrtime.bigint();
 
   let r;
+  let coldBuildMs = 0;
+  let warmBuildMs = null;
   if (arm === "bun-aot-idiomatic") {
     r = spawnSync(cfg.bunBin, ["build", "--compile", path.join(__dirname, "entry-bun-idiomatic.ts"), "--outfile", outBin], {
       cwd: REPO_ROOT,
       encoding: "utf8",
     });
+    coldBuildMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(1));
   } else if (arm === "bun-aot-emitted") {
     const emitDir = path.join(buildDir, "emitted");
     fs.mkdirSync(emitDir, { recursive: true });
@@ -451,38 +460,36 @@ function buildArm(arm, buildDir, cfg) {
       cwd: REPO_ROOT,
       encoding: "utf8",
     });
-  } else if (arm === "ibex-interp") {
-    r = spawnSync(
-      ibexBin,
-      ["build", "--profile", "sqlite", "--stub", ibexStub, path.join(__dirname, "entry-ibex.ts"), "-o", outBin],
-      { cwd: REPO_ROOT, encoding: "utf8" },
-    );
-  } else if (arm === "ibex-leaves") {
-    r = spawnSync(
-      ibexBin,
-      ["build", "--aot", "--aot-leaves-only", "--profile", "sqlite", "--aot-rt", ibexAotRt, path.join(__dirname, "entry-ibex.ts"), "-o", outBin],
-      { cwd: REPO_ROOT, encoding: "utf8" },
-    );
-  } else if (arm === "ibex-hybrid-128") {
-    r = spawnSync(
-      ibexBin,
-      [
-        "build",
-        "--aot",
-        "--aot-select",
-        "auto",
-        "--aot-text-budget-kb",
-        "128",
-        "--profile",
-        "sqlite",
-        "--aot-rt",
-        ibexAotRt,
-        path.join(__dirname, "entry-ibex.ts"),
-        "-o",
-        outBin,
-      ],
-      { cwd: REPO_ROOT, encoding: "utf8" },
-    );
+    coldBuildMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(1));
+  } else if (arm === "ibex-interp" || arm === "ibex-leaves" || arm === "ibex-hybrid-128") {
+    const baseArgs =
+      arm === "ibex-interp"
+        ? ["build", "--profile", "sqlite", "--stub", ibexStub, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
+        : arm === "ibex-leaves"
+          ? ["build", "--aot", "--aot-leaves-only", "--profile", "sqlite", "--aot-rt", ibexAotRt, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
+          : [
+              "build",
+              "--aot",
+              "--aot-select",
+              "auto",
+              "--aot-text-budget-kb",
+              "128",
+              "--profile",
+              "sqlite",
+              "--aot-rt",
+              ibexAotRt,
+              path.join(__dirname, "entry-ibex.ts"),
+              "-o",
+              outBin,
+            ];
+    r = spawnSync(ibexBin, baseArgs, { cwd: REPO_ROOT, encoding: "utf8", env: envWithCache });
+    coldBuildMs = Number((Number(process.hrtime.bigint() - t0) / 1e6).toFixed(1));
+    if (r.status === 0) {
+      const tw = process.hrtime.bigint();
+      const rw = spawnSync(ibexBin, baseArgs, { cwd: REPO_ROOT, encoding: "utf8", env: envWithCache });
+      if (rw.status !== 0) throw new Error(`Warm build failed for ${arm}:\n${rw.stdout}\n${rw.stderr}`);
+      warmBuildMs = Number((Number(process.hrtime.bigint() - tw) / 1e6).toFixed(1));
+    }
   } else {
     throw new Error(`Unknown arm: ${arm}`);
   }
@@ -490,9 +497,15 @@ function buildArm(arm, buildDir, cfg) {
   if (r.status !== 0) {
     throw new Error(`Build failed for ${arm}:\nstdout: ${r.stdout}\nstderr: ${r.stderr}`);
   }
-  const buildMs = Number(process.hrtime.bigint() - t0) / 1e6;
   const sizeBytes = fs.statSync(outBin).size;
-  return { bin: outBin, buildMs: Number(buildMs.toFixed(1)), sizeBytes, sizeMiB: toMiB(sizeBytes) };
+  return {
+    bin: outBin,
+    buildMs: coldBuildMs,
+    coldBuildMs,
+    warmBuildMs: warmBuildMs ?? coldBuildMs,
+    sizeBytes,
+    sizeMiB: toMiB(sizeBytes),
+  };
 }
 
 // --- S3 runner with live turn10/turn200 external memory sampling ---
@@ -552,6 +565,7 @@ async function runS3WithMarks(bin, url, repoDir, dbPath, server) {
 // --- S4 fleet runner (`N=1` and `N=10` concurrent processes) ---
 async function runS4Fleet(bin, url, repoDir, count, durationMs) {
   const procs = [];
+  const childBufs = [];
   const readyPromises = [];
   const roles = count === 1 ? ["active"] : ["idle", "idle", "idle", "idle", "idle", "active", "active", "active", "active", "active"];
 
@@ -572,10 +586,10 @@ async function runS4Fleet(bin, url, repoDir, count, durationMs) {
       });
     });
     let seenReady = false;
-    let buf = "";
+    const rec = { role, stdout: "" };
     ch.stdout.on("data", (d) => {
-      buf += d.toString("utf8");
-      if (!seenReady && buf.includes("READY")) {
+      rec.stdout += d.toString("utf8");
+      if (!seenReady && rec.stdout.includes("READY")) {
         seenReady = true;
         readyResolve();
       }
@@ -584,6 +598,7 @@ async function runS4Fleet(bin, url, repoDir, count, durationMs) {
       stderr += d.toString("utf8");
     });
     procs.push(ch);
+    childBufs.push(rec);
     readyPromises.push(readyP);
   }
 
@@ -602,7 +617,7 @@ async function runS4Fleet(bin, url, repoDir, count, durationMs) {
     if (snap.rssBytes > bestRss) bestRss = snap.rssBytes;
   }
 
-  // Wait cleanly for all children to finish
+  // Wait cleanly for all children to finish and verify active tab streaming work + parity
   await Promise.all(
     procs.map(
       (ch) =>
@@ -612,11 +627,36 @@ async function runS4Fleet(bin, url, repoDir, count, durationMs) {
         }),
     ),
   );
+  let activeEventsTotal = 0;
+  let lastFnv = "";
+  for (const rec of childBufs) {
+    const jsonLine = rec.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.startsWith("{"))
+      .pop();
+    if (!jsonLine) {
+      throw new Error(`S4 child (${rec.role}) produced no JSON summary: ${rec.stdout}`);
+    }
+    const parsed = JSON.parse(jsonLine);
+    if (rec.role === "active") {
+      if (!(parsed.totalEvents > 0 && parsed.totalBytes > 0)) {
+        throw new Error(`S4 active tab did 0 work: ${jsonLine}`);
+      }
+      activeEventsTotal += parsed.totalEvents;
+      if (!lastFnv) lastFnv = parsed.lastFnv || "";
+      else if (parsed.lastFnv && parsed.lastFnv !== lastFnv) {
+        throw new Error(`S4 active tab FNV mismatch: ${lastFnv} vs ${parsed.lastFnv}`);
+      }
+    }
+  }
   return {
     n: count,
     metric,
     primaryMiB: toMiB(bestPrimary),
     rssMiB: toMiB(bestRss),
+    activeEventsTotal,
+    lastFnv,
   };
 }
 
@@ -643,16 +683,18 @@ function printSummaryTable(report) {
 
   const header = [
     "Arm".padEnd(18),
-    "Size".padStart(8),
-    "S1 ms".padStart(8),
-    "S2a CPU".padStart(9),
-    "S2b 64/128".padStart(14),
-    "S2b gz 64/128".padStart(15),
-    "S3 ms".padStart(9),
-    "S3 drift".padStart(10),
-    "S4 N=1".padStart(9),
-    "S4 N=10".padStart(9),
-    "Delta/tab".padStart(10),
+    "Size".padStart(7),
+    "Build C/W".padStart(12),
+    "S1 ms".padStart(7),
+    "S2a scan".padStart(9),
+    "S2a wall".padStart(9),
+    "S2b 64/128".padStart(13),
+    "S2b gz 64/128".padStart(14),
+    "S3 ms".padStart(8),
+    "S3 drift".padStart(9),
+    "S4 N=1".padStart(8),
+    "S4 N=10".padStart(8),
+    "Delta/tab".padStart(9),
   ].join(" | ");
   console.log(header);
   console.log("-".repeat(header.length));
@@ -660,8 +702,13 @@ function printSummaryTable(report) {
   for (const arm of arms) {
     const a = report.arms[arm];
     const size = `${a.build.sizeMiB.toFixed(2)}M`;
+    const bld =
+      a.build.warmBuildMs !== a.build.coldBuildMs
+        ? `${Math.round(a.build.coldBuildMs)}/${Math.round(a.build.warmBuildMs)}`
+        : `${Math.round(a.build.coldBuildMs)}ms`;
     const s1 = a.s1 ? `${a.s1.medianWallMs.toFixed(1)}` : "-";
     const s2a = a.s2a ? `${a.s2a.totalCpuMs.toFixed(1)}ms` : "-";
+    const s2aw = a.s2a ? `${a.s2a.wallMs.toFixed(1)}ms` : "-";
     const s2bP = a.s2b ? `${a.s2b.plain64.peakFootprintMiB}/${a.s2b.plain128.peakFootprintMiB}M` : "-";
     const s2bG = a.s2b ? `${a.s2b.gzip64.peakFootprintMiB}/${a.s2b.gzip128.peakFootprintMiB}M` : "-";
     const s3 = a.s3 ? `${a.s3.totalMs.toFixed(0)}ms` : "-";
@@ -672,16 +719,18 @@ function printSummaryTable(report) {
     console.log(
       [
         arm.padEnd(18),
-        size.padStart(8),
-        s1.padStart(8),
+        size.padStart(7),
+        bld.padStart(12),
+        s1.padStart(7),
         s2a.padStart(9),
-        s2bP.padStart(14),
-        s2bG.padStart(15),
-        s3.padStart(9),
-        s3d.padStart(10),
-        s4_1.padStart(9),
-        s4_10.padStart(9),
-        s4_d.padStart(10),
+        s2aw.padStart(9),
+        s2bP.padStart(13),
+        s2bG.padStart(14),
+        s3.padStart(8),
+        s3d.padStart(9),
+        s4_1.padStart(8),
+        s4_10.padStart(8),
+        s4_d.padStart(9),
       ].join(" | "),
     );
   }
@@ -731,6 +780,7 @@ async function main() {
       cpus: os.cpus()[0]?.model || "unknown",
       bunVersion: bunVersion(cfg.bunBin),
       memMetric: process.platform === "darwin" ? "phys_footprint" : "pss",
+      runs: cfg.runs,
       s1Runs: cfg.s1Runs,
       s4Ms: cfg.s4Ms,
     },
@@ -741,7 +791,7 @@ async function main() {
     for (const arm of cfg.arms) {
       console.log(`\n[build] ${arm}...`);
       const build = buildArm(arm, buildDir, cfg);
-      console.log(`  built ${build.sizeMiB} MiB in ${build.buildMs} ms`);
+      console.log(`  built ${build.sizeMiB} MiB in ${build.coldBuildMs} ms cold / ${build.warmBuildMs} ms warm`);
       const armRes = { build };
 
       if (cfg.scenarios.includes("s1")) {
@@ -771,16 +821,43 @@ async function main() {
       }
 
       if (cfg.scenarios.includes("s2a")) {
-        const r = await runTimed(build.bin, ["--mode", "s2a", "--url", server.url]);
-        const j = JSON.parse(r.stdout);
+        const samples = [];
+        for (let i = 0; i < cfg.runs; i++) {
+          const r = await runTimed(build.bin, ["--mode", "s2a", "--url", server.url]);
+          const j = JSON.parse(r.stdout);
+          if (samples.length > 0 && j.digestSha256 !== samples[0].digestSha256) {
+            throw new Error(`S2a non-deterministic digest in ${arm}`);
+          }
+          samples.push({
+            ...j,
+            outerWallMs: Number(r.wallMs.toFixed(2)),
+            procCpuMs: Number(r.cpuMs.toFixed(1)),
+            peakFootprintMiB: toMiB(r.peakFootprintBytes),
+            maxRssMiB: toMiB(r.maxRssBytes),
+          });
+        }
+        const walls = samples.map((s) => s.wallMs);
+        const cpus = samples.map((s) => s.totalCpuMs);
         armRes.s2a = {
-          ...j,
-          outerWallMs: Number(r.wallMs.toFixed(2)),
-          procCpuMs: Number(r.cpuMs.toFixed(1)),
-          peakFootprintMiB: toMiB(r.peakFootprintBytes),
-          maxRssMiB: toMiB(r.maxRssBytes),
+          ...samples[0],
+          runs: cfg.runs,
+          totalCpuMs: Number(median(cpus).toFixed(2)),
+          minCpuMs: Number(Math.min(...cpus).toFixed(2)),
+          maxCpuMs: Number(Math.max(...cpus).toFixed(2)),
+          wallMs: Number(median(walls).toFixed(2)),
+          minWallMs: Number(Math.min(...walls).toFixed(2)),
+          maxWallMs: Number(Math.max(...walls).toFixed(2)),
+          p50Ms: Number(median(samples.map((s) => s.p50Ms)).toFixed(4)),
+          p95Ms: Number(median(samples.map((s) => s.p95Ms)).toFixed(4)),
+          p99Ms: Number(median(samples.map((s) => s.p99Ms)).toFixed(4)),
+          outerWallMs: Number(median(samples.map((s) => s.outerWallMs)).toFixed(2)),
+          procCpuMs: Number(median(samples.map((s) => s.procCpuMs)).toFixed(1)),
+          peakFootprintMiB: Number(median(samples.map((s) => s.peakFootprintMiB)).toFixed(2)),
+          maxRssMiB: Number(median(samples.map((s) => s.maxRssMiB)).toFixed(2)),
         };
-        console.log(`  [S2a] events=${j.events} | cpu=${j.totalCpuMs} ms (p50=${j.p50Ms}, p99=${j.p99Ms}) | footprint=${armRes.s2a.peakFootprintMiB} MiB`);
+        console.log(
+          `  [S2a x${cfg.runs}] events=${armRes.s2a.events} | scan=${armRes.s2a.totalCpuMs} ms (p50=${armRes.s2a.p50Ms}, p99=${armRes.s2a.p99Ms}) | wall=${armRes.s2a.wallMs} ms [${armRes.s2a.minWallMs}..${armRes.s2a.maxWallMs}] | footprint=${armRes.s2a.peakFootprintMiB} MiB`,
+        );
       }
 
       if (cfg.scenarios.includes("s2b")) {
@@ -814,12 +891,38 @@ async function main() {
       }
 
       if (cfg.scenarios.includes("s3")) {
+        const samples = [];
+        for (let i = 0; i < cfg.runs; i++) {
+          restoreRepoTargets(repoDir, targetSnapshots);
+          const dbPath = path.join(workDir, `session-${arm}-${i}.db`);
+          const s3r = await runS3WithMarks(build.bin, server.url, repoDir, dbPath, server);
+          if (samples.length > 0 && s3r.digestSha256 !== samples[0].digestSha256) {
+            throw new Error(`S3 non-deterministic digest in ${arm}`);
+          }
+          samples.push(s3r);
+        }
         restoreRepoTargets(repoDir, targetSnapshots);
-        const dbPath = path.join(workDir, `session-${arm}.db`);
-        armRes.s3 = await runS3WithMarks(build.bin, server.url, repoDir, dbPath, server);
-        restoreRepoTargets(repoDir, targetSnapshots);
+        const totals = samples.map((s) => s.totalMs);
+        armRes.s3 = {
+          ...samples[0],
+          runs: cfg.runs,
+          fuzzyMs: Number(median(samples.map((s) => s.fuzzyMs)).toFixed(2)),
+          diffMs: Number(median(samples.map((s) => s.diffMs)).toFixed(2)),
+          spawnMs: Number(median(samples.map((s) => s.spawnMs)).toFixed(2)),
+          sqliteMs: Number(median(samples.map((s) => s.sqliteMs)).toFixed(2)),
+          resumeMs: Number(median(samples.map((s) => s.resumeMs)).toFixed(2)),
+          totalMs: Number(median(totals).toFixed(2)),
+          minTotalMs: Number(Math.min(...totals).toFixed(2)),
+          maxTotalMs: Number(Math.max(...totals).toFixed(2)),
+          outerWallMs: Number(median(samples.map((s) => s.outerWallMs)).toFixed(2)),
+          turn10MemMiB: Number(median(samples.map((s) => s.turn10MemMiB)).toFixed(2)),
+          turn200MemMiB: Number(median(samples.map((s) => s.turn200MemMiB)).toFixed(2)),
+          driftMiB: Number(median(samples.map((s) => s.driftMiB)).toFixed(2)),
+          turn10RssMiB: Number(median(samples.map((s) => s.turn10RssMiB)).toFixed(2)),
+          turn200RssMiB: Number(median(samples.map((s) => s.turn200RssMiB)).toFixed(2)),
+        };
         console.log(
-          `  [S3] total=${armRes.s3.totalMs} ms (fuzzy=${armRes.s3.fuzzyMs}, diff=${armRes.s3.diffMs}, spawn=${armRes.s3.spawnMs}, sqlite=${armRes.s3.sqliteMs}, resume=${armRes.s3.resumeMs}) | mem turn10->200=${armRes.s3.turn10MemMiB}->${armRes.s3.turn200MemMiB} MiB`,
+          `  [S3 x${cfg.runs}] median=${armRes.s3.totalMs} ms [${armRes.s3.minTotalMs}..${armRes.s3.maxTotalMs}] (fuzzy=${armRes.s3.fuzzyMs}, diff=${armRes.s3.diffMs}, spawn=${armRes.s3.spawnMs}, sqlite=${armRes.s3.sqliteMs}, resume=${armRes.s3.resumeMs}) | mem turn10->200=${armRes.s3.turn10MemMiB}->${armRes.s3.turn200MemMiB} MiB`,
         );
       }
 
@@ -846,6 +949,7 @@ async function main() {
       }
     }
     if (cfg.scenarios.includes("s3")) assertParity(report.arms, "S3", (a) => a.s3?.digestSha256);
+    if (cfg.scenarios.includes("s4")) assertParity(report.arms, "S4", (a) => a.s4?.n1?.lastFnv);
     console.log("\n[PARITY] 100% SHA-256 bit-exact parity verified across all arms!");
 
     printSummaryTable(report);

@@ -134,22 +134,24 @@ impl LinkedSource {
                     d.file = seg.display_path.clone();
                     d.line = ol;
                     d.col = oc;
-                    d.edits.retain_mut(|ed| {
-                        let end_mapped = if ed.end > ed.start {
-                            seg.map_combined_byte_end(ed.end)
-                        } else {
-                            seg.map_combined_byte(ed.end)
-                        };
-                        if let (Some((os, _, _)), Some((oe, _, _))) =
-                            (seg.map_combined_byte(ed.start), end_mapped)
-                        {
-                            ed.start = os;
-                            ed.end = oe;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    for edit_list in [&mut d.edits, &mut d.contract_edits] {
+                        edit_list.retain_mut(|ed| {
+                            let end_mapped = if ed.end > ed.start {
+                                seg.map_combined_byte_end(ed.end)
+                            } else {
+                                seg.map_combined_byte(ed.end)
+                            };
+                            if let (Some((os, _, _)), Some((oe, _, _))) =
+                                (seg.map_combined_byte(ed.start), end_mapped)
+                            {
+                                ed.start = os;
+                                ed.end = oe;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
                     break;
                 }
             }
@@ -358,6 +360,7 @@ pub fn link_module_path_with_entry_src(
             why: "The compiler needs to read the entry `.ibx.ts` file from disk.".into(),
             fix_hint: "Check that the file path exists and is readable.".into(),
             edits: Vec::new(),
+            contract_edits: Vec::new(),
             origin: None,
         }]
     })?;
@@ -631,6 +634,7 @@ impl LinkState {
                             why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
                             fix_hint: "Verify the relative import path.".into(),
                             edits: Vec::new(),
+                            contract_edits: Vec::new(),
                             origin: None,
                         });
                         return;
@@ -649,6 +653,7 @@ impl LinkState {
                             why: "Only built-in `@ibex/std/*` modules are embedded in the compiler.".into(),
                             fix_hint: "Use one of `@ibex/std/{result,algo,bitset,text,hash,json,pool,map,crypto,dfa}`.".into(),
                             edits: Vec::new(),
+                            contract_edits: Vec::new(),
                             origin: None,
                         });
                         return;

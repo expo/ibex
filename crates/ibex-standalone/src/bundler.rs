@@ -4,7 +4,7 @@
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::native_resolver::{
     CompiledIbxLeaf, IbxLinkMode, NativeCompileError, NativeCompileResult,
-    compile_entry_native_with_mode,
+    compile_entry_native_with_mode_opts,
 };
 use ibex_compile::{CompileDiagnostic, CompileOptions, compile_source};
 use std::collections::BTreeSet;
@@ -94,9 +94,33 @@ pub fn compile_entry_detailed_with_mode(
     return_module_namespace: bool,
     ibx_mode: IbxLinkMode,
 ) -> Result<CompiledEntry, BundleError> {
+    compile_entry_detailed_with_opts(
+        entry,
+        minify,
+        mode,
+        return_module_namespace,
+        ibx_mode,
+        false,
+    )
+}
+
+/// Same as [`compile_entry_detailed_with_mode`], additionally forwarding `no_cache` (`LLP 0026.003`).
+pub fn compile_entry_detailed_with_opts(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
-        match compile_entry_native_with_mode(entry, return_module_namespace, ibx_mode)? {
+        match compile_entry_native_with_mode_opts(
+            entry,
+            return_module_namespace,
+            ibx_mode,
+            no_cache,
+        )? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 return Ok(CompiledEntry {

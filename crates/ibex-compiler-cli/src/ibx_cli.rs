@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use ibex_ts::{
     CEmitOptions, ContractMode, Diagnostic, FalsifyOptions, JsEmitOptions, ModuleTheoremLock,
-    SelfAuditOptions, Severity, WasmEmitOptions, analyze_spec_strength, apply_diagnostic_fixes,
+    SelfAuditOptions, Severity, WasmEmitOptions, analyze_spec_strength,
+    apply_diagnostic_fixes_with_contracts,
     bundle_output_paths, check_and_certify_path, check_and_certify_path_with_entry_src,
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
     check_theorem_lock, compile_c_module_to_binary, compile_to_ibc, compile_wasm_module,
@@ -171,6 +172,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut auto_fix = false;
     let mut explicit_fix = false;
     let mut fix_dry_run = false;
+    let mut fix_contracts = false;
     let mut contracts_mode = ContractMode::Boundary;
     let mut contracts_explicit = false;
     let mut run_verify = false;
@@ -313,6 +315,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--fix-dry-run" => {
                 auto_fix = true;
                 fix_dry_run = true;
+            }
+            "--fix-contracts" => {
+                fix_contracts = true;
             }
             "--target" => {
                 i += 1;
@@ -467,7 +472,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--depfile <out.d>] [--bundle <dir>] [--emit-leaves <dir> <files|dirs...>] [--init [dir] [--node-modules] [--json]] [--test <file.ibx.ts> [--fast] [--ubsan] [--filter <sub >] [--no-node] [--json]] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--depfile <out.d>] [--bundle <dir>] [--emit-leaves <dir> <files|dirs...>] [--init [dir] [--node-modules] [--json]] [--test <file.ibx.ts> [--fast] [--ubsan] [--filter <sub >] [--no-node] [--json]] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--fix-contracts] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -610,6 +615,12 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     }
     if explicit_fix && fix_dry_run {
         return fail_early(2, "cannot combine `--fix` with `--fix-dry-run`".into());
+    }
+    if fix_contracts && !auto_fix {
+        return fail_early(
+            2,
+            "`--fix-contracts` must be combined with `--fix` or `--fix-dry-run`".into(),
+        );
     }
 
     let Some(input_path) = input else {
@@ -769,7 +780,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                         .filter(|d| d.file == canon_str || d.file == raw_str)
                         .cloned()
                         .collect();
-                    let (next, applied) = apply_diagnostic_fixes(&src, &entry_diags);
+                    let (next, applied) =
+                        apply_diagnostic_fixes_with_contracts(&src, &entry_diags, fix_contracts);
                     if applied == 0 {
                         final_diags = diags;
                         break;
@@ -928,6 +940,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                             why: "Differential audit between checked and optimized lowerings detected a soundness or parity mismatch.".to_owned(),
                             fix_hint: "Report this compiler soundness violation with the minimal reproducer.".to_owned(),
                             edits: Vec::new(),
+                            contract_edits: Vec::new(),
                             origin: None,
                         });
                     }

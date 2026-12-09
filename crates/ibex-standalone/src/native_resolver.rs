@@ -7,6 +7,7 @@
 
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::bundler::{ALL_NODE_BARE, NODE_NAMED_EXPORTS, StubProfile};
+use ibex_aot::leaf_cache::{self, Sha256Hasher, TrustedCacheDir};
 use ibex_compile::{
     CompileDiagnostic, CompileOptions, ImportKind, ModuleFormat, ModuleResolver, ResolveError,
     ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
@@ -118,6 +119,8 @@ struct StandaloneResolver {
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
     ibx_mode: IbxLinkMode,
+    no_cache: bool,
+    leaf_cache_dir: Option<TrustedCacheDir>,
     esm_resolver: Resolver,
     cjs_resolver: Resolver,
     used_node: BTreeSet<String>,
@@ -134,12 +137,19 @@ struct StandaloneResolver {
 }
 
 impl StandaloneResolver {
-    fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode) -> Self {
+    fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode, no_cache: bool) -> Self {
         let (esm_resolver, cjs_resolver) = build_resolvers();
+        let leaf_cache_dir = if no_cache {
+            None
+        } else {
+            TrustedCacheDir::open(false)
+        };
         Self {
             entry_canon,
             inline_entry: None,
             ibx_mode,
+            no_cache,
+            leaf_cache_dir,
             esm_resolver,
             cjs_resolver,
             used_node: BTreeSet::new(),
@@ -156,13 +166,88 @@ impl StandaloneResolver {
         }
     }
 
+    fn stable_leaf_stem_and_prefix(&self, resolved_path: &Path) -> (String, String) {
+        let base_dir = self
+            .entry_canon
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let rel = compute_rel_path(base_dir, resolved_path);
+        let digest = leaf_cache::sha256_bytes(rel.as_bytes());
+        let short8 = leaf_cache::hex_encode(&digest[..4]);
+        let raw_base = resolved_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_suffix(".ibx.ts"))
+            .unwrap_or("kernel");
+        let clean_base = ibex_ts::sanitize_c_stem(raw_base);
+        let mut prefix = format!("ibx_leaf_{short8}_");
+        let mut stem = format!("ibx_leaf_{short8}_{clean_base}");
+        if self.ibx_leaves.iter().any(|l| l.prefix == prefix) {
+            let short16 = leaf_cache::hex_encode(&digest[..8]);
+            prefix = format!("ibx_leaf_{short16}_");
+            stem = format!("ibx_leaf_{short16}_{clean_base}");
+        }
+        (stem, prefix)
+    }
+
     fn compile_ibx_module(&mut self, resolved_path: &Path, is_first_party: bool) -> Result<String, ResolveError> {
         let allow_native = self.ibx_mode == IbxLinkMode::AotSeam && is_first_party;
         let cache_key = (resolved_path.to_path_buf(), allow_native);
         if let Some(cached) = self.ibx_cache.get(&cache_key) {
             return Ok(cached.clone());
         }
-        let cm = match ibex_ts::check_and_certify_path(resolved_path, false) {
+
+        // Single source-graph read (`LLP 0026.003` §2.1): link `.ibx.ts` imports once and key Tier A
+        // on the combined transitive source + compiler executable SHA-256 (never absolute paths).
+        let linked = match ibex_ts::link_module_path(resolved_path) {
+            Ok(l) => l,
+            Err(diags) => {
+                let err = ibx_diags_to_native_error(&diags);
+                let msg = err.message.clone();
+                self.ibx_error = Some(err);
+                return Err(ResolveError::new(msg));
+            }
+        };
+
+        let (stem, prefix) = if allow_native {
+            self.stable_leaf_stem_and_prefix(resolved_path)
+        } else {
+            (String::new(), String::new())
+        };
+
+        let tier_a_key = if !self.no_cache
+            && self.leaf_cache_dir.is_some()
+            && let Some(exe_fp) = leaf_cache::exe_fingerprint()
+        {
+            let mut h = Sha256Hasher::new();
+            h.update_field(b"ibx-tier-a-v1");
+            h.update_field(&exe_fp);
+            h.update_field(&[u8::from(allow_native), u8::from(is_first_party), 0u8]);
+            h.update_field(stem.as_bytes());
+            h.update_field(prefix.as_bytes());
+            h.update_field(b"boundary");
+            h.update_field(linked.combined.as_bytes());
+            let k = h.finalize();
+            let entry_name = format!("a_{}.bin", leaf_cache::hex_encode(&k));
+            Some((k, entry_name))
+        } else {
+            None
+        };
+
+        if let (Some(cdir), Some((key, entry_name))) = (&self.leaf_cache_dir, &tier_a_key)
+            && let Some(payload) = cdir.read_envelope(entry_name, key)
+        {
+            if let Some((js_src, leaf_opt)) = decode_tier_a_payload(&payload, allow_native, &stem, &prefix) {
+                if let Some(leaf) = leaf_opt {
+                    self.ibx_leaves.push(leaf);
+                }
+                self.ibx_cache.insert(cache_key, js_src.clone());
+                return Ok(js_src);
+            }
+            cdir.remove(entry_name);
+        }
+
+        let cm = match ibex_ts::check_and_certify_linked(&linked, false) {
             Ok(cm) => cm,
             Err(diags) => {
                 let err = ibx_diags_to_native_error(&diags);
@@ -179,18 +264,32 @@ impl StandaloneResolver {
 
         // Security fence (LLP 0020.027 §2.2): only nativize first-party (non-`node_modules`) leaves under `--aot`.
         let js_src = if allow_native {
-            let leaf_idx = self.ibx_leaves.len();
-            let raw_base = resolved_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_suffix(".ibx.ts"))
-                .unwrap_or("kernel");
-            let clean_base = ibex_ts::sanitize_c_stem(raw_base);
-            let stem = format!("ibx_leaf_{leaf_idx}_{clean_base}");
-            let prefix = format!("ibx_leaf_{leaf_idx}_");
             let source_bytes = cm.source.as_bytes();
-            let content_hash =
-                ibex_ts::module_content_hash_v2(&cm.module, &stem, &prefix, source_bytes);
+            let mut c_source = ibex_ts::emit_c(
+                &cm.module,
+                &ibex_ts::CEmitOptions {
+                    emit_main: false,
+                    symbol_prefix: prefix.clone(),
+                    contracts: ibex_ts::ContractMode::Boundary,
+                    ..ibex_ts::CEmitOptions::default()
+                },
+            );
+            let esm_js = ibex_ts::emit_js(
+                &cm.module,
+                &ibex_ts::JsEmitOptions {
+                    esm_exports: true,
+                    emit_runner: false,
+                    contracts: ibex_ts::ContractMode::Boundary,
+                    ..ibex_ts::JsEmitOptions::default()
+                },
+            );
+            let content_hash = ibex_ts::module_content_hash_from_emitted(
+                &cm.module,
+                &c_source,
+                &esm_js,
+                &stem,
+                source_bytes,
+            );
             let source_sha256 = ibex_ts::sha256_hex(source_bytes);
             let is_t0 = ibex_ts::module_all_exports_bounded_t0(&cm.module, &cm.report);
             let seam_opts = ibex_ts::SeamEmitOptions {
@@ -201,19 +300,20 @@ impl StandaloneResolver {
                 content_hash,
                 is_t0,
             };
-            let mut c_source = ibex_ts::emit_c(
-                &cm.module,
-                &ibex_ts::CEmitOptions {
-                    emit_main: false,
-                    symbol_prefix: prefix.clone(),
-                    contracts: ibex_ts::ContractMode::Boundary,
-                    ..ibex_ts::CEmitOptions::default()
-                },
-            );
             c_source.push_str(&ibex_ts::emit_seam_c_bridge(&cm.module, &seam_opts));
             let (native_exports, js_only_exports) = ibex_ts::classify_seam_exports(&cm.module);
             let accessor_symbol = ibex_ts::seam_c_leaf_accessor_symbol(&prefix);
             let wrapper_js = ibex_ts::emit_seam_js_with_meta(&cm.module, &stem, content_hash, true);
+            if let (Some(cdir), Some((key, entry_name))) = (&self.leaf_cache_dir, &tier_a_key) {
+                let payload = encode_tier_a_native(
+                    &wrapper_js,
+                    &accessor_symbol,
+                    &c_source,
+                    &native_exports,
+                    &js_only_exports,
+                );
+                cdir.write_envelope(entry_name, key, &payload);
+            }
             self.ibx_leaves.push(CompiledIbxLeaf {
                 stem,
                 prefix,
@@ -224,7 +324,7 @@ impl StandaloneResolver {
             });
             wrapper_js
         } else {
-            ibex_ts::emit_js(
+            let js = ibex_ts::emit_js(
                 &cm.module,
                 &ibex_ts::JsEmitOptions {
                     esm_exports: true,
@@ -232,7 +332,12 @@ impl StandaloneResolver {
                     contracts: ibex_ts::ContractMode::Boundary,
                     ..ibex_ts::JsEmitOptions::default()
                 },
-            )
+            );
+            if let (Some(cdir), Some((key, entry_name))) = (&self.leaf_cache_dir, &tier_a_key) {
+                let payload = encode_tier_a_js(&js);
+                cdir.write_envelope(entry_name, key, &payload);
+            }
+            js
         };
         self.ibx_cache.insert(cache_key, js_src.clone());
         Ok(js_src)
@@ -578,10 +683,21 @@ pub fn compile_entry_native_with_mode(
     return_module_namespace: bool,
     ibx_mode: IbxLinkMode,
 ) -> Result<NativeCompileResult, NativeCompileError> {
+    compile_entry_native_with_mode_opts(entry, return_module_namespace, ibx_mode, false)
+}
+
+/// Same as [`compile_entry_native_with_mode`], additionally controlling whether the persistent
+/// content-addressed `.ibx.ts` Tier A cache (`LLP 0026.003`) is bypassed (`no_cache`).
+pub fn compile_entry_native_with_mode_opts(
+    entry: &Path,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+) -> Result<NativeCompileResult, NativeCompileError> {
     let entry_canon = fs::canonicalize(entry)
         .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
     let entry_id = entry_canon.to_string_lossy().into_owned();
-    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode);
+    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode, no_cache);
     let opts = CompileOptions {
         filename: entry_id.clone(),
         return_module_namespace,
@@ -674,7 +790,7 @@ pub fn compile_inline_source(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
     if is_script {
-        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js);
+        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false);
         resolver.scan_source_features(source);
         let opts = CompileOptions {
             is_typescript: true,
@@ -696,7 +812,7 @@ pub fn compile_inline_source(
         });
     }
 
-    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js);
+    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
     let opts = CompileOptions {
         is_typescript: true,
@@ -759,6 +875,125 @@ fn is_third_party_leaf(logical_path: &Path, canon_path: &Path, entry_canon: &Pat
         }
     };
     diverges_into_nm(logical_path) || diverges_into_nm(canon_path)
+}
+
+fn compute_rel_path(base_dir: &Path, target: &Path) -> String {
+    let base_comps: Vec<_> = base_dir.components().collect();
+    let target_comps: Vec<_> = target.components().collect();
+    let common = base_comps
+        .iter()
+        .zip(target_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return target.to_string_lossy().replace('\\', "/");
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..base_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for c in &target_comps[common..] {
+        parts.push(c.as_os_str().to_string_lossy().into_owned());
+    }
+    parts.join("/")
+}
+
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn put_str_vec(buf: &mut Vec<u8>, items: &[String]) {
+    buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for s in items {
+        put_str(buf, s);
+    }
+}
+
+fn take_str(slice: &[u8]) -> Option<(String, &[u8])> {
+    let len = u32::from_le_bytes(slice.get(..4)?.try_into().ok()?) as usize;
+    let body = slice.get(4..4 + len)?;
+    let s = std::str::from_utf8(body).ok()?.to_owned();
+    Some((s, &slice[4 + len..]))
+}
+
+fn take_str_vec(mut slice: &[u8]) -> Option<(Vec<String>, &[u8])> {
+    let count = u32::from_le_bytes(slice.get(..4)?.try_into().ok()?) as usize;
+    if count > 65536 {
+        return None;
+    }
+    slice = &slice[4..];
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (s, rest) = take_str(slice)?;
+        out.push(s);
+        slice = rest;
+    }
+    Some((out, slice))
+}
+
+fn encode_tier_a_js(js_src: &str) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1 + 4 + js_src.len());
+    buf.push(0u8);
+    put_str(&mut buf, js_src);
+    buf
+}
+
+fn encode_tier_a_native(
+    wrapper_js: &str,
+    accessor_symbol: &str,
+    c_source: &str,
+    native_exports: &[String],
+    js_only_exports: &[String],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(
+        1 + 16 + wrapper_js.len() + accessor_symbol.len() + c_source.len(),
+    );
+    buf.push(1u8);
+    put_str(&mut buf, wrapper_js);
+    put_str(&mut buf, accessor_symbol);
+    put_str(&mut buf, c_source);
+    put_str_vec(&mut buf, native_exports);
+    put_str_vec(&mut buf, js_only_exports);
+    buf
+}
+
+fn decode_tier_a_payload(
+    payload: &[u8],
+    allow_native: bool,
+    stem: &str,
+    prefix: &str,
+) -> Option<(String, Option<CompiledIbxLeaf>)> {
+    let (&kind, rest) = payload.split_first()?;
+    if kind != u8::from(allow_native) {
+        return None;
+    }
+    if kind == 0 {
+        let (js_src, rem) = take_str(rest)?;
+        if !rem.is_empty() {
+            return None;
+        }
+        return Some((js_src, None));
+    }
+    let (wrapper_js, rest) = take_str(rest)?;
+    let (accessor_symbol, rest) = take_str(rest)?;
+    let (c_source, rest) = take_str(rest)?;
+    let (native_exports, rest) = take_str_vec(rest)?;
+    let (js_only_exports, rem) = take_str_vec(rest)?;
+    if !rem.is_empty() {
+        return None;
+    }
+    Some((
+        wrapper_js,
+        Some(CompiledIbxLeaf {
+            stem: stem.to_owned(),
+            prefix: prefix.to_owned(),
+            accessor_symbol,
+            c_source,
+            native_exports,
+            js_only_exports,
+        }),
+    ))
 }
 
 fn format_unsupported(list: &[String]) -> String {

@@ -372,6 +372,7 @@ impl Heap {
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
         self.nursery_ptr = self.nursery_start;
+        self.nursery_hwm = self.nursery_start;
         self.remembered.clear();
         self.remembered_charged_bytes = 0;
         self.remembered_overflow = false;
@@ -385,7 +386,10 @@ impl Heap {
             if e.live { live_ext += 1; } else { self.external_free.push(i as u32); }
         }
         self.external_gc_threshold = (live_ext * 2).max(4096);
-        self.external_gc_bytes = (self.max_heap_bytes / 2).min(4 * 1024 * 1024);
+        self.external_gc_bytes = ext_bytes
+            .saturating_mul(2)
+            .max(crate::gc::MIN_EXTERNAL_GC_BYTES)
+            .min(self.max_heap_bytes / 2);
         self.external_bytes = ext_bytes;
         self.shared_external_bytes = shared_bytes;
         #[cfg(feature = "shared-memory")]

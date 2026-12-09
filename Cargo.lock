@@ -548,6 +548,7 @@ dependencies = [
  "ibex-compile",
  "ibex-value",
  "ibex-vm",
+ "libc",
 ]
 
 [[package]]

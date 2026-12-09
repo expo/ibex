@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ibex-bc = { path = "../ibex-bc" }
+libc = "0.2"
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

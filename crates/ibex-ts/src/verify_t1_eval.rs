@@ -6,6 +6,7 @@ use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
     U32_MAX_128, U64_MAX_128,
 };
+use crate::verify_farkas::{LinFactStore, LinIneq, prove_farkas};
 use crate::verify_t1::{FnVarMap, LinVal};
 use crate::verify_t15::eval_expr_tnum_dbm;
 
@@ -753,6 +754,19 @@ fn collect_minmax_leaves(e: &Expr, target: MathOp) -> Vec<&Expr> {
 
 /// Apply scalar/buffer assignment `dst = rhs` to DBM (including ternary join and binary-search midpoint!).
 pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnVarMap) {
+    let empty = LinFactStore::default();
+    apply_assign_with_facts(state, dst, rhs, vmap, &empty);
+}
+
+/// Apply scalar/buffer assignment `dst = rhs` to DBM with `LinFactStore` Farkas support
+/// for non-wrapping bounded sums (`LLP 0026.002` §2.3).
+pub(crate) fn apply_assign_with_facts(
+    state: &mut Dbm,
+    dst: LocalId,
+    rhs: &Expr,
+    vmap: &FnVarMap,
+    facts: &LinFactStore,
+) {
     if state.is_bottom() {
         return;
     }
@@ -897,8 +911,8 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
     {
         let mut s_a = state.clone();
         let mut s_b = state.clone();
-        apply_assign(&mut s_a, dst, &args[0], vmap);
-        apply_assign(&mut s_b, dst, &args[1], vmap);
+        apply_assign_with_facts(&mut s_a, dst, &args[0], vmap, facts);
+        apply_assign_with_facts(&mut s_b, dst, &args[1], vmap, facts);
         let mut joined = s_a.join(&s_b);
         if let ExprKind::Math { op: MathOp::Min, .. } = &rhs.kind {
             for leaf in collect_minmax_leaves(rhs, MathOp::Min) {
@@ -932,22 +946,29 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
     {
         let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
         let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
-        apply_assign(&mut s_t, dst, then_expr, vmap);
+        let mut f_t = facts.clone();
+        let mut f_f = facts.clone();
+        f_t.refine_cond(cond, true, &s_t, vmap);
+        f_f.refine_cond(cond, false, &s_f, vmap);
+        apply_assign_with_facts(&mut s_t, dst, then_expr, vmap, &f_t);
         crate::verify_v010::havoc_push_effects(&mut s_t, then_expr, vmap);
-        apply_assign(&mut s_f, dst, else_expr, vmap);
+        apply_assign_with_facts(&mut s_f, dst, else_expr, vmap, &f_f);
         crate::verify_v010::havoc_push_effects(&mut s_f, else_expr, vmap);
         *state = s_t.join(&s_f);
         return;
     }
 
-    // Binary-search midpoint pattern: `lo + ((hi - lo) >> 1)` or `lo + ((hi - lo) >>> 1)`!
-    // When `lo < hi` and `0 <= lo <= hi <= I32_MAX`, `lo_old <= mid <= hi_old - 1` holds unconditionally.
-    // Compute pre-state relational bounds BEFORE forgetting `dv` so self-assignment (`hi = lo + ((hi - lo) >> 1)`)
-    // NEVER adds `hi - hi <= -1` (which would unsoundly collapse a reachable state to `⊥`)!
-    if let Some((lo_v, hi_v)) = recognize_midpoint(rhs, state, vmap) {
+    // Binary-search midpoint pattern: `lo + ((hi - lo) >> 1)`, `lo + ((hi - lo) >>> 1)`, or
+    // `((lo + hi) >>> 1) | 0` (`LLP 0026.002` §2.1)!
+    // When `0 <= lo <= hi <= I32_MAX`:
+    //   - if `lo < hi` (`strict_lt == true`): `lo_old <= mid <= hi_old - 1`
+    //   - if `lo <= hi` (`strict_lt == false`): `lo_old <= mid <= hi_old` (never collapses `lo == hi` to `⊥`!)
+    // Compute pre-state relational bounds BEFORE forgetting `dv` so self-assignment stays sound.
+    if let Some((lo_v, hi_v, strict_lt)) = recognize_midpoint(rhs, state, vmap) {
         let old = state.clone();
         let mut next = state.clone();
         next.forget(dv);
+        let hi_adj = if strict_lt { 1 } else { 0 };
         let n = next.len();
         for k in 0..n {
             if k == dv {
@@ -957,9 +978,9 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             if let Some(c) = old.diff_upper(k, lo_v) {
                 next.add_diff(k, dv, c);
             }
-            // `dv - k <= (hi_old - 1) - k` since `dv <= hi_old - 1`.
+            // `dv - k <= (hi_old - hi_adj) - k` since `dv <= hi_old - hi_adj`.
             if let Some(c) = old.diff_upper(hi_v, k) {
-                next.add_diff(dv, k, c - 1);
+                next.add_diff(dv, k, c - hi_adj);
             }
         }
         *state = next;
@@ -1011,6 +1032,40 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             state.add_diff(src_v, dv, -delta_lo);
             state.add_diff(dv, src_v, delta_hi);
         }
+        return;
+    }
+
+    // Farkas-backed non-wrapping transfer for `dst = (a + b) | 0` (`LLP 0026.002` §2.3):
+    // When `a >= 0`, `b >= 0`, and Farkas + DBM proves `a + b <= u` for some DBM var `u` with
+    // `u_max <= I32_MAX_128`, the wrapping add is exact! Snapshot `old` BEFORE `forget(dv)` so
+    // self-assignments (`i = (i + step) | 0`) soundly transfer `k - i' <= k - i_old - step_min`
+    // and `0 <= i' <= u` without ever collapsing DBM to `⊥`.
+    if let Some((a_v, a_min, b_v, b_min, upper_vars)) =
+        extract_farkas_bounded_nonneg_add(dv, rhs, state, vmap, facts)
+    {
+        let old = state.clone();
+        let mut next = state.clone();
+        next.forget(dv);
+        next.add_lower(dv, a_min.saturating_add(b_min).max(0));
+        for u in upper_vars {
+            if u != dv {
+                next.add_diff(dv, u, 0);
+            }
+        }
+        let n = next.len();
+        for k in 0..n {
+            if k == dv {
+                continue;
+            }
+            if let Some(c) = old.diff_upper(k, a_v) {
+                next.add_diff(k, dv, c - b_min);
+            }
+            if let Some(c) = old.diff_upper(k, b_v) {
+                next.add_diff(k, dv, c - a_min);
+            }
+        }
+        next.close_canonical();
+        *state = next;
         return;
     }
 
@@ -1143,12 +1198,160 @@ fn extract_var_plus_interval(
     None
 }
 
-/// Recognize `lo + ((hi - lo) >> 1)` / `lo + ((hi - lo) >>> 1)` when `0 <= lo < hi <= I32_MAX`.
-pub(crate) fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize, usize)> {
+/// Unwrap a wrapping `| 0` (`Bin(BitOr, x, 0)` or `Cast { to: I32, mode: Wrap }`).
+fn unwrap_i32_wrap(e: &Expr) -> &Expr {
+    match &e.kind {
+        ExprKind::Bin {
+            op: BinOp::BitOr,
+            left,
+            right,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
+        ExprKind::Cast {
+            to: Ty::I32,
+            mode: CastMode::Wrap,
+            arg,
+        } => arg.as_ref(),
+        _ => e,
+    }
+}
+
+/// For `dst = (a + b) | 0` with `a >= 0, b >= 0`, check if `LinFactStore` + DBM proves `a + b <= u`
+/// for one or more DBM variables `u != dv` with `u_max <= I32_MAX_128` (`LLP 0026.002` §2.3).
+fn extract_farkas_bounded_nonneg_add(
+    dv: usize,
+    rhs: &Expr,
+    state: &Dbm,
+    vmap: &FnVarMap,
+    facts: &LinFactStore,
+) -> Option<(usize, i128, usize, i128, Vec<usize>)> {
+    if facts.facts.is_empty() || rhs.ty != Ty::I32 || crate::verify_v010::expr_has_va_havoc(rhs) {
+        return None;
+    }
+    let inner = unwrap_i32_wrap(rhs);
+    let (left, right) = match &inner.kind {
+        ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        _ => return None,
+    };
+    let la = eval_lin_expr(left, state, vmap)?;
+    let lb = eval_lin_expr(right, state, vmap)?;
+    if la.var == 0 || lb.var == 0 || la.off != 0 || lb.off != 0 {
+        return None;
+    }
+    let a_min = state.bounds(la.var).0?;
+    let b_min = state.bounds(lb.var).0?;
+    if a_min < 0 || b_min < 0 {
+        return None;
+    }
+    // Candidate upper-bound variables `u` appear with a negative coefficient in some linear fact
+    // that also mentions `a` or `b` (or `u` has a known upper bound `<= I32_MAX_128`).
+    let mut cand_u = std::collections::BTreeSet::new();
+    for f in &facts.facts {
+        if f.coeffs.contains_key(&la.var) || f.coeffs.contains_key(&lb.var) {
+            for (&v, &c) in &f.coeffs {
+                if v != 0 && v != dv && v != la.var && v != lb.var && c < 0 {
+                    cand_u.insert(v);
+                }
+            }
+        }
+    }
+    let mut upper_vars = Vec::new();
+    for u in cand_u {
+        if state.bounds(u).1.is_some_and(|umax| umax <= I32_MAX_128)
+            && prove_farkas(
+                facts,
+                state,
+                &LinIneq::from_terms([(la.var, 1), (lb.var, 1), (u, -1)], 0),
+            )
+            .is_some()
+        {
+            upper_vars.push(u);
+        }
+    }
+    if upper_vars.is_empty() {
+        None
+    } else {
+        Some((la.var, a_min, lb.var, b_min, upper_vars))
+    }
+}
+
+/// Recognize binary-search midpoint idioms (`LLP 0026.002` §2.1):
+/// 1. `lo + ((hi - lo) >> 1)` or `lo + ((hi - lo) >>> 1)` (optional outer `| 0`)
+/// 2. `((lo + hi) >>> 1) | 0` (or `(lo + hi) >>> 1`) when `0 <= lo <= hi <= I32_MAX`
+///
+/// Returns `Some((lo_v, hi_v, strict_lt))` where `strict_lt == (lo < hi)` in DBM.
+pub(crate) fn recognize_midpoint(
+    rhs: &Expr,
+    state: &Dbm,
+    vmap: &FnVarMap,
+) -> Option<(usize, usize, bool)> {
     if crate::verify_v010::expr_has_va_havoc(rhs) {
         return None;
     }
-    let (left, right) = match &rhs.kind {
+    let inner = unwrap_i32_wrap(rhs);
+
+    // Pattern 2: `((a + b) >>> 1)` (with `0 <= lo <= hi <= I32_MAX`).
+    // NOTE: Does NOT suppress `int-overflow` checks on `I53Bin(Add, a, b)` (checked separately).
+    if let ExprKind::Bin {
+        op: BinOp::UShr,
+        left: sum_e,
+        right: sh_e,
+    } = &inner.kind
+        && matches!(sh_e.kind, ExprKind::LitI32(1) | ExprKind::LitU32(1))
+    {
+        let (a_e, b_e) = match &sum_e.kind {
+            ExprKind::Bin {
+                op: BinOp::Add,
+                left,
+                right,
+            }
+            | ExprKind::I53Bin {
+                op: BinOp::Add,
+                left,
+                right,
+                ..
+            } => (left.as_ref(), right.as_ref()),
+            _ => return None,
+        };
+        if let (ExprKind::Local(al), ExprKind::Local(bl)) = (&a_e.kind, &b_e.kind)
+            && let (Some(&av), Some(&bv)) = (vmap.local_var.get(al), vmap.local_var.get(bl))
+        {
+            let (lo_v, hi_v, diff_lo_hi) =
+                if let Some(d) = state.diff_upper(av, bv)
+                    && d <= 0
+                {
+                    (av, bv, d)
+                } else if let Some(d) = state.diff_upper(bv, av)
+                    && d <= 0
+                {
+                    (bv, av, d)
+                } else {
+                    return None;
+                };
+            let (lo_min, lo_max) = state.bounds(lo_v);
+            let (hi_min, hi_max) = state.bounds(hi_v);
+            if lo_min.is_some_and(|v| v >= 0)
+                && hi_min.is_some_and(|v| v >= 0)
+                && lo_max.is_some_and(|v| v <= I32_MAX_128)
+                && hi_max.is_some_and(|v| v <= I32_MAX_128)
+            {
+                return Some((lo_v, hi_v, diff_lo_hi <= -1));
+            }
+        }
+        return None;
+    }
+
+    // Pattern 1: `lo + ((hi - lo) >> 1)` or `lo + ((hi - lo) >>> 1)`.
+    let (left, right) = match &inner.kind {
         ExprKind::Bin {
             op: BinOp::Add,
             left,
@@ -1202,12 +1405,12 @@ pub(crate) fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Op
         return None;
     }
     let &hi_v = vmap.local_var.get(&hi_l)?;
-    // Verify `0 <= lo < hi <= I32_MAX` so `hi - lo >= 1` and cannot overflow `i32`.
+    // Verify `0 <= lo <= hi <= I32_MAX` so `hi - lo >= 0` and cannot overflow `i32`.
     let lo_min = state.bounds(lo_v).0?;
     let hi_max = state.bounds(hi_v).1?;
     let diff_lo_hi = state.diff_upper(lo_v, hi_v)?;
-    if lo_min >= 0 && hi_max <= I32_MAX_128 && diff_lo_hi <= -1 {
-        Some((lo_v, hi_v))
+    if lo_min >= 0 && hi_max <= I32_MAX_128 && diff_lo_hi <= 0 {
+        Some((lo_v, hi_v, diff_lo_hi <= -1))
     } else {
         None
     }

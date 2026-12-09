@@ -125,6 +125,8 @@ pub struct LocalDecl {
     /// If carved from a typed `BumpArena`, records `(parent_buf_local, straight_line_site_id)`
     /// for parent-rooted pairwise disjointness in `certify_alias` (`LLP 0020.021 §3.3`).
     pub arena_origin: Option<(LocalId, u32)>,
+    /// Optional byte span `(start, end)` of the parameter type annotation (for `--fix-contracts`, `LLP 0026.002`).
+    pub ty_span: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1078,6 +1080,8 @@ pub enum Stmt {
         body: Vec<Stmt>,
         req: CertReq,
         body_open_brace_end: Option<u32>,
+        /// `true` only when lowered from a JS `for (init; test; update)` statement (`LLP 0026.002` §2.4).
+        from_for_loop: bool,
         span: u32,
     },
     ForCounted(CountedFor),

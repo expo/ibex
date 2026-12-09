@@ -35,7 +35,7 @@ use ibex_vm::{
     ConsoleLevel, ExternalNativeFn, HostConsole, Vm, VmError, alloc_external_native_fn,
     register_named_external_native,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -91,21 +91,58 @@ pub fn set_embedded_vfs(vfs: EmbeddedVfs) {
     EMBEDDED_VFS.with(|cell| *cell.borrow_mut() = vfs);
 }
 
+/// Return freed small/medium malloc magazines back to OS footprint accounting on sustained idle
+/// (`LLP 0026.001` §2.3).
+fn purge_allocator_pages() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 /// Handle returned by [`install_cli_host`] or [`attach_restored_cli_host`].
 pub struct CliHostHandle {
     root_idx: usize,
+    idle_since: Cell<Option<Instant>>,
+    last_idle_ext_epoch: Cell<u64>,
 }
 
 impl CliHostHandle {
+    fn new(root_idx: usize) -> Self {
+        Self {
+            root_idx,
+            idle_since: Cell::new(None),
+            last_idle_ext_epoch: Cell::new(0),
+        }
+    }
+
     /// Drive the unified single-threaded EventLoop until all `ref`'d timers, streaming `stdin`,
     /// async child processes, and in-flight `fetch()` requests complete.
     pub fn run_until_idle(&self, vm: &mut Vm) -> Result<(), VmError> {
+        const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(250);
+        const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
+
         loop {
             // 1. Drain microtasks first
             vm.drain_microtasks()?;
 
             // 2. Fire all due timers
             let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
+            let mut progressed = !due.is_empty();
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
                 vm.drain_microtasks()?;
@@ -113,10 +150,16 @@ impl CliHostHandle {
 
             // 3. Drain all queued HostEvents without blocking
             let queued = EVENT_LOOP.with(|el| el.borrow().try_drain_events());
-            let progressed = !queued.is_empty();
+            if !queued.is_empty() {
+                progressed = true;
+            }
             for ev in queued {
                 self.dispatch_event(vm, ev)?;
                 vm.drain_microtasks()?;
+            }
+
+            if progressed {
+                self.idle_since.set(None);
             }
 
             // 4. Exit when no active handles remain
@@ -134,12 +177,44 @@ impl CliHostHandle {
                 continue;
             }
 
-            // 5. Park until next HostEvent or earliest timer deadline
-            if !progressed
-                && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next())
-            {
-                self.dispatch_event(vm, ev)?;
-                vm.drain_microtasks()?;
+            // 5. Park until next HostEvent or earliest timer deadline.
+            // If sustained idle (>= 250ms with no timers/events) AND uncollected burst
+            // allocations exist, run one major GC + allocator pressure relief and disarm
+            // so parked tabs settle with zero periodic wakeups (`LLP 0026.001` §2.3).
+            if !progressed {
+                let (nursery_dirty, _ext_live, ext_allocs, _major_gcs) = vm.reclaim_telemetry();
+                let ext_delta = ext_allocs.saturating_sub(self.last_idle_ext_epoch.get());
+                let armed = nursery_dirty >= IDLE_RECLAIM_THRESHOLD_BYTES
+                    || ext_delta >= IDLE_RECLAIM_THRESHOLD_BYTES as u64;
+                let ev = if armed {
+                    let now = Instant::now();
+                    let since = self.idle_since.get().unwrap_or_else(|| {
+                        self.idle_since.set(Some(now));
+                        now
+                    });
+                    let elapsed = now.duration_since(since);
+                    if elapsed >= IDLE_RECLAIM_DELAY {
+                        let _ = vm.collect_major();
+                        purge_allocator_pages();
+                        let (_, _, new_ext_allocs, _) = vm.reclaim_telemetry();
+                        self.last_idle_ext_epoch.set(new_ext_allocs);
+                        self.idle_since.set(None);
+                        EVENT_LOOP.with(|el| el.borrow_mut().wait_next())
+                    } else {
+                        let wait = IDLE_RECLAIM_DELAY
+                            .saturating_sub(elapsed)
+                            .max(Duration::from_millis(5));
+                        EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(wait))
+                    }
+                } else {
+                    self.idle_since.set(None);
+                    EVENT_LOOP.with(|el| el.borrow_mut().wait_next())
+                };
+                if let Some(ev) = ev {
+                    self.idle_since.set(None);
+                    self.dispatch_event(vm, ev)?;
+                    vm.drain_microtasks()?;
+                }
             }
         }
     }
@@ -366,7 +441,7 @@ fn attach_restored_cli_host_inner(
     vm.call_value(refresh_fn, Value::UNDEFINED, &[])
         .map_err(|exc| VmError::Thrown(vm.format_value(exc)))?;
     vm.sync_state_from_heap();
-    Ok(CliHostHandle { root_idx })
+    Ok(CliHostHandle::new(root_idx))
 }
 
 fn run_shim_init(vm: &mut Vm, ibc: &[u8], args: &[Value]) -> Result<Value, VmError> {
@@ -670,7 +745,7 @@ fn install_cli_host_inner(
         install_tui_global(vm, mod_id)?;
     }
     vm.sync_state_from_heap();
-    Ok(CliHostHandle { root_idx })
+    Ok(CliHostHandle::new(root_idx))
 }
 
 fn dispatch_cli_host(

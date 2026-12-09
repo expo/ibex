@@ -820,7 +820,7 @@ impl<'a> FnVerifier<'a> {
                     {
                         apply_call_return_struct_summary(&mut state, *local, sum, args, self.vmap);
                     } else {
-                        apply_assign(&mut state, *local, init, self.vmap);
+                        apply_assign_with_facts(&mut state, *local, init, self.vmap, &self.facts);
                     }
                     self.update_facts_assign(*local, rhs_lin);
                     if let ExprKind::Call { callee, args } = &init.kind
@@ -924,7 +924,7 @@ impl<'a> FnVerifier<'a> {
                     {
                         apply_call_return_struct_summary(&mut state, *local, sum, args, self.vmap);
                     } else {
-                        apply_assign(&mut state, *local, value, self.vmap);
+                        apply_assign_with_facts(&mut state, *local, value, self.vmap, &self.facts);
                     }
                     self.update_facts_assign(*local, rhs_lin);
                     if let ExprKind::Call { callee, args } = &value.kind
@@ -1289,9 +1289,10 @@ impl<'a> FnVerifier<'a> {
                 cond,
                 body,
                 body_open_brace_end,
+                from_for_loop,
                 span,
                 ..
-            } => self.exec_while(cond, body, *body_open_brace_end, *span, state),
+            } => self.exec_while(cond, body, *body_open_brace_end, *from_for_loop, *span, state),
             Stmt::Fail { code, .. } => {
                 self.check_expr(code, &mut state);
                 FlowOut {

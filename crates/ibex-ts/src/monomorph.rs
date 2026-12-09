@@ -290,6 +290,7 @@ impl<'a> RewriteCtx<'a> {
                             brand: cm.brand,
                             is_capture: true,
                             arena_origin: None,
+                            ty_span: None,
                         });
                         concrete_params.push(lid);
                         cap_lids.push(lid);

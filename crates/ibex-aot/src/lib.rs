@@ -12,6 +12,8 @@ pub mod direct_call;
 pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;
+pub mod leaf_cache;
+mod leaf_link;
 pub mod loop_opt;
 pub mod loop_opt_call;
 pub mod loop_opt_int;
@@ -28,10 +30,11 @@ pub mod trim;
 pub use pgo_feedback::{IcFeedbackKind, PgoFeedback, load_pgo_feedback, parse_pgo_feedback};
 pub use report::{AotFuncReport, AotLoopEntry, AotModuleReport, analyze_module_report};
 
+pub use leaf_link::link_driver_and_objs_with_ibx_leaves;
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
-    auto_select_manifest, load_selection_manifest, measure_aot_object_text,
-    parse_selection_manifest, plan_selective_aot,
+    auto_select_manifest, is_cold_runtime_glue, load_selection_manifest, measure_aot_object_text,
+    parse_selection_manifest, plan_selective_aot, plan_selective_aot_with_obj,
 };
 
 use ibex_bc::{VerifyCache, verify_function_cached, verify_module_header};
@@ -131,6 +134,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                 .string_entry(fa.meta.name_str)
                 .filter(|se| !se.is_two_byte)
                 .map(|se| se.raw);
+            let fn_name_str = fn_name_raw.and_then(|b| std::str::from_utf8(b).ok());
             let is_module_glue = matches!(
                 fn_name_raw,
                 Some(
@@ -145,17 +149,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                     || (nf > 32
                         && !fa.has_loops
                         && (id == view.header.entry_func
-                            || matches!(
-                                fn_name_raw,
-                                Some(
-                                    b"<script>"
-                                        | b"__toESM"
-                                        | b"__commonJS"
-                                        | b"__export"
-                                        | b"__copyProps"
-                                        | b"__reExport"
-                                )
-                            ))));
+                            || fn_name_str.is_some_and(select::is_cold_runtime_glue))));
             if !skip_cold_boilerplate && analyze::is_aot_eligible(&fa) {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
@@ -481,6 +475,8 @@ pub struct CompileAotOptions {
     ///
     /// @ref LLP 0021.003#2-settled-scope-reduced-option-1a — release-size AOT runtime option
     pub optimize_size: bool,
+    /// Disable content-addressed `.ibx.ts` leaf caching (`--no-cache`, `LLP 0026.003` §2.2).
+    pub no_cache: bool,
 }
 
 /// Prefer `pgo-release/libibex_aot_rt.a` over `release/libibex_aot_rt.a` only when it exists and
@@ -593,7 +589,7 @@ pub fn compile_aot_binary(
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)
 }
 
-pub(crate) struct TempFileGuard(Option<PathBuf>);
+pub(crate) struct TempFileGuard(pub(crate) Option<PathBuf>);
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -603,7 +599,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
+pub(crate) fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let dir = std::env::temp_dir();
@@ -628,7 +624,7 @@ fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
     Err(format!("failed to allocate unique temporary .{ext} file"))
 }
 
-fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuard), String> {
+pub(crate) fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuard), String> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let dir = std::env::temp_dir();
@@ -658,7 +654,7 @@ fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuar
     Err("failed to allocate unique temporary C source file".to_owned())
 }
 
-fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
+pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     // @ref LLP 0007.024#22--o2-default-aot-optimization-level-cratesibex-aotsrclibrs — -O2 beats -O3 on speed, .text size, and compile time
     // UBSan verification builds compile at -O0 to avoid quadratic RAGreedy/UBSan compile blowup.
     cmd.arg("-std=gnu11")
@@ -1005,7 +1001,7 @@ pub fn compile_aot_binary_with_emit(
     link_c_with_runtime(&c_src, prep.hash, output, &rt_lib, opts)
 }
 
-fn cc_safe_path(p: &Path) -> PathBuf {
+pub(crate) fn cc_safe_path(p: &Path) -> PathBuf {
     if p.is_relative() {
         let b = p.as_os_str().as_encoded_bytes();
         if b.starts_with(b"-") || b.starts_with(b"@") {
@@ -1015,7 +1011,7 @@ fn cc_safe_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-fn create_unique_sibling_temp(output: &Path) -> Result<(PathBuf, TempFileGuard), String> {
+pub(crate) fn create_unique_sibling_temp(output: &Path) -> Result<(PathBuf, TempFileGuard), String> {
     if output.is_dir() {
         return Err(format!("output path {} is a directory", output.display()));
     }
@@ -1068,7 +1064,7 @@ pub fn link_c_with_runtime(
 
 /// Same as [`link_c_with_runtime`], additionally compiling each `.ibx.ts` leaf C11 source as its
 /// own strict ISO C11 object file (`-std=c11 -O3 -ffp-contract=off -fno-fast-math -fno-math-errno`)
-/// and linking all leaf `.o` files into `output` atomically (`LLP 0020.027 §3.3`).
+/// and linking all leaf `.o` files into `output` atomically (`LLP 0020.027 §3.3` & `LLP 0026.003`).
 ///
 /// @ref LLP 0020.027#33-aot-runtime--multi-tu-certified-clang-link-ibex-standalone-aot-rt--ibex-aot — certified multi-TU leaf link
 pub fn link_c_with_runtime_and_ibx_leaves(
@@ -1079,116 +1075,7 @@ pub fn link_c_with_runtime_and_ibx_leaves(
     rt_lib: &Path,
     opts: &CompileAotOptions,
 ) -> Result<(), String> {
-    let (tmp_out, mut tmp_guard) = create_unique_sibling_temp(output)?;
-    let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
-        std::fs::write(p, c_src)
-            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
-        (p.clone(), TempFileGuard(None))
-    } else {
-        create_unique_temp_c(hash, c_src)?
-    };
-
-    let cc = opts.cc.as_deref().unwrap_or("clang");
-    let mut leaf_guards: Vec<TempFileGuard> = Vec::with_capacity(ibx_leaves.len() * 2);
-    let mut leaf_objs: Vec<PathBuf> = Vec::with_capacity(ibx_leaves.len());
-    for (idx, (stem, leaf_c)) in ibx_leaves.iter().enumerate() {
-        let leaf_hash = hash.wrapping_mul(0x1000_0000_01b3).wrapping_add(idx as u64 + 1);
-        let (lc_path, lc_guard) = create_unique_temp_c(leaf_hash, leaf_c)?;
-        let obj_path = allocate_unique_temp_path(leaf_hash, "o")?;
-        let obj_guard = TempFileGuard(Some(obj_path.clone()));
-        let mut lcmd = Command::new(cc);
-        lcmd.arg("-std=c11")
-            .arg(if opts.ubsan {
-                "-O0"
-            } else if opts.optimize_size {
-                "-Os"
-            } else {
-                "-O3"
-            })
-            .arg("-ffp-contract=off")
-            .arg("-fno-fast-math")
-            .arg("-fno-math-errno")
-            .arg("-fno-unwind-tables")
-            .arg("-fno-asynchronous-unwind-tables")
-            .arg("-ffunction-sections")
-            .arg("-fdata-sections")
-            .arg("-w");
-        if opts.ubsan {
-            lcmd.arg("-fsanitize=undefined")
-                .arg("-fno-sanitize-recover=undefined");
-        }
-        if let Some(ref cpu) = opts.target_cpu {
-            #[cfg(target_arch = "aarch64")]
-            lcmd.arg(format!("-mcpu={cpu}"));
-            #[cfg(not(target_arch = "aarch64"))]
-            lcmd.arg(format!("-march={cpu}"));
-        }
-        lcmd.arg("-c")
-            .arg(cc_safe_path(&lc_path))
-            .arg("-o")
-            .arg(cc_safe_path(&obj_path));
-        let lout = lcmd
-            .output()
-            .map_err(|e| format!("failed to invoke `{cc}` for `.ibx.ts` leaf `{stem}`: {e}"))?;
-        if !lout.status.success() {
-            let stderr = String::from_utf8_lossy(&lout.stderr);
-            return Err(format!(
-                "`{cc}` failed compiling `.ibx.ts` leaf `{stem}` ({}):\n{stderr}",
-                lout.status
-            ));
-        }
-        leaf_guards.push(lc_guard);
-        leaf_guards.push(obj_guard);
-        leaf_objs.push(obj_path);
-    }
-
-    let safe_c = cc_safe_path(&c_path);
-    let safe_rt = cc_safe_path(rt_lib);
-    let safe_tmp = cc_safe_path(&tmp_out);
-    let mut cmd = Command::new(cc);
-    configure_cc_common(&mut cmd, opts);
-    cmd.arg(&safe_c);
-    for obj in &leaf_objs {
-        cmd.arg(cc_safe_path(obj));
-    }
-    cmd.arg(&safe_rt).arg("-o").arg(&safe_tmp);
-    #[cfg(target_os = "linux")]
-    {
-        cmd.arg("-Wl,--gc-sections");
-        if !opts.ubsan {
-            cmd.arg("-s");
-        }
-        cmd.args(["-lm", "-ldl", "-lpthread"]);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        cmd.arg("-Wl,-dead_strip");
-        cmd.args(["-lm", "-lpthread"]);
-        // Standalone AOT runtime with `+net` links `rustls-platform-verifier` / `security-framework`.
-        if rt_lib
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("standalone"))
-        {
-            cmd.args(["-framework", "CoreFoundation", "-framework", "Security"]);
-        }
-    }
-
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
-    }
-    #[cfg(target_os = "macos")]
-    if opts.optimize_size && !opts.ubsan {
-        let _ = Command::new("strip").arg("-x").arg(&safe_tmp).status();
-    }
-    std::fs::rename(&tmp_out, output)
-        .map_err(|e| format!("failed to rename AOT binary to {}: {e}", output.display()))?;
-    tmp_guard.0 = None;
-    Ok(())
+    link_driver_and_objs_with_ibx_leaves(c_src, false, None, ibx_leaves, hash, output, rt_lib, opts)
 }
 
 /// Measure per-function `.text` symbol sizes for `candidate_mask` in parallel across CPU cores

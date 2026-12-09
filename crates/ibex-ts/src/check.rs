@@ -95,6 +95,7 @@ pub(crate) struct FnSig {
     pub params: Vec<(String, SymId, Ty, ParamMode, u32)>,
     pub param_brands: Vec<Option<SymId>>,
     pub param_ranges: Vec<Option<(i128, i128)>>,
+    pub param_ty_spans: Vec<Option<(u32, u32)>>,
     pub logical_params: Vec<crate::check_view_bundle::LogicalParam>,
     pub bundle_params: Vec<BundleParamMeta>,
     pub ret_ty: Ty,
@@ -247,6 +248,7 @@ impl FnCtx {
             brand: None,
             is_capture: false,
             arena_origin: None,
+            ty_span: None,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -948,6 +950,7 @@ impl Checker {
         let mut params = Vec::with_capacity(f.params.items.len());
         let mut param_brands = Vec::with_capacity(f.params.items.len());
         let mut param_ranges = Vec::with_capacity(f.params.items.len());
+        let mut param_ty_spans = Vec::with_capacity(f.params.items.len());
         let mut logical_params = Vec::with_capacity(f.params.items.len());
         let mut bundle_params = Vec::new();
         if f.params.rest.is_some() {
@@ -985,6 +988,7 @@ impl Checker {
                     &mut bundle_params,
                 )
             {
+                param_ty_spans.resize(params.len(), None);
                 continue;
             }
             let (pty, pmode, pbrand, prange) = match &p.type_annotation {
@@ -1049,6 +1053,10 @@ impl Checker {
             params.push((pname, psym, pty, pmode, p.span.start));
             param_brands.push(pbrand);
             param_ranges.push(prange);
+            param_ty_spans.push(p.type_annotation.as_ref().map(|a| {
+                let sp = a.type_annotation.span();
+                (sp.start, sp.end)
+            }));
         }
         let (ret_ty, ret_brand, ret_range) = match &f.return_type {
             Some(rt) => (
@@ -1119,6 +1127,7 @@ impl Checker {
             params,
             param_brands,
             param_ranges,
+            param_ty_spans,
             logical_params,
             bundle_params,
             ret_ty,
@@ -1371,6 +1380,7 @@ impl Checker {
                 ctx.locals[lid.0 as usize].brand = Some(b);
                 ctx.local_brands.insert(lid, b);
             }
+            ctx.locals[lid.0 as usize].ty_span = sig.param_ty_spans.get(idx).copied().flatten();
             param_ids.push(lid);
         }
         self.bind_bundle_params_in_ctx(&sig, &param_ids, &mut ctx);

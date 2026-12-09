@@ -249,6 +249,8 @@ impl Heap {
         let len = data.len();
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
+        self.cumulative_external_alloc_bytes =
+            self.cumulative_external_alloc_bytes.saturating_add(len as u64);
         let payload = ExternalPayload::owned(data);
         let id = if let Some(id) = self.external_free.pop() {
             self.externals[id as usize] = payload;

@@ -9,6 +9,7 @@ use crate::types::Ty;
 use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, SUMMARY_UNBOUNDED, U32_MAX_128,
 };
+use crate::verify_farkas::LinFactStore;
 use crate::verify_t1::{FnVarMap, LinVal, sim_step_stmt, sim_step_stmts};
 use crate::verify_t1_eval::{
     eval_i53_bin_range, eval_interval, eval_lin_expr, is_cond_proved, refine_cond,
@@ -793,6 +794,84 @@ where
     }
 }
 
+fn extract_small_const(e: &Expr) -> Option<i128> {
+    let v = match e.kind {
+        ExprKind::LitI32(c) => c as i128,
+        ExprKind::LitU32(c) => c as i128,
+        ExprKind::LitI53(c) => c as i128,
+        _ => return None,
+    };
+    (v.abs() <= 1_000_000).then_some(v)
+}
+
+fn extract_sub_lin_pair(e: &Expr, body_in: &Dbm, vmap: &FnVarMap) -> Option<(LinVal, LinVal)> {
+    let (left, right) = match &e.kind {
+        ExprKind::Bin {
+            op: BinOp::Sub,
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Sub,
+            left,
+            right,
+            ..
+        } => (left.as_ref(), right.as_ref()),
+        _ => return None,
+    };
+    Some((
+        eval_lin_expr(left, body_in, vmap)?,
+        eval_lin_expr(right, body_in, vmap)?,
+    ))
+}
+
+/// Extract `(a, b, const_off)` for `decreases(measure)` supporting:
+/// - `a - b`
+/// - `(a - b) + c` / `(a - b) - c` / `c + (a - b)` (`|c| <= 1_000_000`, `LLP 0026.002` §2.2)
+/// - linear `x + off`
+fn extract_diff_measure(
+    measure: &Expr,
+    body_in: &Dbm,
+    vmap: &FnVarMap,
+) -> Option<(LinVal, LinVal, i128)> {
+    match &measure.kind {
+        ExprKind::Bin {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            left,
+            right,
+        }
+        | ExprKind::I53Bin {
+            op: op @ (BinOp::Add | BinOp::Sub),
+            left,
+            right,
+            ..
+        } => {
+            if let Some(c) = extract_small_const(right)
+                && let Some((la, lb)) = extract_sub_lin_pair(left, body_in, vmap)
+            {
+                let eff_c = if *op == BinOp::Add { c } else { -c };
+                return Some((la, lb, eff_c));
+            }
+            if *op == BinOp::Add
+                && let Some(c) = extract_small_const(left)
+                && let Some((la, lb)) = extract_sub_lin_pair(right, body_in, vmap)
+            {
+                return Some((la, lb, c));
+            }
+        }
+        _ => {}
+    }
+    if let Some((la, lb)) = extract_sub_lin_pair(measure, body_in, vmap) {
+        return Some((la, lb, 0));
+    }
+    if let Some(lx) = eval_lin_expr(measure, body_in, vmap)
+        && lx.var != 0
+    {
+        return Some((lx, LinVal { var: 0, off: 0 }, 0));
+    }
+    None
+}
+
 /// Prove `decreases(measure)` on a `while` loop:
 /// 1. Under `body_in`, `measure >= 0`,
 /// 2. After executing one body iteration from a symbolic snapshot `m0 = measure`, `measure' < m0`
@@ -800,6 +879,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_while_decreases(
     body_in: &Dbm,
+    body_facts: &LinFactStore,
     cond: &Expr,
     measure: &Expr,
     body: &mut [Stmt],
@@ -807,50 +887,35 @@ pub(crate) fn prove_while_decreases(
     diags: &mut DiagBag,
     summaries: &mut [FnSummary],
 ) -> bool {
-    let Some((m_lo, _)) = eval_interval(measure, body_in, vmap) else {
+    let Some((la, lb, const_off)) = extract_diff_measure(measure, body_in, vmap) else {
         return false;
     };
-    if m_lo < 0 {
+    let nonneg_by_iv = eval_interval(measure, body_in, vmap).is_some_and(|(m_lo, _)| m_lo >= 0);
+    // Exact DBM relational lower bound for `(la.var + la.off) - (lb.var + lb.off) + const_off >= 0`:
+    // `lb.var - la.var <= d` <=> `la.var - lb.var >= -d`.
+    let nonneg_by_diff = body_in
+        .diff_upper(lb.var, la.var)
+        .is_some_and(|d| (-d).saturating_add(la.off).saturating_sub(lb.off).saturating_add(const_off) >= 0);
+    if !nonneg_by_iv && !nonneg_by_diff {
         return false;
     }
-    if let ExprKind::Bin {
-        op: BinOp::Sub,
-        left,
-        right,
-    }
-    | ExprKind::I53Bin {
-        op: BinOp::Sub,
-        left,
-        right,
-        ..
-    } = &measure.kind
-        && let (Some(la), Some(lb)) = (
-            eval_lin_expr(left, body_in, vmap),
-            eval_lin_expr(right, body_in, vmap),
-        )
-    {
-        return prove_diff_measure_decreases(body_in, cond, la, lb, body, vmap, diags, summaries);
-    }
-    if let Some(lx) = eval_lin_expr(measure, body_in, vmap)
-        && lx.var != 0
-    {
-        return prove_diff_measure_decreases(
-            body_in,
-            cond,
-            lx,
-            LinVal { var: 0, off: 0 },
-            body,
-            vmap,
-            diags,
-            summaries,
-        );
-    }
-    false
+    prove_diff_measure_decreases(
+        body_in,
+        body_facts,
+        cond,
+        la,
+        lb,
+        body,
+        vmap,
+        diags,
+        summaries,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prove_diff_measure_decreases(
     body_in: &Dbm,
+    body_facts: &LinFactStore,
     cond: &Expr,
     a: LinVal,
     b: LinVal,
@@ -907,11 +972,11 @@ fn prove_diff_measure_decreases(
         matches!((da, db), (Some(xa), Some(xb)) if xa + xb <= -1)
     };
 
-    let mut path_states = vec![ext];
+    let mut path_states: Vec<(Dbm, LinFactStore)> = vec![(ext, body_facts.clone())];
     let mut backedges = Vec::new();
     for s in body.iter_mut() {
         let mut next_paths = Vec::new();
-        for st in path_states {
+        for (st, fl) in path_states {
             if st.is_bottom() {
                 continue;
             }
@@ -924,25 +989,33 @@ fn prove_diff_measure_decreases(
             {
                 let st_t = refine_cond(&st, cond, true, &ext_vmap);
                 let st_f = refine_cond(&st, cond, false, &ext_vmap);
-                for (branch, b_st) in [(then_body, st_t), (else_body, st_f)] {
+                let mut fl_t = fl.clone();
+                let mut fl_f = fl;
+                fl_t.refine_cond(cond, true, &st_t, &ext_vmap);
+                fl_f.refine_cond(cond, false, &st_f, &ext_vmap);
+                for (branch, b_st, mut b_fl) in
+                    [(then_body, st_t, fl_t), (else_body, st_f, fl_f)]
+                {
                     if b_st.is_bottom() {
                         continue;
                     }
-                    let (norm, cont) = sim_step_stmts(branch, b_st, &ext_vmap, diags, summaries);
+                    let (norm, cont) =
+                        sim_step_stmts(branch, b_st, &mut b_fl, &ext_vmap, diags, summaries);
                     if !cont.is_bottom() {
                         backedges.push(cont);
                     }
                     if !norm.is_bottom() {
-                        next_paths.push(norm);
+                        next_paths.push((norm, b_fl));
                     }
                 }
             } else {
-                let (norm, cont) = sim_step_stmt(s, st, &ext_vmap, diags, summaries);
+                let mut b_fl = fl;
+                let (norm, cont) = sim_step_stmt(s, st, &mut b_fl, &ext_vmap, diags, summaries);
                 if !cont.is_bottom() {
                     backedges.push(cont);
                 }
                 if !norm.is_bottom() {
-                    next_paths.push(norm);
+                    next_paths.push((norm, b_fl));
                 }
             }
         }
@@ -951,7 +1024,7 @@ fn prove_diff_measure_decreases(
             return false;
         }
     }
-    backedges.extend(path_states);
+    backedges.extend(path_states.into_iter().map(|(st, _)| st));
     !backedges.is_empty()
         && backedges.iter().all(|be| {
             let mut after_cond = be.clone();

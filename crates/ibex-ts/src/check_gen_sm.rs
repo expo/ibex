@@ -692,6 +692,7 @@ impl Checker {
                 params,
                 param_brands,
                 param_ranges,
+                param_ty_spans: Vec::new(),
                 logical_params,
                 bundle_params,
                 ret_ty: step_ty,

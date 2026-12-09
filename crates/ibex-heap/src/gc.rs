@@ -26,6 +26,8 @@ pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
 pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
+/// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
+pub const MIN_EXTERNAL_GC_BYTES: usize = 512 * 1024;
 const POISON_BYTE: u8 = 0xDE;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -50,6 +52,8 @@ pub struct Heap {
     pub nursery_start: u32,
     pub nursery_end: u32,
     pub nursery_ptr: u32,
+    /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
+    pub(crate) nursery_hwm: u32,
     // Two equal old-gen semi-spaces inside `[nursery_end, cage.len())` for exact stop-and-copy compaction.
     pub(crate) old_a_start: u32,
     pub(crate) old_b_start: u32,
@@ -67,6 +71,8 @@ pub struct Heap {
     pub(crate) external_gc_threshold: usize,
     pub(crate) external_gc_bytes: usize,
     pub(crate) external_bytes: usize,
+    /// Monotonic count of owned external payload bytes allocated over the heap's lifetime (`LLP 0026.001` §2.3).
+    pub(crate) cumulative_external_alloc_bytes: u64,
     /// Host-shared read-only `Arc<[u8]>` bytes charged to `max_heap_bytes` without tripping `external_gc_bytes`.
     pub(crate) shared_external_bytes: usize,
     /// Opt-in `SharedArrayBuffer` (`Arc<SharedBacking>`) bytes charged to `max_heap_bytes` & `max_shared_bytes`.
@@ -135,6 +141,7 @@ impl Heap {
             nursery_start,
             nursery_end,
             nursery_ptr: nursery_start,
+            nursery_hwm: nursery_start,
             old_a_start,
             old_b_start,
             old_space_size,
@@ -147,8 +154,9 @@ impl Heap {
             externals: Vec::new(),
             external_free: Vec::new(),
             external_gc_threshold: 4096,
-            external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
+            external_gc_bytes: (max_heap_bytes / 2).min(MIN_EXTERNAL_GC_BYTES),
             external_bytes: 0,
+            cumulative_external_alloc_bytes: 0,
             shared_external_bytes: 0,
             #[cfg(feature = "shared-memory")]
             shared_atomic_bytes: 0,
@@ -717,6 +725,7 @@ impl Heap {
         // Reset nursery bump pointer! Dead nursery cells cost zero work.
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison evacuated nursery
         let old_nursery_ptr = self.nursery_ptr;
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
         self.nursery_ptr = self.nursery_start;
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(self.nursery_start, old_nursery_ptr);
@@ -1028,19 +1037,33 @@ impl Heap {
         self.external_gc_threshold = (live_count * 2).max(4096);
         self.external_gc_bytes = new_ext_bytes
             .saturating_mul(2)
-            .max(4 * 1024 * 1024)
+            .max(MIN_EXTERNAL_GC_BYTES)
             .min(self.max_heap_bytes / 2);
 
         // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space
         let old_nursery_ptr = self.nursery_ptr;
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
         self.nursery_ptr = self.nursery_start;
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(from_start, prev_old_ptr);
             self.poison_range(self.nursery_start, old_nursery_ptr);
-        } else if prev_old_ptr > from_start {
-            self.cage
-                .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
+            self.nursery_hwm = self.nursery_start;
+        } else {
+            if prev_old_ptr > from_start {
+                self.cage
+                    .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
+            }
+            let nursery_len = self
+                .nursery_hwm
+                .saturating_sub(self.nursery_start)
+                .min(self.nursery_end.saturating_sub(self.nursery_start))
+                as usize;
+            if nursery_len >= 256 * 1024 {
+                self.cage
+                    .advise_dontneed(self.nursery_start as usize, nursery_len);
+            }
+            self.nursery_hwm = self.nursery_start;
         }
 
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
@@ -1051,6 +1074,26 @@ impl Heap {
         Ok(cleared_weak_refs)
     }
 
+    /// Bytes of nursery VA touched since the last major-GC page release (`LLP 0026.001` §2.3).
+    pub fn nursery_dirty_bytes(&self) -> usize {
+        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.nursery_end);
+        hwm.saturating_sub(self.nursery_start) as usize
+    }
+
+    /// Current live owned external buffer bytes (`LLP 0026.001` §2.3).
+    pub fn external_bytes(&self) -> usize {
+        self.external_bytes
+    }
+
+    /// Monotonic cumulative owned external payload bytes allocated (`LLP 0026.001` §2.3).
+    pub fn cumulative_external_alloc_bytes(&self) -> u64 {
+        self.cumulative_external_alloc_bytes
+    }
+
+    /// Current adaptive external-allocation major-GC trigger threshold in bytes.
+    pub fn external_gc_bytes(&self) -> usize {
+        self.external_gc_bytes
+    }
 }
 
 pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};

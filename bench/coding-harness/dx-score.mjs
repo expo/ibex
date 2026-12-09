@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
-const IBEX3C = path.join(REPO_ROOT, "target/release/ibex3c");
+const IBEX3C = process.env.IBEX3C || path.join(REPO_ROOT, "target/release/ibex3c");
 
 function runJson(args) {
   const r = spawnSync(IBEX3C, args, { cwd: REPO_ROOT, encoding: "utf8" });
@@ -66,17 +66,38 @@ function scoreFile(filePath, tmpDir) {
     else if (ob.status === "refuted") refuted++;
   }
 
-  // Test 1-step `--fix-dry-run` auto-repair only on rejected drafts
+  // Test 1-step behavior-preserving `--fix-dry-run` AND opt-in `--fix-dry-run --fix-contracts`
+  // separately on rejected drafts (LLP 0026.002 §2.5).
   let fixApplied = false;
   let fixVerifiedClean = false;
+  let fixContractsApplied = false;
+  let fixContractsVerifiedClean = false;
   if (!verifiedClean) {
     const fix = runJson(["--ibx", "--fix-dry-run", "--diagnostics-json", filePath]);
-    if (fix.status === 0 && fix.parsed?.ok === true && typeof fix.parsed.fixedSource === "string") {
+    if (fix.parsed && fix.parsed.editsApplied > 0 && typeof fix.parsed.fixedSource === "string") {
       fixApplied = true;
-      const tmpFile = path.join(tmpDir, path.basename(filePath));
-      fs.writeFileSync(tmpFile, fix.parsed.fixedSource, "utf8");
-      const v2 = runJson(["--ibx", "--verify", "--certify-strict", "--diagnostics-json", tmpFile]);
-      fixVerifiedClean = v2.status === 0 && v2.parsed?.ok === true;
+      if (fix.status === 0 && fix.parsed.ok === true) {
+        const tmpFile = path.join(tmpDir, "fix_" + path.basename(filePath));
+        fs.writeFileSync(tmpFile, fix.parsed.fixedSource, "utf8");
+        const v2 = runJson(["--ibx", "--verify", "--certify-strict", "--diagnostics-json", tmpFile]);
+        fixVerifiedClean = v2.status === 0 && v2.parsed?.ok === true;
+      }
+    }
+    const fixC = runJson([
+      "--ibx",
+      "--fix-dry-run",
+      "--fix-contracts",
+      "--diagnostics-json",
+      filePath,
+    ]);
+    if (fixC.parsed && fixC.parsed.editsApplied > 0 && typeof fixC.parsed.fixedSource === "string") {
+      fixContractsApplied = true;
+      if (fixC.status === 0 && fixC.parsed.ok === true) {
+        const tmpFile = path.join(tmpDir, "fixc_" + path.basename(filePath));
+        fs.writeFileSync(tmpFile, fixC.parsed.fixedSource, "utf8");
+        const v3 = runJson(["--ibx", "--verify", "--certify-strict", "--diagnostics-json", tmpFile]);
+        fixContractsVerifiedClean = v3.status === 0 && v3.parsed?.ok === true;
+      }
     }
   }
 
@@ -91,6 +112,8 @@ function scoreFile(filePath, tmpDir) {
     refuted,
     fixApplied,
     fixVerifiedClean,
+    fixContractsApplied,
+    fixContractsVerifiedClean,
   };
 }
 
@@ -101,6 +124,8 @@ function summarize(items) {
   const rejected = total - verifiedClean;
   const fixApplied = items.filter((x) => x.fixApplied).length;
   const fixVerifiedClean = items.filter((x) => x.fixVerifiedClean).length;
+  const fixContractsApplied = items.filter((x) => x.fixContractsApplied).length;
+  const fixContractsVerifiedClean = items.filter((x) => x.fixContractsVerifiedClean).length;
   const proved = items.reduce((a, x) => a + x.proved, 0);
   const residual = items.reduce((a, x) => a + x.residual, 0);
   const refuted = items.reduce((a, x) => a + x.refuted, 0);
@@ -114,6 +139,11 @@ function summarize(items) {
     fixApplied,
     fixVerifiedClean,
     fixVerifiedPct: total ? Number(((fixVerifiedClean * 100) / total).toFixed(1)) : 0,
+    fixContractsApplied,
+    fixContractsVerifiedClean,
+    fixContractsVerifiedPct: total
+      ? Number(((fixContractsVerifiedClean * 100) / total).toFixed(1))
+      : 0,
     obligations: {
       proved,
       residual,
@@ -168,10 +198,10 @@ function main() {
       console.log(`Soundness Gate (invalid-must-reject 0% verified clean): ${soundnessPass ? "PASS (0 false accepts)" : "FAIL!"}`);
       console.log("");
       console.log(
-        `[valid-rejected]      ${validSummary.verifiedClean}/${validSummary.total} verified clean (${validSummary.verifiedPct}%) | Farkas discharge: ${validSummary.obligations.proved}/${validSummary.obligations.proved + validSummary.obligations.residual} (${validSummary.obligations.farkasDischargePct}%) | actionable: ${validSummary.actionableOfRejected} (${validSummary.actionablePct}%) | 1-step --fix-dry-run (of rejected): ${validSummary.fixVerifiedClean}/${validSummary.total - validSummary.verifiedClean}`,
+        `[valid-rejected]      ${validSummary.verifiedClean}/${validSummary.total} verified clean (${validSummary.verifiedPct}%) | Farkas discharge: ${validSummary.obligations.proved}/${validSummary.obligations.proved + validSummary.obligations.residual} (${validSummary.obligations.farkasDischargePct}%) | actionable: ${validSummary.actionableOfRejected} (${validSummary.actionablePct}%) | --fix: ${validSummary.fixVerifiedClean}/${validSummary.total - validSummary.verifiedClean} | --fix-contracts: ${validSummary.fixContractsVerifiedClean}/${validSummary.total - validSummary.verifiedClean}`,
       );
       console.log(
-        `[invalid-must-reject] ${invalidSummary.verifiedClean}/${invalidSummary.total} verified clean (MUST BE 0%) | actionable: ${invalidSummary.actionableOfRejected} (${invalidSummary.actionablePct}%) | 1-step --fix-dry-run repaired: ${invalidSummary.fixApplied}/${invalidSummary.total} (certified: ${invalidSummary.fixVerifiedClean}/${invalidSummary.total})`,
+        `[invalid-must-reject] ${invalidSummary.verifiedClean}/${invalidSummary.total} verified clean (MUST BE 0%) | actionable: ${invalidSummary.actionableOfRejected} (${invalidSummary.actionablePct}%) | --fix: ${invalidSummary.fixApplied}/${invalidSummary.total} (clean ${invalidSummary.fixVerifiedClean}) | --fix-contracts: ${invalidSummary.fixContractsApplied}/${invalidSummary.total} (clean ${invalidSummary.fixContractsVerifiedClean})`,
       );
       console.log("");
       console.log("Per-specimen breakdown:");
@@ -181,9 +211,14 @@ function main() {
       ]) {
         for (const it of list) {
           const st = it.verifiedClean ? "CLEAN " : "REJECT";
-          const fx = it.fixVerifiedClean ? "fix->CLEAN" : it.fixApplied ? "fix->PATCH" : "no-autofix";
+          const fx = it.fixVerifiedClean ? "fix->CLEAN" : it.fixApplied ? "fix->PATCH" : "no-fix";
+          const fxc = it.fixContractsVerifiedClean
+            ? "fc->CLEAN"
+            : it.fixContractsApplied
+              ? "fc->PATCH"
+              : "no-fc";
           console.log(
-            `  ${label} | ${st} | ${it.file.padEnd(56)} | ob=${it.proved}p/${it.residual}r/${it.refuted}x | ${fx.padEnd(10)} | codes=${it.codes.join(",") || "-"}`,
+            `  ${label} | ${st} | ${it.file.padEnd(56)} | ob=${it.proved}p/${it.residual}r/${it.refuted}x | ${fx.padEnd(10)} | ${fxc.padEnd(9)} | codes=${it.codes.join(",") || "-"}`,
           );
         }
       }

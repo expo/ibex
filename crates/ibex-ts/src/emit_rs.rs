@@ -33,31 +33,15 @@ pub fn module_content_hash(module: &Module) -> u64 {
 }
 
 /// Compute the full `LLP 0020.004` 64-bit content hash (first 8 bytes LE of SHA-256)
-/// covering canonical source bytes, stem, export signatures, emitted C11, pure Web `<stem>.mjs`,
-/// emitter version, seam ABI version, and normative trap table.
-pub fn module_content_hash_v2(
+/// from already-emitted C11 and ESM JS strings, avoiding duplicate C emission (`LLP 0026.003` §2.1).
+pub fn module_content_hash_from_emitted(
     module: &Module,
+    c_src: &str,
+    esm_js_src: &str,
     stem: &str,
-    prefix: &str,
     source_bytes: &[u8],
 ) -> u64 {
-    let c = emit_c(
-        module,
-        &CEmitOptions {
-            emit_main: false,
-            symbol_prefix: prefix.to_owned(),
-            ..Default::default()
-        },
-    );
-    let js = emit_js(
-        module,
-        &JsEmitOptions {
-            esm_exports: true,
-            emit_runner: false,
-            ..Default::default()
-        },
-    );
-    let mut payload = Vec::with_capacity(source_bytes.len() + c.len() + js.len() + 512);
+    let mut payload = Vec::with_capacity(source_bytes.len() + c_src.len() + esm_js_src.len() + 512);
     payload.extend_from_slice(b"ibx-hash-v2\0");
     payload.extend_from_slice(IBX_EMITTER_VERSION.as_bytes());
     payload.push(0);
@@ -86,14 +70,42 @@ pub fn module_content_hash_v2(
     }
     payload.extend_from_slice(&(source_bytes.len() as u64).to_le_bytes());
     payload.extend_from_slice(source_bytes);
-    payload.extend_from_slice(&(c.len() as u64).to_le_bytes());
-    payload.extend_from_slice(c.as_bytes());
-    payload.extend_from_slice(&(js.len() as u64).to_le_bytes());
-    payload.extend_from_slice(js.as_bytes());
+    payload.extend_from_slice(&(c_src.len() as u64).to_le_bytes());
+    payload.extend_from_slice(c_src.as_bytes());
+    payload.extend_from_slice(&(esm_js_src.len() as u64).to_le_bytes());
+    payload.extend_from_slice(esm_js_src.as_bytes());
     let digest = sha256_bytes(&payload);
     u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ])
+}
+
+/// Compute the full `LLP 0020.004` 64-bit content hash (first 8 bytes LE of SHA-256)
+/// covering canonical source bytes, stem, export signatures, emitted C11, pure Web `<stem>.mjs`,
+/// emitter version, seam ABI version, and normative trap table.
+pub fn module_content_hash_v2(
+    module: &Module,
+    stem: &str,
+    prefix: &str,
+    source_bytes: &[u8],
+) -> u64 {
+    let c = emit_c(
+        module,
+        &CEmitOptions {
+            emit_main: false,
+            symbol_prefix: prefix.to_owned(),
+            ..Default::default()
+        },
+    );
+    let js = emit_js(
+        module,
+        &JsEmitOptions {
+            esm_exports: true,
+            emit_runner: false,
+            ..Default::default()
+        },
+    );
+    module_content_hash_from_emitted(module, &c, &js, stem, source_bytes)
 }
 
 /// Convert `camelCase` or `PascalCase` into idiomatic Rust `snake_case`.

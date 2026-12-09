@@ -39,6 +39,8 @@ pub struct Diagnostic {
     pub why: String,
     pub fix_hint: String,
     pub edits: Vec<TextEdit>,
+    /// Opt-in public-contract-changing edits applied ONLY under `--fix-contracts` (`LLP 0026.002` §2.5).
+    pub contract_edits: Vec<TextEdit>,
     /// Optional source-spec provenance from preceding `// @origin <spec-ref>` comments
     /// (`LLP 0020.019 §3.5`).
     pub origin: Option<String>,
@@ -138,6 +140,7 @@ impl LineIndex {
 /// Sink that accumulates every diagnostic without fail-fast short-circuiting.
 pub struct DiagBag {
     file: String,
+    src: String,
     lines: LineIndex,
     items: Vec<Diagnostic>,
 }
@@ -146,9 +149,15 @@ impl DiagBag {
     pub fn new(file: impl Into<String>, src: &str) -> Self {
         Self {
             file: file.into(),
+            src: src.to_owned(),
             lines: LineIndex::new(src),
             items: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn src(&self) -> &str {
+        &self.src
     }
 
     #[inline]
@@ -196,6 +205,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            contract_edits: Vec::new(),
             origin,
         });
     }
@@ -221,6 +231,33 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: vec![edit],
+            contract_edits: Vec::new(),
+            origin,
+        });
+    }
+
+    pub fn error_with_contract_edits(
+        &mut self,
+        code: &'static str,
+        offset: u32,
+        message: impl Into<String>,
+        why: impl Into<String>,
+        fix_hint: impl Into<String>,
+        contract_edits: Vec<TextEdit>,
+    ) {
+        let (line, col) = self.lines.line_col(offset);
+        let origin = self.lines.origin_at_line(line);
+        self.items.push(Diagnostic {
+            code,
+            severity: Severity::Error,
+            file: self.file.clone(),
+            line,
+            col,
+            message: message.into(),
+            why: why.into(),
+            fix_hint: fix_hint.into(),
+            edits: Vec::new(),
+            contract_edits,
             origin,
         });
     }
@@ -245,6 +282,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            contract_edits: Vec::new(),
             origin,
         });
     }
@@ -269,6 +307,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            contract_edits: Vec::new(),
             origin,
         });
     }
@@ -344,6 +383,18 @@ pub fn format_diagnostics_json(diags: &[Diagnostic]) -> String {
             }
             out.push(']');
         }
+        if !d.contract_edits.is_empty() {
+            out.push_str(",\"contractEdits\":[");
+            for (ei, ed) in d.contract_edits.iter().enumerate() {
+                if ei > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"start\":{},\"end\":{},\"replacement\":", ed.start, ed.end);
+                push_json_str(&mut out, &ed.replacement);
+                out.push('}');
+            }
+            out.push(']');
+        }
         out.push('}');
     }
     out.push_str("]}");
@@ -351,11 +402,26 @@ pub fn format_diagnostics_json(diags: &[Diagnostic]) -> String {
 }
 
 /// Apply all non-overlapping machine-applicable `TextEdit`s from `diags` to `src`.
+/// Strictly behavior-preserving: ignores `contract_edits` unless `include_contracts == true`.
 /// Returns `(updated_source, num_edits_applied)`.
 pub fn apply_diagnostic_fixes(src: &str, diags: &[Diagnostic]) -> (String, usize) {
+    apply_diagnostic_fixes_with_contracts(src, diags, false)
+}
+
+/// Apply all non-overlapping `TextEdit`s from `diags` to `src`, optionally including opt-in
+/// `--fix-contracts` edits (`LLP 0026.002` §2.5).
+pub fn apply_diagnostic_fixes_with_contracts(
+    src: &str,
+    diags: &[Diagnostic],
+    include_contracts: bool,
+) -> (String, usize) {
     let mut edits: Vec<&TextEdit> = diags
         .iter()
-        .flat_map(|d| d.edits.iter())
+        .flat_map(|d| {
+            d.edits
+                .iter()
+                .chain(if include_contracts { d.contract_edits.iter() } else { [].iter() })
+        })
         .filter(|e| (e.start as usize) <= (e.end as usize) && (e.end as usize) <= src.len())
         .collect();
     if edits.is_empty() {
@@ -365,6 +431,13 @@ pub fn apply_diagnostic_fixes(src: &str, diags: &[Diagnostic]) -> (String, usize
     let mut non_overlapping: Vec<&TextEdit> = Vec::with_capacity(edits.len());
     let mut last_end = 0u32;
     for e in edits {
+        // Deduplicate identical zero-width insertions (e.g. two diagnostics adding the same import).
+        if non_overlapping
+            .last()
+            .is_some_and(|prev| prev.start == e.start && prev.end == e.end && prev.replacement == e.replacement)
+        {
+            continue;
+        }
         if e.start >= last_end {
             non_overlapping.push(e);
             last_end = e.end;
