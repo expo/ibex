@@ -105,6 +105,7 @@ struct PreparedModule<'a> {
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
     compiled_fns: std::collections::BTreeSet<u32>,
     unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32>,
+    upval_fn_hints: std::collections::BTreeMap<(u32, u8), u32>,
     num_leaves: Vec<(u32, u16, Option<u64>)>,
     numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
 }
@@ -226,6 +227,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             unique_fn_by_name.insert(se.raw, fa.fn_id);
         }
     }
+    let upval_fn_hints = infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     Ok(PreparedModule {
         view,
         hash,
@@ -237,9 +239,151 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         dispatch_leaf_set,
         compiled_fns,
         unique_fn_by_name,
+        upval_fn_hints,
         num_leaves,
         numeric_twins,
     })
+}
+
+/// Infer module-local `GetUpval` -> `callee_fn_id` devirtualization hints across
+/// `NewClosure`, `NewCell`/`StoreCell`, `PutByIdx(0)`/`PutByVal(0)`, and `SetClosureUpval`
+/// (up to 3 fixpoint passes with deferred hoisted-binding resolution).
+fn infer_upval_fn_hints(
+    view: &ibex_bc::ModuleView<'_>,
+    nf: u32,
+    analyses: &[Option<analyze::FuncAnalysis>],
+    compiled_fns: &std::collections::BTreeSet<u32>,
+) -> std::collections::BTreeMap<(u32, u8), u32> {
+    use crate::analyze::DecodedOp;
+    let mut hints = std::collections::BTreeMap::new();
+    if compiled_fns.is_empty() {
+        return hints;
+    }
+    let is_callable_hint = |cid: u32| -> bool {
+        compiled_fns.contains(&cid)
+            && view
+                .function_meta(cid)
+                .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
+    };
+    let mut extra_fas: Vec<analyze::FuncAnalysis> = Vec::new();
+    for id in 0..nf {
+        if analyses[id as usize].is_none()
+            && let Ok(fa) = analyze::analyze_function(view, id)
+        {
+            extra_fas.push(fa);
+        }
+    }
+    for _pass in 0..3 {
+        let prev_len = hints.len();
+        for fa in analyses.iter().flatten().chain(extra_fas.iter()) {
+            let mut reg_cl: [Option<u32>; 256] = [None; 256];
+            let mut reg_box_fn: [Option<u32>; 256] = [None; 256];
+            let mut set_uvs: Vec<(u32, u8, u8)> = Vec::new();
+            let mut prev_zero: Option<u8> = None;
+            for inst in &fa.insts {
+                match inst.op {
+                    DecodedOp::LoadZero(d) => {
+                        reg_cl[d as usize] = None;
+                        reg_box_fn[d as usize] = None;
+                        prev_zero = Some(d);
+                        continue;
+                    }
+                    DecodedOp::NewClosure { dst, fn_id, .. } => {
+                        reg_cl[dst as usize] = Some(u32::from(fn_id));
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::NewClosure1 { dst, fn_id, uv } => {
+                        let target_fid = u32::from(fn_id);
+                        reg_cl[dst as usize] = Some(target_fid);
+                        reg_box_fn[dst as usize] = None;
+                        if let Some(cid) = reg_cl[uv as usize].or(reg_box_fn[uv as usize]) {
+                            if is_callable_hint(cid) {
+                                hints.entry((target_fid, 0)).or_insert(cid);
+                            }
+                        } else {
+                            set_uvs.push((target_fid, 0, uv));
+                        }
+                    }
+                    DecodedOp::GetUpval { dst, idx } => {
+                        let h = hints.get(&(fa.fn_id, idx)).copied();
+                        reg_cl[dst as usize] = h;
+                        reg_box_fn[dst as usize] = h;
+                    }
+                    DecodedOp::GetUpvals { dst, start, count } => {
+                        for i in 0..count {
+                            let d = dst as usize + i as usize;
+                            if let (true, Some(u_idx)) = (d < 256, start.checked_add(i)) {
+                                let h = hints.get(&(fa.fn_id, u_idx)).copied();
+                                reg_cl[d] = h;
+                                reg_box_fn[d] = h;
+                            }
+                        }
+                    }
+                    DecodedOp::NewCell { dst, src } => {
+                        reg_cl[dst as usize] = None;
+                        reg_box_fn[dst as usize] = reg_cl[src as usize];
+                    }
+                    DecodedOp::StoreCell { cell, val } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[cell as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::LoadCell { dst, cell } => {
+                        reg_cl[dst as usize] = reg_box_fn[cell as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::PutByIdx { obj, val, idx: 0 } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::PutByVal { obj, key, val } if prev_zero == Some(key) => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::GetByIdx { dst, obj, idx: 0 } => {
+                        reg_cl[dst as usize] = reg_box_fn[obj as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::Mov { dst, src } => {
+                        reg_cl[dst as usize] = reg_cl[src as usize];
+                        reg_box_fn[dst as usize] = reg_box_fn[src as usize];
+                    }
+                    DecodedOp::SetClosureUpval { cl, idx, val } => {
+                        if let Some(target_fid) = reg_cl[cl as usize] {
+                            if let Some(cid) = reg_cl[val as usize].or(reg_box_fn[val as usize]) {
+                                if is_callable_hint(cid) {
+                                    hints.entry((target_fid, idx)).or_insert(cid);
+                                }
+                            } else {
+                                set_uvs.push((target_fid, idx, val));
+                            }
+                        }
+                    }
+                    op => {
+                        let (_, defs) = analyze::op_use_def(op, fa.meta.num_regs);
+                        for r in defs.iter() {
+                            reg_cl[r as usize] = None;
+                            reg_box_fn[r as usize] = None;
+                        }
+                    }
+                }
+                prev_zero = None;
+            }
+            for (target_fid, idx, val_reg) in set_uvs {
+                if let Some(cid) = reg_box_fn[val_reg as usize]
+                    && is_callable_hint(cid)
+                {
+                    hints.entry((target_fid, idx)).or_insert(cid);
+                }
+            }
+        }
+        if hints.len() == prev_len {
+            break;
+        }
+    }
+    hints
 }
 
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
@@ -255,15 +399,11 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
     // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
-    let _ = writeln!(out, "#define {prefix}_ool_unpack_sv ibex_aot_ool_unpack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
     let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
-    let _ = writeln!(out, "#define {prefix}_ool_get_upval ibex_aot_ool_get_upval");
-    let _ = writeln!(out, "#define {prefix}_ool_load_cell ibex_aot_ool_load_cell");
     let _ = writeln!(out, "#define {prefix}_ool_store_cell ibex_aot_ool_store_cell");
-    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval");
-    let _ = writeln!(out, "#define {prefix}_ool_fill_undef ibex_aot_ool_fill_undef\n");
+    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval\n");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
 
@@ -436,6 +576,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
     };
@@ -854,6 +995,7 @@ fn compile_aot_sharded(
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
     };

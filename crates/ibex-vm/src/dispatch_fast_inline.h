@@ -179,6 +179,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
+    } else if (bid == 31u) {
+        if (inline_try_array_is_array(vm, cage, a0, out_res)) return 1;
     } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
         if (bid == 97u) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
         if (bid == 90u) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }
@@ -218,6 +220,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
                 }
             }
         }
+    } else if (bid == 260u) {
+        if (inline_try_object_is(a0, a1, out_res)) return 1;
     } else if ((bid == 95u || bid == 96u) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 2-arg Math.min/max */
         double x = u64_to_f64(a0), y = u64_to_f64(a1);

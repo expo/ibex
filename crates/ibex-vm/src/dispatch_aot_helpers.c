@@ -10,10 +10,6 @@
 #include "dispatch_fast_inline.h"
 #include <string.h>
 
-uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {
-    return unpack_sv(cage, sv);
-}
-
 int ibex_aot_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {
     return try_pack_sv_fast(vm, cage, v, out_sv);
 }
@@ -24,18 +20,6 @@ uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
 
 void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {
     check_write_barrier(vm, cage, off, sv);
-}
-
-uint64_t ibex_aot_ool_get_upval(const uint8_t *cage, const CallFrame *fp, uint32_t idx) {
-    uint32_t sv;
-    memcpy(&sv, cage + (uint32_t)fp->closure + 24u + (size_t)idx * 4u, 4);
-    return unpack_sv(cage, sv);
-}
-
-uint64_t ibex_aot_ool_load_cell(const uint8_t *cage, uint64_t cell) {
-    uint32_t sv;
-    memcpy(&sv, cage + (uint32_t)cell + 8u, 4);
-    return unpack_sv(cage, sv);
 }
 
 void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {
@@ -50,10 +34,6 @@ void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t
     check_write_barrier(vm, cage, off, sv);
 }
 
-void ibex_aot_ool_fill_undef(uint64_t *dst, uint32_t from, uint32_t to) {
-    fill_undef_regs(dst, from, to);
-}
-
 static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *dst, uint32_t from, uint32_t to) {
     if (from >= to) return;
     uint32_t n = to - from;
@@ -64,6 +44,7 @@ static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *
         p[4] = u; p[5] = u; p[6] = u; p[7] = u;
         p += 8;
         n -= 8u;
+        /* Prevent Clang LoopIdiomRecognize from lowering short fills into _platform_memset_pattern16 PLT calls. */
         __asm__ volatile("" : "+r"(p) : : "memory");
     }
     switch (n) {
@@ -743,7 +724,7 @@ int ibex_aot_compact_put_by_val(
     return 0;
 }
 
-int32_t ibex_aot_compact_call_noleaf(
+IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
     VmState *vm,
     CallFrame *fp,
     FuncExecMeta *fm,
@@ -751,9 +732,12 @@ int32_t ibex_aot_compact_call_noleaf(
     uint32_t post_pc,
     uint64_t cv,
     uint64_t tv,
+    uint64_t a0,
+    uint64_t a1,
     const uint64_t *args,
     uint32_t argc,
     uint8_t dst,
+    int reg_args,
     uint64_t *out_ret
 ) {
     uint8_t *cage = vm->cage_base;
@@ -786,7 +770,12 @@ int32_t ibex_aot_compact_call_noleaf(
                             (void)ibex_slow_stack_overflow(vm);
                             return DISPATCH_THROW;
                         }
-                        for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                        if (reg_args) {
+                            if (argc >= 1u) nr[0] = a0;
+                            if (argc >= 2u) nr[1] = a1;
+                        } else {
+                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                        }
                         aot_fill_undef_fast(nr, argc, nregs);
                         nxt->saved_ip = fm->code + post_pc;
                         nxt->saved_regs = fp->regs;
@@ -826,20 +815,62 @@ int32_t ibex_aot_compact_call_noleaf(
                 }
             }
         } else if (kind == CELL_NATIVE_FN && argc <= 4u) {
+            uint64_t ab[2] = { a0, a1 };
+            const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
             uint32_t nbid = (uint32_t)(cw0 >> 32);
             if (nbid == 7u) {
-                if (ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_ret)) return DISPATCH_OK;
+                if (ibex_try_call_cap_fast(vm, cl, cw0, ap, argc, out_ret)) return DISPATCH_OK;
             } else if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {
-                if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_ret)) return DISPATCH_OK;
+                if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
             } else if (nbid != 459u && argc <= 3u) {
-                if (ibex_try_call_native_fast(vm, cage, nbid, tv, args, argc, out_ret)) return DISPATCH_OK;
+                if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
             }
         }
     }
+    uint64_t ab[2] = { a0, a1 };
+    const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
     vm->fp = fp;
     vm->cur_ip = fm->code + pc;
-    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, argc);
+    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, ap, argc);
     return vm->status;
+}
+
+int32_t ibex_aot_compact_call_noleaf(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    uint64_t tv,
+    const uint64_t *args,
+    uint32_t argc,
+    uint8_t dst,
+    uint64_t *out_ret
+) {
+    return aot_compact_call_finish(
+        vm, fp, fm, pc, post_pc, cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, argc, dst, 0, out_ret
+    );
+}
+
+int32_t ibex_aot_compact_call_reg_noleaf(
+    VmState *vm,
+    CallFrame *fp,
+    FuncExecMeta *fm,
+    uint32_t pc,
+    uint32_t post_pc,
+    uint64_t cv,
+    uint64_t tv,
+    uint64_t a0,
+    uint64_t a1,
+    uint32_t argc,
+    uint8_t dst,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect(argc > 2u, 0)) __builtin_trap();
+    return aot_compact_call_finish(
+        vm, fp, fm, pc, post_pc, cv, tv, a0, a1, NULL, argc, dst, 1, out_ret
+    );
 }
 
 int32_t ibex_aot_compact_get_id_slow(

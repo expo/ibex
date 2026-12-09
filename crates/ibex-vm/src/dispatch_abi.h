@@ -421,15 +421,11 @@ extern int ibex_try_iter_next_raw(VmState *vm, uint8_t *cage, uint64_t iter_v, u
 extern int ibex_try_iter_open_fast(VmState *vm, uint8_t *cage, uint64_t src, uint64_t *out_iter);
 extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint64_t iter);
 /* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */
-extern uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv);
 extern int ibex_aot_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv);
 extern uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
 extern void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv);
-extern uint64_t ibex_aot_ool_get_upval(const uint8_t *cage, const CallFrame *fp, uint32_t idx);
-extern uint64_t ibex_aot_ool_load_cell(const uint8_t *cage, uint64_t cell);
 extern void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv);
 extern void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv);
-extern void ibex_aot_ool_fill_undef(uint64_t *dst, uint32_t from, uint32_t to);
 extern int ibex_aot_try_mega_get_key(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint32_t mkey, uint64_t *out_val);
 extern int ibex_aot_cold_pic_get_extra(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);
 extern int ibex_aot_cold_pic_put_poly(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sh, uint32_t ic, uint32_t atom_id, const Pic4 *pic, uint64_t val);
@@ -440,6 +436,7 @@ extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, u
 extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
 extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
+extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t ov, uint16_t atom, Pic4 *pic, uint8_t dst, int gk, uint64_t *io_cr);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
@@ -1412,5 +1409,30 @@ extern int ibex_try_get_by_val_int_fast(const VmState *vm, const uint8_t *cage, 
 extern int ibex_try_put_by_val_int_fast(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 extern int ibex_try_array_join_double_fast(VmState *vm, uint8_t *cage, const uint8_t *st, uint32_t alen, const uint8_t *sep_p, uint32_t sep_len, uint64_t *out_res);
 extern int ibex_try_construct_coll_fast(VmState *vm, uint8_t *cage, uint32_t nbid, const uint64_t *args, uint32_t argc, uint64_t *out_res);
+
+/* Single-source ES2024 Array.isArray / Object.is inline fast paths shared by dispatch_native.c and AOT leaves. */
+IBEX_ALWAYS_INLINE int inline_try_array_is_array(const VmState *vm, const uint8_t *cage, uint64_t a0, uint64_t *out_res) {
+    if ((a0 & PTAG_MASK) != PTAG_OBJECT) { *out_res = ETAG_FALSE; return 1; }
+    uint32_t ao = (uint32_t)a0;
+    uint8_t ak = cage[ao];
+    if (ak == CELL_PROXY) return 0;
+    *out_res = ETAG_BOOL | (uint64_t)(ak == CELL_ARRAY || ao == vm->array_proto);
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int inline_try_object_is(uint64_t a0, uint64_t a1, uint64_t *out_res) {
+    if (a0 == a1) { *out_res = ETAG_TRUE; return 1; }
+    if ((a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
+        double da = u64_to_f64(a0), db = u64_to_f64(a1);
+        *out_res = (da != da && db != db) ? ETAG_TRUE : ETAG_FALSE;
+        return 1;
+    }
+    if ((((a0 & PTAG_MASK) != PTAG_STRING) | ((a1 & PTAG_MASK) != PTAG_STRING))
+        && (((a0 & PTAG_MASK) != PTAG_BIGINT) | ((a1 & PTAG_MASK) != PTAG_BIGINT))) {
+        *out_res = ETAG_FALSE;
+        return 1;
+    }
+    return 0;
+}
 
 #endif
