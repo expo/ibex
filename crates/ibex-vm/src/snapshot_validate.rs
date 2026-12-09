@@ -787,6 +787,7 @@ fn validate_snapshot_image(
 
     // First sub-pass of Pass B: validate ObjectCells & Collections to populate overflow_accessor_slots
     // and weak_entries_owners before validating SmallValueArray contents.
+    let mut seen_dict_shapes: HashSet<u32> = HashSet::new();
     for cell in cells.values() {
         let buf = if cell.in_old { old_bytes } else { tpl };
         let off = cell.slice_off;
@@ -794,6 +795,15 @@ fn validate_snapshot_image(
             CellKind::Object => {
                 if cell.extra == 0 || (cell.extra as usize) >= shapes.shapes.len() {
                     return Err(verr("IBS0 Object shape_id invalid or out of bounds"));
+                }
+                let obj_shape_flags = shapes.shapes[cell.extra as usize].flags;
+                if (obj_shape_flags & crate::shape::SHAPE_FLAG_RECLAIMED) != 0 {
+                    return Err(verr("IBS0 Object references reclaimed shape"));
+                }
+                if (obj_shape_flags & crate::shape::SHAPE_FLAG_DICT) != 0
+                    && !seen_dict_shapes.insert(cell.extra)
+                {
+                    return Err(verr("IBS0 duplicate live Object reference to mutable dict shape"));
                 }
                 let overflow = rd_ptr(buf, off + 8)?;
                 let proto = rd_ptr(buf, off + 12)?;
@@ -1050,8 +1060,13 @@ fn validate_snapshot_image(
                     |k| k == CellKind::Object,
                     "Array.props",
                 )?;
-                if shape_id != 0 && (shape_id as usize) >= shapes.shapes.len() {
-                    return Err(verr("IBS0 Array shape_id out of bounds"));
+                if shape_id != 0
+                    && ((shape_id as usize) >= shapes.shapes.len()
+                        || (shapes.shapes[shape_id as usize].flags
+                            & (crate::shape::SHAPE_FLAG_RECLAIMED | crate::shape::SHAPE_FLAG_DICT))
+                            != 0)
+                {
+                    return Err(verr("IBS0 Array shape_id invalid, reclaimed, or dict"));
                 }
             }
             CellKind::Closure => {
@@ -1069,8 +1084,13 @@ fn validate_snapshot_image(
                     |k| k == CellKind::Object,
                     "Closure.props",
                 )?;
-                if inst_shape != 0 && (inst_shape as usize) >= shapes.shapes.len() {
-                    return Err(verr("IBS0 Closure instance_shape out of bounds"));
+                if inst_shape != 0
+                    && ((inst_shape as usize) >= shapes.shapes.len()
+                        || (shapes.shapes[inst_shape as usize].flags
+                            & (crate::shape::SHAPE_FLAG_RECLAIMED | crate::shape::SHAPE_FLAG_DICT))
+                            != 0)
+                {
+                    return Err(verr("IBS0 Closure instance_shape invalid, reclaimed, or dict"));
                 }
                 let view = mod_views
                     .get(mod_id)

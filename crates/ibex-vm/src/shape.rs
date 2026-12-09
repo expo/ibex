@@ -1340,14 +1340,22 @@ impl ShapeTable {
     /// Check whether `src_id` is eligible for [`clone_dict_for_assign`] and return its `prop_count`
     /// without mutating the `ShapeTable` (lets callers allocate overflow storage before creating
     /// the cloned dictionary shape so a GC during allocation cannot sweep the unattached shape).
-    pub fn can_clone_dict_for_assign(&self, src_id: u32) -> Option<usize> {
+    pub fn can_clone_dict_for_assign(
+        &self,
+        src_id: u32,
+        atoms: &crate::string::AtomTable,
+        proto_key: u32,
+    ) -> Option<usize> {
         let src = self.shapes.get(src_id as usize)?;
         if (src.flags & SHAPE_FLAG_DICT) == 0 || src.prop_count == 0 {
             return None;
         }
         let src_map = src.prop_map.as_ref()?;
-        for desc in src_map.values() {
-            if (desc.attrs & (PROP_ENUMERABLE | PROP_ACCESSOR)) != PROP_ENUMERABLE {
+        for (&atom, desc) in src_map.iter() {
+            if (desc.attrs & (PROP_ENUMERABLE | PROP_ACCESSOR)) != PROP_ENUMERABLE
+                || atom == proto_key
+                || atoms.is_internal_atom(atom)
+            {
                 return None;
             }
         }
@@ -1356,8 +1364,13 @@ impl ShapeTable {
 
     /// Clone a dictionary shape whose entries are all enumerable data properties into a fresh
     /// mutable dictionary shape with `PROP_DEFAULT` attributes (for fast `Object.assign({}, dict)`).
-    pub fn clone_dict_for_assign(&mut self, src_id: u32) -> Option<(u32, usize)> {
-        let prop_count = self.can_clone_dict_for_assign(src_id)? as u32;
+    pub fn clone_dict_for_assign(
+        &mut self,
+        src_id: u32,
+        atoms: &crate::string::AtomTable,
+        proto_key: u32,
+    ) -> Option<(u32, usize)> {
+        let prop_count = self.can_clone_dict_for_assign(src_id, atoms, proto_key)? as u32;
         let mut cloned = self.shapes[src_id as usize].prop_map.as_ref()?.clone();
         for desc in cloned.values_mut() {
             desc.attrs = PROP_DEFAULT;

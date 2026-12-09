@@ -513,6 +513,22 @@ pub(crate) fn record_instanceof_cache(
     if rproto != vm.roots.intrinsics.function_proto || rprops.is_null() {
         return;
     }
+    let fp = vm.roots.intrinsics.function_proto;
+    if fp.is_null() {
+        return;
+    }
+    let fphdr = unsafe { *(vm.heap.ptr_to_raw(fp) as *const CellHeader) };
+    if fphdr.kind() != Some(CellKind::Object) {
+        return;
+    }
+    let Some(fp_desc) = vm.shapes.lookup(fphdr.extra, a_has_inst) else {
+        return;
+    };
+    if (fp_desc.attrs & crate::shape::PROP_ACCESSOR) != 0
+        || crate::object::read_own_slot(vm, fp, fp_desc.slot) != inst_handler
+    {
+        return;
+    }
     let praw = vm.heap.ptr_to_raw(rprops);
     let phdr = unsafe { *(praw as *const CellHeader) };
     if phdr.kind() != Some(CellKind::Object) {

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 pub enum IbxLinkMode {
     /// Emit verified ESM JS (`ibex_ts::emit_js`, zero Clang — `ibex run` & default `ibex build`).
     Js,
-    /// Emit SEAM ABI v3 JS wrapper + certified native C11 leaf (`ibex build --aot`, `package_id == "app"` only).
+    /// Emit SEAM ABI v3 JS wrapper + certified native C11 leaf (`ibex build --aot`, first-party leaves only).
     AotSeam,
 }
 
@@ -124,7 +124,7 @@ struct StandaloneResolver {
     unsupported_node: Vec<String>,
     unresolved_reason: Option<String>,
     ibx_error: Option<NativeCompileError>,
-    ibx_cache: HashMap<PathBuf, String>,
+    ibx_cache: HashMap<(PathBuf, bool), String>,
     ibx_leaves: Vec<CompiledIbxLeaf>,
     needs_net: bool,
     needs_crypto: bool,
@@ -156,8 +156,10 @@ impl StandaloneResolver {
         }
     }
 
-    fn compile_ibx_module(&mut self, resolved_path: &Path, package_id: &str) -> Result<String, ResolveError> {
-        if let Some(cached) = self.ibx_cache.get(resolved_path) {
+    fn compile_ibx_module(&mut self, resolved_path: &Path, is_first_party: bool) -> Result<String, ResolveError> {
+        let allow_native = self.ibx_mode == IbxLinkMode::AotSeam && is_first_party;
+        let cache_key = (resolved_path.to_path_buf(), allow_native);
+        if let Some(cached) = self.ibx_cache.get(&cache_key) {
             return Ok(cached.clone());
         }
         let cm = match ibex_ts::check_and_certify_path(resolved_path, false) {
@@ -175,8 +177,8 @@ impl StandaloneResolver {
             return Err(ResolveError::new(full));
         }
 
-        // Security fence (LLP 0020.027 §2.2): only nativize `package_id == "app"` leaves under `--aot`.
-        let js_src = if self.ibx_mode == IbxLinkMode::AotSeam && package_id == "app" {
+        // Security fence (LLP 0020.027 §2.2): only nativize first-party (non-`node_modules`) leaves under `--aot`.
+        let js_src = if allow_native {
             let leaf_idx = self.ibx_leaves.len();
             let raw_base = resolved_path
                 .file_name()
@@ -232,7 +234,7 @@ impl StandaloneResolver {
                 },
             )
         };
-        self.ibx_cache.insert(resolved_path.to_path_buf(), js_src.clone());
+        self.ibx_cache.insert(cache_key, js_src.clone());
         Ok(js_src)
     }
 
@@ -503,7 +505,8 @@ impl ModuleResolver for StandaloneResolver {
 
         // Certified `.ibx.ts` kernel import (`LLP 0020.027 §2.2`): certify + check embeddable in-process.
         if is_ibx_ts_path(&resolved_path) {
-            let js_src = self.compile_ibx_module(&resolved_path, &package_id)?;
+            let is_first_party = !is_third_party_leaf(resolution.path(), &resolved_path, &self.entry_canon);
+            let js_src = self.compile_ibx_module(&resolved_path, is_first_party)?;
             self.total_source_bytes += js_src.len();
             self.local_modules += 1;
             return Ok(ResolvedModule {
@@ -736,6 +739,26 @@ pub fn compile_inline_source(
             })
         }
     }
+}
+
+/// Returns `true` when either the logical resolution path or canonical path traverses a
+/// `node_modules` directory not already shared with the application entry point (`LLP 0020.027 §2.2`).
+fn is_third_party_leaf(logical_path: &Path, canon_path: &Path, entry_canon: &Path) -> bool {
+    let diverges_into_nm = |p: &Path| {
+        let mut p_it = p.components();
+        let mut e_it = entry_canon.components();
+        loop {
+            match (p_it.next(), e_it.next()) {
+                (Some(pc), Some(ec)) if pc == ec => continue,
+                (Some(pc), _) => {
+                    return pc.as_os_str() == "node_modules"
+                        || p_it.any(|c| c.as_os_str() == "node_modules");
+                }
+                (None, _) => return false,
+            }
+        }
+    };
+    diverges_into_nm(logical_path) || diverges_into_nm(canon_path)
 }
 
 fn format_unsupported(list: &[String]) -> String {

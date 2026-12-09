@@ -25,9 +25,9 @@ use crate::emit_c::c_fueled_fn_symbol;
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::emit_rs::module_content_hash_v2;
 use crate::emit_seam_v3::{
-    SEAM_UTF8_HELPER_JS, SEAM_V3_HELPERS_RS, collect_seam_impl_exports, emit_seam_extract_pod_param,
-    emit_seam_js_export_fn, emit_seam_pod_structs, emit_seam_return_pod_struct, seam_ffi_val_ty,
-    seam_fn_allowed,
+    SEAM_RAW_ARG_HELPER_JS, SEAM_UTF8_HELPER_JS, SEAM_V3_HELPERS_RS, collect_seam_impl_exports,
+    emit_seam_extract_pod_param, emit_seam_js_export_fn, emit_seam_pod_structs,
+    emit_seam_return_pod_struct, seam_ffi_val_ty, seam_fn_allowed,
 };
 use crate::ir::Module;
 use crate::trap::{IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, sanitize_c_stem};
@@ -577,8 +577,18 @@ pub fn emit_seam_js_with_meta(
     let exp = if esm_exports { "export " } else { "" };
     let mut needs_utf8_helper = false;
     let mut exports_body = String::new();
+    let mut needs_raw_helper = false;
     for f in &exports {
-        emit_seam_js_export_fn(f, exp, &mut needs_utf8_helper, &mut exports_body);
+        emit_seam_js_export_fn(
+            f,
+            exp,
+            &mut needs_utf8_helper,
+            &mut needs_raw_helper,
+            &mut exports_body,
+        );
+    }
+    if needs_raw_helper {
+        out.push_str(SEAM_RAW_ARG_HELPER_JS);
     }
     if needs_utf8_helper {
         out.push_str(SEAM_UTF8_HELPER_JS);
@@ -740,7 +750,7 @@ fn check_native_getter(
     obj: HeapPtr32,
     shape: u32,
     atom: u32,
-    expected_name: &str,
+    expected_id: BuiltinId,
 ) -> bool {
     let Some(desc) = vm.shapes.lookup(shape, atom) else {
         return false;
@@ -761,19 +771,7 @@ fn check_native_getter(
     }
     let raw = vm.heap.ptr_to_raw(gp);
     let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::NativeFn) {
-        return false;
-    }
-    let nf = unsafe { &*(raw as *const NativeFnCell) };
-    if nf.header.extra == BuiltinId::InvokeExternalNative as u32
-        || nf.header.extra == BuiltinId::InvokeHostCap as u32
-    {
-        return false;
-    }
-    if nf.name_str.is_null() {
-        return false;
-    }
-    as_ascii_str(vm, Value::from_string(nf.name_str)) == Some(expected_name)
+    hdr.kind() == Some(CellKind::NativeFn) && hdr.extra == expected_id as u32
 }
 
 fn check_subarray_method(vm: &Vm, obj: HeapPtr32, shape: u32, atom: u32) -> bool {
@@ -809,9 +807,13 @@ fn resolve_pristine_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
     let Ok(a_length) = vm.try_intern_atom("length") else { return None; };
     let Ok(a_subarray) = vm.try_intern_atom("subarray") else { return None; };
     let obj_proto = vm.roots.intrinsics.object_proto;
+    if obj_proto.is_null() || expected_proto == obj_proto {
+        return None;
+    }
 
     let mut cur = expected_proto;
     let mut hops = 0u32;
+    let mut saw_ta_proto = false;
     let mut saw_obj_proto = false;
     while !cur.is_null() && hops < 4 {
         let raw = vm.heap.ptr_to_raw(cur);
@@ -848,22 +850,23 @@ fn resolve_pristine_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
             }
         } else {
             // Intermediate `%TypedArray%.prototype`: require exact bootstrap descriptor identity.
-            if next != obj_proto {
+            if hops != 1 || next != obj_proto {
                 return None;
             }
-            if !check_native_getter(vm, cur, shape, a_buffer, "get buffer")
-                || !check_native_getter(vm, cur, shape, a_byte_len, "get byteLength")
-                || !check_native_getter(vm, cur, shape, a_byte_off, "get byteOffset")
-                || !check_native_getter(vm, cur, shape, a_length, "get length")
+            if !check_native_getter(vm, cur, shape, a_buffer, BuiltinId::TypedArrayBufferGetter)
+                || !check_native_getter(vm, cur, shape, a_byte_len, BuiltinId::TypedArrayByteLengthGetter)
+                || !check_native_getter(vm, cur, shape, a_byte_off, BuiltinId::TypedArrayByteOffsetGetter)
+                || !check_native_getter(vm, cur, shape, a_length, BuiltinId::TypedArrayLengthGetter)
                 || !check_subarray_method(vm, cur, shape, a_subarray)
             {
                 return None;
             }
+            saw_ta_proto = true;
         }
         cur = next;
         hops += 1;
     }
-    if saw_obj_proto {
+    if saw_ta_proto && saw_obj_proto {
         Some(expected_proto)
     } else {
         None

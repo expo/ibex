@@ -729,25 +729,45 @@ pub(crate) fn find_latest_vm_rlib(deps_dir: &Path) -> std::path::PathBuf {
         "missing rlib for ibex_vm in {}",
         deps_dir.display()
     );
-    // Prefer the newest `libibex_vm-*.rlib` that actually has a compatible `libibex_seam-*.rlib`
-    // compiled against its exact crate disambiguator (avoids picking an `ibex-web-core`-only VM
-    // rlib when workspace builds emit multiple feature-variant VM rlibs in the same profile).
-    let seam_vm_tags: Vec<String> = rlib_candidates(deps_dir, "ibex_seam")
+    // Prefer the compatible `(libibex_vm, libibex_seam)` pair whose older member is newest
+    // (and where `ibex_seam` was built at or after `ibex_vm`). Because `ibex_seam` depends on
+    // `ibex_vm`, an older `libibex_seam-*.rlib` from an earlier build can share Cargo's feature
+    // hash with a freshly rebuilt `libibex_vm-*.rlib` (e.g. from `cargo build -p ibex-aot-rt`)
+    // while carrying a stale rustc SVH that fails with E0463.
+    let seam_tags: Vec<(std::time::SystemTime, String)> = rlib_candidates(deps_dir, "ibex_seam")
         .into_iter()
-        .filter_map(|(_, sp)| {
+        .filter_map(|(st, sp)| {
             let sb = std::fs::read(&sp).ok()?;
-            extract_v0_crate_tag(&sb, "ibex_vm")
+            Some((st, extract_v0_crate_tag(&sb, "ibex_vm")?))
         })
         .collect();
-    if !seam_vm_tags.is_empty() {
-        for (_, vp) in &vm_cands {
-            if let Ok(vb) = std::fs::read(vp)
-                && let Some(vtag) = extract_v0_crate_tag(&vb, "ibex_vm")
-                && seam_vm_tags.iter().any(|st| st == &vtag)
-            {
-                return vp.clone();
+    let mut best: Option<(bool, std::time::SystemTime, std::path::PathBuf)> = None;
+    for (vt, vp) in &vm_cands {
+        let Ok(vb) = std::fs::read(vp) else {
+            continue;
+        };
+        let Some(vtag) = extract_v0_crate_tag(&vb, "ibex_vm") else {
+            continue;
+        };
+        for (st, stag) in &seam_tags {
+            if stag != &vtag {
+                continue;
+            }
+            let seam_fresh = st
+                .checked_add(std::time::Duration::from_secs(2))
+                .is_some_and(|s2| s2 >= *vt);
+            let pair_time = (*vt).min(*st);
+            let better = match &best {
+                None => true,
+                Some((bf, bt, _)) => (seam_fresh, pair_time) > (*bf, *bt),
+            };
+            if better {
+                best = Some((seam_fresh, pair_time, vp.clone()));
             }
         }
+    }
+    if let Some((_, _, vp)) = best {
+        return vp;
     }
     vm_cands[0].1.clone()
 }

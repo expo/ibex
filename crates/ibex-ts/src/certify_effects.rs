@@ -181,9 +181,42 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(value);
             }
             ExprKind::BufFormatWrite {
-                buf, offset, value, ..
+                kind,
+                buf,
+                offset,
+                value,
+                ..
+            } => {
+                self.check_write(buf, e.span);
+                if *kind == BufFormatKind::JsonStr {
+                    let brs = expr_buf_roots(
+                        buf,
+                        self.func,
+                        self.global_roots,
+                        self.roots,
+                        self.mutated,
+                        self.ret_summaries,
+                    );
+                    let vrs = expr_buf_roots(
+                        value,
+                        self.func,
+                        self.global_roots,
+                        self.roots,
+                        self.mutated,
+                        self.ret_summaries,
+                    );
+                    let shares_root = vrs.unknown
+                        || brs.unknown
+                        || brs.roots.iter().any(|r| vrs.roots.contains(r));
+                    if shares_root && (!vrs.roots.is_empty() || vrs.unknown) {
+                        self.alias_write_spans.push((e.span, "IBX2010"));
+                    }
+                }
+                self.scan_expr(buf);
+                self.scan_expr(offset);
+                self.scan_expr(value);
             }
-            | ExprKind::FixedArrayWith {
+            ExprKind::FixedArrayWith {
                 base: buf,
                 index: offset,
                 value,

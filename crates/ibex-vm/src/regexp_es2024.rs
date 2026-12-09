@@ -572,27 +572,27 @@ fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
     {
         return None;
     }
-    let ctor_props = unsafe { (*(vm.heap.ptr_to_raw(rctor) as *const ibex_heap::NativeFnCell)).props };
-    if !ctor_props.is_null()
-        && let Some(&a_spec) = vm.roots.atoms.by_symbol.get(&crate::collections::SYM_SPECIES)
-    {
-        let cpsh = unsafe { (*(vm.heap.ptr_to_raw(ctor_props) as *const ibex_heap::ObjectCell)).header.extra };
-        if let Some(sd) = vm.shapes.lookup(cpsh, a_spec) {
-            if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
-                return None;
-            }
-            let sv = crate::object::read_own_slot(vm, ctor_props, sd.slot);
-            let (getter, _) = crate::descriptor::read_accessor_pair(vm, sv);
-            if !getter.is_object() {
-                return None;
-            }
-            let gh = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader) };
-            if gh.kind() != Some(CellKind::NativeFn)
-                || gh.extra != BuiltinId::ReturnThisSpecies as u32
-            {
-                return None;
-            }
-        }
+    let (ctor_proto, ctor_props) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(rctor) as *const ibex_heap::NativeFnCell);
+        (c.proto, c.props)
+    };
+    if ctor_proto != vm.roots.intrinsics.function_proto || ctor_props.is_null() {
+        return None;
+    }
+    let &a_spec = vm.roots.atoms.by_symbol.get(&crate::collections::SYM_SPECIES)?;
+    let cpsh = unsafe { (*(vm.heap.ptr_to_raw(ctor_props) as *const ibex_heap::ObjectCell)).header.extra };
+    let sd = vm.shapes.lookup(cpsh, a_spec)?;
+    if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+        return None;
+    }
+    let sv = crate::object::read_own_slot(vm, ctor_props, sd.slot);
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, sv);
+    if !getter.is_object() {
+        return None;
+    }
+    let gh = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader) };
+    if gh.kind() != Some(CellKind::NativeFn) || gh.extra != BuiltinId::ReturnThisSpecies as u32 {
+        return None;
     }
     Some(re_ptr)
 }

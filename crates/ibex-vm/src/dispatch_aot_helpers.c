@@ -929,7 +929,8 @@ int32_t ibex_aot_compact_construct(
                                 nxt->regs = nr;
                                 nxt->closure = cv;
                                 nxt->this_val = PTAG_OBJECT | (uint64_t)off;
-                                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+                                uint32_t call_len = (post_pc > pc && (post_pc - pc) <= 255u) ? (post_pc - pc) : 0u;
+                                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
                                 memcpy(&nxt->fn_id, &fmeta, 8);
                                 nxt->argc = argc;
                                 nxt->mod_id = cmod | 0x80000000u;

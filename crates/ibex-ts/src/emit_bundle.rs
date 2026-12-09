@@ -78,7 +78,7 @@ pub fn compile_c_to_object(
         .arg("c")
         .arg("-")
         .arg("-o")
-        .arg(out_obj)
+        .arg(crate::emit_c_header::cc_safe_path(out_obj))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -124,8 +124,8 @@ pub fn compile_c_to_static_lib(
     let _ = std::fs::remove_file(out_archive);
     let ar = Command::new("ar")
         .arg("rcs")
-        .arg(out_archive)
-        .arg(&obj_path)
+        .arg(crate::emit_c_header::cc_safe_path(out_archive))
+        .arg(crate::emit_c_header::cc_safe_path(&obj_path))
         .output()
         .map_err(|e| format!("failed to invoke ar rcs: {e}"))?;
     let _ = std::fs::remove_file(&obj_path);
@@ -363,9 +363,30 @@ pub struct LeafPackManifest {
     pub entries: Vec<LeafPackEntry>,
 }
 
+const MAX_IBX_SCAN_DEPTH: usize = 64;
+
 fn collect_ibx_inputs(inputs: &[&Path], out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    collect_ibx_inputs_inner(inputs, 0, &mut visited_dirs, out)
+}
+
+fn collect_ibx_inputs_inner(
+    inputs: &[&Path],
+    depth: usize,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    if depth > MAX_IBX_SCAN_DEPTH {
+        return Err(format!(
+            "directory scan exceeded maximum depth ({MAX_IBX_SCAN_DEPTH}) for `--emit-leaves`"
+        ));
+    }
     for &p in inputs {
         if p.is_dir() {
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            if !visited_dirs.insert(canon) {
+                continue;
+            }
             let mut dir_entries = Vec::new();
             let rd = std::fs::read_dir(p)
                 .map_err(|e| format!("failed to read directory {}: {e}", p.display()))?;
@@ -375,11 +396,12 @@ fn collect_ibx_inputs(inputs: &[&Path], out: &mut Vec<PathBuf>) -> Result<(), St
             dir_entries.sort();
             for ep in dir_entries {
                 if ep.is_dir() {
-                    collect_ibx_inputs(&[ep.as_path()], out)?;
-                } else if ep
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|s| s.ends_with(".ibx.ts"))
+                    collect_ibx_inputs_inner(&[ep.as_path()], depth + 1, visited_dirs, out)?;
+                } else if ep.is_file()
+                    && ep
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.ends_with(".ibx.ts"))
                 {
                     out.push(ep);
                 }
@@ -477,9 +499,11 @@ pub fn emit_leaf_pack(
     let combined_static_lib = out_dir.join("libibx_leaves.a");
     let _ = std::fs::remove_file(&combined_static_lib);
     let mut ar_cmd = Command::new("ar");
-    ar_cmd.arg("rcs").arg(&combined_static_lib);
+    ar_cmd
+        .arg("rcs")
+        .arg(crate::emit_c_header::cc_safe_path(&combined_static_lib));
     for obj in &obj_paths {
-        ar_cmd.arg(obj);
+        ar_cmd.arg(crate::emit_c_header::cc_safe_path(obj));
     }
     let ar_out = ar_cmd
         .output()

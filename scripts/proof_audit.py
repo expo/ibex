@@ -21,22 +21,45 @@ ALLOWED_LEAN_AXIOMS = {
 
 LEAN_FORBIDDEN_RE = re.compile(
     r"\baxiom\b"
-    r"|@\s*\[\s*(?:implemented_by|extern|csimp)\b"
+    r"|@\s*\[[^\]]*\b(?:implemented_by|extern|csimp)\b"
+    r"|\battribute\s*\[[^\]]*\b(?:implemented_by|extern|csimp)\b"
 )
 
 # Default-deny Verus cheat/waiver audit run on whitespace-collapsed raw source (no comment stripping).
 VERUS_TOKEN_FORBIDDEN_RE = re.compile(
-    r"\b(?:assume|admit|assume_specification|external_body|axiom)\b"
+    r"\b(?:assume_?|admit|assume_specification|external_body|axiom)\b"
     r"|\bverifier\s*(?::|\()"
 )
 
 VERUS_PROOF_ONLY_FORBIDDEN_RE = re.compile(
-    r"#\s*\[\s*cfg\b"
+    r"#\s*\[\s*cfg(?:_attr)?\b"
     r"|\bmacro_rules\s*!"
 )
 
 CORE_CFG_NOT_VERUS_RE = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*\)\s*\]"
+)
+
+CORE_CFG_VERUS_ONLY_RE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*verus_keep_ghost\s*\)\s*\]"
+)
+
+CORE_CFG_ATTR_NOT_VERUS_DERIVE_RE = re.compile(
+    r"#\s*\[\s*cfg_attr\s*\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*,\s*derive\s*\(\s*[A-Za-z0-9_,\s]+\s*\)\s*\)\s*\]"
+)
+
+CORE_CFG_ATTR_VERUS_SPEC_HEAD_RE = re.compile(
+    r"#\s*\[\s*cfg_attr\s*\(\s*verus_keep_ghost\s*,\s*verus_spec\s*\("
+)
+
+ALLOWED_CORE_CFG_VERUS_PREFIXES = (
+    "use vstd::prelude::*;",
+    "use vstd::prelude::verus as verus_items;",
+    "verus! {",
+)
+
+VERUS_EXTERNAL_INCLUDE_RE = re.compile(
+    r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]|\binclude!\s*\(\s*"([^"]+)"\s*\)'
 )
 
 CBMC_VACUOUS_ASSUME_RE = re.compile(
@@ -96,9 +119,72 @@ def audit_lean_output(axiom_out: str, formal_dir: pathlib.Path | None = None):
     return theorems, sorry_count, unexpected, forbidden_hits
 
 
+def iter_cfg_attrs(flat: str):
+    """Yield `(attr_text, end_index)` for every balanced `#[cfg...]` / `#[cfg_attr...]` attribute."""
+    for m in re.finditer(r"#\s*\[\s*cfg(?:_attr)?\b", flat):
+        i = flat.find("[", m.start())
+        depth = 0
+        in_str = False
+        esc = False
+        end = -1
+        for j in range(i, len(flat)):
+            ch = flat[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = j + 1
+                    break
+        if end > 0:
+            yield flat[m.start() : end], end
+
+
+def is_sole_verus_spec_cfg_attr(attr: str) -> bool:
+    """Return True iff `attr` is strictly `#[cfg_attr(verus_keep_ghost, verus_spec(...))]`."""
+    m = CORE_CFG_ATTR_VERUS_SPEC_HEAD_RE.match(attr)
+    if not m:
+        return False
+    depth = 1
+    i = m.end()
+    while i < len(attr) and depth > 0:
+        if attr[i] == "(":
+            depth += 1
+        elif attr[i] == ")":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return False
+    return re.fullmatch(r"\s*\)\s*\]", attr[i:]) is not None
+
+
 def audit_verus_files(proof_paths: list[pathlib.Path], core_paths: list[pathlib.Path]) -> list[str]:
     hits = []
-    for is_core, paths in ((False, proof_paths), (True, core_paths)):
+    seen_cores = {p.resolve() for p in core_paths}
+    seen_proofs = {p.resolve() for p in proof_paths}
+    extra_cores: list[pathlib.Path] = []
+    for p in proof_paths:
+        raw = p.read_text(encoding="utf-8")
+        for m in VERUS_EXTERNAL_INCLUDE_RE.finditer(raw):
+            rel = m.group(1) or m.group(2)
+            target = (p.parent / rel).resolve()
+            if not target.is_file():
+                hits.append(f"{p.name}: unresolved external include/path {rel!r}")
+            elif target not in seen_cores and target not in seen_proofs:
+                seen_cores.add(target)
+                extra_cores.append(target)
+    all_cores = list(core_paths) + extra_cores
+    for is_core, paths in ((False, proof_paths), (True, all_cores)):
         for p in paths:
             flat = collapse_ws(p.read_text(encoding="utf-8"))
             for m in VERUS_TOKEN_FORBIDDEN_RE.finditer(flat):
@@ -112,11 +198,27 @@ def audit_verus_files(proof_paths: list[pathlib.Path], core_paths: list[pathlib.
                     if p.name == "cap_table_core.rs"
                     else ALLOWED_CORE_CFG_PREFIXES_COMMON
                 )
-                for m in CORE_CFG_NOT_VERUS_RE.finditer(flat):
-                    tail = flat[m.end():].lstrip()
-                    if not any(tail.startswith(pref) for pref in allowed):
+                for attr, end_idx in iter_cfg_attrs(flat):
+                    if not re.search(r"\bverus_keep_ghost\b", attr):
+                        continue
+                    tail = flat[end_idx:].lstrip()
+                    if CORE_CFG_NOT_VERUS_RE.fullmatch(attr):
+                        if not any(tail.startswith(pref) for pref in allowed):
+                            hits.append(
+                                f"{p.name}: undocumented #[cfg(not(verus_keep_ghost))] before {tail[:48]!r}"
+                            )
+                    elif CORE_CFG_VERUS_ONLY_RE.fullmatch(attr):
+                        if not any(tail.startswith(pref) for pref in ALLOWED_CORE_CFG_VERUS_PREFIXES):
+                            hits.append(
+                                f"{p.name}: undocumented #[cfg(verus_keep_ghost)] before {tail[:48]!r}"
+                            )
+                    elif CORE_CFG_ATTR_NOT_VERUS_DERIVE_RE.fullmatch(attr):
+                        continue
+                    elif is_sole_verus_spec_cfg_attr(attr):
+                        continue
+                    else:
                         hits.append(
-                            f"{p.name}: undocumented #[cfg(not(verus_keep_ghost))] before {tail[:48]!r}"
+                            f"{p.name}: forbidden verus cfg construct {attr[:80]!r}"
                         )
     return hits
 
@@ -166,28 +268,85 @@ def audit_z3_file(smt_path: pathlib.Path, z3_bin: str, expected_unsat: int) -> t
         return 0, [f"{smt_path.name}: {exc}"]
 
     errors, vac_forms, block = [], [], None
+    declared_syms: set[str] = set()
+    block_syms: set[str] = set()
     for form in forms:
         hm = re.match(r"^\(\s*([^\s()]+)", form)
         head = hm.group(1) if hm else ""
+        if head in ("declare-const", "declare-fun", "define-fun"):
+            sm = re.match(r"^\(\s*(?:declare-const|declare-fun|define-fun)\s+([^\s()]+)", form)
+            if sm:
+                (block_syms if block is not None else declared_syms).add(sm.group(1))
         if re.match(r"^\(\s*assert\s+false\s*\)$", collapse_ws(form)):
             errors.append(f"{smt_path.name}: forbidden literal (assert false)")
+        if head == "check-sat-assuming":
+            errors.append(f"{smt_path.name}: forbidden (check-sat-assuming ...)")
         if head == "push":
             if block is not None:
                 errors.append(f"{smt_path.name}: nested (push) not permitted")
             block = [form]
+            block_syms = set()
         elif head == "pop":
             if block is None:
                 errors.append(f"{smt_path.name}: unbalanced (pop)")
                 continue
             block.append(form)
-            checks = [i for i, f in enumerate(block) if re.match(r"^\(\s*check-sat\b", f)]
+            checks = [i for i, f in enumerate(block) if re.match(r"^\(\s*check-sat\s*\)$", collapse_ws(f))]
+            any_check = [i for i, f in enumerate(block) if re.match(r"^\(\s*check-sat\b", f)]
+            if len(any_check) != len(checks):
+                errors.append(f"{smt_path.name}: only bare (check-sat) is permitted")
             asserts = [i for i, f in enumerate(block) if checks and i < checks[0] and re.match(r"^\(\s*assert\b", f)]
             if len(checks) != 1 or not asserts:
                 errors.append(f"{smt_path.name}: push/pop block must have 1 (check-sat) and >=1 (assert)")
+            elif len(asserts) == 1:
+                a_src = block[asserts[0]]
+                all_syms = declared_syms | block_syms
+                toks = set(re.findall(r"[^\s()]+", a_src))
+                if not (toks & all_syms):
+                    errors.append(f"{smt_path.name}: single-assert block references no declared symbols")
+                else:
+                    # Extract body of `(assert <body>)`. If top-level `(and h1 ... goal)`, drop last conjunct
+                    # so contradictory bundled hypotheses fail vacuity; otherwise drop the single assert.
+                    inner = a_src.strip()[1:-1].strip()
+                    body = inner[len("assert"):].strip()
+                    if re.match(r"^\(\s*and\b", body):
+                        # Split `(and c1 c2 ... cn)` balanced top-level conjuncts
+                        and_inner = body[1:-1].strip()
+                        and_rest = re.sub(r"^and\b", "", and_inner, count=1).strip()
+                        try:
+                            conjuncts = []
+                            cur_depth, c_start = 0, -1
+                            for cm in SMT_TOK_RE.finditer(and_rest):
+                                ct = cm.group(0)
+                                if ct.startswith(";"):
+                                    continue
+                                if ct == "(":
+                                    if cur_depth == 0:
+                                        c_start = cm.start()
+                                    cur_depth += 1
+                                elif ct == ")":
+                                    cur_depth -= 1
+                                    if cur_depth == 0:
+                                        conjuncts.append(and_rest[c_start : cm.end()])
+                                elif cur_depth == 0:
+                                    conjuncts.append(ct)
+                        except ValueError:
+                            conjuncts = []
+                        if len(conjuncts) >= 2:
+                            rewritten = f"(assert (and {' '.join(conjuncts[:-1])}))"
+                            vac_forms.extend(
+                                rewritten if i == asserts[0] else f
+                                for i, f in enumerate(block)
+                            )
+                        else:
+                            vac_forms.extend(f for i, f in enumerate(block) if i != asserts[0])
+                    else:
+                        vac_forms.extend(f for i, f in enumerate(block) if i != asserts[0])
             else:
                 # Drop only the final negated-goal assert; earlier hypotheses must remain sat.
                 vac_forms.extend(f for i, f in enumerate(block) if i != asserts[-1])
             block = None
+            block_syms = set()
         elif block is not None:
             block.append(form)
         else:

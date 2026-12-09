@@ -172,6 +172,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut explicit_fix = false;
     let mut fix_dry_run = false;
     let mut contracts_mode = ContractMode::Boundary;
+    let mut contracts_explicit = false;
     let mut run_verify = false;
     let mut run_init = false;
     let mut init_node_modules = false;
@@ -277,10 +278,20 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                         );
                     }
                 };
+                contracts_explicit = true;
             }
-            "--contracts=erase" => contracts_mode = ContractMode::Erase,
-            "--contracts=boundary" => contracts_mode = ContractMode::Boundary,
-            "--contracts=check" => contracts_mode = ContractMode::Check,
+            "--contracts=erase" => {
+                contracts_mode = ContractMode::Erase;
+                contracts_explicit = true;
+            }
+            "--contracts=boundary" => {
+                contracts_mode = ContractMode::Boundary;
+                contracts_explicit = true;
+            }
+            "--contracts=check" => {
+                contracts_mode = ContractMode::Check;
+                contracts_explicit = true;
+            }
             "--certify-json" => {
                 certify = true;
                 certify_json = true;
@@ -561,7 +572,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 ubsan,
                 json_out: guide_json || early_json,
                 certify_strict,
-                contracts: contracts_mode,
+                contracts: if contracts_explicit {
+                    contracts_mode
+                } else {
+                    ContractMode::Check
+                },
                 filter: test_filter,
                 no_node: test_no_node,
             },

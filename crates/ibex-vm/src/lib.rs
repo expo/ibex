@@ -65,6 +65,7 @@ pub mod regexp;
 pub(crate) mod regexp_dfa;
 pub mod regexp_es2024;
 pub mod regexp_exec;
+mod regexp_exec_fast;
 mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;

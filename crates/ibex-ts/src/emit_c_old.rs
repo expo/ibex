@@ -286,6 +286,7 @@ impl<'a> FnCEmitter<'a> {
         self.owned_va_ptrs = owned_vas.to_vec();
         self.va_temp_slots = va_temps.to_vec();
         self.emit_fn_contract_entry();
+        crate::emit_c_export::emit_hoisted_stack_scratch_decls(&self.func.body, self.out);
         self.emit_stmts(&self.func.body[req_prefix..]);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
             self.emit_fn_contract_ensures(None);

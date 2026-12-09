@@ -21,6 +21,7 @@ pub mod num_opt;
 pub mod pgo_feedback;
 pub mod report;
 pub mod select;
+mod select_measure;
 pub mod ta_opt;
 pub mod trim;
 
@@ -609,8 +610,19 @@ fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
     for _ in 0..1024 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = dir.join(format!("ibex_aot_{pid}_{hash:016x}_{seq}.{ext}"));
-        if !candidate.exists() {
-            return Ok(candidate);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temporary .{ext} file {}: {e}",
+                    candidate.display()
+                ));
+            }
         }
     }
     Err(format!("failed to allocate unique temporary .{ext} file"))
@@ -1074,7 +1086,7 @@ pub fn link_c_with_runtime_and_ibx_leaves(
     for (idx, (stem, leaf_c)) in ibx_leaves.iter().enumerate() {
         let leaf_hash = hash.wrapping_mul(0x1000_0000_01b3).wrapping_add(idx as u64 + 1);
         let (lc_path, lc_guard) = create_unique_temp_c(leaf_hash, leaf_c)?;
-        let obj_path = lc_path.with_extension("o");
+        let obj_path = allocate_unique_temp_path(leaf_hash, "o")?;
         let obj_guard = TempFileGuard(Some(obj_path.clone()));
         let mut lcmd = Command::new(cc);
         lcmd.arg("-std=c11")

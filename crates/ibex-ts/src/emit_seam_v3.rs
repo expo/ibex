@@ -412,6 +412,7 @@ pub(crate) fn emit_seam_js_export_fn(
     f: &Function,
     exp: &str,
     needs_utf8_helper: &mut bool,
+    needs_raw_helper: &mut bool,
     out: &mut String,
 ) {
     let name = &f.name;
@@ -419,19 +420,15 @@ pub(crate) fn emit_seam_js_export_fn(
         out,
         "const __ibx_raw_{name} = __ibxFns && typeof __ibxFns.{name} === \"function\" ? __ibxFns.{name} : undefined;"
     );
-    let raw_arg_expr = |pid: crate::ir::LocalId, expr: &str| -> String {
+    let mut raw_arg_expr = |pid: crate::ir::LocalId, expr: &str| -> String {
         match f.locals[pid.0 as usize].ty {
             Ty::SlabView(_) => {
-                format!(
-                    "({expr} instanceof Uint8Array ? (Object.getPrototypeOf({expr}) !== Uint8Array.prototype ? new Uint8Array({expr}.buffer, {expr}.byteOffset, {expr}.byteLength) : {expr}) : ({expr} && {expr}._ibxRaw ? {expr}._ibxRaw : {expr}))"
-                )
+                *needs_raw_helper = true;
+                format!("__ibxRawSlab({expr})")
             }
             Ty::TypedArray(crate::types::TaKind::U8) | Ty::BytesView | Ty::StrSlice => {
-                // Zero-copy re-view `Buffer` / `Uint8Array` subclasses onto a plain `Uint8Array`
-                // so CLI `fs.readFileSync()` engages native C11 without relaxing SEAM's prototype check (`LLP 0020.027 §2.2`).
-                format!(
-                    "({expr} instanceof Uint8Array && Object.getPrototypeOf({expr}) !== Uint8Array.prototype ? new Uint8Array({expr}.buffer, {expr}.byteOffset, {expr}.byteLength) : {expr})"
-                )
+                *needs_raw_helper = true;
+                format!("__ibxRawU8({expr})")
             }
             _ => expr.to_owned(),
         }
@@ -603,10 +600,67 @@ pub(crate) fn emit_seam_js_export_fn(
     }
 }
 
+/// Safe, captured-intrinsic zero-copy unwrapping for `Buffer` (from CLI `fs.readFileSync`) and
+/// `openSlab(...)` views in `.seam.mjs` without invoking Proxy traps, getters, or bypassing SEAM's
+/// subclass/Proxy decline checks (`LLP 0020.027 §2.2`).
+pub(crate) const SEAM_RAW_ARG_HELPER_JS: &str = r#"const __ibxGetProto = Object.getPrototypeOf;
+const __ibxGetOwnDesc = Object.getOwnPropertyDescriptor;
+const __ibxU8 = Uint8Array;
+const __ibxU8Proto = __ibxU8.prototype;
+const __ibxTaProto = __ibxGetProto(__ibxU8Proto);
+const __ibxTaTag = __ibxGetOwnDesc(__ibxTaProto, Symbol.toStringTag)?.get;
+const __ibxTaBuf = __ibxGetOwnDesc(__ibxTaProto, "buffer")?.get;
+const __ibxTaOff = __ibxGetOwnDesc(__ibxTaProto, "byteOffset")?.get;
+const __ibxTaLen = __ibxGetOwnDesc(__ibxTaProto, "byteLength")?.get;
+const __ibxBufProto = typeof Buffer === "function" ? Buffer.prototype : null;
+const __ibxBufSubarray = __ibxBufProto ? __ibxGetOwnDesc(__ibxBufProto, "subarray")?.value : undefined;
+function __ibxRawU8(v) {
+  if (!__ibxTaTag || __ibxTaTag.call(v) !== "Uint8Array") return v;
+  const __pr = __ibxGetProto(v);
+  if (__pr === __ibxU8Proto) return v;
+  if (
+    __ibxBufProto !== null &&
+    __pr === __ibxBufProto &&
+    __ibxGetProto(__ibxBufProto) === __ibxU8Proto &&
+    __ibxGetOwnDesc(__ibxBufProto, "subarray")?.value === __ibxBufSubarray &&
+    !__ibxGetOwnDesc(__ibxBufProto, "buffer") &&
+    !__ibxGetOwnDesc(__ibxBufProto, "byteOffset") &&
+    !__ibxGetOwnDesc(__ibxBufProto, "byteLength") &&
+    !__ibxGetOwnDesc(__ibxBufProto, "length") &&
+    !__ibxGetOwnDesc(v, "buffer") &&
+    !__ibxGetOwnDesc(v, "byteOffset") &&
+    !__ibxGetOwnDesc(v, "byteLength") &&
+    !__ibxGetOwnDesc(v, "length") &&
+    !__ibxGetOwnDesc(v, "subarray")
+  ) {
+    try {
+      return new __ibxU8(__ibxTaBuf.call(v), __ibxTaOff.call(v), __ibxTaLen.call(v));
+    } catch {
+      return v;
+    }
+  }
+  return v;
+}
+function __ibxRawSlab(v) {
+  if (v == null || typeof v !== "object") return v;
+  if (__ibxTaTag && __ibxTaTag.call(v) === "Uint8Array") return __ibxRawU8(v);
+  let __d;
+  try {
+    __d = __ibxGetOwnDesc(v, "_ibxRaw");
+  } catch {
+    return v;
+  }
+  if (__d && "value" in __d && !__d.writable && !__d.enumerable && !__d.configurable) {
+    return __ibxRawU8(__d.value);
+  }
+  return v;
+}
+"#;
+
 /// Strict WHATWG UTF-8 decoder (with optional native `TextDecoder` fast path) used by `<fn>_utf8(...)`
 /// in `.seam.mjs`. Rejects overlong sequences, UTF-16 surrogates, out-of-range code points (> U+10FFFF),
 /// and invalid continuation bytes with WHATWG maximal-subpart U+FFFD replacement (`LLP 0020.023 §1.2.4`).
-pub(crate) const SEAM_UTF8_HELPER_JS: &str = r#"const __ibxTd = typeof TextDecoder === "function" ? new TextDecoder() : null;
+pub(crate) const SEAM_UTF8_HELPER_JS: &str = r#"const __ibxTd = typeof TextDecoder === "function" ? new TextDecoder("utf-8", { ignoreBOM: true }) : null;
 function __ibxDecodeUtf8(buf, n) {
   const len = n > buf.length ? buf.length : n;
   if (__ibxTd) return __ibxTd.decode(buf.subarray(0, len));

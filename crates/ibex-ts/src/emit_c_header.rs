@@ -177,6 +177,18 @@ fn emit_c_max_out_helpers(f: &crate::ir::Function, prefix: &str, out: &mut Strin
     }
 }
 
+/// Prefix relative paths starting with `-` or `@` with `./` so `clang`/`ar` never misparse them
+/// as compiler flags or response files.
+pub(crate) fn cc_safe_path(p: &Path) -> std::path::PathBuf {
+    if p.is_relative() {
+        let b = p.as_os_str().as_encoded_bytes();
+        if b.starts_with(b"-") || b.starts_with(b"@") {
+            return std::path::PathBuf::from(".").join(p);
+        }
+    }
+    p.to_path_buf()
+}
+
 /// Compile emitted strict ISO C11 source to a native executable using Clang via stdin pipe.
 pub fn compile_c_to_binary(c_source: &str, out_bin: &Path, opts: &CEmitOptions) -> Result<(), String> {
     let mut cmd = Command::new("clang");
@@ -199,7 +211,7 @@ pub fn compile_c_to_binary(c_source: &str, out_bin: &Path, opts: &CEmitOptions) 
         .arg("c")
         .arg("-")
         .arg("-o")
-        .arg(out_bin)
+        .arg(cc_safe_path(out_bin))
         .arg("-lm")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -260,7 +272,10 @@ pub fn compile_c_module_to_binary(
     } else if !opts.fast_build {
         cmd.arg("-DNDEBUG");
     }
-    cmd.arg(&tmp_c).arg("-o").arg(out_bin).arg("-lm");
+    cmd.arg(cc_safe_path(&tmp_c))
+        .arg("-o")
+        .arg(cc_safe_path(out_bin))
+        .arg("-lm");
     let output = cmd
         .output()
         .map_err(|e| format!("failed to invoke clang: {e}"))?;

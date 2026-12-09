@@ -764,6 +764,7 @@ export function writeJsonStr(buf, off, s) {
     } else { need += 3; i += 1; }
   }
   if (!Number.isInteger(off) || off < 0 || off > buf.length || need > buf.length - off) _trap("buffer write out of bounds");
+  if (s && s.buffer === buf.buffer && s.byteOffset < buf.byteOffset + buf.byteLength && buf.byteOffset < s.byteOffset + s.byteLength) _trap("aliased mutable buffer");
   let p = off;
   buf[p++] = 0x22;
   for (let i = 0; i < n; ) {
@@ -1127,8 +1128,8 @@ const _shaK = new Uint32Array([
 ]);
 const _shaW = new Uint32Array(16);
 export function sha256CompressBlock(st, src, off) {
+  if (!st || st.length < 8 || !src || !Number.isInteger(off) || off < 0 || src.length < 64 || off > src.length - 64) _trap("sha256CompressBlock: out of bounds");
   const o = off | 0;
-  if (!st || st.length < 8 || !src || o < 0 || src.length < 64 || o > src.length - 64) _trap("sha256CompressBlock: out of bounds");
   for (let i = 0; i < 16; i++) {
     const p = o + (i << 2);
     _shaW[i] = ((src[p] << 24) | (src[p + 1] << 16) | (src[p + 2] << 8) | src[p + 3]) >>> 0;

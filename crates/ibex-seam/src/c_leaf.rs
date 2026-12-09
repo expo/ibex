@@ -18,24 +18,26 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::time::Instant;
 
 use ibex_heap::{
-    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO,
-    FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG, FLAG_REMEMBERED, NativeFnCell, ObjectCell,
-    TypedArrayCell, TypedArrayKind,
+    CellHeader, CellKind, FLAG_EXTERNAL, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, FLAG_NON_EXTENSIBLE,
+    FLAG_OBJ_NON_CONFIG, FLAG_REMEMBERED, NativeFnCell, TypedArrayKind,
 };
 use ibex_value::{HeapPtr32, Value};
-use ibex_vm::bigint::{BigIntVal, alloc_bigint, read_bigint};
+use ibex_vm::bigint::{BigIntVal, alloc_bigint};
 use ibex_vm::builtins::BuiltinId;
-use ibex_vm::descriptor::{freeze_object, read_accessor_pair};
 use ibex_vm::object::{
     alloc_object_with_proto, put_own_prop_unchecked, put_own_prop_with_attrs, read_own_slot,
 };
 use ibex_vm::shape::PROP_ACCESSOR;
-use ibex_vm::typed_array::is_typed_array_detached;
 use ibex_vm::{
     Vm, alloc_external_native_method, register_external_native, register_named_external_native,
 };
 
 use crate::as_ascii_str;
+use crate::c_leaf_extract::{
+    extract_exact_i32, extract_exact_i53, extract_exact_i64, extract_exact_u32,
+    extract_exact_u64, extract_pod_into_scratch, extract_ta_raw, materialize_pod_from_scratch,
+    raise_trap_error, read_own_data_prop, resolve_pristine_ta_proto_cached, seal_leaf_cell,
+};
 
 /// Maximum flattened operations across all installed C leaves (strict 15-bit `NativeFnCell` `op_id`).
 pub const MAX_C_LEAF_OPS: usize = 32_767;
@@ -44,11 +46,11 @@ pub const MAX_SEAM_POD_BYTES: usize = 4_096;
 /// Current SEAM C-ABI descriptor version (matches `IBX_SEAM_ABI_VERSION`).
 pub const IBX_SEAM_C_ABI_VERSION: u32 = 3;
 
-const TA_ALLOWED_FLAGS: u32 = FLAG_REMEMBERED | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
-const AB_WRITE_ALLOWED_FLAGS: u32 = FLAG_EXTERNAL | FLAG_REMEMBERED;
-const AB_READ_ALLOWED_FLAGS: u32 =
+pub(crate) const TA_ALLOWED_FLAGS: u32 = FLAG_REMEMBERED | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
+pub(crate) const AB_WRITE_ALLOWED_FLAGS: u32 = FLAG_EXTERNAL | FLAG_REMEMBERED;
+pub(crate) const AB_READ_ALLOWED_FLAGS: u32 =
     FLAG_EXTERNAL | FLAG_REMEMBERED | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
-const POD_ALLOWED_FLAGS: u32 =
+pub(crate) const POD_ALLOWED_FLAGS: u32 =
     FLAG_REMEMBERED | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO | FLAG_NON_EXTENSIBLE | FLAG_OBJ_NON_CONFIG;
 const IBX_DEADLINE_CHUNK: u64 = 65_536;
 
@@ -81,7 +83,7 @@ pub enum IbxSeamCTypeKind {
 }
 
 impl IbxSeamCTypeKind {
-    fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Void),
             1 => Some(Self::Bool),
@@ -127,7 +129,7 @@ impl IbxSeamCTypeKind {
         }
     }
 
-    fn scalar_size_align(self) -> Option<(usize, usize)> {
+    pub(crate) fn scalar_size_align(self) -> Option<(usize, usize)> {
         match self {
             Self::Bool => Some((1, 1)),
             Self::I32 | Self::U32 => Some((4, 4)),
@@ -267,12 +269,12 @@ struct OpEntry {
     fn_desc: *const IbxSeamCFnDesc,
 }
 
-struct CLeafRegistry {
-    ops: Vec<OpEntry>,
+pub(crate) struct CLeafRegistry {
+    ops: Vec<Option<OpEntry>>,
     mod_id: u16,
     /// Bitmask of intrinsic TypedArray kinds (`U8=1, I32=2, F64=4`) already proved pristine
     /// while `vm.locked_down == true` (GC-safe because only the bitmask is cached, never `HeapPtr32`).
-    pristine_intrinsic_mask: u8,
+    pub(crate) pristine_intrinsic_mask: u8,
 }
 
 /// Owned aligned zeroed scratch buffer for POD structs exceeding inline stack scratch.
@@ -317,6 +319,12 @@ pub unsafe fn install_c_leaves(
     unsafe { install_c_leaves_inner(vm, None, leaves) }
 }
 
+/// Return the C-leaf external native dispatcher function pointer for `IBS0` snapshot restoration
+/// (`Vm::from_snapshot_bytes(..., vec![(dispatcher_name, c_leaf_dispatcher())])`).
+pub fn c_leaf_dispatcher() -> ibex_vm::ExternalNativeFn {
+    dispatch_c_leaves
+}
+
 /// Same as [`install_c_leaves`], registering under an explicit `'static` dispatcher name (which
 /// should include a manifest digest when `IBS0` snapshot restoration is desired).
 ///
@@ -342,11 +350,11 @@ unsafe fn install_c_leaves_inner(
         vm.state.status = ibex_vm::abi::DISPATCH_OOM;
         return Err(Value::UNDEFINED);
     }
-    let global_obj = vm.roots.intrinsics.global_obj;
-    if global_obj.is_null() {
+    let global_init = vm.roots.intrinsics.global_obj;
+    if global_init.is_null() {
         return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is null"));
     }
-    let g_hdr = unsafe { *(vm.heap.ptr_to_raw(global_obj) as *const CellHeader) };
+    let g_hdr = unsafe { *(vm.heap.ptr_to_raw(global_init) as *const CellHeader) };
     if g_hdr.kind() != Some(CellKind::Object) {
         return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is not an object"));
     }
@@ -391,21 +399,122 @@ unsafe fn install_c_leaves_inner(
         let dispatch_name = format!("__ibx_leaf${stem}");
         let hash_hex = format!("{:016x}", leaf.content_hash);
 
+        let num_fns = leaf.num_fns as usize;
+        if num_fns > 0 && leaf.fns.is_null() {
+            return Err(vm.make_type_error("SEAM C leaf fns pointer is null"));
+        }
+        let fns_slice = if num_fns == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(leaf.fns, num_fns) }
+        };
+
         let a_ns = vm.try_intern_atom(&dispatch_name).map_err(|_| Value::UNDEFINED)?;
+        // Re-read `global_obj` on every iteration (previous leaf installs may trigger compacting GC).
+        let global_obj = vm.roots.intrinsics.global_obj;
+        if global_obj.is_null() {
+            return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is null"));
+        }
         let g_hdr_now = unsafe { *(vm.heap.ptr_to_raw(global_obj) as *const CellHeader) };
+        if g_hdr_now.kind() != Some(CellKind::Object) {
+            return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is not an object"));
+        }
         if let Some(existing_desc) = vm.shapes.lookup(g_hdr_now.extra, a_ns) {
             if (existing_desc.attrs & PROP_ACCESSOR) == 0 {
                 let ex_v = read_own_slot(vm, global_obj, existing_desc.slot);
                 if let Some(ex_ptr) = ex_v.as_ptr()
                     && !ex_ptr.is_null()
                     && let Ok(a_hash_chk) = vm.try_intern_atom("hash")
+                    && let Ok(a_fns_chk) = vm.try_intern_atom("fns")
                 {
                     let ex_hdr = unsafe { *(vm.heap.ptr_to_raw(ex_ptr) as *const CellHeader) };
                     if ex_hdr.kind() == Some(CellKind::Object)
+                        && ex_hdr.is_frozen_cell()
                         && let Some(hv) = read_own_data_prop(vm, ex_ptr, ex_hdr.extra, a_hash_chk)
                         && as_ascii_str(vm, hv) == Some(hash_hex.as_str())
+                        && let Some(fv) = read_own_data_prop(vm, ex_ptr, ex_hdr.extra, a_fns_chk)
+                        && let Some(fns_ptr) = fv.as_ptr()
+                        && !fns_ptr.is_null()
                     {
-                        continue;
+                        let fns_hdr = unsafe { *(vm.heap.ptr_to_raw(fns_ptr) as *const CellHeader) };
+                        if fns_hdr.kind() == Some(CellKind::Object) && fns_hdr.is_frozen_cell() {
+                            // Rehydrate `CLeafRegistry::ops` for restored `RealmTemplate` / `IBS0` VMs.
+                            let mut rehydrated: Vec<(usize, *const IbxSeamCFnDesc)> =
+                                Vec::with_capacity(num_fns);
+                            let mut valid = true;
+                            for f in fns_slice {
+                                if f.name.is_null() {
+                                    valid = false;
+                                    break;
+                                }
+                                let Ok(fname) = unsafe { CStr::from_ptr(f.name) }.to_str() else {
+                                    valid = false;
+                                    break;
+                                };
+                                let Ok(a_fn) = vm.try_intern_atom(fname) else {
+                                    return Err(Value::UNDEFINED);
+                                };
+                                let Some(fn_v) =
+                                    read_own_data_prop(vm, fns_ptr, fns_hdr.extra, a_fn)
+                                else {
+                                    valid = false;
+                                    break;
+                                };
+                                let Some(fn_p) = fn_v.as_ptr() else {
+                                    valid = false;
+                                    break;
+                                };
+                                if fn_p.is_null() {
+                                    valid = false;
+                                    break;
+                                }
+                                let fn_raw = vm.heap.ptr_to_raw(fn_p);
+                                let fn_hdr = unsafe { *(fn_raw as *const CellHeader) };
+                                if fn_hdr.kind() != Some(CellKind::NativeFn)
+                                    || fn_hdr.extra != BuiltinId::InvokeExternalNative as u32
+                                    || !fn_hdr.is_frozen_cell()
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                                let nf = unsafe { &*(fn_raw as *const NativeFnCell) };
+                                let fn_mod_id = (nf.bound_cap >> 16) as u16;
+                                let fn_op_id = (nf.bound_cap & 0x7FFF) as usize;
+                                if fn_mod_id != mod_id || fn_op_id >= MAX_C_LEAF_OPS {
+                                    valid = false;
+                                    break;
+                                }
+                                if rehydrated.iter().any(|&(id, _)| id == fn_op_id) {
+                                    valid = false;
+                                    break;
+                                }
+                                rehydrated.push((fn_op_id, f as *const IbxSeamCFnDesc));
+                            }
+                            if valid {
+                                let Some(reg) = vm
+                                    .host_seam_registry
+                                    .as_mut()
+                                    .and_then(|b| b.downcast_mut::<CLeafRegistry>())
+                                else {
+                                    return Err(vm.make_type_error("missing SEAM leaf registry"));
+                                };
+                                let conflict = rehydrated.iter().any(|&(slot, f_ptr)| {
+                                    matches!(
+                                        reg.ops.get(slot).and_then(|o| *o),
+                                        Some(prev) if prev.fn_desc != f_ptr
+                                    )
+                                });
+                                if !conflict {
+                                    for (slot, f_ptr) in rehydrated {
+                                        if reg.ops.len() <= slot {
+                                            reg.ops.resize(slot + 1, None);
+                                        }
+                                        reg.ops[slot] = Some(OpEntry { fn_desc: f_ptr });
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -418,16 +527,6 @@ unsafe fn install_c_leaves_inner(
                 vm.make_type_error("cannot install SEAM leaf on frozen/non-extensible globalThis")
             );
         }
-
-        let num_fns = leaf.num_fns as usize;
-        if num_fns > 0 && leaf.fns.is_null() {
-            return Err(vm.make_type_error("SEAM C leaf fns pointer is null"));
-        }
-        let fns_slice = if num_fns == 0 {
-            &[]
-        } else {
-            unsafe { core::slice::from_raw_parts(leaf.fns, num_fns) }
-        };
 
         // Pre-validate capacity against the strict 15-bit `op_id` limit (LLP 0020.027 §3.2).
         let base_op = {
@@ -445,7 +544,7 @@ unsafe fn install_c_leaves_inner(
             }
             let base = reg.ops.len();
             for f in fns_slice {
-                reg.ops.push(OpEntry { fn_desc: f as *const IbxSeamCFnDesc });
+                reg.ops.push(Some(OpEntry { fn_desc: f as *const IbxSeamCFnDesc }));
             }
             base
         };
@@ -509,9 +608,10 @@ fn dispatch_c_leaves(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> R
         vm.state.status = ibex_vm::abi::DISPATCH_OOM;
         return Err(Value::UNDEFINED);
     }
-    let Some(decline) = args.first().copied() else {
-        return Err(vm.make_type_error("invalid native leaf invocation"));
-    };
+    // Pre-envelope fuel/deadline/interrupt check before touching any JS objects or mutating buffers.
+    if vm.charge_runtime_fuel(0).is_err() {
+        return Err(Value::UNDEFINED);
+    }
     let fn_desc_ptr = {
         let Some(reg) = vm
             .host_seam_registry
@@ -520,16 +620,17 @@ fn dispatch_c_leaves(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> R
         else {
             return Err(vm.make_type_error("SEAM leaf registry not initialized on VM"));
         };
-        let Some(entry) = reg.ops.get(op_id as usize) else {
+        let Some(entry) = reg.ops.get(op_id as usize).and_then(|o| *o) else {
             return Err(vm.make_type_error("invalid native leaf invocation"));
         };
         entry.fn_desc
     };
     let fdesc = unsafe { &*fn_desc_ptr };
     let num_params = fdesc.num_params as usize;
-    if args.len() < num_params + 1 {
-        return Ok(decline);
+    if args.len() != num_params + 1 || !args[0].is_symbol() {
+        return Err(vm.make_type_error("invalid native leaf invocation"));
     }
+    let decline = args[0];
     let params = if num_params == 0 {
         &[]
     } else {
@@ -538,14 +639,6 @@ fn dispatch_c_leaves(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> R
         }
         unsafe { core::slice::from_raw_parts(fdesc.params, num_params) }
     };
-
-    // Pre-envelope deadline check before touching any JS objects.
-    if let Some(dl) = vm.deadline()
-        && Instant::now() >= dl
-    {
-        let _ = vm.charge_runtime_fuel(0);
-        return Err(Value::UNDEFINED);
-    }
 
     let needs_lockdown = params.iter().any(|p| {
         matches!(
@@ -824,572 +917,7 @@ fn dispatch_c_leaves(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> R
     }
 }
 
-fn extract_pod_into_scratch(
-    vm: &mut Vm,
-    val: Value,
-    pd: &IbxSeamCPodDesc,
-    scratch: *mut u8,
-) -> Result<bool, Value> {
-    let Some((pod_ptr, pod_shape)) = extract_plain_pod_obj(vm, val) else {
-        return Ok(false);
-    };
-    let num_fields = pd.num_fields as usize;
-    if num_fields > 0 && pd.fields.is_null() {
-        return Ok(false);
-    }
-    let fields = if num_fields == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(pd.fields, num_fields) }
-    };
-    let byte_size = pd.byte_size as usize;
-    for fld in fields {
-        if fld.name.is_null() {
-            return Ok(false);
-        }
-        let Ok(fname) = unsafe { CStr::from_ptr(fld.name) }.to_str() else {
-            return Ok(false);
-        };
-        let Some(fkind) = IbxSeamCTypeKind::from_u8(fld.kind) else {
-            return Ok(false);
-        };
-        let Some((fsize, falign)) = fkind.scalar_size_align() else {
-            return Ok(false);
-        };
-        let off = fld.byte_offset as usize;
-        if off.checked_add(fsize).is_none_or(|e| e > byte_size) || !off.is_multiple_of(falign) {
-            return Ok(false);
-        }
-        let atom = vm.try_intern_atom(fname).map_err(|_| Value::UNDEFINED)?;
-        let Some(fv) = read_own_data_prop(vm, pod_ptr, pod_shape, atom) else {
-            return Ok(false);
-        };
-        let dst = unsafe { scratch.add(off) };
-        match fkind {
-            IbxSeamCTypeKind::Bool => {
-                let Some(b) = fv.as_bool() else { return Ok(false) };
-                unsafe { *dst = u8::from(b) };
-            }
-            IbxSeamCTypeKind::I32 => {
-                let Some(x) = extract_exact_i32(fv) else { return Ok(false) };
-                unsafe { *(dst as *mut i32) = x };
-            }
-            IbxSeamCTypeKind::U32 => {
-                let Some(x) = extract_exact_u32(fv) else { return Ok(false) };
-                unsafe { *(dst as *mut u32) = x };
-            }
-            IbxSeamCTypeKind::I53 => {
-                let Some(x) = extract_exact_i53(fv) else { return Ok(false) };
-                unsafe { *(dst as *mut i64) = x };
-            }
-            IbxSeamCTypeKind::I64 => {
-                let Some(x) = extract_exact_i64(vm, fv) else { return Ok(false) };
-                unsafe { *(dst as *mut i64) = x };
-            }
-            IbxSeamCTypeKind::U64 => {
-                let Some(x) = extract_exact_u64(vm, fv) else { return Ok(false) };
-                unsafe { *(dst as *mut u64) = x };
-            }
-            IbxSeamCTypeKind::F64 => {
-                let Some(x) = fv.as_f64() else { return Ok(false) };
-                unsafe { *(dst as *mut f64) = x };
-            }
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
-}
 
-fn materialize_pod_from_scratch(
-    vm: &mut Vm,
-    pd: &IbxSeamCPodDesc,
-    scratch: *const u8,
-) -> Result<Value, Value> {
-    let num_fields = pd.num_fields as usize;
-    let fields = if num_fields == 0 {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(pd.fields, num_fields) }
-    };
-    let byte_size = pd.byte_size as usize;
-    let cap = (num_fields.max(1) as u16).min(64);
-    let mut scope = vm.root_scope();
-    let obj_proto = scope.vm().roots.intrinsics.object_proto;
-    let obj_ptr = alloc_object_with_proto(scope.vm(), obj_proto, cap).map_err(|_| Value::UNDEFINED)?;
-    let h_obj = scope.root(Value::from_object(obj_ptr));
-    for fld in fields {
-        let fname = unsafe { CStr::from_ptr(fld.name) }
-            .to_str()
-            .map_err(|_| Value::UNDEFINED)?;
-        let fkind = IbxSeamCTypeKind::from_u8(fld.kind).ok_or(Value::UNDEFINED)?;
-        let (fsize, falign) = fkind.scalar_size_align().ok_or(Value::UNDEFINED)?;
-        let off = fld.byte_offset as usize;
-        if off.checked_add(fsize).is_none_or(|e| e > byte_size) || !off.is_multiple_of(falign) {
-            return Err(Value::UNDEFINED);
-        }
-        let src = unsafe { scratch.add(off) };
-        let fv = match fkind {
-            IbxSeamCTypeKind::Bool => Value::from_bool(unsafe { *src } != 0),
-            IbxSeamCTypeKind::I32 => Value::from_f64(unsafe { *(src as *const i32) } as f64),
-            IbxSeamCTypeKind::U32 => Value::from_f64(unsafe { *(src as *const u32) } as f64),
-            IbxSeamCTypeKind::I53 => Value::from_f64(unsafe { *(src as *const i64) } as f64),
-            IbxSeamCTypeKind::F64 => Value::from_f64(unsafe { *(src as *const f64) }),
-            IbxSeamCTypeKind::I64 => {
-                let v = unsafe { *(src as *const i64) };
-                alloc_bigint(scope.vm(), &BigIntVal::from_i64(v)).map_err(|_| Value::UNDEFINED)?
-            }
-            IbxSeamCTypeKind::U64 => {
-                let v = unsafe { *(src as *const u64) };
-                alloc_bigint(scope.vm(), &BigIntVal::from_u64(v)).map_err(|_| Value::UNDEFINED)?
-            }
-            _ => return Err(Value::UNDEFINED),
-        };
-        let h_fv = scope.root(fv);
-        let atom = scope.vm().try_intern_atom(fname).map_err(|_| Value::UNDEFINED)?;
-        let obj_live = scope.get_ptr(h_obj);
-        let fv_live = scope.get(h_fv);
-        put_own_prop_unchecked(scope.vm(), obj_live, atom, fv_live)
-            .map_err(|_| Value::UNDEFINED)?;
-    }
-    Ok(scope.get(h_obj))
-}
-
-fn raise_trap_error(vm: &mut Vm, status: u32, msg_ptr: *const c_char) -> Value {
-    let raw = if msg_ptr.is_null() {
-        "trap"
-    } else {
-        unsafe { CStr::from_ptr(msg_ptr) }.to_str().unwrap_or("trap")
-    };
-    let msg = format!("ibex-ts trap: {raw}");
-    match status {
-        1..=7 | 10..=12 => vm.make_range_error(&msg),
-        _ => {
-            let p = vm.roots.intrinsics.error_proto;
-            vm.make_error_with_proto(p, "Error", &msg)
-        }
-    }
-}
-
-#[inline]
-fn extract_exact_i32(val: Value) -> Option<i32> {
-    let f = val.as_f64()?;
-    if f.is_finite() && (-2_147_483_648.0..=2_147_483_647.0).contains(&f) && f.trunc() == f {
-        Some(if f == 0.0 { 0 } else { f as i32 })
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn extract_exact_u32(val: Value) -> Option<u32> {
-    let f = val.as_f64()?;
-    if f.is_finite() && (0.0..=4_294_967_295.0).contains(&f) && f.trunc() == f {
-        Some(if f == 0.0 { 0 } else { f as u32 })
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn extract_exact_i53(val: Value) -> Option<i64> {
-    let f = val.as_f64()?;
-    if f.is_finite()
-        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
-        && f.trunc() == f
-    {
-        Some(if f == 0.0 { 0 } else { f as i64 })
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn extract_exact_i64(vm: &Vm, val: Value) -> Option<i64> {
-    if !val.is_bigint() {
-        return None;
-    }
-    let ptr = val.as_ptr()?;
-    if ptr.is_null() {
-        return None;
-    }
-    read_bigint(vm, ptr).to_i64_exact()
-}
-
-#[inline]
-fn extract_exact_u64(vm: &Vm, val: Value) -> Option<u64> {
-    if !val.is_bigint() {
-        return None;
-    }
-    let ptr = val.as_ptr()?;
-    if ptr.is_null() {
-        return None;
-    }
-    let bi = read_bigint(vm, ptr);
-    if bi.neg || bi.limbs.len() > 2 {
-        return None;
-    }
-    let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
-    let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
-    Some(lo | (hi << 32))
-}
-
-#[inline]
-fn extract_plain_pod_obj(vm: &Vm, val: Value) -> Option<(HeapPtr32, u32)> {
-    if !val.is_object() {
-        return None;
-    }
-    let ptr = val.as_ptr()?;
-    if ptr.is_null() {
-        return None;
-    }
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object) || (hdr.flags() & !POD_ALLOWED_FLAGS) != 0 {
-        return None;
-    }
-    let obj = unsafe { &*(raw as *const ObjectCell) };
-    if obj.proto != vm.roots.intrinsics.object_proto {
-        return None;
-    }
-    Some((ptr, hdr.extra))
-}
-
-#[inline]
-fn read_own_data_prop(vm: &Vm, obj: HeapPtr32, shape: u32, atom: u32) -> Option<Value> {
-    let desc = vm.shapes.lookup(shape, atom)?;
-    if (desc.attrs & PROP_ACCESSOR) != 0 {
-        return None;
-    }
-    Some(read_own_slot(vm, obj, desc.slot))
-}
-
-#[inline]
-fn seal_leaf_cell(vm: &mut Vm, ptr: HeapPtr32) {
-    freeze_object(vm, ptr);
-    unsafe {
-        (*(vm.heap.ptr_to_raw(ptr) as *mut CellHeader)).meta |= FLAG_IMMUTABLE_PROTO;
-    }
-}
-
-fn ta_ctor_name(kind: TypedArrayKind) -> &'static str {
-    match kind {
-        TypedArrayKind::Uint8 => "Uint8Array",
-        TypedArrayKind::Int8 => "Int8Array",
-        TypedArrayKind::Uint8Clamped => "Uint8ClampedArray",
-        TypedArrayKind::Int16 => "Int16Array",
-        TypedArrayKind::Uint16 => "Uint16Array",
-        TypedArrayKind::Int32 => "Int32Array",
-        TypedArrayKind::Uint32 => "Uint32Array",
-        TypedArrayKind::Float32 => "Float32Array",
-        TypedArrayKind::Float64 => "Float64Array",
-        TypedArrayKind::BigInt64 => "BigInt64Array",
-        TypedArrayKind::BigUint64 => "BigUint64Array",
-    }
-}
-
-fn lookup_intrinsic_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPtr32> {
-    match kind {
-        TypedArrayKind::Uint8 => Some(vm.roots.intrinsics.uint8_array_proto),
-        TypedArrayKind::Int32 => Some(vm.roots.intrinsics.int32_array_proto),
-        TypedArrayKind::Float64 => Some(vm.roots.intrinsics.float64_array_proto),
-        other => {
-            let g = vm.roots.intrinsics.global_obj;
-            if g.is_null() {
-                return None;
-            }
-            let a_ctor = vm.try_intern_atom(ta_ctor_name(other)).ok()?;
-            let a_proto = vm.try_intern_atom("prototype").ok()?;
-            let g_hdr = unsafe { *(vm.heap.ptr_to_raw(g) as *const CellHeader) };
-            if g_hdr.kind() != Some(CellKind::Object) {
-                return None;
-            }
-            let desc = vm.shapes.lookup(g_hdr.extra, a_ctor)?;
-            if (desc.attrs & PROP_ACCESSOR) != 0 {
-                return None;
-            }
-            let ctor_v = read_own_slot(vm, g, desc.slot);
-            if !ctor_v.is_object() {
-                return None;
-            }
-            let ctor_p = ctor_v.as_ptr()?;
-            let ctor_hdr = unsafe { *(vm.heap.ptr_to_raw(ctor_p) as *const CellHeader) };
-            let props_p = match ctor_hdr.kind() {
-                Some(CellKind::NativeFn) => unsafe {
-                    (*(vm.heap.ptr_to_raw(ctor_p) as *const NativeFnCell)).props
-                },
-                Some(CellKind::Object) => ctor_p,
-                _ => return None,
-            };
-            if props_p.is_null() {
-                return None;
-            }
-            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(props_p) as *const CellHeader) };
-            let p_desc = vm.shapes.lookup(p_hdr.extra, a_proto)?;
-            if (p_desc.attrs & PROP_ACCESSOR) != 0 {
-                return None;
-            }
-            let proto_v = read_own_slot(vm, props_p, p_desc.slot);
-            if !proto_v.is_object() {
-                return None;
-            }
-            proto_v.as_ptr()
-        }
-    }
-}
-
-fn check_native_getter(
-    vm: &Vm,
-    obj: HeapPtr32,
-    shape: u32,
-    atom: u32,
-    expected_name: &str,
-) -> bool {
-    let Some(desc) = vm.shapes.lookup(shape, atom) else {
-        return false;
-    };
-    if (desc.attrs & PROP_ACCESSOR) == 0 {
-        return false;
-    }
-    let pair = read_own_slot(vm, obj, desc.slot);
-    let (getter, setter) = read_accessor_pair(vm, pair);
-    if !setter.is_undefined() || !getter.is_object() {
-        return false;
-    }
-    let Some(gp) = getter.as_ptr() else {
-        return false;
-    };
-    if gp.is_null() {
-        return false;
-    }
-    let raw = vm.heap.ptr_to_raw(gp);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::NativeFn) {
-        return false;
-    }
-    let nf = unsafe { &*(raw as *const NativeFnCell) };
-    if nf.header.extra == BuiltinId::InvokeExternalNative as u32
-        || nf.header.extra == BuiltinId::InvokeHostCap as u32
-    {
-        return false;
-    }
-    if nf.name_str.is_null() {
-        return false;
-    }
-    as_ascii_str(vm, Value::from_string(nf.name_str)) == Some(expected_name)
-}
-
-fn check_subarray_method(vm: &Vm, obj: HeapPtr32, shape: u32, atom: u32) -> bool {
-    let Some(desc) = vm.shapes.lookup(shape, atom) else {
-        return false;
-    };
-    if (desc.attrs & PROP_ACCESSOR) != 0 {
-        return false;
-    }
-    let v = read_own_slot(vm, obj, desc.slot);
-    if !v.is_object() {
-        return false;
-    }
-    let Some(p) = v.as_ptr() else {
-        return false;
-    };
-    if p.is_null() {
-        return false;
-    }
-    let raw = vm.heap.ptr_to_raw(p);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    hdr.kind() == Some(CellKind::NativeFn) && hdr.extra == BuiltinId::TypedArraySubarray as u32
-}
-
-fn resolve_pristine_ta_proto_cached(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPtr32> {
-    let bit = match kind {
-        TypedArrayKind::Uint8 => 1u8,
-        TypedArrayKind::Int32 => 2u8,
-        TypedArrayKind::Float64 => 4u8,
-        _ => 0u8,
-    };
-    if bit != 0
-        && vm.locked_down
-        && let Some(reg) = vm
-            .host_seam_registry
-            .as_ref()
-            .and_then(|b| b.downcast_ref::<CLeafRegistry>())
-        && (reg.pristine_intrinsic_mask & bit) != 0
-    {
-        return match kind {
-            TypedArrayKind::Uint8 => Some(vm.roots.intrinsics.uint8_array_proto),
-            TypedArrayKind::Int32 => Some(vm.roots.intrinsics.int32_array_proto),
-            TypedArrayKind::Float64 => Some(vm.roots.intrinsics.float64_array_proto),
-            _ => None,
-        };
-    }
-    let proto = resolve_pristine_ta_proto(vm, kind)?;
-    if bit != 0
-        && vm.locked_down
-        && let Some(reg) = vm
-            .host_seam_registry
-            .as_mut()
-            .and_then(|b| b.downcast_mut::<CLeafRegistry>())
-    {
-        reg.pristine_intrinsic_mask |= bit;
-    }
-    Some(proto)
-}
-
-fn resolve_pristine_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPtr32> {
-    let expected_proto = lookup_intrinsic_ta_proto(vm, kind)?;
-    if expected_proto.is_null() {
-        return None;
-    }
-    let a_buffer = vm.try_intern_atom("buffer").ok()?;
-    let a_byte_len = vm.try_intern_atom("byteLength").ok()?;
-    let a_byte_off = vm.try_intern_atom("byteOffset").ok()?;
-    let a_length = vm.try_intern_atom("length").ok()?;
-    let a_subarray = vm.try_intern_atom("subarray").ok()?;
-    let obj_proto = vm.roots.intrinsics.object_proto;
-
-    let mut cur = expected_proto;
-    let mut hops = 0u32;
-    let mut saw_obj_proto = false;
-    while !cur.is_null() && hops < 4 {
-        let raw = vm.heap.ptr_to_raw(cur);
-        let hdr = unsafe { *(raw as *const CellHeader) };
-        if hdr.kind() != Some(CellKind::Object)
-            || !hdr.is_frozen_cell()
-            || !hdr.has_immutable_proto()
-        {
-            return None;
-        }
-        let shape = hdr.extra;
-        let next = unsafe { (*(raw as *const ObjectCell)).proto };
-        if cur == obj_proto {
-            if !next.is_null() {
-                return None;
-            }
-            for a in [a_buffer, a_byte_len, a_byte_off, a_length, a_subarray] {
-                if vm.shapes.lookup(shape, a).is_some() {
-                    return None;
-                }
-            }
-            saw_obj_proto = true;
-            break;
-        } else if cur == expected_proto {
-            for a in [a_buffer, a_byte_len, a_byte_off, a_length] {
-                if vm.shapes.lookup(shape, a).is_some() {
-                    return None;
-                }
-            }
-            if vm.shapes.lookup(shape, a_subarray).is_some()
-                && !check_subarray_method(vm, cur, shape, a_subarray)
-            {
-                return None;
-            }
-        } else {
-            if next != obj_proto {
-                return None;
-            }
-            if !check_native_getter(vm, cur, shape, a_buffer, "get buffer")
-                || !check_native_getter(vm, cur, shape, a_byte_len, "get byteLength")
-                || !check_native_getter(vm, cur, shape, a_byte_off, "get byteOffset")
-                || !check_native_getter(vm, cur, shape, a_length, "get length")
-                || !check_subarray_method(vm, cur, shape, a_subarray)
-            {
-                return None;
-            }
-        }
-        cur = next;
-        hops += 1;
-    }
-    saw_obj_proto.then_some(expected_proto)
-}
-
-#[inline]
-fn extract_ta_raw(
-    vm: &Vm,
-    val: Value,
-    expected_kind: TypedArrayKind,
-    expected_proto: HeapPtr32,
-    elem_size: usize,
-    writable: bool,
-    empty_dummy: *mut u64,
-) -> Option<(*mut u8, u32, usize, usize)> {
-    if !val.is_object() {
-        return None;
-    }
-    let ptr = val.as_ptr()?;
-    if ptr.is_null() {
-        return None;
-    }
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::TypedArray) || hdr.aux() != (expected_kind as u16) {
-        return None;
-    }
-    if (hdr.flags() & !TA_ALLOWED_FLAGS) != 0 {
-        return None;
-    }
-    let ta = unsafe { &*(raw as *const TypedArrayCell) };
-    if !ta.props.is_null() || ta.proto != expected_proto || is_typed_array_detached(vm, ta) {
-        return None;
-    }
-    let start = ta.byte_offset as usize;
-    let byte_len = ta.byte_len as usize;
-    let end = start.checked_add(byte_len)?;
-    let ept_handle = if !ta.buffer.is_null() {
-        let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
-        let ab_hdr = unsafe { *(ab_raw as *const CellHeader) };
-        if ab_hdr.kind() != Some(CellKind::ArrayBuffer) {
-            return None;
-        }
-        let allowed_ab = if writable {
-            AB_WRITE_ALLOWED_FLAGS
-        } else {
-            AB_READ_ALLOWED_FLAGS
-        };
-        if (ab_hdr.flags() & !allowed_ab) != 0 {
-            return None;
-        }
-        let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
-        if !ab.props.is_null() || ab.ept_handle != ta.ept_handle {
-            return None;
-        }
-        let ab_len = ab.header.extra as usize;
-        if end > ab_len {
-            return None;
-        }
-        ab.ept_handle
-    } else {
-        ta.ept_handle
-    };
-    if !byte_len.is_multiple_of(elem_size) {
-        return None;
-    }
-    let elem_len = byte_len / elem_size;
-    if elem_len > i32::MAX as usize
-        || byte_len > u32::MAX as usize
-        || byte_len > isize::MAX as usize
-    {
-        return None;
-    }
-    if byte_len == 0 {
-        return Some((empty_dummy as *mut u8, 0, 0, 0));
-    }
-    let (base_ptr, backing_len) = if writable {
-        vm.heap.ept.resolve_buffer_rw(ept_handle)?
-    } else {
-        let (p, l) = vm.heap.ept.resolve_buffer_ro(ept_handle)?;
-        (p as *mut u8, l)
-    };
-    if base_ptr.is_null() || end > backing_len {
-        return None;
-    }
-    let data_ptr = unsafe { base_ptr.add(start) };
-    if elem_size > 1 && !(data_ptr as usize).is_multiple_of(elem_size) {
-        return None;
-    }
-    let rng_s = data_ptr as usize;
-    let rng_e = rng_s.checked_add(byte_len)?;
-    Some((data_ptr, elem_len as u32, rng_s, rng_e))
-}
 
 #[cfg(test)]
 #[path = "c_leaf_tests.rs"]

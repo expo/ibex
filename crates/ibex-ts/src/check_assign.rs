@@ -340,7 +340,9 @@ impl Checker {
                         a.span.start,
                         "element assignment",
                     );
-                    self.check_bin_op(op, cur, rhs, a.span.start, ctx.in_spec)
+                    let res = self.check_bin_op(op, cur, rhs, a.span.start, ctx.in_spec);
+                    self.expect_type(elem_ty, res.ty, a.span.start, "element assignment");
+                    res
                 } else {
                     self.expect_type(elem_ty, rhs.ty, a.span.start, "element assignment");
                     self.expect_brand(

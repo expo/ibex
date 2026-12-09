@@ -10,11 +10,13 @@
 //!
 //! @ref LLP 0020.028#52-ibex3c---ibx---test-fileibxts-cratesibex-compiler-clisrcibx_testrs — 3-arm differential test runner
 
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::hash::{BuildHasher, Hasher};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ibex_ts::{
     CEmitOptions, ContractMode, JsEmitOptions, check_and_certify_path_with_report,
@@ -23,6 +25,47 @@ use ibex_ts::{
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct PrivateTempDir(PathBuf);
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_temp_dir(prefix: &str) -> Result<PrivateTempDir, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = RandomState::new().build_hasher();
+        h.write_u32(pid);
+        h.write_u64(seq);
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        let rnd = h.finish();
+        let candidate = base.join(format!("{prefix}_{pid}_{seq}_{rnd:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(PrivateTempDir(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create private temp dir {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!("failed to allocate unique temp directory for {prefix}"))
+}
 
 const SENTINEL: &str = "__IBX_TEST_RESULT__\t";
 
@@ -131,8 +174,8 @@ pub fn run_ibx_test(entry_path: &Path, opts: &IbxTestOptions) -> ExitCode {
         }
     };
 
-    // Arm 2: Checked-Oracle JS (`ContractMode::Check` + `force_checked_bounds: true`) on `ibex-vm`
-    let checked_js_outcomes = match run_checked_js_arm(&checked.module, &tests) {
+    // Arm 2: Checked-Oracle JS (matching `opts.contracts` + `force_checked_bounds: true`) on `ibex-vm`
+    let checked_js_outcomes = match run_checked_js_arm(&checked.module, &tests, opts.contracts) {
         Ok(v) => v,
         Err(msg) => {
             if opts.json_out {
@@ -378,17 +421,13 @@ fn run_native_arm(
     }
     c_src.push_str("    return 0;\n}\n");
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let bin_path = std::env::temp_dir().join(format!(
-        "ibx_test_bin_{}_{}",
-        std::process::id(),
-        seq
-    ));
+    let tmp_dir = create_private_temp_dir("ibx_test_bin")?;
+    let bin_path = tmp_dir.0.join("runner");
     compile_c_to_binary(&c_src, &bin_path, &c_opts)?;
     let out = Command::new(&bin_path)
         .output()
         .map_err(|e| format!("failed to execute native test binary: {e}"))?;
-    let _ = std::fs::remove_file(&bin_path);
+    drop(tmp_dir);
     if !out.status.success() {
         return Err(format!(
             "native test binary exited with {}: {}",
@@ -402,13 +441,14 @@ fn run_native_arm(
 fn run_checked_js_arm(
     module: &ibex_ts::Module,
     tests: &[TestCase],
+    contracts: ContractMode,
 ) -> Result<Vec<ArmOutcome>, String> {
     let js = emit_js(
         module,
         &JsEmitOptions {
             esm_exports: false,
             emit_runner: false,
-            contracts: ContractMode::Check,
+            contracts,
             force_checked_bounds: true,
         },
     );
@@ -430,21 +470,32 @@ fn run_checked_js_arm(
         match vm.call_value(fn_val, ibex_value::Value::UNDEFINED, &[]) {
             Ok(v) => {
                 let s = match tc.ret {
-                    TestRetKind::Void => "void".to_owned(),
+                    TestRetKind::Void => {
+                        if v.is_undefined() {
+                            "void".to_owned()
+                        } else {
+                            format!("non-void:{}", vm.format_value(v))
+                        }
+                    }
                     TestRetKind::Bool => {
                         if v.as_bool() == Some(true) {
                             "true".to_owned()
                         } else if v.as_bool() == Some(false) {
                             "false".to_owned()
                         } else {
-                            vm.format_value(v)
+                            format!("non-bool:{}", vm.format_value(v))
                         }
                     }
                     TestRetKind::I32 => {
-                        if let Some(f) = v.as_f64() {
+                        if let Some(f) = v.as_f64()
+                            && f.is_finite()
+                            && f.fract() == 0.0
+                            && f >= (i32::MIN as f64)
+                            && f <= (i32::MAX as f64)
+                        {
                             format!("{}", f as i32)
                         } else {
-                            vm.format_value(v)
+                            format!("non-i32:{}", vm.format_value(v))
                         }
                     }
                 };
@@ -475,15 +526,12 @@ fn run_stock_node_arm(entry_path: &Path, tests: &[TestCase]) -> StockNodeArm {
         Ok(p) => p,
         Err(e) => return StockNodeArm::Skipped(format!("cannot canonicalize entry: {e}")),
     };
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ibx_test_node_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let pkgs_dir = tmp_dir.join("packages");
+    let tmp_dir = match create_private_temp_dir("ibx_test_node") {
+        Ok(d) => d,
+        Err(e) => return StockNodeArm::Skipped(e),
+    };
+    let pkgs_dir = tmp_dir.0.join("packages");
     if let Err(e) = write_ibex_packages(&pkgs_dir) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return StockNodeArm::Skipped(format!("failed to stage temp @ibex packages: {e}"));
     }
 
@@ -525,13 +573,12 @@ fn run_stock_node_arm(entry_path: &Path, tests: &[TestCase]) -> StockNodeArm {
     runner.push_str("];\n");
     let _ = writeln!(
         runner,
-        "for (let i = 0; i < tests.length; i++) {{\n  const [name, kind] = tests[i];\n  try {{\n    const r = mod[name]();\n    const v = kind === \"void\" ? \"void\" : kind === \"bool\" ? (r ? \"true\" : \"false\") : String(r | 0);\n    process.stdout.write({sentinel} + i + \"\\tOK\\t\" + v + \"\\n\");\n  }} catch (e) {{\n    const msg = String(e && e.message ? e.message : e).replace(/[\\r\\n\\t]+/g, \" \");\n    process.stdout.write({sentinel} + i + \"\\tTRAP\\t\" + msg + \"\\n\");\n  }}\n}}",
+        "for (let i = 0; i < tests.length; i++) {{\n  const [name, kind] = tests[i];\n  try {{\n    const r = mod[name]();\n    let v;\n    if (kind === \"void\") {{\n      v = r === undefined ? \"void\" : \"non-void:\" + String(r);\n    }} else if (kind === \"bool\") {{\n      v = typeof r === \"boolean\" ? (r ? \"true\" : \"false\") : \"non-bool:\" + String(r);\n    }} else {{\n      v = (typeof r === \"number\" && Number.isInteger(r) && r >= -2147483648 && r <= 2147483647) ? String(r) : \"non-i32:\" + String(r);\n    }}\n    process.stdout.write({sentinel} + i + \"\\tOK\\t\" + v + \"\\n\");\n  }} catch (e) {{\n    const msg = String(e && e.message ? e.message : e).replace(/[\\r\\n\\t]+/g, \" \");\n    process.stdout.write({sentinel} + i + \"\\tTRAP\\t\" + msg + \"\\n\");\n  }}\n}}",
         sentinel = json_quote(SENTINEL)
     );
 
-    let runner_path = tmp_dir.join("runner.mjs");
+    let runner_path = tmp_dir.0.join("runner.mjs");
     if let Err(e) = std::fs::write(&runner_path, &runner) {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return StockNodeArm::Skipped(format!("failed to write Node runner: {e}"));
     }
 
@@ -540,7 +587,7 @@ fn run_stock_node_arm(entry_path: &Path, tests: &[TestCase]) -> StockNodeArm {
         .arg("--experimental-strip-types")
         .arg(&runner_path)
         .output();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    drop(tmp_dir);
 
     match out {
         Ok(o) if o.status.success() => {

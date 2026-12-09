@@ -1188,7 +1188,9 @@ impl Checker {
                 "StructView compound assignment",
             );
             let cur = emit_sv_field_read(&binding, &field, &idx, span);
-            self.check_bin_op(op, cur, rhs, span, ctx.in_spec)
+            let res = self.check_bin_op(op, cur, rhs, span, ctx.in_spec);
+            self.expect_type(field.ty, res.ty, span, "StructView compound assignment");
+            res
         } else {
             self.expect_type(field.ty, rhs.ty, span, "StructView field assignment");
             self.expect_brand(

@@ -294,6 +294,13 @@ IBX_INLINE uint32_t ibx_write_json_str(
     const uint8_t *src_ptr, uint32_t src_len,
     int32_t *out_next, const char **ibx_msg
 ) {
+    if (IBX_UNLIKELY(src_len > 0u && len > 0u)) {
+        uintptr_t d0 = (uintptr_t)ptr, d1 = d0 + (uintptr_t)len;
+        uintptr_t s0 = (uintptr_t)src_ptr, s1 = s0 + (uintptr_t)src_len;
+        if (IBX_UNLIKELY(d0 < s1 && s0 < d1)) {
+            IBX_RET_TRAP(IBX_TRAP_ALIAS, "aliased mutable buffer");
+        }
+    }
     uint64_t need = ibx_json_str_len(src_ptr, src_len);
     if (IBX_UNLIKELY(off < 0 || (uint64_t)off > (uint64_t)len || need > (uint64_t)len - (uint64_t)off)) {
         IBX_RET_TRAP(IBX_TRAP_BOUNDS, "buffer write out of bounds");
@@ -703,6 +710,7 @@ pub(crate) const IBX_WRITE_JSON_STR_JS: &str = r#"function __ibxWriteJsonStr(b, 
     } else { need += 3; i += 1; }
   }
   if (!Number.isInteger(o) || o < 0 || o > b.length || need > b.length - o) __ibxTrap("buffer write out of bounds");
+  if (s && s.buffer === b.buffer && s.byteOffset < b.byteOffset + b.byteLength && b.byteOffset < s.byteOffset + s.byteLength) __ibxTrap("aliased mutable buffer");
   let p = o;
   b[p++] = 0x22;
   for (let i = 0; i < n; ) {

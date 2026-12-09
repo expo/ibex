@@ -340,6 +340,9 @@ pub(crate) fn apply_buf_format_assign(
             facts
                 .equalities
                 .retain(|&k, f| k != dv && !f.coeffs.contains_key(&dv));
+            facts
+                .cond_facts
+                .retain(|c| c.guard_var != dv && c.target_var != dv && c.rel_var != Some(dv));
         } else {
             state.forget(dv);
             facts.kill_var(dv);
@@ -474,6 +477,9 @@ pub(crate) fn apply_buf_format_assign(
             facts
                 .prod_guards
                 .retain(|g| g.len_var != dv && g.rows_var != dv && g.cols_var != dv);
+            facts
+                .cond_facts
+                .retain(|c| c.guard_var != dv && c.target_var != dv && c.rel_var != Some(dv));
         } else {
             state.forget(dv);
             facts.kill_var(dv);

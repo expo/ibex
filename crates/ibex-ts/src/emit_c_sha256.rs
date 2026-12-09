@@ -169,8 +169,8 @@ pub(crate) const IBX_SHA256_JS: &str = r#"const __ibxShaK = new Uint32Array([
 ]);
 const __ibxShaW = new Uint32Array(16);
 function __ibxSha256CompressBlock(st, src, off) {
+  if (!Number.isInteger(off) || st.length < 8 || off < 0 || src.length < 64 || off > src.length - 64) __ibxTrap("bounds");
   const o = off | 0;
-  if (st.length < 8 || o < 0 || src.length < 64 || o > src.length - 64) __ibxTrap("bounds");
   for (let i = 0; i < 16; i++) {
     const p = o + (i << 2);
     __ibxShaW[i] = ((src[p] << 24) | (src[p + 1] << 16) | (src[p + 2] << 8) | src[p + 3]) >>> 0;

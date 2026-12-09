@@ -40,7 +40,10 @@ pub(crate) fn fast_object_assign_object(
         if pc > 32 && vm.charge_runtime_fuel((pc / 32) as u64).is_err() {
             return Err(Value::UNDEFINED);
         }
-        let Some(prop_count) = vm.shapes.can_clone_dict_for_assign(src_sh) else {
+        let Some(prop_count) =
+            vm.shapes
+                .can_clone_dict_for_assign(src_sh, &vm.roots.atoms, vm.wk.proto_key)
+        else {
             return Ok(false);
         };
         vm.sync_kernel_aux_bytes()
@@ -66,7 +69,10 @@ pub(crate) fn fast_object_assign_object(
             }
             ov_ptr = ov;
         }
-        let Some((new_sh, _)) = vm.shapes.clone_dict_for_assign(src_sh) else {
+        let Some((new_sh, _)) =
+            vm.shapes
+                .clone_dict_for_assign(src_sh, &vm.roots.atoms, vm.wk.proto_key)
+        else {
             return Ok(false);
         };
         let tgt_live = vm.root_at(tgt_root).as_ptr().unwrap();

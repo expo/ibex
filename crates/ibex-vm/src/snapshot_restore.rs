@@ -570,10 +570,14 @@ fn validate_shape_table(
             "malformed IBS0 ShapeTable root shapes".into(),
         ));
     }
-    if shapes.frozen_empty_shape != 0 && (shapes.frozen_empty_shape as usize) >= shapes.shapes.len()
+    if shapes.frozen_empty_shape != 0
+        && ((shapes.frozen_empty_shape as usize) >= shapes.shapes.len()
+            || (shapes.shapes[shapes.frozen_empty_shape as usize].flags
+                & crate::shape::SHAPE_FLAG_RECLAIMED)
+                != 0)
     {
         return Err(VmError::Verify(
-            "IBS0 frozen_empty_shape out of bounds".into(),
+            "IBS0 frozen_empty_shape invalid or reclaimed".into(),
         ));
     }
     let n_shapes = shapes.shapes.len();
@@ -589,6 +593,27 @@ fn validate_shape_table(
             return Err(VmError::Verify("IBS0 Shape key atom out of bounds".into()));
         }
         let is_dict = (sh.flags & SHAPE_FLAG_DICT) != 0;
+        let is_reclaimed = (sh.flags & crate::shape::SHAPE_FLAG_RECLAIMED) != 0;
+        if is_reclaimed {
+            if is_dict
+                || idx < 2
+                || sh.parent != 0
+                || sh.key != u32::MAX
+                || sh.prop_count != 0
+                || sh.prop_map.is_some()
+                || !sh.transitions.is_empty()
+            {
+                return Err(VmError::Verify("IBS0 malformed reclaimed Shape slot".into()));
+            }
+            continue;
+        }
+        if sh.parent != 0
+            && (shapes.shapes[sh.parent as usize].flags & crate::shape::SHAPE_FLAG_RECLAIMED) != 0
+        {
+            return Err(VmError::Verify(
+                "IBS0 Shape parent points to reclaimed slot".into(),
+            ));
+        }
         if is_dict && sh.prop_map.is_none() {
             return Err(VmError::Verify("IBS0 dict Shape missing prop_map".into()));
         }
@@ -596,6 +621,11 @@ fn validate_shape_table(
             if (a as usize) >= n_atoms || child == 0 || (child as usize) >= n_shapes {
                 return Err(VmError::Verify(
                     "IBS0 Shape transition atom or child out of bounds".into(),
+                ));
+            }
+            if (shapes.shapes[child as usize].flags & crate::shape::SHAPE_FLAG_RECLAIMED) != 0 {
+                return Err(VmError::Verify(
+                    "IBS0 Shape transition child points to reclaimed slot".into(),
                 ));
             }
         }

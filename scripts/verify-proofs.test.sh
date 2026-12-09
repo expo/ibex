@@ -53,6 +53,8 @@ with tempfile.TemporaryDirectory(prefix="ibex_proof_audit_test_") as td:
         "#[verifier::truncate]\nfn f() {}",
         "axiom fn sneak();",
         "#[cfg(false)]\nfn hidden() {}",
+        "#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]\nfn hidden2() {}",
+        "verus_builtin::assume_(false);",
         "macro_rules! hide { () => {}; }",
     ]
     for i, sample in enumerate(must_reject_proof):
@@ -69,11 +71,17 @@ with tempfile.TemporaryDirectory(prefix="ibex_proof_audit_test_") as td:
     r_rec = run_audit(["verus", str(tmp / "verus_tree")])
     assert r_rec.returncode != 0, "FAIL: recursive verus directory scan missed nested cheat.rs"
 
-    # Undocumented #[cfg(not(verus_keep_ghost))] in a shared production core must fail closed
-    bad_core = tmp / "value_core.rs"
-    bad_core.write_text("#[cfg(not(verus_keep_ghost))]\npub fn sneaky() {}\n", encoding="utf-8")
-    r_core = run_audit(["verus", "--cores", str(bad_core)])
-    assert r_core.returncode != 0, "FAIL: core audit allowed undocumented #[cfg(not(verus_keep_ghost))]"
+    # Undocumented or compound verus_keep_ghost cfg/cfg_attr in a shared production core must fail closed
+    for idx_c, bad_core_src in enumerate([
+        "#[cfg(not(verus_keep_ghost))]\npub fn sneaky() {}\n",
+        "#[cfg(all(not(verus_keep_ghost)))]\npub fn sneaky2() {}\n",
+        "#[cfg(verus_keep_ghost)]\npub fn sneaky3() {}\n",
+        "#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]\npub fn sneaky4() {}\n",
+    ]):
+        bad_core = tmp / f"value_core_{idx_c}.rs"
+        bad_core.write_text(bad_core_src, encoding="utf-8")
+        r_core = run_audit(["verus", "--cores", str(bad_core)])
+        assert r_core.returncode != 0, f"FAIL: core audit allowed {bad_core_src!r}"
 
     good_core = tmp / "ept_core.rs"
     good_core.write_text("#[cfg(not(verus_keep_ghost))]\nmacro_rules! verus_items { ($($t:tt)*) => {}; }\n", encoding="utf-8")
@@ -120,6 +128,9 @@ with tempfile.TemporaryDirectory(prefix="ibex_proof_audit_test_") as td:
         "noncomputable axiom spoof : False\n",
         "/- /- nested -/ axiom sneaky : False -/\n",
         "@[implemented_by fake] def real : Bool := false\n",
+        "@[inline, implemented_by fake] def real2 : Bool := false\n",
+        "attribute [implemented_by fake] real3\n",
+        "@[simp, csimp] theorem bad2 : True := trivial\n",
         "@[csimp] theorem bad : True := trivial\n",
     ]):
         bf = tmp / f"formal_bad_{idx}"
@@ -141,6 +152,28 @@ with tempfile.TemporaryDirectory(prefix="ibex_proof_audit_test_") as td:
             encoding="utf-8",
         )
         assert run_audit(["z3", str(bad_z3_vac), z3_bin, "1"]).returncode != 0, "FAIL: z3 audit missed contradictory inside-push hypotheses"
+
+        bad_z3_and = tmp / "bad_and_vac.smt2"
+        bad_z3_and.write_text(
+            "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n"
+            "(push)\n(assert (and (= x #x00) (= x #x01) (not (= x #x02))))\n(check-sat)\n(pop)\n",
+            encoding="utf-8",
+        )
+        assert run_audit(["z3", str(bad_z3_and), z3_bin, "1"]).returncode != 0, "FAIL: z3 audit missed single-assert contradictory (and ...)"
+
+        bad_z3_const = tmp / "bad_const.smt2"
+        bad_z3_const.write_text(
+            "(set-logic QF_BV)\n(push)\n(assert (not true))\n(check-sat)\n(pop)\n",
+            encoding="utf-8",
+        )
+        assert run_audit(["z3", str(bad_z3_const), z3_bin, "1"]).returncode != 0, "FAIL: z3 audit missed symbol-free (assert (not true))"
+
+        bad_z3_assume = tmp / "bad_assume.smt2"
+        bad_z3_assume.write_text(
+            "(set-logic QF_BV)\n(declare-const p Bool)\n(push)\n(assert (not p))\n(check-sat-assuming (p))\n(pop)\n",
+            encoding="utf-8",
+        )
+        assert run_audit(["z3", str(bad_z3_assume), z3_bin, "1"]).returncode != 0, "FAIL: z3 audit missed check-sat-assuming"
 
         good_z3 = tmp / "good.smt2"
         good_z3.write_text(
