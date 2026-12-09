@@ -793,52 +793,56 @@ fn builtin_string_well_formed(vm: &mut Vm, this: Value, to_well: bool) -> Result
     if !is_two_byte {
         return Ok(if to_well { str_val } else { Value::TRUE });
     }
-    let units: Vec<u16> = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c))
-        .collect();
     let len = utf16_len as usize;
-    let mut well = true;
-    let mut fixed = if to_well { Vec::with_capacity(len) } else { Vec::new() };
+    let chunks = &raw.as_chunks::<2>().0[..len];
+    let unit_at = |idx: usize| u16::from_le_bytes(chunks[idx]);
+    // Fast path: scan in place with zero heap allocations.
+    let mut first_bad = None;
     let mut i = 0;
     while i < len {
-        let u = units[i];
+        let u = unit_at(i);
         if (0xD800..=0xDBFF).contains(&u) {
-            if i + 1 < len && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
-                if to_well {
-                    fixed.push(u);
-                    fixed.push(units[i + 1]);
-                }
+            if i + 1 < len && (0xDC00..=0xDFFF).contains(&unit_at(i + 1)) {
                 i += 2;
                 continue;
             }
-            well = false;
-            if !to_well {
-                return Ok(Value::FALSE);
-            }
-            fixed.push(0xFFFD);
-            i += 1;
+            first_bad = Some(i);
+            break;
         } else if (0xDC00..=0xDFFF).contains(&u) {
-            well = false;
-            if !to_well {
-                return Ok(Value::FALSE);
-            }
-            fixed.push(0xFFFD);
-            i += 1;
+            first_bad = Some(i);
+            break;
         } else {
-            if to_well {
-                fixed.push(u);
-            }
             i += 1;
         }
     }
+    let Some(bad_idx) = first_bad else {
+        return Ok(if to_well { str_val } else { Value::TRUE });
+    };
     if !to_well {
-        return Ok(Value::from_bool(well));
+        return Ok(Value::FALSE);
     }
-    if well {
-        return Ok(str_val);
+    // Slow path: allocate once only when `toWellFormed()` actually encounters a lone surrogate.
+    let mut fixed = Vec::with_capacity(len);
+    for idx in 0..bad_idx {
+        fixed.push(unit_at(idx));
+    }
+    let mut j = bad_idx;
+    while j < len {
+        let u = unit_at(j);
+        if (0xD800..=0xDBFF).contains(&u)
+            && j + 1 < len
+            && (0xDC00..=0xDFFF).contains(&unit_at(j + 1))
+        {
+            fixed.push(u);
+            fixed.push(unit_at(j + 1));
+            j += 2;
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            fixed.push(0xFFFD);
+            j += 1;
+        } else {
+            fixed.push(u);
+            j += 1;
+        }
     }
     let p = vm.alloc_utf16(&fixed).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(p))
