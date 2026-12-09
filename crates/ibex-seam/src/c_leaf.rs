@@ -973,7 +973,7 @@ fn raise_trap_error(vm: &mut Vm, status: u32, msg_ptr: *const c_char) -> Value {
 #[inline]
 fn extract_exact_i32(val: Value) -> Option<i32> {
     let f = val.as_f64()?;
-    if f.is_finite() && f >= -2_147_483_648.0 && f <= 2_147_483_647.0 && f.trunc() == f {
+    if f.is_finite() && (-2_147_483_648.0..=2_147_483_647.0).contains(&f) && f.trunc() == f {
         Some(if f == 0.0 { 0 } else { f as i32 })
     } else {
         None
@@ -983,7 +983,7 @@ fn extract_exact_i32(val: Value) -> Option<i32> {
 #[inline]
 fn extract_exact_u32(val: Value) -> Option<u32> {
     let f = val.as_f64()?;
-    if f.is_finite() && f >= 0.0 && f <= 4_294_967_295.0 && f.trunc() == f {
+    if f.is_finite() && (0.0..=4_294_967_295.0).contains(&f) && f.trunc() == f {
         Some(if f == 0.0 { 0 } else { f as u32 })
     } else {
         None
@@ -994,8 +994,7 @@ fn extract_exact_u32(val: Value) -> Option<u32> {
 fn extract_exact_i53(val: Value) -> Option<i64> {
     let f = val.as_f64()?;
     if f.is_finite()
-        && f >= -9_007_199_254_740_991.0
-        && f <= 9_007_199_254_740_991.0
+        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
         && f.trunc() == f
     {
         Some(if f == 0.0 { 0 } else { f as i64 })

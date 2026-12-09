@@ -536,79 +536,220 @@ function testNativeTrapCatchable() {{
     let _ = std::fs::remove_file(&st_dylib);
 }
 
+fn extract_v0_crate_tag(bytes: &[u8], crate_name: &str) -> Option<String> {
+    let suffix = format!("_{}{}", crate_name.len(), crate_name);
+    let needle = suffix.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() + 3 {
+        return None;
+    }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut hits = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= bytes.len() {
+        let Some(rel) = bytes[i..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+        else {
+            break;
+        };
+        let pos = i + rel;
+        i = pos + needle.len();
+        let after = bytes.get(i).copied().unwrap_or(0);
+        if after.is_ascii_alphanumeric() || after == b'_' {
+            continue;
+        }
+        let search_start = pos.saturating_sub(13);
+        let mut found: Option<&str> = None;
+        for s in search_start..pos.saturating_sub(2) {
+            if bytes[s] == b'C'
+                && bytes[s + 1] == b's'
+                && bytes[s + 2..pos].iter().all(|b| b.is_ascii_alphanumeric())
+                && let Ok(tag) = std::str::from_utf8(&bytes[s + 2..pos])
+            {
+                found = Some(tag);
+                break;
+            }
+        }
+        if let Some(tag) = found {
+            if let Some((_, c)) = counts.iter_mut().find(|(t, _)| t == tag) {
+                *c += 1;
+            } else {
+                counts.push((tag.to_owned(), 1));
+            }
+            hits += 1;
+            if hits >= 32 {
+                break;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(t, _)| t)
+}
+
+fn rlib_candidates(deps_dir: &Path, crate_name: &str) -> Vec<(std::time::SystemTime, std::path::PathBuf)> {
+    let prefix = format!("lib{crate_name}-");
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
+        let s = entry.file_name().to_string_lossy().into_owned();
+        if s.starts_with(&prefix) && s.ends_with(".rlib") {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            out.push((mtime, entry.path()));
+        }
+    }
+    out.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    out
+}
+
+fn extract_fingerprint_profile(deps_dir: &Path, rlib: &Path, cname: &str) -> Option<String> {
+    let stem = rlib.file_stem()?.to_str()?;
+    let hash = stem.strip_prefix(&format!("lib{cname}-"))?;
+    let pkg = cname.replace('_', "-");
+    let fp = deps_dir
+        .parent()?
+        .join(".fingerprint")
+        .join(format!("{pkg}-{hash}"))
+        .join(format!("lib-{cname}.json"));
+    let text = std::fs::read_to_string(fp).ok()?;
+    let start = text.find("\"profile\":")?;
+    let rest = &text[start + 10..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
 pub(crate) fn find_matching_ibex_rlib(
     deps_dir: &Path,
     crate_name: &str,
     vm_rlib: &Path,
 ) -> std::path::PathBuf {
-    let extract_profile = |rlib: &Path, cname: &str| -> Option<String> {
-        let stem = rlib.file_stem()?.to_str()?;
-        let hash = stem.strip_prefix(&format!("lib{cname}-"))?;
-        let pkg = cname.replace('_', "-");
-        let fp = deps_dir
-            .parent()?
-            .join(".fingerprint")
-            .join(format!("{pkg}-{hash}"))
-            .join(format!("lib-{cname}.json"));
-        let text = std::fs::read_to_string(fp).ok()?;
-        let start = text.find("\"profile\":")?;
-        let rest = &text[start + 10..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        (!digits.is_empty()).then_some(digits)
-    };
-    let vm_profile = extract_profile(vm_rlib, "ibex_vm");
+    let cands = rlib_candidates(deps_dir, crate_name);
+    assert!(
+        !cands.is_empty(),
+        "missing rlib for {crate_name} in {}",
+        deps_dir.display()
+    );
+    let vm_profile = extract_fingerprint_profile(deps_dir, vm_rlib, "ibex_vm");
+    if let Ok(vm_bytes) = std::fs::read(vm_rlib) {
+        let vm_tag = extract_v0_crate_tag(&vm_bytes, "ibex_vm");
+        let want_tag = match crate_name {
+            "ibex_seam" => vm_tag.clone(),
+            "ibex_heap" => extract_v0_crate_tag(&vm_bytes, "ibex_heap"),
+            "ibex_value" => extract_v0_crate_tag(&vm_bytes, "ibex_value"),
+            "ibex_bc" => extract_v0_crate_tag(&vm_bytes, "ibex_bc"),
+            "ibex_compile" => {
+                // If the matching `ibex_seam` itself linked a specific `ibex_compile` (e.g.
+                // `--all-features`), match that exact crate instance first; otherwise match
+                // `ibex_vm`'s `ibex_bc` tag.
+                let seam_compile_tag = vm_tag.as_deref().and_then(|vt| {
+                    rlib_candidates(deps_dir, "ibex_seam")
+                        .into_iter()
+                        .find_map(|(_, sp)| {
+                            let sb = std::fs::read(&sp).ok()?;
+                            (extract_v0_crate_tag(&sb, "ibex_vm").as_deref() == Some(vt))
+                                .then(|| extract_v0_crate_tag(&sb, "ibex_compile"))
+                                .flatten()
+                        })
+                });
+                if let Some(ctag) = seam_compile_tag {
+                    for (_, p) in &cands {
+                        if let Ok(b) = std::fs::read(p)
+                            && extract_v0_crate_tag(&b, "ibex_compile").as_deref()
+                                == Some(ctag.as_str())
+                        {
+                            return p.clone();
+                        }
+                    }
+                }
+                extract_v0_crate_tag(&vm_bytes, "ibex_bc")
+            }
+            _ => None,
+        };
+        if let Some(ref want) = want_tag {
+            let tag_key = match crate_name {
+                "ibex_seam" => "ibex_vm",
+                "ibex_compile" => "ibex_bc",
+                other => other,
+            };
+            let mut matched: Vec<(bool, std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+            for (mtime, p) in &cands {
+                if let Ok(b) = std::fs::read(p)
+                    && extract_v0_crate_tag(&b, tag_key).as_deref() == Some(want.as_str())
+                {
+                    let pm = vm_profile.is_some()
+                        && extract_fingerprint_profile(deps_dir, p, crate_name) == vm_profile;
+                    matched.push((pm, *mtime, p.clone()));
+                }
+            }
+            if let Some((_, _, p)) = matched
+                .iter()
+                .filter(|(pm, _, _)| *pm)
+                .max_by_key(|(_, t, _)| *t)
+                .or_else(|| matched.iter().max_by_key(|(_, t, _)| *t))
+            {
+                return p.clone();
+            }
+        }
+    }
     let vm_mtime = vm_rlib
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or(std::time::UNIX_EPOCH);
-    let prefix = format!("lib{crate_name}-");
-    let mut cands = Vec::new();
-    for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
-        let s = entry.file_name().to_string_lossy().into_owned();
-        if s.starts_with(&prefix) && s.ends_with(".rlib") {
-            let p = entry.path();
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            let prof_match = vm_profile.is_some() && extract_profile(&p, crate_name) == vm_profile;
-            cands.push((prof_match, mtime, p));
-        }
+    let mut prof_cands = Vec::new();
+    for (mtime, p) in &cands {
+        let pm = vm_profile.is_some()
+            && extract_fingerprint_profile(deps_dir, p, crate_name) == vm_profile;
+        prof_cands.push((pm, *mtime, p.clone()));
     }
-    if let Some((_, _, p)) = cands
+    if let Some((_, _, p)) = prof_cands
         .iter()
         .filter(|(pm, _, _)| *pm)
         .max_by_key(|(_, t, _)| *t)
     {
         return p.clone();
     }
-    cands
+    prof_cands
         .into_iter()
         .min_by_key(|(_, t, _)| {
             t.duration_since(vm_mtime)
                 .or_else(|_| vm_mtime.duration_since(*t))
                 .unwrap_or_default()
         })
-        .unwrap_or_else(|| panic!("missing rlib for {crate_name} in {}", deps_dir.display()))
+        .unwrap()
         .2
 }
 
 pub(crate) fn find_latest_vm_rlib(deps_dir: &Path) -> std::path::PathBuf {
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
-        let s = entry.file_name().to_string_lossy().into_owned();
-        if s.starts_with("libibex_vm-") && s.ends_with(".rlib") {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
-                best = Some((mtime, entry.path()));
+    let vm_cands = rlib_candidates(deps_dir, "ibex_vm");
+    assert!(
+        !vm_cands.is_empty(),
+        "missing rlib for ibex_vm in {}",
+        deps_dir.display()
+    );
+    // Prefer the newest `libibex_vm-*.rlib` that actually has a compatible `libibex_seam-*.rlib`
+    // compiled against its exact crate disambiguator (avoids picking an `ibex-web-core`-only VM
+    // rlib when workspace builds emit multiple feature-variant VM rlibs in the same profile).
+    let seam_vm_tags: Vec<String> = rlib_candidates(deps_dir, "ibex_seam")
+        .into_iter()
+        .filter_map(|(_, sp)| {
+            let sb = std::fs::read(&sp).ok()?;
+            extract_v0_crate_tag(&sb, "ibex_vm")
+        })
+        .collect();
+    if !seam_vm_tags.is_empty() {
+        for (_, vp) in &vm_cands {
+            if let Ok(vb) = std::fs::read(vp)
+                && let Some(vtag) = extract_v0_crate_tag(&vb, "ibex_vm")
+                && seam_vm_tags.iter().any(|st| st == &vtag)
+            {
+                return vp.clone();
             }
         }
     }
-    best.unwrap_or_else(|| panic!("missing rlib for ibex_vm in {}", deps_dir.display()))
-        .1
+    vm_cands[0].1.clone()
 }
 
 #[test]
