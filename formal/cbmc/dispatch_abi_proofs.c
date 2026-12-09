@@ -32,6 +32,7 @@
 #endif
 
 #include "../../crates/ibex-vm/src/dispatch_abi.h"
+#include "../../crates/ibex-vm/src/dispatch_fast_inline.h"
 
 extern uint8_t nondet_u8(void);
 extern uint32_t nondet_u32(void);
