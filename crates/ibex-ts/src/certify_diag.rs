@@ -558,8 +558,8 @@ fn collect_alloc_stmts(
             }
             Stmt::If { cond, then_body, else_body, .. } => {
                 collect_alloc_expr(cond, true, is_recursive, out);
-                collect_alloc_stmts(then_body, true, is_recursive, out);
-                collect_alloc_stmts(else_body, true, is_recursive, out);
+                collect_alloc_stmts(then_body, in_nested, is_recursive, out);
+                collect_alloc_stmts(else_body, in_nested, is_recursive, out);
             }
             Stmt::While { cond, body, .. } => {
                 collect_alloc_expr(cond, true, is_recursive, out);
@@ -572,16 +572,16 @@ fn collect_alloc_stmts(
             }
             Stmt::SwitchUnion { arms, default_body, .. } => {
                 for a in arms {
-                    collect_alloc_stmts(&a.body, true, is_recursive, out);
+                    collect_alloc_stmts(&a.body, in_nested, is_recursive, out);
                 }
-                collect_alloc_stmts(default_body, true, is_recursive, out);
+                collect_alloc_stmts(default_body, in_nested, is_recursive, out);
             }
             Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
                 collect_alloc_expr(scrutinee, true, is_recursive, out);
                 for (_, b) in arms {
-                    collect_alloc_stmts(b, true, is_recursive, out);
+                    collect_alloc_stmts(b, in_nested, is_recursive, out);
                 }
-                collect_alloc_stmts(default_body, true, is_recursive, out);
+                collect_alloc_stmts(default_body, in_nested, is_recursive, out);
             }
             Stmt::Print { args, .. } => {
                 for a in args {
@@ -609,7 +609,7 @@ fn collect_alloc_expr(
                 let reason = if is_recursive {
                     "stack promotion is disabled in recursive functions".to_owned()
                 } else if in_nested {
-                    "only outermost `const tmp = new TypedArray(N)` declarations are eligible for stack promotion (not inside loops/branches)".to_owned()
+                    "stack promotion is disabled inside loops or sub-expressions (move `const tmp = new TypedArray(N)` above the loop and reset/reuse it per iteration)".to_owned()
                 } else if let ExprKind::LitI32(n) = len.kind {
                     let bytes = (n as i64).saturating_mul(kind.elem_size() as i64);
                     if n <= 0 || n > 1024 || bytes > 8192 {
@@ -711,7 +711,7 @@ pub(crate) fn emit_no_alloc_diagnostics(
                 sp,
                 format!("{prefix}: `{kind}` allocates on heap"),
                 format!("Heap allocation violates `no-alloc`: {reason}."),
-                "Pass a caller-owned `TypedArray` parameter (`In`/`Out`/`InOut`), use `FixedArray<T, N>` (<= 4 KB), or use an outermost non-escaping constant-size `new TypedArray(N)` (<= 8 KB).",
+                "Pass a caller-owned `TypedArray` parameter (`In`/`Out`/`InOut`), use `FixedArray<T, N>` (<= 4 KB), or hoist constant-size `const tmp = new TypedArray(N)` (<= 8 KB) outside any loop so it stack-promotes.",
             );
         }
         return;

@@ -601,6 +601,8 @@ dependencies = [
  "ibex-bc",
  "ibex-compile",
  "ibex-ts",
+ "ibex-value",
+ "ibex-vm",
  "sha2",
 ]
 
@@ -705,6 +707,7 @@ dependencies = [
  "ibex-bc",
  "ibex-compile",
  "ibex-heap",
+ "ibex-ts",
  "ibex-value",
  "ibex-vm",
  "ibex-web-core",
@@ -728,7 +731,9 @@ dependencies = [
 name = "ibex-standalone-aot-rt"
 version = "0.1.0"
 dependencies = [
+ "ibex-seam",
  "ibex-standalone",
+ "ibex-value",
  "ibex-vm",
 ]
 

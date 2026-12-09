@@ -823,6 +823,20 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, init, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    if let ExprKind::Call { callee, args } = &init.kind
+                        && self.vmap.local_struct_id.contains_key(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        crate::verify_summary_cond::instantiate_cond_struct_summary(
+                            &pre_state,
+                            &mut state,
+                            &mut self.facts,
+                            *local,
+                            sum,
+                            args,
+                            self.vmap,
+                        );
+                    }
                     self.record_subarray_lin_facts(&mut state, *local, init, &pre_state, &pre_facts);
                     // Record exact linear quotient fact `stride * local - buf.length <= 0` for
                     // `idiv(buf.length, stride)` (enables Farkas discharge of `StructView` row bounds).
@@ -913,6 +927,20 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, value, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    if let ExprKind::Call { callee, args } = &value.kind
+                        && self.vmap.local_struct_id.contains_key(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        crate::verify_summary_cond::instantiate_cond_struct_summary(
+                            &pre_state,
+                            &mut state,
+                            &mut self.facts,
+                            *local,
+                            sum,
+                            args,
+                            self.vmap,
+                        );
+                    }
                     self.record_subarray_lin_facts(&mut state, *local, value, &pre_state, &pre_facts);
                     if let ExprKind::IntDiv {
                         op: IntDivOp::CheckedIdiv,
@@ -1204,17 +1232,19 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 self.check_expr(cond, &mut state);
-                let s_then = crate::verify_v010::refine_cond_after_havoc(&state, cond, true, self.vmap);
-                let s_else = crate::verify_v010::refine_cond_after_havoc(&state, cond, false, self.vmap);
+                let mut s_then = crate::verify_v010::refine_cond_after_havoc(&state, cond, true, self.vmap);
+                let mut s_else = crate::verify_v010::refine_cond_after_havoc(&state, cond, false, self.vmap);
                 let base_facts = self.facts.clone();
                 let prev_in_block = self.cur_stmt_in_block;
                 self.facts.refine_cond(cond, true, &s_then, self.vmap);
                 self.kill_pushed_facts(cond);
+                self.facts.materialize_cond_facts(&mut s_then);
                 self.cur_stmt_in_block = *then_braced;
                 let o_then = self.exec_stmts(then_body, s_then);
                 let then_facts = std::mem::replace(&mut self.facts, base_facts);
                 self.facts.refine_cond(cond, false, &s_else, self.vmap);
                 self.kill_pushed_facts(cond);
+                self.facts.materialize_cond_facts(&mut s_else);
                 self.cur_stmt_in_block = *else_braced;
                 let o_else = self.exec_stmts(else_body, s_else);
                 self.cur_stmt_in_block = prev_in_block;

@@ -56,6 +56,7 @@ pub(super) fn locate_aot_rt_lib(explicit: Option<PathBuf>, optimize_size: bool) 
 
 pub(super) fn build_aot_cli_binary(
     ibc_bytes: &[u8],
+    ibx_leaves: &[CompiledIbxLeaf],
     output_path: &Path,
     rt_lib: &Path,
     aot_opts: &CompileAotOptions,
@@ -78,12 +79,45 @@ pub(super) fn build_aot_cli_binary(
         c_src.push('\n');
     }
     c_src.push_str("};\n");
-    let _ = writeln!(
-        c_src,
-        "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags);\nint main(void) {{\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u);\n}}"
+    for leaf in ibx_leaves {
+        let _ = writeln!(c_src, "extern const void *{}(void);", leaf.accessor_symbol);
+    }
+    c_src.push_str(
+        "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags, const void *const *leaves_ptr, size_t num_leaves);\nint main(void) {\n",
     );
+    if ibx_leaves.is_empty() {
+        let _ = writeln!(
+            c_src,
+            "    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u, NULL, 0u);\n}}"
+        );
+    } else {
+        let _ = writeln!(
+            c_src,
+            "    const void *ibex_seam_leaves[{}] = {{",
+            ibx_leaves.len()
+        );
+        for leaf in ibx_leaves {
+            let _ = writeln!(c_src, "        {}(),", leaf.accessor_symbol);
+        }
+        let _ = writeln!(
+            c_src,
+            "    }};\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u, ibex_seam_leaves, {}u);\n}}",
+            ibx_leaves.len()
+        );
+    }
 
-    ibex_aot::link_c_with_runtime(&c_src, fnv1a64(ibc_bytes), output_path, rt_lib, aot_opts)?;
+    let leaf_sources: Vec<(&str, &str)> = ibx_leaves
+        .iter()
+        .map(|l| (l.stem.as_str(), l.c_source.as_str()))
+        .collect();
+    ibex_aot::link_c_with_runtime_and_ibx_leaves(
+        &c_src,
+        &leaf_sources,
+        fnv1a64(ibc_bytes),
+        output_path,
+        rt_lib,
+        aot_opts,
+    )?;
     Ok(fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
 }
 
@@ -271,6 +305,29 @@ pub(super) fn format_build_ok_json(
             out.push(',');
         }
         json_escape(&mut out, n);
+    }
+    out.push_str("],\"ibxLeaves\":[");
+    for (i, leaf) in compiled.ibx_leaves.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"stem\":");
+        json_escape(&mut out, &leaf.stem);
+        out.push_str(",\"nativeExports\":[");
+        for (j, n) in leaf.native_exports.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            json_escape(&mut out, n);
+        }
+        out.push_str("],\"jsOnlyExports\":[");
+        for (j, n) in leaf.js_only_exports.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            json_escape(&mut out, n);
+        }
+        out.push_str("]}");
     }
     out.push_str("],\"diagnostics\":[]}");
     out

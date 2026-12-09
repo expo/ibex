@@ -133,9 +133,10 @@ export function parseU32Dec(buf: In<Uint8Array>, start: i32, end: i32): ParseU32
     if (d0 < 48 || d0 > 57) {
         return { ok: false, value: u32(0), next: start };
     }
-    let acc: u32 = u32(0);
+    let acc: u32 = u32(d0 - 48);
+    p = p + 1;
     while (p < end) {
-        invariant(start <= p && p <= end);
+        invariant(start < p && p <= end);
         decreases(end - p);
         const c: i32 = buf[p];
         if (c < 48 || c > 57) {

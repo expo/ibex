@@ -583,6 +583,7 @@ impl<'a> FnCEmitter<'a> {
             }
         }
         self.emit_fn_contract_entry();
+        crate::emit_c_export::emit_hoisted_stack_scratch_decls(&self.func.body, self.out);
         self.emit_stmts(&self.func.body[req_prefix..]);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
             self.emit_fn_contract_ensures(None);
@@ -679,10 +680,9 @@ impl<'a> FnCEmitter<'a> {
                         ExprKind::LitI53(v) => v as u32,
                         _ => 1,
                     };
-                    let celem = kind.c_elem();
                     let carr = kind.c_arr_type();
                     self.write_indent();
-                    let _ = writeln!(self.out, "{celem} _ibx_stk_l_{}[{n}] = {{0}};", local.0);
+                    let _ = writeln!(self.out, "memset(_ibx_stk_l_{}, 0, sizeof(_ibx_stk_l_{}));", local.0, local.0);
                     self.write_indent();
                     let _ = writeln!(
                         self.out,

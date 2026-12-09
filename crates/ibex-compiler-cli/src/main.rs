@@ -3,6 +3,8 @@
 //! @ref LLP 0014.001#24-hardened-ibex3--ibex3c-clis — stdin/stdout piping, --diagnostics-json, --admit, limits
 
 mod ibx_cli;
+mod ibx_init;
+mod ibx_test;
 
 use std::{
     ffi::OsString,

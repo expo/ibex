@@ -148,6 +148,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut emit_proguard_path: Option<PathBuf> = None;
     let mut emit_dts_path: Option<PathBuf> = None;
     let mut emit_worklet_path: Option<PathBuf> = None;
+    let mut depfile_path: Option<PathBuf> = None;
     let mut bundle_dir: Option<PathBuf> = None;
     let mut module_name: Option<String> = None;
     let mut symbol_prefix: Option<String> = None;
@@ -172,6 +173,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut fix_dry_run = false;
     let mut contracts_mode = ContractMode::Boundary;
     let mut run_verify = false;
+    let mut run_init = false;
+    let mut init_node_modules = false;
+    let mut run_test = false;
+    let mut test_filter: Option<String> = None;
+    let mut test_no_node = false;
     let mut run_falsify = false;
     let mut run_explain = false;
     let mut run_self_audit = false;
@@ -200,6 +206,17 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 guide_topic = Some(other.trim_start_matches("--guide=").to_owned());
             }
             "--json" => guide_json = true,
+            "--init" => run_init = true,
+            "--node-modules" => init_node_modules = true,
+            "--test" => run_test = true,
+            "--no-node" => test_no_node = true,
+            "--filter" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
+                    return fail_early(2, "--filter requires a substring pattern".into());
+                };
+                test_filter = Some(v.to_owned());
+            }
             "--certify" => certify = true,
             "--verify" => {
                 certify = true;
@@ -388,6 +405,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 };
                 emit_worklet_path = Some(PathBuf::from(v));
             }
+            "--depfile" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail_early(2, "--depfile requires a path".into());
+                };
+                depfile_path = Some(PathBuf::from(v));
+            }
             "--module-name" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
@@ -432,7 +456,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--emit-leaves <dir> <files|dirs...>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--depfile <out.d>] [--bundle <dir>] [--emit-leaves <dir> <files|dirs...>] [--init [dir] [--node-modules] [--json]] [--test <file.ibx.ts> [--fast] [--ubsan] [--filter <sub >] [--no-node] [--json]] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -516,6 +540,34 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         );
     }
 
+    if run_init {
+        return crate::ibx_init::run_ibx_init(
+            input.as_deref(),
+            init_node_modules,
+            guide_json || early_json,
+        );
+    }
+    if run_test {
+        let Some(input_path) = input else {
+            return fail_early(2, "`--test` requires an input `.ibx.ts` file".into());
+        };
+        if input_path == Path::new("-") {
+            return fail_early(2, "`--test` requires a file path on disk (not `-`)".into());
+        }
+        return crate::ibx_test::run_ibx_test(
+            &input_path,
+            &crate::ibx_test::IbxTestOptions {
+                fast_build,
+                ubsan,
+                json_out: guide_json || early_json,
+                certify_strict,
+                contracts: contracts_mode,
+                filter: test_filter,
+                no_node: test_no_node,
+            },
+        );
+    }
+
     if show_guide {
         if input.is_some() {
             return fail_early(2, "`--guide` cannot be combined with an input file".into());
@@ -532,7 +584,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     }
     if guide_json {
-        return fail_early(2, "`--json` is only valid with `--guide` (use `--diagnostics-json` / `--certify-json` / `--explain` for compilation)".into());
+        return fail_early(2, "`--json` is only valid with `--guide`, `--init`, `--test`, or `--emit-leaves` (use `--diagnostics-json` / `--certify-json` / `--explain` for compilation)".into());
     }
     if show_prelude {
         if early_json {
@@ -1162,6 +1214,24 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 }
                 return ExitCode::from(1);
             }
+        }
+    }
+
+    if let Some(ref dep_p) = depfile_path {
+        // Emit newline-delimited canonical local `.ibx.ts` dependencies for `build.rs` `cargo:rerun-if-changed=` (`LLP 0020.027 §4`).
+        let mut deps: Vec<String> = Vec::new();
+        for sf in &checked.report.source_files {
+            if !sf.is_empty() && !sf.starts_with('<') && !sf.starts_with("@ibex/") && !deps.contains(sf) {
+                deps.push(sf.clone());
+            }
+        }
+        let body = if deps.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", deps.join("\n"))
+        };
+        if let Err(code) = write_emit(dep_p, body) {
+            return code;
         }
     }
 

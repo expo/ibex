@@ -104,11 +104,14 @@ pub(crate) fn promote_stack_arrays_and_check_budgets(module: &mut Module, diags:
         }
     }
 
-    // 3. Identify eligible outermost non-escaping constant-size `new TypedArray(N)` candidates.
+    // 3. Identify eligible non-loop, non-escaping constant-size `new TypedArray(N)` candidates
+    //    (top-level + non-loop `if`/`else`/`switch` branches; hoisted to function-scope C11 storage
+    //    with declaration-site `memset` so storage lifetime matches `local_root_escapes`, `LLP 0020.028 §3.2`).
+    // @ref LLP 0020.028#32-function-scope-hoisted-branch-local-new-typedarrayn-promotion-stack_promoters--emit_crs — non-loop branch promotion
     let global_roots = compute_global_roots(module);
     let ret_summaries = compute_fn_ret_summaries(module, &global_roots);
 
-    let mut candidates: Vec<(usize, usize, u32)> = Vec::new();
+    let mut candidates: Vec<(usize, LocalId, u32)> = Vec::new();
     for (i, f) in module.functions.iter().enumerate() {
         if recursive_fns[i] {
             continue;
@@ -118,45 +121,25 @@ pub(crate) fn promote_stack_arrays_and_check_budgets(module: &mut Module, diags:
         collect_mutated_and_subview_locals(&f.body, false, &mut mutated, &mut subview_defs);
         let roots = compute_fn_local_roots(f, &global_roots, &mutated, &ret_summaries);
 
-        for (s_idx, s) in f.body.iter().enumerate() {
-            let Stmt::Let { local, init, .. } = s else {
-                continue;
-            };
-            let ExprKind::NewTypedArray { kind, len, .. } = &init.kind else {
-                continue;
-            };
-            if mutated.contains(local) {
-                continue;
-            }
-            let Some(n) = const_positive_u32(len) else {
-                continue;
-            };
-            if n == 0 || n > SCRATCH_MAX_ELEMS {
-                continue;
-            }
-            let Some(byte_size) = n.checked_mul(kind.elem_size()) else {
-                continue;
-            };
-            if byte_size > SCRATCH_MAX_BYTES {
-                continue;
-            }
-            if local_root_escapes(
-                f,
-                *local,
-                &module.types,
-                &global_roots,
-                &roots,
-                &mutated,
-                &ret_summaries,
-            ) {
-                continue;
-            }
-            candidates.push((i, s_idx, byte_size));
+        let mut fn_cands = Vec::new();
+        collect_non_loop_scratch_candidates(
+            &f.body,
+            f,
+            &module.types,
+            &global_roots,
+            &roots,
+            &mutated,
+            &ret_summaries,
+            &mut fn_cands,
+        );
+        for (lid, byte_size) in fn_cands {
+            candidates.push((i, lid, byte_size));
         }
     }
 
     // 4. Commit promotions greedily while strictly enforcing both 16 KB frame and 64 KB DAG caps.
-    for (fi, s_idx, byte_size) in candidates {
+    let mut promoted_per_fn: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); nf];
+    for (fi, lid, byte_size) in candidates {
         let next_frame = frame_bytes[fi].saturating_add(byte_size);
         if next_frame > FRAME_STACK_MAX_BYTES {
             continue;
@@ -166,13 +149,173 @@ pub(crate) fn promote_stack_arrays_and_check_budgets(module: &mut Module, diags:
         let dag = compute_dag_max_stack(&frame_bytes, &direct_calls, &recursive_fns);
         let dag_ok = (0..nf).all(|k| recursive_fns[k] || dag[k] <= CALL_DAG_STACK_MAX_BYTES);
         if dag_ok {
-            if let Stmt::Let { init, .. } = &mut module.functions[fi].body[s_idx]
-                && let ExprKind::NewTypedArray { stack_promoted, .. } = &mut init.kind
-            {
-                *stack_promoted = true;
-            }
+            promoted_per_fn[fi].insert(lid);
         } else {
             frame_bytes[fi] = prev;
+        }
+    }
+    for (fi, lids) in promoted_per_fn.into_iter().enumerate() {
+        if !lids.is_empty() {
+            mark_stack_promoted_stmts(&mut module.functions[fi].body, &lids);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_non_loop_scratch_candidates(
+    stmts: &[Stmt],
+    f: &Function,
+    types: &TypeArena,
+    global_roots: &[RootSet],
+    roots: &BTreeMap<LocalId, RootSet>,
+    mutated: &BTreeSet<LocalId>,
+    ret_summaries: &[FnRetSummary],
+    out: &mut Vec<(LocalId, u32)>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Let { local, init, .. } => {
+                let ExprKind::NewTypedArray { kind, len, .. } = &init.kind else {
+                    continue;
+                };
+                if mutated.contains(local) {
+                    continue;
+                }
+                let Some(n) = const_positive_u32(len) else {
+                    continue;
+                };
+                if n == 0 || n > SCRATCH_MAX_ELEMS {
+                    continue;
+                }
+                let Some(byte_size) = n.checked_mul(kind.elem_size()) else {
+                    continue;
+                };
+                if byte_size > SCRATCH_MAX_BYTES {
+                    continue;
+                }
+                if local_root_escapes(f, *local, types, global_roots, roots, mutated, ret_summaries)
+                {
+                    continue;
+                }
+                out.push((*local, byte_size));
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_non_loop_scratch_candidates(
+                    then_body,
+                    f,
+                    types,
+                    global_roots,
+                    roots,
+                    mutated,
+                    ret_summaries,
+                    out,
+                );
+                collect_non_loop_scratch_candidates(
+                    else_body,
+                    f,
+                    types,
+                    global_roots,
+                    roots,
+                    mutated,
+                    ret_summaries,
+                    out,
+                );
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    collect_non_loop_scratch_candidates(
+                        &a.body,
+                        f,
+                        types,
+                        global_roots,
+                        roots,
+                        mutated,
+                        ret_summaries,
+                        out,
+                    );
+                }
+                collect_non_loop_scratch_candidates(
+                    default_body,
+                    f,
+                    types,
+                    global_roots,
+                    roots,
+                    mutated,
+                    ret_summaries,
+                    out,
+                );
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, body) in arms {
+                    collect_non_loop_scratch_candidates(
+                        body,
+                        f,
+                        types,
+                        global_roots,
+                        roots,
+                        mutated,
+                        ret_summaries,
+                        out,
+                    );
+                }
+                collect_non_loop_scratch_candidates(
+                    default_body,
+                    f,
+                    types,
+                    global_roots,
+                    roots,
+                    mutated,
+                    ret_summaries,
+                    out,
+                );
+            }
+            // Strictly refuse loops (`While` / `ForCounted`): never stack-promote inside loops!
+            _ => {}
+        }
+    }
+}
+
+fn mark_stack_promoted_stmts(stmts: &mut [Stmt], promoted: &BTreeSet<LocalId>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { local, init, .. } if promoted.contains(local) => {
+                if let ExprKind::NewTypedArray { stack_promoted, .. } = &mut init.kind {
+                    *stack_promoted = true;
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                mark_stack_promoted_stmts(then_body, promoted);
+                mark_stack_promoted_stmts(else_body, promoted);
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    mark_stack_promoted_stmts(&mut a.body, promoted);
+                }
+                mark_stack_promoted_stmts(default_body, promoted);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, body) in arms {
+                    mark_stack_promoted_stmts(body, promoted);
+                }
+                mark_stack_promoted_stmts(default_body, promoted);
+            }
+            _ => {}
         }
     }
 }

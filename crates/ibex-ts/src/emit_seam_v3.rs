@@ -420,10 +420,20 @@ pub(crate) fn emit_seam_js_export_fn(
         "const __ibx_raw_{name} = __ibxFns && typeof __ibxFns.{name} === \"function\" ? __ibxFns.{name} : undefined;"
     );
     let raw_arg_expr = |pid: crate::ir::LocalId, expr: &str| -> String {
-        if matches!(f.locals[pid.0 as usize].ty, Ty::SlabView(_)) {
-            format!("({expr} instanceof Uint8Array ? {expr} : ({expr} && {expr}._ibxRaw ? {expr}._ibxRaw : {expr}))")
-        } else {
-            expr.to_owned()
+        match f.locals[pid.0 as usize].ty {
+            Ty::SlabView(_) => {
+                format!(
+                    "({expr} instanceof Uint8Array ? (Object.getPrototypeOf({expr}) !== Uint8Array.prototype ? new Uint8Array({expr}.buffer, {expr}.byteOffset, {expr}.byteLength) : {expr}) : ({expr} && {expr}._ibxRaw ? {expr}._ibxRaw : {expr}))"
+                )
+            }
+            Ty::TypedArray(crate::types::TaKind::U8) | Ty::BytesView | Ty::StrSlice => {
+                // Zero-copy re-view `Buffer` / `Uint8Array` subclasses onto a plain `Uint8Array`
+                // so CLI `fs.readFileSync()` engages native C11 without relaxing SEAM's prototype check (`LLP 0020.027 §2.2`).
+                format!(
+                    "({expr} instanceof Uint8Array && Object.getPrototypeOf({expr}) !== Uint8Array.prototype ? new Uint8Array({expr}.buffer, {expr}.byteOffset, {expr}.byteLength) : {expr})"
+                )
+            }
+            _ => expr.to_owned(),
         }
     };
     if f.bundle_params.is_empty() {
@@ -443,7 +453,7 @@ pub(crate) fn emit_seam_js_export_fn(
         let comma = if params.is_empty() { "" } else { ", " };
         let _ = writeln!(
             out,
-            "{exp}const {name} = __ibx_raw_{name} ? function {name}({plist}) {{ const __r = __ibx_raw_{name}(__IBX_DECLINE{comma}{rlist}); return __r === __IBX_DECLINE ? __ibxImpl.{name}({plist}) : __r; }} : __ibxImpl.{name};"
+            "{exp}const {name} = __ibx_raw_{name} ? function {name}({plist}) {{ const __r = __ibx_raw_{name}(__IBX_DECLINE{comma}{rlist}); if (__r === __IBX_DECLINE) {{ if (globalThis.__ibex_seam_strict) throw new TypeError(\"ibex-ts seam strict: native leaf declined {name}\"); return __ibxImpl.{name}({plist}); }} return __r; }} : function {name}({plist}) {{ if (globalThis.__ibex_seam_strict) throw new TypeError(\"ibex-ts seam strict: native leaf not bound for {name}\"); return __ibxImpl.{name}({plist}); }};"
         );
     } else {
         // Single-snapshot `ViewBundle` flattening: read every bundle field ONCE in declaration order,
@@ -469,6 +479,15 @@ pub(crate) fn emit_seam_js_export_fn(
             "    const __r = __ibx_raw_{name}(__IBX_DECLINE{fcomma}{rfplist});"
         );
         let _ = writeln!(out, "    if (__r !== __IBX_DECLINE) return __r;");
+        let _ = writeln!(
+            out,
+            "    if (globalThis.__ibex_seam_strict) throw new TypeError(\"ibex-ts seam strict: native leaf declined {name}\");"
+        );
+        out.push_str("  } else if (globalThis.__ibex_seam_strict) {\n");
+        let _ = writeln!(
+            out,
+            "    throw new TypeError(\"ibex-ts seam strict: native leaf not bound for {name}\");"
+        );
         out.push_str("  }\n");
         let _ = writeln!(out, "  return __ibxImpl.__ibx_core_{name}({fplist});");
         out.push_str("}\n");

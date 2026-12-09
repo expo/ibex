@@ -1027,7 +1027,7 @@ type Ranged<TOrLo extends number, LoOrHi extends number, Hi extends number = nev
 /** Write-only output buffer view (`IBX1044` rejects reads and non-`Out<T>` forwarding). */
 interface OutBuffer<Elem> {
   readonly length: i32;
-  readonly [__ibx_out]: Elem;
+  readonly [__ibx_out]?: Elem;
   [index: number]: Elem;
   subarray(start?: IntIndex, end?: IntIndex): OutBuffer<Elem>;
 }

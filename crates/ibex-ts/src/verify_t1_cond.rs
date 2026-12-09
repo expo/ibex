@@ -79,6 +79,34 @@ pub(crate) fn refine_cond(state: &Dbm, cond: &Expr, want_true: bool, vmap: &FnVa
         }
         ExprKind::Un { op: UnOp::Not, arg } => refine_cond(state, arg, !want_true, vmap),
         ExprKind::Un { op: UnOp::Likely | UnOp::Unlikely, arg } => refine_cond(state, arg, want_true, vmap),
+        ExprKind::FieldGet { base, field_idx, .. } if cond.ty == crate::types::Ty::Bool => {
+            let mut d = state.clone();
+            if let ExprKind::Local(l) = base.kind
+                && let Some(&fv) = vmap.struct_field_var.get(&(l, *field_idx))
+            {
+                let v = i128::from(want_true);
+                d.add_range(fv, v, v);
+            }
+            d
+        }
+        ExprKind::Bin {
+            op: op @ (BinOp::Eq | BinOp::Neq),
+            left,
+            right,
+        } if left.ty == crate::types::Ty::Bool && right.ty == crate::types::Ty::Bool => {
+            if let ExprKind::LitBool(b) = right.kind {
+                let target = if *op == BinOp::Eq { b } else { !b };
+                refine_cond(state, left, if want_true { target } else { !target }, vmap)
+            } else if let ExprKind::LitBool(b) = left.kind {
+                let target = if *op == BinOp::Eq { b } else { !b };
+                refine_cond(state, right, if want_true { target } else { !target }, vmap)
+            } else {
+                let mut d = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut d, left, vmap);
+                crate::verify_v010::havoc_push_effects(&mut d, right, vmap);
+                d
+            }
+        }
         ExprKind::Bin {
             op: BinOp::And,
             left,
@@ -204,6 +232,16 @@ pub(crate) fn is_cond_proved(state: &Dbm, cond: &Expr, vmap: &FnVarMap) -> bool 
     }
     match &cond.kind {
         ExprKind::LitBool(b) => *b,
+        ExprKind::FieldGet { base, field_idx, .. } if cond.ty == crate::types::Ty::Bool => {
+            if let ExprKind::Local(l) = base.kind
+                && let Some(&fv) = vmap.struct_field_var.get(&(l, *field_idx))
+            {
+                state.bounds(fv) == (Some(1), Some(1))
+            } else {
+                false
+            }
+        }
+        ExprKind::Un { op: UnOp::Not, arg } => refine_cond(state, arg, true, vmap).is_bottom(),
         ExprKind::Bin {
             op: BinOp::And,
             left,

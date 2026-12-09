@@ -811,8 +811,15 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                 for fi in order {
                     let fe = &fields[fi];
                     if let Some(&(_, fv)) = field_vars.iter().find(|&&(f, _)| f == fi) {
-                        let lin = if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) };
-                        let iv = eval_interval(fe, &cur_s, vmap);
+                        let (lin, iv) = if fe.ty == Ty::Bool {
+                            let (bl, biv) =
+                                crate::verify_t1_vars::eval_bool_field_init(fe, &cur_s, vmap);
+                            (if any_havoc { None } else { bl }, biv)
+                        } else {
+                            let lin = if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) };
+                            let iv = eval_interval(fe, &cur_s, vmap);
+                            (lin, iv)
+                        };
                         updates.push((fv, lin, iv));
                     }
                     crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);

@@ -13,12 +13,13 @@
 use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a64};
 use ibex_compile::CompileDiagnostic;
 use ibex_standalone::bundler::{
-    BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed, detect_stub_format,
+    BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed,
+    compile_entry_detailed_with_mode, detect_stub_format,
 };
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
 };
-use ibex_standalone::native_resolver::compile_inline_source;
+use ibex_standalone::native_resolver::{CompiledIbxLeaf, IbxLinkMode, compile_inline_source};
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::trailer::{
     FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
@@ -799,8 +800,19 @@ fn execute_build(opts: BuildOpts) -> i32 {
     let t_total = Instant::now();
     let json = opts.json;
 
-    // 1. Bundle + compile to .ibc
-    let compiled = match compile_entry_detailed(&opts.entry, opts.minify, opts.bundler, opts.snapshot) {
+    // 1. Bundle + compile to .ibc (lowering app `.ibx.ts` leaves to SEAM C11 when `--aot` is active)
+    let ibx_mode = if opts.aot {
+        IbxLinkMode::AotSeam
+    } else {
+        IbxLinkMode::Js
+    };
+    let compiled = match compile_entry_detailed_with_mode(
+        &opts.entry,
+        opts.minify,
+        opts.bundler,
+        opts.snapshot,
+        ibx_mode,
+    ) {
         Ok(v) => v,
         Err(e) => {
             return emit_build_error(json, EXIT_COMPILE_ERROR, &e.message, &e.diagnostics);
@@ -876,6 +888,14 @@ fn execute_build(opts: BuildOpts) -> i32 {
                 &[],
             );
         }
+        if !compiled.ibx_leaves.is_empty() && opts.no_lockdown {
+            return emit_build_error(
+                json,
+                EXIT_USAGE_OR_IO,
+                "ibex: `--aot` with native `.ibx.ts` leaves cannot be combined with `--no-lockdown` (VM lockdown is required for SEAM buffer extraction)",
+                &[],
+            );
+        }
         let rt_lib = match locate_aot_rt_lib(opts.aot_rt, opts.aot_size) {
             Ok(p) => p,
             Err(e) => {
@@ -900,6 +920,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
         let t_aot = Instant::now();
         let final_bytes = match build_aot_cli_binary(
             &compiled.ibc_bytes,
+            &compiled.ibx_leaves,
             &output_path,
             &rt_lib,
             &aot_opts,
@@ -939,6 +960,19 @@ fn execute_build(opts: BuildOpts) -> i32 {
             );
             if !compiled.used_node.is_empty() {
                 println!("  node:* imports: {}", compiled.used_node.join(", "));
+            }
+            for leaf in &compiled.ibx_leaves {
+                println!(
+                    "  ibx leaf {}: {} native export(s) [{}]{}",
+                    leaf.stem,
+                    leaf.native_exports.len(),
+                    leaf.native_exports.join(", "),
+                    if leaf.js_only_exports.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} js-fallback [{}]", leaf.js_only_exports.len(), leaf.js_only_exports.join(", "))
+                    }
+                );
             }
         }
         return EXIT_OK;

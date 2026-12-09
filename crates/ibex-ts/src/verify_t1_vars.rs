@@ -113,7 +113,7 @@ impl FnVarMap {
                 local_struct_id.insert(lid, sid);
                 let sdef = module.types.struct_def(sid);
                 for (fi, f) in sdef.fields.iter().enumerate() {
-                    if f.ty.is_int() && names.len() + 2 < MAX_DBM_VARS {
+                    if (f.ty.is_int() || f.ty == Ty::Bool) && names.len() + 2 < MAX_DBM_VARS {
                         struct_field_var.insert((lid, fi), names.len());
                         names.push(format!("{}.{}", l.name, f.name));
                     }
@@ -184,7 +184,7 @@ impl FnVarMap {
         if let Ty::Struct(sid) = func.ret_ty {
             let sdef = module.types.struct_def(sid);
             for (fi, f) in sdef.fields.iter().enumerate() {
-                if f.ty.is_int() && names.len() < MAX_DBM_VARS {
+                if (f.ty.is_int() || f.ty == Ty::Bool) && names.len() < MAX_DBM_VARS {
                     let v = names.len();
                     result_field_vars.insert(fi, v);
                     names.push(format!("result.{}", f.name));
@@ -235,6 +235,29 @@ impl FnVarMap {
     }
 }
 
+/// Evaluate a `Ty::Bool` struct field initializer into a DBM linear value + `[0, 1]` interval (`LLP 0020.028 §2.1`).
+pub(crate) fn eval_bool_field_init(
+    fe: &Expr,
+    state: &Dbm,
+    vmap: &FnVarMap,
+) -> (Option<LinVal>, Option<(i128, i128)>) {
+    match &fe.kind {
+        ExprKind::LitBool(false) => (None, Some((0, 0))),
+        ExprKind::LitBool(true) => (None, Some((1, 1))),
+        ExprKind::FieldGet { base, field_idx, .. } => {
+            if let ExprKind::Local(sl) = base.kind
+                && let Some(&sv) = vmap.struct_field_var.get(&(sl, *field_idx))
+            {
+                let (lo, hi) = state.bounds(sv);
+                let iv = Some((lo.unwrap_or(0).max(0), hi.unwrap_or(1).min(1)));
+                return (Some(LinVal { var: sv, off: 0 }), iv);
+            }
+            (None, Some((0, 1)))
+        }
+        _ => (None, Some((0, 1))),
+    }
+}
+
 /// Bind `vmap.result_field_vars` from a returned `StructLit` or `Ty::Struct` local (`LLP 0020.009 M1.2`).
 pub(crate) fn apply_struct_return_fields(state: &mut Dbm, ret_expr: &Expr, vmap: &FnVarMap) {
     if state.is_bottom() || vmap.result_field_vars.is_empty() {
@@ -246,8 +269,11 @@ pub(crate) fn apply_struct_return_fields(state: &mut Dbm, ret_expr: &Expr, vmap:
         } => {
             let mut updates = Vec::with_capacity(vmap.result_field_vars.len());
             for (&fi, &rv) in &vmap.result_field_vars {
-                let lin = fields.get(fi).and_then(|fe| eval_lin_expr(fe, state, vmap));
-                let mut iv = fields.get(fi).and_then(|fe| eval_interval(fe, state, vmap));
+                let (lin, mut iv) = match fields.get(fi) {
+                    Some(fe) if fe.ty == Ty::Bool => eval_bool_field_init(fe, state, vmap),
+                    Some(fe) => (eval_lin_expr(fe, state, vmap), eval_interval(fe, state, vmap)),
+                    None => (None, None),
+                };
                 if let Some((rlo, rhi)) = vmap.struct_field_ranges.get(&(*struct_id, fi)) {
                     iv = Some(match iv {
                         Some((a, b)) => (a.max(*rlo), b.min(*rhi)),

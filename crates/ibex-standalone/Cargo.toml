@@ -7,7 +7,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto"]
-builder = ["dep:ibex-compile", "dep:ibex-aot", "dep:oxc_resolver"]
+builder = ["dep:ibex-compile", "dep:ibex-aot", "dep:ibex-ts", "dep:oxc_resolver"]
 web-fetch = ["ibex-web-core/web-fetch"]
 zlib = []
 crypto = [
@@ -52,6 +52,7 @@ ibex-aot = { path = "../ibex-aot", optional = true }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile", optional = true }
 ibex-heap = { path = "../ibex-heap" }
+ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm" }
 ibex-web-core = { path = "../ibex-web-core" }

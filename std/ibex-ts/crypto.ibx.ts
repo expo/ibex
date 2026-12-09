@@ -34,10 +34,10 @@ function writeWordBe(out: Out<Uint8Array>, off: i32, w: u32): void {
     if (off < 0 || off > out.length - 4) {
         return;
     }
-    out[off] = i32((w >>> u32(24)) & u32(0xff));
-    out[off + 1] = i32((w >>> u32(16)) & u32(0xff));
-    out[off + 2] = i32((w >>> u32(8)) & u32(0xff));
-    out[off + 3] = i32(w & u32(0xff));
+    out[off] = (w >>> 24) & 0xff;
+    out[off + 1] = (w >>> 16) & 0xff;
+    out[off + 2] = (w >>> 8) & 0xff;
+    out[off + 3] = w & 0xff;
 }
 
 function writeShaState(out: Out<Uint8Array>, outOff: i32, st: In<Uint32Array>): i32 {
@@ -79,15 +79,12 @@ function shaFinalizeRange(
         p = p + 64;
     }
 
-    const rem: i32 = (end - p) | 0;
+    const rem: i32 = end - p;
     if (rem < 0 || rem >= 64) {
         return;
     }
-    for (let i: i32 = 0; i < rem; i++) {
-        const idx: i32 = (p + i) | 0;
-        if (idx >= 0 && idx < src.length) {
-            blk[i] = src[idx];
-        }
+    for (let i: i32 = 0; i < end - p; i++) {
+        blk[i] = src[p + i];
     }
     blk[rem] = 0x80;
 
@@ -156,17 +153,14 @@ export function hmacSha256(
     ) {
         return -1;
     }
-    const keyLen: i32 = (keyEnd - keyStart) | 0;
+    const keyLen: i32 = keyEnd - keyStart;
     if (keyLen > 64) {
         shaInitState(st);
         shaFinalizeRange(st, 0, key, keyStart, keyEnd);
         writeShaState(keyBuf, 0, st);
     } else if (keyLen > 0) {
-        for (let i: i32 = 0; i < keyLen; i++) {
-            const ki: i32 = (keyStart + i) | 0;
-            if (ki >= 0 && ki < key.length) {
-                keyBuf[i] = key[ki];
-            }
+        for (let i: i32 = 0; i < keyEnd - keyStart; i++) {
+            keyBuf[i] = key[keyStart + i];
         }
     }
 

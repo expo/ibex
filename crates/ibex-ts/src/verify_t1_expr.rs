@@ -39,6 +39,7 @@ impl<'a> FnVerifier<'a> {
                 let base_facts = self.facts.clone();
                 self.facts.refine_cond(left, true, &s_rhs, self.vmap);
                 self.kill_pushed_facts(left);
+                self.facts.materialize_cond_facts(&mut s_rhs);
                 self.check_expr(right, &mut s_rhs);
                 self.facts = base_facts.intersect(&self.facts);
                 *state = state.join(&s_rhs);
@@ -53,6 +54,7 @@ impl<'a> FnVerifier<'a> {
                 let base_facts = self.facts.clone();
                 self.facts.refine_cond(left, false, &s_rhs, self.vmap);
                 self.kill_pushed_facts(left);
+                self.facts.materialize_cond_facts(&mut s_rhs);
                 self.check_expr(right, &mut s_rhs);
                 self.facts = base_facts.intersect(&self.facts);
                 *state = state.join(&s_rhs);
@@ -68,10 +70,12 @@ impl<'a> FnVerifier<'a> {
                 let base_facts = self.facts.clone();
                 self.facts.refine_cond(cond, true, &s_t, self.vmap);
                 self.kill_pushed_facts(cond);
+                self.facts.materialize_cond_facts(&mut s_t);
                 self.check_expr(then_expr, &mut s_t);
                 let then_facts = std::mem::replace(&mut self.facts, base_facts);
                 self.facts.refine_cond(cond, false, &s_f, self.vmap);
                 self.kill_pushed_facts(cond);
+                self.facts.materialize_cond_facts(&mut s_f);
                 self.check_expr(else_expr, &mut s_f);
                 self.facts = then_facts.intersect(&self.facts);
                 *state = s_t.join(&s_f);

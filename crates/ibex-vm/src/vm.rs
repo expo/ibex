@@ -264,6 +264,9 @@ pub struct Vm {
     pub(crate) ephemeral_pic_dirty: bool,
     /// Optional ES2024 subsystem hook tables (`SubsystemHooks::all()` by default; trimmed by `--aot-size`).
     pub subsystems: crate::subsystems::SubsystemHooks,
+    /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
+    /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
+    pub host_seam_registry: Option<Box<dyn core::any::Any>>,
 }
 
 impl Vm {
@@ -530,6 +533,7 @@ impl Vm {
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
             ephemeral_pic_dirty: false,
             subsystems,
+            host_seam_registry: None,
         })
     }
 

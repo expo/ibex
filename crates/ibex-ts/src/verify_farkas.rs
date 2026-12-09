@@ -437,6 +437,19 @@ pub struct ProdGuard {
     pub cols_var: usize,
 }
 
+/// Flow-sensitive guard-conditioned DBM implication stored inside `LinFactStore` (`LLP 0020.028 §2.2`):
+/// when `guard_var == guard_val`, `target_var` satisfies `[lo, hi]` (if `rel_var == None`) or
+/// `lo <= target_var - rel_var <= hi` (if `rel_var == Some(r)`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CondImplication {
+    pub guard_var: usize,
+    pub guard_val: i128,
+    pub target_var: usize,
+    pub rel_var: Option<usize>,
+    pub lo: i128,
+    pub hi: i128,
+}
+
 /// Flow-sensitive multi-variable linear fact store carried alongside the DBM!
 /// Facts over loop-unmodified variables survive loops automatically with zero widening loss!
 #[derive(Clone, Debug, Default)]
@@ -446,6 +459,9 @@ pub struct LinFactStore {
     /// Exact non-wrapping linear equalities `var == LinForm` (collapsed transitively across
     /// straight-line SSA bindings such as sequential `arenaAlloc` cursors, `LLP 0020.021 §3.2`).
     pub equalities: BTreeMap<usize, LinForm>,
+    /// Guard-conditioned struct-return implications (`LLP 0020.028 §2.2`), inheriting all
+    /// `kill_var`/`kill_vars`/`intersect`/loop/VA-havoc invalidations automatically.
+    pub cond_facts: Vec<CondImplication>,
 }
 
 impl LinFactStore {
@@ -458,12 +474,56 @@ impl LinFactStore {
         }
     }
 
+    pub fn add_cond_fact(&mut self, c: CondImplication) {
+        if self.cond_facts.len() >= 64 {
+            return;
+        }
+        if !self.cond_facts.contains(&c) {
+            self.cond_facts.push(c);
+        }
+    }
+
+    /// Materialize any `cond_facts` whose guard is now pinned in `dbm` (`guard_var == guard_val`).
+    pub(crate) fn materialize_cond_facts(&self, dbm: &mut Dbm) {
+        if dbm.is_bottom() || self.cond_facts.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        let bound_lim = crate::verify_dbm::SUMMARY_UNBOUNDED / 2;
+        for c in &self.cond_facts {
+            if dbm.bounds(c.guard_var) == (Some(c.guard_val), Some(c.guard_val)) {
+                match c.rel_var {
+                    None => {
+                        dbm.add_range(c.target_var, c.lo, c.hi);
+                        changed = true;
+                    }
+                    Some(rv) => {
+                        if c.hi < bound_lim {
+                            dbm.add_diff(c.target_var, rv, c.hi);
+                            changed = true;
+                        }
+                        if c.lo > -bound_lim {
+                            dbm.add_diff(rv, c.target_var, -c.lo);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            dbm.close_canonical();
+        }
+    }
+
     pub fn kill_var(&mut self, var: usize) {
         self.facts.retain(|f| !f.coeffs.contains_key(&var));
         self.prod_guards
             .retain(|g| g.len_var != var && g.rows_var != var && g.cols_var != var);
         self.equalities
             .retain(|&k, f| k != var && !f.coeffs.contains_key(&var));
+        self.cond_facts.retain(|c| {
+            c.guard_var != var && c.target_var != var && c.rel_var != Some(var)
+        });
     }
 
     pub fn kill_vars(&mut self, vars: &BTreeSet<usize>) {
@@ -474,6 +534,11 @@ impl LinFactStore {
         });
         self.equalities
             .retain(|k, f| !vars.contains(k) && !f.coeffs.keys().any(|v| vars.contains(v)));
+        self.cond_facts.retain(|c| {
+            !vars.contains(&c.guard_var)
+                && !vars.contains(&c.target_var)
+                && !c.rel_var.is_some_and(|r| vars.contains(&r))
+        });
     }
 
     /// Sound join at merge points: normalize each inequality by `gcd(|coeffs|)` and retain
@@ -533,6 +598,12 @@ impl LinFactStore {
                 .copied()
                 .collect(),
             equalities,
+            cond_facts: self
+                .cond_facts
+                .iter()
+                .filter(|c| other.cond_facts.contains(c))
+                .copied()
+                .collect(),
         }
     }
 

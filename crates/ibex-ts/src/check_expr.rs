@@ -992,7 +992,25 @@ impl Checker {
                 self.expect_brand(None, rb, right.ty, right.span, "arithmetic operation");
             }
         }
-        self.check_bin_op(op, left, right, span, ctx.in_spec)
+        let res = self.check_bin_op(op, left, right, span, ctx.in_spec);
+        // Stock-Node-exact `u32` sign-bit-clear bitmask (`(x >>> 24) & 0xff` in `u32` context, `LLP 0020.028 §4`).
+        // @ref LLP 0020.028#4-pillar-3--compound-assignment-soundness-fix--stock-node-exact-u32-bitmask — sign-bit-clear & cast
+        if op == BinOp::BitAnd
+            && expected == Some(Ty::U32)
+            && res.ty == Ty::I32
+            && expr_bitand_sign_bit_clear(&res)
+        {
+            return Expr::unbranded(
+                Ty::U32,
+                span,
+                ExprKind::Cast {
+                    to: Ty::U32,
+                    arg: Box::new(res),
+                    mode: CastMode::Checked { unchecked: true },
+                },
+            );
+        }
+        res
     }
 
     fn try_check_wrapping_arith(
@@ -1434,6 +1452,24 @@ pub(crate) fn is_print_call(callee: &Expression<'_>) -> bool {
         }
         _ => false,
     }
+}
+
+pub(crate) fn expr_bitand_sign_bit_clear(e: &Expr) -> bool {
+    fn is_nonneg_i31_lit(x: &Expr) -> bool {
+        match x.kind {
+            ExprKind::LitI32(c) => c >= 0,
+            ExprKind::LitU32(c) => c <= 0x7fff_ffff,
+            _ => false,
+        }
+    }
+    matches!(
+        &e.kind,
+        ExprKind::Bin {
+            op: BinOp::BitAnd,
+            left,
+            right,
+        } if is_nonneg_i31_lit(left) || is_nonneg_i31_lit(right)
+    )
 }
 
 #[inline]

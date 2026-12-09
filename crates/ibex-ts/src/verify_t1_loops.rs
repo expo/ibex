@@ -260,6 +260,7 @@ impl<'a> FnVerifier<'a> {
             {
                 let target = (*tag as i128) - lv.off;
                 arm_s.add_range(lv.var, target, target);
+                base_facts.materialize_cond_facts(&mut arm_s);
             }
             let mut arm_facts = base_facts.clone();
             if let Some(ft) = pending_fallthrough.take() {
@@ -348,8 +349,12 @@ impl<'a> FnVerifier<'a> {
 
         let raw_lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
         let lim_iv = eval_interval(&cf.limit, &entry, self.vmap);
+        let mut snap_affine_var: Option<usize> = None;
 
         // Snapshot `cf.limit` into an immutable entry DBM variable matching C/JS `const lim = ...;`!
+        // Also bridge multi-variable non-wrapping affine limits (e.g. `end - start`, `buf.length - off`)
+        // into `LinFactStore` so Farkas proves `start + i < end <= buf.length` (`LLP 0020.028 §3.1`).
+        // @ref LLP 0020.028#31-counted-for-affine-limit-bridging-verify_t1_loopsrs — affine counted-for limits
         let lim_lin = if let Some(&snap_v) = self.vmap.for_lim_var.get(&cf.span) {
             if let Some(rl) = raw_lim_lin {
                 if rl.var == 0 {
@@ -357,6 +362,37 @@ impl<'a> FnVerifier<'a> {
                 } else {
                     entry.assign_var_plus_const(snap_v, rl.var, rl.off);
                 }
+                Some(LinVal { var: snap_v, off: 0 })
+            } else if let Some(lim_form) =
+                crate::verify_farkas::eval_lin_form(&cf.limit, &self.facts, &entry, self.vmap)
+                && !lim_form.coeffs.is_empty()
+                && lim_form.coeffs.len() <= 8
+                && !lim_form.coeffs.contains_key(&snap_v)
+                && self
+                    .vmap
+                    .local_var
+                    .get(&cf.iv)
+                    .is_none_or(|iv_v| !lim_form.coeffs.contains_key(iv_v))
+            {
+                if let Some((lo, hi)) = lim_iv {
+                    entry.assign_interval(snap_v, Some(lo), Some(hi));
+                }
+                self.facts.kill_var(snap_v);
+                self.facts.equalities.insert(snap_v, lim_form.clone());
+                let mut pos = lim_form.coeffs.clone();
+                pos.insert(snap_v, -1);
+                self.facts.add_fact(crate::verify_farkas::LinIneq::from_terms(
+                    pos,
+                    -lim_form.constant,
+                ));
+                let mut neg: std::collections::BTreeMap<usize, i128> =
+                    lim_form.coeffs.iter().map(|(&k, &v)| (k, -v)).collect();
+                neg.insert(snap_v, 1);
+                self.facts.add_fact(crate::verify_farkas::LinIneq::from_terms(
+                    neg,
+                    lim_form.constant,
+                ));
+                snap_affine_var = Some(snap_v);
                 Some(LinVal { var: snap_v, off: 0 })
             } else if let Some((lo, hi)) = lim_iv {
                 entry.assign_interval(snap_v, Some(lo), Some(hi));
@@ -648,6 +684,9 @@ impl<'a> FnVerifier<'a> {
                     cf.cert.hoisted_guard_proved[idx] = true;
                 }
             }
+        }
+        if let Some(sv) = snap_affine_var {
+            self.facts.kill_var(sv);
         }
         let exit_normal = assume_for_cond(&safe_inv, false).join(&body_out.breaks);
         FlowOut {

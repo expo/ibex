@@ -17,5 +17,7 @@ net = ["ibex-standalone/net"]
 sqlite = ["ibex-standalone/sqlite"]
 
 [dependencies]
+ibex-seam = { path = "../ibex-seam" }
 ibex-standalone = { path = "../ibex-standalone", default-features = false }
+ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm" }

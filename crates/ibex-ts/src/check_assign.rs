@@ -221,13 +221,33 @@ impl Checker {
                 let value = if let Some(op) = compound_op {
                     self.expect_brand(None, lhs_brand, lhs_ty, a.span.start, "compound assignment");
                     self.expect_brand(None, rhs_brand, lhs_ty, a.span.start, "compound assignment");
-                    self.check_bin_op(
+                    let mut res = self.check_bin_op(
                         op,
                         Expr::branded(lhs_ty, id.span.start, ExprKind::Local(lid), lhs_brand),
                         rhs,
                         a.span.start,
                         ctx.in_spec,
-                    )
+                    );
+                    // Stock-Node-exact `u32` sign-bit-clear bitmask (`y &= 0xff`, `LLP 0020.028 §4`).
+                    if op == BinOp::BitAnd
+                        && lhs_ty == Ty::U32
+                        && res.ty == Ty::I32
+                        && crate::check_expr::expr_bitand_sign_bit_clear(&res)
+                    {
+                        res = Expr::unbranded(
+                            Ty::U32,
+                            a.span.start,
+                            ExprKind::Cast {
+                                to: Ty::U32,
+                                arg: Box::new(res),
+                                mode: CastMode::Checked { unchecked: true },
+                            },
+                        );
+                    }
+                    // Soundness fix (`LLP 0020.028 §4`): enforce lhs_ty == result type so `y ^= 0x80000000`
+                    // on `u32` or `z >>>= 0` on `i32` cannot silently diverge from Stock Node!
+                    self.expect_type(lhs_ty, res.ty, a.span.start, "compound assignment");
+                    res
                 } else {
                     self.expect_brand(lhs_brand, rhs_brand, lhs_ty, a.span.start, "assignment");
                     self.expect_type(lhs_ty, rhs.ty, a.span.start, "assignment");

@@ -8,6 +8,7 @@
 //!
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
+pub mod c_leaf;
 pub mod direct;
 pub mod embed;
 pub mod ffi;

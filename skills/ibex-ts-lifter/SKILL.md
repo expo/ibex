@@ -1,6 +1,6 @@
 ---
 name: ibex-ts-lifter
-description: Write and lift hot TypeScript kernels into statically verified, zero-GC `.ibx.ts` (v0.18) modules using `ibex3c --ibx` (`--guide`, `--fix`, `--verify`, `--explain`, `--facts-at`, `--spec-lock`, `--falsify`) with bit-exact parity across C11, WebAssembly, JS, `.ibc`, SEAM v3, and Stock Node.
+description: Write and lift hot TypeScript kernels into statically verified, zero-GC `.ibx.ts` (v0.20) modules using `ibex3c --ibx` (`--init`, `--test`, `--guide`, `--fix`, `--verify`, `--explain`, `--facts-at`, `--spec-lock`, `--falsify`) and zero-glue `ibex build --aot` with bit-exact parity across C11, WebAssembly, JS, `.ibc`, SEAM v3, and Stock Node.
 ---
 
 # ibex-ts-lifter
@@ -12,10 +12,11 @@ Use this skill when writing new `.ibx.ts` kernels or lifting compute-, codec-, p
 Never guess prelude/stdlib signatures or read compiler internals when `ibex3c` can answer directly:
 
 ```sh
-ibex3c --ibx --guide                 # compact v0.18 cheatsheet + @ibex/std/* index
+ibex3c --ibx --init [dir]            # write @ibex/{prelude,std} for tsc & Stock Node
+ibex3c --ibx --test --fast k.ibx.ts  # verify + 3-arm parity (native, checked-js, stock-node)
+ibex3c --ibx --guide                 # compact v0.20 cheatsheet + @ibex/std/* index
 ibex3c --ibx --guide std/<mod>       # exact signatures + requires(...) for one std module
-ibex3c --ibx --guide idioms          # DBM/Farkas, StructView, jsonFmt, DFA recipes
-ibex3c --ibx --ibx-prelude           # full @ibex/prelude .d.ts
+ibex build --aot app.ts -o app       # zero-glue 1-language TS + .ibx.ts native binary
 ```
 
 ## 2. Shape the Kernel Boundary & Data Layout
@@ -27,8 +28,8 @@ Lift pure compute loops, codecs, parsers, route/JSON handlers, SIMD/DSP pipeline
    - **SoA (`TypedArray`s):** Fastest default; vectorizes with `f32x4` / `i32x4` / `u8x16`.
    - **Mutable AoS (`StructView<Row>`):** Keep the export param `In`/`InOut`/`Out<Uint8Array>`, declare `type Row = Value<{ readonly x: f64; ... }>` (use `f64` in TS for `"f32"` layout fields!), declare `const LAYOUT = [["x", "f32"], ...] as const`, add `requires(imod(buf.length, STRIDE) === 0)`, and open `const view = openStructView<Row>(buf, LAYOUT)` (C-ABI) or `openPackedStructView<Row>(buf, LAYOUT)` (packed).
    - **Read-only tables:** `SlabView<Row>` (`openSlab`) or sealed non-exported ROM tables (`i32Table`, `u8Table`, `comptimeI32Table(N, (out) => { ... })` — NEVER `export const`, or `IBX1154`).
-   - **Small local scratch & arenas:** `FixedArray<T, N>` (<= 4 KB), constant `new TypedArray(N)` (<= 8 KB), or typed `open{U8,I32,U32,F64}Arena` + `arenaAlloc(a, n)` for variable-size disjoint zero-filled scratch.
-   - **Buffer bundles & workflows:** `ViewBundle<T>` groups disjoint buffers (zero-cost SROA, depth <= 2); `export function*` compiles sans-I/O state machines to byte-backed `InOut<Uint8Array>` frames (`step-bounded` for `while (true)`); SEAM v3 exposes `install_leaf(vm)`, flat `Value<T>`, `i64`/`u64`, and `<fn>_utf8`.
+   - **Small local scratch & arenas:** `FixedArray<T, N>` (<= 4 KB), constant `new TypedArray(N)` (<= 8 KB; promoted at top-level AND inside non-loop `if`/`else`/`switch` branches), or typed `open{U8,I32,U32,F64}Arena` + `arenaAlloc(a, n)`.
+   - **Buffer bundles, workflows & zero-glue apps:** `ViewBundle<T>` (zero-cost SROA, depth <= 2); `export function*` compiles sans-I/O state machines to `InOut<Uint8Array>` frames (`step-bounded` for `while (true)`); ordinary `app.ts` can `import { fn } from "./kernel.ibx.ts"` directly under `ibex run` / `ibex build --aot` (`IBEX_SEAM_STRICT=1` enforces 0 native declines).
    - **Enums & PODs:** Use `const Kind = { A: 0, B: 1 } as const; type Kind = (typeof Kind)[keyof typeof Kind];` (no TS `enum`). `Value<{ readonly ... }>` fields are strictly `readonly` (update via `{ ...r, field: v }`).
 3. **Strict imports (`verbatimModuleSyntax`):** Mark pure types (`In`, `Out`, `InOut`, `StrSlice`, `BytesView`, `StructView`, `Value`, `Brand`, `Ranged`, `FixedArray`, `i32`, `u32`, `i53`, `i64`, `u64`, `f64`) with `type` in `import { ... } from "@ibex/prelude"`.
 
@@ -42,7 +43,7 @@ Bare `+`, `-`, `*` on integers are **exact-or-trap** (overflow fails `no-trap`).
 | Wrapping `u32` `+` / `-` / `*` | `((a + b) >>> 0)`, `((a - b) >>> 0)`, `(Math.imul(a, b) >>> 0)` |
 | Wrapping `i64` / `u64` | `i64AddWrap`/`SubWrap`/`MulWrap`, `u64AddWrap`/`SubWrap`/`MulWrap` |
 | Integer division / remainder | `idiv`, `imod`, `udiv`, `umod`, `idiv53`, `imod53` |
-| Checked vs wrapping cast | `i32(x)`/`u32(x)` (traps OOB) vs `(x) | 0` / `(x) >>> 0` / `i32Wrap` / `u32Wrap` |
+| Checked vs wrap cast & `u32` mask | `i32(x)`/`u32(x)` vs `(x) | 0`/`(x) >>> 0`; sign-bit-clear `(x >>> 24) & 0xff` / `y &= 0xff` directly yields `u32` |
 | `Math.abs` on `i32` | Traps on `-2147483648`; use `(x < 0 ? ((0 - x) | 0) : x)` or `Math.abs(f64(x))` |
 
 ## 4. v0.14–v0.15 Primitives & Embedded `@ibex/std/*` Catalog
@@ -68,10 +69,10 @@ Bare `+`, `-`, `*` on integers are **exact-or-trap** (overflow fails `no-trap`).
 Put `certify(...)` first, then `requires(...)` / `maxOut(...)`, then `ensures(...)`. Never weaken `certify` or `ensures` to get green.
 - Profiles: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact")`, `certify("realtime-audio")`, `certify("rollback-deterministic")`, `certify("trap-atomic")`, `certify("finite")`.
 - Contracts mode: `--contracts=boundary` is the default (checks `requires` once at exported entry and elides proved checks across exports and internal/stdlib callees; pass `--contracts=erase` to disable entry checks and keep defensive checks).
-- Counted loops: `for (let i: i32 = 0; i < n; i++)` (do NOT add `decreases(...)` to counted `for` loops).
+- Counted loops: `for (let i: i32 = 0; i < n; i++)` and affine limits `for (let i: i32 = 0; i < end - start; i++)` (do NOT add `decreases(...)` to counted `for` loops).
 - Verified `while`: `while (lo < hi) { invariant(0 <= lo && lo <= hi && hi <= n); decreases(hi - lo); const mid: i32 = lo + ((hi - lo) >> 1); ... }`.
 - Overflow-safe multi-byte guard: `if (off < 0 || buf.length < W || off > buf.length - W) return -1;`.
-- Struct-return fields (`slotAlloc`): guard `if (!res.ok || res.index < 0 || res.index >= arr.length) return -1;`.
+- Conditioned struct returns (`slotAlloc`, `poolPushBytes`, `parseU32Dec`, `jsonScan*`): `if (res.ok) vals[res.index] = v;` and `if (tok.kind === JsonTokenKind.String)` discharge bounds automatically.
 - Positivity refinement: prefer `if (total <= 0) return 0;` over `if (total === 0)` so DBM refines `total > 0`.
 
 ```sh

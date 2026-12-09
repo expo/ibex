@@ -70,6 +70,7 @@ mod emit_kt_pod;
 pub mod emit_rs;
 mod emit_rs_types;
 pub mod emit_seam;
+pub mod emit_seam_c;
 mod emit_seam_v3;
 pub mod emit_swift;
 mod emit_view_bundle;
@@ -91,6 +92,7 @@ mod spec_guard_mut;
 mod stack_promote;
 mod std_embed;
 pub mod trap;
+pub mod ts_strip;
 pub mod types;
 pub mod verify_dbm;
 pub mod verify_farkas;
@@ -98,6 +100,7 @@ mod verify_farkas_buf;
 mod verify_forall;
 mod verify_ranged;
 pub mod verify_summary;
+mod verify_summary_cond;
 pub mod verify_t1;
 mod verify_t1_expr;
 pub mod verify_t15;
@@ -124,6 +127,7 @@ pub use emit_js::{JsEmitOptions, emit_js};
 pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
 pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
+pub use emit_seam_c::{classify_seam_exports, emit_seam_c_bridge, seam_c_leaf_accessor_symbol};
 pub use emit_swift::{emit_modulemap, emit_swift};
 pub use emit_wasm::{
     WasmBuildOutput, WasmEmitOptions, WasmToolchain, WasmTranscendentals, compile_wasm_module,
@@ -151,6 +155,9 @@ pub use trap::{
     to_pascal_case,
 };
 pub use prelude_js::IBEX_TS_PRELUDE_JS;
+pub use ts_strip::{
+    emit_source_dts, prelude_module_dts, strip_ts_types_to_esm, write_ibex_packages,
+};
 pub use types::IBEX_TS_PRELUDE_DTS;
 pub use verify_farkas::{FarkasCert, LinIneq, verify_farkas_cert};
 pub use verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, VerifyT1Summary};
@@ -377,3 +384,5 @@ mod v018_redteam_tests;
 mod agent_dx_tests;
 #[cfg(test)]
 mod v019_track1_tests;
+#[cfg(test)]
+mod v020_ergonomics_tests;

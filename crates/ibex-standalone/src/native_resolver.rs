@@ -12,9 +12,29 @@ use ibex_compile::{
     ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
 use oxc_resolver::{ModuleType, ResolveOptions, Resolver};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// How imported `.ibx.ts` certified kernel modules are lowered inside `ibex-standalone` (`LLP 0020.027`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IbxLinkMode {
+    /// Emit verified ESM JS (`ibex_ts::emit_js`, zero Clang — `ibex run` & default `ibex build`).
+    Js,
+    /// Emit SEAM ABI v3 JS wrapper + certified native C11 leaf (`ibex build --aot`, `package_id == "app"` only).
+    AotSeam,
+}
+
+/// One compiled native C11 `.ibx.ts` leaf linked into an `ibex build --aot` binary (`LLP 0020.027 §2.2`).
+#[derive(Clone, Debug)]
+pub struct CompiledIbxLeaf {
+    pub stem: String,
+    pub prefix: String,
+    pub accessor_symbol: String,
+    pub c_source: String,
+    pub native_exports: Vec<String>,
+    pub js_only_exports: Vec<String>,
+}
 
 /// Output of [`compile_entry_native`].
 pub struct NativeCompileOutcome {
@@ -23,6 +43,7 @@ pub struct NativeCompileOutcome {
     pub required_profile: StubProfile,
     pub total_source_bytes: usize,
     pub module_count: usize,
+    pub ibx_leaves: Vec<CompiledIbxLeaf>,
 }
 
 /// Reason why native compilation declined to handle an entry (allowing `Auto` to fall back to `bun`).
@@ -96,11 +117,15 @@ impl From<String> for NativeCompileError {
 struct StandaloneResolver {
     entry_canon: PathBuf,
     inline_entry: Option<(String, String)>,
+    ibx_mode: IbxLinkMode,
     esm_resolver: Resolver,
     cjs_resolver: Resolver,
     used_node: BTreeSet<String>,
     unsupported_node: Vec<String>,
     unresolved_reason: Option<String>,
+    ibx_error: Option<NativeCompileError>,
+    ibx_cache: HashMap<PathBuf, String>,
+    ibx_leaves: Vec<CompiledIbxLeaf>,
     needs_net: bool,
     needs_crypto: bool,
     needs_sqlite: bool,
@@ -109,22 +134,106 @@ struct StandaloneResolver {
 }
 
 impl StandaloneResolver {
-    fn new(entry_canon: PathBuf) -> Self {
+    fn new(entry_canon: PathBuf, ibx_mode: IbxLinkMode) -> Self {
         let (esm_resolver, cjs_resolver) = build_resolvers();
         Self {
             entry_canon,
             inline_entry: None,
+            ibx_mode,
             esm_resolver,
             cjs_resolver,
             used_node: BTreeSet::new(),
             unsupported_node: Vec::new(),
             unresolved_reason: None,
+            ibx_error: None,
+            ibx_cache: HashMap::new(),
+            ibx_leaves: Vec::new(),
             needs_net: false,
             needs_crypto: false,
             needs_sqlite: false,
             total_source_bytes: 0,
             local_modules: 0,
         }
+    }
+
+    fn compile_ibx_module(&mut self, resolved_path: &Path, package_id: &str) -> Result<String, ResolveError> {
+        if let Some(cached) = self.ibx_cache.get(resolved_path) {
+            return Ok(cached.clone());
+        }
+        let cm = match ibex_ts::check_and_certify_path(resolved_path, false) {
+            Ok(cm) => cm,
+            Err(diags) => {
+                let err = ibx_diags_to_native_error(&diags);
+                let msg = err.message.clone();
+                self.ibx_error = Some(err);
+                return Err(ResolveError::new(msg));
+            }
+        };
+        if let Err(msg) = ibex_ts::check_embeddable_module(&cm.module, &cm.report) {
+            let full = format!("ibex: {}: {msg}", resolved_path.display());
+            self.ibx_error = Some(NativeCompileError::from(full.clone()));
+            return Err(ResolveError::new(full));
+        }
+
+        // Security fence (LLP 0020.027 §2.2): only nativize `package_id == "app"` leaves under `--aot`.
+        let js_src = if self.ibx_mode == IbxLinkMode::AotSeam && package_id == "app" {
+            let leaf_idx = self.ibx_leaves.len();
+            let raw_base = resolved_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".ibx.ts"))
+                .unwrap_or("kernel");
+            let clean_base = ibex_ts::sanitize_c_stem(raw_base);
+            let stem = format!("ibx_leaf_{leaf_idx}_{clean_base}");
+            let prefix = format!("ibx_leaf_{leaf_idx}_");
+            let source_bytes = cm.source.as_bytes();
+            let content_hash =
+                ibex_ts::module_content_hash_v2(&cm.module, &stem, &prefix, source_bytes);
+            let source_sha256 = ibex_ts::sha256_hex(source_bytes);
+            let is_t0 = ibex_ts::module_all_exports_bounded_t0(&cm.module, &cm.report);
+            let seam_opts = ibex_ts::SeamEmitOptions {
+                stem: &stem,
+                prefix: &prefix,
+                link_lib: None,
+                source_sha256: &source_sha256,
+                content_hash,
+                is_t0,
+            };
+            let mut c_source = ibex_ts::emit_c(
+                &cm.module,
+                &ibex_ts::CEmitOptions {
+                    emit_main: false,
+                    symbol_prefix: prefix.clone(),
+                    contracts: ibex_ts::ContractMode::Boundary,
+                    ..ibex_ts::CEmitOptions::default()
+                },
+            );
+            c_source.push_str(&ibex_ts::emit_seam_c_bridge(&cm.module, &seam_opts));
+            let (native_exports, js_only_exports) = ibex_ts::classify_seam_exports(&cm.module);
+            let accessor_symbol = ibex_ts::seam_c_leaf_accessor_symbol(&prefix);
+            let wrapper_js = ibex_ts::emit_seam_js_with_meta(&cm.module, &stem, content_hash, true);
+            self.ibx_leaves.push(CompiledIbxLeaf {
+                stem,
+                prefix,
+                accessor_symbol,
+                c_source,
+                native_exports,
+                js_only_exports,
+            });
+            wrapper_js
+        } else {
+            ibex_ts::emit_js(
+                &cm.module,
+                &ibex_ts::JsEmitOptions {
+                    esm_exports: true,
+                    emit_runner: false,
+                    contracts: ibex_ts::ContractMode::Boundary,
+                    ..ibex_ts::JsEmitOptions::default()
+                },
+            )
+        };
+        self.ibx_cache.insert(resolved_path.to_path_buf(), js_src.clone());
+        Ok(js_src)
     }
 
     fn required_profile(&self) -> StubProfile {
@@ -277,6 +386,15 @@ impl ModuleResolver for StandaloneResolver {
 
         // 1. Entry module
         if req.importer_id.is_none() {
+            if self.inline_entry.is_none() && is_ibx_ts_path(&self.entry_canon) {
+                let msg = format!(
+                    "ibex: cannot execute `{}` directly (`.ibx.ts` kernels are pure ESM libraries with no top-level side effects); import it from a `.ts` entrypoint or run `ibex3c --ibx --test {}`",
+                    self.entry_canon.display(),
+                    self.entry_canon.display()
+                );
+                self.ibx_error = Some(NativeCompileError::from(msg.clone()));
+                return Err(ResolveError::new(msg));
+            }
             if let Some((id, src)) = self
                 .inline_entry
                 .as_ref()
@@ -378,15 +496,31 @@ impl ModuleResolver for StandaloneResolver {
 
         let resolved_path = fs::canonicalize(resolution.path())
             .unwrap_or_else(|_| resolution.path().to_path_buf());
+        let package_id = resolution
+            .package_json()
+            .and_then(|pj| pj.name().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "app".to_string());
+
+        // Certified `.ibx.ts` kernel import (`LLP 0020.027 §2.2`): certify + check embeddable in-process.
+        if is_ibx_ts_path(&resolved_path) {
+            let js_src = self.compile_ibx_module(&resolved_path, &package_id)?;
+            self.total_source_bytes += js_src.len();
+            self.local_modules += 1;
+            return Ok(ResolvedModule {
+                id: resolved_path.to_string_lossy().into_owned(),
+                source: js_src,
+                format: ModuleFormat::Esm,
+                package_id,
+                side_effects: false,
+                inject_globals: Vec::new(),
+            });
+        }
+
         let raw = fs::read_to_string(&resolved_path).map_err(|e| {
             ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
         })?;
         let format =
             classify_module_format(&resolved_path, resolution.module_type(), req.import_kind, &raw);
-        let package_id = resolution
-            .package_json()
-            .and_then(|pj| pj.name().map(ToOwned::to_owned))
-            .unwrap_or_else(|| "app".to_string());
         let side_effects = resolution
             .package_json()
             .and_then(|pj| pj.side_effects())
@@ -430,10 +564,21 @@ pub fn compile_entry_native_detailed(
     entry: &Path,
     return_module_namespace: bool,
 ) -> Result<NativeCompileResult, NativeCompileError> {
+    compile_entry_native_with_mode(entry, return_module_namespace, IbxLinkMode::Js)
+}
+
+/// Same as [`compile_entry_native_detailed`], selecting how `.ibx.ts` kernel imports are lowered
+/// (`IbxLinkMode::Js` for `ibex run` / default `ibex build`; `IbxLinkMode::AotSeam` for `--aot`).
+/// @ref LLP 0020.027#22-resolver-pipeline-native_resolverrs — native `.ibx.ts` resolution
+pub fn compile_entry_native_with_mode(
+    entry: &Path,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+) -> Result<NativeCompileResult, NativeCompileError> {
     let entry_canon = fs::canonicalize(entry)
         .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
     let entry_id = entry_canon.to_string_lossy().into_owned();
-    let mut resolver = StandaloneResolver::new(entry_canon);
+    let mut resolver = StandaloneResolver::new(entry_canon, ibx_mode);
     let opts = CompileOptions {
         filename: entry_id.clone(),
         return_module_namespace,
@@ -442,6 +587,9 @@ pub fn compile_entry_native_detailed(
 
     match compile_with_resolver(&entry_id, &mut resolver, &opts) {
         Ok(ibc_bytes) => {
+            if let Some(err) = resolver.ibx_error {
+                return Err(err);
+            }
             if !resolver.unsupported_node.is_empty() {
                 return Err(NativeCompileError::from(format_unsupported(
                     &resolver.unsupported_node,
@@ -454,9 +602,13 @@ pub fn compile_entry_native_detailed(
                 required_profile,
                 total_source_bytes: resolver.total_source_bytes,
                 module_count: resolver.local_modules,
+                ibx_leaves: resolver.ibx_leaves,
             }))
         }
         Err(e) => {
+            if let Some(err) = resolver.ibx_error {
+                return Err(err);
+            }
             if !resolver.unsupported_node.is_empty() {
                 return Err(NativeCompileError::from(format_unsupported(
                     &resolver.unsupported_node,
@@ -480,6 +632,33 @@ pub fn compile_entry_native_detailed(
     }
 }
 
+fn is_ibx_ts_path(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.ends_with(".ibx.ts"))
+}
+
+fn ibx_diags_to_native_error(diags: &[ibex_ts::Diagnostic]) -> NativeCompileError {
+    let message = ibex_ts::format_diagnostics_human(diags);
+    let diagnostics = diags
+        .iter()
+        .map(|d| CompileDiagnostic {
+            file: d.file.clone(),
+            line: d.line,
+            col: d.col,
+            end_line: None,
+            end_col: None,
+            code: d.code.to_string(),
+            message: format!("{} ({})", d.message, d.why),
+            source_line: None,
+        })
+        .collect();
+    NativeCompileError {
+        message,
+        diagnostics,
+    }
+}
+
 /// Compile inline TypeScript/JS source (for `ibex run -`, `-e <code>`, and `-p <expr>`).
 ///
 /// When `is_script == false`, resolves `node:*` built-ins and relative imports against the current
@@ -492,7 +671,7 @@ pub fn compile_inline_source(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
     if is_script {
-        let mut resolver = StandaloneResolver::new(anchor);
+        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js);
         resolver.scan_source_features(source);
         let opts = CompileOptions {
             is_typescript: true,
@@ -510,10 +689,11 @@ pub fn compile_inline_source(
             required_profile: resolver.required_profile(),
             total_source_bytes: source.len(),
             module_count: 1,
+            ibx_leaves: Vec::new(),
         });
     }
 
-    let mut resolver = StandaloneResolver::new(anchor);
+    let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js);
     resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
     let opts = CompileOptions {
         is_typescript: true,
@@ -523,6 +703,9 @@ pub fn compile_inline_source(
     };
     match compile_with_resolver(virtual_name, &mut resolver, &opts) {
         Ok(ibc_bytes) => {
+            if let Some(err) = resolver.ibx_error {
+                return Err(err);
+            }
             if !resolver.unsupported_node.is_empty() {
                 return Err(NativeCompileError::from(format_unsupported(
                     &resolver.unsupported_node,
@@ -535,9 +718,13 @@ pub fn compile_inline_source(
                 required_profile,
                 total_source_bytes: resolver.total_source_bytes,
                 module_count: resolver.local_modules,
+                ibx_leaves: resolver.ibx_leaves,
             })
         }
         Err(e) => {
+            if let Some(err) = resolver.ibx_error {
+                return Err(err);
+            }
             if !resolver.unsupported_node.is_empty() {
                 return Err(NativeCompileError::from(format_unsupported(
                     &resolver.unsupported_node,

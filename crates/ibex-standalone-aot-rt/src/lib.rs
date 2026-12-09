@@ -4,11 +4,14 @@
 //! Anchors `ibex_standalone_aot_main` and all `ibex_slow_*` / `ibex_aot_dispatch_interpreted`
 //! symbols so LTO preserves every C-ABI entry point required by generated AOT C11 modules.
 
+use core::ffi::c_void;
+use ibex_seam::c_leaf::IbxSeamCLeafDesc;
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host, proc_ops::restore_tty_on_exit,
 };
 use ibex_standalone::trailer::{FLAG_NO_LOCKDOWN, FLAG_WEB_FETCH};
 use ibex_vm::abi::IbexAotFn;
+use ibex_vm::object::put_own_prop_unchecked;
 use ibex_vm::{Vm, VmConfig, VmError, slow};
 use std::env;
 
@@ -80,9 +83,10 @@ fn report_error(vm: &Vm, err: &VmError) {
     }
 }
 
-/// Standalone CLI C-ABI entry point invoked by `ibex-build --aot` generated `main()`.
+/// Standalone CLI C-ABI entry point invoked by `ibex build --aot` generated `main()` (`LLP 0020.027 §3.3`).
+/// @ref LLP 0020.027#33-aot-runtime--multi-tu-certified-clang-link-ibex-standalone-aot-rt--ibex-aot — C-ABI leaf install
 #[unsafe(no_mangle)]
-#[allow(clippy::missing_safety_doc)]
+#[allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 pub unsafe extern "C" fn ibex_standalone_aot_main(
     ibc_ptr: *const u8,
     ibc_len: usize,
@@ -91,6 +95,8 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
     flags: u32,
+    leaves_ptr: *const *const c_void,
+    num_leaves: usize,
 ) -> i32 {
     if ibc_ptr.is_null() || ibc_len == 0 {
         eprintln!("ibex-aot-cli: empty embedded .ibc module");
@@ -135,6 +141,26 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
             return 1;
         }
     };
+
+    if env::var("IBEX_SEAM_STRICT").ok().as_deref() == Some("1") {
+        let a_strict = vm.roots.atoms.intern("__ibex_seam_strict");
+        let g = vm.roots.intrinsics.global_obj;
+        let _ = put_own_prop_unchecked(&mut vm, g, a_strict, ibex_value::Value::from_bool(true));
+    }
+
+    if !leaves_ptr.is_null() && num_leaves > 0 {
+        let raw_leaves = unsafe { core::slice::from_raw_parts(leaves_ptr, num_leaves) };
+        let typed_leaves: Vec<*const IbxSeamCLeafDesc> = raw_leaves
+            .iter()
+            .map(|&p| p as *const IbxSeamCLeafDesc)
+            .collect();
+        if let Err(v) = unsafe { ibex_seam::c_leaf::install_c_leaves(&mut vm, &typed_leaves) } {
+            let rep = vm.inspect_thrown(v);
+            eprintln!("ibex-aot-cli: failed to install SEAM leaves: {}", rep.format_with_stack());
+            restore_tty_on_exit();
+            return 1;
+        }
+    }
 
     match vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns) {
         Ok(v) => {

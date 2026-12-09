@@ -39,6 +39,10 @@ pub struct FnSummary {
     pub ret_field_rel_params: BTreeMap<usize, Vec<(usize, i128, i128)>>,
     /// Per-field proved relational return bounds against buffer parameter lengths (`field_idx -> [(param_idx, lo_off, hi_off)]`).
     pub ret_field_rel_lens: BTreeMap<usize, Vec<(usize, i128, i128)>>,
+    /// Unconditional field-to-field DBM diffs `(fi_a, fi_b, lo_off, hi_off)` (`LLP 0020.028 §2.1`).
+    pub ret_field_rel_fields: Vec<(usize, usize, i128, i128)>,
+    /// Scalar-guard-conditioned struct-return summaries `(guard_field, const_val) -> CondFieldSummary` (`LLP 0020.028 §2.2`).
+    pub ret_field_cond_summaries: BTreeMap<(usize, i128), crate::verify_summary_cond::CondFieldSummary>,
     /// Inferred range-precise write footprint summaries (e.g. `writes(out, 0..n)`).
     pub written_ranges: Vec<String>,
     /// Number of call sites observed for this callee.
@@ -607,6 +611,8 @@ pub(crate) fn extract_fn_summary(
         ret_field_bounds: BTreeMap::new(),
         ret_field_rel_params: BTreeMap::new(),
         ret_field_rel_lens: BTreeMap::new(),
+        ret_field_rel_fields: Vec::new(),
+        ret_field_cond_summaries: BTreeMap::new(),
         written_ranges,
         call_count: 0,
         all_callers_proved_requires: true,
@@ -670,6 +676,18 @@ pub(crate) fn extract_fn_summary(
                     sum.ret_field_rel_lens.insert(fi, f_rel_lens);
                 }
             }
+            sum.ret_field_rel_fields =
+                crate::verify_summary_cond::extract_struct_field_rel_fields(exits, vmap);
+            sum.ret_field_cond_summaries =
+                crate::verify_summary_cond::extract_cond_struct_summaries(
+                    func,
+                    exits,
+                    vmap,
+                    &sum.ret_field_bounds,
+                    &sum.ret_field_rel_params,
+                    &sum.ret_field_rel_lens,
+                    &assigned,
+                );
         }
         return sum;
     }
@@ -741,7 +759,7 @@ pub(crate) fn extract_fn_summary(
 }
 
 /// Join `lo_off <= (var_a - target_var) <= hi_off` across all non-bottom return paths.
-fn join_var_minus_var(
+pub(crate) fn join_var_minus_var(
     exits: &[ExitReturnState],
     var_a: usize,
     target_var: usize,

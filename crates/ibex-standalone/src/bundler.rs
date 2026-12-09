@@ -3,7 +3,8 @@
 
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::native_resolver::{
-    NativeCompileError, NativeCompileResult, compile_entry_native_detailed,
+    CompiledIbxLeaf, IbxLinkMode, NativeCompileError, NativeCompileResult,
+    compile_entry_native_with_mode,
 };
 use ibex_compile::{CompileDiagnostic, CompileOptions, compile_source};
 use std::collections::BTreeSet;
@@ -26,6 +27,7 @@ pub struct CompiledEntry {
     pub module_count: usize,
     pub bundle_ms: f64,
     pub compile_ms: f64,
+    pub ibx_leaves: Vec<CompiledIbxLeaf>,
 }
 
 /// Structured error returned by [`compile_entry_detailed`], preserving compiler diagnostics.
@@ -74,9 +76,27 @@ pub fn compile_entry_detailed(
     mode: BundlerMode,
     return_module_namespace: bool,
 ) -> Result<CompiledEntry, BundleError> {
+    compile_entry_detailed_with_mode(
+        entry,
+        minify,
+        mode,
+        return_module_namespace,
+        IbxLinkMode::Js,
+    )
+}
+
+/// Same as [`compile_entry_detailed`], explicitly configuring how `.ibx.ts` kernel imports are lowered.
+/// @ref LLP 0020.027#21-feature-gating--bundler-safety — fail-closed Bun `.ibx.ts` rejection
+pub fn compile_entry_detailed_with_mode(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    return_module_namespace: bool,
+    ibx_mode: IbxLinkMode,
+) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
-        match compile_entry_native_detailed(entry, return_module_namespace)? {
+        match compile_entry_native_with_mode(entry, return_module_namespace, ibx_mode)? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 return Ok(CompiledEntry {
@@ -88,6 +108,7 @@ pub fn compile_entry_detailed(
                     module_count: out.module_count,
                     bundle_ms: 0.0,
                     compile_ms: elapsed,
+                    ibx_leaves: out.ibx_leaves,
                 });
             }
             NativeCompileResult::NeedsBun(reason) => {
@@ -127,6 +148,7 @@ pub fn compile_entry_detailed(
         module_count: 1,
         bundle_ms,
         compile_ms,
+        ibx_leaves: Vec::new(),
     })
 }
 
@@ -586,6 +608,11 @@ const res = await Bun.build({{
       name: "ibex-node-bridge",
       setup(build) {{
         build.onLoad({{ filter: /\.(m?[jt]s|cjs|tsx|jsx)$/, namespace: "file" }}, (args) => {{
+          if (args.path.endsWith(".ibx.ts")) {{
+            throw new Error(
+              `ibex: cannot bundle certified kernel '${{args.path}}' with \`--bundler bun\`; use \`--bundler native\` or \`--bundler auto\` with acyclic imports`
+            );
+          }}
           let src = readFileSync(args.path, "utf8");
           let changed = false;
           if (src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {{

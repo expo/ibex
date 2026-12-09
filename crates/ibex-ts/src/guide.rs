@@ -294,14 +294,18 @@ pub(crate) fn find_std_symbol_module(symbol: &str) -> Option<&'static str> {
     None
 }
 
-const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.18) Quick Authoring Guide (`ibex3c --ibx --guide`)
+const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.20) Quick Authoring Guide (`ibex3c --ibx --guide`)
 
 ## 1. Workflow & Topics
+- Bootstrap `@ibex/{prelude,std}` for `tsc` & Stock Node: `ibex3c --ibx --init [dir]` (package-manager-safe `.ibex/packages/` when `package.json` exists)
+- Verify + 3-arm differential test (`native` + forced-checked `ibex-vm` + Stock Node): `ibex3c --ibx --test --fast kernel.ibx.ts`
+- Zero-glue 1-language app integration: `import { fn } from "./kernel.ibx.ts"` directly in `app.ts` and build with `ibex build --aot app.ts -o app` (`IBEX_SEAM_STRICT=1` enforces 0 native declines)
 - Query stdlib signatures + `requires`/`ensures`: `ibex3c --ibx --guide std` or `--guide std/<mod>`
 - Compact prelude summary (prefer over 425-line `--ibx-prelude`): `ibex3c --ibx --guide prelude`
 - Deeper recipes: `--guide idioms` | Error table: `--guide errors` | Machine JSON: add `--json`
 - Auto-fix mechanical errors: `ibex3c --ibx --fix kernel.ibx.ts`
 - Verify + repair packets: `ibex3c --ibx --verify --explain kernel.ibx.ts` (and `--facts-at <line>`)
+- Transitive `build.rs` deps: `ibex3c --ibx kernel.ibx.ts --emit-rs out.rs --depfile out.d` (outer `#[allow]` for clean `include!`)
 
 ## 2. Imports & Scalar Arithmetic (Exact vs Wrapping)
 - Use `verbatimModuleSyntax`: mark pure types with `type`:
@@ -315,12 +319,13 @@ const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.18) Quick Authoring Guide (`ibex3c
   | Wrapping `i64`/`u64` | `i64AddWrap`/`SubWrap`/`MulWrap`, `u64AddWrap`/`SubWrap`/`MulWrap` |
   | Integer div/mod | `idiv(a, b)`, `imod(a, b)`, `udiv(a, b)`, `umod(a, b)`, `idiv53`/`imod53` |
   | Checked vs wrap cast | `i32(x)`/`u32(x)` (traps out of range) vs `(x) | 0` / `(x) >>> 0` / `i32Wrap` / `u32Wrap` |
+  | Sign-bit-clear `u32` mask | `const b: u32 = (x >>> 24) & 0xff;` and `y &= 0xff;` (constant `0..=0x7fffffff`, zero cast!) |
   | `Math.abs` on `i32` | Traps on `INT32_MIN` under `no-trap`; use `(x < 0 ? ((0 - x) | 0) : x)` or `Math.abs(f64(x))` |
   | Float widening | `f64(x)` (no implicit `i32`/`u32`/`f64` mixing; `===`/`!==` only) |
 
 ## 3. Buffers, Views & Zero-GC Layouts
 - Exported functions MUST be transitively `no-alloc`: take caller-owned `In<T>`, `Out<T>`, `InOut<T>`.
-- Small local scratch: `FixedArray<T, N>` (immutable by value, <= 4 KB; `fixedArrayWith(a, i, v)`) or outermost non-escaping constant-size `const tmp = new Uint8Array(N)` (<= 8 KB, <= 1024 elems).
+- Small local scratch: `FixedArray<T, N>` (immutable by value, <= 4 KB; `fixedArrayWith(a, i, v)`) or non-escaping constant-size `const tmp = new Uint8Array(N)` (<= 8 KB, <= 1024 elems; promoted at top-level AND inside non-loop `if`/`else`/`switch` branches, hoisted to function scope with declaration-site zeroing).
 - POD structs/unions: `type Row = Value<{ readonly a: i32; readonly b: f64 }>;` (fields strictly `readonly`; update via `{ ...r, a: next }`).
 - **Mutable AoS (`StructView<Row>`):** keep export param `In`/`InOut`/`Out<Uint8Array>`, declare `const LAYOUT = [["x", "f32"], ["y", "f32"]] as const`, use `f64` for `"f32"` in the TS `Value<{ readonly x: f64; ... }>` row type, require `requires(imod(buf.length, STRIDE) === 0)`, open `const v = openStructView<Row>(buf, LAYOUT)` (or `openPackedStructView`), access `v[i].x = ...` / `v.get(i)` / `v.length`.
 - **Sealed ROM tables (`comptime*Table` / `i32Table` / `u8Table`):** declare non-exported `const T = comptimeI32Table(N, (out) => { ... });` (NEVER `export const` -> `IBX1154`). Sealed tables auto-supply concrete `[min, max]` ranges & discharge `@ibex/std/dfa` `forall` contracts!
@@ -341,10 +346,10 @@ const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.18) Quick Authoring Guide (`ibex3c
 - Place `certify(...)` first, then `requires(...)` / `maxOut(...)`, then `ensures(...)`.
 - Default contracts mode is `--contracts=boundary` (checks `requires` once at exported entry and unlocks Tier-1 bounds/overflow elision across exports and internal/stdlib callees; pass `--contracts=erase` to disable entry checks and keep conservative defensive checks).
 - Profiles: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact")`, `certify("realtime-audio")`, `certify("rollback-deterministic")`, `certify("trap-atomic")`, `certify("finite")`.
-- Canonical counted loop: `for (let i: i32 = 0; i < n; i++)` (auto-eliminates bounds when `0 <= n <= buf.length`).
+- Canonical counted loop: `for (let i: i32 = 0; i < n; i++)` and affine limits like `for (let i: i32 = 0; i < end - start; i++)` (auto-eliminates `src[start + i]` bounds via Farkas when `0 <= start <= end <= src.length`).
 - Verified `while` loop (binary search):
   `while (lo < hi) { invariant(0 <= lo && lo <= hi && hi <= n); decreases(hi - lo); const mid: i32 = lo + ((hi - lo) >> 1); ... }`
-- Struct-return fields (e.g. `slotAlloc`): DBM does not correlate boolean `res.ok` with `res.index`; guard `if (!res.ok || res.index < 0 || res.index >= arr.length) return -1;`.
+- Conditioned struct-return fields (`slotAlloc`, `poolPushBytes`, `parseU32Dec`, `jsonScan*`): Tier 1 correlates `boolean` and small-tag `i32` fields via conditioned summaries — `if (a.ok) vals[a.index] = v;` (or `if (!a.ok) return -1;`) and `if (tok.kind === JsonTokenKind.String)` discharge bounds automatically!
 - Non-negativity refinement: prefer `if (total <= 0) return 0;` over `if (total === 0)` so DBM refines `total > 0` cleanly.
 - Capacity guards: `if (out.length < 32 + 6 * s.length) return -1;` (inline or `const cap = 32 + 6 * s.length; if (out.length < cap)`).
 

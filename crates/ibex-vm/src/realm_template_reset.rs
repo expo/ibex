@@ -504,7 +504,9 @@ impl Vm {
                 bound_fn_fast: _bound_fn_fast_invalidated,
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
+                host_seam_registry,
             } = self;
+            *host_seam_registry = None;
 
             let crate::vm::VmRoots {
                 reg_stack: _reg_stack_reused,

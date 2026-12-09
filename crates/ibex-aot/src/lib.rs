@@ -1046,6 +1046,22 @@ pub fn link_c_with_runtime(
     rt_lib: &Path,
     opts: &CompileAotOptions,
 ) -> Result<(), String> {
+    link_c_with_runtime_and_ibx_leaves(c_src, &[], hash, output, rt_lib, opts)
+}
+
+/// Same as [`link_c_with_runtime`], additionally compiling each `.ibx.ts` leaf C11 source as its
+/// own strict ISO C11 object file (`-std=c11 -O3 -ffp-contract=off -fno-fast-math -fno-math-errno`)
+/// and linking all leaf `.o` files into `output` atomically (`LLP 0020.027 §3.3`).
+///
+/// @ref LLP 0020.027#33-aot-runtime--multi-tu-certified-clang-link-ibex-standalone-aot-rt--ibex-aot — certified multi-TU leaf link
+pub fn link_c_with_runtime_and_ibx_leaves(
+    c_src: &str,
+    ibx_leaves: &[(&str, &str)],
+    hash: u64,
+    output: &Path,
+    rt_lib: &Path,
+    opts: &CompileAotOptions,
+) -> Result<(), String> {
     let (tmp_out, mut tmp_guard) = create_unique_sibling_temp(output)?;
     let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
         std::fs::write(p, c_src)
@@ -1055,13 +1071,70 @@ pub fn link_c_with_runtime(
         create_unique_temp_c(hash, c_src)?
     };
 
+    let cc = opts.cc.as_deref().unwrap_or("clang");
+    let mut leaf_guards: Vec<TempFileGuard> = Vec::with_capacity(ibx_leaves.len() * 2);
+    let mut leaf_objs: Vec<PathBuf> = Vec::with_capacity(ibx_leaves.len());
+    for (idx, (stem, leaf_c)) in ibx_leaves.iter().enumerate() {
+        let leaf_hash = hash.wrapping_mul(0x1000_0000_01b3).wrapping_add(idx as u64 + 1);
+        let (lc_path, lc_guard) = create_unique_temp_c(leaf_hash, leaf_c)?;
+        let obj_path = lc_path.with_extension("o");
+        let obj_guard = TempFileGuard(Some(obj_path.clone()));
+        let mut lcmd = Command::new(cc);
+        lcmd.arg("-std=c11")
+            .arg(if opts.ubsan {
+                "-O0"
+            } else if opts.optimize_size {
+                "-Os"
+            } else {
+                "-O3"
+            })
+            .arg("-ffp-contract=off")
+            .arg("-fno-fast-math")
+            .arg("-fno-math-errno")
+            .arg("-fno-unwind-tables")
+            .arg("-fno-asynchronous-unwind-tables")
+            .arg("-ffunction-sections")
+            .arg("-fdata-sections")
+            .arg("-w");
+        if opts.ubsan {
+            lcmd.arg("-fsanitize=undefined")
+                .arg("-fno-sanitize-recover=undefined");
+        }
+        if let Some(ref cpu) = opts.target_cpu {
+            #[cfg(target_arch = "aarch64")]
+            lcmd.arg(format!("-mcpu={cpu}"));
+            #[cfg(not(target_arch = "aarch64"))]
+            lcmd.arg(format!("-march={cpu}"));
+        }
+        lcmd.arg("-c")
+            .arg(cc_safe_path(&lc_path))
+            .arg("-o")
+            .arg(cc_safe_path(&obj_path));
+        let lout = lcmd
+            .output()
+            .map_err(|e| format!("failed to invoke `{cc}` for `.ibx.ts` leaf `{stem}`: {e}"))?;
+        if !lout.status.success() {
+            let stderr = String::from_utf8_lossy(&lout.stderr);
+            return Err(format!(
+                "`{cc}` failed compiling `.ibx.ts` leaf `{stem}` ({}):\n{stderr}",
+                lout.status
+            ));
+        }
+        leaf_guards.push(lc_guard);
+        leaf_guards.push(obj_guard);
+        leaf_objs.push(obj_path);
+    }
+
     let safe_c = cc_safe_path(&c_path);
     let safe_rt = cc_safe_path(rt_lib);
     let safe_tmp = cc_safe_path(&tmp_out);
-    let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
     configure_cc_common(&mut cmd, opts);
-    cmd.arg(&safe_c).arg(&safe_rt).arg("-o").arg(&safe_tmp);
+    cmd.arg(&safe_c);
+    for obj in &leaf_objs {
+        cmd.arg(cc_safe_path(obj));
+    }
+    cmd.arg(&safe_rt).arg("-o").arg(&safe_tmp);
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");

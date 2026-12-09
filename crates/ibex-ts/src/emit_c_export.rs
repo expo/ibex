@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use crate::emit_c::{FnCEmitter, c_impl_nf_symbol, c_impl_symbol};
 use crate::emit_c_contracts::c_pod_struct_name;
 use crate::emit_c_rt::{c_scalar_ty, emit_flat_export_sig, emit_flat_fueled_export_sig};
+use crate::ir::{ExprKind, Stmt};
 use crate::types::*;
 
 impl<'a> FnCEmitter<'a> {
@@ -281,4 +282,57 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n\n");
     }
 
+}
+
+/// Pre-declare function-scope backing arrays for all `stack_promoted` `new TypedArray(N)` locals
+/// (including non-loop `if`/`else`/`switch` branch scratch buffers) so C11/Wasm storage lifetime
+/// matches `local_root_escapes` with zero use-after-scope UB (`LLP 0020.028 §3.2`).
+/// @ref LLP 0020.028#32-function-scope-hoisted-branch-local-new-typedarrayn-promotion-stack_promoters--emit_crs — function-scope scratch decls
+pub(crate) fn emit_hoisted_stack_scratch_decls(stmts: &[Stmt], out: &mut String) {
+    for s in stmts {
+        match s {
+            Stmt::Let { local, init, .. } => {
+                if let ExprKind::NewTypedArray {
+                    kind,
+                    len,
+                    stack_promoted: true,
+                } = &init.kind
+                {
+                    let n = match len.kind {
+                        ExprKind::LitI32(v) => v as u32,
+                        ExprKind::LitU32(v) => v,
+                        ExprKind::LitI53(v) => v as u32,
+                        _ => 1,
+                    };
+                    let celem = kind.c_elem();
+                    let _ = writeln!(out, "    {celem} _ibx_stk_l_{}[{n}];", local.0);
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                emit_hoisted_stack_scratch_decls(then_body, out);
+                emit_hoisted_stack_scratch_decls(else_body, out);
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    emit_hoisted_stack_scratch_decls(&a.body, out);
+                }
+                emit_hoisted_stack_scratch_decls(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, body) in arms {
+                    emit_hoisted_stack_scratch_decls(body, out);
+                }
+                emit_hoisted_stack_scratch_decls(default_body, out);
+            }
+            _ => {}
+        }
+    }
 }
