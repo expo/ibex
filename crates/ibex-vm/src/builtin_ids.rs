@@ -486,6 +486,7 @@ pub enum BuiltinId {
     AsyncFromSyncFulfill = 573,
     CopyDataProperties = 574,
     IterRest = 575,
+    ObjectProtoLegacyAccessorOp = 576,
 }
 
 impl BuiltinId {
@@ -951,6 +952,7 @@ impl BuiltinId {
             573 => Self::AsyncFromSyncFulfill,
             574 => Self::CopyDataProperties,
             575 => Self::IterRest,
+            576 => Self::ObjectProtoLegacyAccessorOp,
             _ => Self::Noop,
         }
     }

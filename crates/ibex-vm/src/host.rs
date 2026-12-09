@@ -1120,9 +1120,11 @@ impl Vm {
         }
         unsafe {
             let ab = self.heap.ptr_to_raw(ptr) as *mut ArrayBufferCell;
-            (*ab).header = CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0);
+            let keep_flags = (*ab).header.flags() & ibex_heap::FLAG_AB_RESIZABLE;
+            (*ab).header = CellHeader::new(CellKind::ArrayBuffer, keep_flags, 0, 0);
             (*ab).ext_id = 0;
             (*ab).ept_handle = 0;
+            (*ab).pad = 0;
         }
         let mut fast_detached = view_count == 0;
         if !fast_detached

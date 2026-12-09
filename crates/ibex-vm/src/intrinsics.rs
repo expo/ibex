@@ -114,6 +114,16 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.object_proto, "toLocaleString", BuiltinId::ObjectProtoToLocaleString)?;
     def_method(vm, vm.roots.intrinsics.object_proto, "toString", BuiltinId::ObjectProtoToString)?;
     def_method(vm, vm.roots.intrinsics.object_proto, "valueOf", BuiltinId::ObjectProtoValueOf)?;
+    for (n, op) in [
+        ("__defineGetter__", 0u32),
+        ("__defineSetter__", 1u32),
+        ("__lookupGetter__", 2u32),
+        ("__lookupSetter__", 3u32),
+    ] {
+        let f = alloc_native_fn(vm, BuiltinId::ObjectProtoLegacyAccessorOp as u32, n, op)?;
+        let op_proto = vm.roots.intrinsics.object_proto;
+        def_prop_attrs(vm, op_proto, n, Value::from_object(f), true, false, true)?;
+    }
     vm.roots.intrinsics.object_ctor = alloc_native_fn(vm, BuiltinId::ObjectCtor as u32, "Object", 0)?;
     let op = vm.roots.intrinsics.object_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.object_ctor, "prototype", Value::from_object(op), false, false, false)?;
@@ -199,10 +209,15 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         let a_gfp = vm.roots.atoms.intern_internal(crate::es2024_ops::GEN_FN_PROTO_KEY);
         let fp = vm.roots.intrinsics.function_proto;
         put_own_prop_unchecked(vm, fp, a_gfp, vm.root_at(r_gfp))?;
+        let gen_ctor_ptr = vm.root_at(r_gfc).as_ptr().unwrap();
         vm.pop_roots(r_gp);
+        let r_gc_keep = vm.push_root(Value::from_object(gen_ctor_ptr));
+        vm.roots.intrinsics.function_ctor =
+            alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "Function", 0)?;
+        let fctor = vm.roots.intrinsics.function_ctor;
+        let _ = crate::object::set_prototype_of(vm, vm.root_at(r_gc_keep).as_ptr().unwrap(), fctor);
+        vm.pop_roots(r_gc_keep);
     }
-    vm.roots.intrinsics.function_ctor =
-        alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "Function", 0)?;
     let fp = vm.roots.intrinsics.function_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.function_ctor, "prototype", Value::from_object(fp), false, false, false)?;
 

@@ -874,7 +874,15 @@ pub fn builtin_typed_array_with(
     }
     let rel = if rel_n.is_nan() { 0i64 } else { rel_n.trunc() as i64 };
     let actual = if rel >= 0 { rel } else { len as i64 + rel };
-    if actual < 0 || actual >= len as i64 {
+    let (detached, cur_len) = unsafe {
+        let sp = scope.get_ptr(h_this);
+        let ta = &*(scope.vm_ref().heap.ptr_to_raw(sp) as *const TypedArrayCell);
+        (
+            crate::typed_array::is_typed_array_detached(scope.vm_ref(), ta),
+            typed_array_effective_len(scope.vm_ref(), ta),
+        )
+    };
+    if detached || actual < 0 || actual >= cur_len as i64 {
         return Err(scope.vm().make_range_error("Invalid index"));
     }
     let out = alloc_typed_array(scope.vm(), kind, len)

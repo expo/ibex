@@ -431,6 +431,8 @@ impl<'a> Graph<'a> {
                 "then",
                 "TypeError",
                 "url",
+                "Symbol",
+                "toStringTag",
             ]
             .map(str::to_string),
         );

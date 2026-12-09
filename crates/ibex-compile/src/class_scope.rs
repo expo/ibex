@@ -863,6 +863,7 @@ pub(crate) fn inferred_binding_name<'a>(
         }
         match nodes.kind(parent_id) {
             AstKind::ParenthesizedExpression(_) => id = parent_id,
+            AstKind::ExportDefaultDeclaration(_) => return Some("default".into()),
             AstKind::AssignmentPattern(p) => {
                 return match &p.left {
                     BindingPattern::BindingIdentifier(b) => Some(b.name.to_string()),

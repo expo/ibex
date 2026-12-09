@@ -362,14 +362,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .position(|(p, _)| *p == resolved.id)
                     .unwrap_or(0);
                 let has_tla = self.visiting_tla[cycle_start..].iter().any(|&(_, t)| t);
-                let msg = if has_tla {
-                    "cyclic top-level await is not supported in static bundles"
-                } else {
-                    "cyclic static imports require a host module loader"
-                };
-                if self.static_cycle_err.is_none() {
+                if has_tla && self.static_cycle_err.is_none() {
                     self.static_cycle_err = Some(CompileError::new(format!(
-                        "{}:{line}:{col}: {msg}",
+                        "{}:{line}:{col}: cyclic top-level await is not supported in static bundles",
                         resolved.id
                     )));
                 }
@@ -885,6 +880,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 "url",
                 "default",
                 "exports",
+                "Symbol",
+                "toStringTag",
             ]
             .map(str::to_string),
         );

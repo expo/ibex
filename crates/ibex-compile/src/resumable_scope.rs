@@ -339,6 +339,7 @@ impl<'a> Analysis<'a> {
                                 | SynthId::HomeObject(_)
                                 | SynthId::ModulesArray
                                 | SynthId::ModuleDefault
+                                | SynthId::ModuleDefaultTdz
                                 | SynthId::ImportMeta
                         ))
                     .then_some(s)

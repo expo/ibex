@@ -1376,6 +1376,8 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     def_attrs_oom(vm, vm.root_at(r_agfp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(agfp_tag), false, false, true)?;
     let agf_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncGeneratorFunction", 0)?;
     let r_agfc = vm.push_root(Value::from_object(agf_ctor));
+    let fctor = vm.roots.intrinsics.function_ctor;
+    let _ = crate::object::set_prototype_of(vm, vm.root_at(r_agfc).as_ptr().unwrap(), fctor);
     def_attrs_oom(vm, vm.root_at(r_agfc).as_ptr().unwrap(), "prototype", vm.root_at(r_agfp), false, false, false)?;
     def_attrs_oom(vm, vm.root_at(r_agfp).as_ptr().unwrap(), "constructor", vm.root_at(r_agfc), false, false, true)?;
     let a_agfp = vm.roots.atoms.intern_internal(crate::es2024_ops::ASYNC_GEN_FN_PROTO_KEY);
@@ -1389,6 +1391,8 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     def_attrs_oom(vm, vm.root_at(r_afp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(afp_tag), false, false, true)?;
     let af_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncFunction", 0)?;
     let r_afc = vm.push_root(Value::from_object(af_ctor));
+    let fctor = vm.roots.intrinsics.function_ctor;
+    let _ = crate::object::set_prototype_of(vm, vm.root_at(r_afc).as_ptr().unwrap(), fctor);
     def_attrs_oom(vm, vm.root_at(r_afc).as_ptr().unwrap(), "prototype", vm.root_at(r_afp), false, false, false)?;
     def_attrs_oom(vm, vm.root_at(r_afp).as_ptr().unwrap(), "constructor", vm.root_at(r_afc), false, false, true)?;
     let a_afp = vm.roots.atoms.intern_internal(crate::es2024_ops::ASYNC_FN_PROTO_KEY);

@@ -21,7 +21,7 @@ pub fn builtin_typed_array_subarray(
     let (src_len, src_byte_offset, src_buf) = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
         if is_typed_array_detached(vm, ta) {
-            (0i64, 0usize, ta.buffer)
+            (0i64, ta.byte_offset as usize, ta.buffer)
         } else {
             (
                 typed_array_effective_len(vm, ta) as i64,
@@ -194,6 +194,11 @@ pub fn builtin_typed_array_set(
     }
     let dst_len = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(dst) as *const TypedArrayCell);
+        if is_typed_array_detached(vm, ta) {
+            return Err(vm.make_type_error(
+                "Cannot perform TypedArray.prototype.set on detached or out-of-bounds buffer",
+            ));
+        }
         typed_array_effective_len(vm, ta)
     };
     if source.is_object() {
@@ -460,14 +465,17 @@ pub fn builtin_typed_array_slice(
     let h_out = scope.root(out);
     if count > 0 {
         let src_ptr = scope.get_ptr(h_this);
-        let ta_check =
-            unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell) };
-        if is_typed_array_detached(scope.vm_ref(), ta_check) {
-            return Err(scope.vm().make_type_error(
-                "Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer",
-            ));
-        }
-        for i in 0..count {
+        let cur_len = unsafe {
+            let ta_check = &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell);
+            if is_typed_array_detached(scope.vm_ref(), ta_check) {
+                return Err(scope.vm().make_type_error(
+                    "Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer",
+                ));
+            }
+            typed_array_effective_len(scope.vm_ref(), ta_check)
+        };
+        let copy_count = count.min(cur_len.saturating_sub(begin as usize));
+        for i in 0..copy_count {
             let sp = scope.get_ptr(h_this);
             let v = typed_array_get_val(scope.vm(), sp, begin as usize + i)?;
             let dp = scope.get_ptr(h_out);

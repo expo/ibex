@@ -623,7 +623,6 @@ fn validate_snapshot_image(
                     if (flags & FLAG_EXTERNAL) == 0 {
                         if extra != 0
                             || rd_i64_le(buf, off + 16) != 0
-                            || (flags & FLAG_AB_RESIZABLE) != 0
                             || pad_max_len != 0
                         {
                             return Err(VmError::Verify(

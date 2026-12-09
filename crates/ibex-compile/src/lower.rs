@@ -359,13 +359,19 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     if self.analysis.is_module {
                         if self.analysis.is_cjs {
                             self.init_cjs_bindings()?;
+                            self.emit_module_export_defs()?;
+                            self.emit_module_dep_prologue()?;
+                            self.statements(&program.body)?;
+                        } else {
+                            self.emit_module_export_defs()?;
+                            self.hoist_statements(&program.body)?;
+                            self.emit_module_dep_prologue()?;
+                            self.statements_non_hoisted(&program.body)?;
                         }
-                        self.emit_module_export_defs()?;
-                        self.emit_module_dep_prologue()?;
                     } else {
                         self.emit_script_var_hoists()?;
+                        self.statements(&program.body)?;
                     }
-                    self.statements(&program.body)?;
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
                     } else if self.analysis.is_module && self.analysis.freeze_cjs_exports {

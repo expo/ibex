@@ -1383,5 +1383,5 @@ pub use crate::pic_cache::collect_own_property_names_impl;
 
 #[path = "object_assign.rs"]
 mod object_assign;
-pub(crate) use object_assign::assign_non_proxy_source;
+pub(crate) use object_assign::{assign_non_proxy_source, builtin_object_legacy_accessor_op};
 

@@ -451,17 +451,15 @@ fn dataview_float32_nan_canonicalization_and_detached_byte_length_pic() {
     assert_eq!(ok, Value::TRUE);
 
     // Detach ArrayBuffer and call the ALREADY-WARMED PIC_DATAVIEW_BYTE_LEN function!
+    // Per TC39 IsViewOutOfBounds -> +0, detached DataView.prototype.byteLength MUST return 0
+    // (never the stale pre-detach 32 from the warmed PIC fast path).
     let ab_v = vm.get_global("testAb");
     vm.detach_array_buffer(ab_v).unwrap();
-    let detached_throws = eval_val(
-        &mut vm,
-        "let threw = false; try { readLen(testDv); } catch (e) { threw = e instanceof TypeError; } return threw;",
-    )
-    .unwrap();
+    let detached_len = eval_val(&mut vm, "return readLen(testDv);").unwrap();
     assert_eq!(
-        detached_throws,
-        Value::TRUE,
-        "warmed PIC_DATAVIEW_BYTE_LEN MUST throw TypeError after ArrayBuffer detach"
+        detached_len,
+        Value::from_f64(0.0),
+        "warmed PIC_DATAVIEW_BYTE_LEN MUST return 0 (not stale 32) after ArrayBuffer detach"
     );
 
     // Ensure SharedBytes::from_arc works with Arc::from directly.

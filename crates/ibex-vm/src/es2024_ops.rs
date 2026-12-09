@@ -954,6 +954,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let ptr = t_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     let mut deferred_proto_apply = false;
+    let mut is_dataview_ctor = false;
     let mut pre_proto_root: Option<usize> = None;
     let res = match hdr.kind() {
         Some(CellKind::NativeFn) => {
@@ -1008,6 +1009,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 }
             } else {
                 deferred_proto_apply = true;
+                is_dataview_ctor = bid == BuiltinId::DataViewCtor;
                 // ES2024 §25.1.5.1 AllocateArrayBuffer: GetPrototypeFromConstructor(newTarget) runs
                 // BEFORE CreateByteDataBlock(byteLength) so prototype-getter throws precede OOM/RangeError.
                 if bid == BuiltinId::ArrayBufferCtor {
@@ -1099,6 +1101,11 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             }
             pv
         };
+        let v_live = vm.root_at(r_v);
+        if is_dataview_ctor {
+            crate::dataview::validate_dataview_after_proto(vm, v_live)
+                .inspect_err(|_| vm.pop_roots(saved))?;
+        }
         let v_live = vm.root_at(r_v);
         if v_live.is_object() && p_val.is_object() && vm.root_at(r_nt) != vm.root_at(saved) {
             let _ = crate::object::set_prototype_of(

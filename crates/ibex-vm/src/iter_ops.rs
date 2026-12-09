@@ -339,11 +339,32 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
             let saved = vm.push_root(Value::from_object(iter_ptr));
             let r_tgt = vm.push_root(target);
-            let len = match crate::array_generic::to_length(vm, target) {
-                Ok(n) => n,
-                Err(e) => {
+            let ta_check = target
+                .as_ptr()
+                .filter(|_| target.is_object())
+                .and_then(|p| {
+                    let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+                    (hdr.kind() == Some(CellKind::TypedArray)).then_some(p)
+                });
+            let len = if let Some(ta_ptr) = ta_check {
+                let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const ibex_heap::TypedArrayCell) };
+                if vm.subsystems.typed_array.is_some_and(|h| (h.is_detached)(vm, ta)) {
                     vm.pop_roots(saved);
-                    return Err(e);
+                    return Err(vm.make_type_error(
+                        "Cannot iterate over a detached or out-of-bounds TypedArray",
+                    ));
+                }
+                vm.subsystems
+                    .typed_array
+                    .map(|h| (h.effective_len)(vm, ta) as u64)
+                    .unwrap_or(0)
+            } else {
+                match crate::array_generic::to_length(vm, target) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
                 }
             };
             let iter_live = vm.root_at(saved).as_ptr().unwrap();

@@ -764,6 +764,9 @@ pub fn call_builtin(
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
+        BuiltinId::ObjectProtoLegacyAccessorOp => {
+            crate::object_es2024::builtin_object_legacy_accessor_op(vm, bound_cap, this_val, args)
+        }
         BuiltinId::ObjectProtoPropertyIsEnumerable
         | BuiltinId::TypedArrayCtor
         | BuiltinId::TypedArrayBufferGetter

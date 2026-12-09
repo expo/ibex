@@ -227,3 +227,130 @@ pub(crate) fn assign_non_proxy_source<'s>(
         }
     }
 }
+
+/// `Object.prototype.{__defineGetter__,__defineSetter__,__lookupGetter__,__lookupSetter__}`
+/// (`op`: 0=defineGetter, 1=defineSetter, 2=lookupGetter, 3=lookupSetter).
+pub(crate) fn builtin_object_legacy_accessor_op(
+    vm: &mut Vm,
+    op: u32,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    let p_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let fn_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_p = scope.root(p_arg);
+    let h_fn = scope.root(fn_arg);
+    let tv = scope.get(h_this);
+    let obj = crate::es2024_ops::to_object(scope.vm(), tv)?;
+    let h_obj = scope.root(obj);
+    if op < 2 {
+        let fv = scope.get(h_fn);
+        if !crate::proxy::is_callable(scope.vm_ref(), fv) {
+            return Err(scope.vm().make_type_error("Accessor must be a function"));
+        }
+        let pv = scope.get(h_p);
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), pv)?;
+        let key_norm = if let Some(sid) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
+            Value::from_symbol(sid)
+        } else {
+            let sp = scope
+                .vm()
+                .get_atom_str_cell(atom)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            Value::from_string(sp)
+        };
+        let h_key = scope.root(key_norm);
+        let op_proto = scope.vm_ref().roots.intrinsics.object_proto;
+        let desc_obj = crate::object::alloc_object_with_proto(scope.vm(), op_proto, 4)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_desc = scope.root(Value::from_object(desc_obj));
+        let a_acc = scope
+            .vm()
+            .roots
+            .atoms
+            .intern(if op == 0 { "get" } else { "set" });
+        let a_enum = scope.vm().roots.atoms.intern("enumerable");
+        let a_cfg = scope.vm().roots.atoms.intern("configurable");
+        let dp = scope.get_ptr(h_desc);
+        let fv = scope.get(h_fn);
+        crate::object::put_own_prop_unchecked(scope.vm(), dp, a_acc, fv)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let dp = scope.get_ptr(h_desc);
+        crate::object::put_own_prop_unchecked(scope.vm(), dp, a_enum, Value::TRUE)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let dp = scope.get_ptr(h_desc);
+        crate::object::put_own_prop_unchecked(scope.vm(), dp, a_cfg, Value::TRUE)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let ov = scope.get(h_obj);
+        let kv = scope.get(h_key);
+        let dv = scope.get(h_desc);
+        let _ = crate::descriptor::builtin_define_property(scope.vm(), ov, kv, dv)?;
+        return Ok(Value::UNDEFINED);
+    }
+    let pv = scope.get(h_p);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), pv)?;
+    let key_norm = if let Some(sid) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
+        Value::from_symbol(sid)
+    } else {
+        let sp = scope
+            .vm()
+            .get_atom_str_cell(atom)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        Value::from_string(sp)
+    };
+    let h_key = scope.root(key_norm);
+    let a_get = scope.vm().roots.atoms.intern("get");
+    let a_set = scope.vm().roots.atoms.intern("set");
+    let mut cur = scope.get(h_obj);
+    let mut depth = 0usize;
+    while cur.is_object() && depth < 1024 {
+        depth += 1;
+        let h_cur = scope.root(cur);
+        let kv = scope.get(h_key);
+        let desc = crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, kv)?;
+        if !desc.is_undefined() {
+            let h_desc = scope.root(desc);
+            let s_get = scope
+                .vm()
+                .get_atom_str_cell(a_get)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let dv = scope.get(h_desc);
+            let has_get = crate::descriptor::has_own_property(
+                scope.vm(),
+                dv,
+                Value::from_string(s_get),
+            );
+            let s_set = scope
+                .vm()
+                .get_atom_str_cell(a_set)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let dv = scope.get(h_desc);
+            let has_set = crate::descriptor::has_own_property(
+                scope.vm(),
+                dv,
+                Value::from_string(s_set),
+            );
+            if has_get || has_set {
+                let target_atom = if op == 2 { a_get } else { a_set };
+                let dv = scope.get(h_desc);
+                return crate::object::get_prop_result(scope.vm(), dv, target_atom, None);
+            }
+            return Ok(Value::UNDEFINED);
+        }
+        let c_live = scope.get(h_cur);
+        let next = if crate::proxy::is_proxy(scope.vm_ref(), c_live) {
+            crate::proxy::proxy_get_proto(scope.vm(), c_live.as_ptr().unwrap())?
+        } else {
+            let p = crate::es2024_ops::prototype_of(scope.vm_ref(), c_live);
+            if p.is_null() {
+                Value::NULL
+            } else {
+                Value::from_object(p)
+            }
+        };
+        cur = next;
+    }
+    Ok(Value::UNDEFINED)
+}

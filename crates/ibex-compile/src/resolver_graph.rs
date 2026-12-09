@@ -585,41 +585,84 @@ pub(crate) fn compute_live_modules(
 }
 
 fn exported_names(meta: &[ModMeta], id: usize) -> Vec<String> {
-    let mut names = HashSet::new();
-    for k in meta[id].exports.keys() {
-        names.insert(k.clone());
-    }
-    for &dep in &meta[id].star_exports {
-        for k in exported_names(meta, dep) {
-            if k != "default" {
-                names.insert(k);
+    fn visit(
+        meta: &[ModMeta],
+        id: usize,
+        is_root: bool,
+        seen: &mut HashSet<usize>,
+        names: &mut HashSet<String>,
+    ) {
+        if !seen.insert(id) {
+            return;
+        }
+        for k in meta[id].exports.keys() {
+            if is_root || k != "default" {
+                names.insert(k.clone());
             }
         }
+        for &dep in &meta[id].star_exports {
+            visit(meta, dep, false, seen, names);
+        }
     }
+    let mut names = HashSet::new();
+    visit(meta, id, true, &mut HashSet::new(), &mut names);
     let mut list: Vec<String> = names.into_iter().collect();
-    list.sort();
+    list.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     list
+}
+
+fn resolve_export_direct(
+    meta: &[ModMeta],
+    formats: &[ModuleFormat],
+    id: usize,
+    name: &str,
+) -> Option<(usize, String)> {
+    fn visit(
+        meta: &[ModMeta],
+        formats: &[ModuleFormat],
+        id: usize,
+        name: &str,
+        seen: &mut HashSet<(usize, String)>,
+    ) -> Option<(usize, String)> {
+        if !seen.insert((id, name.to_string())) {
+            return None;
+        }
+        if matches!(formats[id], ModuleFormat::Cjs | ModuleFormat::VirtualCap) {
+            return Some((id, name.to_string()));
+        }
+        if let Some(entry) = meta[id].exports.get(name) {
+            return match entry {
+                ExpEntry::Local(_, _) | ExpEntry::Namespace(_) => Some((id, name.to_string())),
+                ExpEntry::Indirect(dep, remote) => visit(meta, formats, *dep, remote, seen),
+            };
+        }
+        if name == "default" {
+            return None;
+        }
+        for &dep in &meta[id].star_exports {
+            if let Some(found) = visit(meta, formats, dep, name, seen) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    visit(meta, formats, id, name, &mut HashSet::new())
 }
 
 pub(crate) fn resolved_star_exports(
     meta: &[ModMeta],
     id: usize,
     formats: &[ModuleFormat],
-) -> Vec<(String, usize)> {
+) -> Vec<(String, usize, String)> {
     let mut out = Vec::new();
     for name in exported_names(meta, id) {
         if meta[id].exports.contains_key(&name) {
             continue;
         }
         if let ResOutcome::Resolved(_) = resolve_export(meta, formats, id, &name)
-            && let Some(&dep) = meta[id].star_exports.iter().find(|&&dep| {
-                matches!(
-                    resolve_export(meta, formats, dep, &name),
-                    ResOutcome::Resolved(_)
-                )
-            })
+            && let Some((target_mod, target_name)) = resolve_export_direct(meta, formats, id, &name)
         {
-            out.push((name, dep));
+            out.push((name, target_mod, target_name));
         }
     }
     out
@@ -632,7 +675,7 @@ pub(crate) fn build_node_plan(
     num_modules: usize,
     meta: &[ModMeta],
     formats: &[ModuleFormat],
-    star_bindings: &[(String, usize)],
+    star_bindings: &[(String, usize, String)],
     is_async_table: &[bool],
     _live_exports: &HashMap<usize, HashSet<String>>,
 ) -> Result<ModulePlan> {
@@ -907,10 +950,13 @@ pub(crate) fn build_node_plan(
                     ) {
                         continue;
                     }
+                    let (target_mod, target_name) =
+                        resolve_export_direct(meta, formats, dep_mod, &remote_name)
+                            .unwrap_or((dep_mod, remote_name));
                     exports.push(ModuleExport::Indirect {
                         exported_name: export_name(&s.exported),
-                        dep_mod,
-                        remote_name,
+                        dep_mod: target_mod,
+                        remote_name: target_name,
                     });
                 }
             }
@@ -933,13 +979,29 @@ pub(crate) fn build_node_plan(
         }
     }
 
-    for (key, dep_mod) in star_bindings {
+    for (key, dep_mod, remote_name) in star_bindings {
         exports.push(ModuleExport::Indirect {
             exported_name: key.clone(),
             dep_mod: *dep_mod,
-            remote_name: key.clone(),
+            remote_name: remote_name.clone(),
         });
     }
+    // ES2024 ModuleNamespaceCreate step 4: sort exported names in UTF-16 code unit order.
+    fn export_sort_name(e: &ModuleExport) -> &str {
+        match e {
+            ModuleExport::Local { exported_name, .. }
+            | ModuleExport::Indirect { exported_name, .. }
+            | ModuleExport::Namespace { exported_name, .. }
+            | ModuleExport::CjsDefault { exported_name, .. }
+            | ModuleExport::CjsNamed { exported_name, .. } => exported_name.as_str(),
+            ModuleExport::DefaultExpr => "default",
+        }
+    }
+    exports.sort_by(|a, b| {
+        export_sort_name(a)
+            .encode_utf16()
+            .cmp(export_sort_name(b).encode_utf16())
+    });
 
     let static_deps = node
         .static_dep_order

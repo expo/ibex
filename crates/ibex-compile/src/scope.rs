@@ -224,6 +224,8 @@ pub(crate) enum SynthId {
     ModulesArray,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
     ModuleDefault,
+    /// TDZ initialized-flag cell for `ModuleDefault` (false until `export default` evaluates).
+    ModuleDefaultTdz,
     /// Cached null-prototype `import.meta` object `{ url }` owned by function 0.
     ImportMeta,
     /// Strict CJS `module` container object cell owned by function 0.
@@ -840,7 +842,7 @@ impl<'a> Analysis<'a> {
         }
         result.compute_tdz(&nodes, root);
         result.finalize_class_field_captures(&nodes)?;
-        if !result.tdz.is_empty() {
+        if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
         result.atoms.sort();
@@ -1150,8 +1152,10 @@ impl<'a> Analysis<'a> {
                     if !self.has_module_default_synth {
                         self.has_module_default_synth = true;
                         self.add_synth(SynthId::ModuleDefault, 0, true);
+                        self.add_synth(SynthId::ModuleDefaultTdz, 0, true);
                     }
                     self.synth_upvalues[getter_fn as usize].push(SynthId::ModuleDefault);
+                    self.synth_upvalues[getter_fn as usize].push(SynthId::ModuleDefaultTdz);
                 }
                 ModuleExport::Indirect {
                     exported_name,
@@ -1323,35 +1327,41 @@ impl<'a> Analysis<'a> {
         for (symbol, (init_done_pos, in_switch)) in decl_info {
             let scope = self.scoping.symbol_scope_id(symbol);
             if scope == root {
-                let mut needs = false;
-                for r in self.scoping.get_resolved_references(symbol) {
-                    let r_span = nodes.kind(r.node_id()).span();
-                    let r_fn = self.owner(r.scope_id());
-                    if r_fn == 0 {
-                        if r_span.start < init_done_pos {
+                let mut needs = self.module_exports.iter().any(|(e, _)| {
+                    matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
+                });
+                if !needs {
+                    for r in self.scoping.get_resolved_references(symbol) {
+                        let r_span = nodes.kind(r.node_id()).span();
+                        let r_fn = self.owner(r.scope_id());
+                        if r_fn == 0 {
+                            if r_span.start < init_done_pos {
+                                needs = true;
+                                break;
+                            }
+                        } else if let Unit::Function(f) = self.functions[r_fn as usize]
+                            && let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
+                            && self
+                                .all_refs
+                                .get(&fn_sym)
+                                .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
+                        {
+                            needs = true;
+                            break;
+                        } else if match self.functions[r_fn as usize] {
+                            Unit::Arrow(f) => f.span.start < init_done_pos,
+                            Unit::Function(f) => f.span.start < init_done_pos,
+                            _ => false,
+                        } {
                             needs = true;
                             break;
                         }
-                    } else if let Unit::Function(f) = self.functions[r_fn as usize]
-                        && let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-                        && self
-                            .all_refs
-                            .get(&fn_sym)
-                            .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
-                    {
-                        needs = true;
-                        break;
-                    } else if match self.functions[r_fn as usize] {
-                        Unit::Arrow(f) => f.span.start < init_done_pos,
-                        Unit::Function(f) => f.span.start < init_done_pos,
-                        _ => false,
-                    } {
-                        needs = true;
-                        break;
                     }
                 }
                 if needs {
-                    root_promotions.push(symbol);
+                    if !self.owners.contains_key(&symbol) {
+                        root_promotions.push(symbol);
+                    }
                     self.tdz.insert(symbol);
                     if !in_switch {
                         self.tdz_init_done.insert(symbol, init_done_pos);
@@ -1362,7 +1372,9 @@ impl<'a> Analysis<'a> {
             let Some(&owner) = self.owners.get(&symbol) else {
                 continue;
             };
-            let mut needs = false;
+            let mut needs = self.module_exports.iter().any(|(e, _)| {
+                matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
+            });
             for r in self.scoping.get_resolved_references(symbol) {
                 if in_switch {
                     needs = true;

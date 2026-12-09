@@ -413,6 +413,24 @@ fn view_byte_ptr_rw(
     Ok(unsafe { ab_dp.add(view_off + get_off) })
 }
 
+/// Validate that a freshly constructed `DataView` is still attached and in bounds after
+/// `GetPrototypeFromConstructor(newTarget)` may have detached or resized its underlying buffer.
+pub fn validate_dataview_after_proto(vm: &mut Vm, v: Value) -> Result<(), Value> {
+    let Some((ab_ptr, off, fixed_len)) = try_dataview_raw(vm, v) else {
+        return Ok(());
+    };
+    if is_ab_detached(vm, ab_ptr) {
+        return Err(
+            vm.make_type_error("Cannot construct a DataView with a detached ArrayBuffer")
+        );
+    }
+    let ab_len = ab_byte_len(vm, ab_ptr);
+    if off > ab_len || fixed_len.is_some_and(|n| off.checked_add(n).is_none_or(|end| end > ab_len)) {
+        return Err(vm.make_range_error("Invalid DataView bounds after prototype access"));
+    }
+    Ok(())
+}
+
 /// Dispatch all `DataView` constructor, getter, and read/write methods.
 pub fn dispatch_dataview(
     vm: &mut Vm,
@@ -429,18 +447,40 @@ pub fn dispatch_dataview(
             Ok(Value::from_object(ab_ptr))
         }
         BuiltinId::DataViewGetByteLength => {
-            let (ab_ptr, _, view_len) = require_dataview(vm, this_val)?;
+            let (ab_ptr, off, fixed_len) = try_dataview_raw(vm, this_val).ok_or_else(|| {
+                vm.make_type_error("Method called on incompatible receiver (not a DataView)")
+            })?;
             if is_ab_detached(vm, ab_ptr) {
-                return Err(vm.make_type_error("Cannot get byteLength of a detached DataView"));
+                return Ok(Value::from_f64(0.0));
             }
+            let ab_len = ab_byte_len(vm, ab_ptr);
+            let view_len = match fixed_len {
+                None => match ab_len.checked_sub(off) {
+                    Some(n) => n,
+                    None => return Ok(Value::from_f64(0.0)),
+                },
+                Some(n) => {
+                    if off.checked_add(n).is_none_or(|end| end > ab_len) {
+                        return Ok(Value::from_f64(0.0));
+                    }
+                    n
+                }
+            };
             Ok(Value::from_f64(view_len as f64))
         }
         BuiltinId::DataViewGetByteOffset => {
-            let (ab_ptr, view_off, _) = require_dataview(vm, this_val)?;
+            let (ab_ptr, off, fixed_len) = try_dataview_raw(vm, this_val).ok_or_else(|| {
+                vm.make_type_error("Method called on incompatible receiver (not a DataView)")
+            })?;
             if is_ab_detached(vm, ab_ptr) {
-                return Err(vm.make_type_error("Cannot get byteOffset of a detached DataView"));
+                return Ok(Value::from_f64(0.0));
             }
-            Ok(Value::from_f64(view_off as f64))
+            let ab_len = ab_byte_len(vm, ab_ptr);
+            let oob = match fixed_len {
+                None => off > ab_len,
+                Some(n) => off.checked_add(n).is_none_or(|end| end > ab_len),
+            };
+            Ok(Value::from_f64(if oob { 0.0 } else { off as f64 }))
         }
         BuiltinId::DataViewGetInt8
         | BuiltinId::DataViewGetUint8
@@ -457,7 +497,11 @@ pub fn dispatch_dataview(
             let h_off = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
             let h_le = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
             let this_v = scope.get_local(h_this).value();
-            let _ = require_dataview(scope.vm(), this_v)?;
+            if !is_dataview(scope.vm_ref(), this_v) {
+                return Err(scope
+                    .vm()
+                    .make_type_error("Method called on incompatible receiver (not a DataView)"));
+            }
             let off_v = scope.get_local(h_off).value();
             let get_off = to_index(scope.vm(), off_v)?;
             let le = unsafe {
@@ -553,7 +597,11 @@ pub fn dispatch_dataview(
             let h_val = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
             let h_le = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
             let this_v = scope.get_local(h_this).value();
-            let _ = require_dataview(scope.vm(), this_v)?;
+            if !is_dataview(scope.vm_ref(), this_v) {
+                return Err(scope
+                    .vm()
+                    .make_type_error("Method called on incompatible receiver (not a DataView)"));
+            }
             let off_v = scope.get_local(h_off).value();
             let set_off = to_index(scope.vm(), off_v)?;
             let is_big = matches!(

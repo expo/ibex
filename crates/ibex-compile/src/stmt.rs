@@ -150,16 +150,43 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub fn statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
+    pub fn hoist_statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
         for statement in statements {
             if let Some(function) = hoisted_function(statement)
                 && function.body.is_some()
             {
-                self.function_declaration(function)?;
+                if function.id.is_some() {
+                    self.function_declaration(function)?;
+                } else {
+                    // Anonymous `export default function() {}` is hoisted into ModuleDefault.
+                    let val = self.alloc()?;
+                    self.closure(
+                        val,
+                        self.analysis.function_ids[&function.scope_id.get().unwrap()],
+                    )?;
+                    if self.analysis.has_module_default_synth {
+                        self.store_module_default(val)?;
+                    }
+                }
                 self.release(mark);
             }
         }
+        Ok(())
+    }
+
+    fn store_module_default(&mut self, val: u8) -> Result<()> {
+        self.store_synth(crate::scope::SynthId::ModuleDefault, val)?;
+        let mark = self.mark();
+        let flag = self.alloc()?;
+        self.emit(Opcode::LoadTrue, &[flag]);
+        self.store_synth(crate::scope::SynthId::ModuleDefaultTdz, flag)?;
+        self.release(mark);
+        Ok(())
+    }
+
+    pub fn statements_non_hoisted(&mut self, statements: &[Statement<'a>]) -> Result<()> {
+        let mark = self.mark();
         for statement in statements {
             if hoisted_function(statement).is_none() {
                 self.stmt(statement)?;
@@ -167,6 +194,11 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release(mark);
         }
         Ok(())
+    }
+
+    pub fn statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
+        self.hoist_statements(statements)?;
+        self.statements_non_hoisted(statements)
     }
 
     fn function_declaration(&mut self, function: &Function<'a>) -> Result<()> {
@@ -360,7 +392,7 @@ impl<'a> Lower<'_, '_, 'a> {
                                 self.analysis.function_ids[&f.scope_id.get().unwrap()],
                             )?;
                             if self.analysis.has_module_default_synth {
-                                self.store_synth(crate::scope::SynthId::ModuleDefault, val)?;
+                                self.store_module_default(val)?;
                             }
                         }
                     }
@@ -370,7 +402,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         let value = self.alloc()?;
                         self.class(c, value)?;
                         if c.id.is_none() && self.analysis.has_module_default_synth {
-                            self.store_synth(crate::scope::SynthId::ModuleDefault, value)?;
+                            self.store_module_default(value)?;
                         }
                     }
                 }
@@ -378,7 +410,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 expression if expression.as_expression().is_some() => {
                     let val = self.expr(expression.to_expression())?;
                     if self.analysis.has_module_default_synth {
-                        self.store_synth(crate::scope::SynthId::ModuleDefault, val)?;
+                        self.store_module_default(val)?;
                     }
                 }
                 _ => return Err(CompileError::new("unsupported default export")),
@@ -1283,6 +1315,16 @@ impl<'a> Lower<'_, '_, 'a> {
             self.define_class_prop_cfg(ns, key, "get", getter, true, false, None)?;
             self.release(item_mark);
         }
+        // ES2024 §28.3.1 Module Namespace Exotic Object: [Symbol.toStringTag] = "Module"
+        // ({ writable: false, enumerable: false, configurable: false }).
+        let sym_ctor = self.alloc()?;
+        self.get_global(sym_ctor, "Symbol")?;
+        let tag_key = self.alloc()?;
+        self.get_id(tag_key, sym_ctor, "toStringTag")?;
+        let tag_val = self.alloc()?;
+        self.string(tag_val, "Module");
+        self.define_class_prop_cfg(ns, tag_key, "value", tag_val, false, false, Some(false))?;
+        self.release(item_mark);
         // Freeze the ES module namespace exotic object so no importer can mutate or extend it
         // (e.g. planting a `.then` property for cross-package thenable hijacking). Live getter
         // accessors continue reading current bindings after freeze.
@@ -1320,6 +1362,15 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.load_binding(dst, Some(symbol), &name)?;
             }
             ModuleExport::DefaultExpr => {
+                let ok = self.ir.label();
+                let flag = self.alloc()?;
+                self.load_synth(flag, SynthId::ModuleDefaultTdz)?;
+                self.ir.branch(Opcode::JTrue, &[flag], ok);
+                self.throw_error(
+                    "ReferenceError",
+                    "Cannot access 'default' before initialization",
+                )?;
+                self.ir.bind(ok);
                 self.load_synth(dst, SynthId::ModuleDefault)?;
             }
             ModuleExport::Indirect {
@@ -1372,9 +1423,7 @@ fn hoisted_function<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s Function
             _ => None,
         },
         Statement::ExportDefaultDeclaration(export) => match &export.declaration {
-            ExportDefaultDeclarationKind::FunctionDeclaration(function) if function.id.is_some() => {
-                Some(function)
-            }
+            ExportDefaultDeclarationKind::FunctionDeclaration(function) => Some(function),
             _ => None,
         },
         _ => None,

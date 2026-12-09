@@ -1316,16 +1316,20 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 return Some(Value::from_string(s_ptr));
             }
             let b = crate::builtin_ids::BuiltinId::from_u32(bid);
-            let len = if b == crate::builtin_ids::BuiltinId::BoundCallback
+            let len = if (b == crate::builtin_ids::BuiltinId::BoundCallback
                 && matches!(
                     vm.roots.bound_callbacks.get(bcap as usize),
                     Some(
                         crate::vm::BoundCallback::PromiseResolve { .. }
                             | crate::vm::BoundCallback::PromiseReject { .. }
                     )
-                )
+                ))
+                || (b == crate::builtin_ids::BuiltinId::ArrayBufferProtoOp
+                    && bcap == crate::typed_array::AB_OP_RESIZE)
             {
                 1
+            } else if b == crate::builtin_ids::BuiltinId::ObjectProtoLegacyAccessorOp {
+                if bcap < 2 { 2 } else { 1 }
             } else {
                 b.spec_length()
             };

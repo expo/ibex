@@ -233,17 +233,26 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     } else {
         ((len as f64) + from).max(0.0) as usize
     };
-    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-    if is_typed_array_detached(vm, ta) {
+    let (detached, cur_len) = unsafe {
+        let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
+        (is_typed_array_detached(vm, ta), typed_array_effective_len(vm, ta))
+    };
+    if detached {
         vm.pop_roots(saved);
-        return Ok(Value::FALSE);
+        return Ok(Value::from_bool(search_live.is_undefined() && start < len));
     }
+    if search_live.is_undefined() {
+        vm.pop_roots(saved);
+        // Any index in `start..len` past `cur_len` reads as `undefined`.
+        return Ok(Value::from_bool(start < len && len > cur_len));
+    }
+    let scan_end = len.min(cur_len);
     if matches!(kind, ibex_heap::TypedArrayKind::BigInt64 | ibex_heap::TypedArrayKind::BigUint64) {
         if !search_live.is_bigint() {
             vm.pop_roots(saved);
             return Ok(Value::FALSE);
         }
-        for i in start..len {
+        for i in start..scan_end {
             let p_live = vm.root_at(saved).as_ptr().unwrap();
             let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
             let s_live = vm.root_at(r_search);
@@ -260,7 +269,7 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
         return Ok(Value::FALSE);
     }
     let target = search_live.as_f64().unwrap();
-    for i in start..len {
+    for i in start..scan_end {
         let v = typed_array_get_f64(vm, ptr, i);
         if (target.is_nan() && v.is_nan()) || v == target {
             return Ok(Value::TRUE);
@@ -284,11 +293,14 @@ fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
             out.push_str(&sep);
         }
         let ptr = scope.get_ptr(h_this);
-        let detached = unsafe {
+        let (detached, cur_len) = unsafe {
             let ta = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell);
-            is_typed_array_detached(scope.vm_ref(), ta)
+            (
+                is_typed_array_detached(scope.vm_ref(), ta),
+                typed_array_effective_len(scope.vm_ref(), ta),
+            )
         };
-        if !detached {
+        if !detached && i < cur_len {
             let v = typed_array_get_val(scope.vm(), ptr, i)?;
             let s_item = scope.vm().format_value(v);
             out.push_str(&s_item);
