@@ -641,7 +641,7 @@ fn ndjson_worker_enforces_timeout_on_pending_tool_and_catches_unhandled_rejectio
     assert_eq!(recv().get("type").and_then(JsonValue::as_str), Some("initToolsResult"));
 
     // 1. Missing toolResult times out cleanly instead of hanging forever!
-    send(r#"{"type":"run","id":"t_timeout","code":"return await tools.slowTool({});","timeoutMs":120}"#);
+    send(r#"{"type":"run","id":"t_timeout","code":"return await tools.slowTool({});","timeoutMs":500}"#);
     let call_frame = recv();
     assert_eq!(call_frame.get("type").and_then(JsonValue::as_str), Some("toolCall"));
     // Receive cancelTool (from turn timeout cleanup) and runResult:

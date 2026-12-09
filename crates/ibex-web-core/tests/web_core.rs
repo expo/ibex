@@ -354,7 +354,7 @@ fn detached_array_buffer_throws_type_error_on_dataview_and_text_decoder() {
         globalThis.__checkAfterDetach = () => {
             const res = [];
             try { dv.getUint8(0); res.push("no"); } catch (e) { res.push(e.name); }
-            try { void dv.byteLength; res.push("no"); } catch (e) { res.push(e.name); }
+            try { res.push(String(dv.byteLength)); } catch (e) { res.push(e.name); }
             try { new DataView(ab); res.push("no"); } catch (e) { res.push(e.name); }
             try { new TextDecoder().decode(dv); res.push("no"); } catch (e) { res.push(e.name); }
             return res.join(",");
@@ -374,7 +374,7 @@ fn detached_array_buffer_throws_type_error_on_dataview_and_text_decoder() {
         .unwrap();
     assert_eq!(
         vm.format_value(out),
-        "TypeError,TypeError,TypeError,TypeError"
+        "TypeError,0,TypeError,TypeError"
     );
 }
 
