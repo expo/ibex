@@ -438,6 +438,8 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         unique_fn_by_name: &prep.unique_fn_by_name,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
+        selective_aot: opts.compile_mask.is_some()
+            && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize,
     };
     let active_fb = opts
         .pgo_feedback
@@ -856,6 +858,8 @@ fn compile_aot_sharded(
         unique_fn_by_name: &prep.unique_fn_by_name,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
+        selective_aot: emit_opts.compile_mask.is_some()
+            && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize,
     };
     let active_fb = emit_opts
         .pgo_feedback
@@ -1167,4 +1171,101 @@ pub fn compile_selective_aot_binary_with_emit(
     };
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod aot_inline_and_selective_tests {
+    use super::*;
+
+    #[test]
+    fn get_upval_load_cell_and_unpack_sv_are_always_inlined() {
+        // Large loopless closure body (>512B bytecode -> triggers `use_ool_helpers = true`)
+        // reading a mutable captured variable (`GetUpval` + `LoadCell`).
+        let mut src = String::from("let captured = 1;\nfunction big(o) {\n  let s = captured;\n");
+        for i in 0..40 {
+            src.push_str(&format!("  s += o.p{i} + captured;\n"));
+        }
+        src.push_str("  return s;\n}\ncaptured = 2;\nbig({");
+        for i in 0..40 {
+            src.push_str(&format!("p{i}:{i},"));
+        }
+        src.push_str("});\n");
+
+        let ibc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default())
+            .expect("compile_source failed");
+        let c_src = emit_c_module_with_options(&ibc, &EmitOptions::default())
+            .expect("emit_c_module_with_options failed");
+        let body_start = c_src
+            .find("IBEX_AOT_FN_LINK int32_t ")
+            .or_else(|| c_src.find("IBEX_AOT_FN_LINK __attribute__"))
+            .expect("expected at least one emitted AOT function");
+        let bodies = &c_src[body_start..];
+        assert!(
+            !bodies.contains("#define unpack_sv "),
+            "unpack_sv must remain inline, never redirected to OOL helper"
+        );
+        assert!(
+            !bodies.contains("_ool_get_upval("),
+            "GetUpval must always emit inline memcpy + unpack_sv"
+        );
+        assert!(
+            !bodies.contains("_ool_load_cell("),
+            "LoadCell must always emit inline memcpy + unpack_sv"
+        );
+    }
+
+    #[test]
+    fn selective_aot_keeps_inline_pics_on_loopless_hot_fns_in_large_modules() {
+        // Build a module with >32 functions so full AOT triggers the loopless compact_ics penalty,
+        // while selective AOT (`compile_mask: Some(...)`) keeps inline GetById PICs on hot fns.
+        let mut src = String::new();
+        for i in 0..36 {
+            src.push_str(&format!("function pad{i}(x) {{ return x + {i}; }}\n"));
+        }
+        src.push_str("function hotRead(o) { return o.a + o.b; }\nhotRead({ a: 1, b: 2 });\n");
+
+        let ibc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default())
+            .expect("compile_source failed");
+        let view = ibex_bc::verify_module_header(&ibc).expect("verify header");
+        assert!(view.header.num_functions > 32);
+
+        let hot_id = (0..view.header.num_functions)
+            .find(|&id| {
+                view.function_meta(id)
+                    .and_then(|m| view.string_entry(m.name_str))
+                    .is_some_and(|se| !se.is_two_byte && se.raw == b"hotRead")
+            })
+            .expect("hotRead fn_id");
+
+        let mut mask = vec![false; view.header.num_functions as usize];
+        mask[hot_id as usize] = true;
+
+        let full_c = emit_c_module_with_options(&ibc, &EmitOptions::default()).expect("full emit");
+        let sel_c = emit_c_module_with_options(
+            &ibc,
+            &EmitOptions { compile_mask: Some(mask), ..EmitOptions::default() },
+        )
+        .expect("selective emit");
+
+        let extract_fn = |c: &str| -> String {
+            let sig = format!(
+                "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{hot_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+            );
+            let start = c.find(&sig).expect("fn body");
+            let rest = &c[start..];
+            let end = rest.find("\n}\n").expect("fn end");
+            rest[..end].to_string()
+        };
+
+        let full_body = extract_fn(&full_c);
+        let sel_body = extract_fn(&sel_c);
+        assert!(
+            full_body.contains("ibex_aot_compact_get_by_id"),
+            "full-module AOT should still use compact_ics on loopless fns when num_functions > 32"
+        );
+        assert!(
+            !sel_body.contains("ibex_aot_compact_get_by_id"),
+            "selective AOT must NOT force compact_ics on selected loopless hot fns"
+        );
+    }
 }

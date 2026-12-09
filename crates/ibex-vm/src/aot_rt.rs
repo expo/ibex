@@ -65,10 +65,18 @@ impl Vm {
         Ok(())
     }
 
-    /// Bind AOT functions for a standalone compile-time-verified embedded `.ibc` payload whose
-    /// `abi_version` and `fnv1a64` content hash match. Skips redundant startup CFG re-verification
-    /// of AOT-compiled functions (non-AOT functions remain lazily verified on first invocation).
-    pub(crate) fn register_aot_functions_preverified(
+    /// Bind AOT functions for a compile-time-verified embedded `.ibc` payload whose `abi_version`
+    /// and `fnv1a64` content hash match. Marks the loaded module `preverified = true`, which skips
+    /// CFG bytecode verification for **all** functions in the module (both AOT-compiled and
+    /// interpreter-dispatched functions).
+    ///
+    /// # Safety
+    /// The caller must guarantee that:
+    /// 1. The loaded `.ibc` bytes authenticated by `expected_hash` already passed full whole-module
+    ///    bytecode verification (`ibex_bc::verify`) at build time.
+    /// 2. Every `Some(fn_ptr)` entry in `fns` was emitted by `ibex-aot` for that exact `.ibc`
+    ///    module and ABI version.
+    pub unsafe fn register_aot_functions_preverified(
         &mut self,
         expected_hash: u64,
         abi_version: u32,
@@ -346,7 +354,9 @@ unsafe fn aot_main_impl(
     } else {
         (|| -> Result<Value, VmError> {
             vm.load_module(ibc_bytes)?;
-            vm.register_aot_functions_preverified(expected_hash, abi_version, fns)
+            // SAFETY: standalone AOT binary embeds `.ibc` bytes verified at compile time alongside
+            // their matching `expected_hash`, `abi_version`, and generated AOT function table.
+            unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
             match vm.run_loaded_module_stepped()? {
                 RunOutcome::Completed(v) => Ok(v),

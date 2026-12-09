@@ -56,6 +56,7 @@ pub struct ModuleCallHints<'a> {
     pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
+    pub selective_aot: bool,
 }
 
 pub(crate) struct EmitCtx<'a> {
@@ -211,7 +212,6 @@ pub fn emit_function(
         || (!fa.has_loops && fa.meta.code_len > 512)
         || (view.header.num_functions > 96 && fa.meta.code_len > 128);
     if use_ool_helpers {
-        let _ = writeln!(out, "#define unpack_sv {prefix}_ool_unpack_sv");
         let _ = writeln!(out, "#define try_pack_sv_fast {prefix}_ool_try_pack_sv");
         let _ = writeln!(out, "#define inline_truthy {prefix}_ool_truthy");
         let _ = writeln!(out, "#define check_write_barrier {prefix}_ool_wb");
@@ -268,8 +268,9 @@ pub fn emit_function(
 
     let compact_ics = fa.label_pcs.len() > 24
         || fa.meta.code_len > 2048
-        || (!fa.has_loops && view.header.num_functions > 32)
-        || (view.header.num_functions > 96 && fa.meta.code_len > 128);
+        || (!hints.selective_aot
+            && ((!fa.has_loops && view.header.num_functions > 32)
+                || (view.header.num_functions > 96 && fa.meta.code_len > 128)));
     let call_count = fa
         .insts
         .iter()
@@ -390,7 +391,6 @@ pub fn emit_function(
     let _ = writeln!(out, "#undef RELOAD_BUDGET");
     let _ = writeln!(out, "#undef AOT_THROW_AT");
     if use_ool_helpers {
-        let _ = writeln!(out, "#undef unpack_sv");
         let _ = writeln!(out, "#undef try_pack_sv_fast");
         let _ = writeln!(out, "#undef inline_truthy");
         let _ = writeln!(out, "#undef check_write_barrier");
@@ -845,20 +845,12 @@ fn emit_inst(
             }
         }
         DecodedOp::GetUpval { dst, idx } => {
-            if ctx.use_ool_helpers {
-                let _ = writeln!(out, "    r{dst} = {}_ool_get_upval(cage, fp, {idx}u);", ctx.prefix);
-            } else {
-                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
-            }
+            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
         }
         DecodedOp::GetUpvals { dst, start, count } => {
             for i in 0..(count as usize) {
                 let (d, idx) = (dst as usize + i, start as usize + i);
-                if ctx.use_ool_helpers {
-                    let _ = writeln!(out, "    r{d} = {}_ool_get_upval(cage, fp, {idx}u);", ctx.prefix);
-                } else {
-                    let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{d} = unpack_sv(cage, _sv); }}");
-                }
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{d} = unpack_sv(cage, _sv); }}");
             }
         }
         DecodedOp::NewCell { dst, src } => {
@@ -878,11 +870,7 @@ fn emit_inst(
                 out,
                 "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) {{ vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR; }}"
             );
-            if ctx.use_ool_helpers {
-                let _ = writeln!(out, "    r{dst} = {}_ool_load_cell(cage, r{cell});", ctx.prefix);
-            } else {
-                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
-            }
+            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
         }
         DecodedOp::StoreCell { cell, val } => {
             let _ = writeln!(

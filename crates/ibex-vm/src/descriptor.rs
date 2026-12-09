@@ -99,6 +99,9 @@ pub fn invoke_getter(vm: &mut Vm, receiver: Value, slot_val: Value) -> Result<Va
     if getter.is_undefined() {
         return Ok(Value::UNDEFINED);
     }
+    if let Some(res) = crate::getter_fast::try_invoke_getter_fast(vm, getter) {
+        return res;
+    }
     vm.call_value(getter, receiver, &[])
 }
 

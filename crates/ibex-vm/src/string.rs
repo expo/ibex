@@ -8,8 +8,8 @@ use ibex_heap::{
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, StringExternalCell, StringInlineCell,
     StringSliceCell, string_inline_size,
 };
+use crate::shape::{FxBuildHasher, FxHashMap, SeededAtomBuildHasher, SeededAtomHashMap};
 use ibex_value::{HeapPtr32, Value};
-use std::collections::HashMap;
 
 /// Fast FNV-1a 32-bit hash matching `ibex_bc::format::fnv1a_str`.
 #[inline]
@@ -774,15 +774,15 @@ pub struct AtomTable {
     pub(crate) names: Vec<String>,
     pub(crate) kinds: Vec<AtomKind>,
     /// Public JS-visible string keys ONLY (`AtomKind::JsString`, valid UTF-8).
-    pub(crate) by_name: HashMap<String, u32>,
+    pub(crate) by_name: SeededAtomHashMap<String, u32>,
     /// Public JS-visible string keys containing unpaired UTF-16 surrogates (disjoint from `by_name`).
-    pub(crate) by_utf16: HashMap<Box<[u16]>, u32>,
+    pub(crate) by_utf16: SeededAtomHashMap<Box<[u16]>, u32>,
     /// Exact UTF-16 code units for atoms containing unpaired surrogates (`names[id]` holds lossy UTF-8 for diagnostics).
-    pub(crate) utf16_names: HashMap<u32, Box<[u16]>>,
+    pub(crate) utf16_names: FxHashMap<u32, Box<[u16]>>,
     /// VM-internal named slot keys ONLY (`AtomKind::Internal`), unreachable from JS string lookup.
-    pub(crate) by_internal: HashMap<String, u32>,
+    pub(crate) by_internal: SeededAtomHashMap<String, u32>,
     /// JS `Symbol` property keys ONLY (`AtomKind::Symbol`), unreachable from JS string lookup.
-    pub(crate) by_symbol: HashMap<ibex_value::SymbolId, u32>,
+    pub(crate) by_symbol: FxHashMap<ibex_value::SymbolId, u32>,
     /// Cached heap string cells for atoms that have been materialized into JS values.
     /// Visited by GC `RootVisitor`!
     pub cells: Vec<HeapPtr32>,
@@ -809,14 +809,15 @@ impl AtomTable {
     }
 
     pub fn with_capacity(cap: usize) -> Self {
+        let seed = SeededAtomBuildHasher::new();
         Self {
             names: Vec::with_capacity(cap),
             kinds: Vec::with_capacity(cap),
-            by_name: HashMap::with_capacity(cap),
-            by_utf16: HashMap::new(),
-            utf16_names: HashMap::new(),
-            by_internal: HashMap::with_capacity(32),
-            by_symbol: HashMap::with_capacity(32),
+            by_name: SeededAtomHashMap::with_capacity_and_hasher(cap, seed),
+            by_utf16: SeededAtomHashMap::with_hasher(seed),
+            utf16_names: FxHashMap::with_hasher(FxBuildHasher),
+            by_internal: SeededAtomHashMap::with_capacity_and_hasher(32, seed),
+            by_symbol: FxHashMap::with_capacity_and_hasher(32, FxBuildHasher),
             cells: Vec::with_capacity(cap),
             allocated_bytes: 0,
             charged_bytes: 0,
@@ -1408,5 +1409,39 @@ mod tests {
         assert_eq!(vm.format_value(j_big), "1e+21");
         let j_small = crate::json::json_stringify(&mut vm, Value::from_f64(1e-7)).unwrap();
         assert_eq!(vm.format_value(j_small), "1e-7");
+    }
+
+    #[test]
+    fn atom_table_seeded_fast_hash_roundtrip_and_distinct_seeds() {
+        let mut t1 = AtomTable::new();
+        let t2 = AtomTable::new();
+        // Two fresh tables draw independent randomized 128-bit seeds against HashDoS.
+        let s1 = t1.by_name.hasher();
+        let s2 = t2.by_name.hasher();
+        assert!(s1.k0 != s2.k0 || s1.k1 != s2.k1);
+
+        let a = t1.intern("createElement");
+        assert_eq!(t1.lookup("createElement"), Some(a));
+        assert_eq!(t1.intern("createElement"), a);
+        assert_eq!(t1.get_str(a), "createElement");
+        let b = t1.intern_utf16(&[0xD800, b'a' as u16]);
+        assert_eq!(t1.intern_utf16(&[0xD800, b'a' as u16]), b);
+        assert_eq!(t1.get_utf16(b), Some(&[0xD800u16, b'a' as u16][..]));
+        let c = t1.intern_internal("\0#slot");
+        assert_eq!(t1.lookup_internal("\0#slot"), Some(c));
+        assert_eq!(t1.lookup("\0#slot"), None);
+
+        // Regression test: tail-byte differential pair must not collide across fresh seeds.
+        use core::hash::BuildHasher;
+        let k_a: &[u16] = &[0xD800, 1, 2, 3, 4];
+        let k_b: &[u16] = &[0xD800, 1, 2, 0x8003, 0x14];
+        let mut distinct = 0;
+        for _ in 0..32 {
+            let bh = SeededAtomBuildHasher::new();
+            if bh.hash_one(k_a) != bh.hash_one(k_b) {
+                distinct += 1;
+            }
+        }
+        assert_eq!(distinct, 32, "tail bytes must be mixed with per-table seed");
     }
 }
