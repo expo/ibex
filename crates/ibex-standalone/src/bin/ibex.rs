@@ -970,7 +970,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
                 &[],
             );
         }
-        let rt_lib = match locate_aot_rt_lib(opts.aot_rt, opts.aot_size) {
+        let rt_lib = match locate_aot_rt_lib(opts.aot_rt, opts.aot_size, chosen_profile) {
             Ok(p) => p,
             Err(e) => {
                 return emit_build_error(json, EXIT_TOOLCHAIN_ERROR, &format!("ibex: {e}"), &[]);
@@ -982,6 +982,18 @@ fn execute_build(opts: BuildOpts) -> i32 {
         }
         if opts.web_fetch {
             flags |= FLAG_WEB_FETCH;
+        }
+        if matches!(
+            chosen_profile,
+            StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+        ) {
+            flags |= FLAG_CRYPTO;
+        }
+        if matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite) {
+            flags |= FLAG_NET;
+        }
+        if chosen_profile == StubProfile::Sqlite {
+            flags |= FLAG_SQLITE;
         }
         let aot_opts = CompileAotOptions {
             rt_lib_path: Some(rt_lib.clone()),

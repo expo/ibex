@@ -9,7 +9,9 @@ use ibex_seam::c_leaf::IbxSeamCLeafDesc;
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host, proc_ops::restore_tty_on_exit,
 };
-use ibex_standalone::trailer::{FLAG_NO_LOCKDOWN, FLAG_WEB_FETCH};
+use ibex_standalone::trailer::{
+    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SQLITE, FLAG_WEB_FETCH,
+};
 use ibex_vm::abi::{IBEX_AOT_ABI_VERSION, IbexAotFn};
 use ibex_vm::aot_rt::fnv1a64;
 use ibex_vm::object::put_own_prop_unchecked;
@@ -125,6 +127,25 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
     argv.push(exe_argv0);
     argv.push(exe_abs);
     argv.extend(raw_args.into_iter().skip(1));
+
+    if (flags & FLAG_CRYPTO) != 0 && !cfg!(feature = "crypto") {
+        eprintln!(
+            "ibex-aot-cli: binary requires `node:crypto` (`FLAG_CRYPTO`) but linked libibex_standalone_aot_rt.a lacks `--features crypto`"
+        );
+        return 3;
+    }
+    if (flags & FLAG_NET) != 0 && !cfg!(feature = "net") {
+        eprintln!(
+            "ibex-aot-cli: binary requires `+net` (`FLAG_NET`) but linked libibex_standalone_aot_rt.a lacks `--features net`; rebuild ibex-standalone-aot-rt with `--features net`"
+        );
+        return 3;
+    }
+    if (flags & FLAG_SQLITE) != 0 && !cfg!(feature = "sqlite") {
+        eprintln!(
+            "ibex-aot-cli: binary requires `node:sqlite` (`FLAG_SQLITE`) but linked libibex_standalone_aot_rt.a lacks `--features sqlite`; rebuild ibex-standalone-aot-rt with `--features sqlite`"
+        );
+        return 3;
+    }
 
     let no_lockdown = (flags & FLAG_NO_LOCKDOWN) != 0;
     let web_fetch = (flags & FLAG_WEB_FETCH) != 0;

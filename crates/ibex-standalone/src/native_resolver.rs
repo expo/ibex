@@ -360,7 +360,9 @@ impl StandaloneResolver {
             && (src.contains("fetch(")
                 || src.contains("globalThis.fetch")
                 || src.contains("new WebSocket")
-                || src.contains("globalThis.WebSocket"))
+                || src.contains("globalThis.WebSocket")
+                || src.contains("Ibex.serve")
+                || src.contains("globalThis.Ibex"))
         {
             self.needs_net = true;
         }

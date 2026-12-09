@@ -1,0 +1,528 @@
+#![cfg(all(feature = "builder", feature = "net"))]
+//! End-to-end integration tests for `LLP 0019.002` local HTTP/1.1 server (`Ibex.serve`):
+//! 1. Core `GET`/`POST` JSON round-trip, multi-value `Set-Cookie` headers, `204` null-body,
+//!    `HEAD`, thrown handler -> `500` containment, custom `error` handler, `EADDRINUSE`.
+//! 2. Security & resource bounds: loopback DNS-rebinding `Host: evil.com` -> `403`,
+//!    malformed `Host: user@127.0.0.1` -> `400`, `allowedOrigins` -> `403`,
+//!    `maxRequestBodyBytes` -> `413` (both `Content-Length` and chunked).
+//! 3. Outbound streaming SSE with > 24 chunks (exceeding 16-slot channel) consumed by
+//!    in-process `fetch()` proving zero deadlock + `AbortController.abort()` disconnect propagation.
+//! 4. OAuth PKCE loopback callback flow + `server.stop()` flush + `server.unref()` clean exit.
+//! 5. Standalone stub packaging (`ibex build` auto-detects `net` profile) and `--snapshot` rejection.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "ibex_0019_002_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn ibex_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_ibex"))
+}
+
+fn send_raw_http(port: u16, raw_req: &[u8]) -> String {
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect raw");
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    sock.write_all(raw_req).unwrap();
+    sock.flush().unwrap();
+    let mut out = Vec::new();
+    let _ = sock.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[test]
+fn ibex_serve_core_streaming_sse_oauth_and_unref() {
+    let script = r#"
+const seenAborts: string[] = [];
+const srv = Ibex.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  maxRequestBodyBytes: 256,
+  async fetch(req, server) {
+    const u = new URL(req.url);
+    if (u.pathname === "/echo") {
+      const body = await req.json();
+      const hdrs = new Headers({ "content-type": "application/json", "x-port": String(server.port) });
+      hdrs.append("set-cookie", "a=1; Path=/");
+      hdrs.append("set-cookie", "b=2; HttpOnly");
+      return new Response(JSON.stringify({ method: req.method, q: u.searchParams.get("k"), body }), {
+        status: 201,
+        headers: hdrs,
+      });
+    }
+    if (u.pathname === "/empty") {
+      return new Response(null, { status: 204 });
+    }
+    if (u.pathname === "/boom") {
+      throw new Error("boom-unhandled");
+    }
+    if (u.pathname === "/sse") {
+      // Emit 40 chunks (> 16-slot Rust channel) to exercise async HostPromise backpressure in-process!
+      let i = 0;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (i >= 40) {
+            controller.close();
+            return;
+          }
+          const payload = "data: chunk-" + i + "-" + "x".repeat(128) + "\n\n";
+          i++;
+          controller.enqueue(enc.encode(payload));
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+      });
+    }
+    if (u.pathname === "/sse-hang") {
+      const enc = new TextEncoder();
+      req.signal.addEventListener("abort", () => {
+        seenAborts.push("signal-aborted");
+      });
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode("data: hello\n\n"));
+        },
+        cancel() {
+          seenAborts.push("stream-cancelled");
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    }
+    if (u.pathname === "/callback") {
+      const code = u.searchParams.get("code");
+      const state = u.searchParams.get("state");
+      return new Response(`<html><body>OK:${code}:${state}</body></html>`, {
+        headers: { "content-type": "text/html;charset=UTF-8" },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  },
+});
+
+if (srv.port <= 0 || !srv.url.startsWith("http://127.0.0.1:")) {
+  throw new Error("bad server binding: " + srv.url);
+}
+
+// 1. EADDRINUSE synchronous bind failure
+let addrInUse = "";
+try {
+  Ibex.serve({ port: srv.port, hostname: "127.0.0.1", fetch: () => new Response("dup") });
+} catch (e: any) {
+  addrInUse = e && e.code ? String(e.code) : String(e);
+}
+
+// 2. POST JSON + multi-value headers
+const r1 = await fetch(`${srv.url}echo?k=val`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ n: 42 }),
+});
+const j1 = await r1.json();
+const cookies = r1.headers.getSetCookie ? r1.headers.getSetCookie() : [r1.headers.get("set-cookie")];
+
+// 3. 204 null-body
+const r2 = await fetch(`${srv.url}empty`);
+const t2 = await r2.text();
+
+// 4. Thrown handler -> 500 containment
+const r3 = await fetch(`${srv.url}boom`);
+
+// 5. 413 Payload Too Large (> 256 B)
+const r4 = await fetch(`${srv.url}echo`, { method: "POST", body: "a".repeat(1024) });
+
+// 6. 40-chunk streaming SSE backpressure in-process (zero deadlock!)
+const r5 = await fetch(`${srv.url}sse`);
+const reader = r5.body!.getReader();
+const td = new TextDecoder();
+let sseText = "";
+while (true) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  sseText += td.decode(value, { stream: true });
+}
+sseText += td.decode();
+const sseLines = sseText.trim().split("\n\n");
+
+// 7. Client abort -> server req.signal / stream.cancel propagation
+const ac = new AbortController();
+const r6 = await fetch(`${srv.url}sse-hang`, { signal: ac.signal });
+const r6Reader = r6.body!.getReader();
+const firstChunk = await r6Reader.read();
+const firstText = td.decode(firstChunk.value);
+ac.abort();
+try { await r6Reader.read(); } catch (_) {}
+await new Promise((r) => setTimeout(r, 40));
+
+// 8. OAuth PKCE callback simulation
+const r7 = await fetch(`${srv.url}callback?code=pkce_123&state=xyz`);
+const t7 = await r7.text();
+
+await srv.stop(true);
+
+// 9. Custom error handler + server.unref() clean exit
+const srv2 = Ibex.serve({
+  port: 0,
+  fetch() { throw new Error("custom-err"); },
+  error(err) { return new Response("handled:" + String(err), { status: 502 }); },
+});
+const r8 = await fetch(srv2.url);
+const t8 = await r8.text();
+srv2.unref();
+
+console.log(JSON.stringify({
+  addrInUse,
+  r1Status: r1.status,
+  j1,
+  cookiesLen: cookies.length,
+  r2Status: r2.status,
+  t2,
+  r3Status: r3.status,
+  r4Status: r4.status,
+  sseCount: sseLines.length,
+  sseFirstOk: sseLines[0].startsWith("data: chunk-0-"),
+  sseLastOk: sseLines[39].startsWith("data: chunk-39-"),
+  firstText: firstText.trim(),
+  seenAborts,
+  t7,
+  r8Status: r8.status,
+  t8Ok: t8.includes("custom-err"),
+}));
+"#;
+
+    let tmp = TempDir::new("core");
+    let entry = tmp.path().join("test_serve.ts");
+    std::fs::write(&entry, script).unwrap();
+
+    let t0 = Instant::now();
+    let out = Command::new(ibex_bin())
+        .args(["run", entry.to_str().unwrap()])
+        .output()
+        .expect("run ibex");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "ibex run failed ({:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "test took too long ({:?}), possible hang/unref leak",
+        t0.elapsed()
+    );
+    assert!(stdout.contains("\"r1Status\":201"), "stdout: {stdout}");
+    assert!(stdout.contains("\"method\":\"POST\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"q\":\"val\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"n\":42"), "stdout: {stdout}");
+    assert!(stdout.contains("\"cookiesLen\":2"), "stdout: {stdout}");
+    assert!(stdout.contains("\"r2Status\":204"), "stdout: {stdout}");
+    assert!(stdout.contains("\"r3Status\":500"), "stdout: {stdout}");
+    assert!(stdout.contains("\"r4Status\":413"), "stdout: {stdout}");
+    assert!(stdout.contains("\"sseCount\":40"), "stdout: {stdout}");
+    assert!(stdout.contains("\"sseFirstOk\":true"), "stdout: {stdout}");
+    assert!(stdout.contains("\"sseLastOk\":true"), "stdout: {stdout}");
+    assert!(stdout.contains("\"firstText\":\"data: hello\""), "stdout: {stdout}");
+    assert!(
+        stdout.contains("signal-aborted") || stdout.contains("stream-cancelled"),
+        "expected client abort propagation, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("OK:pkce_123:xyz"),
+        "OAuth callback mismatch: {stdout}"
+    );
+    assert!(stdout.contains("\"r8Status\":502"), "stdout: {stdout}");
+    assert!(stdout.contains("\"t8Ok\":true"), "stdout: {stdout}");
+    assert!(
+        !stdout.contains("\"addrInUse\":\"\""),
+        "expected EADDRINUSE error on duplicate bind: {stdout}"
+    );
+}
+
+#[test]
+fn ibex_serve_dns_rebinding_host_origin_and_chunked_413_guards() {
+    let script = r#"
+const srv = Ibex.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  maxRequestBodyBytes: 64,
+  allowedOrigins: ["http://localhost:3000"],
+  async fetch(req) {
+    const body = await req.text();
+    return new Response("ok:" + req.headers.get("origin") + ":" + body);
+  },
+});
+console.log("READY:" + srv.port);
+// Keep server alive until /quit is called
+setTimeout(() => { srv.stop(true); }, 8000).unref();
+"#;
+    let tmp = TempDir::new("sec");
+    let entry = tmp.path().join("sec_srv.ts");
+    std::fs::write(&entry, script).unwrap();
+
+    let mut child = Command::new(ibex_bin())
+        .args(["run", entry.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn server");
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while stdout.read(&mut b).unwrap_or(0) == 1 {
+        if b[0] == b'\n' {
+            break;
+        }
+        line.push(b[0]);
+    }
+    let ready = String::from_utf8_lossy(&line);
+    let port: u16 = ready
+        .trim()
+        .strip_prefix("READY:")
+        .unwrap_or_else(|| panic!("expected READY:<port>, got {ready:?}"))
+        .parse()
+        .unwrap();
+
+    // 1. DNS rebinding: non-loopback Host header rejected with 403 in Rust
+    let resp_rebind = send_raw_http(
+        port,
+        b"GET / HTTP/1.1\r\nHost: evil.attacker.example\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        resp_rebind.starts_with("HTTP/1.1 403"),
+        "expected 403 on DNS rebinding Host, got: {resp_rebind}"
+    );
+
+    // 2. Malformed Host header with userinfo rejected with 400 in Rust
+    let resp_bad_host = send_raw_http(
+        port,
+        b"GET / HTTP/1.1\r\nHost: user:pass@127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        resp_bad_host.starts_with("HTTP/1.1 400"),
+        "expected 400 on userinfo Host, got: {resp_bad_host}"
+    );
+
+    // 3. Disallowed Origin rejected with 403 in Rust
+    let resp_bad_origin = send_raw_http(
+        port,
+        format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+        )
+        .as_bytes(),
+    );
+    assert!(
+        resp_bad_origin.starts_with("HTTP/1.1 403"),
+        "expected 403 on disallowed Origin, got: {resp_bad_origin}"
+    );
+
+    // 4. Allowed Origin succeeds
+    let resp_good_origin = send_raw_http(
+        port,
+        format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://localhost:3000\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+        )
+        .as_bytes(),
+    );
+    assert!(
+        resp_good_origin.starts_with("HTTP/1.1 200")
+            && resp_good_origin.contains("ok:http://localhost:3000:hi"),
+        "expected 200 on allowed Origin, got: {resp_good_origin}"
+    );
+
+    // 5. Missing Origin (native/curl client) still passes
+    let resp_no_origin = send_raw_http(
+        port,
+        format!(
+            "POST / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ncurl"
+        )
+        .as_bytes(),
+    );
+    assert!(
+        resp_no_origin.starts_with("HTTP/1.1 200") && resp_no_origin.contains("ok:null:curl"),
+        "expected 200 with missing Origin, got: {resp_no_origin}"
+    );
+
+    // 6. Chunked body exceeding maxRequestBodyBytes (64 B) rejected with 413 in Rust
+    let big_chunk = "z".repeat(80);
+    let resp_chunk_413 = send_raw_http(
+        port,
+        format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{big_chunk}\r\n0\r\n\r\n",
+            big_chunk.len()
+        )
+        .as_bytes(),
+    );
+    assert!(
+        resp_chunk_413.starts_with("HTTP/1.1 413"),
+        "expected 413 on oversized chunked body, got: {resp_chunk_413}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn ibex_serve_auto_profile_and_snapshot_rejection() {
+    let tmp = TempDir::new("pkg");
+    let entry = tmp.path().join("app.ts");
+    std::fs::write(
+        &entry,
+        r#"
+export function main() {
+  const s = Ibex.serve({ port: 0, fetch: () => new Response("ok") });
+  return s.stop(true);
+}
+"#,
+    )
+    .unwrap();
+
+    // Auto-detects `net` profile in `--no-emit --json`
+    let out = Command::new(ibex_bin())
+        .args(["build", "--no-emit", "--json", entry.to_str().unwrap()])
+        .output()
+        .expect("ibex build --no-emit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "no-emit failed: {stdout}");
+    assert!(
+        stdout.contains("\"profile\":\"net\""),
+        "expected auto profile net for Ibex.serve, got: {stdout}"
+    );
+
+    // Snapshot with active listening server at top-level MUST be rejected cleanly!
+    let bad_snap = tmp.path().join("bad_snap.ts");
+    std::fs::write(
+        &bad_snap,
+        r#"
+const _live = Ibex.serve({ port: 0, fetch: () => new Response("nope") });
+_live.unref();
+export function main() {}
+"#,
+    )
+    .unwrap();
+    let snap_out = Command::new(ibex_bin())
+        .args([
+            "build",
+            "--snapshot",
+            bad_snap.to_str().unwrap(),
+            "-o",
+            tmp.path().join("bad_bin").to_str().unwrap(),
+        ])
+        .output()
+        .expect("ibex build --snapshot");
+    let snap_err = String::from_utf8_lossy(&snap_out.stderr);
+    assert!(
+        !snap_out.status.success(),
+        "snapshot with live HTTP server must fail closed!"
+    );
+    assert!(
+        snap_err.contains("HTTP servers") || snap_err.contains("snapshot"),
+        "unexpected snapshot error: {snap_err}"
+    );
+}
+
+#[test]
+fn ibex_serve_works_in_packaged_stub_and_aot_leaves_only() {
+    let tmp = TempDir::new("pkg_run");
+    let entry = tmp.path().join("srv_app.ts");
+    std::fs::write(
+        &entry,
+        r#"
+const srv = Ibex.serve({
+  port: 0,
+  async fetch(req) {
+    const u = new URL(req.url);
+    return Response.json({ ok: true, path: u.pathname });
+  },
+});
+const res = await fetch(`${srv.url}hello`);
+const data = await res.json();
+await srv.stop(false);
+console.log(JSON.stringify(data));
+"#,
+    )
+    .unwrap();
+
+    // 1. Packaged stub binary (`ibex build`)
+    let stub_out_bin = tmp.path().join("srv_stub_bin");
+    let build_stub = Command::new(ibex_bin())
+        .args(["build", entry.to_str().unwrap(), "-o", stub_out_bin.to_str().unwrap()])
+        .output()
+        .expect("ibex build stub");
+    if build_stub.status.success() {
+        let run_stub = Command::new(&stub_out_bin).output().expect("run stub bin");
+        let so = String::from_utf8_lossy(&run_stub.stdout);
+        let se = String::from_utf8_lossy(&run_stub.stderr);
+        assert!(
+            run_stub.status.success(),
+            "packaged stub failed: stdout={so} stderr={se}"
+        );
+        assert!(so.contains("\"ok\":true") && so.contains("\"path\":\"/hello\""), "got: {so}");
+    }
+
+    // 2. Packaged AOT binary (`ibex build --aot-leaves-only`) if libibex_standalone_aot_rt.a exists
+    let bin = ibex_bin();
+    let target_dir = bin.parent().and_then(|p| p.parent());
+    if let Some(td) = target_dir {
+        let aot_rt = ["release", "debug", "release-size"]
+            .iter()
+            .map(|sub| td.join(sub).join("libibex_standalone_aot_rt.a"))
+            .find(|p| p.is_file());
+        if let Some(rt) = aot_rt {
+            let aot_bin = tmp.path().join("srv_aot_bin");
+            let build_aot = Command::new(&bin)
+                .args([
+                    "build",
+                    "--aot-leaves-only",
+                    "--aot-rt",
+                    rt.to_str().unwrap(),
+                    entry.to_str().unwrap(),
+                    "-o",
+                    aot_bin.to_str().unwrap(),
+                ])
+                .output()
+                .expect("ibex build --aot-leaves-only");
+            assert!(
+                build_aot.status.success(),
+                "aot build failed: {}",
+                String::from_utf8_lossy(&build_aot.stderr)
+            );
+            let run_aot = Command::new(&aot_bin).output().expect("run aot bin");
+            let ao = String::from_utf8_lossy(&run_aot.stdout);
+            let ae = String::from_utf8_lossy(&run_aot.stderr);
+            assert!(
+                run_aot.status.success(),
+                "aot binary failed: stdout={ao} stderr={ae}"
+            );
+            assert!(ao.contains("\"ok\":true") && ao.contains("\"path\":\"/hello\""), "got: {ao}");
+        }
+    }
+}

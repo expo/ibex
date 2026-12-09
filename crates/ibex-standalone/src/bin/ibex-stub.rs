@@ -9,7 +9,8 @@ use ibex_standalone::cli_host::{
     set_embedded_vfs, snapshot_natives,
 };
 use ibex_standalone::trailer::{
-    FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH, read_embedded_payload,
+    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
+    read_embedded_payload,
 };
 use ibex_vm::{Vm, VmConfig, VmError};
 use std::env;
@@ -166,6 +167,18 @@ fn main() {
             argv.push(exe_abs);
             argv.extend(raw_args.into_iter().skip(1));
 
+            if (embedded.flags & FLAG_CRYPTO) != 0 && !cfg!(feature = "crypto") {
+                eprintln!(
+                    "ibex-stub: binary requires `node:crypto` (`FLAG_CRYPTO`) but this stub was built without `--features crypto`; rebuild with `--profile crypto`"
+                );
+                process::exit(3);
+            }
+            if (embedded.flags & FLAG_NET) != 0 && !cfg!(feature = "net") {
+                eprintln!(
+                    "ibex-stub: binary requires `+net` (`FLAG_NET`) but this stub was built without `--features net`; rebuild with `--profile net`"
+                );
+                process::exit(3);
+            }
             if (embedded.flags & FLAG_SQLITE) != 0 && !cfg!(feature = "sqlite") {
                 eprintln!(
                     "ibex-stub: binary requires `node:sqlite` (`FLAG_SQLITE`) but this stub was built without `--features sqlite`; rebuild with `--profile sqlite`"

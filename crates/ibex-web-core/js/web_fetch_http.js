@@ -224,6 +224,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
 
   let responseMakeInternal;
   let responseMakeStreaming;
+  let responseTakeForServer;
 
   class Response {
     #status = 200;
@@ -275,6 +276,36 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           bridge.streamCancel(streamId, "null-body");
         }
         return r;
+      };
+      // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-stream buffered/streaming Response extraction for Ibex.serve
+      responseTakeForServer = (resp) => {
+        if (resp === null || resp === undefined || typeof resp !== "object" || !(#status in resp)) {
+          throw new TypeError("Ibex.serve fetch handler must return a Response");
+        }
+        if (resp.#status === 0 || resp.#type === "error") {
+          throw new TypeError("Cannot send an error Response (status 0)");
+        }
+        if (resp.bodyUsed) {
+          throw new TypeError("Response body has already been used");
+        }
+        if (resp.#body !== null && streamsInternal.isReadableStreamLocked(resp.#body)) {
+          throw new TypeError("Response body stream is locked");
+        }
+        const status = resp.#status;
+        const statusText = resp.#statusText;
+        const headers = dataInternal.headersGetRawEntries(resp.#headers);
+        if (bridge.isNullBodyStatus(status) || (!resp.#hadBody && resp.#body === null && resp.#rawBytes === null)) {
+          return { status, statusText, headers, rawBytes: null, stream: null };
+        }
+        if (resp.#body === null && resp.#rawBytes !== null) {
+          resp.#bodyUsed = true;
+          const rawBytes = resp.#rawBytes;
+          resp.#rawBytes = null;
+          return { status, statusText, headers, rawBytes, stream: null };
+        }
+        const stream = resp.#body;
+        resp.#bodyUsed = true;
+        return { status, statusText, headers, rawBytes: null, stream };
       };
     }
 
@@ -444,6 +475,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
 
   let requestIsRequest;
   let requestExtractSync;
+  let requestMakeServer;
 
   class Request {
     #method = "GET";
@@ -486,6 +518,22 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           redirect: req.#redirect,
           signal: req.#signal,
         };
+      };
+      // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-copy inbound server Request builder
+      requestMakeServer = (method, url, headerPairs, ownedBodyOrNull, signal) => {
+        const r = new Request(url);
+        r.#method = String(method);
+        r.#url = String(url);
+        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        r.#signal = signal ?? coreInternal.createAbortSignal(false, undefined);
+        if (ownedBodyOrNull !== null && ownedBodyOrNull !== undefined) {
+          r.#bodyBytes = ownedBodyOrNull;
+          r.#hadBody = true;
+        } else {
+          r.#bodyBytes = null;
+          r.#hadBody = false;
+        }
+        return r;
       };
     }
 
@@ -722,10 +770,12 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   return {
     responseMakeInternal,
     responseMakeStreaming,
+    responseTakeForServer,
     streamDeliverChunk,
     streamDeliverClose,
     streamDeliverError,
     requestExtractSync,
+    requestMakeServer,
     headersMakeImmutable: dataInternal.headersMakeImmutable,
     headersGetRawEntries: dataInternal.headersGetRawEntries,
     blobIsBlob: dataInternal.blobIsBlob,

@@ -278,7 +278,9 @@ pub fn detect_required_profile(bundle_src: &str, used_node: &[String]) -> StubPr
     let needs_net = bundle_src.contains("fetch(")
         || bundle_src.contains("globalThis.fetch")
         || bundle_src.contains("new WebSocket")
-        || bundle_src.contains("globalThis.WebSocket");
+        || bundle_src.contains("globalThis.WebSocket")
+        || bundle_src.contains("Ibex.serve")
+        || bundle_src.contains("globalThis.Ibex");
     if needs_net {
         return StubProfile::Net;
     }

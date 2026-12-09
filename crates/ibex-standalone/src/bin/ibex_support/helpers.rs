@@ -2,7 +2,11 @@
 
 use super::*;
 
-pub(super) fn locate_aot_rt_lib(explicit: Option<PathBuf>, optimize_size: bool) -> Result<PathBuf, String> {
+pub(super) fn locate_aot_rt_lib(
+    explicit: Option<PathBuf>,
+    optimize_size: bool,
+    profile: StubProfile,
+) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Ok(p);
@@ -15,43 +19,61 @@ pub(super) fn locate_aot_rt_lib(explicit: Option<PathBuf>, optimize_size: bool) 
             return Ok(pb);
         }
     }
-    let mut cands = Vec::new();
+    let names: &[&str] = match profile {
+        StubProfile::Sqlite => &["libibex_standalone_aot_rt-sqlite.a", "libibex_standalone_aot_rt.a"],
+        StubProfile::Net => &[
+            "libibex_standalone_aot_rt-net.a",
+            "libibex_standalone_aot_rt-sqlite.a",
+            "libibex_standalone_aot_rt.a",
+        ],
+        StubProfile::Crypto => &[
+            "libibex_standalone_aot_rt-crypto.a",
+            "libibex_standalone_aot_rt.a",
+        ],
+        StubProfile::Cli | StubProfile::Auto => &[
+            "libibex_standalone_aot_rt-cli.a",
+            "libibex_standalone_aot_rt.a",
+        ],
+    };
+    let mut dirs = Vec::new();
     let host = host_target_name();
     if let Ok(home) = env::var("HOME") {
-        cands.push(
-            PathBuf::from(&home)
-                .join(".ibex")
-                .join("stubs")
-                .join(host)
-                .join("libibex_standalone_aot_rt.a"),
-        );
+        dirs.push(PathBuf::from(&home).join(".ibex").join("stubs").join(host));
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        cands.push(dir.join("libibex_standalone_aot_rt.a"));
+        dirs.push(dir.to_path_buf());
         if let Some(td) = dir.parent() {
             if optimize_size {
-                cands.push(td.join("release-size/libibex_standalone_aot_rt.a"));
-                cands.push(td.join("release/libibex_standalone_aot_rt.a"));
+                dirs.push(td.join("release-size"));
+                dirs.push(td.join("release"));
             } else {
-                cands.push(td.join("release/libibex_standalone_aot_rt.a"));
-                cands.push(td.join("release-size/libibex_standalone_aot_rt.a"));
+                dirs.push(td.join("release"));
+                dirs.push(td.join("release-size"));
             }
-            cands.push(td.join("debug/libibex_standalone_aot_rt.a"));
+            dirs.push(td.join("debug"));
         }
     }
     if optimize_size {
-        cands.push(PathBuf::from("target/release-size/libibex_standalone_aot_rt.a"));
-        cands.push(PathBuf::from("target/release/libibex_standalone_aot_rt.a"));
+        dirs.push(PathBuf::from("target/release-size"));
+        dirs.push(PathBuf::from("target/release"));
     } else {
-        cands.push(PathBuf::from("target/release/libibex_standalone_aot_rt.a"));
-        cands.push(PathBuf::from("target/release-size/libibex_standalone_aot_rt.a"));
+        dirs.push(PathBuf::from("target/release"));
+        dirs.push(PathBuf::from("target/release-size"));
     }
-    cands.push(PathBuf::from("target/debug/libibex_standalone_aot_rt.a"));
-    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+    dirs.push(PathBuf::from("target/debug"));
+    for name in names {
+        for dir in &dirs {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    Err(
         "could not locate libibex_standalone_aot_rt.a; run `cargo build --profile release-size -p ibex-standalone-aot-rt` or pass `--aot-rt <path>`".to_string()
-    })
+    )
 }
 
 pub(super) struct StandaloneAotSelectOpts<'a> {
@@ -460,11 +482,13 @@ pub(super) fn capture_snapshot_payload(
         chosen_profile,
         StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
     );
-    install_cli_host_with_profile(
+    let snap_net = matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite);
+    ibex_standalone::cli_host::install_cli_host_with_net_profile(
         &mut vm,
         Vec::new(),
         opts.web_fetch,
         snap_crypto,
+        snap_net,
         !opts.no_lockdown,
     )
     .map_err(|e| format!("snapshot CLI host init failed: {e}"))?;

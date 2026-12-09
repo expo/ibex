@@ -70,7 +70,7 @@ subtle = { version = "2.6", optional = true }
 
 # Optional `+net` feature: B1-tokio/hyper + rustls (ring) + OS CA store (`rustls-platform-verifier`)
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util", "macros"], optional = true }
-hyper = { version = "1", default-features = false, features = ["client", "http1"], optional = true }
+hyper = { version = "1", default-features = false, features = ["client", "server", "http1"], optional = true }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"], optional = true }
 http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }

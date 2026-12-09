@@ -37,4 +37,7 @@ fn main() {
     if env::var_os("CARGO_FEATURE_SQLITE").is_some() {
         compile_shim(&out_dir, "js/cli_sqlite.js", "cli_sqlite.ibc");
     }
+    if env::var_os("CARGO_FEATURE_NET").is_some() {
+        compile_shim(&out_dir, "js/cli_http_server.js", "cli_http_server.ibc");
+    }
 }

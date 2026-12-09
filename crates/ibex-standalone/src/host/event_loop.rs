@@ -21,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "net")]
+use crate::host::http_server_ops::{HttpServerControl, HttpServerEvent};
+#[cfg(feature = "net")]
 use crate::host::net_ops::NetEvent;
 #[cfg(feature = "net")]
 use crate::host::ws_ops::WsEvent;
@@ -38,6 +40,8 @@ pub enum HostEvent {
     Net(NetEvent),
     #[cfg(feature = "net")]
     Ws(WsEvent),
+    #[cfg(feature = "net")]
+    HttpServer(HttpServerEvent),
     /// Embedder wake signal (e.g., inbound Contract `Call` or shutdown request).
     Wake,
 }
@@ -93,6 +97,10 @@ pub struct EventLoop {
     next_child_id: u64,
     pub children: HashMap<u64, ChildControl>,
     active_net_handles: usize,
+    #[cfg(feature = "net")]
+    pub http_servers: HashMap<u64, HttpServerControl>,
+    #[cfg(feature = "net")]
+    pub in_flight_http_requests: usize,
 }
 
 impl EventLoop {
@@ -113,10 +121,25 @@ impl EventLoop {
             next_child_id: 1,
             children: HashMap::new(),
             active_net_handles: 0,
+            #[cfg(feature = "net")]
+            http_servers: HashMap::new(),
+            #[cfg(feature = "net")]
+            in_flight_http_requests: 0,
+        }
+    }
+
+    pub fn shutdown_http_servers(&mut self) {
+        #[cfg(feature = "net")]
+        {
+            for (_, mut ctrl) in self.http_servers.drain() {
+                ctrl.trigger_shutdown(true);
+            }
+            self.in_flight_http_requests = 0;
         }
     }
 
     pub fn reset(&mut self) {
+        self.shutdown_http_servers();
         *self = Self::new();
     }
 
@@ -294,21 +317,32 @@ impl EventLoop {
         // Matching Node.js semantics, `process.on("SIGINT"|"SIGTERM")` does NOT ref the
         // event loop on its own — it intercepts signals while timers, stdin, children,
         // or network handles are active, and exits cleanly once real work finishes.
+        #[cfg(feature = "net")]
+        let has_http_srv = self.http_servers.values().any(|s| s.refed)
+            || self.in_flight_http_requests > 0;
+        #[cfg(not(feature = "net"))]
+        let has_http_srv = false;
         self.ref_timers > 0
             || self.stdin_refed
             || !self.children.is_empty()
             || self.active_net_handles > 0
+            || has_http_srv
     }
 
     /// Reject `--snapshot` capture if any live timer, stdin stream, child, or net handle is open.
     pub fn check_snapshot_clean(&self) -> Result<(), String> {
+        #[cfg(feature = "net")]
+        let has_http_srv = !self.http_servers.is_empty() || self.in_flight_http_requests > 0;
+        #[cfg(not(feature = "net"))]
+        let has_http_srv = false;
         if !self.timers.is_empty()
             || self.stdin_started
             || !self.children.is_empty()
             || self.active_net_handles > 0
+            || has_http_srv
         {
             return Err(
-                "cannot capture --snapshot while timers, stdin, child processes, or network requests are active"
+                "cannot capture --snapshot while timers, stdin, child processes, HTTP servers, or network requests are active"
                     .to_string(),
             );
         }
@@ -345,6 +379,12 @@ impl EventLoop {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
         }
+    }
+}
+
+impl Drop for EventLoop {
+    fn drop(&mut self) {
+        self.shutdown_http_servers();
     }
 }
 

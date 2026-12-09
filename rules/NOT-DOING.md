@@ -22,7 +22,12 @@ without JSON serialization. Everything not required by that does not exist.
   for prebuilt `.ibc` single-file TypeScript CLI packaging over a minimal Tier 1 CLI subset,
   linking 0 bytes into `ibex-vm`/`ibex-cli`; in exchange, Tier 2 server networking
   `node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`, N-API addons, and default per-app
-  Clang AOT CLI packaging are explicitly kept off the doing-list.)*
+  Clang AOT CLI packaging are explicitly kept off the doing-list. Narrow follow-up trade,
+  2026-12-09, LLP 0019.002: added a loopback-default Web Fetch HTTP/1.1 listener `Ibex.serve`
+  inside `crates/ibex-standalone`'s opt-in `+net` feature to unblock OAuth PKCE callbacks,
+  Web-standard Streamable HTTP/SSE MCP endpoints, and in-process HTTP tests; in exchange,
+  any `node:http` server compatibility layer and the conditional `edge-api-hono` throughput
+  server revisit from LLP 0019 §4 are taken permanently off the pre-1.0 doing-list.)*
 - **A bespoke JS/TS parser from scratch.** Reuse an ultra-fast Rust frontend (e.g., Oxc) for
   parsing and TypeScript stripping unless measurements force a custom parser.
 - **Runtime `eval` before the AOT VM meets the Hermes bar.** Keep scoping and bytecode

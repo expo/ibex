@@ -784,3 +784,77 @@ pub fn extract_fetch_request(
     let signal = sig_v.is_object().then_some(sig_v);
     Ok((req, signal))
 }
+
+/// Construct a zero-copy inbound server `Request` with immutable `Headers`, owned body bytes,
+/// and a live `AbortSignal` (`LLP 0019.002` §2).
+///
+/// @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-copy server Request builder
+pub fn make_server_request(
+    vm: &mut Vm,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<Vec<u8>>,
+    signal: Value,
+) -> Result<Value, VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal("web-fetch tier is not installed".into()));
+    }
+    let mut scope = vm.root_scope();
+    let h_sig = scope.root(signal);
+    let m_s = scope.vm().alloc_str(method).map_err(|_| VmError::OutOfMemory)?;
+    let h_m = scope.root(Value::from_string(m_s));
+    let u_s = scope.vm().alloc_str(url).map_err(|_| VmError::OutOfMemory)?;
+    let h_u = scope.root(Value::from_string(u_s));
+    let hdr_arr = alloc_array(scope.vm(), headers.len(), ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_hdrs = scope.root(Value::from_object(hdr_arr));
+    for (k, v) in headers {
+        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let h_pair = scope.root(Value::from_object(pair));
+        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
+        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
+        let pv = scope.get(h_pair);
+        let hp = scope.get_ptr(h_hdrs);
+        let _ = array_push(scope.vm(), hp, pv);
+    }
+    let body_v = match body {
+        Some(bytes) => alloc_u8_array_owned(scope.vm(), bytes).map_err(|_| VmError::OutOfMemory)?,
+        None => Value::NULL,
+    };
+    let h_body = scope.root(body_v);
+    let a_fn = scope.vm().roots.atoms.intern("requestMakeServer");
+    let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
+    let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
+    let args = [
+        scope.get(h_m),
+        scope.get(h_u),
+        scope.get(h_hdrs),
+        scope.get(h_body),
+        scope.get(h_sig),
+    ];
+    scope
+        .vm()
+        .call_value(func, Value::UNDEFINED, &args)
+        .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Extract `{ status, statusText, headers, rawBytes, stream }` from a JS `Response` for server
+/// delivery without lazily instantiating a `ReadableStream` on buffered responses (`LLP 0019.002` §2).
+///
+/// @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — buffered/streaming server Response extraction
+pub fn take_server_response(vm: &mut Vm, resp: Value) -> Result<Value, Value> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(vm.make_type_error("web-fetch tier is not installed"));
+    }
+    let a_fn = vm.roots.atoms.intern("responseTakeForServer");
+    let func = get_prop_by_atom(vm, slot, a_fn);
+    vm.call_value(func, Value::UNDEFINED, &[resp])
+}

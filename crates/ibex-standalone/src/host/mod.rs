@@ -11,6 +11,8 @@ pub mod crypto_ops;
 pub mod event_loop;
 pub mod fs_ops;
 #[cfg(feature = "net")]
+pub mod http_server_ops;
+#[cfg(feature = "net")]
 pub mod net_ops;
 pub mod proc_ops;
 #[cfg(feature = "sqlite")]
@@ -76,6 +78,8 @@ static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_util
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
 #[cfg(feature = "sqlite")]
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
+#[cfg(feature = "net")]
+static CLI_HTTP_SERVER_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
 
 thread_local! {
     pub(crate) static CLI_ARGV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -117,14 +121,23 @@ fn purge_allocator_pages() {
 /// Handle returned by [`install_cli_host`] or [`attach_restored_cli_host`].
 pub struct CliHostHandle {
     root_idx: usize,
+    #[cfg_attr(not(feature = "net"), allow(dead_code))]
+    http_server_root_idx: Option<usize>,
     idle_since: Cell<Option<Instant>>,
     last_idle_ext_epoch: Cell<u64>,
 }
 
+impl Drop for CliHostHandle {
+    fn drop(&mut self) {
+        EVENT_LOOP.with(|el| el.borrow_mut().shutdown_http_servers());
+    }
+}
+
 impl CliHostHandle {
-    fn new(root_idx: usize) -> Self {
+    fn new(root_idx: usize, http_server_root_idx: Option<usize>) -> Self {
         Self {
             root_idx,
+            http_server_root_idx,
             idle_since: Cell::new(None),
             last_idle_ext_epoch: Cell::new(0),
         }
@@ -273,6 +286,10 @@ impl CliHostHandle {
             HostEvent::Net(net_ev) => net_ops::handle_net_event(vm, net_ev),
             #[cfg(feature = "net")]
             HostEvent::Ws(ws_ev) => ws_ops::handle_ws_event(vm, ws_ev),
+            #[cfg(feature = "net")]
+            HostEvent::HttpServer(srv_ev) => {
+                http_server_ops::handle_http_server_event(vm, self.http_server_root_idx, srv_ev)
+            }
             HostEvent::Wake => Ok(()),
         }
     }
@@ -392,6 +409,8 @@ fn attach_restored_cli_host_inner(
     fs_ops::reset_fd_table();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
+    #[cfg(feature = "net")]
+    http_server_ops::reset_http_server_state();
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
@@ -435,12 +454,20 @@ fn attach_restored_cli_host_inner(
         ));
     }
     let root_idx = vm.push_root(handle_val);
+    let http_server_root_idx = {
+        let srv_val = vm.get_global("__ibex_http_server_handle");
+        if srv_val.is_object() {
+            Some(vm.push_root(srv_val))
+        } else {
+            None
+        }
+    };
     let atom = vm.roots.atoms.intern("refreshRuntime");
     let refresh_fn = get_prop_by_atom(vm, vm.root_at(root_idx), atom);
     vm.call_value(refresh_fn, Value::UNDEFINED, &[])
         .map_err(|exc| VmError::Thrown(vm.format_value(exc)))?;
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx))
+    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
 }
 
 fn run_shim_init(vm: &mut Vm, ibc: &[u8], args: &[Value]) -> Result<Value, VmError> {
@@ -482,7 +509,14 @@ pub fn install_cli_host(
     enable_web_fetch: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_with_profile(vm, argv, enable_web_fetch, cfg!(feature = "crypto"), lockdown)
+    install_cli_host_with_net_profile(
+        vm,
+        argv,
+        enable_web_fetch,
+        cfg!(feature = "crypto"),
+        cfg!(feature = "net") && enable_web_fetch,
+        lockdown,
+    )
 }
 
 /// Install CLI host matching a specific target stub profile (used by `ibex-build --snapshot` so
@@ -494,7 +528,36 @@ pub fn install_cli_host_with_profile(
     enable_crypto: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_inner(vm, argv, enable_web_fetch, enable_crypto, lockdown, None)
+    install_cli_host_inner(
+        vm,
+        argv,
+        enable_web_fetch,
+        enable_crypto,
+        cfg!(feature = "net") && enable_web_fetch,
+        lockdown,
+        None,
+    )
+}
+
+/// Like [`install_cli_host_with_profile`], explicitly gating `+net` (`fetch`, `WebSocket`,
+/// `Ibex.serve`) so `--profile cli|crypto` snapshots never leak `+net` globals (`LLP 0019.002` §4.4).
+pub fn install_cli_host_with_net_profile(
+    vm: &mut Vm,
+    argv: Vec<String>,
+    enable_web_fetch: bool,
+    enable_crypto: bool,
+    enable_net: bool,
+    lockdown: bool,
+) -> Result<CliHostHandle, VmError> {
+    install_cli_host_inner(
+        vm,
+        argv,
+        enable_web_fetch,
+        enable_crypto,
+        enable_net,
+        lockdown,
+        None,
+    )
 }
 
 /// Install `ibex-standalone` CLI host in embedded mode inside a parent host that owns the
@@ -512,6 +575,7 @@ pub fn install_cli_host_embedded(
         argv,
         enable_web_fetch,
         enable_crypto,
+        cfg!(feature = "net") && enable_web_fetch,
         lockdown,
         Some(embedded),
     )
@@ -548,6 +612,7 @@ fn install_cli_host_inner(
     argv: Vec<String>,
     enable_web_fetch: bool,
     enable_crypto: bool,
+    enable_net: bool,
     lockdown: bool,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
@@ -560,6 +625,8 @@ fn install_cli_host_inner(
     fs_ops::reset_fd_table();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
+    #[cfg(feature = "net")]
+    http_server_ops::reset_http_server_state();
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
@@ -595,9 +662,11 @@ fn install_cli_host_inner(
     let _ = enable_web_fetch;
 
     #[cfg(feature = "net")]
-    if enable_web_fetch {
+    if enable_web_fetch && enable_net {
         ws_ops::install_net_websocket(vm)?;
     }
+    #[cfg(not(feature = "net"))]
+    let _ = enable_net;
 
     #[cfg(feature = "crypto")]
     if enable_crypto {
@@ -613,7 +682,7 @@ fn install_cli_host_inner(
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
 
     #[cfg(feature = "net")]
-    if enable_web_fetch {
+    if enable_web_fetch && enable_net {
         net_ops::install_net_fetch(vm, mod_id)?;
     }
 
@@ -698,6 +767,22 @@ fn install_cli_host_inner(
         ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
     ]);
 
+    #[cfg(feature = "net")]
+    if enable_web_fetch && enable_net {
+        ops.extend_from_slice(&[
+            ("httpSrvListen", http_server_ops::OP_HTTP_SRV_LISTEN),
+            ("httpSrvStop", http_server_ops::OP_HTTP_SRV_STOP),
+            ("httpSrvSetRef", http_server_ops::OP_HTTP_SRV_SET_REF),
+            ("httpSrvRespondFull", http_server_ops::OP_HTTP_SRV_RESPOND_FULL),
+            ("httpSrvRespHead", http_server_ops::OP_HTTP_SRV_RESP_HEAD),
+            ("httpSrvRespChunk", http_server_ops::OP_HTTP_SRV_RESP_CHUNK),
+            ("httpSrvRespEnd", http_server_ops::OP_HTTP_SRV_RESP_END),
+            ("httpSrvRespAbort", http_server_ops::OP_HTTP_SRV_RESP_ABORT),
+            ("httpSrvMakeRequest", http_server_ops::OP_HTTP_SRV_MAKE_REQUEST),
+            ("httpSrvTakeResponse", http_server_ops::OP_HTTP_SRV_TAKE_RESPONSE),
+        ]);
+    }
+
     for (name, op_id) in ops {
         let fn_ptr = alloc_external_native_fn(vm, name, mod_id, op_id).map_err(|_| {
             vm.pop_roots(r_b);
@@ -737,14 +822,37 @@ fn install_cli_host_inner(
         run_shim_init(vm, CLI_SQLITE_IBC, &[b4, h4]).inspect_err(|_| vm.pop_roots(r_b))?;
     }
 
+    #[allow(unused_mut)]
+    let mut http_server_val = Value::UNDEFINED;
+    #[cfg(feature = "net")]
+    if enable_web_fetch && enable_net {
+        let b5 = vm.root_at(r_b);
+        http_server_val =
+            run_shim_init(vm, CLI_HTTP_SERVER_IBC, &[b5]).inspect_err(|_| vm.pop_roots(r_b))?;
+        let r_srv = vm.push_root(http_server_val);
+        let a_srv = vm.roots.atoms.intern("__ibex_http_server_handle");
+        let g = vm.roots.intrinsics.global_obj;
+        let sv = vm.root_at(r_srv);
+        put_own_prop_unchecked(vm, g, a_srv, sv).map_err(|_| {
+            vm.pop_roots(r_b);
+            VmError::OutOfMemory
+        })?;
+        http_server_val = vm.root_at(r_srv);
+    }
+
     let final_h = vm.root_at(r_h);
     vm.pop_roots(r_b);
     let root_idx = vm.push_root(final_h);
+    let http_server_root_idx = if http_server_val.is_object() {
+        Some(vm.push_root(http_server_val))
+    } else {
+        None
+    };
     if has_invalidate {
         install_tui_global(vm, mod_id)?;
     }
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx))
+    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
 }
 
 fn dispatch_cli_host(
@@ -764,6 +872,8 @@ fn dispatch_cli_host(
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
         80..=89 => net_ops::dispatch_net(vm, args, op),
+        #[cfg(feature = "net")]
+        90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
         _ => Ok(Value::UNDEFINED),
     }
 }
