@@ -32,7 +32,7 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::File;
 use std::future::Future;
@@ -41,6 +41,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
@@ -54,6 +55,9 @@ const MAX_STREAM_PULL_WINDOW: usize = 256 * 1024;
 const STREAM_DELIVER_CHUNK_CAP: usize = 64 * 1024;
 const MAX_PROXY_CONNECT_HEADER_LINES: usize = 128;
 const MAX_PROXY_CONNECT_HEADER_BYTES: usize = 64 * 1024;
+const POOL_MAX_IDLE_PER_KEY: usize = 6;
+const POOL_MAX_TOTAL_IDLE: usize = 32;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 
 /// Events delivered from the dedicated Tokio network thread to the single-threaded VM EventLoop.
 pub enum NetEvent {
@@ -640,12 +644,226 @@ async fn connect_via_http_proxy(proxy_url: &str, target_host: &str, target_port:
     Err("proxy CONNECT response exceeded header limit".to_string())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct PoolKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+}
+
+type Http1Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+struct IdleConn {
+    sender: Http1Sender,
+    returned_at: Instant,
+}
+
+#[derive(Default)]
+struct ConnPool {
+    idle: HashMap<PoolKey, VecDeque<IdleConn>>,
+    total_idle: usize,
+}
+
+impl ConnPool {
+    fn take(&mut self, key: &PoolKey) -> Option<Http1Sender> {
+        let now = Instant::now();
+        let queue = self.idle.get_mut(key)?;
+        while let Some(entry) = queue.pop_back() {
+            self.total_idle = self.total_idle.saturating_sub(1);
+            if now.duration_since(entry.returned_at) <= POOL_IDLE_TTL && !entry.sender.is_closed() {
+                if queue.is_empty() {
+                    self.idle.remove(key);
+                }
+                return Some(entry.sender);
+            }
+        }
+        self.idle.remove(key);
+        None
+    }
+
+    fn put(&mut self, key: PoolKey, sender: Http1Sender) {
+        if sender.is_closed() {
+            return;
+        }
+        let now = Instant::now();
+        // Opportunistically evict expired entries when approaching total cap.
+        if self.total_idle >= POOL_MAX_TOTAL_IDLE {
+            self.idle.retain(|_, q| {
+                while let Some(front) = q.front() {
+                    if now.duration_since(front.returned_at) > POOL_IDLE_TTL
+                        || front.sender.is_closed()
+                    {
+                        q.pop_front();
+                        self.total_idle = self.total_idle.saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                !q.is_empty()
+            });
+        }
+        if self.total_idle >= POOL_MAX_TOTAL_IDLE {
+            // Evict one oldest entry from any bucket.
+            if let Some(evict_key) = self.idle.keys().next().cloned()
+                && let Some(q) = self.idle.get_mut(&evict_key)
+                && q.pop_front().is_some()
+            {
+                self.total_idle = self.total_idle.saturating_sub(1);
+                if q.is_empty() {
+                    self.idle.remove(&evict_key);
+                }
+            }
+        }
+        let q = self.idle.entry(key).or_default();
+        while q.len() >= POOL_MAX_IDLE_PER_KEY {
+            q.pop_front();
+            self.total_idle = self.total_idle.saturating_sub(1);
+        }
+        q.push_back(IdleConn {
+            sender,
+            returned_at: now,
+        });
+        self.total_idle += 1;
+    }
+}
+
+thread_local! {
+    static HTTP_CONN_POOL: RefCell<ConnPool> = RefCell::new(ConnPool::default());
+}
+
+fn pool_take(key: &PoolKey) -> Option<Http1Sender> {
+    HTTP_CONN_POOL.with(|p| p.borrow_mut().take(key))
+}
+
+fn pool_put(key: PoolKey, sender: Http1Sender) {
+    HTTP_CONN_POOL.with(|p| p.borrow_mut().put(key, sender));
+}
+
+struct PooledSender {
+    key: PoolKey,
+    sender: Option<Http1Sender>,
+    reusable: bool,
+}
+
+impl PooledSender {
+    fn new(key: PoolKey, sender: Http1Sender, reusable: bool) -> Self {
+        Self {
+            key,
+            sender: Some(sender),
+            reusable,
+        }
+    }
+
+    fn return_if_reusable(mut self) {
+        if self.reusable
+            && let Some(mut sender) = self.sender.take()
+            && !sender.is_closed()
+        {
+            let key = self.key.clone();
+            tokio::task::spawn_local(async move {
+                // Only re-pool once the connection task confirms it is ready for the next request.
+                if sender.ready().await.is_ok() && !sender.is_closed() {
+                    pool_put(key, sender);
+                }
+            });
+        }
+    }
+}
+
+async fn dial_http1(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    proxy: Option<&str>,
+) -> Result<Http1Sender, String> {
+    if scheme == "https" {
+        let tcp = if let Some(px) = proxy {
+            connect_via_http_proxy(px, host, port).await?
+        } else {
+            TcpStream::connect((host, port))
+                .await
+                .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?
+        };
+        let _ = tcp.set_nodelay(true);
+        let tls_cfg = tls_config()?;
+        let connector = TlsConnector::from(tls_cfg);
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("invalid TLS server name: {host}"))?;
+        let tls_stream = connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("TLS handshake {host}: {e}"))?;
+        let io = TokioIo::new(tls_stream);
+        let (sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTP/1.1 handshake: {e}"))?;
+        tokio::task::spawn_local(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    } else {
+        let tcp = if let Some(px) = proxy {
+            let puri: Uri = px.parse().map_err(|e| format!("invalid proxy URL: {e}"))?;
+            let phost = puri.host().ok_or_else(|| "proxy missing host".to_string())?;
+            let pport = puri.port_u16().unwrap_or(8080);
+            TcpStream::connect((phost, pport))
+                .await
+                .map_err(|e| format!("proxy connect {phost}:{pport}: {e}"))?
+        } else {
+            TcpStream::connect((host, port))
+                .await
+                .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?
+        };
+        let _ = tcp.set_nodelay(true);
+        let io = TokioIo::new(tcp);
+        let (sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("HTTP/1.1 handshake: {e}"))?;
+        tokio::task::spawn_local(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    }
+}
+
+fn build_hyper_request(
+    method: &str,
+    req_target: &str,
+    host_header: &str,
+    req_headers: &Headers,
+    body_bytes: Option<Bytes>,
+) -> Result<(hyper::Request<Full<Bytes>>, bool), String> {
+    let mut builder = hyper::Request::builder()
+        .method(method)
+        .uri(req_target)
+        .header("host", host_header)
+        .header("accept-encoding", "gzip, deflate")
+        .header("user-agent", "ibex-standalone/0.1");
+
+    let mut req_closes = false;
+    for (k, v) in req_headers.raw_entries() {
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("accept-encoding") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close") {
+            req_closes = true;
+        }
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+
+    let hreq = builder
+        .body(Full::new(body_bytes.unwrap_or_default()))
+        .map_err(|e| format!("failed to build HTTP request: {e}"))?;
+    Ok((hreq, req_closes))
+}
+
 async fn send_single_hop(
     method: &str,
     url: &str,
     req_headers: &Headers,
     body_bytes: Option<Bytes>,
-) -> Result<(u16, String, Headers, hyper::body::Incoming), String> {
+) -> Result<(u16, String, Headers, hyper::body::Incoming, PooledSender), String> {
     let uri: Uri = url
         .parse()
         .map_err(|e| format!("TypeError: invalid URL {url}: {e}"))?;
@@ -676,86 +894,77 @@ async fn send_single_hop(
         path_and_query.to_string()
     };
 
-    let mut builder = hyper::Request::builder()
-        .method(method)
-        .uri(&req_target)
-        .header("host", &host_header)
-        .header("accept-encoding", "gzip, deflate")
-        .header("user-agent", "ibex-standalone/0.1");
+    let pool_key = PoolKey {
+        scheme: scheme.to_ascii_lowercase(),
+        host: host.to_ascii_lowercase(),
+        port,
+        proxy: proxy.clone(),
+    };
 
-    for (k, v) in req_headers.raw_entries() {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("accept-encoding") {
+    // Try a pooled keep-alive connection first; if the peer closed it while idle,
+    // transparently redial once with a fresh connection.
+    let mut pooled_resp = None;
+    let mut req_closes = false;
+    while let Some(mut sender) = pool_take(&pool_key) {
+        if sender.ready().await.is_err() {
             continue;
         }
-        builder = builder.header(k.as_str(), v.as_str());
+        let (hreq, closes) = build_hyper_request(
+            method,
+            &req_target,
+            &host_header,
+            req_headers,
+            body_bytes.clone(),
+        )?;
+        req_closes = closes;
+        match sender.send_request(hreq).await {
+            Ok(resp) => {
+                pooled_resp = Some((resp, sender));
+                break;
+            }
+            Err(_) => {
+                // Stale keep-alive socket; retry with next pooled conn or fresh dial.
+                continue;
+            }
+        }
     }
 
-    let hreq = builder
-        .body(Full::new(body_bytes.unwrap_or_default()))
-        .map_err(|e| format!("failed to build HTTP request: {e}"))?;
-
-    let resp = if scheme == "https" {
-        let tcp = if let Some(ref px) = proxy {
-            connect_via_http_proxy(px, &host, port).await?
-        } else {
-            TcpStream::connect((host.as_str(), port))
+    let (resp, sender) = match pooled_resp {
+        Some(v) => v,
+        None => {
+            let mut sender = dial_http1(scheme, &host, port, proxy.as_deref()).await?;
+            let (hreq, closes) = build_hyper_request(
+                method,
+                &req_target,
+                &host_header,
+                req_headers,
+                body_bytes,
+            )?;
+            req_closes = closes;
+            let resp = sender
+                .send_request(hreq)
                 .await
-                .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?
-        };
-        let tls_cfg = tls_config()?;
-        let connector = TlsConnector::from(tls_cfg);
-        let server_name = ServerName::try_from(host.clone())
-            .map_err(|_| format!("invalid TLS server name: {host}"))?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| format!("TLS handshake {host}: {e}"))?;
-        let io = TokioIo::new(tls_stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("HTTP/1.1 handshake: {e}"))?;
-        tokio::task::spawn_local(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(hreq)
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?
-    } else {
-        let tcp = if let Some(ref px) = proxy {
-            let puri: Uri = px.parse().map_err(|e| format!("invalid proxy URL: {e}"))?;
-            let phost = puri.host().ok_or_else(|| "proxy missing host".to_string())?;
-            let pport = puri.port_u16().unwrap_or(8080);
-            TcpStream::connect((phost, pport))
-                .await
-                .map_err(|e| format!("proxy connect {phost}:{pport}: {e}"))?
-        } else {
-            TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?
-        };
-        let io = TokioIo::new(tcp);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| format!("HTTP/1.1 handshake: {e}"))?;
-        tokio::task::spawn_local(async move {
-            let _ = conn.await;
-        });
-        sender
-            .send_request(hreq)
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?
+                .map_err(|e| format!("HTTP request failed: {e}"))?;
+            (resp, sender)
+        }
     };
 
     let status = resp.status().as_u16();
     let status_text = resp.status().canonical_reason().unwrap_or("").to_string();
+    let mut resp_closes = resp.version() == http::Version::HTTP_10;
     let mut out_headers = Headers::new();
     for (k, v) in resp.headers() {
         if let Ok(vs) = v.to_str() {
+            if k.as_str().eq_ignore_ascii_case("connection")
+                && vs.to_ascii_lowercase().contains("close")
+            {
+                resp_closes = true;
+            }
             let _ = out_headers.append(k.as_str(), vs);
         }
     }
-    Ok((status, status_text, out_headers, resp.into_body()))
+    let pooled = PooledSender::new(pool_key, sender, !req_closes && !resp_closes);
+    Ok((status, status_text, out_headers, resp.into_body(), pooled))
 }
 
 fn url_origin(url: &str) -> Option<(String, String, u16)> {
@@ -821,7 +1030,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
             r = hop_fut => r,
         };
 
-        let (status, status_text, headers, body) = match hop {
+        let (status, status_text, headers, body, pooled) = match hop {
             Ok(v) => v,
             Err(e) => {
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Error { id, message: e }));
@@ -841,7 +1050,7 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                         }));
                         return;
                     }
-                    RedirectMode::Manual => break (status, status_text, headers, body),
+                    RedirectMode::Manual => break (status, status_text, headers, body, pooled),
                     RedirectMode::Follow => {
                         hops += 1;
                         if hops > MAX_REDIRECTS {
@@ -876,10 +1085,10 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                 }
             }
         }
-        break (status, status_text, headers, body);
+        break (status, status_text, headers, body, pooled);
     };
 
-    let (status, status_text, mut headers, mut body) = res;
+    let (status, status_text, mut headers, mut body, pooled) = res;
     let content_enc = headers
         .get("content-encoding")
         .ok()
@@ -910,6 +1119,8 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
     }
 
     if !has_body {
+        drop(body);
+        pooled.return_if_reusable();
         return;
     }
 
@@ -1029,6 +1240,8 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
                         }
                     }
                 }
+                drop(body);
+                pooled.return_if_reusable();
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Close { id }));
                 return;
             }

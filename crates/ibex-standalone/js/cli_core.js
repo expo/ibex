@@ -587,6 +587,7 @@ export function init(host) {
   stdoutStream.isTTY = host.isTty(1);
   stdoutStream.columns = ttySz.columns;
   stdoutStream.rows = ttySz.rows;
+  stdoutStream.getWindowSize = () => [stdoutStream.columns, stdoutStream.rows];
   stdoutStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stdoutWrite(bytes);
@@ -599,6 +600,7 @@ export function init(host) {
   stderrStream.isTTY = host.isTty(2);
   stderrStream.columns = ttySz.columns;
   stderrStream.rows = ttySz.rows;
+  stderrStream.getWindowSize = () => [stderrStream.columns, stderrStream.rows];
   stderrStream.write = function (chunk, enc, cb) {
     const bytes = typeof chunk === "string" ? toUtf8Bytes(chunk) : Buffer.from(chunk);
     host.stderrWrite(bytes);
@@ -608,23 +610,50 @@ export function init(host) {
   };
 
   const proc = new EventEmitter();
+  function syncSigwinchWatch() {
+    const active =
+      proc.listenerCount("SIGWINCH") > 0 ||
+      stdoutStream.listenerCount("resize") > 0 ||
+      stderrStream.listenerCount("resize") > 0;
+    host.signalWatch("SIGWINCH", active);
+  }
+  for (const s of [stdoutStream, stderrStream]) {
+    const oOn = s.on.bind(s);
+    const oPre = s.prependListener.bind(s);
+    const oOff = s.off.bind(s);
+    const oRm = s.removeAllListeners.bind(s);
+    s.on = function (type, fn) { oOn(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
+    s.prependListener = function (type, fn) { oPre(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
+    s.off = function (type, fn) { oOff(type, fn); if (type === "resize") syncSigwinchWatch(); return this; };
+    s.removeAllListeners = function (type) { oRm(type); if (type === undefined || type === "resize") syncSigwinchWatch(); return this; };
+  }
   const origProcOn = proc.on.bind(proc);
+  const origProcPrepend = proc.prependListener.bind(proc);
   const origProcOff = proc.off.bind(proc);
   const origProcRemoveAll = proc.removeAllListeners.bind(proc);
   proc.on = function (type, fn) {
     origProcOn(type, fn);
     if (type === "SIGINT" || type === "SIGTERM") host.signalWatch(type, true);
+    else if (type === "SIGWINCH") syncSigwinchWatch();
+    return this;
+  };
+  proc.prependListener = function (type, fn) {
+    origProcPrepend(type, fn);
+    if (type === "SIGINT" || type === "SIGTERM") host.signalWatch(type, true);
+    else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
   proc.off = function (type, fn) {
     origProcOff(type, fn);
     if ((type === "SIGINT" || type === "SIGTERM") && proc.listenerCount(type) === 0) host.signalWatch(type, false);
+    else if (type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
   proc.removeAllListeners = function (type) {
     origProcRemoveAll(type);
     if (type === undefined || type === "SIGINT") host.signalWatch("SIGINT", false);
     if (type === undefined || type === "SIGTERM") host.signalWatch("SIGTERM", false);
+    if (type === undefined || type === "SIGWINCH") syncSigwinchWatch();
     return this;
   };
   proc.argv = host.getArgv();
@@ -707,7 +736,18 @@ export function init(host) {
       ch.emit("error", new Error(String(payload)));
     }
   }
-  function onSignal(sig) { proc.emit(sig, sig); }
+  function onSignal(sig) {
+    if (sig === "SIGWINCH") {
+      const sz = host.ttySize();
+      stdoutStream.columns = sz.columns;
+      stdoutStream.rows = sz.rows;
+      stderrStream.columns = sz.columns;
+      stderrStream.rows = sz.rows;
+      stdoutStream.emit("resize");
+      stderrStream.emit("resize");
+    }
+    proc.emit(sig, sig);
+  }
   function onBeforeExit(code) { proc.emit("beforeExit", code); }
   function onExit(code) { proc.emit("exit", code); }
 

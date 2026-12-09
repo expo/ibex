@@ -9,8 +9,8 @@ use crate::SUPPORTED_NODE_BUILTINS;
 use crate::bundler::{ALL_NODE_BARE, NODE_NAMED_EXPORTS, StubProfile};
 use ibex_aot::leaf_cache::{self, Sha256Hasher, TrustedCacheDir};
 use ibex_compile::{
-    CompileDiagnostic, CompileOptions, ImportKind, ModuleFormat, ModuleResolver, ResolveError,
-    ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
+    CompileDiagnostic, CompileLimits, CompileOptions, ImportKind, ModuleFormat, ModuleResolver,
+    ResolveError, ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
 use oxc_resolver::{ModuleType, ResolveOptions, Resolver};
 use std::collections::{BTreeSet, HashMap};
@@ -738,6 +738,10 @@ pub fn compile_entry_native_with_mode_opts(
     let opts = CompileOptions {
         filename: entry_id.clone(),
         return_module_namespace,
+        limits: CompileLimits {
+            max_functions: 65_536,
+            ..CompileLimits::default()
+        },
         ..CompileOptions::default()
     };
 

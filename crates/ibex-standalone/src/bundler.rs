@@ -6,7 +6,7 @@ use crate::native_resolver::{
     CompiledIbxLeaf, IbxLinkMode, NativeCompileError, NativeCompileResult,
     compile_entry_native_with_mode_opts,
 };
-use ibex_compile::{CompileDiagnostic, CompileOptions, compile_source};
+use ibex_compile::{CompileDiagnostic, CompileLimits, CompileOptions, compile_source};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -155,6 +155,11 @@ pub fn compile_entry_detailed_with_opts(
     let compile_opts = CompileOptions {
         filename: entry.to_string_lossy().into_owned(),
         return_module_namespace,
+        limits: CompileLimits {
+            max_source_bytes: 16 * 1024 * 1024,
+            max_functions: 65_536,
+            ..CompileLimits::default()
+        },
         ..CompileOptions::default()
     };
     let ibc_bytes = compile_source(&bundle_src, &compile_opts).map_err(|e| BundleError {

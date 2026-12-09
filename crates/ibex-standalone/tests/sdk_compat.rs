@@ -262,3 +262,194 @@ process.exit(0);
         r#"{"utf8Ok":true,"asciiOk":true,"constsOk":true,"fsSize":14,"bytesRead":4,"prefix":"ibex","full":"ibex-handle-ok","globalOk":true,"ptSeen":"pass-through","gotSpawn":true,"childOut":"child-ok","sseOk":true}"#
     );
 }
+
+#[test]
+fn http_keep_alive_pool_reuses_single_tcp_connection_and_handles_peer_close() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test server");
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = accepts.clone();
+
+    // Serve multiple keep-alive requests on one connection; close on `/close`.
+    let srv_thread = thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let conn_idx = accepts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut req_line = String::new();
+                match reader.read_line(&mut req_line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                loop {
+                    let mut h = String::new();
+                    match reader.read_line(&mut h) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if h == "\r\n" || h == "\n" {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let close = path == "/close" || path == "/done";
+                let body = format!("{{\"conn\":{conn_idx},\"path\":\"{path}\"}}");
+                let conn_hdr = if close { "close" } else { "keep-alive" };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(resp.as_bytes()).is_err() {
+                    break;
+                }
+                if close {
+                    break;
+                }
+            }
+            if req_line_was_done(accepts_srv.load(Ordering::SeqCst)) {
+                break;
+            }
+        }
+    });
+
+    fn req_line_was_done(n: usize) -> bool {
+        n >= 2
+    }
+
+    let tmp = TempDir::new("keepalive");
+    let entry = tmp.path().join("ka.ts");
+    std::fs::write(
+        &entry,
+        format!(
+            r#"
+const base = "http://127.0.0.1:{port}";
+const conns: number[] = [];
+for (let i = 0; i < 4; i++) {{
+  const r = await fetch(`${{base}}/req-${{i}}`);
+  const d = await r.json();
+  conns.push(d.conn);
+}}
+// Ask server to close the keep-alive socket, then verify next request transparently redials
+const rClose = await fetch(`${{base}}/close`);
+const dClose = await rClose.json();
+const rAfter = await fetch(`${{base}}/done`);
+const dAfter = await rAfter.json();
+console.log(JSON.stringify({{ conns, closeConn: dClose.conn, afterConn: dAfter.conn }}));
+"#
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(ibex_bin())
+        .args(["run", "--bundler", "native", entry.to_str().unwrap()])
+        .output()
+        .expect("ibex run keepalive");
+    let _ = srv_thread.join();
+    assert!(
+        out.status.success(),
+        "keepalive test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"conns":[1,1,1,1],"closeConn":1,"afterConn":2}"#
+    );
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "expected 5 keep-alive requests on conn #1 and 1 fresh dial on conn #2"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigwinch_updates_tty_and_emits_stdout_resize_without_terminating() {
+    let tmp = TempDir::new("sigwinch");
+    let entry = tmp.path().join("resize.ts");
+    std::fs::write(
+        &entry,
+        r#"
+import { spawnSync } from "node:child_process";
+
+let resizeEvents = 0;
+let winchEvents = 0;
+let winSize: number[] = [];
+
+process.stdout.on("resize", () => {
+  resizeEvents++;
+  winSize = process.stdout.getWindowSize();
+});
+process.on("SIGWINCH", () => {
+  winchEvents++;
+});
+
+// Send SIGWINCH to ourselves via /bin/kill; must NOT terminate the process.
+setTimeout(() => {
+  spawnSync("/bin/kill", ["-WINCH", String(process.pid)]);
+}, 20);
+
+setTimeout(() => {
+  console.log(JSON.stringify({
+    resizeEvents,
+    winchEvents,
+    hasWinSize: winSize.length === 2 && winSize[0] > 0 && winSize[1] > 0,
+  }));
+}, 120);
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(ibex_bin())
+        .args(["run", "--bundler", "native", entry.to_str().unwrap()])
+        .output()
+        .expect("ibex run sigwinch");
+    assert!(
+        out.status.success(),
+        "sigwinch test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"resizeEvents":1,"winchEvents":1,"hasWinSize":true}"#
+    );
+}
+
+#[test]
+fn coding_agent_dogfood_example_passes_self_test() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let example = manifest_dir.join("../../examples/coding-agent-dogfood.ts");
+    let out = Command::new(ibex_bin())
+        .args([
+            "run",
+            "--bundler",
+            "native",
+            example.to_str().unwrap(),
+            "--",
+            "--self-test",
+        ])
+        .output()
+        .expect("ibex run dogfood");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "dogfood example failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("\"ok\":true")
+            && stdout.contains("\"turns\":2")
+            && stdout.contains("\"toolExecs\":2")
+            && stdout.contains("\"dbTurns\":3"),
+        "unexpected dogfood output: {stdout}"
+    );
+}

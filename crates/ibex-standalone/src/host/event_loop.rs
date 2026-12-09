@@ -306,6 +306,7 @@ impl EventLoop {
         let bit = match sig {
             "SIGINT" => 1usize,
             "SIGTERM" => 2usize,
+            "SIGWINCH" => 4usize,
             _ => return,
         };
         let prev = SIGNAL_WATCH_MASK.load(Ordering::Relaxed);
@@ -403,7 +404,15 @@ static SIGNAL_TX: Mutex<Option<(Sender<HostEvent>, ibex_vm::InterruptHandle)>> =
 extern "C" fn unix_signal_handler(sig: libc::c_int) {
     let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
-        let byte: u8 = if sig == libc::SIGINT { 1 } else { 2 };
+        let byte: u8 = if sig == libc::SIGINT {
+            1
+        } else if sig == libc::SIGTERM {
+            2
+        } else if sig == libc::SIGWINCH {
+            3
+        } else {
+            return;
+        };
         unsafe {
             let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
         }
@@ -458,6 +467,7 @@ pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::Interrupt
         unsafe {
             libc::signal(libc::SIGINT, unix_signal_handler as *const () as libc::sighandler_t);
             libc::signal(libc::SIGTERM, unix_signal_handler as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGWINCH, unix_signal_handler as *const () as libc::sighandler_t);
         }
         thread::spawn(move || {
             let mut buf = [0u8; 16];
@@ -467,6 +477,16 @@ pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::Interrupt
                     continue;
                 }
                 for &b in &buf[..n as usize] {
+                    if b == 3 {
+                        // SIGWINCH is non-fatal by default; deliver only when watched.
+                        let watched = (SIGNAL_WATCH_MASK.load(Ordering::Relaxed) & 4usize) != 0;
+                        if watched
+                            && let Some((ref tx, _)) = *SIGNAL_TX.lock().unwrap()
+                        {
+                            let _ = tx.send(HostEvent::Signal("SIGWINCH"));
+                        }
+                        continue;
+                    }
                     let (sig_name, bit, exit_code) = if b == 1 {
                         ("SIGINT", 1usize, 130)
                     } else {
