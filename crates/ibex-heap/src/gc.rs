@@ -27,7 +27,9 @@ pub const TEMPLATE_END: u32 = 64 * 1024;
 pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 /// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
-pub const MIN_EXTERNAL_GC_BYTES: usize = 512 * 1024;
+/// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
+/// stop-the-world major GC sweeps on transient 64 KiB HTTP chunks during live JSON/Markdown work.
+pub const MIN_EXTERNAL_GC_BYTES: usize = 2 * 1024 * 1024;
 const POISON_BYTE: u8 = 0xDE;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -68,6 +70,8 @@ pub struct Heap {
     /// External payloads tracked against the realm byte cap + O(1) slot freelist.
     pub(crate) externals: Vec<ExternalPayload>,
     pub(crate) external_free: Vec<u32>,
+    /// External slot IDs owned by nursery cells — swept in O(nursery) during `collect_minor`.
+    pub(crate) young_externals: Vec<u32>,
     pub(crate) external_gc_threshold: usize,
     pub(crate) external_gc_bytes: usize,
     pub(crate) external_bytes: usize,
@@ -153,6 +157,7 @@ impl Heap {
             remembered_overflow: false,
             externals: Vec::new(),
             external_free: Vec::new(),
+            young_externals: Vec::new(),
             external_gc_threshold: 4096,
             external_gc_bytes: (max_heap_bytes / 2).min(MIN_EXTERNAL_GC_BYTES),
             external_bytes: 0,
@@ -594,6 +599,13 @@ impl Heap {
         if self.remembered_overflow {
             return self.collect_major_inner(roots, false, t0).map(|_| ());
         }
+        // Clear `marked` on young external slots before minor evacuation so promoted nursery
+        // cells mark their owned external payloads (and unpromoted dead ones are swept below).
+        for &ext_id in &self.young_externals {
+            if let Some(slot) = self.externals.get_mut(ext_id as usize) {
+                slot.marked = false;
+            }
+        }
         let scan_start = self.old_ptr;
         let mut oom = false;
 
@@ -720,6 +732,28 @@ impl Heap {
             // Old gen filled during minor evacuation -> escalate to full major GC using the
             // same pause start instant so the stop-the-world pause is recorded once (as major).
             return self.collect_major_inner(roots, false, t0).map(|_| ());
+        }
+
+        // Sweep unpromoted young external payloads in O(young_externals): promoted nursery cells
+        // had `slot.marked = true` set in `evacuate_cell`; unmarked young slots belong to dead
+        // nursery cells and can be freed immediately without a stop-the-world major GC!
+        if !self.young_externals.is_empty() {
+            let young = core::mem::take(&mut self.young_externals);
+            for ext_id in young {
+                if let Some(ext) = self.externals.get_mut(ext_id as usize) {
+                    ext.young = false;
+                    if ext.live && !ext.marked {
+                        let freed = ext.data.byte_len();
+                        self.external_bytes = self.external_bytes.saturating_sub(freed);
+                        ext.live = false;
+                        ext.used_len = 0;
+                        ext.data = ExternalBacking::empty();
+                        self.ept.clear_gc_entry(ext_id);
+                        self.external_free.push(ext_id);
+                    }
+                    ext.marked = false;
+                }
+            }
         }
 
         // Reset nursery bump pointer! Dead nursery cells cost zero work.
@@ -995,10 +1029,12 @@ impl Heap {
         }
 
         // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
+        self.young_externals.clear();
         let (mut new_ext_bytes, mut new_shared_bytes, mut live_count) = (0usize, 0usize, 0usize);
         #[cfg(feature = "shared-memory")]
         let mut new_shared_atomic_bytes = 0usize;
         for (i, ext) in self.externals.iter_mut().enumerate() {
+            ext.young = false;
             if ext.live && ext.marked {
                 #[cfg(feature = "shared-memory")]
                 if ext.data.is_shared_atomic() {

@@ -158,6 +158,8 @@ pub struct ExternalPayload {
     pub used_len: usize,
     pub marked: bool,
     pub live: bool,
+    /// `true` while the owning cell has never been promoted to old-gen; swept in O(nursery) on minor GC!
+    pub young: bool,
 }
 
 impl ExternalPayload {
@@ -169,6 +171,7 @@ impl ExternalPayload {
             used_len,
             marked: false,
             live: true,
+            young: false,
         }
     }
 
@@ -180,6 +183,7 @@ impl ExternalPayload {
             used_len,
             marked: false,
             live: true,
+            young: false,
         }
     }
 
@@ -192,6 +196,7 @@ impl ExternalPayload {
             used_len,
             marked: false,
             live: true,
+            young: false,
         }
     }
 
@@ -202,6 +207,7 @@ impl ExternalPayload {
             used_len: 0,
             marked: false,
             live: false,
+            young: false,
         }
     }
 }
@@ -220,12 +226,30 @@ impl Heap {
             return Err(OutOfMemory);
         }
         let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
-        if self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
-            || (self.external_bytes > 0
-                && self.external_bytes.saturating_add(data.len()) > high_water)
-            || (self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold)
-        {
-            self.collect_major(roots)?;
+        let over_cap = self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes;
+        let over_hw = self.external_bytes > 0
+            && self.external_bytes.saturating_add(data.len()) > high_water;
+        let over_slots =
+            self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
+        if over_cap || over_hw || over_slots {
+            // Fast generational sweep first: when young external payloads exist, run a cheap
+            // minor GC (O(nursery), <0.3 ms) to sweep dead nursery ArrayBuffers / HTTP chunks
+            // without paying a multi-millisecond full-old-gen major GC! Fall back to major GC
+            // only if the threshold or cap is still exceeded after minor reclamation.
+            if !self.young_externals.is_empty() && !self.remembered_overflow {
+                self.collect_minor(roots)?;
+                let still_over = self.charged_bytes().saturating_add(data.len())
+                    > self.max_heap_bytes
+                    || (self.external_bytes > 0
+                        && self.external_bytes.saturating_add(data.len()) > high_water)
+                    || (self.external_free.is_empty()
+                        && self.externals.len() >= self.external_gc_threshold);
+                if still_over {
+                    self.collect_major(roots)?;
+                }
+            } else {
+                self.collect_major(roots)?;
+            }
         }
         match self.alloc_external(data, kind) {
             Ok(v) => Ok(v),
@@ -233,6 +257,21 @@ impl Heap {
                 self.latch_oom();
                 Err(OutOfMemory)
             }
+        }
+    }
+
+    /// Mark an already-allocated external slot as owned by a nursery cell so minor GC can
+    /// sweep it in O(nursery) if the cell dies before promotion (zero major GC!).
+    #[inline]
+    pub fn register_young_external(&mut self, ext_id: u32) {
+        if let Some(slot) = self.externals.get_mut(ext_id as usize)
+            && slot.live
+            && !slot.young
+            && !slot.data.is_shared()
+            && !slot.data.is_shared_atomic()
+        {
+            slot.young = true;
+            self.young_externals.push(ext_id);
         }
     }
 

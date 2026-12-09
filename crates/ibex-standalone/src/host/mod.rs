@@ -148,12 +148,11 @@ impl CliHostHandle {
                 vm.drain_microtasks()?;
             }
 
-            // 3. Drain all queued HostEvents without blocking
-            let queued = EVENT_LOOP.with(|el| el.borrow().try_drain_events());
-            if !queued.is_empty() {
+            // 3. Drain all queued HostEvents without blocking.
+            // Pull one event at a time so each chunk/message runs its microtask handler
+            // (and releases short-lived external buffers) before allocating the next chunk.
+            while let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) {
                 progressed = true;
-            }
-            for ev in queued {
                 self.dispatch_event(vm, ev)?;
                 vm.drain_microtasks()?;
             }

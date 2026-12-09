@@ -397,6 +397,10 @@ impl Vm {
             c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
             proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: caches.rest_cache.as_mut_ptr(), gen_proto_cache: caches.gen_proto_cache.as_mut_ptr(), instanceof_cache: caches.instanceof_cache.as_ptr(),
             map_proto_shape: 0, map_set_slot: 0, iter_proto_clean_epoch: 0,
+            ta_subarray_clean_epoch: 0,
+            uint8_array_proto: HeapPtr32::NULL,
+            int32_array_proto: HeapPtr32::NULL,
+            float64_array_proto: HeapPtr32::NULL,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -561,6 +565,9 @@ impl Vm {
                 self.roots.intrinsics.set_proto,
                 self.roots.intrinsics.regexp_proto,
                 self.roots.intrinsics.promise_proto,
+                self.roots.intrinsics.uint8_array_proto,
+                self.roots.intrinsics.int32_array_proto,
+                self.roots.intrinsics.float64_array_proto,
                 self.roots.intrinsics.base_iter_proto,
                 self.roots.intrinsics.array_iter_proto,
                 self.roots.intrinsics.string_iter_proto,
@@ -787,6 +794,9 @@ impl Vm {
         self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
         self.state.promise_proto = self.roots.intrinsics.promise_proto;
         self.state.array_buffer_proto = self.roots.intrinsics.array_buffer_proto;
+        self.state.uint8_array_proto = self.roots.intrinsics.uint8_array_proto;
+        self.state.int32_array_proto = self.roots.intrinsics.int32_array_proto;
+        self.state.float64_array_proto = self.roots.intrinsics.float64_array_proto;
         self.state.weakmap_proto = self.roots.intrinsics.weakmap_proto;
         self.state.iter_protos = [
             self.roots.intrinsics.array_iter_proto,

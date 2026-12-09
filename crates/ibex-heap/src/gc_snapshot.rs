@@ -310,6 +310,7 @@ impl Heap {
                     used_len: src.len(),
                     marked: true,
                     live: true,
+                    young: false,
                 }),
                 None if i < self.externals.len() => self.externals[i] = ExternalPayload::empty(),
                 None => self.externals.push(ExternalPayload::empty()),
@@ -381,8 +382,10 @@ impl Heap {
         self.ept.clear_all_gc();
         self.aux_bytes = 0;
         self.external_free.clear();
+        self.young_externals.clear();
         let mut live_ext = 0usize;
-        for (i, e) in self.externals.iter().enumerate() {
+        for (i, e) in self.externals.iter_mut().enumerate() {
+            e.young = false;
             if e.live { live_ext += 1; } else { self.external_free.push(i as u32); }
         }
         self.external_gc_threshold = (live_ext * 2).max(4096);

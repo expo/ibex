@@ -241,6 +241,96 @@ fn compute_array_slice_ctor_slot(vm: &mut Vm, ap_sh: u32) -> u32 {
     }
 }
 
+/// Validate `Uint8Array`/`Int32Array`/`Float64Array` prototype `.constructor` chains and
+/// `%TypedArray%[Symbol.species]` (`ReturnThisSpecies`) before arming `vm.state.ta_subarray_clean_epoch`
+/// for zero-FFI `TypedArray.prototype.subarray` (`155`).
+pub(crate) fn refresh_ta_subarray_clean_epoch(vm: &mut Vm) {
+    let ep = vm.shapes.proto_epoch;
+    if ep == 0 || vm.state.proto_epoch != ep || vm.state.ta_subarray_clean_epoch == ep {
+        return;
+    }
+    let intr = vm.roots.intrinsics;
+    let pairs = [
+        (intr.uint8_array_proto, intr.uint8_array_ctor),
+        (intr.int32_array_proto, intr.int32_array_ctor),
+        (intr.float64_array_proto, intr.float64_array_ctor),
+    ];
+    let a_ctor = vm.roots.atoms.intern("constructor");
+    let a_spec = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
+    let mut ta_ctor_shared: Option<HeapPtr32> = None;
+    for (proto, ctor) in pairs {
+        if proto.is_null() || ctor.is_null() {
+            return;
+        }
+        let p_sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ObjectCell)).header.extra };
+        if !vm.shapes.is_proto(p_sh) {
+            return;
+        }
+        let Some(cd) = vm.shapes.lookup(p_sh, a_ctor) else {
+            return;
+        };
+        if (cd.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+            return;
+        }
+        let cv = crate::object::read_own_slot(vm, proto, cd.slot);
+        if cv != Value::from_object(ctor) {
+            return;
+        }
+        let (c_proto, c_props) = unsafe {
+            let nf = &*(vm.heap.ptr_to_raw(ctor) as *const ibex_heap::NativeFnCell);
+            (nf.proto, nf.props)
+        };
+        if c_proto.is_null() {
+            return;
+        }
+        if !c_props.is_null() {
+            let c_sh = unsafe { (*(vm.heap.ptr_to_raw(c_props) as *const ObjectCell)).header.extra };
+            if !vm.shapes.is_proto(c_sh) || vm.shapes.lookup(c_sh, a_spec).is_some() {
+                return;
+            }
+        }
+        match ta_ctor_shared {
+            None => ta_ctor_shared = Some(c_proto),
+            Some(prev) if prev == c_proto => {}
+            Some(_) => return,
+        }
+    }
+    let Some(ta_ctor) = ta_ctor_shared else {
+        return;
+    };
+    let (ta_hdr_kind, ta_props) = unsafe {
+        let nf = &*(vm.heap.ptr_to_raw(ta_ctor) as *const ibex_heap::NativeFnCell);
+        (nf.header.kind(), nf.props)
+    };
+    if ta_hdr_kind != Some(ibex_heap::CellKind::NativeFn) || ta_props.is_null() {
+        return;
+    }
+    let ta_sh = unsafe { (*(vm.heap.ptr_to_raw(ta_props) as *const ObjectCell)).header.extra };
+    if !vm.shapes.is_proto(ta_sh) {
+        return;
+    }
+    let Some(sd) = vm.shapes.lookup(ta_sh, a_spec) else {
+        return;
+    };
+    if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+        return;
+    }
+    let pair_val = crate::object::read_own_slot(vm, ta_props, sd.slot);
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, pair_val);
+    if !getter.is_object() {
+        return;
+    }
+    let ghdr = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader) };
+    if ghdr.kind() == Some(ibex_heap::CellKind::NativeFn)
+        && ghdr.extra == crate::builtins::BuiltinId::ReturnThisSpecies as u32
+    {
+        vm.state.uint8_array_proto = intr.uint8_array_proto;
+        vm.state.int32_array_proto = intr.int32_array_proto;
+        vm.state.float64_array_proto = intr.float64_array_proto;
+        vm.state.ta_subarray_clean_epoch = ep;
+    }
+}
+
 /// Record a validated `Object.assign(dst, src)` shape transition in `vm.assign_cache` (`LLP 0007.016` §2.3).
 ///
 /// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — populate assign_cache

@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { spawn as nodeSpawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { DbConn, HostIO, SpawnResult } from "./host_io.ts";
+import type { DbConn, HostIO, SpawnResult, StdioPipeProc } from "./host_io.ts";
 
 // @ref LLP 0025#31-symmetrical-hostio-shim-shimsio-ibexts-shimsio-bunts-120-loc-each
 function walkSorted(rootDir: string): string[] {
@@ -100,6 +100,60 @@ export function createIbexHostIO(): HostIO {
           resolve({ stdout, stderr, exitCode: code ?? 0 });
         });
       });
+    },
+
+    spawnStdio(cmd: string, args: string[], cwd?: string): StdioPipeProc {
+      const ch = nodeSpawn(cmd, args, cwd ? { cwd } : {});
+      const lineDec = new TextDecoder();
+      let buf = "";
+      const queue: string[] = [];
+      const waiters: Array<(line: string | null) => void> = [];
+      let closed = false;
+      let exitCode = 0;
+      const exitPromise = new Promise<number>((resolve) => {
+        ch.on("close", (code: number) => {
+          closed = true;
+          exitCode = code ?? 0;
+          if (buf.length > 0) {
+            queue.push(buf);
+            buf = "";
+          }
+          while (waiters.length > 0) {
+            const w = waiters.shift()!;
+            w(queue.length > 0 ? queue.shift()! : null);
+          }
+          resolve(exitCode);
+        });
+      });
+      ch.stdout.on("data", (d: Uint8Array | string) => {
+        buf += typeof d === "string" ? d : lineDec.decode(d, { stream: true });
+        let nl = buf.indexOf("\n");
+        while (nl !== -1) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (waiters.length > 0) waiters.shift()!(line);
+          else queue.push(line);
+          nl = buf.indexOf("\n");
+        }
+      });
+      return {
+        writeLine(line: string): void {
+          ch.stdin.write(line + "\n");
+        },
+        readLine(): Promise<string | null> {
+          if (queue.length > 0) return Promise.resolve(queue.shift()!);
+          if (closed) return Promise.resolve(null);
+          return new Promise((resolve) => waiters.push(resolve));
+        },
+        close(): Promise<number> {
+          try {
+            ch.stdin.end();
+          } catch {
+            // ignore
+          }
+          return exitPromise;
+        },
+      };
     },
 
     readFileBytes(p: string): Uint8Array {

@@ -455,6 +455,9 @@ fn alloc_external_string_cell(
         (*cell).byte_len = byte_len as u32;
         (*cell).pad = 0;
     }
+    if heap.is_nursery(ptr) {
+        heap.register_young_external(ext_id);
+    }
     Ok(ptr)
 }
 

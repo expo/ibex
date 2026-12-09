@@ -325,6 +325,7 @@ mod tests {
                 used_len: e.used_len,
                 marked: e.marked,
                 live: e.live,
+                young: false,
             })
             .collect();
         let ta_ptr = roots.0[1].as_ptr().unwrap();
@@ -744,7 +745,7 @@ mod tests {
     fn llp0026_001_external_gc_floor_does_not_thrash_above_4mib_live() {
         let mut heap = Heap::new(32 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
-        assert_eq!(heap.external_gc_bytes(), 512 * 1024);
+        assert_eq!(heap.external_gc_bytes(), crate::gc::MIN_EXTERNAL_GC_BYTES);
 
         // Pin 6 MiB of live external ArrayBuffers (> 4 MiB).
         for _ in 0..6 {
@@ -795,6 +796,56 @@ mod tests {
         assert!(
             major_delta <= 2,
             "O(N^2) thrashing detected: {major_delta} major GCs for 100 transient 32 KiB allocs"
+        );
+    }
+
+    #[test]
+    fn generational_young_external_sweeps_on_minor_gc_without_major_gc() {
+        let mut heap = Heap::new(32 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+        let major_before = heap.major_gcs;
+        for _ in 0..48 {
+            let ab = heap
+                .alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots)
+                .unwrap();
+            unsafe {
+                let p = heap.ptr_to_raw(ab) as *mut ArrayBufferCell;
+                (*p).header = CellHeader::new(CellKind::ArrayBuffer, 0, 0, 0);
+                (*p).ext_id = 0;
+                (*p).proto = HeapPtr32::NULL;
+                (*p).ept_handle = 0;
+                (*p).ept_pad = 0;
+                (*p).props = HeapPtr32::NULL;
+                (*p).pad = 0;
+            }
+            roots.0.push(Value::from_object(ab));
+            let (ext_id, ept_handle) = heap
+                .alloc_external_gc(
+                    vec![0x5Au8; 64 * 1024].into_boxed_slice(),
+                    EPT_KIND_BUFFER,
+                    &mut roots,
+                )
+                .unwrap();
+            let ab_live = roots.0.pop().unwrap().as_ptr().unwrap();
+            unsafe {
+                let p = heap.ptr_to_raw(ab_live) as *mut ArrayBufferCell;
+                (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 64 * 1024);
+                (*p).ext_id = ext_id;
+                (*p).ept_handle = ept_handle;
+            }
+            if heap.is_nursery(ab_live) {
+                heap.register_young_external(ext_id);
+            }
+        }
+        assert_eq!(
+            heap.major_gcs, major_before,
+            "transient young externals must sweep on minor GC without triggering major GC"
+        );
+        assert!(heap.minor_gcs >= 1, "expected at least one minor GC sweep");
+        assert!(
+            heap.external_bytes() <= crate::gc::MIN_EXTERNAL_GC_BYTES,
+            "external_bytes must stay bounded ({})",
+            heap.external_bytes()
         );
     }
 

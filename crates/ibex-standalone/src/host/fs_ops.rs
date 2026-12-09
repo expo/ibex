@@ -9,7 +9,7 @@ use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::array::{alloc_array, array_push};
 use ibex_vm::coerce::to_string_val;
-use ibex_vm::object::alloc_object_with_proto;
+use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -271,36 +271,72 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 let names: Vec<String> = entries.into_iter().map(|e| e.0).collect();
                 return alloc_str_array(vm, &names);
             }
+            let a_name = vm.roots.atoms.intern("name");
+            let a_parent = vm.roots.atoms.intern("parentPath");
+            let a_path = vm.roots.atoms.intern("path");
+            let a_is_f = vm.roots.atoms.intern("_f");
+            let a_is_d = vm.roots.atoms.intern("_d");
+            let a_is_s = vm.roots.atoms.intern("_s");
+            let proto = args
+                .get(3)
+                .copied()
+                .filter(|v| v.is_object())
+                .and_then(|v| v.as_ptr())
+                .unwrap_or(vm.roots.intrinsics.object_proto);
+            let r_proto = vm.push_root(Value::from_object(proto));
             let arr = alloc_array(vm, entries.len(), ElementsKind::PackedValues)
-                .map_err(|_| throw_io(vm, "OOM"))?;
+                .map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    throw_io(vm, "OOM")
+                })?;
             let r_arr = vm.push_root(Value::from_object(arr));
+            let r_par = vm.push_root(Value::UNDEFINED);
+            let mut last_par_str = String::new();
+            let mut has_par = false;
             for (name, parent, is_f, is_d, is_s) in entries {
-                let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 6)
-                    .map_err(|_| {
-                        vm.pop_roots(r_arr);
-                        throw_io(vm, "OOM")
-                    })?;
+                if !has_par || parent != last_par_str {
+                    let vp = alloc_str_val(vm, &parent).inspect_err(|_| vm.pop_roots(r_proto))?;
+                    vm.set_root(r_par, vp);
+                    last_par_str = parent;
+                    has_par = true;
+                }
+                let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
+                let obj = alloc_object_with_proto(vm, p_cur, 6).map_err(|_| {
+                    vm.pop_roots(r_proto);
+                    throw_io(vm, "OOM")
+                })?;
                 let r_o = vm.push_root(Value::from_object(obj));
-                let v_name = alloc_str_val(vm, &name).inspect_err(|_| vm.pop_roots(r_arr))?;
-                set_prop(vm, r_o, "name", v_name).inspect_err(|_| vm.pop_roots(r_arr))?;
-                let v_par = alloc_str_val(vm, &parent).inspect_err(|_| vm.pop_roots(r_arr))?;
-                set_prop(vm, r_o, "parentPath", v_par).inspect_err(|_| vm.pop_roots(r_arr))?;
-                set_prop(vm, r_o, "isFile", Value::from_bool(is_f))
-                    .inspect_err(|_| vm.pop_roots(r_arr))?;
-                set_prop(vm, r_o, "isDirectory", Value::from_bool(is_d))
-                    .inspect_err(|_| vm.pop_roots(r_arr))?;
-                set_prop(vm, r_o, "isSymlink", Value::from_bool(is_s))
-                    .inspect_err(|_| vm.pop_roots(r_arr))?;
+                let v_name = alloc_str_val(vm, &name).inspect_err(|_| vm.pop_roots(r_proto))?;
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_name, v_name)
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
+                let v_par = vm.root_at(r_par);
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_parent, v_par)
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
+                let v_par = vm.root_at(r_par);
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_path, v_par)
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_is_f, Value::from_bool(is_f))
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_is_d, Value::from_bool(is_d))
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
+                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, o_ptr, a_is_s, Value::from_bool(is_s))
+                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
                 let o_val = vm.root_at(r_o);
                 vm.pop_roots(r_o);
                 let arr_ptr = vm.root_at(r_arr).as_ptr().unwrap();
                 array_push(vm, arr_ptr, o_val).map_err(|_| {
-                    vm.pop_roots(r_arr);
+                    vm.pop_roots(r_proto);
                     throw_io(vm, "OOM")
                 })?;
             }
             let out = vm.root_at(r_arr);
-            vm.pop_roots(r_arr);
+            vm.pop_roots(r_proto);
             Ok(out)
         }
         OP_FS_MKDIR => {

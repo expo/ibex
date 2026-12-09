@@ -18,6 +18,7 @@ pub fn builtin_typed_array_subarray(
     let Some(kind) = typed_array_kind_from_u16(hdr.aux()) else {
         return Err(vm.make_type_error("Invalid TypedArray kind"));
     };
+    crate::pic_cache::refresh_ta_subarray_clean_epoch(vm);
     let (src_len, src_byte_offset, src_buf) = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
         if is_typed_array_detached(vm, ta) {
@@ -426,6 +427,7 @@ pub(crate) fn require_typed_array(
     let Some(kind) = typed_array_kind_from_u16(hdr.aux()) else {
         return Err(vm.make_type_error("Invalid TypedArray kind"));
     };
+    crate::pic_cache::refresh_ta_subarray_clean_epoch(vm);
     let len = unsafe {
         let ta = &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell);
         if is_typed_array_detached(vm, ta) {

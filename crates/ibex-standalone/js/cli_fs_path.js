@@ -29,6 +29,14 @@ export function init(host, handle) {
   }
 
   function pathJoin(...args) {
+    if (args.length === 2) {
+      const a = args[0], b = args[1];
+      if (typeof a === "string" && typeof b === "string" && a.length > 0 && b.length > 0) {
+        if (!b.includes("/") && b !== "." && b !== ".." && !a.includes("..") && !a.includes("//") && !a.includes("/./")) {
+          return a.charCodeAt(a.length - 1) === 47 ? a + b : a + "/" + b;
+        }
+      }
+    }
     const parts = [];
     for (let i = 0; i < args.length; i++) {
       const a = args[i];
@@ -182,19 +190,24 @@ export function init(host, handle) {
       isSocket: () => false,
     };
   }
+  function Dirent(name, parentPath, isF, isD, isS) {
+    this.name = name;
+    this.parentPath = parentPath;
+    this.path = parentPath;
+    this._f = isF;
+    this._d = isD;
+    this._s = isS;
+  }
+  Dirent.prototype.isFile = function () { return this._f; };
+  Dirent.prototype.isDirectory = function () { return this._d; };
+  Dirent.prototype.isSymbolicLink = function () { return this._s; };
+  Dirent.prototype.isBlockDevice = function () { return false; };
+  Dirent.prototype.isCharacterDevice = function () { return false; };
+  Dirent.prototype.isFIFO = function () { return false; };
+  Dirent.prototype.isSocket = function () { return false; };
+
   function makeDirent(raw) {
-    return {
-      name: raw.name,
-      parentPath: raw.parentPath,
-      path: raw.parentPath,
-      isFile: () => !!raw.isFile,
-      isDirectory: () => !!raw.isDirectory,
-      isSymbolicLink: () => !!raw.isSymlink,
-      isBlockDevice: () => false,
-      isCharacterDevice: () => false,
-      isFIFO: () => false,
-      isSocket: () => false,
-    };
+    return new Dirent(raw.name, raw.parentPath, !!raw.isFile, !!raw.isDirectory, !!raw.isSymlink);
   }
 
   function readFileSync(pathOrFd, opts) {
@@ -230,8 +243,9 @@ export function init(host, handle) {
   function readdirSync(path, opts) {
     const withTypes = !!(opts && typeof opts === "object" && opts.withFileTypes);
     const recursive = !!(opts && typeof opts === "object" && opts.recursive);
-    const entries = host.fsReaddir(toPathStr(path), withTypes, recursive);
-    return withTypes ? entries.map(makeDirent) : entries;
+    return withTypes
+      ? host.fsReaddir(toPathStr(path), true, recursive, Dirent.prototype)
+      : host.fsReaddir(toPathStr(path), false, recursive);
   }
   function mkdirSync(path, opts) {
     host.fsMkdir(toPathStr(path), !!(opts && typeof opts === "object" && opts.recursive));
@@ -415,7 +429,9 @@ export function init(host, handle) {
     ch.stderr = new Readable();
     ch.stdin = new Writable();
     ch.stdin.write = function (chunk, enc, cb) {
-      const bytes = typeof chunk === "string" ? Buffer.from(chunk, typeof enc === "string" ? enc : "utf8") : Buffer.from(chunk);
+      const bytes = typeof chunk === "string"
+        ? ((!enc || typeof enc === "function" || normEnc(enc) === "utf8") ? chunk : Buffer.from(chunk, enc))
+        : (chunk instanceof Uint8Array ? chunk : Buffer.from(chunk));
       host.childStdinWrite(started.id, bytes);
       const fn = typeof enc === "function" ? enc : cb;
       if (typeof fn === "function") fn();

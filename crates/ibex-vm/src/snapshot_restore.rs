@@ -193,6 +193,7 @@ pub fn restore_snapshot_with_caps(
             used_len,
             marked: live,
             live,
+            young: false,
         });
     }
 

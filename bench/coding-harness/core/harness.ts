@@ -1,4 +1,13 @@
 import type { HostIO, KernelPack } from "../shims/host_io.ts";
+import {
+  BUILTIN_TOOL_SPECS,
+  GitIgnoreMatcher,
+  PermissionEngine,
+  buildSystemPromptFingerprint,
+  validateSchema,
+} from "./tools_registry.ts";
+import { StreamingMarkdownRenderer, TerminalCompositor } from "./markdown_tui.ts";
+import { AnthropicStreamAssembler, ContextWindowManager } from "./anthropic_stream.ts";
 
 // @ref LLP 0025#32-shared-modules-700900-loc-total-every-file--1500-lines
 interface CliOpts {
@@ -6,6 +15,8 @@ interface CliOpts {
   url: string;
   repo: string;
   db: string;
+  mcpScript: string;
+  nodeBin: string;
   gzip: boolean;
   mb: number;
   delayMs: number;
@@ -19,6 +30,8 @@ function parseCliOpts(argv: string[]): CliOpts {
     url: "http://127.0.0.1:0",
     repo: "",
     db: "",
+    mcpScript: "",
+    nodeBin: "node",
     gzip: false,
     mb: 64,
     delayMs: 5,
@@ -31,6 +44,8 @@ function parseCliOpts(argv: string[]): CliOpts {
     else if (a === "--url" && i + 1 < argv.length) opts.url = argv[++i];
     else if (a === "--repo" && i + 1 < argv.length) opts.repo = argv[++i];
     else if (a === "--db" && i + 1 < argv.length) opts.db = argv[++i];
+    else if (a === "--mcp-script" && i + 1 < argv.length) opts.mcpScript = argv[++i];
+    else if (a === "--node-bin" && i + 1 < argv.length) opts.nodeBin = argv[++i];
     else if (a === "--gzip") opts.gzip = true;
     else if (a === "--mb" && i + 1 < argv.length) opts.mb = Number(argv[++i]) || 64;
     else if (a === "--delay-ms" && i + 1 < argv.length) opts.delayMs = Number(argv[++i]) || 0;
@@ -38,46 +53,6 @@ function parseCliOpts(argv: string[]): CliOpts {
     else if (a === "--role" && i + 1 < argv.length) opts.role = argv[++i];
   }
   return opts;
-}
-
-// Simple deterministic glob matcher (`*`, `**`, `?`) for tool permission checks.
-function globMatch(pattern: string, input: string): boolean {
-  let pi = 0;
-  let si = 0;
-  let starPi = -1;
-  let starSi = -1;
-  while (si < input.length) {
-    if (pi < pattern.length && pattern[pi] === "*") {
-      if (pi + 1 < pattern.length && pattern[pi + 1] === "*") {
-        pi += 2;
-        if (pi < pattern.length && pattern[pi] === "/") pi++;
-        starPi = pi;
-        starSi = si;
-      } else {
-        starPi = ++pi;
-        starSi = si;
-      }
-    } else if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === input[si])) {
-      pi++;
-      si++;
-    } else if (starPi !== -1) {
-      pi = starPi;
-      si = ++starSi;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pattern.length && pattern[pi] === "*") pi++;
-  return pi === pattern.length;
-}
-
-function checkPermission(tool: string, target: string): boolean {
-  const deny = ["**/.env*", "**/*.pem", "**/id_rsa*"];
-  for (let i = 0; i < deny.length; i++) {
-    if (globMatch(deny[i], target)) return false;
-  }
-  if (tool === "bash") return target === "/bin/echo";
-  return globMatch("pkg*/**", target) || globMatch("*.ts", target);
 }
 
 function hexU32(n: number): string {
@@ -97,6 +72,13 @@ interface StreamResult {
   lastPayload: string;
   batchMs: number[];
   totalCpuMs: number;
+  parsedEvents: number;
+  validTools: number;
+  renderedLines: number;
+  tuiFrames: number;
+  tuiAnsiBytes: number;
+  tuiHashHex: string;
+  tokenHashHex: string;
 }
 
 async function consumeSseStream(
@@ -108,6 +90,8 @@ async function consumeSseStream(
     delayEveryBytes?: number;
     delayMs?: number;
     captureLast?: boolean;
+    parseAnthropicJson?: boolean;
+    renderTuiEvery?: number;
     signal?: AbortSignal;
   },
 ): Promise<StreamResult> {
@@ -121,12 +105,18 @@ async function consumeSseStream(
   outMeta[0] = 0;
   outMeta[1] = -2128831035;
 
+  const assembler = opts.parseAnthropicJson ? new AnthropicStreamAssembler() : null;
+  const md = opts.parseAnthropicJson ? new StreamingMarkdownRenderer() : null;
+  const tui = opts.renderTuiEvery ? new TerminalCompositor(40, 120) : null;
+  const renderEvery = opts.renderTuiEvery ?? 0;
+
   let events = 0;
   let totalBytes = 0;
   let bytesSinceDelay = 0;
   let eventsInBatch = 0;
   let batchCpuAcc = 0;
   let totalCpuMs = 0;
+  let sinceRender = 0;
   const batchMs: number[] = [];
   let lastPayload = "";
   const checkpointEvery = opts.checkpointEvery ?? 0;
@@ -155,12 +145,34 @@ async function consumeSseStream(
 
       const n = kernels.scanSseFrames(buf, used, outSpans, spansCap, outMeta);
       const consumed = outMeta[0];
-      if (n > 0 && opts.captureLast) {
-        const lastIdx = Math.min(n, spansCap) - 1;
+      const clamped = Math.min(n, spansCap);
+      if (assembler && clamped > 0) {
+        for (let k = 0; k < clamped; k++) {
+          const pStart = outSpans[k * 2];
+          const pLen = outSpans[k * 2 + 1];
+          const payload = td.decode(buf.subarray(pStart, pStart + pLen));
+          if (opts.captureLast && k === clamped - 1) lastPayload = payload;
+          const textDelta = assembler.feedDataPayload(payload);
+          if (textDelta && md) md.appendDelta(textDelta);
+          if (tui && md && renderEvery > 0) {
+            sinceRender++;
+            if (sinceRender >= renderEvery) {
+              sinceRender = 0;
+              tui.renderFrame(
+                kernels,
+                md.lines,
+                `events=${events + k + 1} tools=${assembler.validToolCalls} chars=${assembler.textChars}`,
+              );
+            }
+          }
+        }
+      } else if (clamped > 0 && opts.captureLast) {
+        const lastIdx = clamped - 1;
         const pStart = outSpans[lastIdx * 2];
         const pLen = outSpans[lastIdx * 2 + 1];
         lastPayload = td.decode(buf.subarray(pStart, pStart + pLen));
       }
+
       if (consumed > 0) {
         const rem = used - consumed;
         if (rem > 0) buf.copyWithin(0, consumed, used);
@@ -193,6 +205,15 @@ async function consumeSseStream(
     if (iter.return) await iter.return();
   }
 
+  if (md) md.flush();
+  if (tui && md && assembler) {
+    tui.renderFrame(
+      kernels,
+      md.lines,
+      `done events=${events} tools=${assembler.validToolCalls} chars=${assembler.textChars}`,
+    );
+  }
+
   return {
     events,
     totalBytes,
@@ -200,11 +221,17 @@ async function consumeSseStream(
     lastPayload,
     batchMs,
     totalCpuMs,
+    parsedEvents: assembler?.parsedEvents ?? 0,
+    validTools: assembler?.validToolCalls ?? 0,
+    renderedLines: md?.lines.length ?? 0,
+    tuiFrames: tui?.totalFrames ?? 0,
+    tuiAnsiBytes: tui?.totalAnsiBytes ?? 0,
+    tuiHashHex: tui ? hexU32(tui.frameHash) : "00000000",
+    tokenHashHex: assembler ? hexU32(assembler.tokenDigest) : "00000000",
   };
 }
 
 function applyEditedFile(
-  io: HostIO,
   kernels: KernelPack,
   oldText: string,
   newText: string,
@@ -222,7 +249,7 @@ function applyEditedFile(
     outOps: Int32Array;
     maxD: number;
   },
-): { patched: string; hunks: number; opCount: number } {
+): { patched: string; hunks: number; opCount: number; unifiedDiff: string } {
   const aBytes = te.encode(oldText);
   const bBytes = te.encode(newText);
   const n = kernels.hashLines(aBytes, aBytes.length, scratch.aHashes, scratch.aStarts, scratch.aLens, scratch.aHashes.length);
@@ -242,6 +269,7 @@ function applyEditedFile(
     throw new Error(`myersDiffLines overflow (n=${n}, m=${m})`);
   }
   const lines: string[] = [];
+  const diffLines: string[] = [];
   let hunks = 0;
   let inChange = false;
   for (let i = 0; i < opCount; i++) {
@@ -257,36 +285,55 @@ function applyEditedFile(
       if (!inChange) {
         hunks++;
         inChange = true;
+        diffLines.push(`@@ -${idx + 1},1 +${lines.length + 1},1 @@`);
       }
+      const s = scratch.aStarts[idx];
+      const l = scratch.aLens[idx];
+      diffLines.push("-" + td.decode(aBytes.subarray(s, s + l)));
     } else if (kind === 2) {
       if (!inChange) {
         hunks++;
         inChange = true;
+        diffLines.push(`@@ -${idx + 1},1 +${lines.length + 1},1 @@`);
       }
       const s = scratch.bStarts[idx];
       const l = scratch.bLens[idx];
-      lines.push(td.decode(bBytes.subarray(s, s + l)));
+      const txt = td.decode(bBytes.subarray(s, s + l));
+      lines.push(txt);
+      diffLines.push("+" + txt);
     }
   }
   const patched = lines.join("\n") + "\n";
   if (patched !== newText) {
     throw new Error(`patched mismatch (len ${patched.length} vs ${newText.length})`);
   }
-  void io;
-  return { patched, hunks, opCount };
+  return { patched, hunks, opCount, unifiedDiff: diffLines.join("\n") };
 }
 
 async function runS1(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<void> {
+  // Boot realistic Claude Code startup state: tool schemas, permission policy, .gitignore, config.
+  const promptMeta = buildSystemPromptFingerprint();
+  const perms = new PermissionEngine();
+  const gitignore = new GitIgnoreMatcher(io.readFileUtf8(`${opts.repo}/.gitignore`));
   const targetRel = "pkg00/mod00/file0000.ts";
-  if (!checkPermission("read", targetRel)) throw new Error("permission denied");
-  const streamRes = await consumeSseStream(io, kernels, `${opts.url}/s1`, { captureLast: true });
+  if (gitignore.isIgnored(targetRel)) throw new Error("unexpectedly ignored");
+  if (!perms.evaluate("Read", targetRel).allowed) throw new Error("permission denied");
+
+  const streamRes = await consumeSseStream(io, kernels, `${opts.url}/s1`, {
+    captureLast: true,
+    parseAnthropicJson: true,
+    renderTuiEvery: 2,
+  });
   const content = io.readFileUtf8(`${opts.repo}/${targetRel}`);
   const readSha = io.sha256Hex(content);
   const digestSha256 = io.sha256Hex(
     JSON.stringify({
+      promptMeta,
       events: streamRes.events,
+      parsedEvents: streamRes.parsedEvents,
+      validTools: streamRes.validTools,
       fnvHex: streamRes.fnvHex,
-      lastPayload: streamRes.lastPayload,
+      tuiHashHex: streamRes.tuiHashHex,
       readLen: content.length,
       readSha,
     }),
@@ -295,6 +342,7 @@ async function runS1(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
     JSON.stringify({
       mode: "s1",
       events: streamRes.events,
+      validTools: streamRes.validTools,
       fnvHex: streamRes.fnvHex,
       readLen: content.length,
       digestSha256,
@@ -303,16 +351,28 @@ async function runS1(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
 }
 
 async function runS2a(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<void> {
+  // 25,000 Anthropic-format SSE JSON events: text_delta (with Markdown + fenced TS/diff),
+  // thinking_delta, and multi-chunk tool_use input_json_delta validated against JSON Schema,
+  // with 120x40 ANSI TUI frame diffing every 250 events (100 full rendered frames).
   const tStart = io.hrtimeMs();
   const streamRes = await consumeSseStream(io, kernels, `${opts.url}/s2a`, {
     checkpointEvery: 250,
     captureLast: true,
+    parseAnthropicJson: true,
+    renderTuiEvery: 250,
   });
   const wallMs = io.hrtimeMs() - tStart;
   const sorted = streamRes.batchMs.slice().sort((a, b) => a - b);
   const digestSha256 = io.sha256Hex(
     JSON.stringify({
       events: streamRes.events,
+      parsedEvents: streamRes.parsedEvents,
+      validTools: streamRes.validTools,
+      renderedLines: streamRes.renderedLines,
+      tuiFrames: streamRes.tuiFrames,
+      tuiAnsiBytes: streamRes.tuiAnsiBytes,
+      tuiHashHex: streamRes.tuiHashHex,
+      tokenHashHex: streamRes.tokenHashHex,
       totalBytes: streamRes.totalBytes,
       fnvHex: streamRes.fnvHex,
       lastPayload: streamRes.lastPayload,
@@ -322,6 +382,9 @@ async function runS2a(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<v
     JSON.stringify({
       mode: "s2a",
       events: streamRes.events,
+      parsedEvents: streamRes.parsedEvents,
+      validTools: streamRes.validTools,
+      tuiFrames: streamRes.tuiFrames,
       totalBytes: streamRes.totalBytes,
       fnvHex: streamRes.fnvHex,
       batches: sorted.length,
@@ -381,10 +444,17 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   const tAll0 = io.hrtimeMs();
   const te = new TextEncoder();
   const td = new TextDecoder();
+  const perms = new PermissionEngine();
+  const gitignore = new GitIgnoreMatcher(io.readFileUtf8(`${opts.repo}/.gitignore`));
 
-  // 1. Walk 5,000-file repo + 20 fuzzy-find queries
+  // 1. Walk 5,000-file repo + apply .gitignore + 20 fuzzy-find queries
   const tFuzzy0 = io.hrtimeMs();
-  const relPaths = io.readdirRecursive(opts.repo);
+  const rawPaths = io.readdirRecursive(opts.repo);
+  const relPaths: string[] = [];
+  for (let i = 0; i < rawPaths.length; i++) {
+    const rp = rawPaths[i];
+    if (!gitignore.isIgnored(rp, false)) relPaths.push(rp);
+  }
   const numPaths = relPaths.length;
   let totalPathBytes = 0;
   for (let i = 0; i < numPaths; i++) totalPathBytes += relPaths[i].length + 1;
@@ -410,7 +480,6 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   for (let qi = 0; qi < queries.length; qi++) {
     const qb = te.encode(queries[qi]);
     const matchCount = kernels.scoreFuzzyBatch(pathsBuf, pathStarts, pathLens, numPaths, qb, qb.length, outScores);
-    // Select top 5 deterministically (score desc, index asc)
     const topIdx = [-1, -1, -1, -1, -1];
     const topScr = [-1, -1, -1, -1, -1];
     for (let i = 0; i < numPaths; i++) {
@@ -434,65 +503,157 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   const fuzzyMs = io.hrtimeMs() - tFuzzy0;
   const fuzzyDigest = io.sha256Hex(fuzzyTops.join("\n"));
 
-  // 2. 50 multi-hunk unified diffs + patch writes
+  // 2. Full-repo content grep across 1,000 source files (literal kernel + JS regex filter)
+  const tGrep0 = io.hrtimeMs();
+  const grepNeedles = [
+    { needle: "export function compute_", ignoreCase: 0 },
+    { needle: "TOKEN_BUDGET_GUARD", ignoreCase: 1 },
+    { needle: "retryWithBackoff", ignoreCase: 0 },
+  ];
+  const encodedNeedles = grepNeedles.map((g) => ({
+    bytes: te.encode(g.needle),
+    ignoreCase: g.ignoreCase,
+  }));
+  const grepLineBuf = new Int32Array(64);
+  const regexFilter = /export\s+(?:async\s+)?function\s+(compute|retryWithBackoff)\w*\(/;
+  let grepHits = 0;
+  let regexHits = 0;
+  let grepBytesRead = 0;
+  const grepStride = Math.max(1, Math.floor(numPaths / 1000));
+  for (let i = 0; i < numPaths; i += grepStride) {
+    const rel = relPaths[i];
+    if (!rel.endsWith(".ts")) continue;
+    const raw = io.readFileBytes(`${opts.repo}/${rel}`);
+    grepBytesRead += raw.byteLength;
+    for (let ni = 0; ni < encodedNeedles.length; ni++) {
+      const g = encodedNeedles[ni];
+      const cnt = kernels.grepLiteralLines(raw, raw.byteLength, g.bytes, g.bytes.byteLength, g.ignoreCase, grepLineBuf, 64);
+      grepHits += cnt;
+      if (ni === 0 && cnt > 0) {
+        if (regexFilter.test(td.decode(raw))) regexHits++;
+      }
+    }
+  }
+  const grepMs = io.hrtimeMs() - tGrep0;
+  const grepDigest = io.sha256Hex(`${grepHits}:${regexHits}:${grepBytesRead}`);
+
+  // 3. 50 multi-hunk unified diffs + patch writes + TUI diff rendering
   const tDiff0 = io.hrtimeMs();
   const maxD = 64;
   const width = 2 * maxD + 3;
   const diffScratch = {
-    aHashes: new Int32Array(512),
-    aStarts: new Int32Array(512),
-    aLens: new Int32Array(512),
-    bHashes: new Int32Array(512),
-    bStarts: new Int32Array(512),
-    bLens: new Int32Array(512),
+    aHashes: new Int32Array(1024),
+    aStarts: new Int32Array(1024),
+    aLens: new Int32Array(1024),
+    bHashes: new Int32Array(1024),
+    bStarts: new Int32Array(1024),
+    bLens: new Int32Array(1024),
     scratchV: new Int32Array(width),
     trace: new Int32Array((maxD + 1) * width),
-    outOps: new Int32Array(1024),
+    outOps: new Int32Array(2048),
     maxD,
   };
+  const diffMd = new StreamingMarkdownRenderer();
+  const diffTui = new TerminalCompositor(40, 120);
   const patchedRecords: string[] = [];
   let totalHunks = 0;
-  const step = Math.max(1, Math.floor(numPaths / 50));
-  for (let k = 0; k < 50 && k * step < numPaths; k++) {
-    const rel = relPaths[k * step];
-    if (!checkPermission("edit", rel)) throw new Error("edit denied: " + rel);
+  const tsPaths = relPaths.filter((p) => p.endsWith(".ts"));
+  const step = Math.max(1, Math.floor(tsPaths.length / 50));
+  const editSpec = BUILTIN_TOOL_SPECS.find((t) => t.name === "Edit")!;
+  for (let k = 0; k < 50 && k * step < tsPaths.length; k++) {
+    const rel = tsPaths[k * step];
+    if (!perms.evaluate("Edit", rel).allowed) throw new Error("edit denied: " + rel);
     const fullPath = `${opts.repo}/${rel}`;
     const oldText = io.readFileUtf8(fullPath);
     const oldLines = oldText.endsWith("\n") ? oldText.slice(0, -1).split("\n") : oldText.split("\n");
     const newLines = oldLines.slice();
-    // 3 deterministic hunks: header, middle edit + insert, footer append
     newLines[0] = `// patched-header-${k}: ${rel}`;
-    const mid = Math.min(newLines.length - 1, 18);
+    const mid = Math.min(newLines.length - 1, 60);
     newLines[mid] = `  const revised_${k} = value + ${(k + 1) * 7};`;
     newLines.splice(mid + 1, 0, `  const audit_${k} = revised_${k} ^ 0x5a5a;`);
     newLines.push(`export const PATCH_TAG_${k} = ${k};`);
     const newText = newLines.join("\n") + "\n";
 
-    const res = applyEditedFile(io, kernels, oldText, newText, te, td, diffScratch);
+    // Validate tool call schema like Claude Code's tool runner
+    const issues = validateSchema(editSpec.inputSchema, {
+      file_path: rel,
+      old_string: oldLines[0],
+      new_string: newLines[0],
+    });
+    if (issues.length !== 0) throw new Error("schema validation failed");
+
+    const res = applyEditedFile(kernels, oldText, newText, te, td, diffScratch);
     totalHunks += res.hunks;
     io.writeFileUtf8(fullPath, res.patched);
+    diffMd.appendDelta("```diff\n" + res.unifiedDiff + "\n```\n");
+    if ((k + 1) % 5 === 0) {
+      diffTui.renderFrame(kernels, diffMd.lines, `diff ${k + 1}/50 hunks=${totalHunks}`);
+    }
     patchedRecords.push(`${rel}:${res.hunks}:${res.opCount}:${io.sha256Hex(res.patched)}`);
   }
   const diffMs = io.hrtimeMs() - tDiff0;
-  const patchedSha256 = io.sha256Hex(patchedRecords.join("\n"));
+  const patchedSha256 = io.sha256Hex(patchedRecords.join("\n") + "|" + hexU32(diffTui.frameHash));
 
-  // 3. 10 async bash/tool spawn calls
+  // 4. Concurrent tool spawns (2 batches of 5 parallel `/bin/echo`) + live stdio JSON-RPC MCP worker (25 RPC calls)
   const tSpawn0 = io.hrtimeMs();
   const spawnOuts: string[] = [];
-  for (let i = 0; i < 10; i++) {
-    if (!checkPermission("bash", "/bin/echo")) throw new Error("bash denied");
-    const r = await io.spawn("/bin/echo", [`tool-step-${i}`, `ok-${i * 13}`]);
-    if (r.exitCode !== 0) throw new Error(`spawn exit ${r.exitCode}`);
-    spawnOuts.push(r.stdout.trim());
+  for (let batch = 0; batch < 2; batch++) {
+    const jobs: Array<Promise<{ stdout: string; exitCode: number }>> = [];
+    for (let i = 0; i < 5; i++) {
+      const idx = batch * 5 + i;
+      if (!perms.evaluate("Bash", "/bin/echo").allowed) throw new Error("bash denied");
+      jobs.push(io.spawn("/bin/echo", [`tool-step-${idx}`, `ok-${idx * 13}`]));
+    }
+    const results = await Promise.all(jobs);
+    for (let i = 0; i < results.length; i++) {
+      if (results[i].exitCode !== 0) throw new Error(`spawn exit ${results[i].exitCode}`);
+      spawnOuts.push(results[i].stdout.trim());
+    }
+  }
+  let mcpDigest = "none";
+  if (opts.mcpScript) {
+    const mcp = io.spawnStdio(opts.nodeBin, [opts.mcpScript]);
+    const mcpResults: string[] = [];
+    mcp.writeLine(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }));
+    const initLine = await mcp.readLine();
+    if (!initLine) throw new Error("mcp initialize EOF");
+    mcpResults.push(JSON.parse(initLine).result.serverInfo.name);
+
+    mcp.writeLine(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }));
+    const listLine = await mcp.readLine();
+    if (!listLine) throw new Error("mcp tools/list EOF");
+    mcpResults.push(String(JSON.parse(listLine).result.tools.length));
+
+    for (let seq = 1; seq <= 25; seq++) {
+      mcp.writeLine(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: seq + 2,
+          method: "tools/call",
+          params: {
+            name: seq % 2 === 0 ? "symbol_lookup" : "checksum_slice",
+            arguments: { seq, file: relPaths[(seq * 37) % numPaths], line: seq * 3 },
+          },
+        }),
+      );
+      const reply = await mcp.readLine();
+      if (!reply) throw new Error(`mcp tools/call EOF at seq=${seq}`);
+      const parsed = JSON.parse(reply);
+      mcpResults.push(`${parsed.id}:${parsed.result.digest}`);
+    }
+    mcp.writeLine(JSON.stringify({ jsonrpc: "2.0", id: 999, method: "shutdown" }));
+    await mcp.readLine();
+    await mcp.close();
+    mcpDigest = io.sha256Hex(mcpResults.join("|"));
   }
   const spawnMs = io.hrtimeMs() - tSpawn0;
-  const spawnDigest = io.sha256Hex(spawnOuts.join("\n"));
+  const spawnDigest = io.sha256Hex(spawnOuts.join("\n") + "|" + mcpDigest);
 
-  // 4. 200-turn SQLite session persistence + compaction every 50 turns
+  // 5. 300-turn SQLite session persistence + realistic in-memory context window + compaction every 50 turns
   const tSql0 = io.hrtimeMs();
   const db = io.openDb(opts.db);
   db.exec(
-    "PRAGMA journal_mode = WAL;" +
+    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;" +
       "CREATE TABLE IF NOT EXISTS turns (id INTEGER PRIMARY KEY, role TEXT NOT NULL, tool TEXT NOT NULL, content TEXT NOT NULL, tokens INTEGER NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS summaries (id INTEGER PRIMARY KEY AUTOINCREMENT, upto_turn INTEGER NOT NULL, digest TEXT NOT NULL);",
   );
@@ -501,21 +662,35 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   const selWindow = db.prepare("SELECT id, role, tool, content, tokens FROM turns WHERE id <= ? ORDER BY id ASC");
   const delWindow = db.prepare("DELETE FROM turns WHERE id <= ?");
 
+  const ctxWin = new ContextWindowManager(48000);
   let markPauseMs = 0;
-  for (let turn = 1; turn <= 200; turn++) {
-    const role = turn % 2 === 1 ? "user" : "assistant";
-    const tool = turn % 5 === 0 ? "edit" : turn % 3 === 0 ? "search" : "read";
-    const payload = `turn=${turn}|role=${role}|tool=${tool}|file=${relPaths[(turn * 19) % numPaths]}|body=${"delta-token-".repeat(8)}${turn}`;
-    insTurn.run(turn, role, tool, payload, 40 + (turn % 25));
+  for (let turn = 1; turn <= 300; turn++) {
+    const role: "user" | "assistant" = turn % 2 === 1 ? "user" : "assistant";
+    const tool = turn % 5 === 0 ? "Edit" : turn % 3 === 0 ? "Grep" : "Read";
+    const file = relPaths[(turn * 19) % numPaths];
+    const bodyText = `turn=${turn}|role=${role}|tool=${tool}|file=${file}|body=${"delta-token-payload-".repeat(24)}${turn}`;
+    const toks = 180 + (turn % 95);
+    ctxWin.push({
+      turn,
+      role,
+      tool,
+      file,
+      tokens: toks,
+      blocks: [
+        { type: "text", text: bodyText },
+        { type: "tool_result", text: `ok:${file}:${turn}` },
+      ],
+    });
+    insTurn.run(turn, role, tool, bodyText, toks);
 
-    if (turn % 50 === 0 && turn < 200) {
+    if (turn % 50 === 0 && turn < 300) {
       const rows = selWindow.all(turn);
       const compactInput = rows.map((r) => `${r.id}:${r.role}:${r.tool}:${r.tokens}:${r.content}`).join("\n");
       insSummary.run(turn, io.sha256Hex(compactInput));
       delWindow.run(turn);
     }
 
-    if (turn === 10 || turn === 200) {
+    if (turn === 10 || turn === 300) {
       const mp0 = io.hrtimeMs();
       await pingMark(io, opts.url, turn === 10 ? "turn10" : "turn200");
       markPauseMs += io.hrtimeMs() - mp0;
@@ -524,7 +699,7 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   db.close();
   const sqliteMs = io.hrtimeMs() - tSql0 - markPauseMs;
 
-  // 5. Cold reopen & transcript verification
+  // 6. Cold reopen & transcript verification
   const tRes0 = io.hrtimeMs();
   const db2 = io.openDb(opts.db);
   const summaries = db2.prepare("SELECT upto_turn, digest FROM summaries ORDER BY upto_turn ASC").all();
@@ -535,26 +710,32 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
       summaries: summaries.map((s) => [s.upto_turn, s.digest]),
       tailCount: tailTurns.length,
       tail: tailTurns.map((t) => [t.id, t.role, t.tool, t.tokens, t.content]),
+      ctxCompactions: ctxWin.compactions,
+      ctxTail: ctxWin.snapshotDigestSource(),
     }),
   );
   const resumeMs = io.hrtimeMs() - tRes0;
   const totalMs = io.hrtimeMs() - tAll0 - markPauseMs;
 
   const digestSha256 = io.sha256Hex(
-    JSON.stringify({ numPaths, totalHunks, fuzzyDigest, patchedSha256, spawnDigest, transcriptSha256 }),
+    JSON.stringify({ numPaths, totalHunks, fuzzyDigest, grepDigest, patchedSha256, spawnDigest, transcriptSha256 }),
   );
   io.writeOut(
     JSON.stringify({
       mode: "s3",
       numPaths,
+      grepHits,
+      regexHits,
       totalHunks,
       fuzzyMs: Number(fuzzyMs.toFixed(3)),
+      grepMs: Number(grepMs.toFixed(3)),
       diffMs: Number(diffMs.toFixed(3)),
       spawnMs: Number(spawnMs.toFixed(3)),
       sqliteMs: Number(sqliteMs.toFixed(3)),
       resumeMs: Number(resumeMs.toFixed(3)),
       totalMs: Number(totalMs.toFixed(3)),
       fuzzyDigest,
+      grepDigest,
       patchedSha256,
       spawnDigest,
       transcriptSha256,
@@ -564,11 +745,26 @@ async function runS3(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
 }
 
 async function runS4(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<void> {
+  // Both idle and active tabs boot the full tool registry, .gitignore, and a realistic warm
+  // in-memory context window (~200 recent turns) like real long-lived Claude Code tabs.
+  const gitignore = new GitIgnoreMatcher(opts.repo ? io.readFileUtf8(`${opts.repo}/.gitignore`) : "");
+  const ctx = new ContextWindowManager(64000);
   if (opts.role === "idle") {
-    const files = opts.repo ? io.readdirRecursive(opts.repo) : [];
+    const rawFiles = opts.repo ? io.readdirRecursive(opts.repo) : [];
+    const files = rawFiles.filter((f) => !gitignore.isIgnored(f, false));
+    for (let t = 1; t <= 40; t++) {
+      ctx.push({
+        turn: t,
+        role: t % 2 === 1 ? "user" : "assistant",
+        tool: "Read",
+        file: files[t % Math.max(1, files.length)] || "index.ts",
+        tokens: 240,
+        blocks: [{ type: "text", text: `idle-session-turn-${t}-` + "context-".repeat(16) }],
+      });
+    }
     io.writeOut(`READY idle ${files.length}\n`);
     await io.sleepMs(opts.durationMs);
-    io.writeOut(JSON.stringify({ mode: "s4", role: "idle", files: files.length }) + "\n");
+    io.writeOut(JSON.stringify({ mode: "s4", role: "idle", files: files.length, ctx: ctx.size() }) + "\n");
     return;
   }
 
@@ -577,18 +773,22 @@ async function runS4(io: HostIO, kernels: KernelPack, opts: CliOpts): Promise<vo
   let totalEvents = 0;
   let totalBytes = 0;
   let lastFnv = "";
+  let totalTuiFrames = 0;
   while (io.hrtimeMs() < deadline) {
     const res = await consumeSseStream(io, kernels, `${opts.url}/s4`, {
       delayEveryBytes: 64 * 1024,
       delayMs: 10,
       captureLast: false,
+      parseAnthropicJson: true,
+      renderTuiEvery: 200,
     });
     totalEvents += res.events;
     totalBytes += res.totalBytes;
+    totalTuiFrames += res.tuiFrames;
     lastFnv = res.fnvHex;
   }
   io.writeOut(
-    JSON.stringify({ mode: "s4", role: "active", totalEvents, totalBytes, lastFnv }) + "\n",
+    JSON.stringify({ mode: "s4", role: "active", totalEvents, totalBytes, totalTuiFrames, lastFnv }) + "\n",
   );
 }
 

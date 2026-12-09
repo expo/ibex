@@ -210,9 +210,29 @@ function runTimed(bin, args, envExtra = {}) {
   });
 }
 
-// --- Deterministic 5,000-file synthetic repo fixture ---
+// --- Deterministic 5,000-file synthetic repo fixture (realistic ~95-line TS modules + .gitignore) ---
 function createSyntheticRepo(repoDir) {
   fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, ".gitignore"),
+    [
+      "# Build & cache artifacts",
+      "dist/",
+      "node_modules/",
+      "*.log",
+      "*.tmp",
+      "*.map",
+      "!important.log",
+      "pkg*/generated/**",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  // Seed a few ignored noise files so .gitignore filtering does real work
+  fs.mkdirSync(path.join(repoDir, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "dist", "bundle.js"), "// ignored build output\n", "utf8");
+  fs.writeFileSync(path.join(repoDir, "debug.log"), "ignored log\n", "utf8");
+
   const targetSnapshots = new Map();
   let idx = 0;
   for (let pkg = 0; pkg < 10; pkg++) {
@@ -226,14 +246,21 @@ function createSyntheticRepo(repoDir) {
         const rel = `${pkgName}/${modName}/${fileName}`;
         const lines = [
           `// synthetic module ${rel}`,
-          `export interface Record_${idx} { id: number; name: string; score: number; }`,
+          `export interface Record_${idx} { id: number; name: string; score: number; tags: string[]; }`,
+          `export const TOKEN_BUDGET_GUARD_${idx} = ${4096 + (idx % 2048)};`,
           `export function compute_${idx}(value: number): number {`,
         ];
-        for (let k = 0; k < 32; k++) {
+        for (let k = 0; k < 64; k++) {
           lines.push(`  const step_${k} = ((value + ${k + 1}) * ${((idx + k) % 13) + 1}) | 0;`);
         }
-        lines.push(`  return (step_0 ^ step_15 ^ step_31) | 0;`);
+        lines.push(`  return (step_0 ^ step_15 ^ step_31 ^ step_47 ^ step_63) | 0;`);
         lines.push(`}`);
+        if (idx % 7 === 0) {
+          lines.push(`export async function retryWithBackoff_${idx}(attempt: number): Promise<number> {`);
+          lines.push(`  const delay = Math.min(5000, (1 << Math.min(attempt, 8)) * 25);`);
+          lines.push(`  return delay + TOKEN_BUDGET_GUARD_${idx};`);
+          lines.push(`}`);
+        }
         lines.push(`export const MODULE_ID_${idx} = ${idx};`);
         const content = lines.join("\n") + "\n";
         fs.writeFileSync(path.join(dir, fileName), content, "utf8");
@@ -253,21 +280,55 @@ function restoreRepoTargets(repoDir, snapshots) {
   }
 }
 
-// --- Deterministic loopback mock LLM server ---
-function buildS2aPayload() {
+// --- Deterministic loopback mock Anthropic SSE LLM server ---
+function buildS2aPayload(count = 25000) {
   const parts = [];
-  for (let i = 0; i < 50000; i++) {
-    const kind = i % 5;
-    if (kind === 0) {
-      parts.push(`event: delta\ndata: {"i":${i},"t":"analyzing module pkg0${i % 10}/mod0${(i >> 2) % 10}/file.ts"}\n\n`);
-    } else if (kind === 1) {
-      parts.push(`data: {"i":${i},"code":"const x_${i} = (acc + ${i % 97}) | 0;"}\n\n`);
-    } else if (kind === 2) {
-      parts.push(`data: {"i":${i},"diff":"@@ -${(i % 40) + 1},3 +${(i % 40) + 1},4 @@"}\n\n`);
-    } else if (kind === 3) {
-      parts.push(`: keepalive-${i}\ndata: {"i":${i},"t":"verifying bounds invariant and patch checksum"}\n\n`);
+  for (let i = 0; i < count; i++) {
+    const phase = i % 25;
+    if (phase === 0) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `## Step ${i}: Inspecting \`pkg0${i % 10}/mod0${(i >> 2) % 10}/file.ts\`\n` } })}\n\n`,
+      );
+    } else if (phase === 1) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "```ts\n" } })}\n\n`,
+      );
+    } else if (phase >= 2 && phase <= 8) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `export function step_${i}(acc: number): number { return (acc + ${i % 97}) | 0; } // token ${phase}\n` } })}\n\n`,
+      );
+    } else if (phase === 9) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "```\n" } })}\n\n`,
+      );
+    } else if (phase >= 10 && phase <= 14) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: `checking invariants for turn ${i} and verifying bounds <= len ` } })}\n\n`,
+      );
+    } else if (phase === 15) {
+      parts.push(
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: `toolu_${i}`, name: "Read" } })}\n\n`,
+      );
+    } else if (phase === 16) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: `{"file_path":"pkg0${i % 10}/mod0${(i >> 3) % 10}/file000${i % 10}.ts",` } })}\n\n`,
+      );
+    } else if (phase === 17) {
+      parts.push(
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: `"offset":${(i % 40) + 1},"limit":120}` } })}\n\n`,
+      );
+    } else if (phase === 18) {
+      parts.push(
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 1 })}\n\n`,
+      );
+    } else if (phase === 19) {
+      parts.push(
+        `: keepalive-${i}\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "```diff\n@@ -12,2 +12,2 @@\n-const oldVal = 1;\n+const newVal = 2;\n```\n" } })}\n\n`,
+      );
     } else {
-      parts.push(`data: {"i":${i},"t":"token_${i}_end"}\r\n\r\n`);
+      parts.push(
+        `data: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `Applying **verified** patch \`#${i}\` across workspace module.\n` } })}\r\n\r\n`,
+      );
     }
   }
   return Buffer.from(parts.join(""), "utf8");
@@ -286,16 +347,18 @@ function buildS2bChunk() {
 async function startMockServer() {
   const s1Payload = Buffer.from(
     [
-      `event: start\ndata: {"turn":1,"model":"mock-harness-v1"}\n\n`,
-      `data: {"delta":"Reading pkg00/mod00/file0000.ts to inspect header."}\n\n`,
-      `data: {"tool_call":{"name":"read","path":"pkg00/mod00/file0000.ts"}}\n\n`,
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", model: "mock-claude-v1" } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Reading `pkg00/mod00/file0000.ts` to inspect header.\n" } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "Read" } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"file_path":"pkg00/mod00/file0000.ts","offset":1,"limit":80}' } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 1 })}\n\n`,
       `data: [DONE]\n\n`,
     ].join(""),
     "utf8",
   );
-  const s2aPayload = buildS2aPayload();
+  const s2aPayload = buildS2aPayload(25000);
   const s2bChunk = buildS2bChunk();
-  const s4Payload = Buffer.concat(Array.from({ length: 16 }, () => s2bChunk));
+  const s4Payload = buildS2aPayload(1200);
 
   let activeMarkHandler = null;
 
@@ -432,7 +495,7 @@ function buildArm(arm, buildDir, cfg) {
   } else if (arm === "bun-aot-emitted") {
     const emitDir = path.join(buildDir, "emitted");
     fs.mkdirSync(emitDir, { recursive: true });
-    for (const k of ["sse_frame", "myers_diff", "fuzzy_rank"]) {
+    for (const k of ["sse_frame", "myers_diff", "fuzzy_rank", "grep_tui"]) {
       const er = spawnSync(
         ibex3c,
         ["--ibx", "--target", "js", "--contracts=boundary", path.join(__dirname, `kernels/${k}.ibx.ts`), "-o", path.join(emitDir, `${k}.js`)],
@@ -451,7 +514,8 @@ function buildArm(arm, buildDir, cfg) {
         `import { scanSseFrames } from "./emitted/sse_frame.js";`,
         `import { hashLines, myersDiffLines } from "./emitted/myers_diff.js";`,
         `import { scoreFuzzyBatch } from "./emitted/fuzzy_rank.js";`,
-        `await runHarness(createBunHostIO(), { scanSseFrames, hashLines, myersDiffLines, scoreFuzzyBatch });`,
+        `import { grepLiteralLines, diffTerminalGrid } from "./emitted/grep_tui.js";`,
+        `await runHarness(createBunHostIO(), { scanSseFrames, hashLines, myersDiffLines, scoreFuzzyBatch, grepLiteralLines, diffTerminalGrid });`,
         "",
       ].join("\n"),
       "utf8",
@@ -508,8 +572,8 @@ function buildArm(arm, buildDir, cfg) {
   };
 }
 
-// --- S3 runner with live turn10/turn200 external memory sampling ---
-async function runS3WithMarks(bin, url, repoDir, dbPath, server) {
+// --- S3 runner with live turn10/turn300 external memory sampling ---
+async function runS3WithMarks(bin, url, repoDir, dbPath, server, mcpScript) {
   if (fs.existsSync(dbPath)) fs.rmSync(dbPath, { force: true });
   for (const suf of ["-wal", "-shm"]) {
     if (fs.existsSync(dbPath + suf)) fs.rmSync(dbPath + suf, { force: true });
@@ -519,7 +583,15 @@ async function runS3WithMarks(bin, url, repoDir, dbPath, server) {
 
   return await new Promise((resolve, reject) => {
     const t0 = process.hrtime.bigint();
-    const ch = spawn(bin, ["--mode", "s3", "--url", url, "--repo", repoDir, "--db", dbPath], {
+    const args = [
+      "--mode", "s3",
+      "--url", url,
+      "--repo", repoDir,
+      "--db", dbPath,
+      "--mcp-script", mcpScript,
+      "--node-bin", process.execPath,
+    ];
+    const ch = spawn(bin, args, {
       stdio: ["ignore", "pipe", "pipe"],
     });
     childPid = ch.pid || 0;
@@ -738,7 +810,7 @@ function printSummaryTable(report) {
 
   if (arms.some((k) => report.arms[k].s3)) {
     console.log("S3 Phase Breakdown (ms):");
-    const ph = ["Arm".padEnd(18), "Fuzzy".padStart(8), "Diff".padStart(8), "Spawn".padStart(8), "SQLite".padStart(8), "Resume".padStart(8), "Total".padStart(8)].join(" | ");
+    const ph = ["Arm".padEnd(18), "Fuzzy".padStart(8), "Grep".padStart(8), "Diff".padStart(8), "Spawn+MCP".padStart(10), "SQLite".padStart(8), "Resume".padStart(8), "Total".padStart(8)].join(" | ");
     console.log(ph);
     console.log("-".repeat(ph.length));
     for (const arm of arms) {
@@ -748,8 +820,9 @@ function printSummaryTable(report) {
         [
           arm.padEnd(18),
           String(s3.fuzzyMs.toFixed(1)).padStart(8),
+          String((s3.grepMs ?? 0).toFixed(1)).padStart(8),
           String(s3.diffMs.toFixed(1)).padStart(8),
-          String(s3.spawnMs.toFixed(1)).padStart(8),
+          String(s3.spawnMs.toFixed(1)).padStart(10),
           String(s3.sqliteMs.toFixed(1)).padStart(8),
           String(s3.resumeMs.toFixed(1)).padStart(8),
           String(s3.totalMs.toFixed(1)).padStart(8),
@@ -891,11 +964,12 @@ async function main() {
       }
 
       if (cfg.scenarios.includes("s3")) {
+        const mcpScript = path.join(__dirname, "core/mcp_worker.mjs");
         const samples = [];
         for (let i = 0; i < cfg.runs; i++) {
           restoreRepoTargets(repoDir, targetSnapshots);
           const dbPath = path.join(workDir, `session-${arm}-${i}.db`);
-          const s3r = await runS3WithMarks(build.bin, server.url, repoDir, dbPath, server);
+          const s3r = await runS3WithMarks(build.bin, server.url, repoDir, dbPath, server, mcpScript);
           if (samples.length > 0 && s3r.digestSha256 !== samples[0].digestSha256) {
             throw new Error(`S3 non-deterministic digest in ${arm}`);
           }
@@ -907,6 +981,7 @@ async function main() {
           ...samples[0],
           runs: cfg.runs,
           fuzzyMs: Number(median(samples.map((s) => s.fuzzyMs)).toFixed(2)),
+          grepMs: Number(median(samples.map((s) => s.grepMs ?? 0)).toFixed(2)),
           diffMs: Number(median(samples.map((s) => s.diffMs)).toFixed(2)),
           spawnMs: Number(median(samples.map((s) => s.spawnMs)).toFixed(2)),
           sqliteMs: Number(median(samples.map((s) => s.sqliteMs)).toFixed(2)),
@@ -922,7 +997,7 @@ async function main() {
           turn200RssMiB: Number(median(samples.map((s) => s.turn200RssMiB)).toFixed(2)),
         };
         console.log(
-          `  [S3 x${cfg.runs}] median=${armRes.s3.totalMs} ms [${armRes.s3.minTotalMs}..${armRes.s3.maxTotalMs}] (fuzzy=${armRes.s3.fuzzyMs}, diff=${armRes.s3.diffMs}, spawn=${armRes.s3.spawnMs}, sqlite=${armRes.s3.sqliteMs}, resume=${armRes.s3.resumeMs}) | mem turn10->200=${armRes.s3.turn10MemMiB}->${armRes.s3.turn200MemMiB} MiB`,
+          `  [S3 x${cfg.runs}] median=${armRes.s3.totalMs} ms [${armRes.s3.minTotalMs}..${armRes.s3.maxTotalMs}] (fuzzy=${armRes.s3.fuzzyMs}, grep=${armRes.s3.grepMs}, diff=${armRes.s3.diffMs}, spawn+mcp=${armRes.s3.spawnMs}, sqlite=${armRes.s3.sqliteMs}, resume=${armRes.s3.resumeMs}) | mem turn10->300=${armRes.s3.turn10MemMiB}->${armRes.s3.turn200MemMiB} MiB`,
         );
       }
 

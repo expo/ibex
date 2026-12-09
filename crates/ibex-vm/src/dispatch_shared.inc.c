@@ -835,20 +835,29 @@ L_call_prop1_body: {
         new_regs[0] = a0;
         if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
     });
-    if (__builtin_expect(((ov & PTAG_MASK) == PTAG_STRING) & (a0 < FIRST_TAG_BITS) & ((callee_v & PTAG_MASK) == PTAG_OBJECT), 0)) {
+    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == 73u, 1)) {
-            const uint8_t *sc = cage + (uint32_t)ov;
-            uint64_t shdr; memcpy(&shdr, sc, 8);
-            if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
-                uint32_t slen = (uint32_t)(shdr >> 32);
-                double di = u64_to_f64(a0);
-                if (__builtin_expect(di >= 0.0 && di < (double)slen, 1)) {
-                    uint32_t ii = (uint32_t)di;
-                    if (__builtin_expect((double)ii == di, 1)) {
-                        regs[dst] = f64_to_u64((double)sc[16 + ii]);
-                        NEXT_AT(ret_ip);
+        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
+            uint32_t nbid = (uint32_t)(nch >> 32);
+            if (nbid == 73u && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
+                const uint8_t *sc = cage + (uint32_t)ov;
+                uint64_t shdr; memcpy(&shdr, sc, 8);
+                if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
+                    uint32_t slen = (uint32_t)(shdr >> 32);
+                    double di = u64_to_f64(a0);
+                    if (__builtin_expect(di >= 0.0 && di < (double)slen, 1)) {
+                        uint32_t ii = (uint32_t)di;
+                        if (__builtin_expect((double)ii == di, 1)) {
+                            regs[dst] = f64_to_u64((double)sc[16 + ii]);
+                            NEXT_AT(ret_ip);
+                        }
                     }
+                }
+            } else if (nbid == 61u && a0 < FIRST_TAG_BITS) {
+                uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(a0));
+                if (__builtin_expect(u < 128u && vm->ascii_chars[u] != 0u, 1)) {
+                    regs[dst] = PTAG_STRING | (uint64_t)vm->ascii_chars[u];
+                    NEXT_AT(ret_ip);
                 }
             }
         }

@@ -637,7 +637,7 @@ int ibex_try_add_str_fast(
                 }
             }
         }
-        if (tot > 1024u) return 0;
+        if (tot > 256u) return 0;
         uint32_t a2 = ma & FLAG_TWO_BYTE, b2 = mb & FLAG_TWO_BYTE;
         if (__builtin_expect((a2 | b2) == 0u, 1)) {
             uint32_t sz = (16u + tot + 7u) & ~7u;

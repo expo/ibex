@@ -8,11 +8,12 @@ use crate::collections::SYM_ITERATOR;
 use crate::object::{get_prop_result, to_int32};
 use crate::string::js_f64_to_string;
 use crate::typed_array::{
-    alloc_typed_array, is_typed_array_detached, require_typed_array, typed_array_effective_len,
-    typed_array_get_val, typed_array_kind_from_u16, typed_array_set_val,
+    alloc_typed_array, alloc_typed_array_view_with_auto, is_typed_array_detached,
+    require_typed_array, typed_array_effective_len, typed_array_elem_size, typed_array_get_val,
+    typed_array_kind_from_u16, typed_array_set_val,
 };
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 
 #[inline]
@@ -117,13 +118,58 @@ pub fn typed_array_species_create(
     let ex = scope.get(h_ex);
     let c = crate::regexp_es2024::species_constructor(scope.vm(), ex, def_ctor)?;
     let live_args = scope.slice_to_vec(h_args);
-    let result = if c == scope.get(h_def)
-        && live_args.len() == 1
-        && let Some(len) = required_len
-    {
-        let ta = alloc_typed_array(scope.vm(), kind, len)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        Value::from_object(ta)
+    let result = if c == scope.get(h_def) {
+        if live_args.len() == 1
+            && let Some(len) = required_len
+        {
+            let ta = alloc_typed_array(scope.vm(), kind, len)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            Value::from_object(ta)
+        } else if (live_args.len() == 2 || live_args.len() == 3)
+            && required_len.is_none()
+            && let Some(buf_ptr) = live_args[0].as_ptr().filter(|_| live_args[0].is_object())
+            && unsafe {
+                (*(scope.vm_ref().heap.ptr_to_raw(buf_ptr) as *const CellHeader)).kind()
+            } == Some(CellKind::ArrayBuffer)
+        {
+            // Fast path for `TypedArray.prototype.subarray` with default species constructor:
+            // construct the view directly instead of going through `construct_value` + `typed_array_ctor`.
+            let elem_size = typed_array_elem_size(kind);
+            let byte_off = live_args[1].as_f64().unwrap_or(0.0) as usize;
+            let (ab_len, ab_detached) = unsafe {
+                let ab = &*(scope.vm_ref().heap.ptr_to_raw(buf_ptr) as *const ArrayBufferCell);
+                (
+                    ab.header.extra as usize,
+                    !scope.vm_ref().heap.ept.is_buffer_attached(ab.ept_handle),
+                )
+            };
+            if !ab_detached && byte_off <= ab_len && byte_off.is_multiple_of(elem_size) {
+                let (elem_len, auto_len) = if live_args.len() == 2 {
+                    ((ab_len - byte_off) / elem_size, true)
+                } else {
+                    (live_args[2].as_f64().unwrap_or(0.0) as usize, false)
+                };
+                if elem_len
+                    .checked_mul(elem_size)
+                    .and_then(|b| byte_off.checked_add(b))
+                    .is_some_and(|e| e <= ab_len)
+                {
+                    let ta = alloc_typed_array_view_with_auto(
+                        scope.vm(),
+                        kind,
+                        buf_ptr,
+                        byte_off,
+                        elem_len,
+                        auto_len,
+                    )
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    return Ok(Value::from_object(ta));
+                }
+            }
+            typed_array_create(scope.vm(), c, &live_args, required_len)?
+        } else {
+            typed_array_create(scope.vm(), c, &live_args, required_len)?
+        }
     } else {
         typed_array_create(scope.vm(), c, &live_args, required_len)?
     };

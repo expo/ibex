@@ -541,6 +541,17 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, p, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
         let c = if is_u8 { vm.roots.intrinsics.uint8_array_ctor } else if is_i32 { vm.roots.intrinsics.int32_array_ctor } else { vm.roots.intrinsics.float64_array_ctor };
         def_non_enum_val(vm, vm.roots.intrinsics.global_obj, name, Value::from_object(c))?;
+        let c = if is_u8 { vm.roots.intrinsics.uint8_array_ctor } else if is_i32 { vm.roots.intrinsics.int32_array_ctor } else { vm.roots.intrinsics.float64_array_ctor };
+        let c_props = unsafe { (*(vm.heap.ptr_to_raw(c) as *const ibex_heap::NativeFnCell)).props };
+        if !c_props.is_null() {
+            crate::object::mark_as_prototype_chain(vm, c_props);
+        }
+    }
+    let ta_c_props = unsafe {
+        (*(vm.heap.ptr_to_raw(vm.root_at(r_ta_ctor).as_ptr().unwrap()) as *const ibex_heap::NativeFnCell)).props
+    };
+    if !ta_c_props.is_null() {
+        crate::object::mark_as_prototype_chain(vm, ta_c_props);
     }
     let v = Value::from_object(vm.roots.intrinsics.array_buffer_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;

@@ -268,6 +268,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             && fn_id as u32 != view.header.entry_func
             && !is_cold_runtime_glue(&names[fn_id])
             && !seam_fallbacks.contains(&fn_id)
+            && !(large_module && (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0)
     };
 
     let mut fn_compute = vec![0u64; nf];
@@ -279,8 +280,13 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             continue;
         }
         let mut compute = 0u64;
+        let mut char_ops = 0u64;
+        let mut backedge_count = 0u32;
         let mut call_count = 0u32;
         for inst in &fa.insts {
+            if inst.op.jump_target().is_some_and(|t| t <= inst.pc) {
+                backedge_count += 1;
+            }
             if matches!(
                 inst.op,
                 DecodedOp::IncAndJLessN { .. }
@@ -345,22 +351,34 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::CallProp2 { .. }
                     | DecodedOp::Construct { .. }
             ) {
-                let is_inline_leaf_call = match inst.op {
+                let (is_inline_leaf_call, is_char_scanner) = match inst.op {
                     DecodedOp::CallProp1 { atom, .. } | DecodedOp::CallProp2 { atom, .. } => view
                         .string_entry(u32::from(atom))
                         .filter(|se| !se.is_two_byte)
-                        .is_some_and(|se| {
+                        .map_or((false, false), |se| {
+                            let scanner = matches!(
+                                se.raw,
+                                b"charCodeAt"
+                                    | b"codePointAt"
+                                    | b"indexOf"
+                                    | b"lastIndexOf"
+                                    | b"slice"
+                                    | b"startsWith"
+                                    | b"endsWith"
+                                    | b"includes"
+                                    | b"fromCharCode"
+                            );
                             if large_module {
-                                matches!(se.raw, b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice")
+                                (scanner, scanner)
                             } else {
-                                matches!(
-                                    se.raw,
-                                    b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice" | b"push"
-                                )
+                                (scanner || se.raw == b"push", scanner)
                             }
                         }),
-                    _ => false,
+                    _ => (false, false),
                 };
+                if is_char_scanner {
+                    char_ops += 1;
+                }
                 if is_inline_leaf_call {
                     compute += 10;
                 } else {
@@ -378,17 +396,34 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 // On large libraries (>96 fns), pack compact compute/scanner loops by value-per-byte
                 // and skip host/call-dominated I/O loops (`LLP 0026.000` §2.2).
                 let ratio_ok = compute >= (call_count as u64).saturating_mul(12);
+                let scanner_bonus = char_ops.min(8) * 320;
+                // Prefer named functions over anonymous callbacks (`<arrow>` / `<anonymous>`) when
+                // ranking auto-selected loops under a tight __TEXT cap so hot lexers/renderers/matchers
+                // aren't crowded out by event-loop/stdio callback arrows.
+                let is_anon = names[fn_id].starts_with('<');
+                let multi_loop_bonus = if backedge_count >= 3 {
+                    900u64
+                } else if backedge_count == 2 {
+                    450u64
+                } else {
+                    0u64
+                };
                 if ratio_ok && !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
-                    let raw = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
-                    base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
+                    let raw = (fa.counted_loops.len() as u64).min(4) * 900 + 400 + density + scanner_bonus + multi_loop_bonus;
+                    let mut s = ((raw * 512) / code_len.max(384)).max(1);
+                    if is_anon { s /= 2; }
+                    base_scores[fn_id] = s.max(1);
                     seed_fns.insert(fn_id);
                 } else if ratio_ok && compute >= 40 && call_count <= 12 && code_len <= 2048 {
-                    let raw = (fa.counted_loops.len() as u64).min(4) * 600 + 360 + density;
-                    base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
+                    let raw = (fa.counted_loops.len() as u64).min(4) * 600 + 450 + density + scanner_bonus + multi_loop_bonus;
+                    let mut s = ((raw * 512) / code_len.max(384)).max(1);
+                    if is_anon { s /= 2; }
+                    base_scores[fn_id] = s.max(1);
                     seed_fns.insert(fn_id);
                 } else if ratio_ok && call_count <= 2 && code_len <= 1024 && density >= 25 {
-                    let s = 300 + density + ((1024 - code_len) / 4);
-                    base_scores[fn_id] = s;
+                    let mut s = 300 + density + scanner_bonus + multi_loop_bonus + ((1024 - code_len) / 4);
+                    if is_anon { s /= 2; }
+                    base_scores[fn_id] = s.max(1);
                     seed_fns.insert(fn_id);
                 }
             } else if !fa.counted_loops.is_empty() {
@@ -896,22 +931,22 @@ pub fn plan_selective_aot_with_obj(
         .unwrap_or_default();
 
     let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
-    // Pre-cap oversized candidate sets (e.g. 500-frame `.cpuprofile`s under a 128 KiB cap)
-    // before the initial measurement compile using a conservative 4 B/bytecode-byte lower bound.
+    // Pre-cap oversized candidate sets before the initial measurement compile using a conservative
+    // 12 B/bytecode-byte lower bound so auto-select never wastes seconds compiling oversized functions.
     if let Some(cap) = budget_bytes {
         let mut cands: Vec<usize> = (0..nf).filter(|&i| candidate_mask[i]).collect();
-        if cands.len() > 48 {
+        if cands.len() > 16 {
             cands.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-            let max_cands = ((cap / 2048) as usize).clamp(48, 256);
+            let max_cands = ((cap / 4096) as usize).clamp(16, 128);
             let min_target = cap.saturating_mul(2);
             let mut trimmed = vec![false; nf];
             let mut accum_min = 0u64;
             for (kept, &id) in cands.iter().enumerate() {
-                if kept >= max_cands || (kept >= 32 && accum_min >= min_target) {
+                if kept >= max_cands || (kept >= 12 && accum_min >= min_target) {
                     break;
                 }
                 trimmed[id] = true;
-                let est_min = fn_code_lens[id].saturating_mul(4).max(64);
+                let est_min = fn_code_lens[id].saturating_mul(16).max(512);
                 if est_min <= cap {
                     accum_min = accum_min.saturating_add(est_min);
                 }
@@ -950,7 +985,7 @@ pub fn plan_selective_aot_with_obj(
     }
 
     let (measured_cand, mut final_obj_bytes) = if budget_bytes.is_some()
-        && cand_count > 24
+        && cand_count > 6
         && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
     {
         (

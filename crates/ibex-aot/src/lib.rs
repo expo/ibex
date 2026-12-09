@@ -1097,8 +1097,8 @@ pub(crate) fn measure_candidate_fn_sizes_parallel(
     active.sort_by(|&a, &b| fn_code_lens[b].cmp(&fn_code_lens[a]).then_with(|| a.cmp(&b)));
     let max_threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .clamp(2, 6);
-    let n_shards = (active.len() / 8).clamp(2, max_threads);
+        .clamp(2, 8);
+    let n_shards = (active.len().div_ceil(4)).clamp(2, max_threads).min(active.len());
     let nf = candidate_mask.len();
     let mut shard_masks = vec![vec![false; nf]; n_shards];
     for (idx, &fn_id) in active.iter().enumerate() {

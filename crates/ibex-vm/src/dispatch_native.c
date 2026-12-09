@@ -68,7 +68,7 @@ int ibex_try_call_native_fast(
     if (bid == 14u || bid == 33u || bid == 35u || bid == 48u || bid == 49u || bid == 61u || bid == 132u || bid == 191u || bid == 250u || bid == 323u || (bid >= 231u && bid <= 233u)) {
         return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 4u || bid == 6u || bid == 46u || bid == 80u || bid == 84u || bid == 176u || bid == 254u || bid == 290u || bid == 293u || bid == 331u || bid == 382u || bid == 499u || bid == 569u) {
+    if (bid == 4u || bid == 6u || bid == 46u || bid == 80u || bid == 84u || bid == 154u || bid == 155u || bid == 156u || bid == 176u || bid == 254u || bid == 290u || bid == 293u || bid == 331u || bid == 382u || bid == 499u || bid == 569u) {
         return ibex_try_call_w16_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     if ((bid >= 211u && bid <= 230u) || bid == 283u || bid == 409u) {
@@ -354,10 +354,10 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if (bid == 66u && slow_argc == 1u
+    } else if ((bid == 66u || bid == 67u) && slow_argc == 1u
         && (slow_this & PTAG_MASK) == PTAG_STRING
         && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
-        /* String.prototype.startsWith(needle) inline C fast path for 1-byte strings */
+        /* String.prototype.startsWith(66) / endsWith(67) inline C fast path for 1-byte strings */
         const uint8_t *sa = cage + (uint32_t)slow_this;
         const uint8_t *sb = cage + (uint32_t)slow_args[0];
         uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
@@ -365,7 +365,8 @@ int ibex_try_call_native_fast(
         if (((ma | mb) & FLAG_TWO_BYTE) == 0u
             && str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)
             && lb <= 4096u) {
-            uint32_t ok = (lb <= la) && (lb == 0u || memcmp(da, db, lb) == 0);
+            uint32_t ok = (lb <= la)
+                && (lb == 0u || memcmp((bid == 66u) ? da : (da + (la - lb)), db, lb) == 0);
             *out_res = ETAG_BOOL | (uint64_t)ok;
             return 1;
         }

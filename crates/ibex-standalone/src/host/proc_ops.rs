@@ -508,43 +508,82 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     });
 
                     // Drain stdout and stderr concurrently, then wait for child exit.
-                    let t_out = stdout.map(|mut r| {
-                        let tx = tx.clone();
+                    // On Unix, use a single `poll()`+`waitid()` thread per child (3x fewer OS threads).
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
                         thread::spawn(move || {
+                            let mut out_opt = stdout;
+                            let mut err_opt = stderr;
                             let mut buf = [0u8; 4096];
-                            while let Ok(n) = r.read(&mut buf) {
-                                if n == 0 {
+                            let mut receiver_open = true;
+                            while out_opt.is_some() || err_opt.is_some() {
+                                let mut pfds = [
+                                    libc::pollfd {
+                                        fd: out_opt.as_ref().map(|r| r.as_raw_fd()).unwrap_or(-1),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    },
+                                    libc::pollfd {
+                                        fd: err_opt.as_ref().map(|r| r.as_raw_fd()).unwrap_or(-1),
+                                        events: libc::POLLIN,
+                                        revents: 0,
+                                    },
+                                ];
+                                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                                if rc < 0 {
+                                    if io::Error::last_os_error().kind()
+                                        == io::ErrorKind::Interrupted
+                                    {
+                                        continue;
+                                    }
                                     break;
                                 }
-                                if tx.send(HostEvent::ChildStdout(id, buf[..n].to_vec())).is_err() {
-                                    break;
+                                if pfds[0].revents != 0
+                                    && let Some(ref mut r) = out_opt
+                                {
+                                    match r.read(&mut buf) {
+                                        Ok(0) | Err(_) => {
+                                            out_opt = None;
+                                        }
+                                        Ok(n) => {
+                                            if receiver_open
+                                                && tx
+                                                    .send(HostEvent::ChildStdout(
+                                                        id,
+                                                        buf[..n].to_vec(),
+                                                    ))
+                                                    .is_err()
+                                            {
+                                                receiver_open = false;
+                                                out_opt = None;
+                                            }
+                                        }
+                                    }
+                                }
+                                if pfds[1].revents != 0
+                                    && let Some(ref mut r) = err_opt
+                                {
+                                    match r.read(&mut buf) {
+                                        Ok(0) | Err(_) => {
+                                            err_opt = None;
+                                        }
+                                        Ok(n) => {
+                                            if receiver_open
+                                                && tx
+                                                    .send(HostEvent::ChildStderr(
+                                                        id,
+                                                        buf[..n].to_vec(),
+                                                    ))
+                                                    .is_err()
+                                            {
+                                                receiver_open = false;
+                                                err_opt = None;
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                        })
-                    });
-                    let t_err = stderr.map(|mut r| {
-                        let tx = tx.clone();
-                        thread::spawn(move || {
-                            let mut buf = [0u8; 4096];
-                            while let Ok(n) = r.read(&mut buf) {
-                                if n == 0 {
-                                    break;
-                                }
-                                if tx.send(HostEvent::ChildStderr(id, buf[..n].to_vec())).is_err() {
-                                    break;
-                                }
-                            }
-                        })
-                    });
-                    thread::spawn(move || {
-                        if let Some(h) = t_out {
-                            let _ = h.join();
-                        }
-                        if let Some(h) = t_err {
-                            let _ = h.join();
-                        }
-                        #[cfg(unix)]
-                        let code = {
                             // Wait WITHOUT reaping (`WNOWAIT`) and WITHOUT holding any lock so
                             // `OP_CHILD_KILL` can signal immediately while PID reuse stays blocked.
                             loop {
@@ -560,26 +599,63 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                                 if rc == 0 {
                                     break;
                                 }
-                                if io::Error::last_os_error().kind()
-                                    != io::ErrorKind::Interrupted
-                                {
+                                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                                     break;
                                 }
                             }
                             let mut guard = reaped.lock().unwrap();
                             *guard = true;
-                            child.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
-                        };
-                        #[cfg(not(unix))]
-                        let code = child_arc
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .and_then(|c| c.wait().ok())
-                            .and_then(|s| s.code())
-                            .unwrap_or(-1);
-                        let _ = tx.send(HostEvent::ChildExit(id, code));
-                    });
+                            let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                            let _ = tx.send(HostEvent::ChildExit(id, code));
+                        });
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let t_out = stdout.map(|mut r| {
+                            let tx = tx.clone();
+                            thread::spawn(move || {
+                                let mut buf = [0u8; 4096];
+                                while let Ok(n) = r.read(&mut buf) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if tx.send(HostEvent::ChildStdout(id, buf[..n].to_vec())).is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                        });
+                        let t_err = stderr.map(|mut r| {
+                            let tx = tx.clone();
+                            thread::spawn(move || {
+                                let mut buf = [0u8; 4096];
+                                while let Ok(n) = r.read(&mut buf) {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if tx.send(HostEvent::ChildStderr(id, buf[..n].to_vec())).is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                        });
+                        thread::spawn(move || {
+                            if let Some(h) = t_out {
+                                let _ = h.join();
+                            }
+                            if let Some(h) = t_err {
+                                let _ = h.join();
+                            }
+                            let code = child_arc
+                                .lock()
+                                .unwrap()
+                                .as_mut()
+                                .and_then(|c| c.wait().ok())
+                                .and_then(|s| s.code())
+                                .unwrap_or(-1);
+                            let _ = tx.send(HostEvent::ChildExit(id, code));
+                        });
+                    }
                     pid
                 }
                 Err(e) => {

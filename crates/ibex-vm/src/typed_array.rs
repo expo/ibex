@@ -113,6 +113,9 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
         (*ab).ext_id = ext_id;
         (*ab).ept_handle = ept_handle;
     }
+    if scope.vm_ref().heap.is_nursery(live_ptr) {
+        scope.vm().heap.register_young_external(ext_id);
+    }
     Ok(live_ptr)
 }
 

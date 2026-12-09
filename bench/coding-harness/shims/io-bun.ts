@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
-import type { DbConn, HostIO, SpawnResult } from "./host_io.ts";
+import type { DbConn, HostIO, SpawnResult, StdioPipeProc } from "./host_io.ts";
 
 // @ref LLP 0025#31-symmetrical-hostio-shim-shimsio-ibexts-shimsio-bunts-120-loc-each
 function walkSorted(rootDir: string): string[] {
@@ -90,6 +90,62 @@ export function createBunHostIO(): HostIO {
         proc.exited,
       ]);
       return { stdout, stderr, exitCode };
+    },
+
+    spawnStdio(cmd: string, args: string[], cwd?: string): StdioPipeProc {
+      const proc = Bun.spawn([cmd, ...args], {
+        cwd,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+      const lineDec = new TextDecoder();
+      let buf = "";
+      let eof = false;
+      return {
+        writeLine(line: string): void {
+          proc.stdin.write(line + "\n");
+          proc.stdin.flush();
+        },
+        async readLine(): Promise<string | null> {
+          while (true) {
+            const nl = buf.indexOf("\n");
+            if (nl !== -1) {
+              const line = buf.slice(0, nl);
+              buf = buf.slice(nl + 1);
+              return line;
+            }
+            if (eof) {
+              if (buf.length > 0) {
+                const last = buf;
+                buf = "";
+                return last;
+              }
+              return null;
+            }
+            const step = await reader.read();
+            if (step.done) {
+              eof = true;
+            } else if (step.value) {
+              buf += lineDec.decode(step.value, { stream: true });
+            }
+          }
+        },
+        async close(): Promise<number> {
+          try {
+            proc.stdin.end();
+          } catch {
+            // ignore
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+          return await proc.exited;
+        },
+      };
     },
 
     readFileBytes(p: string): Uint8Array {

@@ -655,6 +655,15 @@ pub(crate) fn emit_get_by_val(
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
+    let _ = writeln!(out, "      }} else if (((r{obj} & PTAG_MASK) == PTAG_STRING) & (r{key} < UINT64_C(0x41e0000000000000))) {{");
+    let _ = writeln!(out, "          double _kd = u64_to_f64(r{key}); int32_t _si = (int32_t)_kd;");
+    let _ = writeln!(out, "          if (__builtin_expect((double)_si == _kd, 1)) {{");
+    let _ = writeln!(out, "              uint32_t _idx = (uint32_t)_si; const uint8_t *_sc = cage + (uint32_t)r{obj}; uint64_t _shdr; memcpy(&_shdr, _sc, 8);");
+    let _ = writeln!(out, "              if (__builtin_expect(((uint32_t)_shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE && _idx < (uint32_t)(_shdr >> 32), 1)) {{");
+    let _ = writeln!(out, "                  uint8_t _cu = _sc[16 + _idx];");
+    let _ = writeln!(out, "                  if (__builtin_expect(_cu < 128u && vm->ascii_chars[_cu] != 0u, 1)) {{ r{dst} = PTAG_STRING | (uint64_t)vm->ascii_chars[_cu]; _hit = 1; }}");
+    let _ = writeln!(out, "              }}");
+    let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }} else if (((r{obj} & PTAG_MASK) == PTAG_OBJECT) & ((r{key} & PTAG_MASK) == PTAG_STRING)) {{");
     let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4);");
     let _ = writeln!(out, "          if (__builtin_expect((_m & 0xffu) == CELL_OBJECT, 1)) {{");

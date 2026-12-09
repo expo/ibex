@@ -193,7 +193,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         ctrl.enqueue(u8.subarray(n));
       }
     } else {
-      ctrl.enqueue(u8);
+      streamsInternal.byteEnqueueOwnedCtrl(ctrl, u8);
     }
   }
 

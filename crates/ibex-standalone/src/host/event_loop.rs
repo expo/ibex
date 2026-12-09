@@ -315,6 +315,11 @@ impl EventLoop {
         Ok(())
     }
 
+    /// Non-blocking pop of one queued `HostEvent`.
+    pub fn try_recv_event(&self) -> Option<HostEvent> {
+        self.rx.try_recv().ok()
+    }
+
     /// Non-blocking drain of all currently queued `HostEvent`s.
     pub fn try_drain_events(&self) -> Vec<HostEvent> {
         let mut out = Vec::new();

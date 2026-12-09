@@ -365,6 +365,10 @@ struct VmState {
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
     uint32_t map_proto_shape, map_set_slot;
     uint32_t iter_proto_clean_epoch;
+    uint32_t ta_subarray_clean_epoch;
+    uint32_t uint8_array_proto;
+    uint32_t int32_array_proto;
+    uint32_t float64_array_proto;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -1243,6 +1247,21 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
             if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
+        } else if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+            uint32_t ab_off, props;
+            memcpy(&ab_off, obj + 8, 4);
+            memcpy(&props, obj + 32, 4);
+            if (ab_off != 0u && props == 0u) {
+                const uint8_t *ab = cage + ab_off;
+                uint32_t ab_meta, ab_h;
+                memcpy(&ab_meta, ab, 4);
+                memcpy(&ab_h, ab + 16, 4);
+                const uint8_t *_ep; uint32_t _el;
+                if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
+                    && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
+                    synth = SYNTH_SHAPE_TYPED_ARRAY;
+                }
+            }
         } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);

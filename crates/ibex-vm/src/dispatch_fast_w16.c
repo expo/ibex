@@ -870,6 +870,136 @@ static int ibex_try_str_trim_start_fast(
     return 1;
 }
 
+static int ibex_try_ta_set_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_OBJECT
+                         || slow_argc < 1u || slow_argc > 2u
+                         || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint32_t off_elem = 0u;
+    if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+        if (slow_args[1] >= FIRST_TAG_BITS) return 0;
+        double od = u64_to_f64(slow_args[1]);
+        if (od != od || od == 0.0) off_elem = 0u;
+        else if (od > 0.0 && od <= 2147483647.0) off_elem = (uint32_t)trunc(od);
+        else return 0;
+    }
+    const uint8_t *dst = cage + (uint32_t)slow_this;
+    const uint8_t *src = cage + (uint32_t)slow_args[0];
+    uint64_t dhdr, shdr;
+    memcpy(&dhdr, dst, 8);
+    memcpy(&shdr, src, 8);
+    uint32_t dmeta = (uint32_t)dhdr, smeta = (uint32_t)shdr;
+    if (__builtin_expect((dmeta & (0xffu | FLAG_TA_AUTO_LEN)) != CELL_TYPED_ARRAY
+                         || (smeta & (0xffu | FLAG_TA_AUTO_LEN)) != CELL_TYPED_ARRAY, 0)) return 0;
+    uint32_t dkind = dmeta >> 16, skind = smeta >> 16;
+    if (__builtin_expect(dkind != skind, 0)) return 0;
+    uint32_t dlen = (uint32_t)(dhdr >> 32), slen = (uint32_t)(shdr >> 32);
+    if (__builtin_expect(off_elem > dlen || slen > dlen - off_elem, 0)) return 0;
+    uint32_t elem_size = (dkind <= 2u) ? 1u : (dkind <= 4u) ? 2u : (dkind <= 7u) ? 4u : 8u;
+    uint32_t dbuf, dboff, dept, sbuf, sboff, sept;
+    memcpy(&dbuf, dst + 8, 4); memcpy(&dboff, dst + 12, 4); memcpy(&dept, dst + 24, 4);
+    memcpy(&sbuf, src + 8, 4); memcpy(&sboff, src + 12, 4); memcpy(&sept, src + 24, 4);
+    if (__builtin_expect(dbuf == 0u || sbuf == 0u, 0)) return 0;
+    uint8_t *dp; uint32_t d_ept_len;
+    const uint8_t *sp; uint32_t s_ept_len;
+    if (__builtin_expect(!ept_resolve_buffer_rw(vm, dept, &dp, &d_ept_len)
+                         || !ept_resolve_buffer_ro(vm, sept, &sp, &s_ept_len), 0)) return 0;
+    if (slen == 0u) {
+        *out_res = ETAG_UNDEFINED;
+        return 1;
+    }
+    uint64_t nbytes = (uint64_t)slen * (uint64_t)elem_size;
+    uint64_t dstart = (uint64_t)dboff + (uint64_t)off_elem * (uint64_t)elem_size;
+    uint64_t sstart = (uint64_t)sboff;
+    if (__builtin_expect(dstart + nbytes > (uint64_t)d_ept_len || sstart + nbytes > (uint64_t)s_ept_len, 0)) return 0;
+    memmove(dp + dstart, sp + sstart, (size_t)nbytes);
+    *out_res = ETAG_UNDEFINED;
+    return 1;
+}
+
+static int ibex_try_ta_subarray_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+                         || vm->ta_subarray_clean_epoch != vm->proto_epoch
+                         || (slow_this & PTAG_MASK) != PTAG_OBJECT
+                         || slow_argc > 2u, 0)) return 0;
+    const uint8_t *ta = cage + (uint32_t)slow_this;
+    uint64_t thdr; memcpy(&thdr, ta, 8);
+    uint32_t tmeta = (uint32_t)thdr;
+    if (__builtin_expect((tmeta & (0xffu | FLAG_TA_CUSTOM_PROTO | FLAG_TA_AUTO_LEN)) != CELL_TYPED_ARRAY, 0)) return 0;
+    uint32_t kind = tmeta >> 16;
+    uint32_t elem_size = 0u, proto = 0u;
+    if (kind == 0u) { elem_size = 1u; proto = vm->uint8_array_proto; }
+    else if (kind == 5u) { elem_size = 4u; proto = vm->int32_array_proto; }
+    else if (kind == 8u) { elem_size = 8u; proto = vm->float64_array_proto; }
+    else return 0;
+    uint32_t buf_off, byte_off, byte_len, ta_proto, ept_h, props;
+    memcpy(&buf_off, ta + 8, 4);
+    memcpy(&byte_off, ta + 12, 4);
+    memcpy(&byte_len, ta + 16, 4);
+    memcpy(&ta_proto, ta + 20, 4);
+    memcpy(&ept_h, ta + 24, 4);
+    memcpy(&props, ta + 32, 4);
+    if (__builtin_expect(proto == 0u || ta_proto != proto || props != 0u || buf_off == 0u, 0)) return 0;
+    const uint8_t *ab = cage + buf_off;
+    uint64_t abhdr; memcpy(&abhdr, ab, 8);
+    if (__builtin_expect(((uint32_t)abhdr & (0xffu | FLAG_AB_RESIZABLE | FLAG_AB_SHARED)) != CELL_ARRAY_BUFFER, 0)) return 0;
+    const uint8_t *ept_p; uint32_t ept_len;
+    if (__builtin_expect(!ept_resolve_buffer_ro(vm, ept_h, &ept_p, &ept_len), 0)) return 0;
+    uint32_t ab_len = (uint32_t)(abhdr >> 32);
+    uint32_t src_len = (uint32_t)(thdr >> 32);
+    int64_t ilen = (int64_t)src_len;
+    int64_t begin = 0, end = ilen;
+    if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
+        if (slow_args[0] >= FIRST_TAG_BITS) return 0;
+        double d0 = u64_to_f64(slow_args[0]);
+        if (isnan(d0)) begin = 0;
+        else if (d0 <= -(double)ilen) begin = 0;
+        else if (d0 >= (double)ilen) begin = ilen;
+        else { begin = (int64_t)trunc(d0); if (begin < 0) begin += ilen; }
+    }
+    if (slow_argc >= 2u && slow_args[1] != ETAG_UNDEFINED) {
+        if (slow_args[1] >= FIRST_TAG_BITS) return 0;
+        double d1 = u64_to_f64(slow_args[1]);
+        if (isnan(d1)) end = 0;
+        else if (d1 <= -(double)ilen) end = 0;
+        else if (d1 >= (double)ilen) end = ilen;
+        else { end = (int64_t)trunc(d1); if (end < 0) end += ilen; }
+    }
+    int64_t new_len_i = (end > begin) ? (end - begin) : 0;
+    uint64_t new_boff64 = (uint64_t)byte_off + (uint64_t)begin * (uint64_t)elem_size;
+    uint64_t new_blen64 = (uint64_t)new_len_i * (uint64_t)elem_size;
+    if (__builtin_expect(new_boff64 + new_blen64 > (uint64_t)ab_len || new_boff64 + new_blen64 > (uint64_t)ept_len, 0)) return 0;
+    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 40u, 0)) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 40u;
+    uint8_t *dst = cage + off;
+    uint64_t w0 = (uint64_t)(CELL_TYPED_ARRAY | (kind << 16)) | ((uint64_t)(uint32_t)new_len_i << 32);
+    uint64_t w1 = (uint64_t)buf_off | ((uint64_t)(uint32_t)new_boff64 << 32);
+    uint64_t w2 = (uint64_t)(uint32_t)new_blen64 | ((uint64_t)proto << 32);
+    uint64_t w3 = (uint64_t)ept_h;
+    uint64_t w4 = 0ull;
+    memcpy(dst, &w0, 8);
+    memcpy(dst + 8, &w1, 8);
+    memcpy(dst + 16, &w2, 8);
+    memcpy(dst + 24, &w3, 8);
+    memcpy(dst + 32, &w4, 8);
+    *out_res = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
 int ibex_try_call_w16_fast(
     VmState *vm,
     uint8_t *cage,
@@ -962,6 +1092,72 @@ int ibex_try_call_w16_fast(
             }
         }
         return 0;
+    }
+    if (bid == 155u) return ibex_try_ta_subarray_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == 156u) return ibex_try_ta_set_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == 154u) {
+        /* TypedArray.prototype.fill(value, start?, end?) inline C fast path for Uint8/Int32/Float64 */
+        if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_OBJECT || slow_argc > 3u, 0)) return 0;
+        const uint8_t *ta = cage + (uint32_t)slow_this;
+        uint64_t thdr; memcpy(&thdr, ta, 8);
+        uint32_t tmeta = (uint32_t)thdr;
+        if (__builtin_expect((tmeta & (0xffu | FLAG_TA_AUTO_LEN)) != CELL_TYPED_ARRAY, 0)) return 0;
+        uint32_t kind = tmeta >> 16;
+        if (__builtin_expect(kind != 0u && kind != 5u && kind != 8u, 0)) return 0;
+        uint32_t buf_off, byte_off, ept_h;
+        memcpy(&buf_off, ta + 8, 4);
+        memcpy(&byte_off, ta + 12, 4);
+        memcpy(&ept_h, ta + 24, 4);
+        if (__builtin_expect(buf_off == 0u, 0)) return 0;
+        const uint8_t *ab = cage + buf_off;
+        uint32_t ab_meta; memcpy(&ab_meta, ab, 4);
+        if (__builtin_expect((ab_meta & (0xffu | FLAG_AB_RESIZABLE | FLAG_AB_SHARED)) != CELL_ARRAY_BUFFER, 0)) return 0;
+        uint8_t *dp; uint32_t ept_len;
+        if (__builtin_expect(!ept_resolve_buffer_rw(vm, ept_h, &dp, &ept_len), 0)) return 0;
+        uint32_t len = (uint32_t)(thdr >> 32);
+        double fv = 0.0;
+        if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
+            if (slow_args[0] >= FIRST_TAG_BITS) return 0;
+            fv = u64_to_f64(slow_args[0]);
+        } else if (slow_argc == 0u || slow_args[0] == ETAG_UNDEFINED) {
+            fv = NAN;
+        }
+        int64_t ilen = (int64_t)len, s0 = 0, e0 = ilen;
+        if (slow_argc >= 2u && slow_args[1] != ETAG_UNDEFINED) {
+            if (slow_args[1] >= FIRST_TAG_BITS) return 0;
+            double d = u64_to_f64(slow_args[1]);
+            if (isnan(d)) s0 = 0;
+            else if (d <= -(double)ilen) s0 = 0;
+            else if (d >= (double)ilen) s0 = ilen;
+            else { s0 = (int64_t)trunc(d); if (s0 < 0) s0 += ilen; }
+        }
+        if (slow_argc >= 3u && slow_args[2] != ETAG_UNDEFINED) {
+            if (slow_args[2] >= FIRST_TAG_BITS) return 0;
+            double d = u64_to_f64(slow_args[2]);
+            if (isnan(d)) e0 = 0;
+            else if (d <= -(double)ilen) e0 = 0;
+            else if (d >= (double)ilen) e0 = ilen;
+            else { e0 = (int64_t)trunc(d); if (e0 < 0) e0 += ilen; }
+        }
+        if (e0 <= s0) { *out_res = slow_this; return 1; }
+        uint32_t esz = (kind == 0u) ? 1u : ((kind == 5u) ? 4u : 8u);
+        uint64_t start_b = (uint64_t)byte_off + (uint64_t)s0 * (uint64_t)esz;
+        uint64_t count = (uint64_t)(e0 - s0);
+        if (__builtin_expect(start_b + count * (uint64_t)esz > (uint64_t)ept_len, 0)) return 0;
+        uint8_t *dst = dp + start_b;
+        if (kind == 0u) {
+            uint8_t b = (uint8_t)(uint32_t)js_to_i32(fv);
+            memset(dst, b, (size_t)count);
+        } else if (kind == 5u) {
+            int32_t iv = js_to_i32(fv);
+            int32_t *ip = (int32_t *)dst;
+            for (uint64_t i = 0; i < count; i++) ip[i] = iv;
+        } else {
+            double *fp = (double *)dst;
+            for (uint64_t i = 0; i < count; i++) fp[i] = fv;
+        }
+        *out_res = slow_this;
+        return 1;
     }
     if (bid == 569u) return ibex_try_str_substr_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     if (bid == 290u) return ibex_try_str_last_index_of_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);

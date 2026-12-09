@@ -19,17 +19,110 @@ pub fn measure_aot_object_text(
 
 /// Like [`measure_aot_object_text`], also returning the compiled `.o` bytes so standalone builds
 /// can link the final packed object directly without recompiling (`LLP 0026.000` §2.3).
+/// Uses the hardened content-addressed cache (`TrustedCacheDir`) when `!compile_opts.no_cache` so
+/// warm `--aot-select` builds skip redundant Clang invocations completely.
 pub(crate) fn measure_aot_object_text_and_bytes(
     ibc_bytes: &[u8],
     compile_opts: &CompileAotOptions,
     emit_opts: &EmitOptions,
 ) -> Result<(MeasuredObjectText, Vec<u8>), String> {
     let c_src = emit_c_module_with_options(ibc_bytes, emit_opts)?;
+    let cc = compile_opts.cc.as_deref().unwrap_or("clang");
+    let flags = aot_object_cache_flags(compile_opts);
+    let cache = if compile_opts.no_cache {
+        None
+    } else {
+        crate::leaf_cache::TrustedCacheDir::open(false)
+    };
+    let key_opt = cache.as_ref().and_then(|_| {
+        crate::leaf_cache::tier_b_object_key(cc, &flags, compile_opts.target_cpu.as_deref(), &c_src)
+            .map(|k| (k, format!("m_{}.bin", crate::leaf_cache::hex_encode(&k))))
+    });
+    if let (Some(cdir), Some((key, entry_name))) = (&cache, &key_opt)
+        && let Some(payload) = cdir.read_envelope(entry_name, key)
+        && let Some((measured, obj_bytes)) = decode_measured_obj_payload(&payload)
+    {
+        return Ok((measured, obj_bytes));
+    }
+
     let (obj_path, _guard) = compile_c_to_object(&c_src, crate::fnv1a64(ibc_bytes), compile_opts)?;
     let measured = measure_object_symbols(&obj_path, &emit_opts.symbol_prefix)?;
     let obj_bytes = std::fs::read(&obj_path)
         .map_err(|e| format!("failed to read compiled AOT object {}: {e}", obj_path.display()))?;
+    if let (Some(cdir), Some((key, entry_name))) = (&cache, &key_opt) {
+        let payload = encode_measured_obj_payload(&measured, &obj_bytes);
+        cdir.write_envelope(entry_name, key, &payload);
+    }
     Ok((measured, obj_bytes))
+}
+
+fn aot_object_cache_flags(opts: &CompileAotOptions) -> Vec<String> {
+    let mut flags = vec![
+        "aot-obj-v1".to_owned(),
+        "-std=gnu11".to_owned(),
+        if opts.ubsan {
+            "-O0"
+        } else if opts.optimize_size {
+            "-Os"
+        } else {
+            "-O2"
+        }
+        .to_owned(),
+    ];
+    if opts.ubsan {
+        flags.push("-fsanitize=undefined".to_owned());
+    }
+    if let Some(ref cpu) = opts.target_cpu {
+        flags.push(format!("cpu={cpu}"));
+    }
+    flags
+}
+
+fn encode_measured_obj_payload(m: &MeasuredObjectText, obj_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + m.fn_sizes.len() * 12 + obj_bytes.len());
+    out.extend_from_slice(&m.other_text_bytes.to_le_bytes());
+    out.extend_from_slice(&m.total_text_bytes.to_le_bytes());
+    out.extend_from_slice(&(m.fn_sizes.len() as u32).to_le_bytes());
+    for (&fid, &sz) in &m.fn_sizes {
+        out.extend_from_slice(&fid.to_le_bytes());
+        out.extend_from_slice(&sz.to_le_bytes());
+    }
+    out.extend_from_slice(&(obj_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(obj_bytes);
+    out
+}
+
+fn decode_measured_obj_payload(mut s: &[u8]) -> Option<(MeasuredObjectText, Vec<u8>)> {
+    if s.len() < 20 {
+        return None;
+    }
+    let other_text_bytes = u64::from_le_bytes(s[0..8].try_into().ok()?);
+    let total_text_bytes = u64::from_le_bytes(s[8..16].try_into().ok()?);
+    let count = u32::from_le_bytes(s[16..20].try_into().ok()?) as usize;
+    s = &s[20..];
+    if count > 131_072 || s.len() < count * 12 + 4 {
+        return None;
+    }
+    let mut fn_sizes = BTreeMap::new();
+    for _ in 0..count {
+        let fid = u32::from_le_bytes(s[0..4].try_into().ok()?);
+        let sz = u64::from_le_bytes(s[4..12].try_into().ok()?);
+        fn_sizes.insert(fid, sz);
+        s = &s[12..];
+    }
+    let obj_len = u32::from_le_bytes(s[0..4].try_into().ok()?) as usize;
+    s = &s[4..];
+    if s.len() != obj_len || obj_len == 0 {
+        return None;
+    }
+    Some((
+        MeasuredObjectText {
+            fn_sizes,
+            other_text_bytes,
+            total_text_bytes,
+        },
+        s.to_vec(),
+    ))
 }
 
 fn try_nm_sizes(cmd: &str, args: &[&str], obj_path: &Path) -> Result<String, String> {

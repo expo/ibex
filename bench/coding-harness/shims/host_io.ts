@@ -35,6 +35,29 @@ export interface KernelPack {
     queryLen: number,
     outScores: Int32Array,
   ): number;
+  grepLiteralLines(
+    buf: Uint8Array,
+    len: number,
+    pat: Uint8Array,
+    patLen: number,
+    ignoreCase: number,
+    outLines: Int32Array,
+    maxOut: number,
+  ): number;
+  diffTerminalGrid(
+    prevCells: Int32Array,
+    nextCells: Int32Array,
+    rows: number,
+    cols: number,
+    outRuns: Int32Array,
+    maxRuns: number,
+  ): number;
+}
+
+export interface StdioPipeProc {
+  writeLine(line: string): void;
+  readLine(): Promise<string | null>;
+  close(): Promise<number>;
 }
 
 export interface DbStmt {
@@ -59,6 +82,7 @@ export interface HostIO {
   argv(): string[];
   fetchStream(url: string, signal?: AbortSignal): Promise<AsyncIterable<Uint8Array>>;
   spawn(cmd: string, args: string[], cwd?: string): Promise<SpawnResult>;
+  spawnStdio(cmd: string, args: string[], cwd?: string): StdioPipeProc;
   readFileBytes(path: string): Uint8Array;
   readFileUtf8(path: string): string;
   writeFileUtf8(path: string, content: string): void;

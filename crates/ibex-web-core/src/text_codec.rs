@@ -36,6 +36,58 @@ const TD_PENDING_KEY: &str = "\0#td_pending";
 const TD_BOM_SEEN_KEY: &str = "\0#td_bom_seen";
 const TE_BRAND_KEY: &str = "\0#te_brand";
 
+/// Per-VM cached `TextDecoder` internal atom IDs (validated by `AtomTable::len()` and string
+/// content on lookup, avoiding 4 FNV hashes per `decode()` call across 25k SSE events).
+#[derive(Copy, Clone, Default)]
+struct TdAtomCache {
+    vm_addr: usize,
+    a_fatal: u32,
+    a_bom: u32,
+    a_pend: u32,
+    a_bom_seen: u32,
+}
+
+std::thread_local! {
+    static TD_ATOM_CACHE: std::cell::Cell<TdAtomCache> = const {
+        std::cell::Cell::new(TdAtomCache {
+            vm_addr: 0,
+            a_fatal: 0,
+            a_bom: 0,
+            a_pend: 0,
+            a_bom_seen: 0,
+        })
+    };
+}
+
+#[inline]
+fn get_td_atoms(vm: &mut Vm) -> (u32, u32, u32, u32) {
+    let addr = vm as *const Vm as usize;
+    let c = TD_ATOM_CACHE.with(|cell| cell.get());
+    if c.vm_addr == addr
+        && c.a_fatal != 0
+        && vm.roots.atoms.get_str(c.a_fatal) == TD_FATAL_KEY
+        && vm.roots.atoms.get_str(c.a_bom) == TD_IGNORE_BOM_KEY
+        && vm.roots.atoms.get_str(c.a_pend) == TD_PENDING_KEY
+        && vm.roots.atoms.get_str(c.a_bom_seen) == TD_BOM_SEEN_KEY
+    {
+        return (c.a_fatal, c.a_bom, c.a_pend, c.a_bom_seen);
+    }
+    let a_fatal = vm.roots.atoms.intern_internal(TD_FATAL_KEY);
+    let a_bom = vm.roots.atoms.intern_internal(TD_IGNORE_BOM_KEY);
+    let a_pend = vm.roots.atoms.intern_internal(TD_PENDING_KEY);
+    let a_bom_seen = vm.roots.atoms.intern_internal(TD_BOM_SEEN_KEY);
+    TD_ATOM_CACHE.with(|cell| {
+        cell.set(TdAtomCache {
+            vm_addr: addr,
+            a_fatal,
+            a_bom,
+            a_pend,
+            a_bom_seen,
+        });
+    });
+    (a_fatal, a_bom, a_pend, a_bom_seen)
+}
+
 pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let op = vm.roots.intrinsics.object_proto;
     let te_proto = alloc_object_with_proto(vm, op, 8).map_err(|_| VmError::OutOfMemory)?;
@@ -710,9 +762,58 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             Ok(Value::from_bool(ignore_bom))
         }
         OP_TEXT_DECODER_DECODE => {
-            let (fatal, ignore_bom) = require_text_decoder(vm, this_val)?;
+            let (a_fatal, a_bom, a_pend, a_bom_seen) = get_td_atoms(vm);
+            let Some(td_ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+                return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
+            };
+            let td_hdr = unsafe { *(vm.heap.ptr_to_raw(td_ptr) as *const CellHeader) };
+            if td_hdr.kind() != Some(CellKind::Object) {
+                return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
+            }
+            let Some(d_fatal) = vm.shapes.lookup(td_hdr.extra, a_fatal) else {
+                return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
+            };
             let input = args.first().copied().unwrap_or(Value::UNDEFINED);
             let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            // Ultra-fast path for non-streaming ASCII decode with no options and no streaming state:
+            // zero root pushes, zero prop writes, single shape lookup check.
+            if opts.is_undefined() || opts.is_null() {
+                let has_pend = vm
+                    .shapes
+                    .lookup(td_hdr.extra, a_pend)
+                    .is_some_and(|d| {
+                        (ibex_vm::object::read_own_slot(vm, td_ptr, d.slot).as_f64().unwrap_or(0.0) as u32) != 0
+                    });
+                let has_bom_seen = vm
+                    .shapes
+                    .lookup(td_hdr.extra, a_bom_seen)
+                    .is_some_and(|d| {
+                        ibex_vm::object::read_own_slot(vm, td_ptr, d.slot).as_bool().unwrap_or(false)
+                    });
+                if !has_pend && !has_bom_seen {
+                    let raw_in = match borrow_buffer_source_bytes(vm, input) {
+                        Ok(s) => s,
+                        Err(msg) => return Err(vm.make_type_error(msg)),
+                    };
+                    if raw_in.is_ascii() {
+                        let s_ptr = raw_in.as_ptr();
+                        let s_len = raw_in.len();
+                        let slice = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
+                        let sp = vm
+                            .alloc_ascii_fast(slice)
+                            .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        return Ok(Value::from_string(sp));
+                    }
+                }
+            }
+            let fatal = ibex_vm::object::read_own_slot(vm, td_ptr, d_fatal.slot)
+                .as_bool()
+                .unwrap_or(false);
+            let ignore_bom = vm
+                .shapes
+                .lookup(td_hdr.extra, a_bom)
+                .and_then(|d| ibex_vm::object::read_own_slot(vm, td_ptr, d.slot).as_bool())
+                .unwrap_or(false);
             let saved = vm.push_root(this_val);
             let r_in = vm.push_root(input);
             let r_opts = vm.push_root(opts);
@@ -727,12 +828,44 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("TextDecoder.decode options must be an object"));
             };
-            let a_pend = vm.roots.atoms.intern_internal(TD_PENDING_KEY);
-            let a_bom_seen = vm.roots.atoms.intern_internal(TD_BOM_SEEN_KEY);
             let td_v = vm.root_at(saved);
-            let prev_pending = unpack_pending_bytes(get_prop_by_atom(vm, td_v, a_pend));
+            // Fast path for non-streaming ASCII decode with no prior streaming state:
+            // skips `put_own_prop_unchecked`, `from_utf8`, and redundant `root` pushes.
+            let prev_pend_val = get_prop_by_atom(vm, td_v, a_pend);
+            let prev_pend_raw = prev_pend_val.as_f64().unwrap_or(0.0) as u32;
             let mut bom_seen = get_prop_by_atom(vm, td_v, a_bom_seen).as_bool().unwrap_or(false);
             let in_val = vm.root_at(r_in);
+
+            if prev_pend_raw == 0 && !stream {
+                let raw_in = match borrow_buffer_source_bytes(vm, in_val) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        vm.pop_roots(saved);
+                        return Err(vm.make_type_error(msg));
+                    }
+                };
+                if raw_in.is_ascii() {
+                    let s_ptr = raw_in.as_ptr();
+                    let s_len = raw_in.len();
+                    let slice = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
+                    let sp = vm.alloc_ascii(slice).map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
+                    if bom_seen {
+                        let r_sp = vm.push_root(Value::from_string(sp));
+                        let td_ptr = vm.root_at(saved).as_ptr().unwrap();
+                        let _ = put_own_prop_unchecked(vm, td_ptr, a_bom_seen, Value::FALSE);
+                        let out = vm.root_at(r_sp);
+                        vm.pop_roots(saved);
+                        return Ok(out);
+                    }
+                    vm.pop_roots(saved);
+                    return Ok(Value::from_string(sp));
+                }
+            }
+
+            let prev_pending = unpack_pending_bytes(prev_pend_val);
 
             // Zero-copy fast path when no pending bytes exist from a prior streaming chunk.
             let decoded_res: Result<(String, Vec<u8>, bool), ()> = if prev_pending.is_empty() {
@@ -778,8 +911,11 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                             vm.pop_roots(saved);
                             vm.make_range_error("Out of memory")
                         })?;
-                        let r_sp = vm.push_root(Value::from_string(sp));
-                        if stream || !next_p.is_empty() || bom_seen {
+                        let need_state_update = stream
+                            || !next_p.is_empty()
+                            || (bom_seen && get_prop_by_atom(vm, vm.root_at(saved), a_bom_seen).as_bool().unwrap_or(false));
+                        if need_state_update {
+                            let r_sp = vm.push_root(Value::from_string(sp));
                             let td_ptr = vm.root_at(saved).as_ptr().unwrap();
                             let _ = put_own_prop_unchecked(
                                 vm,
@@ -794,10 +930,12 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                                 a_bom_seen,
                                 Value::from_bool(stream && bom_seen),
                             );
+                            let out = vm.root_at(r_sp);
+                            vm.pop_roots(saved);
+                            return Ok(out);
                         }
-                        let out = vm.root_at(r_sp);
                         vm.pop_roots(saved);
-                        return Ok(out);
+                        return Ok(Value::from_string(sp));
                     }
                     Ok((Cow::Owned(s), next_p)) => Ok((s, next_p, bom_seen)),
                     Err(()) => Err(()),

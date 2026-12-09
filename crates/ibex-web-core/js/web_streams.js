@@ -266,29 +266,32 @@ export function init(bridge) {
     }
     byteCommit(rs, first); byteProcessPullIntos(bc); bytePull(bc);
   }
-  function byteEnqueue(bc, chunk) {
-    if (!ArrayBuffer.isView(chunk)) throw new TypeError("enqueue chunk must be an ArrayBufferView");
-    if (chunk.byteLength === 0) throw new TypeError("Cannot enqueue an empty ArrayBufferView");
+  function byteEnqueueOwned(bc, u8) {
     const rs = bc.stream;
     if (bc.closeRequested || rs.state !== "readable") throw new TypeError("Cannot enqueue into stream");
-    const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
     if (bc.pendingPullIntos.length > 0 && bc.pendingPullIntos[0].readerType !== "byob") {
       bc.pendingPullIntos.shift(); invalidateByob(bc);
     }
     if (rsHasDefault(rs)) {
-      if (rs.reader.readRequests.length > 0 && bc.queueTotalSize === 0) rsFulfillRead(rs, copy, false);
+      if (rs.reader.readRequests.length > 0 && bc.queueTotalSize === 0) rsFulfillRead(rs, u8, false);
       else {
-        bytePushQueue(bc, copy);
+        bytePushQueue(bc, u8);
         while (rs.reader.readRequests.length > 0 && bc.queue.length > 0) {
           const head = bc.queue.shift(); bc.queueTotalSize -= head.byteLength;
           rsFulfillRead(rs, new Uint8Array(head.buffer, head.byteOffset, head.byteLength), false);
         }
       }
     } else {
-      bytePushQueue(bc, copy);
+      bytePushQueue(bc, u8);
       if (rsHasByob(rs)) byteProcessPullIntos(bc);
     }
     bytePull(bc);
+  }
+  function byteEnqueue(bc, chunk) {
+    if (!ArrayBuffer.isView(chunk)) throw new TypeError("enqueue chunk must be an ArrayBufferView");
+    if (chunk.byteLength === 0) throw new TypeError("Cannot enqueue an empty ArrayBufferView");
+    const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
+    byteEnqueueOwned(bc, copy);
   }
   function byteClose(bc) {
     const rs = bc.stream;
@@ -399,8 +402,10 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "ReadableStreamBYOBRequest"; }
   }
 
+  let byteEnqueueOwnedCtrl;
   class ReadableByteStreamController {
     #s;
+    static { byteEnqueueOwnedCtrl = (ctrl, u8) => byteEnqueueOwned(ctrl.#s, u8); }
     constructor(token, state) { if (token !== INTERNAL) throw new TypeError("Illegal constructor"); this.#s = state; }
     get byobRequest() {
       const bc = this.#s;
@@ -1084,5 +1089,5 @@ export function init(bridge) {
     WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
   });
 
-  return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked };
+  return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked, byteEnqueueOwnedCtrl };
 }

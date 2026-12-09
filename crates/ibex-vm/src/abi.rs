@@ -697,6 +697,15 @@ pub struct VmState {
     /// and `Array`/`Map`/`Set.prototype[Symbol.iterator]` are unmodified (`LLP 0024.001`).
     /// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — zero-FFI iter open/close guard
     pub iter_proto_clean_epoch: u32,
+    /// Cached `proto_epoch` where `%TypedArray%[Symbol.species]` and `Uint8Array/Int32Array/Float64Array`
+    /// prototype `.constructor` chains are unmodified for zero-FFI `TypedArray.prototype.subarray` (`155`).
+    pub ta_subarray_clean_epoch: u32,
+    /// Intrinsic `Uint8Array.prototype` for zero-FFI `Uint8Array.prototype.subarray` (`155`).
+    pub uint8_array_proto: HeapPtr32,
+    /// Intrinsic `Int32Array.prototype` for zero-FFI `Int32Array.prototype.subarray` (`155`).
+    pub int32_array_proto: HeapPtr32,
+    /// Intrinsic `Float64Array.prototype` for zero-FFI `Float64Array.prototype.subarray` (`155`).
+    pub float64_array_proto: HeapPtr32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -761,6 +770,19 @@ pub struct VmCaches {
     pub gen_proto_cache: [GenProtoEntry; 64],
     pub priv_brand_cache: [PrivBrandEntry; 64],
     pub instanceof_cache: [InstanceOfEntry; INSTANCEOF_CACHE_LEN],
+    pub json_pred: [JsonKeyPredEntry; 64],
+}
+
+/// Cross-call JSON.parse shape-guided `"key":` predictor (`LLP 0026`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct JsonKeyPredEntry {
+    pub parent_shape: u32,
+    pub next_shape: u32,
+    pub slot: u16,
+    pub raw_len: u8,
+    pub pad: u8,
+    pub raw_bytes: [u8; 28],
 }
 
 impl VmCaches {

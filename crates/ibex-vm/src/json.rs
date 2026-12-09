@@ -402,8 +402,10 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws();
             // Shape-guided key prediction: inline word-wise memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
+            // Checks per-parse predictor first, then persistent cross-call `vm.caches.json_pred` (`LLP 0026`).
             // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
+                let mut matched_pred: Option<(usize, u32, u16)> = None;
                 let pred = self.key_pred[(cur_shape as usize) & 63];
                 let plen = pred.raw_len as usize;
                 let rstart = pred.raw_start as usize;
@@ -415,7 +417,23 @@ impl<'a> Parser<'a> {
                         &self.bytes[rstart..rstart + plen],
                     )
                 {
-                    self.pos += plen;
+                    matched_pred = Some((plen, pred.next_shape, pred.slot));
+                } else {
+                    let vp = &vm.caches.json_pred[(cur_shape as usize) & 63];
+                    let vlen = vp.raw_len as usize;
+                    if vlen > 0
+                        && vp.parent_shape == cur_shape
+                        && self.pos + vlen <= self.bytes.len()
+                        && bytes_eq_short(
+                            &self.bytes[self.pos..self.pos + vlen],
+                            &vp.raw_bytes[..vlen],
+                        )
+                    {
+                        matched_pred = Some((vlen, vp.next_shape, vp.slot));
+                    }
+                }
+                if let Some((mlen, next_shape, slot)) = matched_pred {
+                    self.pos += mlen;
                     let val = match self.parse_value(vm) {
                         Ok(v) => v,
                         Err(e) => {
@@ -423,11 +441,11 @@ impl<'a> Parser<'a> {
                             return Err(e);
                         }
                     };
-                    if store_inline_slot_deferred(vm, saved, pred.slot, val).is_err() {
+                    if store_inline_slot_deferred(vm, saved, slot, val).is_err() {
                         vm.pop_roots(saved);
                         return Err(vm.make_range_error("out of memory"));
                     }
-                    cur_shape = pred.next_shape;
+                    cur_shape = next_shape;
                     self.skip_ws();
                     if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
                         self.pos += 1;
@@ -489,13 +507,28 @@ impl<'a> Parser<'a> {
                 };
                 if let Some((next_shape, slot)) = hit {
                     if !had_escape && key_raw_len <= 64 && key_raw_start <= u32::MAX as usize {
-                        self.key_pred[(cur_shape as usize) & 63] = KeyPred {
+                        let slot_idx = (cur_shape as usize) & 63;
+                        self.key_pred[slot_idx] = KeyPred {
                             parent_shape: cur_shape,
                             raw_start: key_raw_start as u32,
                             next_shape,
                             raw_len: key_raw_len as u16,
                             slot,
                         };
+                        if key_raw_len <= 28 {
+                            let mut raw_bytes = [0u8; 28];
+                            raw_bytes[..key_raw_len]
+                                .copy_from_slice(&self.bytes[key_raw_start..key_raw_start + key_raw_len]);
+                            vm.caches.json_pred[slot_idx] = crate::abi::JsonKeyPredEntry {
+                                parent_shape: cur_shape,
+                                next_shape,
+                                slot,
+                                raw_len: key_raw_len as u8,
+                                pad: 0,
+                                raw_bytes,
+                            };
+                            vm.caches_dirty |= 4096;
+                        }
                     }
                     if store_inline_slot_deferred(vm, saved, slot, val).is_err() {
                         vm.pop_roots(saved);
@@ -728,6 +761,9 @@ impl<'a> Parser<'a> {
                 }
             }
             b'\\' => {
+                if all_ascii && let Some(s) = self.try_parse_escaped_ascii_stack(vm, start, end)? {
+                    return Ok(s);
+                }
                 self.pos = start - 1;
                 match self.parse_escaped_string(vm)? {
                     JsonDecodedStr::Utf8(s) => vm
@@ -743,6 +779,73 @@ impl<'a> Parser<'a> {
                 Err(self.syntax_err(vm, "JSON.parse: unescaped control character"))
             }
         }
+    }
+
+    /// Zero-heap-allocation stack-buffer fast path for short (`<= 512` B) ASCII strings containing
+    /// simple JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`). Falls back to
+    /// `parse_escaped_string` on `\uXXXX`, non-ASCII bytes, or lengths > 512 bytes.
+    #[inline]
+    fn try_parse_escaped_ascii_stack(
+        &mut self,
+        vm: &mut Vm,
+        start: usize,
+        first_bslash: usize,
+    ) -> Result<Option<HeapPtr32>, Value> {
+        let prefix_len = first_bslash - start;
+        if prefix_len >= 512 {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 512];
+        if prefix_len > 0 {
+            buf[..prefix_len].copy_from_slice(&self.bytes[start..first_bslash]);
+        }
+        let mut out_len = prefix_len;
+        let mut p = first_bslash;
+        let bytes = self.bytes;
+        while p < bytes.len() {
+            let b = bytes[p];
+            if b == b'"' {
+                self.pos = p + 1;
+                let s = alloc_ascii_nursery_json(vm, &buf[..out_len])
+                    .map_err(|_| vm.make_range_error("out of memory"))?;
+                return Ok(Some(s));
+            }
+            if b == b'\\' {
+                p += 1;
+                if p >= bytes.len() {
+                    return Ok(None);
+                }
+                let esc_b = match bytes[p] {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    _ => return Ok(None),
+                };
+                if out_len >= 512 {
+                    return Ok(None);
+                }
+                buf[out_len] = esc_b;
+                out_len += 1;
+                p += 1;
+                let (rel, chunk_ascii) = scan_json_string_ascii(&bytes[p..]);
+                if !chunk_ascii || out_len + rel > 512 {
+                    return Ok(None);
+                }
+                if rel > 0 {
+                    buf[out_len..out_len + rel].copy_from_slice(&bytes[p..p + rel]);
+                    out_len += rel;
+                    p += rel;
+                }
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(None)
     }
 
     fn parse_escaped_string(&mut self, vm: &mut Vm) -> Result<JsonDecodedStr, Value> {

@@ -1303,7 +1303,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
     vm.push_root(b);
 
     let promote_ext = total_bytes > LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
-        || (len_a >= 512 && total_bytes >= 1024 && tb_a == out_two_byte);
+        || (len_a >= 256 && total_bytes > 256 && tb_a == out_two_byte);
     if !promote_ext {
         let dst_ptr = match vm.alloc_gc(string_inline_size(total_bytes)) {
             Ok(p) => p,
@@ -1387,6 +1387,9 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         scope.vm().alloc_external_gc(owned.into_boxed_slice(), EPT_KIND_STRING)?;
     scope.vm().heap.set_external_used(ext_id, total_bytes);
     let ptr = scope.get_ptr(h_cell);
+    if scope.vm_ref().heap.is_nursery(ptr) {
+        scope.vm().heap.register_young_external(ext_id);
+    }
     unsafe {
         let cell = scope.vm_ref().heap.ptr_to_raw(ptr) as *mut StringExternalCell;
         let flags = if out_two_byte {

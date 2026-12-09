@@ -9,7 +9,7 @@ use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
 use ibex_vm::coerce::to_string_val;
-use ibex_vm::object::alloc_object_with_proto;
+use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
 use rusqlite::{Connection, OpenFlags, types::Value as SqlValue, types::ValueRef};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -215,6 +215,7 @@ fn op_open(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         Connection::open_with_flags(&path, flags)
     }
     .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))?;
+    conn.set_prepared_statement_cache_capacity(64);
 
     let id = NEXT_CONN_ID.with(|n| {
         let cur = n.get();
@@ -259,7 +260,7 @@ fn op_run(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let Some(conn) = map.get(&id) else {
             return Err("database is not open".to_string());
         };
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         bind_params(&mut stmt, &params)?;
         let changes = stmt.raw_execute().map_err(|e| e.to_string())?;
         let last_id = conn.last_insert_rowid();
@@ -298,14 +299,18 @@ fn read_row_values(row: &rusqlite::Row<'_>, col_count: usize) -> Result<Vec<SqlV
     Ok(out)
 }
 
-fn alloc_row_object(vm: &mut Vm, cols: &[String], vals: Vec<SqlValue>) -> Result<Value, Value> {
-    let cap = (cols.len().max(2)).min(u16::MAX as usize) as u16;
+fn alloc_row_object(vm: &mut Vm, col_atoms: &[u32], vals: Vec<SqlValue>) -> Result<Value, Value> {
+    let cap = (col_atoms.len().max(2)).min(u16::MAX as usize) as u16;
     let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, cap)
         .map_err(|_| throw_io(vm, "Out of memory allocating SQLite row"))?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    for (col, val) in cols.iter().zip(vals) {
+    for (&atom, val) in col_atoms.iter().zip(vals) {
         let js_val = sql_to_js_value(vm, val).inspect_err(|_| vm.pop_roots(r_obj))?;
-        set_prop(vm, r_obj, col, js_val).inspect_err(|_| vm.pop_roots(r_obj))?;
+        let ptr = vm.root_at(r_obj).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, ptr, atom, js_val).map_err(|_| {
+            vm.pop_roots(r_obj);
+            throw_io(vm, "Out of memory setting SQLite column")
+        })?;
     }
     let out = vm.root_at(r_obj);
     vm.pop_roots(r_obj);
@@ -322,7 +327,7 @@ fn op_query(vm: &mut Vm, args: &[Value], single: bool) -> Result<Value, Value> {
         let Some(conn) = map.get(&id) else {
             return Err("database is not open".to_string());
         };
-        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
         let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
         let col_count = col_names.len();
         bind_params(&mut stmt, &params)?;
@@ -342,9 +347,11 @@ fn op_query(vm: &mut Vm, args: &[Value], single: bool) -> Result<Value, Value> {
         Err(e) => return Err(throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}"))),
     };
 
+    let col_atoms: Vec<u32> = cols.iter().map(|c| vm.roots.atoms.intern(c)).collect();
+
     if single {
         return match rows.into_iter().next() {
-            Some(row) => alloc_row_object(vm, &cols, row),
+            Some(row) => alloc_row_object(vm, &col_atoms, row),
             None => Ok(Value::UNDEFINED),
         };
     }
@@ -353,7 +360,7 @@ fn op_query(vm: &mut Vm, args: &[Value], single: bool) -> Result<Value, Value> {
         .map_err(|_| throw_io(vm, "Out of memory allocating SQLite rows array"))?;
     let r_arr = vm.push_root(Value::from_object(arr));
     for row in rows {
-        let obj = alloc_row_object(vm, &cols, row).inspect_err(|_| vm.pop_roots(r_arr))?;
+        let obj = alloc_row_object(vm, &col_atoms, row).inspect_err(|_| vm.pop_roots(r_arr))?;
         let arr_ptr = vm.root_at(r_arr).as_ptr().unwrap();
         array_push(vm, arr_ptr, obj).map_err(|_| {
             vm.pop_roots(r_arr);
