@@ -1037,6 +1037,83 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "TransformStream"; }
   }
 
+  // ---- WHATWG Encoding Streams (`TextDecoderStream`, `TextEncoderStream`) ----
+  class TextDecoderStream {
+    #decoder; #transform;
+    constructor(label = "utf-8", options = undefined) {
+      const dec = new TextDecoder(label, options);
+      this.#decoder = dec;
+      this.#transform = new TransformStream({
+        transform(chunk, controller) {
+          let bytes;
+          if (chunk instanceof ArrayBuffer) {
+            bytes = new Uint8Array(chunk);
+          } else if (ArrayBuffer.isView(chunk)) {
+            bytes = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+          } else {
+            throw new TypeError("TextDecoderStream chunk must be a BufferSource");
+          }
+          const out = dec.decode(bytes, { stream: true });
+          if (out.length > 0) controller.enqueue(out);
+        },
+        flush(controller) {
+          const tail = dec.decode();
+          if (tail.length > 0) controller.enqueue(tail);
+        },
+      });
+    }
+    get encoding() { return this.#decoder.encoding; }
+    get fatal() { return this.#decoder.fatal; }
+    get ignoreBOM() { return this.#decoder.ignoreBOM; }
+    get readable() { return this.#transform.readable; }
+    get writable() { return this.#transform.writable; }
+    get [Symbol.toStringTag]() { return "TextDecoderStream"; }
+  }
+
+  class TextEncoderStream {
+    #encoder; #pendingHigh; #transform;
+    constructor() {
+      const enc = new TextEncoder();
+      this.#encoder = enc;
+      this.#pendingHigh = null;
+      const self = this;
+      this.#transform = new TransformStream({
+        transform(chunk, controller) {
+          let str = String(chunk);
+          if (str.length === 0) return;
+          if (self.#pendingHigh !== null) {
+            const first = str.charCodeAt(0);
+            if (first >= 0xdc00 && first <= 0xdfff) {
+              str = self.#pendingHigh + str;
+            } else {
+              str = "\ufffd" + str;
+            }
+            self.#pendingHigh = null;
+          }
+          const last = str.charCodeAt(str.length - 1);
+          if (last >= 0xd800 && last <= 0xdbff) {
+            self.#pendingHigh = str.slice(-1);
+            str = str.slice(0, -1);
+          }
+          if (str.length > 0) {
+            const bytes = enc.encode(str);
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
+          }
+        },
+        flush(controller) {
+          if (self.#pendingHigh !== null) {
+            self.#pendingHigh = null;
+            controller.enqueue(enc.encode("\ufffd"));
+          }
+        },
+      });
+    }
+    get encoding() { return this.#encoder.encoding; }
+    get readable() { return this.#transform.readable; }
+    get writable() { return this.#transform.writable; }
+    get [Symbol.toStringTag]() { return "TextEncoderStream"; }
+  }
+
   // ---- Internal helpers for Blob, Request, Response ----
   function createReadableStreamFromBytes(u8) {
     let bytes = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8), done = false;
@@ -1087,6 +1164,7 @@ export function init(bridge) {
     ReadableStreamDefaultController, ReadableStreamBYOBReader, ReadableByteStreamController,
     ReadableStreamBYOBRequest, WritableStream, WritableStreamDefaultWriter,
     WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
+    TextDecoderStream, TextEncoderStream,
   });
 
   return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked, byteEnqueueOwnedCtrl };

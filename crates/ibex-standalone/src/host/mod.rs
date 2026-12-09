@@ -129,7 +129,11 @@ pub struct CliHostHandle {
 
 impl Drop for CliHostHandle {
     fn drop(&mut self) {
-        EVENT_LOOP.with(|el| el.borrow_mut().shutdown_http_servers());
+        let _ = EVENT_LOOP.try_with(|el| {
+            if let Ok(mut el) = el.try_borrow_mut() {
+                el.shutdown_http_servers();
+            }
+        });
     }
 }
 

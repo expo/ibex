@@ -281,6 +281,32 @@ export function init(host) {
     toJSON() { return { type: "Buffer", data: Array.from(this) }; }
   }
 
+  const _tdFatal = new TextDecoder("utf-8", { fatal: true });
+  function isUtf8(input) {
+    let bytes;
+    if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    else throw new TypeError("The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView.");
+    try { _tdFatal.decode(bytes); return true; } catch { return false; }
+  }
+  function isAscii(input) {
+    let bytes;
+    if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    else throw new TypeError("The \"input\" argument must be an instance of ArrayBuffer or ArrayBufferView.");
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] > 0x7f) return false;
+    return true;
+  }
+  const bufferConstants = { MAX_LENGTH: 0x7fffffff, MAX_STRING_LENGTH: 0x1fffffe8 };
+  const bufferMod = {
+    Buffer, isUtf8, isAscii,
+    kMaxLength: bufferConstants.MAX_LENGTH,
+    constants: bufferConstants,
+    get Blob() { return globalThis.Blob; },
+    get File() { return globalThis.File; },
+  };
+  bufferMod.default = bufferMod;
+
   class EventEmitter {
     constructor() {
       this._events = Object.create(null);
@@ -424,8 +450,43 @@ export function init(host) {
     }
     destroy(err) { if (err) this.emit("error", err); this.emit("close"); return this; }
   }
-  class Duplex extends Readable {}
-  class Transform extends Duplex {}
+  class Duplex extends Readable {
+    write(chunk, enc, cb) {
+      const fn = typeof enc === "function" ? enc : cb;
+      if (typeof fn === "function") fn();
+      return true;
+    }
+    end(chunk, enc, cb) {
+      if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
+      this.emit("finish");
+      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
+      if (typeof fn === "function") fn();
+      return this;
+    }
+  }
+  class Transform extends Duplex {
+    write(chunk, enc, cb) {
+      if (chunk !== undefined) {
+        const out = typeof chunk === "string"
+          ? (this._encoding ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8"))
+          : (this._encoding && ArrayBuffer.isView(chunk) ? Buffer.from(chunk).toString(this._encoding) : chunk);
+        this.emit("data", out);
+      }
+      const fn = typeof enc === "function" ? enc : cb;
+      if (typeof fn === "function") fn();
+      return true;
+    }
+    end(chunk, enc, cb) {
+      if (chunk !== undefined && typeof chunk !== "function") this.write(chunk, enc);
+      this._ended = true;
+      this.emit("finish");
+      this.emit("end");
+      this.emit("close");
+      const fn = typeof chunk === "function" ? chunk : typeof enc === "function" ? enc : cb;
+      if (typeof fn === "function") fn();
+      return this;
+    }
+  }
   class PassThrough extends Transform {}
 
   // --- Real timers backed by Rust EventLoop min-heap ---
@@ -675,7 +736,7 @@ export function init(host) {
   function getExitCode() { return proc.exitCode === undefined ? 0 : (proc.exitCode | 0); }
 
   const modules = {
-    "node:buffer": { Buffer, default: { Buffer } },
+    "node:buffer": bufferMod,
     "node:events": Object.assign(EventEmitter, { EventEmitter, default: EventEmitter }),
     "node:process": Object.assign(proc, { default: proc }),
     "node:stream": { Stream, Readable, Writable, Duplex, Transform, PassThrough, default: { Stream, Readable, Writable, Duplex, Transform, PassThrough } },
@@ -683,6 +744,7 @@ export function init(host) {
     "node:timers/promises": Object.assign({}, timersPromises, { default: timersPromises }),
   };
 
+  if (typeof globalThis.global === "undefined") globalThis.global = globalThis;
   if (typeof globalThis.Buffer === "undefined") globalThis.Buffer = Buffer;
   if (typeof globalThis.process === "undefined") globalThis.process = proc;
   globalThis.setTimeout = _setTimeout;

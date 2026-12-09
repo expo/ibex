@@ -375,13 +375,13 @@ pub(crate) const ALL_NODE_BARE: &[&str] = &[
 pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:assert", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"]),
     ("node:assert/strict", &["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"]),
-    ("node:buffer", &["Buffer"]),
+    ("node:buffer", &["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"]),
     ("node:child_process", &["spawnSync","execFileSync","spawn"]),
     ("node:console", &["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"]),
     ("node:crypto", &["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"]),
     ("node:events", &["EventEmitter","once"]),
     ("node:fs", &["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"]),
-    ("node:fs/promises", &["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink"]),
+    ("node:fs/promises", &["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"]),
     ("node:module", &["createRequire","builtinModules"]),
     ("node:os", &["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"]),
     ("node:path", &["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"]),
@@ -394,7 +394,7 @@ pub(crate) const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:sqlite", &["DatabaseSync","StatementSync"]),
     ("node:stream", &["Stream","Readable","Writable","Duplex","Transform","PassThrough"]),
     ("node:stream/promises", &["pipeline"]),
-    ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
+    ("node:stream/web", &["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
     ("node:string_decoder", &["StringDecoder"]),
     ("node:timers", &["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"]),
     ("node:timers/promises", &["setTimeout","setImmediate"]),
@@ -589,13 +589,13 @@ const ALL_NODE_BUILTINS = new Set([
 const NAMED_EXPORTS = {{
   "node:assert": ["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail","strict"],
   "node:assert/strict": ["ok","strictEqual","notStrictEqual","deepStrictEqual","notDeepStrictEqual","throws","fail"],
-  "node:buffer": ["Buffer"],
+  "node:buffer": ["Buffer","isUtf8","isAscii","kMaxLength","constants","Blob","File"],
   "node:child_process": ["spawnSync","execFileSync","spawn"],
   "node:console": ["log","info","warn","error","debug","dir","trace","assert","time","timeEnd","timeLog","count","countReset","table"],
   "node:crypto": ["randomBytes","randomUUID","randomInt","timingSafeEqual","createHash","createHmac","pbkdf2Sync","pbkdf2","hkdfSync","webcrypto","getHashes"],
   "node:events": ["EventEmitter","once"],
   "node:fs": ["constants","readFileSync","writeFileSync","appendFileSync","existsSync","statSync","lstatSync","readdirSync","mkdirSync","mkdtempSync","rmSync","unlinkSync","realpathSync","renameSync","copyFileSync","accessSync","chmodSync","symlinkSync","readlinkSync","openSync","readSync","writeSync","closeSync","fstatSync","createReadStream","createWriteStream","promises"],
-  "node:fs/promises": ["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink"],
+  "node:fs/promises": ["readFile","writeFile","appendFile","stat","lstat","readdir","mkdir","mkdtemp","rm","unlink","realpath","rename","copyFile","access","chmod","symlink","readlink","open"],
   "node:module": ["createRequire","builtinModules"],
   "node:os": ["EOL","platform","arch","homedir","tmpdir","hostname","type","cpus"],
   "node:path": ["sep","delimiter","normalize","join","resolve","isAbsolute","dirname","basename","extname","relative","parse","format","posix"],
@@ -608,7 +608,7 @@ const NAMED_EXPORTS = {{
   "node:sqlite": ["DatabaseSync","StatementSync"],
   "node:stream": ["Stream","Readable","Writable","Duplex","Transform","PassThrough"],
   "node:stream/promises": ["pipeline"],
-  "node:stream/web": ["ReadableStream","WritableStream","TransformStream","ByteLengthQueuingStrategy","CountQueuingStrategy"],
+  "node:stream/web": ["ReadableStream","WritableStream","TransformStream","TextDecoderStream","TextEncoderStream","ByteLengthQueuingStrategy","CountQueuingStrategy"],
   "node:string_decoder": ["StringDecoder"],
   "node:timers": ["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"],
   "node:timers/promises": ["setTimeout","setImmediate"],
@@ -657,19 +657,39 @@ const res = await Bun.build({{
           return {{ contents: src, loader }};
         }});
 
+        const dynamicSubgraph = new Set();
         build.onResolve({{ filter: /.*/ }}, (args) => {{
+          const inDyn = args.kind === "dynamic-import" || (args.importer && dynamicSubgraph.has(args.importer));
           let norm = null;
           if (args.path.startsWith("node:")) norm = args.path;
           else if (BARE_MAP.has(args.path)) norm = BARE_MAP.get(args.path);
           else if (ALL_NODE_BUILTINS.has(args.path)) norm = "node:" + args.path;
-          if (!norm) return;
+          if (!norm) {{
+            if (inDyn && (args.path.startsWith(".") || args.path.startsWith("/"))) {{
+              const base = args.resolveDir || "";
+              const abs = args.path.startsWith("/") ? args.path : (base + "/" + args.path);
+              try {{
+                const r = Bun.resolveSync(args.path, base);
+                dynamicSubgraph.add(r);
+              }} catch {{}}
+            }}
+            return;
+          }}
 
           if (!SUPPORTED.has(norm)) {{
+            if (inDyn) {{
+              return {{ path: norm, namespace: "ibex-unsupported-dynamic" }};
+            }}
             unsupported.push(`${{norm}} (imported by ${{args.importer || "entry"}})`);
             return {{ path: norm, external: true }};
           }}
           usedNode.add(norm);
           return {{ path: norm, namespace: "ibex-node" }};
+        }});
+
+        build.onLoad({{ filter: /.*/, namespace: "ibex-unsupported-dynamic" }}, (args) => {{
+          const msg = `ibex: unsupported Node built-in ${{args.path}} (dynamically imported; fail-closed per LLP 0019)`;
+          return {{ contents: `module.exports = new Proxy({{}}, {{ get() {{ throw new Error(${{JSON.stringify(msg)}}); }} }}); throw new Error(${{JSON.stringify(msg)}});\n`, loader: "js" }};
         }});
 
         build.onLoad({{ filter: /.*/, namespace: "ibex-node" }}, (args) => {{

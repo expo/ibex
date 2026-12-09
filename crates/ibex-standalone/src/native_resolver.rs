@@ -125,6 +125,7 @@ struct StandaloneResolver {
     cjs_resolver: Resolver,
     used_node: BTreeSet<String>,
     unsupported_node: Vec<String>,
+    dynamic_subgraphs: std::collections::HashSet<String>,
     unresolved_reason: Option<String>,
     ibx_error: Option<NativeCompileError>,
     ibx_cache: HashMap<(PathBuf, bool), String>,
@@ -154,6 +155,7 @@ impl StandaloneResolver {
             cjs_resolver,
             used_node: BTreeSet::new(),
             unsupported_node: Vec::new(),
+            dynamic_subgraphs: std::collections::HashSet::new(),
             unresolved_reason: None,
             ibx_error: None,
             ibx_cache: HashMap::new(),
@@ -538,6 +540,12 @@ impl ModuleResolver for StandaloneResolver {
             });
         }
 
+        // Track whether this resolution edge is inside a lazy `import("...")` subgraph.
+        let in_dynamic_subgraph = req.import_kind == ImportKind::DynamicImport
+            || req
+                .importer_id
+                .is_some_and(|imp| self.dynamic_subgraphs.contains(imp));
+
         // 2. Node built-in (`node:*` or bare Node built-in name)
         let node_norm = if spec.starts_with("node:") {
             Some(spec.to_string())
@@ -549,6 +557,25 @@ impl ModuleResolver for StandaloneResolver {
         if let Some(norm) = node_norm {
             if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
                 let imp = req.importer_id.unwrap_or("entry");
+                if in_dynamic_subgraph {
+                    // Defer unsupported Node built-in errors inside lazy `import("...")` subgraphs
+                    // until the dynamic import actually executes at runtime, so SDKs that guard
+                    // optional Node-only modules (e.g. `node:worker_threads`) behind dynamic
+                    // `import()` still compile cleanly while remaining fail-closed if reached.
+                    let msg = format!(
+                        "ibex: unsupported Node built-in {norm} (dynamically imported by {imp}; fail-closed per LLP 0019)"
+                    );
+                    let id = format!("__ibex_unsupported_dynamic/{norm}.cjs");
+                    self.dynamic_subgraphs.insert(id.clone());
+                    return Ok(ResolvedModule {
+                        id,
+                        source: format!("throw new Error({msg:?});\n"),
+                        format: ModuleFormat::Cjs,
+                        package_id: "node".into(),
+                        side_effects: true,
+                        inject_globals: Vec::new(),
+                    });
+                }
                 self.unsupported_node
                     .push(format!("{norm} (imported by {imp})"));
                 return Err(ResolveError::new(format!("unsupported Node built-in {norm}")));
@@ -610,6 +637,14 @@ impl ModuleResolver for StandaloneResolver {
             .and_then(|pj| pj.name().map(ToOwned::to_owned))
             .unwrap_or_else(|| "app".to_string());
 
+        let resolved_id = resolved_path.to_string_lossy().into_owned();
+        if in_dynamic_subgraph {
+            self.dynamic_subgraphs.insert(resolved_id.clone());
+        } else {
+            // Reachable statically: promote out of dynamic-only tracking.
+            self.dynamic_subgraphs.remove(&resolved_id);
+        }
+
         // Certified `.ibx.ts` kernel import (`LLP 0020.027 §2.2`): certify + check embeddable in-process.
         if is_ibx_ts_path(&resolved_path) {
             let is_first_party = !is_third_party_leaf(resolution.path(), &resolved_path, &self.entry_canon);
@@ -617,7 +652,7 @@ impl ModuleResolver for StandaloneResolver {
             self.total_source_bytes += js_src.len();
             self.local_modules += 1;
             return Ok(ResolvedModule {
-                id: resolved_path.to_string_lossy().into_owned(),
+                id: resolved_id,
                 source: js_src,
                 format: ModuleFormat::Esm,
                 package_id,
@@ -648,7 +683,7 @@ impl ModuleResolver for StandaloneResolver {
         self.local_modules += 1;
 
         Ok(ResolvedModule {
-            id: resolved_path.to_string_lossy().into_owned(),
+            id: resolved_id,
             source: src,
             format,
             package_id,

@@ -118,6 +118,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
                 return Err(throw_io(vm, "__ibex_embedded_exit"));
             }
+            let _ = EVENT_LOOP.try_with(|el| {
+                if let Ok(mut el) = el.try_borrow_mut() {
+                    el.shutdown_http_servers();
+                }
+            });
             restore_tty_on_exit();
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();

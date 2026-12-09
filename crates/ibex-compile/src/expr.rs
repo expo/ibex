@@ -951,7 +951,13 @@ impl<'a> Lower<'_, '_, 'a> {
                 // ES2024 PutValue in strict mode: check whether an unresolved global exists
                 // BEFORE evaluating the RHS; if absent, throw ReferenceError after RHS!
                 let strict_global_check = if let Place::Binding(None, ref name) = place {
-                    if self.is_strict_mode() && name != "arguments" && name != "module" {
+                    let is_cjs_local = self.analysis.is_cjs
+                        && (name == "exports" || name == "module");
+                    if self.is_strict_mode()
+                        && name != "arguments"
+                        && name != "module"
+                        && !is_cjs_local
+                    {
                         let g = self.alloc()?;
                         let k = self.alloc()?;
                         let has = self.alloc()?;

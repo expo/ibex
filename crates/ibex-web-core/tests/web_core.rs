@@ -539,3 +539,106 @@ fn request_null_body_preserves_inherited_post_body_and_edges() {
         ]
     );
 }
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn text_decoder_stream_and_text_encoder_stream_roundtrip_and_multibyte_splits() {
+    let src = r#"
+        (async () => {
+            // 1. TextDecoderStream across split multi-byte UTF-8 sequences (🚀 = F0 9F 9A 80, € = E2 82 AC)
+            const bytes = new Uint8Array([0x48, 0x69, 0x20, 0xf0, 0x9f, 0x9a, 0x80, 0x20, 0xe2, 0x82, 0xac]);
+            const byteStream = new ReadableStream({
+                start(c) {
+                    c.enqueue(bytes.subarray(0, 4));
+                    c.enqueue(bytes.subarray(4, 9));
+                    c.enqueue(bytes.subarray(9));
+                    c.close();
+                },
+            });
+            const tds = new TextDecoderStream();
+            const reader = byteStream.pipeThrough(tds).getReader();
+            let decoded = "";
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                decoded += value;
+            }
+
+            // 2. TextDecoderStream fatal mode rejects invalid UTF-8
+            let fatalRejected = false;
+            try {
+                const bad = new ReadableStream({
+                    start(c) { c.enqueue(new Uint8Array([0xff, 0xfe])); c.close(); },
+                });
+                const r = bad.pipeThrough(new TextDecoderStream("utf-8", { fatal: true })).getReader();
+                while (!(await r.read()).done) {}
+            } catch (e) {
+                fatalRejected = e instanceof TypeError;
+            }
+
+            // 3. TextEncoderStream across split UTF-16 surrogate pair
+            const rocket = "🚀";
+            const strStream = new ReadableStream({
+                start(c) {
+                    c.enqueue("A" + rocket[0]);
+                    c.enqueue(rocket[1] + "B");
+                    c.close();
+                },
+            });
+            const tes = new TextEncoderStream();
+            const encReader = strStream.pipeThrough(tes).getReader();
+            const chunks = [];
+            while (true) {
+                const { value, done } = await encReader.read();
+                if (done) break;
+                chunks.push(value);
+            }
+            const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+            const joined = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) { joined.set(c, off); off += c.byteLength; }
+            const redecoded = new TextDecoder().decode(joined);
+
+            // 4. TextEncoderStream lone trailing high surrogate flushes U+FFFD
+            const loneStream = new ReadableStream({
+                start(c) { c.enqueue("\ud83d"); c.close(); },
+            });
+            const lr = loneStream.pipeThrough(new TextEncoderStream()).getReader();
+            const loneChunks = [];
+            while (true) {
+                const { value, done } = await lr.read();
+                if (done) break;
+                loneChunks.push(...value);
+            }
+
+            console.log(JSON.stringify({
+                decoded,
+                encoding: tds.encoding,
+                fatal: tds.fatal,
+                ignoreBOM: tds.ignoreBOM,
+                fatalRejected,
+                tesEncoding: tes.encoding,
+                redecoded,
+                loneIsReplacement: loneChunks.length === 3 && loneChunks[0] === 0xef && loneChunks[1] === 0xbf && loneChunks[2] === 0xbd,
+            }));
+        })();
+    "#;
+    let ibc = compile_source(src, &CompileOptions::default()).expect("compile failed");
+    let mut vm = Vm::new(VmConfig::default()).expect("vm init failed");
+    install(&mut vm).expect("web-core install failed");
+    ibex_web_core::install_web_fetch(&mut vm).expect("web-fetch install failed");
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_clone = logs.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        logs_clone.lock().unwrap().push(s.to_owned());
+    }));
+    vm.run_module(ibc).expect("js runtime error");
+    vm.drain_microtasks().expect("microtask drain error");
+    let out = logs.lock().unwrap().clone();
+    assert_eq!(
+        out,
+        vec![
+            r#"{"decoded":"Hi 🚀 €","encoding":"utf-8","fatal":false,"ignoreBOM":false,"fatalRejected":true,"tesEncoding":"utf-8","redecoded":"A🚀B","loneIsReplacement":true}"#
+        ]
+    );
+}

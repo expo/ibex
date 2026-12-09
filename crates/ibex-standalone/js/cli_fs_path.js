@@ -342,6 +342,53 @@ export function init(host, handle) {
     });
   }
 
+  class FileHandle {
+    constructor(fd) { this.fd = fd; this._closed = false; }
+    async stat() { return fstatSync(this.fd); }
+    async read(buffer, offset = 0, length, position = null) {
+      let buf = buffer, off = offset, len = length, pos = position;
+      if (buf && !ArrayBuffer.isView(buf) && typeof buf === "object") {
+        const o = buf;
+        buf = o.buffer || Buffer.alloc(16384);
+        off = o.offset ?? 0;
+        len = o.length ?? (buf.byteLength - off);
+        pos = o.position ?? null;
+      } else {
+        if (!buf) buf = Buffer.alloc(16384);
+        if (len === undefined) len = buf.byteLength - off;
+      }
+      const bytesRead = readSync(this.fd, buf, off, len, pos);
+      return { bytesRead, buffer: buf };
+    }
+    async write(data, offsetOrPos, length, position) {
+      const bytesWritten = writeSync(this.fd, data, offsetOrPos, length, position);
+      return { bytesWritten, buffer: data };
+    }
+    async readFile(opts) {
+      const st = fstatSync(this.fd);
+      const buf = Buffer.alloc(Math.max(0, st.size));
+      let total = 0;
+      while (total < buf.length) {
+        const n = readSync(this.fd, buf, total, buf.length - total, total);
+        if (n <= 0) break;
+        total += n;
+      }
+      const out = total === buf.length ? buf : buf.subarray(0, total);
+      const enc = parseEncodingOpt(opts);
+      return enc ? out.toString(enc) : out;
+    }
+    async writeFile(data, opts) {
+      const buf = typeof data === "string" ? Buffer.from(data, parseEncodingOpt(opts) || "utf8") : Buffer.from(data);
+      writeSync(this.fd, buf, 0, buf.length, 0);
+    }
+    async close() {
+      if (!this._closed) { this._closed = true; closeSync(this.fd); }
+    }
+  }
+  async function openPromise(path, flags = "r") {
+    return new FileHandle(openSync(path, flags));
+  }
+
   const fsPromises = {
     readFile: asyncify(readFileSync),
     writeFile: asyncify(writeFileSync),
@@ -360,6 +407,7 @@ export function init(host, handle) {
     chmod: asyncify(chmodSync),
     symlink: asyncify(symlinkSync),
     readlink: asyncify(readlinkSync),
+    open: openPromise,
   };
 
   const fsMod = {
@@ -447,6 +495,7 @@ export function init(host, handle) {
     };
     ch.kill = (sig) => host.childKill(started.id, sig ? String(sig) : "SIGTERM");
     activeChildren.set(started.id, ch);
+    if (started.pid > 0) Promise.resolve().then(() => ch.emit("spawn"));
     return ch;
   }
 

@@ -421,6 +421,8 @@ export function init(host, handle) {
     ReadableStream: globalThis.ReadableStream,
     WritableStream: globalThis.WritableStream,
     TransformStream: globalThis.TransformStream,
+    TextDecoderStream: globalThis.TextDecoderStream,
+    TextEncoderStream: globalThis.TextEncoderStream,
     ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
     CountQueuingStrategy: globalThis.CountQueuingStrategy,
   };
