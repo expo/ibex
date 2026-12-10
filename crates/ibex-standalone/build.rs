@@ -1,11 +1,15 @@
 //! Build-time AOT `.ibc` compilation for `ibex-standalone`'s modular Tier 1 CLI shims (`LLP 0019`).
 //!
-//! Compiles modular JS shims into `$OUT_DIR/*.ibc` at `cargo build` time so `ibex-stub` links
-//! zero Oxc / `ibex-compile` code and pays 0 bytes for disabled feature shims.
+//! Compiles modular JS shims into raw-DEFLATE-compressed `$OUT_DIR/*.ibc` (with internal debug
+//! line tables stripped) at `cargo build` time so `ibex-stub` links zero Oxc / `ibex-compile`
+//! code and pays 0 bytes for disabled feature shims.
 
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 use ibex_compile::{CompileOptions, compile_source};
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 fn compile_shim(out_dir: &Path, src_rel: &str, out_name: &str) {
@@ -15,11 +19,18 @@ fn compile_shim(out_dir: &Path, src_rel: &str, out_name: &str) {
     let opts = CompileOptions {
         filename: src_rel.to_owned(),
         return_module_namespace: true,
+        strip_debug_info: true,
         ..CompileOptions::default()
     };
     let ibc = compile_source(&src, &opts)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {src_rel}: {e}"));
-    fs::write(out_dir.join(out_name), ibc)
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&ibc)
+        .unwrap_or_else(|e| panic!("failed to deflate {out_name}: {e}"));
+    let deflated = enc
+        .finish()
+        .unwrap_or_else(|e| panic!("failed to finish deflate {out_name}: {e}"));
+    fs::write(out_dir.join(out_name), deflated)
         .unwrap_or_else(|e| panic!("failed to write {out_name}: {e}"));
 }
 

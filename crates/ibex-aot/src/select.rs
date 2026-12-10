@@ -268,7 +268,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             && fn_id as u32 != view.header.entry_func
             && !is_cold_runtime_glue(&names[fn_id])
             && !seam_fallbacks.contains(&fn_id)
-            && !(large_module && (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0)
+            && !(nf > 16 && (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0)
     };
 
     let mut fn_compute = vec![0u64; nf];
@@ -408,7 +408,12 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 } else {
                     0u64
                 };
-                if ratio_ok && !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
+                if ratio_ok
+                    && !fa.counted_loops.is_empty()
+                    && compute > 0
+                    && call_count <= 4
+                    && code_len <= 2048
+                {
                     let raw = (fa.counted_loops.len() as u64).min(4) * 900 + 400 + density + scanner_bonus + multi_loop_bonus;
                     let mut s = ((raw * 512) / code_len.max(384)).max(1);
                     if is_anon { s /= 2; }

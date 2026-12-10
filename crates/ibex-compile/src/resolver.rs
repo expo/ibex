@@ -899,7 +899,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         let entry_label = live_nodes[new_entry].id.clone();
-        let entry_file_str = module.set_source_file(&entry_label);
+        let entry_file_str = (!self.opts.strip_debug_info).then(|| module.set_source_file(&entry_label));
 
         // 6. Compute function ID bases.
         let helpers = BundleHelperIds {
@@ -934,30 +934,39 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
-        module.set_func_source_file_id(boot_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(boot_id, sf);
+        }
 
         let run_dep_fn = build_run_dep_fn(&mut module)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
-        module.set_func_source_file_id(run_dep_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(run_dep_id, sf);
+        }
 
         let import_lazy_fn = build_import_lazy_fn(&mut module, helpers.resolve_ns)?;
         let import_lazy_id = module.add_function(import_lazy_fn);
         debug_assert_eq!(import_lazy_id, helpers.import_lazy);
-        module.set_func_source_file_id(import_lazy_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(import_lazy_id, sf);
+        }
 
         let resolve_ns_fn = build_resolve_ns_fn(&mut module)?;
         let resolve_ns_id = module.add_function(resolve_ns_fn);
         debug_assert_eq!(resolve_ns_id, helpers.resolve_ns);
-        module.set_func_source_file_id(resolve_ns_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(resolve_ns_id, sf);
+        }
 
         // 8. Emit every surviving module and collect capability manifest entries.
         let mut cap_entries: Vec<(String, String)> = Vec::new();
         let mut merged_boundary = crate::BoundaryReport::default();
         for mod_idx in 0..num_mods {
             let node = &live_nodes[mod_idx];
-            let file_str_id = module.intern_string(&node.id);
-            let pkg_str_id = module.intern_string(&node.package_id);
+            let file_str_id = (!self.opts.strip_debug_info).then(|| module.intern_string(&node.id));
+            let pkg_str_id =
+                (!self.opts.strip_debug_info).then(|| module.intern_string(&node.package_id));
             let fn_base = fn_bases[mod_idx];
             match node.format {
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
@@ -1005,13 +1014,17 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         let (function, lines) = lower.compile(*unit, &line_index)?;
                         let actual_id = module.add_function(function);
                         debug_assert_eq!(actual_id, fn_base + local_id as u16);
-                        let mapped_file_id = line_index
-                            .mapped_unit_file(*unit, analysis)
-                            .map(|f| module.intern_string(f))
-                            .unwrap_or(file_str_id);
-                        module.set_func_source_file_id(actual_id, mapped_file_id);
-                        module.set_func_package_str(actual_id, pkg_str_id);
-                        if !lines.is_empty() {
+                        if let Some(f_id) = file_str_id {
+                            let mapped_file_id = line_index
+                                .mapped_unit_file(*unit, analysis)
+                                .map(|f| module.intern_string(f))
+                                .unwrap_or(f_id);
+                            module.set_func_source_file_id(actual_id, mapped_file_id);
+                        }
+                        if let Some(p_id) = pkg_str_id {
+                            module.set_func_package_str(actual_id, p_id);
+                        }
+                        if !self.opts.strip_debug_info && !lines.is_empty() {
                             module.set_func_line_table(actual_id, lines);
                         }
                     }
@@ -1029,8 +1042,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
-                    module.set_func_source_file_id(actual_id, file_str_id);
-                    module.set_func_package_str(actual_id, pkg_str_id);
+                    if let Some(f_id) = file_str_id {
+                        module.set_func_source_file_id(actual_id, f_id);
+                    }
+                    if let Some(p_id) = pkg_str_id {
+                        module.set_func_package_str(actual_id, p_id);
+                    }
                 }
                 ModuleFormat::Text => {
                     let f = build_text_asset_init(
@@ -1042,8 +1059,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
-                    module.set_func_source_file_id(actual_id, file_str_id);
-                    module.set_func_package_str(actual_id, pkg_str_id);
+                    if let Some(f_id) = file_str_id {
+                        module.set_func_source_file_id(actual_id, f_id);
+                    }
+                    if let Some(p_id) = pkg_str_id {
+                        module.set_func_package_str(actual_id, p_id);
+                    }
                 }
                 ModuleFormat::Bytes => {
                     let f = build_bytes_asset_init(
@@ -1055,8 +1076,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
-                    module.set_func_source_file_id(actual_id, file_str_id);
-                    module.set_func_package_str(actual_id, pkg_str_id);
+                    if let Some(f_id) = file_str_id {
+                        module.set_func_source_file_id(actual_id, f_id);
+                    }
+                    if let Some(p_id) = pkg_str_id {
+                        module.set_func_package_str(actual_id, p_id);
+                    }
                 }
                 ModuleFormat::VirtualCap => {
                     let (pkg_id, cap_spec) = node.cap_binding.as_ref().unwrap();
@@ -1071,7 +1096,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
-                    module.set_func_source_file_id(actual_id, file_str_id);
+                    if let Some(f_id) = file_str_id {
+                        module.set_func_source_file_id(actual_id, f_id);
+                    }
                     module.set_func_package_str(actual_id, cap_pkg_str_id);
                 }
             }
