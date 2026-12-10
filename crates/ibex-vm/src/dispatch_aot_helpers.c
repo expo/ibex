@@ -973,7 +973,7 @@ int32_t ibex_aot_compact_construct(
             }
         } else if ((uint8_t)cw0 == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(cw0 >> 32);
-            if (argc == 1u && nbid == 30u && inline_try_array_ctor_fast(vm, cage, args, 1u, out_ret)) return DISPATCH_OK;
+            if (argc <= 1u && nbid == 30u && inline_try_array_ctor_fast(vm, cage, args, argc, out_ret)) return DISPATCH_OK;
             if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u
                 && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;
             if (argc == 1u && nbid == 220u

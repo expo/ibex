@@ -116,7 +116,7 @@ impl FastMatcher {
         }
     }
 
-    /// Fast zero-NFA global/non-global scan into `FlatMatches` for Latin-1 inputs.
+    /// Fast zero-NFA global/non-global scan into `FlatMatches` for Latin-1 (and UTF-16 `RequiredByte`).
     pub(crate) fn try_exec_all_latin1(
         &self,
         input: RegExpInput<'_>,
@@ -124,13 +124,22 @@ impl FastMatcher {
         flags: u32,
         num_captures: usize,
     ) -> Option<FlatMatches> {
-        let RegExpInput::Latin1(bytes) = input else {
-            return None;
-        };
         let sticky = (flags & FLAG_Y) != 0;
         if sticky {
             return None;
         }
+        let RegExpInput::Latin1(bytes) = input else {
+            if let RegExpInput::Utf16(u16_bytes) = input
+                && let Self::RequiredByte(req) = self
+                && crate::simd::find_u16_le_bytes_simd(u16_bytes, *req as u16).is_none()
+            {
+                return Some(FlatMatches {
+                    num_captures,
+                    caps: Vec::new(),
+                });
+            }
+            return None;
+        };
         let len = bytes.len();
         match self {
             Self::SingleClass {
@@ -295,6 +304,29 @@ impl FastMatcher {
         steps_left: &mut usize,
     ) -> Result<Option<Option<(usize, usize)>>, RegExpError> {
         let RegExpInput::Latin1(bytes) = input else {
+            if let RegExpInput::Utf16(u16_bytes) = input
+                && let Self::RequiredByte(req) = self
+            {
+                let len = u16_bytes.len() / 2;
+                if start_index > len {
+                    charge_fast_steps(steps_left, 1)?;
+                    return Ok(Some(None));
+                }
+                let rem_units = len - start_index;
+                let max_scan = (*steps_left).saturating_mul(32);
+                let search_units = rem_units.min(max_scan);
+                let slice = &u16_bytes[start_index * 2..(start_index + search_units) * 2];
+                if let Some(off) = crate::simd::find_u16_le_bytes_simd(slice, *req as u16) {
+                    charge_fast_steps(steps_left, ((off + 1) / 32).max(1))?;
+                    return Ok(None);
+                } else if search_units < rem_units {
+                    *steps_left = 0;
+                    return Err(RegExpError::BudgetExceeded);
+                } else {
+                    charge_fast_steps(steps_left, (rem_units / 32).max(1))?;
+                    return Ok(Some(None));
+                }
+            }
             return Ok(None);
         };
         let len = bytes.len();

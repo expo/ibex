@@ -43,6 +43,14 @@ L_get_global_by_id_body: {
     int is8 = (*ip == OP_GET_GLOBAL_BY_ID8);
     uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
     Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
+    if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
+        uint32_t meta; memcpy(&meta, gobj, 4);
+        uint64_t mv;
+        if (__builtin_expect(ibex_try_mega_get(vm, cage, gobj, meta, sh, atom, &mv) == 1, 1)) {
+            regs[dst] = mv;
+            NEXT_AT(ip + OP_LENGTHS[*ip]);
+        }
+    }
     PREP_SLOW();
     spic->entries[0].shape_id = 0;
     uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, atom, spic);
@@ -89,6 +97,12 @@ L_put_global_by_id_body: {
     int is8 = (*ip == OP_PUT_GLOBAL_BY_ID8);
     uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
     Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
+    if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
+        uint32_t meta; memcpy(&meta, gobj, 4);
+        if ((meta & FLAG_FROZEN) == 0u && __builtin_expect(ibex_try_mega_put(vm, cage, g_off, gobj, meta, sh, atom, vv), 1)) {
+            NEXT_AT(ip + OP_LENGTHS[*ip]);
+        }
+    }
     PREP_SLOW();
     spic->entries[0].shape_id = 0;
     int32_t err = ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, vv, atom, spic);

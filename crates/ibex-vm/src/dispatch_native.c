@@ -196,7 +196,7 @@ int ibex_try_call_native_fast(
         }
     } else if (bid == 60u && slow_argc <= 1u) {
         if (inline_try_string_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
-    } else if (bid == 30u && slow_argc == 1u) {
+    } else if (bid == 30u && slow_argc <= 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == 68u && slow_argc == 1u) {
         if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;

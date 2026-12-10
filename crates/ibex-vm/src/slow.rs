@@ -582,7 +582,12 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
         return Value::UNDEFINED.raw();
     }
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
-    get_prop_with_ic(vm, global_val, atom, pic_ref).raw()
+    let res = get_prop_with_ic(vm, global_val, atom, pic_ref);
+    if vm.state.status == DISPATCH_OK {
+        let live_g = Value::from_object(vm.roots.intrinsics.global_obj).raw();
+        crate::fast_paths::record_dict_get_by_id(vm, live_g, mod_str_id, atom, pic);
+    }
+    res.raw()
 }
 
 #[unsafe(no_mangle)]

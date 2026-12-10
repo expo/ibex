@@ -203,8 +203,8 @@
             if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN) {
                 uint32_t nbid = (uint32_t)(ch >> 32);
                 uint64_t ar;
-                if (argc == 1u && nbid == 30u
-                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
+                if (argc <= 1u && nbid == 30u
+                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
                 } else if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u

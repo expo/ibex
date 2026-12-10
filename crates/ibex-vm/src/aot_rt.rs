@@ -209,6 +209,29 @@ fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
                 step_fuel = Some(f);
                 cfg.fuel_budget = f;
             }
+            "--max-heap-mb" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--max-heap-mb requires an integer in 1..=2047".to_owned());
+                };
+                let mb = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-heap-mb value '{raw}'"))?;
+                if !(1..=2047).contains(&mb) {
+                    return Err(format!("--max-heap-mb must be in 1..=2047, got {mb}"));
+                }
+                cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            a if a.starts_with("--max-heap-mb=") => {
+                let raw = &a["--max-heap-mb=".len()..];
+                let mb = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-heap-mb value '{raw}'"))?;
+                if !(1..=2047).contains(&mb) {
+                    return Err(format!("--max-heap-mb must be in 1..=2047, got {mb}"));
+                }
+                cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
+            }
             _ => {}
         }
         i += 1;
@@ -487,5 +510,20 @@ mod tests {
         assert_eq!(parsed.step_fuel, Some(1));
         assert_eq!(parsed.cfg.fuel_budget, 1);
         assert!(parsed.print_result);
+    }
+
+    #[test]
+    fn parse_aot_cli_max_heap_mb() {
+        assert!(parse_aot_cli_args(&["--max-heap-mb".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_aot_cli_args(&["--max-heap-mb=2048".to_owned()]).is_err());
+        assert!(parse_aot_cli_args(&["--max-heap-mb".to_owned()]).is_err());
+
+        let parsed = parse_aot_cli_args(&["--max-heap-mb".to_owned(), "256".to_owned()])
+            .expect("--max-heap-mb 256 must succeed");
+        assert_eq!(parsed.cfg.max_heap_bytes, 256 * 1024 * 1024);
+
+        let parsed_eq = parse_aot_cli_args(&["--max-heap-mb=512".to_owned()])
+            .expect("--max-heap-mb=512 must succeed");
+        assert_eq!(parsed_eq.cfg.max_heap_bytes, 512 * 1024 * 1024);
     }
 }

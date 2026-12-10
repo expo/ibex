@@ -274,3 +274,79 @@ fn a4_regexp_split_respects_deleted_species_and_reparented_regexp_ctor() {
     );
     assert_eq!(out, "a|b|c:1");
 }
+
+#[test]
+fn dict_global_ic_invalidation_on_delete_and_readonly() {
+    let mut src = String::new();
+    // Push globalThis past DICT_PROPERTY_THRESHOLD (256) into dictionary shape.
+    for i in 0..300 {
+        src.push_str(&format!("globalThis.g_{i} = {i};\n"));
+    }
+    src.push_str(
+        r#"
+        function readHot() { return g_280; }
+        function writeHot(v) { g_280 = v; }
+        let acc = 0;
+        for (let i = 0; i < 20; i++) {
+            writeHot(i);
+            acc += readHot();
+        }
+        Object.defineProperty(globalThis, "g_280", { writable: false, configurable: true });
+        let roThrew = 0;
+        try { writeHot(999); } catch (e) { roThrew = 1; }
+        const afterRo = readHot();
+        delete globalThis.g_280;
+        let delThrew = 0;
+        try { readHot(); } catch (e) { delThrew = 1; }
+        print([acc, roThrew, afterRo, delThrew].join("|"));
+        "#,
+    );
+    let out = run_js_with_cfg(
+        &src,
+        VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        },
+    );
+    assert_eq!(out, "190|1|19|1");
+}
+
+#[test]
+fn regexp_utf16_required_byte_and_zero_len_replace_parity() {
+    let out = run_js_with_cfg(
+        r#"
+        const sNoMatch = "prefix \u2030 suffix with no backslash";
+        const sMatch = "prefix \u2030 \"\\/Date(12345)\\/\" suffix";
+        const re = /(^|[^\\])\"\\\/Date\((-?[0-9]+)\)\\\/\"/g;
+        const r1 = sNoMatch.replace(re, "");
+        const r2 = sMatch.replace(re, "$1[$2]");
+        const e1 = re.exec(sNoMatch);
+        re.lastIndex = 0;
+        const e2 = re.exec(sMatch);
+        // Zero-length empty replacement returns identical string and resets lastIndex.
+        const trimRe = /^\s*|\s*$/g;
+        trimRe.lastIndex = 5;
+        const t1 = "clean".replace(trimRe, "");
+        const liAfter = trimRe.lastIndex;
+        const t2 = "  padded  ".replace(trimRe, "");
+        // 0-arg new Array() / Array() fast path
+        const a0 = new Array();
+        a0.push(1, 2, 3);
+        const a1 = Array();
+        a1[0] = 42;
+        print([
+            r1 === sNoMatch,
+            r2,
+            e1 === null,
+            e2 ? e2[2] : "none",
+            t1,
+            liAfter,
+            t2,
+            a0.join(","),
+            a1.length + ":" + a1[0],
+        ].join("|"));
+        "#,
+        VmConfig::default(),
+    );
+    assert_eq!(out, "true|prefix \u{2030} [12345] suffix|true|12345|clean|0|padded|1,2,3|1:42");
+}

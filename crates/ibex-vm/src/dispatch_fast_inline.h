@@ -955,7 +955,7 @@ static inline int inline_try_string_ctor_fast(
     return 1;
 }
 
-/* C nursery fast path for Array(n) / new Array(n) when 0 <= n <= 64. */
+/* C nursery fast path for Array() / new Array() and Array(n) / new Array(n) when 0 <= n <= 64. */
 static inline int inline_try_array_ctor_fast(
     VmState *vm,
     uint8_t *cage,
@@ -963,7 +963,23 @@ static inline int inline_try_array_ctor_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    if (vm->gc_stress || argc != 1u || args[0] >= FIRST_TAG_BITS) return 0;
+    if (vm->gc_stress || argc > 1u) return 0;
+    if (argc == 0u) {
+        uint32_t cap = 4u, da_sz = 48u, total_sz = 72u;
+        if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+        uint32_t da_off = vm->nursery_ptr, arr_off = da_off + da_sz;
+        vm->nursery_ptr = arr_off + 24u;
+        uint8_t *da = cage + da_off, *ar = cage + arr_off;
+        uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)cap << 32), dw1 = 0ull;
+        memcpy(da, &dw0, 8); memcpy(da + 8, &dw1, 8);
+        uint64_t aw0 = (uint64_t)CELL_ARRAY;
+        uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)da_off << 32);
+        uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
+        memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
+        *out_res = PTAG_OBJECT | (uint64_t)arr_off;
+        return 1;
+    }
+    if (args[0] >= FIRST_TAG_BITS) return 0;
     double d = u64_to_f64(args[0]);
     if (!(d >= 0.0 && d <= 64.0)) return 0;
     uint32_t n = (uint32_t)d;

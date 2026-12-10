@@ -637,7 +637,8 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     return 1;
 }
 
-static __attribute__((noinline)) int ibex_try_fn_call_fast(
+/* Exposed for `ibex_aot_call_native_or_hof` so AOT shares `call`/`apply`/`Reflect.apply` forwarding. */
+__attribute__((noinline)) int ibex_try_fn_call_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -753,7 +754,8 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 0;
 }
 
-static __attribute__((noinline)) int ibex_try_bound_fn_fast(
+/* Exposed for `ibex_aot_call_native_or_hof` so AOT shares bound-function forwarding. */
+__attribute__((noinline)) int ibex_try_bound_fn_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,

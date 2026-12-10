@@ -475,12 +475,15 @@ pub(crate) fn emit_get_global_by_id(
         let mask = 1u32 << slot;
         let _ = writeln!(out, "    if (__builtin_expect((_glicm_ok_{lid} & {mask}u) != 0u, 1)) {{ r{dst} = _glicm_v_{lid}_{slot}; }} else {{");
     }
+    let prefix = ctx.prefix;
     let _ = writeln!(out, "    {{ int _hit = 0; uint32_t _go = vm->global_obj; uint8_t *_g = cage + _go;");
     let _ = writeln!(out, "      uint64_t _ghdr; memcpy(&_ghdr, _g, 8); uint32_t _sh = (uint32_t)(_ghdr >> 32), _gic = ((uint32_t)_ghdr) >> 16; Pic4 *_pic = &ics[{ic}u];");
     let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _sh, 1)) {{");
     let _ = writeln!(out, "          uint32_t _kd = _pic->entries[0].kind_epoch & 0xffu, _sl = _pic->entries[0].slot;");
     let _ = writeln!(out, "          if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _gic, 1)) {{ uint32_t _sv; memcpy(&_sv, _g + 16 + (size_t)_sl * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "          else if (_kd == PIC_OWN_OVERFLOW) {{ uint32_t _ov; memcpy(&_ov, _g + 8, 4); if (_ov != 0u) {{ uint32_t _ovl; memcpy(&_ovl, cage + _ov + 8, 4); if (_sl < _ovl) {{ uint32_t _sv; memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1; }} }} }}");
+    let _ = writeln!(out, "      }} else if (__builtin_expect(_pic->entries[3].shape_id != 0u, 0)) {{");
+    let _ = writeln!(out, "          uint64_t _mv; if ({prefix}_try_mega_get(vm, cage, _g, _sh, _gic, {atom}u, &_mv) == 1) {{ r{dst} = _mv; _hit = 1; }}");
     let _ = writeln!(out, "      }}");
     if let Some((lid, slot)) = ctx.glicm_plan.sites[inst_idx] {
         let mask = 1u32 << slot;
@@ -527,6 +530,8 @@ pub(crate) fn emit_put_global_by_id(
     let _ = writeln!(out, "          }} else if (_kd == PIC_OWN_OVERFLOW) {{");
     let _ = writeln!(out, "              uint32_t _ov; memcpy(&_ov, _g + 8, 4); if (_ov != 0u) {{ uint32_t _ovl; memcpy(&_ovl, cage + _ov + 8, 4); if (_sl < _ovl && __builtin_expect(try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{ memcpy(cage + _ov + 16 + (size_t)_sl * 4u, &_sv, 4); check_write_barrier(vm, cage, _ov, _sv); _hit = 1; }} }}");
     let _ = writeln!(out, "          }}");
+    let _ = writeln!(out, "      }} else if (__builtin_expect(_pic->entries[3].shape_id != 0u && ((uint32_t)_ghdr & FLAG_FROZEN) == 0u, 0)) {{");
+    let _ = writeln!(out, "          if (inline_mega_put_key(vm, cage, _go, _g, (uint32_t)_ghdr, _sh, (vm->cur_module_id << 16) | {atom}u, r{val})) _hit = 1;");
     let _ = writeln!(out, "      }}");
     let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{ ");
     ctx.spill(out, live_after, pc);
