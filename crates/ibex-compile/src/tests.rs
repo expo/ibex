@@ -543,3 +543,46 @@ fn every_canonical_benchmark_verifies() {
     assert_eq!(count, 21, "canonical benchmark coverage changed");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn strip_debug_info_omits_debug_tables_and_preserves_execution() {
+    let src = r#"
+export function sum(n) {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += i * 2;
+  }
+  return acc;
+}
+"#;
+    let with_debug = crate::compile_source(
+        src,
+        &crate::CompileOptions {
+            filename: "shim_test.js".into(),
+            return_module_namespace: true,
+            strip_debug_info: false,
+            ..crate::CompileOptions::default()
+        },
+    )
+    .expect("compile with debug");
+    let stripped = crate::compile_source(
+        src,
+        &crate::CompileOptions {
+            filename: "shim_test.js".into(),
+            return_module_namespace: true,
+            strip_debug_info: true,
+            ..crate::CompileOptions::default()
+        },
+    )
+    .expect("compile stripped");
+    let view_dbg = ibex_bc::verify_module_header(&with_debug).unwrap();
+    let view_str = ibex_bc::verify_module_header(&stripped).unwrap();
+    assert_ne!(view_dbg.header.flags & ibex_bc::IBC_FLAG_HAS_DEBUG, 0);
+    assert_eq!(view_str.header.flags & ibex_bc::IBC_FLAG_HAS_DEBUG, 0);
+    assert!(
+        stripped.len() < with_debug.len(),
+        "expected stripped .ibc ({}) < debug .ibc ({})",
+        stripped.len(),
+        with_debug.len()
+    );
+}

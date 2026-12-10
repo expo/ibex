@@ -2,48 +2,64 @@
 //!
 //! Compiles only the tiers enabled by Cargo features into `OUT_DIR` at `cargo build` time so
 //! runtime binaries link zero Oxc / `ibex-compile` code and pay 0 bytes for disabled tiers.
+//! Strips internal shim debug line tables, and when the `compressed-shims` feature is enabled
+//! raw-DEFLATE-compresses each `.ibc` blob (`*.ibc.deflate`).
 
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 use ibex_compile::{CompileOptions, compile_source};
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-fn compile_tier(out_dir: &Path, src_rel: &str, out_name: &str) {
+fn compile_tier(out_dir: &Path, src_rel: &str, out_name: &str, compress: bool) {
     println!("cargo:rerun-if-changed={src_rel}");
     let src = fs::read_to_string(src_rel)
         .unwrap_or_else(|e| panic!("failed to read {src_rel}: {e}"));
     let opts = CompileOptions {
         filename: src_rel.to_owned(),
         return_module_namespace: true,
+        strip_debug_info: true,
         ..CompileOptions::default()
     };
     let ibc = compile_source(&src, &opts)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {src_rel}: {e}"));
-    fs::write(out_dir.join(out_name), ibc)
+    let payload = if compress {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&ibc)
+            .unwrap_or_else(|e| panic!("failed to deflate {out_name}: {e}"));
+        enc.finish()
+            .unwrap_or_else(|e| panic!("failed to finish deflate {out_name}: {e}"))
+    } else {
+        ibc
+    };
+    fs::write(out_dir.join(out_name), payload)
         .unwrap_or_else(|e| panic!("failed to write {out_name}: {e}"));
 }
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
+    let compress = env::var_os("CARGO_FEATURE_COMPRESSED_SHIMS").is_some();
 
-    compile_tier(&out_dir, "js/web_core_classes.js", "web_core_classes.ibc");
+    compile_tier(&out_dir, "js/web_core_classes.js", "web_core_classes.ibc", compress);
 
     if env::var_os("CARGO_FEATURE_WEB_FETCH").is_some() {
-        compile_tier(&out_dir, "js/web_fetch_data.js", "web_fetch_data.ibc");
-        compile_tier(&out_dir, "js/web_streams.js", "web_streams.ibc");
-        compile_tier(&out_dir, "js/web_fetch_http.js", "web_fetch_http.ibc");
+        compile_tier(&out_dir, "js/web_fetch_data.js", "web_fetch_data.ibc", compress);
+        compile_tier(&out_dir, "js/web_streams.js", "web_streams.ibc", compress);
+        compile_tier(&out_dir, "js/web_fetch_http.js", "web_fetch_http.ibc", compress);
     }
 
     if env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
-        compile_tier(&out_dir, "js/websocket.js", "websocket.ibc");
+        compile_tier(&out_dir, "js/websocket.js", "websocket.ibc", compress);
     }
 
     if env::var_os("CARGO_FEATURE_COMPRESSION").is_some() {
-        compile_tier(&out_dir, "js/web_compression.js", "web_compression.ibc");
+        compile_tier(&out_dir, "js/web_compression.js", "web_compression.ibc", compress);
     }
 
     if env::var_os("CARGO_FEATURE_SUBTLE_CRYPTO").is_some() {
-        compile_tier(&out_dir, "js/web_crypto.js", "web_crypto.ibc");
+        compile_tier(&out_dir, "js/web_crypto.js", "web_crypto.ibc", compress);
     }
 }
