@@ -331,7 +331,8 @@ pub(crate) fn refresh_ta_subarray_clean_epoch(vm: &mut Vm) {
     }
 }
 
-/// Record a validated `Object.assign(dst, src)` shape transition in `vm.assign_cache` (`LLP 0007.016` §2.3).
+/// Record a validated `Object.assign(dst, src)` / `CopyDataProperties` shape transition in
+/// the 2-way 128-entry `vm.assign_cache` (`LLP 0007.016` §2.3, up to 32 properties).
 ///
 /// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — populate assign_cache
 #[inline]
@@ -341,33 +342,50 @@ pub(crate) fn record_object_assign_cache(
     src_shape: u32,
     out_shape: u32,
     count: u32,
-    dst_slots: [u8; 8],
+    dst_slots: [u8; crate::abi::ASSIGN_CACHE_MAX_PROPS],
 ) {
-    if count == 0 || count > 8 {
+    if count == 0 || (count as usize) > crate::abi::ASSIGN_CACHE_MAX_PROPS {
         return;
     }
-    let idx = ((dst_shape.wrapping_mul(2654435761) ^ src_shape.wrapping_mul(40503)) & 63) as usize;
-    vm.caches_dirty |= 256;
-    vm.caches.assign_cache[idx] = crate::abi::ObjectAssignEntry {
+    let is_identity = (0..count as usize).all(|i| dst_slots[i] == i as u8);
+    let flags = if is_identity {
+        crate::abi::ASSIGN_FLAG_IDENTITY
+    } else {
+        0
+    };
+    let entry = crate::abi::ObjectAssignEntry {
         dst_shape,
         src_shape,
         out_shape,
-        epoch_count: ((vm.shapes.proto_epoch & 0x00ff_ffff) << 8) | (count & 0xff),
+        epoch_count: ((vm.shapes.proto_epoch & 0x00ff_ffff) << 8) | flags | (count & 0x7f),
         dst_slots,
     };
+    let base = (((dst_shape.wrapping_mul(2654435761) ^ src_shape.wrapping_mul(40503)) & 63) * 2)
+        as usize;
+    vm.caches_dirty |= 256;
+    let w0 = vm.caches.assign_cache[base];
+    if w0.dst_shape != dst_shape || w0.src_shape != src_shape {
+        vm.caches.assign_cache[base + 1] = w0;
+    }
+    vm.caches.assign_cache[base] = entry;
 }
 
-/// Pre-check whether `Object.assign(dst, src)` is eligible to populate `vm.assign_cache` after its loop.
+/// Pre-check whether `Object.assign(dst, src)` / `CopyDataProperties` is eligible to populate
+/// `vm.assign_cache` after its loop.
 #[inline]
 pub(crate) fn assign_cache_precheck(
     vm: &mut Vm,
     tgt_val: Value,
     src_ptr: HeapPtr32,
     src_sh: u32,
-    clone_eligible: bool,
+    src_eligible: bool,
 ) -> Option<(u32, u32, usize)> {
     let prop_count = vm.shapes.get(src_sh).prop_count as usize;
-    if !clone_eligible || prop_count == 0 || prop_count > 8 || !tgt_val.is_object() {
+    if !src_eligible
+        || prop_count == 0
+        || prop_count > crate::abi::ASSIGN_CACHE_MAX_PROPS
+        || !tgt_val.is_object()
+    {
         return None;
     }
     let tgt_ptr = tgt_val.as_ptr().unwrap();
@@ -377,6 +395,8 @@ pub(crate) fn assign_cache_precheck(
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
+        || vm.shapes.is_frozen(tgt_hdr.extra)
+        || vm.shapes.is_non_extensible(tgt_hdr.extra)
         || crate::es2024_ops::boxed_string_indices(vm, tgt_val).is_some()
     {
         return None;
@@ -391,7 +411,8 @@ pub(crate) fn assign_cache_precheck(
     }
 }
 
-/// Post-loop recording of a non-empty `Object.assign(dst, src)` transition into `vm.assign_cache`.
+/// Post-loop recording of a non-empty `Object.assign(dst, src)` / `CopyDataProperties` transition
+/// into `vm.assign_cache`.
 #[inline]
 pub(crate) fn assign_cache_postrecord(
     vm: &mut Vm,
@@ -411,7 +432,7 @@ pub(crate) fn assign_cache_postrecord(
     if vm.shapes.is_dict(out_sh) || vm.shapes.has_accessor(out_sh) {
         return;
     }
-    let mut dst_slots = [0u8; 8];
+    let mut dst_slots = [0u8; crate::abi::ASSIGN_CACHE_MAX_PROPS];
     let mut mapped = 0usize;
     for k in 0..(n_str + n_sym) {
         let (atom, slot) = {

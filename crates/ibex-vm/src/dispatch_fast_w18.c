@@ -932,9 +932,18 @@ int ibex_try_object_rest_fast(
     if (n_excl == 3u && ((args[3] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[3] != re->excl[2])) return 0;
     uint32_t out_icap = re->out_icap;
     uint32_t copy_cnt = re->copy_cnt;
+    if (__builtin_expect(copy_cnt > 16u || copy_cnt > out_icap, 0)) return 0;
     uint32_t src_icap = (uint32_t)shdr >> 16;
+    uint32_t sov_off; memcpy(&sov_off, src + 8, 4);
+    uint32_t sov_len = 0u;
+    const uint32_t *sov_s = NULL;
+    if (sov_off != 0u) {
+        memcpy(&sov_len, cage + sov_off + 8, 4);
+        sov_s = (const uint32_t *)(cage + sov_off + 16);
+    }
+    uint32_t src_total = src_icap + sov_len;
     for (uint32_t i = 0u; i < copy_cnt; i++) {
-        if (__builtin_expect((uint32_t)re->src_slots[i] >= src_icap, 0)) return 0;
+        if (__builtin_expect((uint32_t)re->src_slots[i] >= src_total, 0)) return 0;
     }
     uint32_t sz = (16u + out_icap * 4u + 7u) & ~7u;
     if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz, 0)) return 0;
@@ -948,10 +957,11 @@ int ibex_try_object_rest_fast(
     const uint32_t *ssl = (const uint32_t *)(src + 16);
     uint32_t *dsl = (uint32_t *)(dst + 16);
     for (uint32_t i = 0u; i < copy_cnt; i++) {
-        dsl[i] = ssl[re->src_slots[i]];
+        uint32_t sslot = re->src_slots[i];
+        dsl[i] = (sslot < src_icap) ? ssl[sslot] : sov_s[sslot - src_icap];
     }
     for (uint32_t i = copy_cnt; i < out_icap; i++) {
-        dsl[i] = SV_UNDEFINED;
+        dsl[i] = SV_EMPTY;
     }
     *out_res = PTAG_OBJECT | (uint64_t)off;
     return 1;

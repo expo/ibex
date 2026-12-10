@@ -2,6 +2,164 @@
 
 use super::*;
 
+/// Shared empty-target shape-cloning slot copy for `Object.assign` and `CopyDataProperties`.
+/// When `require_proto_clean` is true (`Object.assign`), bails unless `Object.prototype` is clean;
+/// shared `assign_cache` is only populated when `Object.prototype` is clean and `prop_count <= 32`.
+pub(crate) fn try_clone_empty_target_for_copy(
+    vm: &mut Vm,
+    tgt_root: usize,
+    src_root: usize,
+    src_sh: u32,
+    all_default: bool,
+    require_proto_clean: bool,
+) -> Result<bool, Value> {
+    let target_sh = if all_default {
+        src_sh
+    } else if let Some(orig) = vm.shapes.unfrozen_origin(src_sh) {
+        ensure_enum_cache_charged(vm, orig)?;
+        if vm.shapes.get(orig).enum_cache.as_ref().unwrap().all_default_assignable {
+            orig
+        } else {
+            return Ok(false);
+        }
+    } else {
+        return Ok(false);
+    };
+    let tgt_val = vm.root_at(tgt_root);
+    if !tgt_val.is_object() {
+        return Ok(false);
+    }
+    let tgt_ptr = tgt_val.as_ptr().unwrap();
+    let tgt_hdr = unsafe { *(vm.heap.ptr_to_raw(tgt_ptr) as *const CellHeader) };
+    if tgt_hdr.kind() != Some(CellKind::Object)
+        || tgt_hdr.is_frozen_cell()
+        || tgt_hdr.extra != vm.state.empty_shape_id
+    {
+        return Ok(false);
+    }
+    let (tgt_proto, tgt_ov_null) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
+        (c.proto, c.overflow.is_null())
+    };
+    if !tgt_ov_null || tgt_proto != vm.roots.intrinsics.object_proto {
+        return Ok(false);
+    }
+    let proto_clean = is_obj_proto_assign_clean(vm);
+    if require_proto_clean && !proto_clean {
+        return Ok(false);
+    }
+    let prop_count = vm.shapes.get(src_sh).prop_count as usize;
+    if prop_count == 0 {
+        return Ok(true);
+    }
+    let tgt_icap = tgt_hdr.aux() as usize;
+    let mut ov_ptr = HeapPtr32::NULL;
+    if prop_count > tgt_icap {
+        let need_ov = (prop_count - tgt_icap).next_power_of_two().max(4) as u32;
+        let sz = sv_array_size(need_ov);
+        let ov = if vm.can_nursery_bump()
+            && need_ov <= 64
+            && vm
+                .state
+                .nursery_ptr
+                .checked_add(sz as u32)
+                .is_some_and(|n| n <= vm.state.nursery_end)
+        {
+            let off = vm.state.nursery_ptr;
+            vm.state.nursery_ptr = off + sz as u32;
+            vm.heap.nursery_ptr = off + sz as u32;
+            HeapPtr32::new(off)
+        } else {
+            vm.alloc_gc(sz)
+                .map_err(|_| vm.make_range_error("Out of memory"))?
+        };
+        unsafe {
+            // @ref LLP 0007.027#3-settled-design — init fresh cell header via cage_base before ptr_to_raw
+            let raw = vm.heap.cage_base().add(ov.raw() as usize);
+            let c = raw as *mut SmallValueArrayCell;
+            (*c).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, need_ov);
+            (*c).len = (prop_count - tgt_icap) as u32;
+            (*c).pad = 0;
+            let elems = core::slice::from_raw_parts_mut(
+                raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                need_ov as usize,
+            );
+            elems.fill(SmallValue::EMPTY);
+        }
+        ov_ptr = ov;
+    }
+    let tgt_live = vm.root_at(tgt_root).as_ptr().unwrap();
+    let src_live = vm.root_at(src_root).as_ptr().unwrap();
+    let src_icap =
+        unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const CellHeader)).aux() as usize };
+    unsafe {
+        let cage = vm.heap.cage_base();
+        let t_raw = cage.add(tgt_live.raw() as usize);
+        let t_cell = t_raw as *mut ObjectCell;
+        if !ov_ptr.is_null() {
+            (*t_cell).overflow = ov_ptr;
+        }
+        let t_inline = t_raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue;
+        let t_ov = if !ov_ptr.is_null() {
+            cage.add(ov_ptr.raw() as usize)
+                .add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue
+        } else {
+            core::ptr::null_mut()
+        };
+        let n_in = prop_count.min(src_icap).min(tgt_icap);
+        if n_in > 0 {
+            let s_inline =
+                cage.add(src_live.raw() as usize).add(core::mem::size_of::<ObjectCell>())
+                    as *const SmallValue;
+            core::ptr::copy_nonoverlapping(s_inline, t_inline, n_in);
+        }
+        for i in n_in..prop_count {
+            let sv = read_own_slot_sv(cage, src_live, src_icap as u32, i as u32);
+            if i < tgt_icap {
+                *t_inline.add(i) = sv;
+            } else {
+                *t_ov.add(i - tgt_icap) = sv;
+            }
+        }
+        (*t_cell).header.extra = target_sh;
+    }
+    if !ov_ptr.is_null() {
+        vm.heap.write_barrier_ptr(tgt_live, ov_ptr);
+    }
+    if !vm.heap.is_nursery(tgt_live) {
+        let inline_n = prop_count.min(tgt_icap);
+        for i in 0..inline_n {
+            let sv = unsafe {
+                read_own_slot_sv(vm.heap.cage_base(), tgt_live, tgt_icap as u32, i as u32)
+            };
+            vm.heap.write_barrier_sv(tgt_live, sv);
+        }
+    }
+    if !ov_ptr.is_null() && !vm.heap.is_nursery(ov_ptr) {
+        for i in tgt_icap..prop_count {
+            let sv = unsafe {
+                read_own_slot_sv(vm.heap.cage_base(), tgt_live, tgt_icap as u32, i as u32)
+            };
+            vm.heap.write_barrier_sv(ov_ptr, sv);
+        }
+    }
+    if proto_clean && prop_count <= crate::abi::ASSIGN_CACHE_MAX_PROPS {
+        let mut slots = [0u8; crate::abi::ASSIGN_CACHE_MAX_PROPS];
+        for (i, s) in slots.iter_mut().enumerate().take(prop_count) {
+            *s = i as u8;
+        }
+        crate::pic_cache::record_object_assign_cache(
+            vm,
+            vm.state.empty_shape_id,
+            src_sh,
+            target_sh,
+            prop_count as u32,
+            slots,
+        );
+    }
+    Ok(true)
+}
+
 /// Fast `Object.assign(target, src)` when `src` is a plain non-dictionary `ObjectCell`:
 /// 1) Empty `target` + default-assignable `src` -> clones `src`'s shape & copies `SmallValue` slots directly.
 /// 2) Non-empty `target` -> iterates `ShapeEnumCache` without allocating key `Vec`s.
@@ -153,10 +311,11 @@ pub(crate) fn fast_object_assign_object(
         return Ok(true);
     }
     ensure_enum_cache_charged(vm, src_sh)?;
-    let (all_default, n_str, n_sym) = {
+    let (all_default, all_enum_data_no_proto, n_str, n_sym) = {
         let cache = vm.shapes.get(src_sh).enum_cache.as_ref().unwrap();
         (
             cache.all_default_assignable,
+            cache.all_enum_data_no_proto,
             cache.str_keys.len(),
             cache.sym_keys.len(),
         )
@@ -165,131 +324,16 @@ pub(crate) fn fast_object_assign_object(
     if total_keys > 32 && vm.charge_runtime_fuel((total_keys / 32) as u64).is_err() {
         return Err(Value::UNDEFINED);
     }
-    let clone_sh = if all_default {
-        Some(src_sh)
-    } else if let Some(orig) = vm.shapes.unfrozen_origin(src_sh) {
-        ensure_enum_cache_charged(vm, orig)?;
-        if vm.shapes.get(orig).enum_cache.as_ref().unwrap().all_default_assignable {
-            Some(orig)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let tgt_val = vm.root_at(tgt_root);
-    if let Some(target_sh) = clone_sh && tgt_val.is_object() {
-        let tgt_ptr = tgt_val.as_ptr().unwrap();
-        let tgt_hdr = unsafe { *(vm.heap.ptr_to_raw(tgt_ptr) as *const CellHeader) };
-        if tgt_hdr.kind() == Some(CellKind::Object)
-            && !tgt_hdr.is_frozen_cell()
-            && tgt_hdr.extra == vm.state.empty_shape_id
-        {
-            let (tgt_proto, tgt_ov_null) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
-                (c.proto, c.overflow.is_null())
-            };
-            if tgt_ov_null
-                && (tgt_proto == vm.roots.intrinsics.object_proto || tgt_proto.is_null())
-                && is_obj_proto_assign_clean(vm)
-            {
-                let prop_count = vm.shapes.get(src_sh).prop_count as usize;
-                if prop_count == 0 {
-                    return Ok(true);
-                }
-                let tgt_icap = tgt_hdr.aux() as usize;
-                let mut ov_ptr = HeapPtr32::NULL;
-                if prop_count > tgt_icap {
-                    let need_ov = (prop_count - tgt_icap).next_power_of_two().max(4) as u32;
-                    let sz = sv_array_size(need_ov);
-                    let ov = if vm.can_nursery_bump()
-                        && need_ov <= 64
-                        && vm.state.nursery_ptr.checked_add(sz as u32).is_some_and(|n| n <= vm.state.nursery_end)
-                    {
-                        let off = vm.state.nursery_ptr;
-                        vm.state.nursery_ptr = off + sz as u32;
-                        vm.heap.nursery_ptr = off + sz as u32;
-                        HeapPtr32::new(off)
-                    } else {
-                        vm.alloc_gc(sz)
-                            .map_err(|_| vm.make_range_error("Out of memory"))?
-                    };
-                    unsafe {
-                        // @ref LLP 0007.027#3-settled-design — init fresh cell header via cage_base before ptr_to_raw
-                        let raw = vm.heap.cage_base().add(ov.raw() as usize);
-                        let c = raw as *mut SmallValueArrayCell;
-                        (*c).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, need_ov);
-                        (*c).len = (prop_count - tgt_icap) as u32;
-                        (*c).pad = 0;
-                        let elems = core::slice::from_raw_parts_mut(
-                            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
-                            need_ov as usize,
-                        );
-                        elems.fill(SmallValue::EMPTY);
-                    }
-                    ov_ptr = ov;
-                }
-                let tgt_live = vm.root_at(tgt_root).as_ptr().unwrap();
-                let src_live = vm.root_at(src_root).as_ptr().unwrap();
-                let src_icap =
-                    unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const CellHeader)).aux() as usize };
-                unsafe {
-                    let cage = vm.heap.cage_base();
-                    let t_raw = cage.add(tgt_live.raw() as usize);
-                    let t_cell = t_raw as *mut ObjectCell;
-                    if !ov_ptr.is_null() {
-                        (*t_cell).overflow = ov_ptr;
-                    }
-                    let t_inline =
-                        t_raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue;
-                    let t_ov = if !ov_ptr.is_null() {
-                        cage.add(ov_ptr.raw() as usize)
-                            .add(core::mem::size_of::<SmallValueArrayCell>())
-                            as *mut SmallValue
-                    } else {
-                        core::ptr::null_mut()
-                    };
-                    for i in 0..prop_count {
-                        let sv = read_own_slot_sv(cage, src_live, src_icap as u32, i as u32);
-                        if i < tgt_icap {
-                            *t_inline.add(i) = sv;
-                        } else {
-                            *t_ov.add(i - tgt_icap) = sv;
-                        }
-                    }
-                    (*t_cell).header.extra = target_sh;
-                }
-                if !ov_ptr.is_null() {
-                    vm.heap.write_barrier_ptr(tgt_live, ov_ptr);
-                }
-                if !vm.heap.is_nursery(tgt_live) {
-                    let inline_n = prop_count.min(tgt_icap);
-                    for i in 0..inline_n {
-                        let sv = unsafe {
-                            read_own_slot_sv(vm.heap.cage_base(), tgt_live, tgt_icap as u32, i as u32)
-                        };
-                        vm.heap.write_barrier_sv(tgt_live, sv);
-                    }
-                }
-                if !ov_ptr.is_null() && !vm.heap.is_nursery(ov_ptr) {
-                    for i in tgt_icap..prop_count {
-                        let sv = unsafe {
-                            read_own_slot_sv(vm.heap.cage_base(), tgt_live, tgt_icap as u32, i as u32)
-                        };
-                        vm.heap.write_barrier_sv(ov_ptr, sv);
-                    }
-                }
-                if prop_count <= 8 {
-                    crate::pic_cache::record_object_assign_cache(
-                        vm, vm.state.empty_shape_id, src_sh, target_sh, prop_count as u32, [0, 1, 2, 3, 4, 5, 6, 7],
-                    );
-                }
-                return Ok(true);
-            }
-        }
+    if try_clone_empty_target_for_copy(vm, tgt_root, src_root, src_sh, all_default, true)? {
+        return Ok(true);
     }
+    let tgt_val = vm.root_at(tgt_root);
     let assign_pre = crate::pic_cache::assign_cache_precheck(
-        vm, tgt_val, vm.root_at(src_root).as_ptr().unwrap(), src_sh, clone_sh.is_some(),
+        vm,
+        tgt_val,
+        vm.root_at(src_root).as_ptr().unwrap(),
+        src_sh,
+        all_enum_data_no_proto,
     );
     let src_has_acc = vm.shapes.has_accessor(src_sh);
     for k in 0..(n_str + n_sym) {
