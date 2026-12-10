@@ -749,21 +749,21 @@ uint64_t ibex_aot_call_native_or_hof(
         if (((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
             if (__builtin_expect(vm->fuel_remaining_u64 == UINT64_MAX && (
-                ((nbid == 131u || nbid == 132u) && (this_val & PTAG_MASK) == PTAG_OBJECT)
-                || (nbid == 254u && argc == 3u
+                ((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (this_val & PTAG_MASK) == PTAG_OBJECT)
+                || (nbid == BID_REFLECT_APPLY && argc == 3u
                     && (args[0] & PTAG_MASK) == PTAG_OBJECT && (args[2] & PTAG_MASK) == PTAG_OBJECT)
-                || nbid == 160u), 1)) {
+                || nbid == BID_BOUND_CALLBACK), 1)) {
                 CallFrame *caller_fp = vm->fp;
                 const uint8_t *ret_ip = vm->cur_ip;
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
                 int fk;
-                if (nbid == 160u) {
+                if (nbid == BID_BOUND_CALLBACK) {
                     fk = ibex_try_bound_fn_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, nf, args, argc, &fnxt, &fcode, &fres);
                 } else {
-                    uint64_t ftgt = (nbid == 254u) ? args[0] : this_val;
-                    const uint64_t *fargs = (nbid == 254u) ? (args + 1) : args;
-                    uint32_t fargc = (nbid == 254u) ? 2u : argc;
-                    fk = ibex_try_fn_call_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, ftgt, fargs, fargc, nbid != 131u, &fnxt, &fcode, &fres);
+                    uint64_t ftgt = (nbid == BID_REFLECT_APPLY) ? args[0] : this_val;
+                    const uint64_t *fargs = (nbid == BID_REFLECT_APPLY) ? (args + 1) : args;
+                    uint32_t fargc = (nbid == BID_REFLECT_APPLY) ? 2u : argc;
+                    fk = ibex_try_fn_call_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
                 }
                 if (fk == 2) return fres;
                 if (fk == 1) {
@@ -798,10 +798,10 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= 39u && nbid <= 45u) || (nbid == 50u && argc <= 1u)) {
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
-                int k = (nbid == 50u)
+                int k = (nbid == BID_ARRAY_SORT)
                     ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
                     : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res);
                 vm->fuel_budget_left = budget;

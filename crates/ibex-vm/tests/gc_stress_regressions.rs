@@ -357,3 +357,81 @@ fn shape_table_oom_preserves_dispatch_oom_and_is_not_catchable_or_formatted_via_
         );
     }
 }
+
+/// Regression for LLP 0028.002 §2.2: sparse array with huge `.length` passed into
+/// `collect_iterable` (`Object.groupBy`, `Map.groupBy`, `new AggregateError`, `[...a]`) must
+/// fail cleanly with `OutOfMemory` instead of requesting ~32 GiB and aborting!
+#[test]
+fn llp0028_002_sparse_array_huge_length_set_fails_cleanly_without_abort() {
+    for src in [
+        "const a = []; a.length = 0x7fffffff; [...a];",
+        "const a = []; a.length = 0x7fffffff; Object.groupBy(a, () => 'k');",
+        "const a = []; a.length = 0x7fffffff; Map.groupBy(a, () => 'k');",
+        "const a = []; a.length = 0x7fffffff; new AggregateError(a, 'm');",
+    ] {
+        let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default()).expect("compile");
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            max_heap_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        })
+        .expect("Vm::new");
+        let res = vm.run_module(ibc);
+        assert!(
+            matches!(
+                res,
+                Err(ibex_vm::VmError::OutOfMemory) | Err(ibex_vm::VmError::Thrown(_))
+            ),
+            "expected clean OutOfMemory or JS exception for sparse huge-length iterable ({src}), got {res:?}"
+        );
+    }
+}
+
+/// Regression for LLP 0028.002 §2.1 & §2.3: repeated caught throwing descriptor getters,
+/// `RegExp` coercion throws, and `call_value_stepped` native calls leave exact `handles.len() == 0`.
+#[test]
+fn llp0028_002_root_stack_balanced_across_throwing_descriptors_and_stepped_calls() {
+    let src = r#"
+        let caught = 0;
+        for (let i = 0; i < 64; i++) {
+            try {
+                Object.defineProperty({}, "x", {
+                    value: { a: i },
+                    get writable() { throw new TypeError("boom"); },
+                });
+            } catch (e) {
+                caught++;
+            }
+            try {
+                Object.defineProperty({}, "y", {
+                    get() { return 1; },
+                    get set() { throw new TypeError("boom2"); },
+                });
+            } catch (e) {
+                caught++;
+            }
+        }
+        globalThis.__caught = caught;
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default()).expect("compile");
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).expect("Vm::new");
+    let _ = vm.run_module(ibc).expect("run_module");
+    assert_eq!(vm.get_global("__caught").as_f64(), Some(128.0));
+    assert_eq!(
+        vm.roots.handles.len(),
+        0,
+        "root stack must remain empty after caught throwing descriptor getters"
+    );
+
+    // Also verify `call_value_stepped` on a NativeFn (>8 args) keeps roots balanced!
+    let math_obj = ibex_value::Value::from_object(vm.roots.intrinsics.math_obj);
+    let a_max = vm.roots.atoms.intern("max");
+    let math_max = ibex_vm::object::get_prop_by_atom(&mut vm, math_obj, a_max);
+    let args: Vec<ibex_value::Value> = (0..12)
+        .map(|i| ibex_value::Value::from_f64(i as f64))
+        .collect();
+    let out = vm
+        .call_value_stepped(math_max, ibex_value::Value::UNDEFINED, &args)
+        .expect("call_value_stepped");
+    assert!(matches!(out, ibex_vm::RunOutcome::Completed(v) if v.as_f64() == Some(11.0)));
+    assert_eq!(vm.roots.handles.len(), 0);
+}

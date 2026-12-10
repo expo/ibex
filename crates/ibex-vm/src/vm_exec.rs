@@ -43,15 +43,31 @@ impl Vm {
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let n = args.len();
         let mut stack_args = [Value::UNDEFINED; 8];
-        let heap_args: Vec<Value>;
+        let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
         let live_args: &[Value] = if n <= 8 {
             for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
                 *slot = self.root_at(arg_base + i);
             }
             &stack_args[..n]
         } else {
-            heap_args = (0..n).map(|i| self.root_at(arg_base + i)).collect();
-            &heap_args
+            let Ok(mut sc) = crate::root::VmScratch::<Value>::try_with_capacity(&mut self.heap, n) else {
+                self.heap.latch_oom();
+                self.pop_roots(saved);
+                self.state.status = DISPATCH_OOM;
+                return Err(self.make_range_error("Out of memory"));
+            };
+            for i in 0..n {
+                let v = self.root_at(arg_base + i);
+                if sc.try_push(&mut self.heap, v).is_err() {
+                    sc.release(&mut self.heap);
+                    self.heap.latch_oom();
+                    self.pop_roots(saved);
+                    self.state.status = DISPATCH_OOM;
+                    return Err(self.make_range_error("Out of memory"));
+                }
+            }
+            heap_args = Some(sc);
+            heap_args.as_ref().unwrap().as_slice()
         };
         let res = match hdr.kind() {
             Some(CellKind::Closure) => {
@@ -63,12 +79,18 @@ impl Vm {
                     .and_then(|m| m.func_metas.get(fn_id as usize))
                     .map_or(0, |fm| fm.flags);
                 if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+                    if let Some(sc) = heap_args {
+                        sc.release(&mut self.heap);
+                    }
                     self.pop_roots(saved);
                     return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
                 }
                 let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
                     Ok(p) => p,
                     Err(e) => {
+                        if let Some(sc) = heap_args {
+                            sc.release(&mut self.heap);
+                        }
                         self.pop_roots(saved);
                         return Err(self.make_type_error(&e.to_string()));
                     }
@@ -117,6 +139,9 @@ impl Vm {
             Some(CellKind::Object) if !allow_class_ctor && ptr == self.roots.intrinsics.function_proto => Ok(Value::UNDEFINED),
             _ => Err(self.make_type_error("value is not a function")),
         };
+        if let Some(sc) = heap_args {
+            sc.release(&mut self.heap);
+        }
         self.pop_roots(saved);
         res
     }
@@ -158,6 +183,7 @@ impl Vm {
         if self.memory_exhausted() {
             return Err(VmError::OutOfMemory);
         }
+        let root_depth_before = self.roots.handles.len();
         let (num_regs, ics_ptr, aot_fn) = {
             let m = self
                 .modules
@@ -335,6 +361,13 @@ impl Vm {
                 self.last_pause_reason = Some(crate::interrupt::PauseReason::OutOfFuel);
             }
             self.pause_pending = false;
+            if (cfg!(debug_assertions) || self.heap.gc_stress) && !self.memory_exhausted() {
+                assert_eq!(
+                    self.roots.handles.len(),
+                    root_depth_before,
+                    "enter_closure_inner(OutOfFuel) leaked GC roots"
+                );
+            }
             return Ok(RunOutcome::OutOfFuel);
         }
 
@@ -369,6 +402,17 @@ impl Vm {
                     self.install_unwind_sentinel_slice();
                 }
             }
+        }
+
+        if (cfg!(debug_assertions) || self.heap.gc_stress)
+            && !self.memory_exhausted()
+            && status != DISPATCH_OOM
+        {
+            assert_eq!(
+                self.roots.handles.len(),
+                root_depth_before,
+                "enter_closure_inner(status={status}) leaked GC roots"
+            );
         }
 
         match status {

@@ -26,14 +26,67 @@ pub use crate::aot_rt::{
     ibex_aot_dispatch_interpreted, ibex_slow_find_handler_in_frame, ibex_slow_stack_overflow,
 };
 
+/// RAII boundary guard returned by `vm_from_state` across all C→Rust slow paths (`LLP 0028.002` §2.1).
+/// Asserts exact root-stack balance on non-OOM exit in debug/`gc_stress` builds and defensively
+/// truncates any leaked roots in release.
+///
+/// @ref LLP 0028.002#21-unified-raii-boundary-root-balance-guards-slowrs-hostrs-vm_execrs-fuelrs-aot_rtrs-modules_rtrs — SlowEntryGuard root-balance enforcement
+pub(crate) struct SlowEntryGuard<'a> {
+    vm: &'a mut Vm,
+    saved_root_depth: usize,
+}
+
+impl core::ops::Deref for SlowEntryGuard<'_> {
+    type Target = Vm;
+    #[inline(always)]
+    fn deref(&self) -> &Vm {
+        self.vm
+    }
+}
+
+impl core::ops::DerefMut for SlowEntryGuard<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Vm {
+        self.vm
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn handle_slow_root_imbalance(vm: &mut Vm, saved: usize, after: usize) {
+    if (cfg!(debug_assertions) || vm.heap.gc_stress) && !vm.memory_exhausted() {
+        assert_eq!(
+            after, saved,
+            "C->Rust slow path leaked GC roots (before={saved}, after={after})"
+        );
+    }
+    if after > saved {
+        vm.roots.handles.truncate(saved);
+    }
+}
+
+impl Drop for SlowEntryGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let after = self.vm.roots.handles.len();
+        if after != self.saved_root_depth {
+            handle_slow_root_imbalance(self.vm, self.saved_root_depth, after);
+        }
+    }
+}
+
 #[inline(always)]
-pub(crate) unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
+pub(crate) unsafe fn vm_from_state<'a>(state: *mut VmState) -> SlowEntryGuard<'a> {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
     vm.heap.nursery_ptr = vm.state.nursery_ptr;
     if vm.heap.gc_stress {
         vm.assert_heap_wf();
     }
-    vm
+    let saved_root_depth = vm.roots.handles.len();
+    SlowEntryGuard {
+        vm,
+        saved_root_depth,
+    }
 }
 
 #[inline(always)]
@@ -57,7 +110,8 @@ pub(crate) fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_off: u32) {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.sync_heap_from_state();
     vm.heap.remember_container(HeapPtr32::new(container_off));
     if vm.heap.remembered_overflow {
@@ -69,7 +123,8 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_budget_cnt += 1;
     // The previous slice just reached zero — record exact spent fuel!
     vm.state.fuel_spent = vm
@@ -111,7 +166,8 @@ pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_load_str(state: *mut VmState, str_id: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match vm.get_mod_string(str_id) {
         Ok(ptr) => Value::from_string(ptr).raw(),
         Err(_) => {
@@ -123,7 +179,8 @@ pub unsafe extern "C" fn ibex_slow_load_str(state: *mut VmState, str_id: u32) ->
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_add(state: *mut VmState, a_raw: u64, b_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.record_add(Value(a_raw), Value(b_raw));
     match crate::coerce::js_add(vm, Value(a_raw), Value(b_raw)) {
         Ok(v) => v.raw(),
@@ -141,7 +198,8 @@ pub unsafe extern "C" fn ibex_slow_num_binop(
     a_raw: u64,
     b_raw: u64,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_num_binop(vm, op, Value(a_raw), Value(b_raw)) {
         Ok(v) => v.raw(),
         Err(exc) => {
@@ -153,7 +211,8 @@ pub unsafe extern "C" fn ibex_slow_num_binop(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_num_unop(state: *mut VmState, op: u32, a_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_num_unop(vm, op, Value(a_raw)) {
         Ok(v) => v.raw(),
         Err(exc) => {
@@ -165,7 +224,8 @@ pub unsafe extern "C" fn ibex_slow_num_unop(state: *mut VmState, op: u32, a_raw:
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_to_number(state: *mut VmState, v_raw: u64) -> f64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::to_number(vm, Value(v_raw)) {
         Ok(n) => n,
         Err(exc) => {
@@ -177,20 +237,23 @@ pub unsafe extern "C" fn ibex_slow_to_number(state: *mut VmState, v_raw: u64) ->
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_to_bool(state: *mut VmState, v_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     unsafe { value_to_bool(vm.heap.cage_base(), Value(v_raw)) as u32 }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_strict_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.strict_eq += 1;
     js_strict_eq(vm, Value(a), Value(b)) as u32
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_abstract_eq(state: *mut VmState, a: u64, b: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_abstract_eq_eval(vm, Value(a), Value(b)) {
         Ok(b) => b as u32,
         Err(exc) => {
@@ -202,7 +265,8 @@ pub unsafe extern "C" fn ibex_slow_abstract_eq(state: *mut VmState, a: u64, b: u
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Lt)
     {
         Ok(b) => b as u32,
@@ -215,7 +279,8 @@ pub unsafe extern "C" fn ibex_slow_lt(state: *mut VmState, a_raw: u64, b_raw: u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Le)
     {
         Ok(b) => b as u32,
@@ -228,7 +293,8 @@ pub unsafe extern "C" fn ibex_slow_le(state: *mut VmState, a_raw: u64, b_raw: u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_gt(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Gt)
     {
         Ok(b) => b as u32,
@@ -241,7 +307,8 @@ pub unsafe extern "C" fn ibex_slow_gt(state: *mut VmState, a_raw: u64, b_raw: u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_ge(state: *mut VmState, a_raw: u64, b_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::js_relational_cmp(vm, Value(a_raw), Value(b_raw), crate::coerce::RelOp::Ge)
     {
         Ok(b) => b as u32,
@@ -254,7 +321,8 @@ pub unsafe extern "C" fn ibex_slow_ge(state: *mut VmState, a_raw: u64, b_raw: u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_typeof(state: *mut VmState, v_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let v = Value(v_raw);
     let tag = if v.is_number() {
         "number"
@@ -292,7 +360,8 @@ pub unsafe extern "C" fn ibex_slow_typeof(state: *mut VmState, v_raw: u64) -> u6
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_instanceof(state: *mut VmState, lhs: u64, rhs: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::object_es2024::es2024_instanceof(vm, Value(lhs), Value(rhs)) {
         Ok(b) => b as u32,
         Err(exc) => {
@@ -304,7 +373,8 @@ pub unsafe extern "C" fn ibex_slow_instanceof(state: *mut VmState, lhs: u64, rhs
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw: u64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let key = Value(key_raw);
     let obj = Value(obj_raw);
     if !obj.is_object() {
@@ -334,7 +404,8 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_object(state: *mut VmState, inline_cap: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let proto = vm.roots.intrinsics.object_proto;
     match alloc_object_with_proto(vm, proto, (inline_cap as u16).max(4)) {
         Ok(ptr) => Value::from_object(ptr).raw(),
@@ -351,7 +422,8 @@ pub unsafe extern "C" fn ibex_slow_new_object_proto(
     proto_raw: u64,
     inline_cap: u32,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let pv = Value(proto_raw);
     let proto = if pv.is_object() {
         pv.as_ptr().unwrap()
@@ -375,7 +447,8 @@ pub unsafe extern "C" fn ibex_slow_new_object_proto(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_new_obj_cnt += 1;
     if vm.ensure_obj_template(tmpl_id as u16).is_err() {
         vm.state.status = DISPATCH_OOM;
@@ -407,7 +480,8 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match alloc_array(vm, cap as usize, ElementsKind::PackedDouble) {
         Ok(ptr) => Value::from_object(ptr).raw(),
         Err(_) => {
@@ -419,7 +493,8 @@ pub unsafe extern "C" fn ibex_slow_new_array(state: *mut VmState, cap: u32) -> u
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.ensure_arr_template(tmpl_id as u16);
     let m_entry = vm.current_module().unwrap().arr_tmpls[tmpl_id as usize];
     if m_entry.ready == 1 {
@@ -494,7 +569,8 @@ pub unsafe extern "C" fn ibex_slow_array_push(
     arr_raw: u64,
     val_raw: u64,
 ) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.array_push += 1;
     let arr = Value(arr_raw);
     if !arr.is_object() {
@@ -518,7 +594,8 @@ pub unsafe extern "C" fn ibex_slow_array_push(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_get_length(state: *mut VmState, obj_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_length += 1;
     crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw))
 }
@@ -530,7 +607,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
     mod_str_id: u32,
     pic: *mut Pic4,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_get_by_id_cnt += 1;
     let recv = Value(obj_raw);
     if recv.is_null() || recv.is_undefined() {
@@ -567,7 +645,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
 pub unsafe extern "C" fn ibex_slow_get_global_by_id(
     state: *mut VmState, obj_raw: u64, mod_str_id: u32, pic: *mut Pic4,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_get_by_id_cnt += 1;
     let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
         vm.state.status = DISPATCH_OOM;
@@ -597,7 +676,8 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     mod_str_id: u32,
     pic: *mut Pic4,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_get_by_id_cnt += 1;
     let obj = Value(unsafe { *obj_io });
     if obj.is_null() || obj.is_undefined() {
@@ -632,7 +712,8 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     mod_str_id: u32,
     pic: *mut Pic4,
 ) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_put_by_id_cnt += 1;
     let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
         vm.state.status = DISPATCH_OOM;
@@ -670,7 +751,8 @@ pub unsafe extern "C" fn ibex_slow_put_own_slot(
     slot: u32,
     val_raw: u64,
 ) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let obj = Value(obj_raw);
     let Some(ptr) = obj.as_ptr().filter(|_| obj.is_object()) else {
         let err = vm.make_type_error("PutOwnBySlot target is not a mutable ordinary object");
@@ -702,7 +784,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
     obj_raw: u64,
     key_raw: u64,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_by_val += 1;
     let obj = Value(obj_raw);
     let key = Value(key_raw);
@@ -779,7 +862,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64, key_raw: u64, val_raw: u64) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.put_by_val += 1;
     let (obj, key, val) = (Value(obj_raw), Value(key_raw), Value(val_raw));
     if obj.is_null() || obj.is_undefined() {
@@ -898,7 +982,8 @@ pub unsafe extern "C" fn ibex_slow_delete_by_id(
     obj_raw: u64,
     mod_str_id: u32,
 ) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let obj = Value(obj_raw);
     let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
         vm.state.status = DISPATCH_OOM;
@@ -919,7 +1004,8 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
     obj_raw: u64,
     key_raw: u64,
 ) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::es2024_ops::delete_by_val(vm, Value(obj_raw), Value(key_raw)) {
         Ok(b) => b as u32,
         Err(exc) => {

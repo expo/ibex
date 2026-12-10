@@ -18,7 +18,9 @@ int ibex_try_call_coll_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
-    if ((bid == 211u || bid == 213u || bid == 222u)
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_res != NULL);
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+    if ((bid == BID_MAP_GET || bid == BID_MAP_HAS || bid == BID_SET_HAS)
         && slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && ((slow_args[0] & PTAG_MASK) == PTAG_STRING || slow_args[0] < FIRST_TAG_BITS)) {
@@ -26,24 +28,24 @@ int ibex_try_call_coll_fast(
         const uint8_t *col = cage + (uint32_t)slow_this;
         uint64_t chdr; memcpy(&chdr, col, 8);
         uint32_t cmeta = (uint32_t)chdr;
-        uint32_t expected_kind = (bid == 222u) ? CELL_SET : CELL_MAP;
+        uint32_t expected_kind = (bid == BID_SET_HAS) ? CELL_SET : CELL_MAP;
         if (__builtin_expect((cmeta & 0xffu) == expected_kind, 1)) {
             uint32_t clive = (uint32_t)(chdr >> 32);
             if (clive == 0u) {
-                *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                 return 1;
             }
             uint32_t ent_off, ht_off, cpad;
-            memcpy(&ent_off, col + 12, 4);
-            memcpy(&ht_off, col + 24, 4);
-            memcpy(&cpad, col + 28, 4);
+            memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
+            memcpy(&ht_off, col + OFF_COLL_HT, 4);
+            memcpy(&cpad, col + OFF_COLL_PAD, 4);
             if (cpad != 0u && cpad != vm->proto_epoch) return 0;
             if ((cmeta >> 16) == 0u && ent_off != 0u) {
                 const uint8_t *ent = cage + ent_off;
-                uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+                uint32_t ecap, elen; memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
                 if (elen > ecap) return 0;
-                const uint32_t *eslots = (const uint32_t *)(ent + 16);
-                uint32_t stride = (bid == 222u) ? 1u : 2u;
+                const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
+                uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
                 if (slow_args[0] < FIRST_TAG_BITS) {
                     double kd = u64_to_f64(slow_args[0]);
                     int k_nan = (kd != kd);
@@ -52,19 +54,19 @@ int ibex_try_call_coll_fast(
                         uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
                         kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
                         const uint8_t *ht = cage + ht_off;
-                        uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
+                        uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
                         if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
-                            const uint32_t *buckets = (const uint32_t *)(ht + 16);
+                            const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
                             uint32_t mask = hcap - 1u, pos = kh & mask;
                             for (uint32_t _p = 0; _p < hcap; _p++) {
                                 uint32_t b = buckets[pos];
                                 if (b == SV_EMPTY) {
-                                    *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                                    *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                                     return 1;
                                 }
                                 if (b != 0xfffffffcu) {
                                     uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                    uint32_t e_ok = (bid == 211u) ? (eidx + 1u < elen) : (eidx < elen);
+                                    uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                                     if (e_ok) {
                                         uint32_t sv_k = eslots[eidx];
                                         if (sv_k != SV_EMPTY) {
@@ -72,7 +74,7 @@ int ibex_try_call_coll_fast(
                                             if (ev < FIRST_TAG_BITS) {
                                                 double ed = u64_to_f64(ev);
                                                 if (k_nan ? (ed != ed) : (ed == kd)) {
-                                                    *out_res = (bid == 211u) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
                                                     return 1;
                                                 }
                                             }
@@ -81,7 +83,7 @@ int ibex_try_call_coll_fast(
                                 }
                                 pos = (pos + 1u) & mask;
                             }
-                            *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                            *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                             return 1;
                         }
                     } else if (elen <= 16u) {
@@ -92,13 +94,13 @@ int ibex_try_call_coll_fast(
                                 if (ev < FIRST_TAG_BITS) {
                                     double ed = u64_to_f64(ev);
                                     if (k_nan ? (ed != ed) : (ed == kd)) {
-                                        *out_res = (bid == 211u) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                                        *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
                                         return 1;
                                     }
                                 }
                             }
                         }
-                        *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                         return 1;
                     }
                 } else {
@@ -108,33 +110,33 @@ int ibex_try_call_coll_fast(
                     const uint8_t *kd; uint32_t klen, kb;
                     if ((kmeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb) && klen <= 1024u) {
                         if (ht_off != 0u) {
-                            uint32_t khash; memcpy(&khash, ks + 8, 4);
+                            uint32_t khash; memcpy(&khash, ks + OFF_STR_INLINE_HASH, 4);
                             if (khash == 0u) {
                                 uint32_t h = 0x811c9dc5u;
                                 for (uint32_t _i = 0; _i < klen; _i++) { h ^= (uint32_t)kd[_i]; h *= 0x01000193u; }
                                 khash = h;
-                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) memcpy(ks + 8, &khash, 4);
+                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) memcpy(ks + OFF_STR_INLINE_HASH, &khash, 4);
                             }
                             const uint8_t *ht = cage + ht_off;
-                            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
+                            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
                             if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
-                                const uint32_t *buckets = (const uint32_t *)(ht + 16);
+                                const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
                                 uint32_t mask = hcap - 1u, pos = khash & mask;
                                 int fallback = 0;
                                 for (uint32_t _p = 0; _p < hcap; _p++) {
                                     uint32_t b = buckets[pos];
                                     if (b == SV_EMPTY) {
-                                        *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                                         return 1;
                                     }
                                     if (b != 0xfffffffcu) {
                                         uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                                        uint32_t e_ok = (bid == 211u) ? (eidx + 1u < elen) : (eidx < elen);
+                                        uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
                                         if (e_ok) {
                                             int eq = str_key_eq_1b(vm, cage, eslots[eidx], koff, kd, klen, &fallback);
                                             if (fallback) break;
                                             if (eq) {
-                                                *out_res = (bid == 211u) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
+                                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
                                                 return 1;
                                             }
                                         }
@@ -142,7 +144,7 @@ int ibex_try_call_coll_fast(
                                     pos = (pos + 1u) & mask;
                                 }
                                 if (!fallback) {
-                                    *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                                    *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                                     return 1;
                                 }
                             }
@@ -152,12 +154,12 @@ int ibex_try_call_coll_fast(
                                 int eq = str_key_eq_1b(vm, cage, eslots[_i], koff, kd, klen, &fallback);
                                 if (fallback) break;
                                 if (eq) {
-                                    *out_res = (bid == 211u) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
+                                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
                                     return 1;
                                 }
                             }
                             if (!fallback) {
-                                *out_res = (bid == 211u) ? ETAG_UNDEFINED : ETAG_FALSE;
+                                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
                                 return 1;
                             }
                         }
@@ -165,7 +167,7 @@ int ibex_try_call_coll_fast(
                 }
             }
         }
-    } else if ((bid == 212u || bid == 221u) && slow_argc >= 1u
+    } else if ((bid == BID_MAP_SET || bid == BID_SET_ADD) && slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && ((slow_args[0] & PTAG_MASK) == PTAG_STRING || slow_args[0] < FIRST_TAG_BITS)) {
         /* Map.set(212) / Set.add(221) C fast path for 1-byte string & numeric keys (update + in-capacity append) */
@@ -173,10 +175,10 @@ int ibex_try_call_coll_fast(
         uint8_t *col = cage + col_off;
         uint64_t chdr; memcpy(&chdr, col, 8);
         uint32_t cmeta = (uint32_t)chdr, clive = (uint32_t)(chdr >> 32);
-        uint32_t is_map = (bid == 212u);
+        uint32_t is_map = (bid == BID_MAP_SET);
         if (__builtin_expect((cmeta & 0xffu) == (is_map ? CELL_MAP : CELL_SET) && (cmeta >> 16) == 0u, 1)) {
             uint32_t ent_off, ht_off, cpad;
-            memcpy(&ent_off, col + 12, 4); memcpy(&ht_off, col + 24, 4); memcpy(&cpad, col + 28, 4);
+            memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4); memcpy(&ht_off, col + OFF_COLL_HT, 4); memcpy(&cpad, col + OFF_COLL_PAD, 4);
             if (cpad != 0u && cpad != vm->proto_epoch) return 0;
             uint32_t key_sv, val_sv = SV_UNDEFINED;
             uint64_t kv = slow_args[0];
@@ -185,8 +187,8 @@ int ibex_try_call_coll_fast(
                 && (!is_map || pack_sv_noalloc(slow_argc >= 2u ? slow_args[1] : ETAG_UNDEFINED, &val_sv));
             if (ent_off != 0u && ok_sv) {
                 uint8_t *ent = cage + ent_off;
-                uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
-                uint32_t *eslots = (uint32_t *)(ent + 16);
+                uint32_t ecap, elen; memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
+                uint32_t *eslots = (uint32_t *)(ent + OFF_SVA_SLOTS);
                 uint32_t stride = is_map ? 2u : 1u;
                 int is_num = (kv < FIRST_TAG_BITS);
                 uint32_t khash = 0u, koff = 0u, klen = 0u;
@@ -301,14 +303,14 @@ int ibex_try_call_coll_fast(
                 }
             }
         }
-    } else if ((bid == 214u || bid == 223u) && slow_argc >= 1u
+    } else if ((bid == BID_MAP_DELETE || bid == BID_SET_DELETE) && slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && ((slow_args[0] & PTAG_MASK) == PTAG_STRING || slow_args[0] < FIRST_TAG_BITS)) {
         /* Map.delete(214) / Set.delete(223) C fast path for 1-byte string & numeric keys */
         uint8_t *col = cage + (uint32_t)slow_this;
         uint64_t chdr; memcpy(&chdr, col, 8);
         uint32_t cmeta = (uint32_t)chdr, clive = (uint32_t)(chdr >> 32);
-        uint32_t is_map = (bid == 214u);
+        uint32_t is_map = (bid == BID_MAP_DELETE);
         if (__builtin_expect((cmeta & 0xffu) == (is_map ? CELL_MAP : CELL_SET) && (cmeta >> 16) == 0u, 1)) {
             if (clive == 0u) { *out_res = ETAG_FALSE; return 1; }
             uint32_t ent_off, ht_off, cpad;
@@ -406,10 +408,10 @@ int ibex_try_call_coll_fast(
                 }
             }
         }
-    } else if (((bid >= 211u && bid <= 214u) || (bid >= 221u && bid <= 223u))
+    } else if (((bid >= BID_MAP_GET && bid <= BID_MAP_DELETE) || (bid >= BID_SET_ADD && bid <= BID_SET_DELETE))
         && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
         return ibex_try_call_coll_obj_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
-    } else if ((bid == 217u || bid == 218u || bid == 219u || bid == 226u || bid == 283u)
+    } else if ((bid == BID_MAP_KEYS || bid == BID_MAP_VALUES || bid == BID_MAP_ENTRIES || bid == BID_SET_VALUES || bid == BID_ARRAY_VALUES)
         && !vm->gc_stress && vm->iter_obj_shape != 0u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT && vm->nursery_ptr + 32u <= vm->nursery_end) {
         /* Fast C iterator creation: Map.{keys,values,entries}, Set.values, Array.values */
@@ -417,11 +419,11 @@ int ibex_try_call_coll_fast(
         uint32_t tmeta; memcpy(&tmeta, tgt, 4);
         uint32_t tk = tmeta & 0xffu;
         uint32_t ikind = 255u, ep = 0u, iproto = 0u;
-        if (bid == 283u && tk == CELL_ARRAY) { ikind = 0u; iproto = vm->iter_protos[0]; }
-        else if (bid == 217u && tk == CELL_MAP) { ikind = 4u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 218u && tk == CELL_MAP) { ikind = 5u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 219u && tk == CELL_MAP) { ikind = 6u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 226u && tk == CELL_SET) { ikind = 7u; iproto = vm->iter_protos[2]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) { ikind = 0u; iproto = vm->iter_protos[0]; }
+        else if (bid == BID_MAP_KEYS && tk == CELL_MAP) { ikind = 4u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == BID_MAP_VALUES && tk == CELL_MAP) { ikind = 5u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == BID_MAP_ENTRIES && tk == CELL_MAP) { ikind = 6u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == BID_SET_VALUES && tk == CELL_SET) { ikind = 7u; iproto = vm->iter_protos[2]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
         if (ikind != 255u && iproto != 0u) {
             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 32u;
             uint8_t *io = cage + off;
@@ -434,7 +436,7 @@ int ibex_try_call_coll_fast(
             *out_res = PTAG_OBJECT | (uint64_t)off;
             return 1;
         }
-    } else if (bid == 409u && !vm->gc_stress
+    } else if (bid == BID_ITERATOR_NEXT && !vm->gc_stress
         && vm->iter_obj_shape != 0u && vm->iter_result_shape != 0u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && vm->nursery_ptr + 24u <= vm->nursery_end) {
@@ -843,16 +845,16 @@ int ibex_try_call_builtin_extra(
     uint32_t argc,
     uint64_t *out_val
 ) {
-    if ((bid == 568u || bid == 11u) && argc >= 1u) {
+    if ((bid == BID_FOR_IN_KEYS || bid == BID_OBJECT_KEYS) && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
         uint64_t a0 = args[0];
-        if (bid == 568u && (a0 == ETAG_NULL || a0 == ETAG_UNDEFINED)) goto L_empty_keys_arr;
+        if (bid == BID_FOR_IN_KEYS && (a0 == ETAG_NULL || a0 == ETAG_UNDEFINED)) goto L_empty_keys_arr;
         if ((a0 & PTAG_MASK) == PTAG_OBJECT) {
             const uint8_t *o = cage + (uint32_t)a0;
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
                 uint32_t proto; memcpy(&proto, o + 12, 4);
-                if (bid == 11u || proto == 0u || (proto == vm->object_proto && vm->for_in_clean_epoch == vm->proto_epoch)) {
+                if (bid == BID_OBJECT_KEYS || proto == 0u || (proto == vm->object_proto && vm->for_in_clean_epoch == vm->proto_epoch)) {
                     uint32_t sh = (uint32_t)(ohdr >> 32);
                     const ForInCacheEntry *fe = &vm->for_in_cache[sh & 63u];
                     if (fe->shape_id == sh) {
@@ -874,7 +876,7 @@ int ibex_try_call_builtin_extra(
                         return 1;
                     }
                 }
-            } else if (bid == 11u && ((uint32_t)ohdr & 0xffu) == CELL_ARRAY) {
+            } else if (bid == BID_OBJECT_KEYS && ((uint32_t)ohdr & 0xffu) == CELL_ARRAY) {
                 uint32_t ameta = (uint32_t)ohdr, alen = (uint32_t)(ohdr >> 32), ek = ameta >> 16, props;
                 memcpy(&props, o + 16, 4);
                 if (props == 0u && (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && ek <= 1u && alen <= 32u) {
@@ -930,7 +932,7 @@ int ibex_try_call_builtin_extra(
             return 1;
         }
     }
-    if (bid == 502u && argc >= 1u) {
+    if (bid == BID_TAG_ARGUMENTS_OBJ && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u || vm->args_cache_epoch != vm->proto_epoch
             || (args[0] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
         const uint8_t *ar = cage + (uint32_t)args[0];
@@ -964,10 +966,10 @@ int ibex_try_call_builtin_extra(
         *out_val = PTAG_OBJECT | (uint64_t)off;
         return 1;
     }
-    if (bid == 410u && argc == 3u) {
+    if (bid == BID_REGEXP_LIT_TEST && argc == 3u) {
         return ibex_try_regexp_lit_test_fast(vm, cage, args[0], args[1], args[2], out_val);
     }
-    if (bid == 170u && argc == 2u && !vm->gc_stress
+    if (bid == BID_REGEXP_CTOR && argc == 2u && !vm->gc_stress
         && (args[0] & PTAG_MASK) == PTAG_STRING
         && ((args[1] & PTAG_MASK) == PTAG_STRING || args[1] == ETAG_UNDEFINED)) {
         uint32_t pat = (uint32_t)args[0];
@@ -987,14 +989,14 @@ int ibex_try_call_builtin_extra(
         }
         return 0;
     }
-    if (bid == 571u && argc == 3u
+    if (bid == BID_CREATE_DATA_PROPERTY && argc == 3u
         && ibex_try_create_data_prop_fast(vm, cage, args[0], args[1], args[2])) {
         *out_val = args[0];
         return 1;
     }
-    if (bid == 412u) return inline_try_call_super_get_proto(cage, args, argc, out_val);
-    if (bid == 250u) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
-    if (bid == 411u || bid == 574u) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
+    if (bid == BID_CALL_SUPER) return inline_try_call_super_get_proto(cage, args, argc, out_val);
+    if (bid == BID_REFLECT_GET) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
+    if (bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_COPY_DATA_PROPERTIES) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
     return 0;
 }
 

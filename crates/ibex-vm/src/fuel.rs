@@ -473,6 +473,34 @@ impl Vm {
         for &a in args {
             self.push_root(a);
         }
+        let n = args.len();
+        let mut stack_args = [Value::UNDEFINED; 8];
+        let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
+        let live_args: &[Value] = if n <= 8 {
+            for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+                *slot = self.root_at(arg_base + i);
+            }
+            &stack_args[..n]
+        } else {
+            let Ok(mut sc) = crate::root::VmScratch::<Value>::try_with_capacity(&mut self.heap, n) else {
+                self.heap.latch_oom();
+                self.pop_roots(saved);
+                self.state.status = crate::abi::DISPATCH_OOM;
+                return Err(VmError::OutOfMemory);
+            };
+            for i in 0..n {
+                let v = self.root_at(arg_base + i);
+                if sc.try_push(&mut self.heap, v).is_err() {
+                    sc.release(&mut self.heap);
+                    self.heap.latch_oom();
+                    self.pop_roots(saved);
+                    self.state.status = crate::abi::DISPATCH_OOM;
+                    return Err(VmError::OutOfMemory);
+                }
+            }
+            heap_args = Some(sc);
+            heap_args.as_ref().unwrap().as_slice()
+        };
         let ptr = self.root_at(saved).as_ptr().unwrap();
         let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let outcome = match hdr.kind() {
@@ -485,22 +513,25 @@ impl Vm {
                     Ok(code_ptr) => {
                         let live_callee = self.root_at(saved);
                         let live_this = self.root_at(saved + 1);
-                        let live_args: Vec<Value> = (0..args.len())
-                            .map(|i| self.root_at(arg_base + i))
-                            .collect();
-                        self.pop_roots(saved);
-                        self.enter_closure_inner(
+                        let res = self.enter_closure_inner(
                             mod_id,
                             fn_id,
                             code_ptr,
                             live_callee,
                             live_this,
-                            &live_args,
+                            live_args,
                             !reentrant,
-                        )
-                        .map_err(|e| self.report_thrown(e))
+                        );
+                        if let Some(sc) = heap_args.take() {
+                            sc.release(&mut self.heap);
+                        }
+                        self.pop_roots(saved);
+                        res.map_err(|e| self.report_thrown(e))
                     }
                     Err(e) => {
+                        if let Some(sc) = heap_args.take() {
+                            sc.release(&mut self.heap);
+                        }
                         self.pop_roots(saved);
                         Err(e)
                     }
@@ -513,11 +544,13 @@ impl Vm {
                 };
                 let bid = crate::builtins::BuiltinId::from_u32(extra);
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> = (0..args.len())
-                    .map(|i| self.root_at(arg_base + i))
-                    .collect();
+                // Keep `saved` roots alive across `dispatch_native` (`LLP 0028.002` §2.1).
+                let call_res = self.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap);
+                if let Some(sc) = heap_args.take() {
+                    sc.release(&mut self.heap);
+                }
                 self.pop_roots(saved);
-                match self.dispatch_native(bid, aux, name_str, live_this, &live_args, bound_cap) {
+                match call_res {
                     Ok(v) => Ok(RunOutcome::Completed(v)),
                     Err(exc) => {
                         if self.budget_exhausted() {
@@ -533,10 +566,10 @@ impl Vm {
             }
             Some(CellKind::Proxy) => {
                 let live_this = self.root_at(saved + 1);
-                let live_args: Vec<Value> = (0..args.len())
-                    .map(|i| self.root_at(arg_base + i))
-                    .collect();
-                let res = crate::collections::proxy_apply(self, ptr, live_this, &live_args);
+                let res = crate::collections::proxy_apply(self, ptr, live_this, live_args);
+                if let Some(sc) = heap_args.take() {
+                    sc.release(&mut self.heap);
+                }
                 self.pop_roots(saved);
                 match res {
                     Ok(v) => Ok(RunOutcome::Completed(v)),
@@ -553,6 +586,9 @@ impl Vm {
                 }
             }
             _ => {
+                if let Some(sc) = heap_args.take() {
+                    sc.release(&mut self.heap);
+                }
                 self.pop_roots(saved);
                 let err = self.make_type_error("value is not a function");
                 self.roots.pending_exception = err;

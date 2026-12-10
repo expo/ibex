@@ -45,6 +45,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Embedded `dispatch_cell_layout.h` shared verbatim with `ibex-vm` (`LLP 0028.000`).
+pub const DISPATCH_CELL_LAYOUT_H: &str = include_str!("../../ibex-vm/src/dispatch_cell_layout.h");
 /// Embedded `dispatch_abi.h` shared verbatim with `ibex-vm`.
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
 /// Embedded inline fast-path helpers (`CapFastEntry` + `DataView`) shared verbatim with `ibex-vm`.
@@ -244,12 +246,14 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
 
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     if embed_abi_header {
+        out.push_str(DISPATCH_CELL_LAYOUT_H);
+        out.push('\n');
         out.push_str(DISPATCH_ABI_H);
         out.push('\n');
         out.push_str(DISPATCH_FAST_INLINE_H);
         out.push('\n');
     } else {
-        out.push_str("#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n\n");
+        out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n\n");
     }
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).

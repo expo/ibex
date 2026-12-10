@@ -446,8 +446,12 @@ pub fn proxy_apply(
     let Some(trap) = get_trap(scope.vm(), hv, "apply")? else {
         let tv = scope.get(h_t);
         let th = scope.get(h_this);
-        let live_args = scope.slice_to_vec(h_args);
-        return scope.vm().call_value(tv, th, &live_args);
+        let live_args = scope
+            .try_slice_to_scratch(h_args)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let res = scope.vm().call_value(tv, th, live_args.as_slice());
+        live_args.release(&mut scope.vm().heap);
+        return res;
     };
     let h_trap = scope.root(trap);
     let arr = alloc_array(scope.vm(), args.len().max(2), ElementsKind::PackedValues)

@@ -71,12 +71,14 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_shared.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
+    println!("cargo:rerun-if-changed=src/dispatch_cell_layout.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_USE");
+    println!("cargo:rerun-if-env-changed=IBEX_C_ASSERTS");
 
     // @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — OUT_DIR ISA header
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
@@ -129,9 +131,21 @@ fn main() {
         build.flag_if_supported("-fdata-sections");
         build.flag_if_supported("-Wall");
         build.flag_if_supported("-Wextra");
+        build.flag_if_supported("-Wshadow");
+        build.flag_if_supported("-Wimplicit-fallthrough");
+        build.flag_if_supported("-Wundef");
+        build.flag_if_supported("-Wstrict-prototypes");
+        build.flag_if_supported("-Werror=return-type");
+        build.flag_if_supported("-Werror=implicit-function-declaration");
         build.flag_if_supported("-Wno-unused-parameter");
         build.flag_if_supported("-Wno-initializer-overrides");
         build.flag_if_supported("-fomit-frame-pointer");
+        // @ref LLP 0028.000#22-__cprover__-aware-ibex_assert-for-kernel-owned-state-only-dispatch_cell_layouth — enable IBEX_ASSERT in debug or IBEX_C_ASSERTS=1
+        let enable_c_asserts = env::var("PROFILE").as_deref() == Ok("debug")
+            || env::var_os("IBEX_C_ASSERTS").is_some_and(|v| v != "0" && !v.is_empty());
+        if enable_c_asserts {
+            build.define("IBEX_DEBUG_ASSERTS", "1");
+        }
         if has_clang && explicit_cc.is_none() {
             build.compiler("clang");
         }

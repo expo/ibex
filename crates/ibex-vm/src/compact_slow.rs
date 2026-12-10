@@ -209,7 +209,8 @@ pub fn define_own(vm: &mut Vm, obj: Value, key: Value, val: Value, flags: u8) ->
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_throw_error(state: *mut VmState, kind: u32, str_id: u32) {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let id = match kind as u8 {
         ibex_bc::spec::ERROR_KIND_TYPE => BuiltinId::TypeErrorCtor,
         ibex_bc::spec::ERROR_KIND_RANGE => BuiltinId::RangeErrorCtor,
@@ -234,7 +235,8 @@ pub unsafe extern "C" fn ibex_slow_throw_error(state: *mut VmState, kind: u32, s
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_require_object(state: *mut VmState) {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let exc = vm.make_type_error("Cannot destructure property of undefined or null");
     set_throw(vm, exc);
 }
@@ -242,7 +244,8 @@ pub unsafe extern "C" fn ibex_slow_require_object(state: *mut VmState) {
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_iter_open(state: *mut VmState, src_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let res = iter_open(vm, Value(src_raw));
     let out = settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
@@ -263,7 +266,8 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
     next_raw: u64,
     out: *mut u64,
 ) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let (value, done) = match iter_next(vm, Value(iter_raw), Value(next_raw)) {
         Ok(step) => {
             let _ = vm.end_turn_if_spent();
@@ -281,7 +285,8 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64, flags: u32) {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let res = iter_close(vm, Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
     settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
@@ -301,7 +306,8 @@ pub unsafe extern "C" fn ibex_slow_define_own(
     val_raw: u64,
     flags: u32,
 ) {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.define_own += 1;
     let res = define_own(vm, Value(obj_raw), Value(key_raw), Value(val_raw), flags as u8)
         .map(|()| Value::UNDEFINED);

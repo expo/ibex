@@ -37,7 +37,10 @@ fn alloc_bound_helper(
     let h_wrap = scope.root(Value::from_object(wrapper));
     let tv = scope.get(h_tgt);
     let th = scope.get(h_this);
-    let pa = scope.slice_to_vec(h_preset);
+    let pa_scratch = scope
+        .try_slice_to_scratch(h_preset)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let pa = pa_scratch.into_vec_releasing(&mut scope.vm().heap);
     let wp = scope.get_ptr(h_wrap);
     scope.vm().attach_bound_callback(
         wp,

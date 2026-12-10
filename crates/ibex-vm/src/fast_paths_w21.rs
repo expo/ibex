@@ -96,7 +96,8 @@ pub(crate) fn build_regexp_fast_entry_w21(
 /// `state` must be a valid non-null pointer to the active `VmState` whose `vm_ptr` points to the owning `Vm`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_throw_proxy_set_falsy(state: *mut VmState) {
-    let vm = unsafe { crate::slow::vm_from_state(state) };
+    let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let err = vm.make_type_error("'set' on proxy: trap returned falsish");
     vm.record_throw(err);
 }
@@ -110,7 +111,8 @@ pub unsafe extern "C" fn ibex_slow_check_proxy_set_invariants(
     key_raw: u64,
     val_raw: u64,
 ) -> i32 {
-    let vm = unsafe { crate::slow::vm_from_state(state) };
+    let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value(target_raw));
     let h_k = scope.root(Value(key_raw));
@@ -134,7 +136,8 @@ pub unsafe extern "C" fn ibex_slow_check_proxy_set_invariants(
 /// `state` must be a valid non-null pointer to the active `VmState` whose `vm_ptr` points to the owning `Vm`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_to_number_raw(state: *mut VmState, val_raw: u64) -> f64 {
-    let vm = unsafe { crate::slow::vm_from_state(state) };
+    let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match crate::coerce::to_number(vm, Value(val_raw)) {
         Ok(n) => {
             vm.end_turn_if_spent();

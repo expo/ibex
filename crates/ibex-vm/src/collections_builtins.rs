@@ -35,6 +35,31 @@ pub fn collect_iterable(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Valu
     res
 }
 
+/// Allocate a `Vec<Value>` with upfront `Heap::max_heap_bytes` (`T2`) cap & fallible
+/// `try_reserve_exact` so sparse/huge JS iterables (`a.length = 0x7fffffff; new Set(a)`) fail
+/// cleanly with `RangeError("Out of memory")` instead of host-aborting (`LLP 0028.002` §2.2).
+///
+/// @ref LLP 0028.002#22-fix-sparse-array-32-gib-dos--close-t2-unbudgeted-vecvalue-copies-rootrs-collections_builtinsrs-vm_execrs-fuelrs-slow_callsrs — T2-bounded iterable Vec allocation
+fn try_alloc_iterable_vec<T>(vm: &mut Vm, len: usize) -> Result<Vec<T>, Value> {
+    let bytes = len.checked_mul(core::mem::size_of::<T>()).ok_or_else(|| {
+        vm.heap.latch_oom();
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        vm.make_range_error("Out of memory")
+    })?;
+    if vm.heap.charged_bytes().saturating_add(bytes) > vm.heap.max_heap_bytes {
+        vm.heap.latch_oom();
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(vm.make_range_error("Out of memory"));
+    }
+    let mut v = Vec::new();
+    if v.try_reserve_exact(len).is_err() {
+        vm.heap.latch_oom();
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(vm.make_range_error("Out of memory"));
+    }
+    Ok(v)
+}
+
 /// Collect values given an already-resolved `[Symbol.iterator]` property `iter_fn`.
 pub fn collect_iterable_with_method(
     vm: &mut Vm,
@@ -61,7 +86,16 @@ pub fn collect_iterable_with_method(
             vm.push_root(Value::from_string(p));
             count += 1;
         }
-        let res: Vec<Value> = (0..count).map(|i| vm.root_at(out_base + i)).collect();
+        let mut res = match try_alloc_iterable_vec::<Value>(vm, count) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        for i in 0..count {
+            res.push(vm.root_at(out_base + i));
+        }
         vm.pop_roots(saved);
         return Ok(res);
     }
@@ -75,7 +109,13 @@ pub fn collect_iterable_with_method(
                     && crate::iter_ops::array_iter_next_is_default(vm) =>
             {
                 let len = array_len(vm, ptr);
-                let mut res = Vec::with_capacity(len);
+                let mut res = match try_alloc_iterable_vec::<Value>(vm, len) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
                 for i in 0..len {
                     res.push(array_get(vm, ptr, i));
                 }
@@ -90,7 +130,13 @@ pub fn collect_iterable_with_method(
                         .header
                         .extra as usize
                 };
-                let mut res = Vec::with_capacity(len);
+                let mut res = match try_alloc_iterable_vec::<Value>(vm, len) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
                 for i in 0..len {
                     res.push(typed_array_get(vm, ptr, i));
                 }
@@ -100,15 +146,28 @@ pub fn collect_iterable_with_method(
             Some(CellKind::Set) if is_intrinsic_native(vm, iter_fn, BuiltinId::SetValues) => {
                 let entries =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries };
-                let mut res = Vec::new();
-                if !entries.is_null() {
+                let (len, ecap) = if !entries.is_null() {
                     let raw = vm.heap.ptr_to_raw(entries);
-                    let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
+                    let sva = unsafe { &*(raw as *const SmallValueArrayCell) };
+                    (sva.len as usize, sva.header.extra as usize)
+                } else {
+                    (0, 0)
+                };
+                let bounded_len = len.min(ecap);
+                let mut res = match try_alloc_iterable_vec::<Value>(vm, bounded_len) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+                if !entries.is_null() && bounded_len > 0 {
+                    let raw = vm.heap.ptr_to_raw(entries);
                     let slots = unsafe {
                         core::slice::from_raw_parts(
                             raw.add(core::mem::size_of::<SmallValueArrayCell>())
                                 as *const SmallValue,
-                            len,
+                            bounded_len,
                         )
                     };
                     for &s in slots {
@@ -123,19 +182,32 @@ pub fn collect_iterable_with_method(
             Some(CellKind::Map) if is_intrinsic_native(vm, iter_fn, BuiltinId::MapEntries) => {
                 let entries =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries };
-                let mut pairs = Vec::new();
-                if !entries.is_null() {
+                let (len, ecap) = if !entries.is_null() {
                     let raw = vm.heap.ptr_to_raw(entries);
-                    let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
+                    let sva = unsafe { &*(raw as *const SmallValueArrayCell) };
+                    (sva.len as usize, sva.header.extra as usize)
+                } else {
+                    (0, 0)
+                };
+                let bounded_len = len.min(ecap);
+                let mut pairs = match try_alloc_iterable_vec::<(Value, Value)>(vm, bounded_len / 2) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+                if !entries.is_null() && bounded_len >= 2 {
+                    let raw = vm.heap.ptr_to_raw(entries);
                     let slots = unsafe {
                         core::slice::from_raw_parts(
                             raw.add(core::mem::size_of::<SmallValueArrayCell>())
                                 as *const SmallValue,
-                            len,
+                            bounded_len,
                         )
                     };
                     let mut i = 0;
-                    while i + 2 <= len {
+                    while i + 2 <= bounded_len {
                         if slots[i] != SmallValue::EMPTY {
                             pairs.push((
                                 vm.unpack_small_value(slots[i]),
@@ -174,7 +246,16 @@ pub fn collect_iterable_with_method(
                         return Err(vm.make_range_error("Out of memory"));
                     }
                 }
-                let res: Vec<Value> = (0..pairs.len()).map(|i| vm.root_at(out_base + i)).collect();
+                let mut res = match try_alloc_iterable_vec::<Value>(vm, pairs.len()) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                };
+                for i in 0..pairs.len() {
+                    res.push(vm.root_at(out_base + i));
+                }
                 vm.pop_roots(saved);
                 return Ok(res);
             }
@@ -244,7 +325,16 @@ pub fn collect_iterable_with_method(
         vm.push_root(val);
         count += 1;
     }
-    let res: Vec<Value> = (0..count).map(|i| vm.root_at(out_base + i)).collect();
+    let mut res = match try_alloc_iterable_vec::<Value>(vm, count) {
+        Ok(v) => v,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
+    for i in 0..count {
+        res.push(vm.root_at(out_base + i));
+    }
     vm.pop_roots(saved);
     Ok(res)
 }

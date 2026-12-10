@@ -158,6 +158,15 @@ impl<T> VmScratch<T> {
         &mut self.buf
     }
 
+    /// Release any `Heap::charge_aux` reservation and return the inner `Vec<T>` when transferring
+    /// ownership into a separately tracked structure (e.g. `BoundCallback::BoundFn::preset_args`).
+    #[inline]
+    pub fn into_vec_releasing(mut self, heap: &mut Heap) -> Vec<T> {
+        heap.release_aux(self.charged_bytes);
+        self.charged_bytes = 0;
+        core::mem::take(&mut self.buf)
+    }
+
     #[inline]
     pub fn into_iter_releasing(mut self, heap: &mut Heap) -> std::vec::IntoIter<T> {
         heap.release_aux(self.charged_bytes);
@@ -329,12 +338,31 @@ impl<'vm> RootScope<'vm> {
         self.vm.roots.handles[s.start as usize + idx]
     }
 
-    /// Copy the current (post-GC) values of `s` into a fresh `Vec<Value>` for call boundaries.
+    /// Copy the current (post-GC) values of `s` into a `T2`-budgeted [`VmScratch<Value>`]
+    /// charged against `Heap::charge_aux` (`LLP 0028.002` §2.2). Latches uncatchable
+    /// `DISPATCH_OOM` on failure so callers cannot turn `T2` OOM into a catchable JS error.
+    ///
+    /// @ref LLP 0028.002#22-fix-sparse-array-32-gib-dos--close-t2-unbudgeted-vecvalue-copies-rootrs-collections_builtinsrs-vm_execrs-fuelrs-slow_callsrs — budgeted try_slice_to_scratch
     #[inline]
-    pub fn slice_to_vec(&self, s: HandleSlice<'vm>) -> Vec<Value> {
+    pub fn try_slice_to_scratch(
+        &mut self,
+        s: HandleSlice<'vm>,
+    ) -> Result<VmScratch<Value>, OutOfMemory> {
         let start = s.start as usize;
-        let end = start + s.len as usize;
-        self.vm.roots.handles[start..end].to_vec()
+        let len = s.len as usize;
+        match VmScratch::try_with_capacity(&mut self.vm.heap, len) {
+            Ok(mut scratch) => {
+                scratch
+                    .buf
+                    .extend_from_slice(&self.vm.roots.handles[start..start + len]);
+                Ok(scratch)
+            }
+            Err(e) => {
+                self.vm.heap.latch_oom();
+                self.vm.state.status = crate::abi::DISPATCH_OOM;
+                Err(e)
+            }
+        }
     }
 
     /// Borrow the underlying `&mut Vm` to perform allocations or nested calls.

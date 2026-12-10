@@ -429,8 +429,7 @@ pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
     bc_pc: u32,
     out_exc_reg: *mut u32,
 ) -> u32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     if let Some(h) = vm.lookup_exception_handler(fn_id, bc_pc) {
         if !out_exc_reg.is_null() {
             unsafe { *out_exc_reg = h.exc_reg as u32 };
@@ -445,8 +444,7 @@ pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_stack_overflow(state: *mut VmState) -> i32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let err = vm.make_range_error("Maximum call stack size exceeded");
     vm.record_throw(err);
     DISPATCH_THROW
@@ -464,8 +462,7 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     fn_id: u32,
     out_ret: *mut u64,
 ) -> i32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let code_ptr = match vm.ensure_verified(fn_id) {
         Ok(p) => p,
         Err(_) => {

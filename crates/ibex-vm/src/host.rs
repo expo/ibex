@@ -1247,6 +1247,25 @@ impl Vm {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn handle_dispatch_native_root_imbalance(
+        &mut self,
+        bid: crate::builtins::BuiltinId,
+        before: usize,
+        after: usize,
+    ) {
+        if (cfg!(debug_assertions) || self.heap.gc_stress) && !self.memory_exhausted() {
+            assert_eq!(
+                after, before,
+                "dispatch_native({bid:?}) leaked GC roots (before={before}, after={after})"
+            );
+        }
+        if after > before {
+            self.roots.handles.truncate(before);
+        }
+    }
+
     /// Unified native builtin dispatch routing `Math.random`, `console.*` / `print`, and
     /// `CapTable`-backed `HostCap`s while enforcing wall-clock deadlines and `AtomTable` caps.
     pub(crate) fn dispatch_native(
@@ -1258,6 +1277,7 @@ impl Vm {
         args: &[Value],
         bound_cap: u32,
     ) -> Result<Value, Value> {
+        let root_depth_before = self.roots.handles.len();
         if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();
             return Err(Value::UNDEFINED);
@@ -1309,7 +1329,15 @@ impl Vm {
             || self.sync_atom_aux_bytes().is_err()
         {
             self.state.status = crate::abi::DISPATCH_OOM;
+            let root_depth_after = self.roots.handles.len();
+            if root_depth_after > root_depth_before {
+                self.roots.handles.truncate(root_depth_before);
+            }
             return Err(Value::UNDEFINED);
+        }
+        let root_depth_after = self.roots.handles.len();
+        if root_depth_after != root_depth_before {
+            self.handle_dispatch_native_root_imbalance(bid, root_depth_before, root_depth_after);
         }
         if self.check_deadline() || self.check_interrupt_abort() {
             self.mark_budget_exceeded();

@@ -853,7 +853,7 @@ L_call_prop1_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nch >> 32);
-            if (nbid == 73u && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
+            if (nbid == BID_STRING_CHAR_CODE_AT && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
                 const uint8_t *sc = cage + (uint32_t)ov;
                 uint64_t shdr; memcpy(&shdr, sc, 8);
                 if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
@@ -867,7 +867,7 @@ L_call_prop1_body: {
                         }
                     }
                 }
-            } else if (nbid == 61u && a0 < FIRST_TAG_BITS) {
+            } else if (nbid == BID_STRING_FROM_CHAR_CODE && a0 < FIRST_TAG_BITS) {
                 uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(a0));
                 if (__builtin_expect(u < 128u && vm->ascii_chars[u] != 0u, 1)) {
                     regs[dst] = PTAG_STRING | (uint64_t)vm->ascii_chars[u];

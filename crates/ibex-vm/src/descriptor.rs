@@ -26,6 +26,8 @@ pub fn alloc_accessor_pair(
     getter: Value,
     setter: Value,
 ) -> Result<Value, OutOfMemory> {
+    let mut scope = vm.root_scope();
+    let vm = scope.vm();
     let saved = vm.push_root(getter);
     vm.push_root(setter);
     let pair = vm.alloc_gc(sv_array_size(2))?;
@@ -58,9 +60,7 @@ pub fn alloc_accessor_pair(
         *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(1) = s_sv;
     }
     vm.heap.write_barrier_sv(pair_live, s_sv);
-    let out = vm.root_at(pr);
-    vm.pop_roots(saved);
-    Ok(out)
+    Ok(vm.root_at(pr))
 }
 
 #[inline]
@@ -317,52 +317,53 @@ pub(crate) fn parse_descriptor(vm: &mut Vm, desc_root: usize) -> Result<ParsedDe
     } else {
         Value::UNDEFINED
     };
-    let val_r = vm.push_root(value);
-    let has_writable = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_writ)?;
-    let writable = if has_writable {
-        let v = get_prop_result(vm, vm.root_at(desc_root), a_writ, None)?;
-        unsafe { value_to_bool(vm.heap.cage_base(), v) }
-    } else {
-        false
-    };
-    let has_get = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_get)?;
-    let get = if has_get {
-        let g = get_prop_result(vm, vm.root_at(desc_root), a_get, None)?;
-        if !g.is_undefined() && !is_callable(vm, g) {
-            vm.pop_roots(val_r);
-            return Err(vm.make_type_error("Getter must be a function"));
+    let pd = {
+        let mut scope = vm.root_scope();
+        let vm = scope.vm();
+        let val_r = vm.push_root(value);
+        let has_writable = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_writ)?;
+        let writable = if has_writable {
+            let v = get_prop_result(vm, vm.root_at(desc_root), a_writ, None)?;
+            unsafe { value_to_bool(vm.heap.cage_base(), v) }
+        } else {
+            false
+        };
+        let has_get = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_get)?;
+        let get = if has_get {
+            let g = get_prop_result(vm, vm.root_at(desc_root), a_get, None)?;
+            if !g.is_undefined() && !is_callable(vm, g) {
+                return Err(vm.make_type_error("Getter must be a function"));
+            }
+            g
+        } else {
+            Value::UNDEFINED
+        };
+        let get_r = vm.push_root(get);
+        let has_set = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_set)?;
+        let set = if has_set {
+            let s = get_prop_result(vm, vm.root_at(desc_root), a_set, None)?;
+            if !s.is_undefined() && !is_callable(vm, s) {
+                return Err(vm.make_type_error("Setter must be a function"));
+            }
+            s
+        } else {
+            Value::UNDEFINED
+        };
+        ParsedDesc {
+            has_value,
+            value: vm.root_at(val_r),
+            has_writable,
+            writable,
+            has_enumerable,
+            enumerable,
+            has_configurable,
+            configurable,
+            has_get,
+            get: vm.root_at(get_r),
+            has_set,
+            set,
         }
-        g
-    } else {
-        Value::UNDEFINED
     };
-    let get_r = vm.push_root(get);
-    let has_set = crate::object_es2024::has_prop_result(vm, vm.root_at(desc_root), a_set)?;
-    let set = if has_set {
-        let s = get_prop_result(vm, vm.root_at(desc_root), a_set, None)?;
-        if !s.is_undefined() && !is_callable(vm, s) {
-            vm.pop_roots(val_r);
-            return Err(vm.make_type_error("Setter must be a function"));
-        }
-        s
-    } else {
-        Value::UNDEFINED
-    };
-    let pd = ParsedDesc {
-        has_value,
-        value: vm.root_at(val_r),
-        has_writable,
-        writable,
-        has_enumerable,
-        enumerable,
-        has_configurable,
-        configurable,
-        has_get,
-        get: vm.root_at(get_r),
-        has_set,
-        set,
-    };
-    vm.pop_roots(val_r);
     if pd.is_accessor() && pd.is_data() {
         return Err(vm.make_type_error(
             "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute",
@@ -385,6 +386,8 @@ pub(crate) fn add_own_prop_with_attrs(
     attrs: u8,
     slot_val: Value,
 ) -> Result<(), Value> {
+    let mut scope = vm.root_scope();
+    let vm = scope.vm();
     let val_r = vm.push_root(slot_val);
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
@@ -393,10 +396,7 @@ pub(crate) fn add_own_prop_with_attrs(
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot
             .checked_add(1)
-            .ok_or_else(|| {
-                vm.pop_roots(val_r);
-                vm.make_range_error("Out of memory")
-            })?;
+            .ok_or_else(|| vm.make_range_error("Out of memory"))?;
         let extra_flags = if (attrs & PROP_ACCESSOR) != 0 {
             SHAPE_FLAG_HAS_ACCESSOR
         } else {
@@ -447,7 +447,6 @@ pub(crate) fn add_own_prop_with_attrs(
         unsafe { let c = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell; (*c).header.extra = dict_id; (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
         vm.note_dict_shape_growth_no_gc();
     }
-    vm.pop_roots(val_r);
     if is_proto {
         vm.shapes.bump_proto_epoch();
         vm.sync_epoch_and_caches();

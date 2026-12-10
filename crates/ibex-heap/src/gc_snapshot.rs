@@ -40,6 +40,7 @@ impl Heap {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_major_cell(
         &mut self,
         off: u32,
@@ -47,12 +48,16 @@ impl Heap {
         roots: &mut dyn RootVisitor,
         weak_cells: &mut Vec<u32>,
         weak_refs: Option<&mut Vec<u32>>,
-        oom: &mut bool,
+        status: &mut u8,
     ) -> bool {
         let p = unsafe { self.cage.base_ptr().add(off as usize) };
         if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            if weak_cells.try_reserve(1).is_err() {
+                *status = GC_STATUS_OOM;
+                return false;
+            }
             weak_cells.push(off);
-            let mut evac = MajorEvac { heap: self, oom };
+            let mut evac = MajorEvac { heap: self, status };
             unsafe {
                 let c = &mut *(p as *mut CollectionCell);
                 evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
@@ -66,8 +71,12 @@ impl Heap {
         } else if hdr.kind() == Some(CellKind::WeakRef)
             && let Some(wr_list) = weak_refs
         {
+            if wr_list.try_reserve(1).is_err() {
+                *status = GC_STATUS_OOM;
+                return false;
+            }
             wr_list.push(off);
-            let mut evac = MajorEvac { heap: self, oom };
+            let mut evac = MajorEvac { heap: self, status };
             unsafe {
                 let wr = &mut *(p as *mut WeakRefCell);
                 evac.visit_ptr(&mut wr.proto);
@@ -75,8 +84,8 @@ impl Heap {
             }
             false
         } else {
-            let mut evac = MajorEvac { heap: self, oom };
-            unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            let mut evac = MajorEvac { heap: self, status };
+            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
             if hdr.kind() == Some(CellKind::Object) {
                 roots.on_live_object_shape(hdr.extra);
             } else if hdr.kind() == Some(CellKind::NativeFn) {
@@ -96,9 +105,18 @@ impl Heap {
         let src = self.raw_unchecked(ptr);
         let hdr = unsafe { *(src as *const CellHeader) };
         if hdr.is_forwarded() {
-            let fwd = HeapPtr32::try_new(hdr.extra).unwrap_or_else(|| panic!("corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", hdr.extra, hdr.meta));
+            let Some(fwd) = self.checked_fwd_ptr(hdr.extra) else {
+                debug_assert!(false, "corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", hdr.extra, hdr.meta);
+                self.poison();
+                return Err(OutOfMemory);
+            };
             if fwd.raw() >= to_start && fwd.raw() < to_end {
                 return Ok(fwd);
+            }
+            if fwd.raw() == ptr.raw() {
+                debug_assert!(false, "self-forwarding cycle at 0x{:08x}", ptr.raw());
+                self.poison();
+                return Err(OutOfMemory);
             }
             // Forwarded to old from-space during an aborted minor GC; follow into to-space.
             let final_dst = self.evacuate_cell(fwd)?;
@@ -113,6 +131,7 @@ impl Heap {
         self.consume_evac_fault()?;
 
         // Copy-on-promotion for HostArena-backed nursery strings!
+        // Note: `>16 KiB` strings intentionally allocate an owned `Box<[u8]>` outside the cage.
         if hdr.kind() == Some(CellKind::StringExternal) && (hdr.flags() & FLAG_HOST_ARENA) != 0 {
             let ext = unsafe { &*(src as *const StringExternalCell) };
             let byte_len = ext.byte_len as usize;
@@ -362,7 +381,10 @@ impl Heap {
         shared_bytes: usize,
         shared_atomic: usize,
     ) -> Result<(), OutOfMemory> {
-        assert!((template.len() & 7) == 0 && (old_bytes.len() & 7) == 0, "snapshot regions must be 8-byte aligned");
+        // Never host-abort on unaligned snapshot/template region lengths (`LLP 0028.003` §2.1).
+        if (template.len() & 7) != 0 || (old_bytes.len() & 7) != 0 {
+            return Err(OutOfMemory);
+        }
         unsafe {
             let base = self.cage.base_ptr();
             core::ptr::copy_nonoverlapping(template.as_ptr(), base, template.len());
@@ -423,6 +445,127 @@ impl Heap {
         }
         self.oom_latched = false;
         Ok(())
+    }
+
+    /// Debug/`gc_stress` O(newly-promoted) verifier for minor GC (`LLP 0028.001` §2.3).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn verify_post_minor_promoted(&self, scan_start: u32) {
+        let base = self.cage.base_ptr();
+        let mut off = scan_start;
+        while off < self.old_ptr {
+            let p = unsafe { base.add(off as usize) };
+            let hdr = unsafe { *(p as *const CellHeader) };
+            assert!(
+                !hdr.is_forwarded() && (hdr.meta & FLAG_REMEMBERED) == 0,
+                "post-minor promoted cell at 0x{off:x} has stale GC flag meta=0x{:08x}",
+                hdr.meta
+            );
+            unsafe {
+                crate::gc_telemetry::verify_minor_promoted_cell_pointers(
+                    base,
+                    HeapPtr32::new(off),
+                    self.nursery_start,
+                    self.nursery_end,
+                );
+            }
+            let sz = unsafe { cell_byte_size(p) };
+            off += align8(sz) as u32;
+        }
+    }
+
+    /// Debug/`gc_stress` full compacted-heap verifier for major GC (`LLP 0028.001` §2.3).
+    ///
+    /// @ref LLP 0028.001#23-paired-entryexit-structural-assertions--generation-honest-post-gc-verifiers-gc_telemetryrs — post-major full heap & EPT verifier
+    #[cold]
+    #[inline(never)]
+    pub(super) fn verify_post_major_heap(&self) {
+        use crate::ept::{EPT_ARENA_BIT, EPT_KIND_BIGINT, EPT_KIND_STRING};
+        let base = self.cage.base_ptr();
+        let to_start = self.active_old_start();
+        let to_ptr = self.old_ptr;
+        for (start, end) in [(8u32, self.template_ptr), (to_start, to_ptr)] {
+            let mut off = start;
+            while off < end {
+                let p = unsafe { base.add(off as usize) };
+                let hdr = unsafe { *(p as *const CellHeader) };
+                assert!(
+                    !hdr.is_forwarded() && (hdr.meta & FLAG_REMEMBERED) == 0,
+                    "post-major live cell at 0x{off:x} has stale GC flag meta=0x{:08x}",
+                    hdr.meta
+                );
+                unsafe {
+                    crate::gc_telemetry::verify_major_cell_pointers(
+                        base,
+                        HeapPtr32::new(off),
+                        self.template_ptr,
+                        to_start,
+                        to_ptr,
+                    );
+                }
+                if (hdr.flags() & FLAG_EXTERNAL) != 0 && (hdr.flags() & FLAG_HOST_ARENA) == 0 {
+                    match hdr.kind() {
+                        Some(CellKind::StringExternal) => {
+                            let s = unsafe { &*(p as *const StringExternalCell) };
+                            if s.ept_handle != 0 && (s.ept_handle & EPT_ARENA_BIT) == 0 {
+                                assert!(
+                                    self.ept.resolve(s.ept_handle, EPT_KIND_STRING).is_some(),
+                                    "post-major StringExternal at 0x{off:x} has invalid EPT handle 0x{:08x}",
+                                    s.ept_handle
+                                );
+                            }
+                        }
+                        Some(CellKind::ArrayBuffer) => {
+                            let ab = unsafe { &*(p as *const ArrayBufferCell) };
+                            if ab.ept_handle != 0 && (ab.ept_handle & EPT_ARENA_BIT) == 0 {
+                                let valid_buf = self.ept.resolve_buffer_ro(ab.ept_handle).is_some()
+                                    || self.ept.resolve_buffer_shared(ab.ept_handle).is_some();
+                                assert!(
+                                    valid_buf,
+                                    "post-major ArrayBuffer at 0x{off:x} has invalid EPT handle 0x{:08x}",
+                                    ab.ept_handle
+                                );
+                            }
+                        }
+                        Some(CellKind::BigInt) => {
+                            let bi = unsafe { &*(p as *const BigIntCell) };
+                            if bi.ept_handle != 0 && (bi.ept_handle & EPT_ARENA_BIT) == 0 {
+                                assert!(
+                                    self.ept.resolve(bi.ept_handle, EPT_KIND_BIGINT).is_some(),
+                                    "post-major BigInt at 0x{off:x} has invalid EPT handle 0x{:08x}",
+                                    bi.ept_handle
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let sz = unsafe { cell_byte_size(p) };
+                off += align8(sz) as u32;
+            }
+        }
+        let (mut sum_owned, mut sum_shared) = (0usize, 0usize);
+        #[cfg(feature = "shared-memory")]
+        let mut sum_atomic = 0usize;
+        for ext in &self.externals {
+            if !ext.live {
+                continue;
+            }
+            #[cfg(feature = "shared-memory")]
+            if ext.data.is_shared_atomic() {
+                sum_atomic += ext.data.byte_len();
+                continue;
+            }
+            if ext.data.is_shared() {
+                sum_shared += ext.data.byte_len();
+            } else {
+                sum_owned += ext.data.byte_len();
+            }
+        }
+        assert_eq!(sum_owned, self.external_bytes, "post-major external_bytes desync");
+        assert_eq!(sum_shared, self.shared_external_bytes, "post-major shared_external_bytes desync");
+        #[cfg(feature = "shared-memory")]
+        assert_eq!(sum_atomic, self.shared_atomic_bytes, "post-major shared_atomic_bytes desync");
     }
 }
 

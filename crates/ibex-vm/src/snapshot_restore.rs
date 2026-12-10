@@ -50,12 +50,17 @@ pub fn restore_snapshot_with_caps(
         .ok_or_else(|| VmError::Verify("invalid IBS0 intrinsics table".into()))?;
     let host_slots = r.ptr()?;
 
+    let target_layout = ibex_heap::Heap::compute_layout(config.max_heap_bytes)
+        .map_err(|e| VmError::Verify(e.into()))?;
+
     // 2. AtomTable
     let atom_len = r.u32()? as usize;
+    r.check_min_bytes(atom_len, 13)?;
     let mut atoms = AtomTable::with_capacity(atom_len.min(4096));
     for _ in 0..atom_len {
         let (s, ptr, tag, sid) = (r.str()?, r.ptr()?, r.u8()?, r.u32()?);
         if tag == 4 {
+            r.check_min_bytes(sid as usize, 2)?;
             let mut units = Vec::with_capacity((sid as usize).min(1024));
             for _ in 0..sid {
                 units.push(r.u16()?);
@@ -73,6 +78,7 @@ pub fn restore_snapshot_with_caps(
     if sym_len == 0 || sym_len > (ibex_value::MAX_SMALL_ID as usize) + 1 {
         return Err(VmError::Verify("invalid IBS0 SymbolTable length".into()));
     }
+    r.check_min_bytes(sym_len, 1)?;
     let mut descriptions = Vec::with_capacity(sym_len.min(1024));
     for _ in 0..sym_len {
         if r.bool_u8()? {
@@ -82,6 +88,7 @@ pub fn restore_snapshot_with_caps(
         }
     }
     let gf_len = r.u32()? as usize;
+    r.check_min_bytes(gf_len, 8)?;
     let mut global_for = HashMap::with_capacity(gf_len.min(1024));
     let mut registered = HashSet::with_capacity(gf_len.min(1024));
     for _ in 0..gf_len {
@@ -109,6 +116,7 @@ pub fn restore_snapshot_with_caps(
     let proto_epoch = r.u32()?;
     let frozen_empty_shape = r.u32()?;
     let sh_len = r.u32()? as usize;
+    r.check_min_bytes(sh_len, 27)?;
     let mut shapes_vec = Vec::with_capacity(sh_len.min(4096));
     for _ in 0..sh_len {
         let id = r.u32()?;
@@ -119,6 +127,7 @@ pub fn restore_snapshot_with_caps(
         let attrs = r.u8()?;
         let flags = r.u16()?;
         let tlen = r.u32()? as usize;
+        r.check_min_bytes(tlen, 9)?;
         let transitions = if tlen == 0 {
             crate::shape::ShapeTransitions::Empty
         } else if tlen == 1 {
@@ -138,6 +147,7 @@ pub fn restore_snapshot_with_caps(
         };
         let prop_map = if (flags & SHAPE_FLAG_DICT) != 0 {
             let mlen = r.u32()? as usize;
+            r.check_min_bytes(mlen, 9)?;
             let mut map = crate::shape::FxHashMap::with_capacity_and_hasher(
                 mlen.min(1024),
                 crate::shape::FxBuildHasher,
@@ -173,17 +183,38 @@ pub fn restore_snapshot_with_caps(
     }
     let shapes = ShapeTable::from_parts(shapes_vec, proto_epoch, frozen_empty_shape);
 
-    // 5. Heap regions + externals
+    // 5. Heap regions + externals — validate region sizes & alignment BEFORE allocating externals or SnapshotCells!
+    // (Exact `saved_old_start` geometry check runs just before `validate_snapshot_image` so
+    // `template_cache` OOM gates still report `OutOfMemory` first.)
+    // @ref LLP 0028.003#21-pre-validation-geometryalignment-check-quadratic-amplification-cap--fallible-snapshotcells-gcrs-gc_snapshotrs-snapshot_validate_restorers — pre-validation geometry & alignment gate
     let tpl = r.bytes()?;
     let saved_old_start = r.u32()?;
     let old_in_b = r.bool_u8()?;
     let old_bytes = r.bytes()?;
+    if tpl.len() < 8 || tpl.len() > TEMPLATE_END as usize || (tpl.len() & 7) != 0 {
+        return Err(VmError::Verify("invalid IBS0 template region size".into()));
+    }
+    if (old_bytes.len() & 7) != 0 {
+        return Err(VmError::Verify("unaligned IBS0 old-space region size".into()));
+    }
+    if old_bytes.len() > target_layout.old_space_size as usize {
+        return Err(VmError::OutOfMemory);
+    }
     let ext_len = r.u32()? as usize;
+    r.check_min_bytes(ext_len, 1)?;
     let mut externals = Vec::with_capacity(ext_len.min(1024));
+    let mut total_ext_bytes = 0usize;
     for _ in 0..ext_len {
         let live = r.bool_u8()?;
         let data = if live {
-            r.bytes()?.to_vec().into_boxed_slice()
+            let slice = r.bytes()?;
+            total_ext_bytes = total_ext_bytes.saturating_add(slice.len());
+            if tpl.len().saturating_add(old_bytes.len()).saturating_add(total_ext_bytes)
+                > target_layout.max_heap_bytes
+            {
+                return Err(VmError::OutOfMemory);
+            }
+            slice.to_vec().into_boxed_slice()
         } else {
             Box::new([])
         };
@@ -199,6 +230,7 @@ pub fn restore_snapshot_with_caps(
 
     // 6. Live RegExpCell offsets
     let re_len = r.u32()? as usize;
+    r.check_min_bytes(re_len, 4)?;
     let mut regexp_ptrs = Vec::with_capacity(re_len.min(1024));
     for _ in 0..re_len {
         regexp_ptrs.push(r.ptr()?);
@@ -207,10 +239,12 @@ pub fn restore_snapshot_with_caps(
     // 7. Embedded `.ibc` modules + materialized per-module string caches
     let mod_count = r.u32()? as usize;
     let active_module = r.u32()?;
+    r.check_min_bytes(mod_count, 8)?;
     let mut saved_modules = Vec::with_capacity(mod_count.min(64));
     for _ in 0..mod_count {
         let mod_bytes = r.bytes()?;
         let ms_len = r.u32()? as usize;
+        r.check_min_bytes(ms_len, 4)?;
         let mut mod_strings = Vec::with_capacity(ms_len.min(4096));
         for _ in 0..ms_len {
             mod_strings.push(r.ptr()?);
@@ -220,16 +254,19 @@ pub fn restore_snapshot_with_caps(
 
     // 8. Bound callbacks + promise tables
     let ps_len = r.u32()? as usize;
+    r.check_min_bytes(ps_len, 1)?;
     let mut promise_settled = Vec::with_capacity(ps_len.min(1024));
     for _ in 0..ps_len {
         promise_settled.push(r.bool_u8()?);
     }
     let cr_len = r.u32()? as usize;
+    r.check_min_bytes(cr_len, 4)?;
     let mut combinator_remaining = Vec::with_capacity(cr_len.min(1024));
     for _ in 0..cr_len {
         combinator_remaining.push(r.u32()?);
     }
     let cb_len = r.u32()? as usize;
+    r.check_min_bytes(cb_len, 5)?;
     let mut bound_callbacks = Vec::with_capacity(cb_len.min(1024));
     for _ in 0..cb_len {
         let tag = r.u8()?;
@@ -259,6 +296,7 @@ pub fn restore_snapshot_with_caps(
                 let target = Value(r.u64()?);
                 let this_arg = Value(r.u64()?);
                 let n = r.u32()? as usize;
+                r.check_min_bytes(n, 8)?;
                 let mut preset_args = Vec::with_capacity(n.min(256));
                 for _ in 0..n {
                     preset_args.push(Value(r.u64()?));
@@ -292,12 +330,14 @@ pub fn restore_snapshot_with_caps(
     }
     let abort_signal_atom = r.u32()?;
     let ext_n = r.u32()? as usize;
+    r.check_min_bytes(ext_n, 6)?;
     let mut ext_natives = Vec::with_capacity(ext_n.min(64));
     for _ in 0..ext_n {
         ext_natives.push((r.u16()?, r.str()?));
     }
 
     let cap_n = r.u32()? as usize;
+    r.check_min_bytes(cap_n, 8)?;
     if cap_n != bindings.len() {
         return Err(VmError::Verify(format!(
             "IBS0 prelude HostCap binding count mismatch: expected {cap_n}, got {}",
@@ -322,6 +362,7 @@ pub fn restore_snapshot_with_caps(
     }
 
     let tc_len = r.u32()? as usize;
+    r.check_min_bytes(tc_len, 16)?;
     let tc_entry_overhead = core::mem::size_of::<((u32, String), Value)>().max(1);
     if tc_len > config.max_heap_bytes / tc_entry_overhead {
         return Err(VmError::OutOfMemory);
@@ -369,6 +410,13 @@ pub fn restore_snapshot_with_caps(
         }
     }
 
+    let expected_old_start = target_layout.old_start_for(old_in_b);
+    if saved_old_start != expected_old_start {
+        return Err(VmError::Verify(format!(
+            "IBS0 snapshot heap geometry mismatch: expected old_start={expected_old_start}, got {saved_old_start}"
+        )));
+    }
+
     // Complete pre-install validation of the bounded heap & root graph!
     validate_snapshot_image(
         tpl,
@@ -404,6 +452,7 @@ pub fn restore_snapshot_with_caps(
     vm.heap
         .restore_snapshot_regions(tpl, old_in_b, old_bytes, externals)
         .map_err(|_| VmError::OutOfMemory)?;
+    vm.heap.assert_structural_invariants();
 
     vm.locked_down = locked_down;
     vm.rng_state = rng_state;
@@ -476,6 +525,9 @@ pub fn restore_snapshot_with_caps(
     vm.sync_kernel_aux_bytes()
         .map_err(|_| VmError::OutOfMemory)?;
     vm.sync_state_from_heap();
+    if cfg!(debug_assertions) || vm.heap.gc_stress {
+        vm.assert_heap_wf();
+    }
     Ok(vm)
 }
 
@@ -675,7 +727,11 @@ fn validate_shape_table(
         }
     }
 
-    // Precompute per-shape required slot count and accessor slot list.
+    // Precompute per-shape required slot count and accessor slot list with a hard cumulative
+    // cap preventing O(N^2) memory amplification on deep chained accessor shape tables
+    // (`LLP 0028.003` §2.1).
+    let max_total_accessor_slots = n_shapes.saturating_mul(16).clamp(65_536, 1_048_576);
+    let mut total_accessor_slots = 0usize;
     let mut summaries = Vec::with_capacity(n_shapes);
     for (idx, sh) in shapes.shapes.iter().enumerate() {
         if idx == 0 {
@@ -693,6 +749,12 @@ fn validate_shape_table(
                     let s = desc.slot as usize;
                     min_slots = min_slots.max(s + 1);
                     if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        total_accessor_slots = total_accessor_slots.saturating_add(1);
+                        if total_accessor_slots > max_total_accessor_slots {
+                            return Err(VmError::Verify(
+                                "IBS0 shape accessor summary budget exceeded".into(),
+                            ));
+                        }
                         accessor_slots.push(s);
                     }
                 }
@@ -708,6 +770,12 @@ fn validate_shape_table(
                     let slot = s.slot as usize;
                     min_slots = min_slots.max(slot + 1);
                     if (s.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        total_accessor_slots = total_accessor_slots.saturating_add(1);
+                        if total_accessor_slots > max_total_accessor_slots {
+                            return Err(VmError::Verify(
+                                "IBS0 shape accessor summary budget exceeded".into(),
+                            ));
+                        }
                         accessor_slots.push(slot);
                     }
                 } else if s.parent == 0 {
