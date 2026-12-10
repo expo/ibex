@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// Maximum bytecode byte length for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_CODE_LEN: u32 = 112;
+pub const MAX_FAST_LEAF_CODE_LEN: u32 = 220;
 
 /// Maximum decoded instruction count for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_INSTS: usize = 48;
+pub const MAX_FAST_LEAF_INSTS: usize = 88;
 
 /// Maximum virtual register count for a speculative fast-leaf function.
 pub const MAX_FAST_LEAF_REGS: u16 = 24;
@@ -31,7 +31,7 @@ pub const MAX_INLINE_FAST_LEAVES: usize = 8;
 
 /// Maximum fast-leaf functions routed through the shared per-module `{prefix}_dispatch_fast_leaf`
 /// helper (zero per-callsite code bloat on large multi-function bundles).
-pub const MAX_DISPATCH_FAST_LEAVES: usize = 64;
+pub const MAX_DISPATCH_FAST_LEAVES: usize = 128;
 
 /// Returns `true` when `op` is supported by the speculative fast-leaf emitter
 /// (forward-only jumps; `PutOwnBySlot` is validated separately against freshly allocated

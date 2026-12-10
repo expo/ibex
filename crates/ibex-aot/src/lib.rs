@@ -107,6 +107,7 @@ struct PreparedModule<'a> {
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
     compiled_fns: std::collections::BTreeSet<u32>,
     unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32>,
+    upval_fn_hints: std::collections::BTreeMap<(u32, u8), u32>,
     num_leaves: Vec<(u32, u16, Option<u64>)>,
     numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
 }
@@ -228,6 +229,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             unique_fn_by_name.insert(se.raw, fa.fn_id);
         }
     }
+    let upval_fn_hints = infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     Ok(PreparedModule {
         view,
         hash,
@@ -239,9 +241,151 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         dispatch_leaf_set,
         compiled_fns,
         unique_fn_by_name,
+        upval_fn_hints,
         num_leaves,
         numeric_twins,
     })
+}
+
+/// Infer module-local `GetUpval` -> `callee_fn_id` devirtualization hints across
+/// `NewClosure`, `NewCell`/`StoreCell`, `PutByIdx(0)`/`PutByVal(0)`, and `SetClosureUpval`
+/// (up to 3 fixpoint passes with deferred hoisted-binding resolution).
+fn infer_upval_fn_hints(
+    view: &ibex_bc::ModuleView<'_>,
+    nf: u32,
+    analyses: &[Option<analyze::FuncAnalysis>],
+    compiled_fns: &std::collections::BTreeSet<u32>,
+) -> std::collections::BTreeMap<(u32, u8), u32> {
+    use crate::analyze::DecodedOp;
+    let mut hints = std::collections::BTreeMap::new();
+    if compiled_fns.is_empty() {
+        return hints;
+    }
+    let is_callable_hint = |cid: u32| -> bool {
+        compiled_fns.contains(&cid)
+            && view
+                .function_meta(cid)
+                .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
+    };
+    let mut extra_fas: Vec<analyze::FuncAnalysis> = Vec::new();
+    for id in 0..nf {
+        if analyses[id as usize].is_none()
+            && let Ok(fa) = analyze::analyze_function(view, id)
+        {
+            extra_fas.push(fa);
+        }
+    }
+    for _pass in 0..3 {
+        let prev_len = hints.len();
+        for fa in analyses.iter().flatten().chain(extra_fas.iter()) {
+            let mut reg_cl: [Option<u32>; 256] = [None; 256];
+            let mut reg_box_fn: [Option<u32>; 256] = [None; 256];
+            let mut set_uvs: Vec<(u32, u8, u8)> = Vec::new();
+            let mut prev_zero: Option<u8> = None;
+            for inst in &fa.insts {
+                match inst.op {
+                    DecodedOp::LoadZero(d) => {
+                        reg_cl[d as usize] = None;
+                        reg_box_fn[d as usize] = None;
+                        prev_zero = Some(d);
+                        continue;
+                    }
+                    DecodedOp::NewClosure { dst, fn_id, .. } => {
+                        reg_cl[dst as usize] = Some(u32::from(fn_id));
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::NewClosure1 { dst, fn_id, uv } => {
+                        let target_fid = u32::from(fn_id);
+                        reg_cl[dst as usize] = Some(target_fid);
+                        reg_box_fn[dst as usize] = None;
+                        if let Some(cid) = reg_cl[uv as usize].or(reg_box_fn[uv as usize]) {
+                            if is_callable_hint(cid) {
+                                hints.entry((target_fid, 0)).or_insert(cid);
+                            }
+                        } else {
+                            set_uvs.push((target_fid, 0, uv));
+                        }
+                    }
+                    DecodedOp::GetUpval { dst, idx } => {
+                        let h = hints.get(&(fa.fn_id, idx)).copied();
+                        reg_cl[dst as usize] = h;
+                        reg_box_fn[dst as usize] = h;
+                    }
+                    DecodedOp::GetUpvals { dst, start, count } => {
+                        for i in 0..count {
+                            let d = dst as usize + i as usize;
+                            if let (true, Some(u_idx)) = (d < 256, start.checked_add(i)) {
+                                let h = hints.get(&(fa.fn_id, u_idx)).copied();
+                                reg_cl[d] = h;
+                                reg_box_fn[d] = h;
+                            }
+                        }
+                    }
+                    DecodedOp::NewCell { dst, src } => {
+                        reg_cl[dst as usize] = None;
+                        reg_box_fn[dst as usize] = reg_cl[src as usize];
+                    }
+                    DecodedOp::StoreCell { cell, val } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[cell as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::LoadCell { dst, cell } => {
+                        reg_cl[dst as usize] = reg_box_fn[cell as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::PutByIdx { obj, val, idx: 0 } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::PutByVal { obj, key, val } if prev_zero == Some(key) => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::GetByIdx { dst, obj, idx: 0 } => {
+                        reg_cl[dst as usize] = reg_box_fn[obj as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::Mov { dst, src } => {
+                        reg_cl[dst as usize] = reg_cl[src as usize];
+                        reg_box_fn[dst as usize] = reg_box_fn[src as usize];
+                    }
+                    DecodedOp::SetClosureUpval { cl, idx, val } => {
+                        if let Some(target_fid) = reg_cl[cl as usize] {
+                            if let Some(cid) = reg_cl[val as usize].or(reg_box_fn[val as usize]) {
+                                if is_callable_hint(cid) {
+                                    hints.entry((target_fid, idx)).or_insert(cid);
+                                }
+                            } else {
+                                set_uvs.push((target_fid, idx, val));
+                            }
+                        }
+                    }
+                    op => {
+                        let (_, defs) = analyze::op_use_def(op, fa.meta.num_regs);
+                        for r in defs.iter() {
+                            reg_cl[r as usize] = None;
+                            reg_box_fn[r as usize] = None;
+                        }
+                    }
+                }
+                prev_zero = None;
+            }
+            for (target_fid, idx, val_reg) in set_uvs {
+                if let Some(cid) = reg_box_fn[val_reg as usize]
+                    && is_callable_hint(cid)
+                {
+                    hints.entry((target_fid, idx)).or_insert(cid);
+                }
+            }
+        }
+        if hints.len() == prev_len {
+            break;
+        }
+    }
+    hints
 }
 
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
@@ -259,15 +403,11 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
     // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
-    let _ = writeln!(out, "#define {prefix}_ool_unpack_sv ibex_aot_ool_unpack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
     let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
-    let _ = writeln!(out, "#define {prefix}_ool_get_upval ibex_aot_ool_get_upval");
-    let _ = writeln!(out, "#define {prefix}_ool_load_cell ibex_aot_ool_load_cell");
     let _ = writeln!(out, "#define {prefix}_ool_store_cell ibex_aot_ool_store_cell");
-    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval");
-    let _ = writeln!(out, "#define {prefix}_ool_fill_undef ibex_aot_ool_fill_undef\n");
+    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval\n");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
 
@@ -436,14 +576,16 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     if has_dispatch_leaves {
         fast_leaf::emit_fast_leaf_dispatcher(&mut out, prefix, &prep.dispatch_leaves);
     }
+    let selective_mode =
+        opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
-        selective_aot: opts.compile_mask.is_some()
-            && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize,
+        selective_mode,
     };
     let active_fb = opts
         .pgo_feedback
@@ -856,14 +998,16 @@ fn compile_aot_sharded(
         buckets[cur_shard].push(fa);
         cur_weight += w;
     }
+    let selective_mode = emit_opts.compile_mask.is_some()
+        && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
-        selective_aot: emit_opts.compile_mask.is_some()
-            && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize,
+        selective_mode,
     };
     let active_fb = emit_opts
         .pgo_feedback
@@ -1220,18 +1364,23 @@ mod aot_inline_and_selective_tests {
 
     #[test]
     fn selective_aot_keeps_inline_pics_on_loopless_hot_fns_in_large_modules() {
-        // Build a module with >32 functions so full AOT triggers the loopless compact_ics penalty,
-        // while selective AOT (`compile_mask: Some(...)`) keeps inline GetById PICs on hot fns.
+        // Build a large module (>96 functions, >128B hot fn) so full-module AOT triggers
+        // `large_unselected` compact_ics, while selective AOT (`compile_mask: Some(...)`) keeps
+        // inline GetById PICs on selected loopless hot fns.
         let mut src = String::new();
-        for i in 0..36 {
+        for i in 0..100 {
             src.push_str(&format!("function pad{i}(x) {{ return x + {i}; }}\n"));
         }
-        src.push_str("function hotRead(o) { return o.a + o.b; }\nhotRead({ a: 1, b: 2 });\n");
+        src.push_str("function hotRead(o) {\n  let s = o.a;\n");
+        for i in 0..24 {
+            src.push_str(&format!("  s += o.p{i};\n"));
+        }
+        src.push_str("  return s;\n}\nhotRead({ a: 1 });\n");
 
         let ibc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default())
             .expect("compile_source failed");
         let view = ibex_bc::verify_module_header(&ibc).expect("verify header");
-        assert!(view.header.num_functions > 32);
+        assert!(view.header.num_functions > 96);
 
         let hot_id = (0..view.header.num_functions)
             .find(|&id| {
@@ -1240,6 +1389,7 @@ mod aot_inline_and_selective_tests {
                     .is_some_and(|se| !se.is_two_byte && se.raw == b"hotRead")
             })
             .expect("hotRead fn_id");
+        assert!(view.function_meta(hot_id).unwrap().code_len > 128);
 
         let mut mask = vec![false; view.header.num_functions as usize];
         mask[hot_id as usize] = true;
@@ -1257,19 +1407,23 @@ mod aot_inline_and_selective_tests {
             );
             let start = c.find(&sig).expect("fn body");
             let rest = &c[start..];
-            let end = rest.find("\n}\n").expect("fn end");
+            let body = &rest[sig.len()..];
+            let end = body
+                .find("\nIBEX_AOT_FN_LINK ")
+                .or_else(|| body.find("\nstatic const IbexAotFn "))
+                .map_or(rest.len(), |i| sig.len() + i);
             rest[..end].to_string()
         };
 
         let full_body = extract_fn(&full_c);
         let sel_body = extract_fn(&sel_c);
         assert!(
-            full_body.contains("ibex_aot_compact_get_by_id"),
-            "full-module AOT should still use compact_ics on loopless fns when num_functions > 32"
+            full_body.contains("#define try_pack_sv_fast") && !full_body.contains("_cse_hdr_0"),
+            "full-module AOT should still use compact_ics/OOL on unselected fns when num_functions > 96 and code_len > 128"
         );
         assert!(
-            !sel_body.contains("ibex_aot_compact_get_by_id"),
-            "selective AOT must NOT force compact_ics on selected loopless hot fns"
+            !sel_body.contains("#define try_pack_sv_fast") && sel_body.contains("_cse_hdr_0"),
+            "selective AOT must NOT force compact_ics/OOL on selected loopless hot fns"
         );
     }
 }

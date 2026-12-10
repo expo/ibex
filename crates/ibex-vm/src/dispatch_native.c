@@ -293,21 +293,10 @@ int ibex_try_call_native_fast(
         *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0])));
         return 1;
     } else if (bid == BID_ARRAY_IS_ARRAY) {
-        /* Array.isArray(x) inline C fast path (falls back to Rust only for Proxy) */
-        if (slow_argc == 0u || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT) {
-            *out_res = ETAG_FALSE;
-            return 1;
-        }
+        /* Array.isArray(x) inline C fast path (falls back to Rust only for nested/revoked Proxy) */
+        if (slow_argc == 0u) { *out_res = ETAG_FALSE; return 1; }
+        if (inline_try_array_is_array(vm, cage, slow_args[0], out_res)) return 1;
         uint32_t obj_off = (uint32_t)slow_args[0];
-        uint8_t k = cage[obj_off];
-        if (k == CELL_ARRAY || obj_off == vm->array_proto) {
-            *out_res = ETAG_TRUE;
-            return 1;
-        }
-        if (k != CELL_PROXY) {
-            *out_res = ETAG_FALSE;
-            return 1;
-        }
         uint32_t revoked, target;
         memcpy(&revoked, cage + obj_off + 4, 4);
         memcpy(&target, cage + obj_off + 8, 4);
@@ -1326,20 +1315,9 @@ int ibex_try_call_native_fast(
         /* Object.is(a, b) C fast path */
         uint64_t a = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
         uint64_t b = (slow_argc >= 2u) ? slow_args[1] : ETAG_UNDEFINED;
-        if (a < FIRST_TAG_BITS && b < FIRST_TAG_BITS) {
-            double da = u64_to_f64(a), db = u64_to_f64(b);
-            if (da != da && db != db) { *out_res = ETAG_TRUE; return 1; }
-            if (da == 0.0 && db == 0.0) { *out_res = (a == b) ? ETAG_TRUE : ETAG_FALSE; return 1; }
-            *out_res = (da == db) ? ETAG_TRUE : ETAG_FALSE;
-            return 1;
-        }
-        if (a == b) { *out_res = ETAG_TRUE; return 1; }
+        if (inline_try_object_is(a, b, out_res)) return 1;
         if ((a & PTAG_MASK) == PTAG_STRING && (b & PTAG_MASK) == PTAG_STRING) {
             *out_res = inline_str_strict_eq(vm, cage, a, b) ? ETAG_TRUE : ETAG_FALSE;
-            return 1;
-        }
-        if ((a & PTAG_MASK) != PTAG_BIGINT || (b & PTAG_MASK) != PTAG_BIGINT) {
-            *out_res = ETAG_FALSE;
             return 1;
         }
     } else if (bid == BID_NUMBER_TO_STRING && slow_this < FIRST_TAG_BITS && !vm->gc_stress) {

@@ -44,6 +44,27 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
                 let id = fn_id as u32;
                 return ctx.hints.compiled_fns.contains(&id).then_some(id);
             }
+            DecodedOp::GetUpval { dst, idx } if dst == reg => {
+                return ctx.hints.upval_fn_hints.get(&(ctx.fa.fn_id, idx)).copied();
+            }
+            DecodedOp::GetUpvals { dst, start, count }
+                if reg >= dst && (reg as usize) < (dst as usize) + (count as usize) =>
+            {
+                return ctx
+                    .hints
+                    .upval_fn_hints
+                    .get(&(ctx.fa.fn_id, start.wrapping_add(reg - dst)))
+                    .copied();
+            }
+            DecodedOp::LoadCell { dst, cell } if dst == reg => reg = cell,
+            DecodedOp::GetByIdx { dst, obj, idx: 0 } if dst == reg => reg = obj,
+            DecodedOp::GetByVal { dst, obj, key } if dst == reg => {
+                if i > 0 && matches!(ctx.fa.insts[i - 1].op, DecodedOp::LoadZero(z) if z == key) {
+                    reg = obj;
+                    continue;
+                }
+                return None;
+            }
             DecodedOp::Mov { dst, src } if dst == reg => reg = src,
             op => {
                 let (_, defs) = crate::analyze::op_use_def(op, ctx.fa.meta.num_regs);
@@ -85,7 +106,8 @@ fn emit_compact_call_site(
         "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;"
     );
     let use_inline_leaf = !ctx.use_ool_helpers && (1..=4).contains(&argc);
-    if argc > 0 && !use_inline_leaf {
+    let use_reg_compact = argc <= 2;
+    if argc > 0 && !use_inline_leaf && !use_reg_compact {
         let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
     }
     let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
@@ -123,6 +145,12 @@ fn emit_compact_call_site(
             "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; _fl_hit = ibex_aot_call_leaf_{argc}(vm, cage, _cv, _tv, {}, &_cret); }}",
             arg_exprs.join(", ")
         );
+    } else if use_reg_compact && argc > 0 {
+        let _ = writeln!(
+            out,
+            "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ _is_nat = 1; uint64_t _na[{argc}] = {{ {} }}; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, _na, {argc}u, &_cret); }}",
+            arg_exprs.join(", ")
+        );
     } else {
         let _ = writeln!(
             out,
@@ -132,16 +160,30 @@ fn emit_compact_call_site(
     let fl_likely = hint.is_some_and(|id| ctx.hints.dispatch_leaf_set.contains(&id));
     let miss_expect = if fl_likely { 0 } else { 1 };
     let _ = writeln!(out, "      if (__builtin_expect(!_fl_hit, {miss_expect})) {{");
-    if use_inline_leaf {
+    if use_inline_leaf && !use_reg_compact {
         let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", arg_exprs.join(", "));
     }
     let _ = write!(out, "      ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, "\n      if (_is_nat) {{");
-    let _ = writeln!(out, "          _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, {arg_ptr}, {argc}u);");
+    if use_reg_compact && argc > 0 {
+        let _ = writeln!(
+            out,
+            "          uint64_t _na[{argc}] = {{ {} }}; _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, _na, {argc}u);",
+            arg_exprs.join(", ")
+        );
+    } else {
+        let _ = writeln!(out, "          _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, {arg_ptr}, {argc}u);");
+    }
     let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }}");
     let _ = writeln!(out, "      }} else {{");
-    let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
+    if use_reg_compact {
+        let a0 = arg_exprs.first().map(String::as_str).unwrap_or("ETAG_UNDEFINED");
+        let a1 = arg_exprs.get(1).map(String::as_str).unwrap_or("ETAG_UNDEFINED");
+        let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call_reg(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {a0}, {a1}, {argc}u, {dst}u, &_cret);");
+    } else {
+        let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
+    }
     let _ = writeln!(out, "          if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
     let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
     let _ = writeln!(out, "      }}");
@@ -253,10 +295,10 @@ pub(super) fn emit_call(
             let arg_r = base + 2 + i;
             let _ = writeln!(out, "              _nr[{i}u] = r{arg_r};");
         }
-        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
+        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     } else {
         let _ = writeln!(out, "              for (uint32_t _i = 0; _i < {argc}u; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
-        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
+        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     }
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
@@ -419,7 +461,7 @@ pub(super) fn emit_direct_call(
     for (i, &ar) in args.iter().enumerate() {
         let _ = writeln!(out, "              _nr[{i}u] = r{ar};");
     }
-    let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_ool_fill_undef(_nr, {argc}u, _nregs);");
+    let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = _tv;");
     if ctx.frame_backed && live_in != live_after {

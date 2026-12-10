@@ -481,7 +481,7 @@ console.log(hotWide(arr, svArr) + ":" + globalThis.G_MUL);
     // does NOT emit static helper bodies or dead `ool_clear_dead*` functions!
     let c_src = ibex_aot::emit_c_module_with_options(&ibc, &EmitOptions::default())
         .expect("emit_c_module_with_options failed");
-    assert!(c_src.contains("ibex_aot_ool_unpack_sv"));
+    assert!(c_src.contains("ibex_aot_ool_try_pack_sv"));
     assert!(c_src.contains("ibex_aot_compact_get_by_val"));
     assert!(!c_src.contains("ool_clear_dead64"));
     assert!(

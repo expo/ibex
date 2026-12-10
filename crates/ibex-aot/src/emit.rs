@@ -54,9 +54,10 @@ pub struct ModuleCallHints<'a> {
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
+    pub upval_fn_hints: &'a BTreeMap<(u32, u8), u32>,
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
-    pub selective_aot: bool,
+    pub selective_mode: bool,
 }
 
 pub(crate) struct EmitCtx<'a> {
@@ -207,10 +208,15 @@ pub fn emit_function(
     let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS
         || fa.label_pcs.len() > 64
         || (view.header.num_functions > 96 && nregs > 24 && fa.label_pcs.len() > 24);
+    let pgo_hot = feedback.is_some_and(|fb| {
+        fb.ic_kinds
+            .range((fn_id, 0)..=(fn_id, u8::MAX))
+            .any(|(_, &kind)| kind != crate::pgo_feedback::IcFeedbackKind::Cold)
+    });
+    let large_unselected = !hints.selective_mode && !pgo_hot && view.header.num_functions > 96;
     let use_ool_helpers = frame_backed
-        || fa.meta.code_len > 2048
-        || (!fa.has_loops && fa.meta.code_len > 512)
-        || (view.header.num_functions > 96 && fa.meta.code_len > 128);
+        || fa.meta.code_len > 4096
+        || (large_unselected && fa.meta.code_len > 128);
     if use_ool_helpers {
         let _ = writeln!(out, "#define try_pack_sv_fast {prefix}_ool_try_pack_sv");
         let _ = writeln!(out, "#define inline_truthy {prefix}_ool_truthy");
@@ -268,9 +274,7 @@ pub fn emit_function(
 
     let compact_ics = fa.label_pcs.len() > 24
         || fa.meta.code_len > 2048
-        || (!hints.selective_aot
-            && ((!fa.has_loops && view.header.num_functions > 32)
-                || (view.header.num_functions > 96 && fa.meta.code_len > 128)));
+        || (large_unselected && fa.meta.code_len > 128);
     let call_count = fa
         .insts
         .iter()
@@ -291,8 +295,10 @@ pub fn emit_function(
             )
         })
         .count();
-    let compact_calls =
-        compact_ics || call_count >= 5 || fa.meta.code_len > 512 || (view.header.num_functions > 96 && call_count >= 1);
+    let compact_calls = compact_ics
+        || call_count >= 10
+        || fa.meta.code_len > 1536
+        || (large_unselected && call_count >= 1);
     let cse = plan_get_by_id_cse(fa, compact_ics, feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
@@ -1136,10 +1142,11 @@ fn emit_inst(
         }
 
         DecodedOp::NewRestArray { dst, start } => {
-            // Do NOT clear dead slots in fp->regs before ibex_slow_new_rest_array:
-            // incoming arguments in fp->regs[start..fp->argc] are live for NewRestArray
-            // even when not bound to named parameter registers.
-            let _ = write!(out, "    {{ ");
+            // Fast path matching `dispatch_call.inc.c`: allocate rest array in nursery directly
+            // from `fp->regs[start..fp->argc]` without spills or Rust FFI. On fallback, do NOT
+            // clear dead slots in `fp->regs`: incoming args in `fp->regs[start..fp->argc]` stay live.
+            let _ = writeln!(out, "    {{ uint64_t _r;");
+            let _ = write!(out, "      if (__builtin_expect(!ibex_try_new_rest_array_fast(vm, cage, fp, {start}u, &_r), 0)) {{ ");
             if !ctx.frame_backed {
                 for r in live_after.iter() {
                     let _ = write!(out, "fp->regs[{r}] = r{r}; ");
@@ -1147,10 +1154,10 @@ fn emit_inst(
             }
             let _ = write!(
                 out,
-                "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); uint64_t _r = ibex_slow_new_rest_array(vm, {start}u); "
+                "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); _r = ibex_slow_new_rest_array(vm, {start}u); "
             );
             ctx.check_slow(out, inst_idx, pc, live_after);
-            let _ = writeln!(out, " r{dst} = _r; }}");
+            let _ = writeln!(out, " }} r{dst} = _r; }}");
         }
 
         DecodedOp::Throw(reg) => {
