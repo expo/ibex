@@ -12,6 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef IBEX_DISPATCH_CELL_LAYOUT_H
+#  include "dispatch_cell_layout.h"
+#endif
 
 /* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
 #define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
@@ -674,15 +677,18 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 }
 
 IBEX_ALWAYS_INLINE int try_pack_sv_fast(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_sv != NULL);
     if (__builtin_expect(pack_sv_noalloc(v, out_sv), 1)) return 1;
     if (__builtin_expect(v >= FIRST_TAG_BITS, 0)) __builtin_trap();
-    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + SIZE_BOXED_DOUBLE_CELL <= vm->nursery_end, 1)) {
         uint32_t off = vm->nursery_ptr;
-        vm->nursery_ptr = off + 16u;
+        vm->nursery_ptr = off + SIZE_BOXED_DOUBLE_CELL;
+        IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
         uint8_t *p = cage + off;
         uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
         memcpy(p, &hdr64, 8);
-        memcpy(p + 8, &v, 8);
+        memcpy(p + OFF_BD_VALUE, &v, 8);
         *out_sv = off | STAG_BOXED_DOUBLE;
         return 1;
     }
@@ -760,6 +766,7 @@ IBEX_ALWAYS_INLINE int ept_resolve(
     uint8_t **out_ptr,
     uint32_t *out_len
 ) {
+    IBEX_ASSERT(vm != NULL && out_ptr != NULL && out_len != NULL);
     if (__builtin_expect(handle == 0u, 0)) return 0;
     const EptEntry *e;
     if (__builtin_expect((handle & EPT_ARENA_BIT) == 0u, 1)) {
@@ -881,22 +888,22 @@ IBEX_ALWAYS_INLINE int str_raw_view(
 ) {
     uint32_t kind = meta & 0xffu;
     uint32_t units;
-    memcpy(&units, cell + 4, 4);
+    memcpy(&units, cell + OFF_HDR_EXTRA, 4);
     if (__builtin_expect(units > 0x7fffffffu, 0)) return 0;
     uint64_t need = (meta & FLAG_TWO_BYTE) ? ((uint64_t)units * 2u) : (uint64_t)units;
     if (__builtin_expect(kind == CELL_STRING_INLINE, 1)) {
         uint32_t cbytes;
-        memcpy(&cbytes, cell + 12, 4);
+        memcpy(&cbytes, cell + OFF_STR_INLINE_BYTE_LEN, 4);
         if (__builtin_expect(need > (uint64_t)cbytes || cbytes > 0x7fffffffu, 0)) return 0;
-        *out_data = cell + 16;
+        *out_data = cell + OFF_STR_INLINE_DATA;
         *out_units = units;
         *out_bytes = (uint32_t)need;
         return 1;
     }
     if (kind == CELL_STRING_EXT) {
         uint32_t handle, cbytes;
-        memcpy(&handle, cell + 16, 4);
-        memcpy(&cbytes, cell + 24, 4);
+        memcpy(&handle, cell + OFF_STR_EXT_EPT, 4);
+        memcpy(&cbytes, cell + OFF_STR_EXT_BYTE_LEN, 4);
         uint8_t *ep;
         uint32_t elen;
         if (__builtin_expect(!ept_resolve(vm, handle, EPT_KIND_STRING, &ep, &elen), 0)) return 0;
@@ -908,9 +915,9 @@ IBEX_ALWAYS_INLINE int str_raw_view(
     }
     if (kind == CELL_STRING_SLICE) {
         uint32_t boff, blen, parent_off;
-        memcpy(&boff, cell + 12, 4);
-        memcpy(&blen, cell + 16, 4);
-        memcpy(&parent_off, cell + 20, 4);
+        memcpy(&boff, cell + OFF_STR_SLICE_BYTE_OFF, 4);
+        memcpy(&blen, cell + OFF_STR_SLICE_BYTE_LEN, 4);
+        memcpy(&parent_off, cell + OFF_STR_SLICE_PARENT, 4);
         if (__builtin_expect(need > (uint64_t)blen || blen > 0x7fffffffu, 0)) return 0;
         const uint8_t *p = cage + parent_off;
         uint32_t pmeta; memcpy(&pmeta, p, 4);
@@ -918,13 +925,13 @@ IBEX_ALWAYS_INLINE int str_raw_view(
         const uint8_t *pdata;
         if (pk == CELL_STRING_INLINE) {
             uint32_t pbytes;
-            memcpy(&pbytes, p + 12, 4);
+            memcpy(&pbytes, p + OFF_STR_INLINE_BYTE_LEN, 4);
             if (__builtin_expect((uint64_t)boff + (uint64_t)blen > (uint64_t)pbytes, 0)) return 0;
-            pdata = p + 16;
+            pdata = p + OFF_STR_INLINE_DATA;
         } else if (pk == CELL_STRING_EXT) {
             uint32_t handle, cbytes;
-            memcpy(&handle, p + 16, 4);
-            memcpy(&cbytes, p + 24, 4);
+            memcpy(&handle, p + OFF_STR_EXT_EPT, 4);
+            memcpy(&cbytes, p + OFF_STR_EXT_BYTE_LEN, 4);
             uint8_t *ep;
             uint32_t elen;
             if (__builtin_expect(!ept_resolve(vm, handle, EPT_KIND_STRING, &ep, &elen), 0)) return 0;
@@ -1013,18 +1020,18 @@ IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t t
     uint64_t u = ETAG_UNDEFINED;
     if (__builtin_expect(n <= 12u, 1)) {
         switch (n) {
-            case 12: p[11] = u; /* fallthrough */
-            case 11: p[10] = u; /* fallthrough */
-            case 10: p[9] = u;  /* fallthrough */
-            case 9:  p[8] = u;  /* fallthrough */
-            case 8:  p[7] = u;  /* fallthrough */
-            case 7:  p[6] = u;  /* fallthrough */
-            case 6:  p[5] = u;  /* fallthrough */
-            case 5:  p[4] = u;  /* fallthrough */
-            case 4:  p[3] = u;  /* fallthrough */
-            case 3:  p[2] = u;  /* fallthrough */
-            case 2:  p[1] = u;  /* fallthrough */
-            case 1:  p[0] = u;  /* fallthrough */
+            case 12: p[11] = u; IBEX_FALLTHROUGH;
+            case 11: p[10] = u; IBEX_FALLTHROUGH;
+            case 10: p[9] = u;  IBEX_FALLTHROUGH;
+            case 9:  p[8] = u;  IBEX_FALLTHROUGH;
+            case 8:  p[7] = u;  IBEX_FALLTHROUGH;
+            case 7:  p[6] = u;  IBEX_FALLTHROUGH;
+            case 6:  p[5] = u;  IBEX_FALLTHROUGH;
+            case 5:  p[4] = u;  IBEX_FALLTHROUGH;
+            case 4:  p[3] = u;  IBEX_FALLTHROUGH;
+            case 3:  p[2] = u;  IBEX_FALLTHROUGH;
+            case 2:  p[1] = u;  IBEX_FALLTHROUGH;
+            case 1:  p[0] = u;  IBEX_FALLTHROUGH;
             default: break;
         }
         return;
@@ -1051,16 +1058,16 @@ IBEX_ALWAYS_INLINE int inline_pic_get_proto_synth(
     if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
         if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
             uint32_t sv;
-            memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
+            memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
             *out_val = unpack_sv(cage, sv);
             return 1;
         } else if (kd == PIC_PROTO_OVERFLOW) {
             uint32_t ov_off, ov_len, sv;
-            memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
+            memcpy(&ov_off, cage + e->aux_u32 + OFF_OBJ_OVERFLOW, 4);
             if (__builtin_expect(ov_off != 0u, 1)) {
-                memcpy(&ov_len, cage + ov_off + 8, 4);
+                memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
                 if (__builtin_expect(e->slot < ov_len, 1)) {
-                    memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
+                    memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)e->slot * 4u, 4);
                     *out_val = unpack_sv(cage, sv);
                     return 1;
                 }
@@ -1092,7 +1099,7 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
     uint32_t ke = e->kind_epoch;
     uint32_t kd = ke & 0xffu;
     if (kd == PIC_REGEXP_LAST_INDEX) {
-        uint32_t sv; memcpy(&sv, obj + 20, 4);
+        uint32_t sv; memcpy(&sv, obj + OFF_RE_LAST_INDEX, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
     }
@@ -1101,15 +1108,15 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
             *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
             return 1;
         } else if (kd == PIC_TA_BYTE_LEN) {
-            uint32_t bl; memcpy(&bl, obj + 16, 4);
+            uint32_t bl; memcpy(&bl, obj + OFF_TA_BYTE_LEN, 4);
             *out_val = f64_to_u64((double)bl);
             return 1;
         } else if (kd == PIC_TA_BYTE_OFFSET) {
-            uint32_t bo; memcpy(&bo, obj + 12, 4);
+            uint32_t bo; memcpy(&bo, obj + OFF_TA_BYTE_OFFSET, 4);
             *out_val = f64_to_u64((double)bo);
             return 1;
         } else if (kd == PIC_TA_BUFFER) {
-            uint32_t ab_off; memcpy(&ab_off, obj + 8, 4);
+            uint32_t ab_off; memcpy(&ab_off, obj + OFF_TA_BUFFER, 4);
             *out_val = PTAG_OBJECT | (uint64_t)ab_off;
             return 1;
         } else if (kd == PIC_AB_BYTE_LEN) {
@@ -1117,16 +1124,16 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
             return 1;
         } else if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
             uint32_t sv;
-            memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
+            memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
             *out_val = unpack_sv(cage, sv);
             return 1;
         } else if (kd == PIC_PROTO_OVERFLOW) {
             uint32_t ov_off, ov_len, sv;
-            memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
+            memcpy(&ov_off, cage + e->aux_u32 + OFF_OBJ_OVERFLOW, 4);
             if (__builtin_expect(ov_off != 0u, 1)) {
-                memcpy(&ov_len, cage + ov_off + 8, 4);
+                memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
                 if (__builtin_expect(e->slot < ov_len, 1)) {
-                    memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
+                    memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)e->slot * 4u, 4);
                     *out_val = unpack_sv(cage, sv);
                     return 1;
                 }
@@ -1147,17 +1154,17 @@ IBEX_ALWAYS_INLINE int inline_read_own_slot(
     uint64_t *out_val
 ) {
     if (__builtin_expect(slot < icap, 1)) {
-        uint32_t sv; memcpy(&sv, obj + 16 + (size_t)slot * 4u, 4);
+        uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
         if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
         *out_val = unpack_sv(cage, sv);
         return 1;
     }
-    uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+    uint32_t ov_off; memcpy(&ov_off, obj + OFF_OBJ_OVERFLOW, 4);
     if (__builtin_expect(ov_off == 0u, 0)) return 0;
-    uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+    uint32_t ov_len; memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
     uint32_t ov_idx = slot - icap;
     if (__builtin_expect(ov_idx >= ov_len, 0)) return 0;
-    uint32_t sv; memcpy(&sv, cage + ov_off + 16 + (size_t)ov_idx * 4u, 4);
+    uint32_t sv; memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)ov_idx * 4u, 4);
     if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
     *out_val = unpack_sv(cage, sv);
     return 1;
@@ -1276,28 +1283,28 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     uint32_t sh = (uint32_t)(ohdr >> 32);
     for (int _k = 0; _k < 4; _k++) {
         if (pic->entries[_k].shape_id == sh) {
-            uint32_t ke = pic->entries[_k].kind_epoch, kind = ke & 0xffu, sv;
-            if (kind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
-                memcpy(&sv, cage + pic->entries[_k].aux_u32 + 16 + pic->entries[_k].slot * 4u, 4);
+            uint32_t ke = pic->entries[_k].kind_epoch, pkind = ke & 0xffu, sv;
+            if (pkind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+                memcpy(&sv, cage + pic->entries[_k].aux_u32 + OFF_OBJ_SLOTS + pic->entries[_k].slot * 4u, 4);
                 if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
                     *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
                     return 1;
                 }
-            } else if (kind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+            } else if (pkind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
                 uint32_t ov_off, ov_len;
-                memcpy(&ov_off, cage + pic->entries[_k].aux_u32 + 8, 4);
+                memcpy(&ov_off, cage + pic->entries[_k].aux_u32 + OFF_OBJ_OVERFLOW, 4);
                 if (__builtin_expect(ov_off != 0u, 1)) {
-                    memcpy(&ov_len, cage + ov_off + 8, 4);
+                    memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
                     if (__builtin_expect(pic->entries[_k].slot < ov_len, 1)) {
-                        memcpy(&sv, cage + ov_off + 16 + (size_t)pic->entries[_k].slot * 4u, 4);
+                        memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)pic->entries[_k].slot * 4u, 4);
                         if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
                             *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
                             return 1;
                         }
                     }
                 }
-            } else if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
-                uint32_t rsl = (kind == PIC_OWN_INLINE) ? pic->entries[_k].slot : (pic->entries[_k].aux_u32 + pic->entries[_k].slot);
+            } else if (pkind == PIC_OWN_INLINE || pkind == PIC_OWN_OVERFLOW) {
+                uint32_t rsl = (pkind == PIC_OWN_INLINE) ? pic->entries[_k].slot : (pic->entries[_k].aux_u32 + pic->entries[_k].slot);
                 uint64_t tmp;
                 if (inline_read_own_slot(cage, obj, meta >> 16, rsl, &tmp) && __builtin_expect((tmp & PTAG_MASK) == PTAG_OBJECT, 1)) {
                     *out_callee = tmp;
@@ -1316,22 +1323,26 @@ IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
     uint16_t tid,
     uint64_t *out_val
 ) {
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     ObjTmplEntry *te = &vm->obj_tmpls[tid];
     if (__builtin_expect(vm->gc_stress || !te->ready || vm->nursery_ptr + te->alloc_bytes > vm->nursery_end, 0)) {
         return 0;
     }
+    IBEX_ASSERT((te->alloc_bytes & 7u) == 0u);
     uint32_t off = vm->nursery_ptr;
     vm->nursery_ptr = off + te->alloc_bytes;
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
     uint8_t *p = cage + off;
     uint16_t icap = te->inline_cap;
     uint32_t meta = CELL_OBJECT | ((uint32_t)icap << 16);
     uint32_t zero = 0u;
     uint32_t proto = vm->object_proto;
-    memcpy(p, &meta, 4);
-    memcpy(p + 4, &te->shape_id, 4);
-    memcpy(p + 8, &zero, 4);
-    memcpy(p + 12, &proto, 4);
-    uint32_t *dslots = (uint32_t *)(p + 16);
+    memcpy(p + OFF_HDR_META, &meta, 4);
+    memcpy(p + OFF_HDR_EXTRA, &te->shape_id, 4);
+    memcpy(p + OFF_OBJ_OVERFLOW, &zero, 4);
+    memcpy(p + OFF_OBJ_PROTO, &proto, 4);
+    uint32_t *dslots = (uint32_t *)(p + OFF_OBJ_SLOTS);
     const uint32_t *sslots = te->slots;
     if (__builtin_expect(icap == 4u, 1)) {
         uint64_t w0, w1;
@@ -1355,20 +1366,24 @@ IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
     uint16_t tid,
     uint64_t *out_val
 ) {
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     ArrTmplEntry *ae = &vm->arr_tmpls[tid];
-    if (__builtin_expect(vm->gc_stress || ae->ready != 1u || vm->nursery_ptr + ae->da_bytes + 24u > vm->nursery_end, 0)) {
+    if (__builtin_expect(vm->gc_stress || ae->ready != 1u || vm->nursery_ptr + ae->da_bytes + SIZE_ARRAY_CELL > vm->nursery_end, 0)) {
         return 0;
     }
+    IBEX_ASSERT((ae->da_bytes & 7u) == 0u);
     uint32_t da_off = vm->nursery_ptr;
     uint32_t arr_off = da_off + ae->da_bytes;
-    vm->nursery_ptr = arr_off + 24u;
+    vm->nursery_ptr = arr_off + SIZE_ARRAY_CELL;
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
     uint8_t *da = cage + da_off;
     uint32_t count = ae->elem_count;
     uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)ae->cap << 32);
     uint64_t dw1 = (uint64_t)count;
     memcpy(da, &dw0, 8);
-    memcpy(da + 8, &dw1, 8);
-    double *ddata = (double *)(da + 16);
+    memcpy(da + OFF_DA_LEN, &dw1, 8);
+    double *ddata = (double *)(da + OFF_DA_ELEMS);
     const double *sdata = ae->doubles;
     if (__builtin_expect(count == 4u, 1)) {
         ddata[0] = sdata[0]; ddata[1] = sdata[1]; ddata[2] = sdata[2]; ddata[3] = sdata[3];

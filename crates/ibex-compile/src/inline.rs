@@ -3,6 +3,7 @@
 use ibex_bc::Opcode;
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{AstNodes, Scoping, SymbolId};
+use oxc_span::{GetSpan, Span};
 
 use crate::{
     Result,
@@ -21,9 +22,10 @@ pub(crate) struct InlineLeaf<'a> {
 /// level of a function body or module that can be soundly inlined at direct `Identifier(...)`
 /// call sites without changing ES2024 semantics. Also returns `immutable_upvalues`: `(fn_id, sym)`
 /// pairs for captured cell-backed symbols whose value cannot change during a single invocation of
-/// `fn_id` and that are read either inside a loop or multiple times in `fn_id`, so hoisting
-/// `LoadCell` to function entry avoids redundant cell loads without hurting single-use call args
-/// or cold branches.
+/// `fn_id` and that are read either inside a non-conditional loop or at least twice unconditionally
+/// in the function's entry straight-line prefix, so hoisting `LoadCell` to function entry avoids
+/// redundant cell loads without paying unconditional prologue loads on cold `if`/`switch` branches
+/// or early-return paths.
 pub(crate) fn collect_inline_leaves<'a>(
     analysis: &crate::scope::Analysis<'a>,
     nodes: &AstNodes<'a>,
@@ -87,30 +89,128 @@ pub(crate) fn collect_inline_leaves<'a>(
                 continue;
             }
             let mut in_loop = false;
-            for anc in nodes.ancestors(r.node_id()).skip(1) {
-                match anc.kind() {
-                    AstKind::ForStatement(_)
-                    | AstKind::WhileStatement(_)
-                    | AstKind::DoWhileStatement(_)
-                    | AstKind::ForInStatement(_)
-                    | AstKind::ForOfStatement(_) => {
-                        in_loop = true;
-                        break;
+            let mut in_outer_branch = false;
+            let mut any_branch = false;
+            let mut prev_span = nodes.kind(r.node_id()).span();
+            let mut entry_stmt: Option<(&[Statement<'_>], Span)> = None;
+            for anc in nodes.ancestors(r.node_id()) {
+                let kind = anc.kind();
+                match kind {
+                    AstKind::ForStatement(f) => {
+                        if f.init
+                            .as_ref()
+                            .is_none_or(|init| !init.span().contains_inclusive(prev_span))
+                        {
+                            in_loop = true;
+                            in_outer_branch = false;
+                        }
                     }
-                    AstKind::Function(_)
-                    | AstKind::ArrowFunctionExpression(_)
+                    AstKind::WhileStatement(_) | AstKind::DoWhileStatement(_) => {
+                        in_loop = true;
+                        in_outer_branch = false;
+                    }
+                    AstKind::ForInStatement(f) => {
+                        if !f.right.span().contains_inclusive(prev_span) {
+                            in_loop = true;
+                            in_outer_branch = false;
+                        }
+                    }
+                    AstKind::ForOfStatement(f) => {
+                        if !f.right.span().contains_inclusive(prev_span) {
+                            in_loop = true;
+                            in_outer_branch = false;
+                        }
+                    }
+                    AstKind::BlockStatement(_) => {
+                        any_branch = true;
+                    }
+                    AstKind::IfStatement(_)
+                    | AstKind::ConditionalExpression(_)
+                    | AstKind::LogicalExpression(_) => {
+                        let uncond_span = match kind {
+                            AstKind::IfStatement(s) => s.test.span(),
+                            AstKind::ConditionalExpression(c) => c.test.span(),
+                            AstKind::LogicalExpression(l) => l.left.span(),
+                            _ => unreachable!(),
+                        };
+                        if !uncond_span.contains_inclusive(prev_span) {
+                            any_branch = true;
+                            in_outer_branch = true;
+                        }
+                    }
+                    AstKind::AssignmentExpression(a) if a.operator.is_logical() => {
+                        if a.right.span().contains_inclusive(prev_span) {
+                            any_branch = true;
+                            in_outer_branch = true;
+                        }
+                    }
+                    AstKind::AssignmentPattern(a) => {
+                        if a.right.span().contains_inclusive(prev_span) {
+                            any_branch = true;
+                            in_outer_branch = true;
+                        }
+                    }
+                    AstKind::AssignmentTargetWithDefault(a) => {
+                        if a.init.span().contains_inclusive(prev_span) {
+                            any_branch = true;
+                            in_outer_branch = true;
+                        }
+                    }
+                    AstKind::AssignmentTargetPropertyIdentifier(a) => {
+                        if a.init
+                            .as_ref()
+                            .is_some_and(|init| init.span().contains_inclusive(prev_span))
+                        {
+                            any_branch = true;
+                            in_outer_branch = true;
+                        }
+                    }
+                    AstKind::SwitchCase(_)
+                    | AstKind::CatchClause(_)
+                    | AstKind::ChainExpression(_) => {
+                        any_branch = true;
+                        in_outer_branch = true;
+                    }
+                    AstKind::FunctionBody(body) => {
+                        entry_stmt = Some((&body.statements, prev_span));
+                    }
+                    AstKind::ArrowFunctionExpression(_)
+                    | AstKind::Function(_)
                     | AstKind::StaticBlock(_) => {
                         break;
                     }
                     _ => {}
                 }
+                prev_span = kind.span();
             }
+            let uncond_entry = !any_branch
+                && !in_loop
+                && entry_stmt.is_some_and(|(stmts, target)| {
+                    for stmt in stmts {
+                        if stmt.span().contains_inclusive(target) {
+                            return true;
+                        }
+                        if !matches!(
+                            stmt,
+                            Statement::VariableDeclaration(_)
+                                | Statement::ExpressionStatement(_)
+                                | Statement::FunctionDeclaration(_)
+                                | Statement::EmptyStatement(_)
+                        ) {
+                            return false;
+                        }
+                    }
+                    false
+                });
+            let hoist_loop = in_loop && !in_outer_branch;
             let entry = fn_uses.entry(fid).or_insert((0, false));
-            entry.0 += 1;
-            entry.1 |= in_loop;
+            if uncond_entry {
+                entry.0 += 1;
+            }
+            entry.1 |= hoist_loop;
         }
-        for (fid, (count, in_loop)) in fn_uses {
-            if count >= 2 || in_loop {
+        for (fid, (uncond_count, hoist_loop)) in fn_uses {
+            if uncond_count >= 2 || hoist_loop {
                 imm_upvals.insert((fid, sym));
             }
         }

@@ -25,24 +25,50 @@ struct SnapshotCells {
 }
 
 impl SnapshotCells {
-    fn new(tpl_len: usize, old_start: u32, old_len: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity((tpl_len + old_len) / 32 + 16),
-            tpl_idx: vec![0u32; tpl_len >> 3],
-            old_idx: vec![0u32; old_len >> 3],
+    /// Fallible pre-install cell table construction (`LLP 0028.003` §2.1).
+    ///
+    /// @ref LLP 0028.003#21-pre-validation-geometryalignment-check-quadratic-amplification-cap--fallible-snapshotcells-gcrs-gc_snapshotrs-snapshot_validate_restorers — fallible SnapshotCells::try_new
+    fn try_new(tpl_len: usize, old_start: u32, old_len: usize) -> Result<Self, VmError> {
+        let est_entries = (tpl_len.saturating_add(old_len)) / 32 + 16;
+        let tpl_slots = tpl_len >> 3;
+        let old_slots = old_len >> 3;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(est_entries)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let mut tpl_idx = Vec::new();
+        tpl_idx
+            .try_reserve_exact(tpl_slots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        tpl_idx.resize(tpl_slots, 0u32);
+        let mut old_idx = Vec::new();
+        old_idx
+            .try_reserve_exact(old_slots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        old_idx.resize(old_slots, 0u32);
+        Ok(Self {
+            entries,
+            tpl_idx,
+            old_idx,
             old_start,
-        }
+        })
     }
 
     #[inline(always)]
-    fn insert(&mut self, addr: u32, cell: ValidCell) {
+    fn try_insert(&mut self, addr: u32, cell: ValidCell) -> Result<(), VmError> {
         let idx_plus_1 = (self.entries.len() + 1) as u32;
+        if self.entries.len() == self.entries.capacity() {
+            self.entries
+                .try_reserve(1)
+                .map_err(|_| VmError::OutOfMemory)?;
+        }
         self.entries.push((addr, cell));
         if !cell.in_old {
             self.tpl_idx[(addr as usize) >> 3] = idx_plus_1;
         } else {
             self.old_idx[((addr - self.old_start) as usize) >> 3] = idx_plus_1;
         }
+        Ok(())
     }
 
     #[inline(always)]
@@ -77,13 +103,11 @@ impl SnapshotCells {
     fn values(&self) -> impl Iterator<Item = &ValidCell> {
         self.entries.iter().map(|(_, c)| c)
     }
-}
 
-impl core::ops::Index<&u32> for SnapshotCells {
-    type Output = ValidCell;
     #[inline(always)]
-    fn index(&self, addr: &u32) -> &ValidCell {
-        self.get(addr).expect("SnapshotCells address must exist")
+    fn try_get(&self, addr: u32, ctx: &str) -> Result<&ValidCell, VmError> {
+        self.get(&addr)
+            .ok_or_else(|| VmError::Verify(format!("IBS0 missing validated cell for {ctx}")))
     }
 }
 
@@ -331,7 +355,7 @@ fn validate_accessor_pair_sv(
         |k| k == CellKind::SmallValueArray,
         "Object.accessor_pair",
     )?;
-    let pair = &cells[&ptr.raw()];
+    let pair = cells.try_get(ptr.raw(), "Object.accessor_pair")?;
     if (pair.flags & FLAG_WEAK_ENTRIES) != 0 {
         return Err(verr("IBS0 accessor pair aliases FLAG_WEAK_ENTRIES array"));
     }
@@ -402,7 +426,7 @@ fn validate_snapshot_image(
     }
 
     // Pass A: walk every cell in tpl[8..] and old_bytes[0..] on bounded slices before heap install.
-    let mut cells = SnapshotCells::new(tpl.len(), saved_old_start, old_bytes.len());
+    let mut cells = SnapshotCells::try_new(tpl.len(), saved_old_start, old_bytes.len())?;
     let mut claimed_exts = vec![false; externals.len()];
     let mut weak_sva_addrs: Vec<u32> = Vec::new();
     let mut regexp_count = 0usize;
@@ -742,7 +766,7 @@ fn validate_snapshot_image(
                 ));
             }
             let cage_off = base_addr + off as u32;
-            cells.insert(
+            cells.try_insert(
                 cage_off,
                 ValidCell {
                     kind,
@@ -752,7 +776,7 @@ fn validate_snapshot_image(
                     in_old,
                     slice_off: off,
                 },
-            );
+            )?;
             off += sz;
         }
     }
@@ -820,7 +844,7 @@ fn validate_snapshot_image(
                 let inline_cap = cell.aux as usize;
                 let (ov_len, ov_buf, ov_off) = if !overflow.is_null() {
                     mark_non_weak(overflow.raw());
-                    let oc = &cells[&overflow.raw()];
+                    let oc = cells.try_get(overflow.raw(), "Object.overflow")?;
                     let ob = if oc.in_old { old_bytes } else { tpl };
                     (
                         rd_u32_le(ob, oc.slice_off + 8) as usize,
@@ -902,7 +926,7 @@ fn validate_snapshot_image(
                     1
                 };
                 let ent_len = if !entries.is_null() {
-                    let ec = &cells[&entries.raw()];
+                    let ec = cells.try_get(entries.raw(), "Collection.entries")?;
                     if is_weak {
                         if (ec.flags & FLAG_WEAK_ENTRIES) == 0 {
                             return Err(verr(
@@ -933,7 +957,7 @@ fn validate_snapshot_image(
                         return Err(verr("IBS0 WeakMap/WeakSet cannot carry hash_table"));
                     }
                     mark_non_weak(hash_table.raw());
-                    let hc = &cells[&hash_table.raw()];
+                    let hc = cells.try_get(hash_table.raw(), "Collection.hash_table")?;
                     let hbuf = if hc.in_old { old_bytes } else { tpl };
                     let hlen = rd_u32_le(hbuf, hc.slice_off + 8) as usize;
                     let occupied = rd_u32_le(hbuf, hc.slice_off + 12) as usize;
@@ -995,7 +1019,7 @@ fn validate_snapshot_image(
                     |k| matches!(k, CellKind::StringInline | CellKind::StringExternal),
                     "StringSlice.parent",
                 )?;
-                let pcell = &cells[&parent.raw()];
+                let pcell = cells.try_get(parent.raw(), "StringSlice.parent")?;
                 let pbuf = if pcell.in_old { old_bytes } else { tpl };
                 let (pf, cf) = (
                     rd_u32_le(pbuf, pcell.slice_off) & FLAG_TWO_BYTE,
@@ -1198,7 +1222,7 @@ fn validate_snapshot_image(
                         |k| k == CellKind::ArrayBuffer,
                         "TypedArray.buffer",
                     )?;
-                    let ab = cells[&buffer.raw()];
+                    let ab = *cells.try_get(buffer.raw(), "TypedArray.buffer")?;
                     if byte_offset
                         .checked_add(byte_len)
                         .is_none_or(|e| e > ab.extra)
@@ -1230,7 +1254,7 @@ fn validate_snapshot_image(
                 )?;
                 if !reactions.is_null() {
                     mark_non_weak(reactions.raw());
-                    let rc = &cells[&reactions.raw()];
+                    let rc = cells.try_get(reactions.raw(), "Promise.reactions")?;
                     let rbuf = if rc.in_old { old_bytes } else { tpl };
                     let rlen = rd_u32_le(rbuf, rc.slice_off + 8) as usize;
                     if !rlen.is_multiple_of(3) {

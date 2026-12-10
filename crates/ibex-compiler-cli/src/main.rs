@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0014.001#24-hardened-ibex3--ibex3c-clis — stdin/stdout piping, --diagnostics-json, --admit, limits
 
+mod feedback;
 mod ibx_cli;
 mod ibx_init;
 mod ibx_test;
@@ -22,7 +23,8 @@ use ibex_compile::{
 
 const USAGE: &str = "Usage:
   ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
-  ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]";
+  ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
+  ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -665,13 +667,25 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if feedback::is_feedback_invocation(&raw_args) {
+        return feedback::run_feedback_cli(&raw_args);
+    }
+    let started = std::time::Instant::now();
     if ibx_cli::is_ibx_invocation(&raw_args) {
-        return ibx_cli::run_ibx_cli(&raw_args);
+        let code = ibx_cli::run_ibx_cli(&raw_args);
+        let exit_i32 = if code == ExitCode::SUCCESS { 0 } else { 1 };
+        feedback::record_cli_exit(
+            &raw_args,
+            exit_i32,
+            started.elapsed().as_millis() as u64,
+            if exit_i32 != 0 { Some("IBX-COMPILE") } else { None },
+        );
+        return code;
     }
     let wants_json = raw_args
         .iter()
         .any(|a| a == "--diagnostics-json" || a == "--json");
-    match arguments(raw_args) {
+    match arguments(raw_args.clone()) {
         Ok(Some(args)) => {
             if args.show_version {
                 println!(
@@ -683,8 +697,24 @@ fn main() -> ExitCode {
             }
             let diag_json = args.diagnostics_json;
             match run(args) {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(()) => {
+                    feedback::record_cli_exit(&raw_args, 0, started.elapsed().as_millis() as u64, None);
+                    ExitCode::SUCCESS
+                }
                 Err(error) => {
+                    let code_hint = if error.message.contains("Admit") {
+                        "IBX-ADMIT"
+                    } else if error.message.contains("Parse") {
+                        "IBX-PARSE"
+                    } else {
+                        "UNCODED"
+                    };
+                    feedback::record_cli_exit(
+                        &raw_args,
+                        1,
+                        started.elapsed().as_millis() as u64,
+                        Some(code_hint),
+                    );
                     if diag_json {
                         eprintln!("{}", format_diagnostics_json(&error));
                     } else {
@@ -699,6 +729,12 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
+            feedback::record_cli_exit(
+                &raw_args,
+                2,
+                started.elapsed().as_millis() as u64,
+                Some("IBX-USAGE"),
+            );
             if wants_json {
                 let rf = RunFailure::from(error);
                 eprintln!("{}", format_diagnostics_json(&rf));

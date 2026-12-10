@@ -570,10 +570,10 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     uint64_t arg_buf[16];
     const uint64_t *call_args = NULL;
     uint32_t call_argc = 0u;
-    if (bid == 412u) {
+    if (bid == BID_CALL_SUPER) {
         call_argc = (uint32_t)argc - 2u;
         call_args = &regs[base + 2];
-    } else if (bid == 415u) {
+    } else if (bid == BID_CALL_SUPER_FORWARD) {
         uint32_t cnt = fp->argc;
         if (cnt > (uint32_t)fp->num_regs) cnt = (uint32_t)fp->num_regs;
         if (__builtin_expect(cnt > 16u, 0)) return 0;
@@ -637,7 +637,8 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     return 1;
 }
 
-static __attribute__((noinline)) int ibex_try_fn_call_fast(
+/* Exposed for `ibex_aot_call_native_or_hof` so AOT shares `call`/`apply`/`Reflect.apply` forwarding. */
+__attribute__((noinline)) int ibex_try_fn_call_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -753,7 +754,8 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 0;
 }
 
-static __attribute__((noinline)) int ibex_try_bound_fn_fast(
+/* Exposed for `ibex_aot_call_native_or_hof` so AOT shares bound-function forwarding. */
+__attribute__((noinline)) int ibex_try_bound_fn_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -1316,27 +1318,27 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if (__builtin_expect(nbid == 7u, 0)) {
+            if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (__builtin_expect(ibex_try_call_cap_fast(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u), 0)) {
+            } else if (__builtin_expect((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64), 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (__builtin_expect(ibex_try_call_dataview_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect(((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
-                || (nbid == 254u && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT
+            } else if (__builtin_expect(((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
+                || (nbid == BID_REFLECT_APPLY && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT
                     && (slow_args[2] & PTAG_MASK) == PTAG_OBJECT), 0)) {
                 /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — C closure forwarding for call/apply/Reflect.apply */
-                uint64_t ftgt = (nbid == 254u) ? slow_args[0] : slow_this;
-                const uint64_t *fargs = (nbid == 254u) ? (slow_args + 1) : slow_args;
-                uint32_t fargc = (nbid == 254u) ? 2u : slow_argc;
+                uint64_t ftgt = (nbid == BID_REFLECT_APPLY) ? slow_args[0] : slow_this;
+                const uint64_t *fargs = (nbid == BID_REFLECT_APPLY) ? (slow_args + 1) : slow_args;
+                uint32_t fargc = (nbid == BID_REFLECT_APPLY) ? 2u : slow_argc;
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
-                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, ftgt, fargs, fargc, nbid != 131u, &fnxt, &fcode, &fres);
+                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
                 if (fk == 1) {
                     FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
                     if (__builtin_expect(ffm->aot_fn != NULL, 0)) {
@@ -1350,7 +1352,7 @@ L_call_native_slow: {
                     regs[slow_dst] = fres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect(nbid == 160u, 0)) {
+            } else if (__builtin_expect(nbid == BID_BOUND_CALLBACK, 0)) {
                 CallFrame *bnxt = NULL; const uint8_t *bcode = NULL; uint64_t bres = ETAG_UNDEFINED;
                 int bk = ibex_try_bound_fn_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, nf, slow_args, slow_argc, &bnxt, &bcode, &bres);
                 if (bk == 1) {
@@ -1366,7 +1368,7 @@ L_call_native_slow: {
                     regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect(nbid >= 39u && nbid <= 45u, 0)) {
+            } else if (__builtin_expect(nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND, 0)) {
                 uint64_t hres = ETAG_UNDEFINED;
                 int hk = ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &budget, &hres);
                 cage = vm->cage_base;
@@ -1377,7 +1379,7 @@ L_call_native_slow: {
                     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                     return vm->status;
                 }
-            } else if (__builtin_expect(nbid == 50u && slow_argc <= 1u, 0)) {
+            } else if (__builtin_expect(nbid == BID_ARRAY_SORT && slow_argc <= 1u, 0)) {
                 uint64_t sres = ETAG_UNDEFINED;
                 int sk = ibex_try_array_sort_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_args, slow_argc, &budget, &sres);
                 cage = vm->cage_base;
@@ -1388,7 +1390,7 @@ L_call_native_slow: {
                     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                     return vm->status;
                 }
-            } else if ((nbid == 95u || nbid == 96u) && (slow_argc == 2u || slow_argc == 3u)
+            } else if ((nbid == BID_MATH_MIN || nbid == BID_MATH_MAX) && (slow_argc == 2u || slow_argc == 3u)
                 && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS
                 && (slow_argc == 2u || slow_args[2] < FIRST_TAG_BITS)) {
                 /* @ref LLP 0007.022#24-fast-booleannull-tonumber-in-num_binop--op_add--inline-mathminmax-dispatchc-dispatch_arithincc — inline 2/3-arg Math.min/max */
@@ -1397,11 +1399,11 @@ L_call_native_slow: {
                 for (uint32_t _i = 1u; _i < slow_argc; _i++) {
                     uint64_t av = slow_args[_i]; double d = u64_to_f64(av);
                     if (d != d) { regs[slow_dst] = CANONICAL_NAN_BITS; NEXT_AT(slow_ret_ip); }
-                    if (cur == 0.0 && d == 0.0) { out = (nbid == 95u) ? (out | av) : (out & av); cur = u64_to_f64(out); }
-                    else if ((nbid == 95u) ? (d < cur) : (d > cur)) { out = av; cur = d; }
+                    if (cur == 0.0 && d == 0.0) { out = (nbid == BID_MATH_MIN) ? (out | av) : (out & av); cur = u64_to_f64(out); }
+                    else if ((nbid == BID_MATH_MIN) ? (d < cur) : (d > cur)) { out = av; cur = d; }
                 }
                 regs[slow_dst] = out; NEXT_AT(slow_ret_ip);
-            } else if (__builtin_expect(nbid != 459u, 1)) {
+            } else if (__builtin_expect(nbid != BID_INVOKE_EXTERNAL_NATIVE, 1)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (ibex_try_call_native_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres)) {
                     regs[slow_dst] = nres;

@@ -602,8 +602,8 @@ static int ibex_try_reflect_apply_fast(
     uint32_t bcap; memcpy(&bcap, fn + 12, 4);
     if (bcap != 0u) return 0;
     uint32_t nbid = (uint32_t)(fhdr >> 32);
-    if (nbid == 459u || nbid == 254u) return 0;
-    if (nbid == 33u && vm->array_push_clean_epoch == vm->proto_epoch) {
+    if (nbid == BID_INVOKE_EXTERNAL_NATIVE || nbid == BID_REFLECT_APPLY) return 0;
+    if (nbid == BID_ARRAY_PUSH && vm->array_push_clean_epoch == vm->proto_epoch) {
         uint32_t nlen;
         if (ibex_try_array_append_dense_array(vm, cage, slow_args[1], slow_args[2], &nlen)) {
             *out_res = f64_to_u64((double)nlen);
@@ -1009,11 +1009,11 @@ int ibex_try_call_w16_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
-    if (bid == 499u) {
+    if (bid == BID_STRING_VALUE_OF) {
         if ((slow_this & PTAG_MASK) == PTAG_STRING) { *out_res = slow_this; return 1; }
         return 0;
     }
-    if (bid == 331u) {
+    if (bid == BID_ARRAY_BUFFER_IS_VIEW) {
         if (slow_argc == 0u || (slow_args[0] & PTAG_MASK) != PTAG_OBJECT) {
             *out_res = ETAG_FALSE; return 1;
         }
@@ -1033,7 +1033,7 @@ int ibex_try_call_w16_fast(
         }
         return 0;
     }
-    if (bid == 6u) {
+    if (bid == BID_GLOBAL_IS_FINITE) {
         if (slow_argc == 0u) { *out_res = ETAG_FALSE; return 1; }
         uint64_t a0 = slow_args[0];
         if (a0 < FIRST_TAG_BITS) { *out_res = isfinite(u64_to_f64(a0)) ? ETAG_TRUE : ETAG_FALSE; return 1; }
@@ -1052,7 +1052,7 @@ int ibex_try_call_w16_fast(
         }
         return 0;
     }
-    if (bid == 80u) {
+    if (bid == BID_NUMBER_CTOR) {
         if (slow_argc == 0u) { *out_res = f64_to_u64(0.0); return 1; }
         uint64_t a0 = slow_args[0];
         if (a0 < FIRST_TAG_BITS) { *out_res = a0; return 1; }
@@ -1072,7 +1072,7 @@ int ibex_try_call_w16_fast(
         }
         return 0;
     }
-    if (bid == 4u) {
+    if (bid == BID_PARSE_FLOAT) {
         if (slow_argc == 0u) { *out_res = f64_to_u64(NAN); return 1; }
         uint64_t a0 = slow_args[0];
         if (a0 < FIRST_TAG_BITS) {
@@ -1093,9 +1093,9 @@ int ibex_try_call_w16_fast(
         }
         return 0;
     }
-    if (bid == 155u) return ibex_try_ta_subarray_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 156u) return ibex_try_ta_set_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 154u) {
+    if (bid == BID_TYPED_ARRAY_SUBARRAY) return ibex_try_ta_subarray_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_TYPED_ARRAY_SET) return ibex_try_ta_set_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_TYPED_ARRAY_FILL) {
         /* TypedArray.prototype.fill(value, start?, end?) inline C fast path for Uint8/Int32/Float64 */
         if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_OBJECT || slow_argc > 3u, 0)) return 0;
         const uint8_t *ta = cage + (uint32_t)slow_this;
@@ -1159,14 +1159,14 @@ int ibex_try_call_w16_fast(
         *out_res = slow_this;
         return 1;
     }
-    if (bid == 569u) return ibex_try_str_substr_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 290u) return ibex_try_str_last_index_of_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 293u) return ibex_try_str_trim_start_fast(vm, cage, slow_this, out_res);
-    if (bid == 84u) return ibex_try_number_to_fixed_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 176u) return ibex_try_str_search_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 382u) return ibex_try_str_locale_compare_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 172u) return ibex_try_regexp_test_global_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 46u) return ibex_try_array_concat_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    if (bid == 254u) return ibex_try_reflect_apply_fast(vm, cage, slow_args, slow_argc, out_res);
+    if (bid == BID_STRING_SUBSTR) return ibex_try_str_substr_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_STRING_LAST_INDEX_OF) return ibex_try_str_last_index_of_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_STRING_TRIM_START) return ibex_try_str_trim_start_fast(vm, cage, slow_this, out_res);
+    if (bid == BID_NUMBER_TO_FIXED) return ibex_try_number_to_fixed_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_STRING_SEARCH) return ibex_try_str_search_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_STRING_LOCALE_COMPARE) return ibex_try_str_locale_compare_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_REGEXP_TEST) return ibex_try_regexp_test_global_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_ARRAY_CONCAT) return ibex_try_array_concat_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    if (bid == BID_REFLECT_APPLY) return ibex_try_reflect_apply_fast(vm, cage, slow_args, slow_argc, out_res);
     return 0;
 }

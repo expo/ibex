@@ -122,6 +122,36 @@ pub struct HeapStats {
 /// # Safety
 /// `cell` must point to a valid live cell inside `cage_base`.
 pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dyn SlotVisitor) {
+    struct DynRef<'a>(&'a mut dyn SlotVisitor);
+    impl SlotVisitor for DynRef<'_> {
+        #[inline(always)]
+        fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+            self.0.visit_ptr(slot);
+        }
+        #[inline(always)]
+        fn visit_value(&mut self, slot: &mut Value) {
+            self.0.visit_value(slot);
+        }
+        #[inline(always)]
+        fn visit_small_value(&mut self, slot: &mut SmallValue) {
+            self.0.visit_small_value(slot);
+        }
+    }
+    let mut wrap = DynRef(v);
+    unsafe { scan_cell_pointers_with(cage_base, cell, &mut wrap) };
+}
+
+/// Monomorphized zero-vtable cell pointer scanner used by `collect_minor` and `collect_major_inner`
+/// so LLVM always devirtualizes `MinorEvac` / `MajorEvac` regardless of inline-cost heuristics.
+///
+/// # Safety
+/// `cell` must point to a valid live cell inside `cage_base`.
+#[inline(always)]
+pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
+    cage_base: *mut u8,
+    cell: HeapPtr32,
+    v: &mut V,
+) {
     let p = unsafe { cage_base.add(cell.offset() as usize) };
     let hdr = unsafe { *(p as *const CellHeader) };
     let _ = FLAG_MARKED;
@@ -251,6 +281,182 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
     }
 }
 
+/// Read-only post-major pointer-target verifier (`LLP 0028.001` §2.3).
+/// Uses a dedicated monomorphized walk (NOT `&mut dyn SlotVisitor` on `scan_cell_pointers`)
+/// so LLVM keeps `scan_cell_pointers` devirtualized to `MinorEvac`/`MajorEvac` in release!
+///
+/// # Safety
+/// `cell` must point to a valid compacted live cell inside `cage_base`.
+pub(crate) unsafe fn verify_major_cell_pointers(
+    cage_base: *mut u8,
+    cell: HeapPtr32,
+    template_ptr: u32,
+    to_start: u32,
+    to_ptr: u32,
+) {
+    let owner = cell.raw();
+    unsafe {
+        visit_cell_ptrs_readonly(cage_base, cell, |raw| {
+            let valid = (raw & 7) == 0
+                && ((raw >= 8 && raw < template_ptr) || (raw >= to_start && raw < to_ptr));
+            assert!(
+                valid,
+                "post-major dangling/unaligned ptr 0x{raw:08x} inside cell 0x{owner:08x} (template=[8..0x{template_ptr:x}), to=[0x{to_start:x}..0x{to_ptr:x}))"
+            );
+        });
+    }
+}
+
+/// Read-only post-minor pointer-target verifier for newly promoted cells (`LLP 0028.001` §2.3).
+/// Asserts no newly promoted cell points back into `[nursery_start, nursery_end)`.
+///
+/// # Safety
+/// `cell` must point to a valid newly promoted cell inside `cage_base`.
+pub(crate) unsafe fn verify_minor_promoted_cell_pointers(
+    cage_base: *mut u8,
+    cell: HeapPtr32,
+    nursery_start: u32,
+    nursery_end: u32,
+) {
+    let owner = cell.raw();
+    unsafe {
+        visit_cell_ptrs_readonly(cage_base, cell, |raw| {
+            assert!(
+                (raw & 7) == 0 && !(raw >= nursery_start && raw < nursery_end),
+                "post-minor promoted cell 0x{owner:08x} retains nursery/unaligned ptr 0x{raw:08x} (nursery=[0x{nursery_start:x}..0x{nursery_end:x}))"
+            );
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn visit_cell_ptrs_readonly<F: Fn(u32)>(cage_base: *mut u8, cell: HeapPtr32, check: F) {
+    let chk_ptr = |p: HeapPtr32| {
+        if !p.is_null() {
+            check(p.raw());
+        }
+    };
+    let chk_sv = |s: SmallValue| {
+        if let Some(p) = s.as_ptr()
+            && !p.is_null()
+        {
+            check(p.raw());
+        }
+    };
+    let p = unsafe { cage_base.add(cell.offset() as usize) };
+    let hdr = unsafe { *(p as *const CellHeader) };
+    match hdr.kind().expect("valid cell kind") {
+        CellKind::BoxedDouble
+        | CellKind::StringInline
+        | CellKind::StringExternal
+        | CellKind::DoubleArray
+        | CellKind::BigInt => {}
+        CellKind::StringSlice => {
+            chk_ptr(unsafe { (*(p as *const StringSliceCell)).parent });
+        }
+        CellKind::Object => {
+            let obj = unsafe { &*(p as *const ObjectCell) };
+            chk_ptr(obj.overflow);
+            chk_ptr(obj.proto);
+            let slots = unsafe {
+                core::slice::from_raw_parts(
+                    p.add(core::mem::size_of::<ObjectCell>()) as *const SmallValue,
+                    hdr.aux() as usize,
+                )
+            };
+            for &s in slots {
+                chk_sv(s);
+            }
+        }
+        CellKind::SmallValueArray | CellKind::DictStorage => {
+            if (hdr.flags() & FLAG_WEAK_ENTRIES) != 0 {
+                return;
+            }
+            let arr = unsafe { &*(p as *const SmallValueArrayCell) };
+            let elems = unsafe {
+                core::slice::from_raw_parts(
+                    p.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
+                    arr.len as usize,
+                )
+            };
+            for &s in elems {
+                chk_sv(s);
+            }
+        }
+        CellKind::Array => {
+            let arr = unsafe { &*(p as *const ArrayCell) };
+            chk_ptr(arr.proto);
+            chk_ptr(arr.storage);
+            chk_ptr(arr.props);
+        }
+        CellKind::Closure => {
+            let cl = unsafe { &*(p as *const ClosureCell) };
+            chk_ptr(cl.proto);
+            chk_ptr(cl.props);
+            let upvals = unsafe {
+                core::slice::from_raw_parts(
+                    p.add(core::mem::size_of::<ClosureCell>()) as *const SmallValue,
+                    hdr.aux() as usize,
+                )
+            };
+            for &u in upvals {
+                chk_sv(u);
+            }
+        }
+        CellKind::UpvalCell => chk_sv(unsafe { (*(p as *const UpvalCell)).value }),
+        CellKind::NativeFn => {
+            let nf = unsafe { &*(p as *const NativeFnCell) };
+            chk_ptr(nf.proto);
+            chk_ptr(nf.props);
+            chk_ptr(nf.name_str);
+        }
+        CellKind::ArrayBuffer => {
+            let ab = unsafe { &*(p as *const ArrayBufferCell) };
+            chk_ptr(ab.proto);
+            chk_ptr(ab.props);
+        }
+        CellKind::TypedArray => {
+            let ta = unsafe { &*(p as *const TypedArrayCell) };
+            chk_ptr(ta.buffer);
+            chk_ptr(ta.proto);
+            chk_ptr(ta.props);
+        }
+        CellKind::Promise => {
+            let pr = unsafe { &*(p as *const PromiseCell) };
+            chk_ptr(pr.proto);
+            chk_sv(pr.result);
+            chk_ptr(pr.reactions);
+            chk_ptr(pr.props);
+        }
+        CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet => {
+            let col = unsafe { &*(p as *const CollectionCell) };
+            chk_ptr(col.proto);
+            chk_ptr(col.entries);
+            chk_ptr(col.props);
+            chk_ptr(col.hash_table);
+        }
+        CellKind::RegExp => {
+            let re = unsafe { &*(p as *const RegExpCell) };
+            chk_ptr(re.proto);
+            chk_ptr(re.source);
+            chk_sv(re.last_index);
+            chk_ptr(re.props);
+        }
+        CellKind::Proxy => {
+            let px = unsafe { &*(p as *const ProxyCell) };
+            chk_ptr(px.target);
+            chk_ptr(px.handler);
+        }
+        CellKind::WeakRef => {
+            let wr = unsafe { &*(p as *const WeakRefCell) };
+            chk_ptr(wr.proto);
+            chk_sv(wr.target);
+            chk_ptr(wr.props);
+        }
+    }
+}
+
 /// Post-fixpoint pass for `Heap::collect_major_clearing_weak_refs`:
 /// - Surviving (template or evacuated to-space) `WeakRef` targets are updated to their new address.
 /// - Unmarked `WeakRef` targets are cleared to `SmallValue::UNDEFINED`.
@@ -262,10 +468,11 @@ pub unsafe fn scan_cell_pointers(cage_base: *mut u8, cell: HeapPtr32, v: &mut dy
 /// from-space / nursery are poisoned or advised away.
 pub(crate) unsafe fn resolve_weak_refs_after_major(
     cage_base: *mut u8,
+    cage_len: usize,
     weak_refs: &[u32],
     to_start: u32,
     to_end: u32,
-) -> usize {
+) -> Result<usize, crate::gc::OutOfMemory> {
     let mut cleared = 0usize;
     for &w_off in weak_refs {
         let wr = unsafe { &mut *(cage_base.add(w_off as usize) as *mut WeakRefCell) };
@@ -281,14 +488,29 @@ pub(crate) unsafe fn resolve_weak_refs_after_major(
             // Target already resides in template space or to-space -> survives!
             continue;
         }
+        if (off as usize) >= cage_len {
+            debug_assert!(false, "corrupt WeakRef target offset 0x{off:08x}");
+            return Err(crate::gc::OutOfMemory);
+        }
         let hdr = unsafe { *(cage_base.add(off as usize) as *const CellHeader) };
         if hdr.is_forwarded() {
-            let mut fwd = HeapPtr32::new(hdr.extra);
+            let Some(mut fwd) = HeapPtr32::try_new(hdr.extra)
+                .filter(|p| !p.is_null() && (p.raw() as usize) < cage_len)
+            else {
+                debug_assert!(false, "corrupt WeakRef forwarding ptr 0x{:08x}", hdr.extra);
+                return Err(crate::gc::OutOfMemory);
+            };
             let foff = fwd.offset();
             if !(foff >= to_start && foff < to_end) {
                 let fh = unsafe { *(cage_base.add(foff as usize) as *const CellHeader) };
                 if fh.is_forwarded() {
-                    fwd = HeapPtr32::new(fh.extra);
+                    let Some(fwd2) = HeapPtr32::try_new(fh.extra)
+                        .filter(|p| !p.is_null() && (p.raw() as usize) < cage_len)
+                    else {
+                        debug_assert!(false, "corrupt WeakRef chained forwarding ptr 0x{:08x}", fh.extra);
+                        return Err(crate::gc::OutOfMemory);
+                    };
+                    fwd = fwd2;
                 }
             }
             let final_off = fwd.offset();
@@ -300,7 +522,7 @@ pub(crate) unsafe fn resolve_weak_refs_after_major(
         wr.target = SmallValue::UNDEFINED;
         cleared += 1;
     }
-    cleared
+    Ok(cleared)
 }
 
 /// Turn-scoped host arena backing zero-copy ASCII nursery strings and COW buffers.

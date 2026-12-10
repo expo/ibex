@@ -122,7 +122,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
     const uint8_t *nf = cage + (uint32_t)cv;
     uint64_t nhdr; memcpy(&nhdr, nf, 8);
     uint32_t bid = (uint32_t)(nhdr >> 32);
-    if (__builtin_expect(bid == 7u, 1)) {
+    if (__builtin_expect(bid == BID_INVOKE_HOST_CAP, 1)) {
         uint32_t slot; memcpy(&slot, nf + 12, 4);
         if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
             const CapFastEntry *e = &vm->cap_fast_entries[slot];
@@ -144,7 +144,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
-    } else if (bid == 33u && (tv & PTAG_MASK) == PTAG_OBJECT
+    } else if (bid == BID_ARRAY_PUSH && (tv & PTAG_MASK) == PTAG_OBJECT
         && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
         /* @ref LLP 0007.007#3-final-runtime-polish — inline 1-arg Array.prototype.push fast path */
         uint8_t *arr = cage + (uint32_t)tv;
@@ -179,13 +179,13 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
-    } else if (bid == 31u) {
+    } else if (bid == BID_ARRAY_IS_ARRAY) {
         if (inline_try_array_is_array(vm, cage, a0, out_res)) return 1;
     } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
-        if (bid == 97u) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
-        if (bid == 90u) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }
-        if (bid == 91u) { *out_res = f64_to_u64(floor(u64_to_f64(a0))); return 1; }
-        if (bid == 92u) { *out_res = f64_to_u64(ceil(u64_to_f64(a0))); return 1; }
+        if (bid == BID_MATH_SQRT) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
+        if (bid == BID_MATH_ABS) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }
+        if (bid == BID_MATH_FLOOR) { *out_res = f64_to_u64(floor(u64_to_f64(a0))); return 1; }
+        if (bid == BID_MATH_CEIL) { *out_res = f64_to_u64(ceil(u64_to_f64(a0))); return 1; }
     }
     uint64_t ca[1] = { a0 };
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 1u, out_res);
@@ -197,7 +197,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
     const uint8_t *nf = cage + (uint32_t)cv;
     uint64_t nhdr; memcpy(&nhdr, nf, 8);
     uint32_t bid = (uint32_t)(nhdr >> 32);
-    if (__builtin_expect(bid == 7u, 1)) {
+    if (__builtin_expect(bid == BID_INVOKE_HOST_CAP, 1)) {
         uint32_t slot; memcpy(&slot, nf + 12, 4);
         if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
             const CapFastEntry *e = &vm->cap_fast_entries[slot];
@@ -220,13 +220,13 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
                 }
             }
         }
-    } else if (bid == 260u) {
+    } else if (bid == BID_OBJECT_IS) {
         if (inline_try_object_is(a0, a1, out_res)) return 1;
-    } else if ((bid == 95u || bid == 96u) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
+    } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 2-arg Math.min/max */
         double x = u64_to_f64(a0), y = u64_to_f64(a1);
         if (__builtin_expect((x == x) & (y == y), 1)) {
-            double r = (bid == 95u)
+            double r = (bid == BID_MATH_MIN)
                 ? ((x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y)
                 : ((x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y);
             *out_res = f64_to_u64(r);
@@ -245,7 +245,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
     const uint8_t *nf = cage + (uint32_t)cv;
     uint64_t nhdr; memcpy(&nhdr, nf, 8);
     uint32_t bid = (uint32_t)(nhdr >> 32);
-    if (__builtin_expect(bid == 7u, 1)) {
+    if (__builtin_expect(bid == BID_INVOKE_HOST_CAP, 1)) {
         uint32_t slot; memcpy(&slot, nf + 12, 4);
         if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
             const CapFastEntry *e = &vm->cap_fast_entries[slot];
@@ -268,12 +268,12 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
                 }
             }
         }
-    } else if ((bid == 95u || bid == 96u) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS)) {
+    } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 3-arg Math.min/max */
         double x = u64_to_f64(a0), y = u64_to_f64(a1), z = u64_to_f64(a2);
         if (__builtin_expect((x == x) & (y == y) & (z == z), 1)) {
             double r;
-            if (bid == 95u) {
+            if (bid == BID_MATH_MIN) {
                 r = (x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y;
                 r = (r < z || (r == 0.0 && z == 0.0 && signbit(r))) ? r : z;
             } else {
@@ -367,7 +367,7 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     }
     uint32_t voff = (uint32_t)voff_d, vlen = (uint32_t)vlen_d;
     uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
-    int is_get = (bid <= 431u);
+    int is_get = (bid <= BID_DATAVIEW_GET_FLOAT64);
     uint32_t k = is_get ? (bid - 424u) : (bid - 434u);
     uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 6u) ? 4u : 8u;
     if (is_get) {
@@ -959,7 +959,7 @@ static inline int inline_try_string_ctor_fast(
     return 1;
 }
 
-/* C nursery fast path for Array(n) / new Array(n) when 0 <= n <= 64. */
+/* C nursery fast path for Array() / new Array() and Array(n) / new Array(n) when 0 <= n <= 64. */
 static inline int inline_try_array_ctor_fast(
     VmState *vm,
     uint8_t *cage,
@@ -967,7 +967,23 @@ static inline int inline_try_array_ctor_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    if (vm->gc_stress || argc != 1u || args[0] >= FIRST_TAG_BITS) return 0;
+    if (vm->gc_stress || argc > 1u) return 0;
+    if (argc == 0u) {
+        uint32_t cap = 4u, da_sz = 48u, total_sz = 72u;
+        if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total_sz) return 0;
+        uint32_t da_off = vm->nursery_ptr, arr_off = da_off + da_sz;
+        vm->nursery_ptr = arr_off + 24u;
+        uint8_t *da = cage + da_off, *ar = cage + arr_off;
+        uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)cap << 32), dw1 = 0ull;
+        memcpy(da, &dw0, 8); memcpy(da + 8, &dw1, 8);
+        uint64_t aw0 = (uint64_t)CELL_ARRAY;
+        uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)da_off << 32);
+        uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
+        memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
+        *out_res = PTAG_OBJECT | (uint64_t)arr_off;
+        return 1;
+    }
+    if (args[0] >= FIRST_TAG_BITS) return 0;
     double d = u64_to_f64(args[0]);
     if (!(d >= 0.0 && d <= 64.0)) return 0;
     uint32_t n = (uint32_t)d;

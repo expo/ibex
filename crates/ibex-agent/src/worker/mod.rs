@@ -103,14 +103,39 @@ impl WireArtifactTable {
         }
     }
 
+    /// O(1) always-on + debug full bijection invariants (`LLP 0028.003` §2.2).
+    ///
+    /// @ref LLP 0028.003#22-narrow-ibex-agent-invariants--tests-workermodrs-toolsmodrs-sessionexecrs — WireArtifactTable bijection invariants
+    fn assert_invariants(&self) {
+        assert!(self.next_id >= 1, "WireArtifactTable next_id must stay >= 1");
+        assert_eq!(
+            self.wire_to_handle.len(),
+            self.handle_to_wire.len(),
+            "WireArtifactTable forward/reverse map size mismatch"
+        );
+        #[cfg(debug_assertions)]
+        for (&wid, key) in &self.wire_to_handle {
+            assert!(wid >= 1 && wid < self.next_id, "WireArtifactTable wire_id out of range");
+            assert_eq!(
+                self.handle_to_wire.get(key),
+                Some(&wid),
+                "WireArtifactTable reverse edge mismatch"
+            );
+        }
+    }
+
     pub(crate) fn register(&mut self, hid: OpaqueHandleId, uid: u64) -> u64 {
+        let prev_next = self.next_id;
         if let Some(&existing) = self.handle_to_wire.get(&(hid, uid)) {
+            self.assert_invariants();
             return existing;
         }
         let wid = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
         self.wire_to_handle.insert(wid, (hid, uid));
         self.handle_to_wire.insert((hid, uid), wid);
+        assert!(self.next_id >= prev_next);
+        self.assert_invariants();
         wid
     }
 
@@ -129,14 +154,18 @@ impl WireArtifactTable {
 
     /// Clear all active mappings WITHOUT resetting `next_id` so old wire IDs can never alias!
     pub(crate) fn clear_mappings(&mut self) {
+        let prev_next = self.next_id;
         self.wire_to_handle.clear();
         self.handle_to_wire.clear();
+        assert_eq!(self.next_id, prev_next);
+        self.assert_invariants();
     }
 
     /// Reconcile mappings after `rollback`, `plan`, `commitPlan`, or `importCheckpoint`: retain a
     /// wire ID ONLY when the exact `(OpaqueHandleId, uid)` record is still live in `store`, and
     /// assign fresh monotonic wire IDs to any restored live records not yet mapped!
     pub(crate) fn reconcile_with_store(&mut self, store: &ArtifactStore) {
+        let prev_next = self.next_id;
         let live: Vec<(OpaqueHandleId, u64)> =
             store.iter_live().map(|(hid, rec)| (hid, rec.uid)).collect();
         self.wire_to_handle
@@ -146,6 +175,8 @@ impl WireArtifactTable {
         for (hid, uid) in live {
             let _ = self.register(hid, uid);
         }
+        assert!(self.next_id >= prev_next);
+        self.assert_invariants();
     }
 }
 

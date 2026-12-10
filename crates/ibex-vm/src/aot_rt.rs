@@ -65,10 +65,18 @@ impl Vm {
         Ok(())
     }
 
-    /// Bind AOT functions for a standalone compile-time-verified embedded `.ibc` payload whose
-    /// `abi_version` and `fnv1a64` content hash match. Skips redundant startup CFG re-verification
-    /// of AOT-compiled functions (non-AOT functions remain lazily verified on first invocation).
-    pub(crate) fn register_aot_functions_preverified(
+    /// Bind AOT functions for a compile-time-verified embedded `.ibc` payload whose `abi_version`
+    /// and `fnv1a64` content hash match. Marks the loaded module `preverified = true`, which skips
+    /// CFG bytecode verification for **all** functions in the module (both AOT-compiled and
+    /// interpreter-dispatched functions).
+    ///
+    /// # Safety
+    /// The caller must guarantee that:
+    /// 1. The loaded `.ibc` bytes authenticated by `expected_hash` already passed full whole-module
+    ///    bytecode verification (`ibex_bc::verify`) at build time.
+    /// 2. Every `Some(fn_ptr)` entry in `fns` was emitted by `ibex-aot` for that exact `.ibc`
+    ///    module and ABI version.
+    pub unsafe fn register_aot_functions_preverified(
         &mut self,
         expected_hash: u64,
         abi_version: u32,
@@ -209,6 +217,29 @@ fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
                 step_fuel = Some(f);
                 cfg.fuel_budget = f;
             }
+            "--max-heap-mb" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--max-heap-mb requires an integer in 1..=2047".to_owned());
+                };
+                let mb = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-heap-mb value '{raw}'"))?;
+                if !(1..=2047).contains(&mb) {
+                    return Err(format!("--max-heap-mb must be in 1..=2047, got {mb}"));
+                }
+                cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            a if a.starts_with("--max-heap-mb=") => {
+                let raw = &a["--max-heap-mb=".len()..];
+                let mb = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-heap-mb value '{raw}'"))?;
+                if !(1..=2047).contains(&mb) {
+                    return Err(format!("--max-heap-mb must be in 1..=2047, got {mb}"));
+                }
+                cfg.max_heap_bytes = mb.saturating_mul(1024 * 1024);
+            }
             _ => {}
         }
         i += 1;
@@ -346,7 +377,9 @@ unsafe fn aot_main_impl(
     } else {
         (|| -> Result<Value, VmError> {
             vm.load_module(ibc_bytes)?;
-            vm.register_aot_functions_preverified(expected_hash, abi_version, fns)
+            // SAFETY: standalone AOT binary embeds `.ibc` bytes verified at compile time alongside
+            // their matching `expected_hash`, `abi_version`, and generated AOT function table.
+            unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
             match vm.run_loaded_module_stepped()? {
                 RunOutcome::Completed(v) => Ok(v),
@@ -406,8 +439,7 @@ pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
     bc_pc: u32,
     out_exc_reg: *mut u32,
 ) -> u32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     if let Some(h) = vm.lookup_exception_handler(fn_id, bc_pc) {
         if !out_exc_reg.is_null() {
             unsafe { *out_exc_reg = h.exc_reg as u32 };
@@ -422,8 +454,7 @@ pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_stack_overflow(state: *mut VmState) -> i32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let err = vm.make_range_error("Maximum call stack size exceeded");
     vm.record_throw(err);
     DISPATCH_THROW
@@ -441,8 +472,7 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     fn_id: u32,
     out_ret: *mut u64,
 ) -> i32 {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let code_ptr = match vm.ensure_verified(fn_id) {
         Ok(p) => p,
         Err(_) => {
@@ -487,5 +517,20 @@ mod tests {
         assert_eq!(parsed.step_fuel, Some(1));
         assert_eq!(parsed.cfg.fuel_budget, 1);
         assert!(parsed.print_result);
+    }
+
+    #[test]
+    fn parse_aot_cli_max_heap_mb() {
+        assert!(parse_aot_cli_args(&["--max-heap-mb".to_owned(), "0".to_owned()]).is_err());
+        assert!(parse_aot_cli_args(&["--max-heap-mb=2048".to_owned()]).is_err());
+        assert!(parse_aot_cli_args(&["--max-heap-mb".to_owned()]).is_err());
+
+        let parsed = parse_aot_cli_args(&["--max-heap-mb".to_owned(), "256".to_owned()])
+            .expect("--max-heap-mb 256 must succeed");
+        assert_eq!(parsed.cfg.max_heap_bytes, 256 * 1024 * 1024);
+
+        let parsed_eq = parse_aot_cli_args(&["--max-heap-mb=512".to_owned()])
+            .expect("--max-heap-mb=512 must succeed");
+        assert_eq!(parsed_eq.cfg.max_heap_bytes, 512 * 1024 * 1024);
     }
 }

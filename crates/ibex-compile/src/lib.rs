@@ -527,4 +527,6 @@ mod optimization_tests;
 #[cfg(test)]
 mod oracle;
 #[cfg(test)]
+mod spill_tests;
+#[cfg(test)]
 mod tests;

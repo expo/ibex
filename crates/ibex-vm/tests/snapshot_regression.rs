@@ -631,3 +631,58 @@ fn snapshot_preserves_tagged_template_object_identity_and_validates_entries() {
         "non-Array template_cache value must be rejected"
     );
 }
+
+/// Regression for LLP 0028.003 §2.1: valid near-full heap snapshot AND snapshots with embedded
+/// modules + external buffers round-trip cleanly (passing post-sync `assert_heap_wf()`), while
+/// mismatched heap geometry / inflated header counts fail closed BEFORE allocating `SnapshotCells`.
+#[test]
+fn llp0028_003_snapshot_pre_validation_geometry_and_near_full_roundtrip() {
+    // 1. Valid snapshot with live external buffer + embedded module round-trips cleanly.
+    let src = r#"
+        globalThis.buf = new Uint8Array(64 * 1024);
+        globalThis.buf[0] = 42;
+        globalThis.buf[65535] = 99;
+        globalThis.items = [];
+        for (let i = 0; i < 4000; i++) globalThis.items.push({ a: i, b: i + 1 });
+        globalThis.itemCount = globalThis.items.length;
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default()).unwrap();
+    let cap = 4 * 1024 * 1024;
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: cap,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let _ = vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("itemCount").as_f64(), Some(4000.0));
+
+    let snap = save_snapshot(&mut vm).unwrap();
+    let mut vm2 = Vm::from_snapshot(&snap, cap).unwrap();
+    assert_eq!(vm2.get_global("itemCount").as_f64(), Some(4000.0));
+
+    // 2. Geometry mismatch (different max_heap_bytes -> different old_start) fails closed cleanly.
+    let err = match Vm::from_snapshot(&snap, 64 * 1024 * 1024) {
+        Err(e) => e,
+        Ok(_) => panic!("expected geometry mismatch error"),
+    };
+    assert!(
+        matches!(err, ibex_vm::VmError::Verify(ref msg) if msg.contains("geometry")),
+        "expected geometry mismatch error, got {err:?}"
+    );
+
+    // 3. Inflated atom_len count header with valid checksum fails immediately on wire-remaining check!
+    let mut bad_count = snap.clone();
+    // Header(16) + locked_down(1) + rng_state(8) + intr_len(4) + 86*4(344) + host_slots(4) = 377
+    let atom_len_off = 16 + 1 + 8 + 4 + 86 * 4 + 4;
+    bad_count[atom_len_off..atom_len_off + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    let sum = snapshot_checksum(&bad_count[HEADER_LEN..]);
+    bad_count[8..16].copy_from_slice(&sum.to_le_bytes());
+    let err2 = match Vm::from_snapshot(&bad_count, cap) {
+        Err(e) => e,
+        Ok(_) => panic!("expected upfront wire-remaining rejection"),
+    };
+    assert!(
+        matches!(err2, ibex_vm::VmError::Verify(ref msg) if msg.contains("remaining")),
+        "expected upfront wire-remaining rejection, got {err2:?}"
+    );
+}

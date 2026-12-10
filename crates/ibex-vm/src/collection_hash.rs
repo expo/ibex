@@ -496,12 +496,26 @@ fn rebuild_hash_table(
                     cap as usize,
                 )
             };
+            // @ref LLP 0028.000#23-close-the-real-clive--live_cnt-loop-bug-dispatch_fast_w18c--collection_hashrs — bound hash-rebuild probe by cap
+            if used >= cap {
+                disable_hash_table(vm, col_live);
+                return Ok(());
+            }
             let mut pos = (h as usize) & mask;
-            while buckets[pos] != BUCKET_EMPTY {
+            let mut placed = false;
+            for _ in 0..(cap as usize) {
+                if buckets[pos] == BUCKET_EMPTY {
+                    buckets[pos] = SmallValue::from_smi(i as i32).unwrap();
+                    used += 1;
+                    placed = true;
+                    break;
+                }
                 pos = (pos + 1) & mask;
             }
-            buckets[pos] = SmallValue::from_smi(i as i32).unwrap();
-            used += 1;
+            if !placed {
+                disable_hash_table(vm, col_live);
+                return Ok(());
+            }
         }
         i += stride;
     }

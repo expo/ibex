@@ -24,13 +24,13 @@ void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {
 
 void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {
     uint32_t off = (uint32_t)cell;
-    memcpy(cage + off + 8u, &sv, 4);
+    memcpy(cage + off + OFF_UPVAL_VALUE, &sv, 4);
     check_write_barrier(vm, cage, off, sv);
 }
 
 void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {
     uint32_t off = (uint32_t)cl;
-    memcpy(cage + off + 24u + (size_t)idx * 4u, &sv, 4);
+    memcpy(cage + off + OFF_CL_UPVALS + (size_t)idx * 4u, &sv, 4);
     check_write_barrier(vm, cage, off, sv);
 }
 
@@ -48,13 +48,13 @@ static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *
         __asm__ volatile("" : "+r"(p) : : "memory");
     }
     switch (n) {
-        case 7: p[6] = u; /* fallthrough */
-        case 6: p[5] = u; /* fallthrough */
-        case 5: p[4] = u; /* fallthrough */
-        case 4: p[3] = u; /* fallthrough */
-        case 3: p[2] = u; /* fallthrough */
-        case 2: p[1] = u; /* fallthrough */
-        case 1: p[0] = u; /* fallthrough */
+        case 7: p[6] = u; IBEX_FALLTHROUGH;
+        case 6: p[5] = u; IBEX_FALLTHROUGH;
+        case 5: p[4] = u; IBEX_FALLTHROUGH;
+        case 4: p[3] = u; IBEX_FALLTHROUGH;
+        case 3: p[2] = u; IBEX_FALLTHROUGH;
+        case 2: p[1] = u; IBEX_FALLTHROUGH;
+        case 1: p[0] = u; IBEX_FALLTHROUGH;
         default: break;
     }
 }
@@ -818,11 +818,11 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             uint64_t ab[2] = { a0, a1 };
             const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
             uint32_t nbid = (uint32_t)(cw0 >> 32);
-            if (nbid == 7u) {
+            if (nbid == BID_INVOKE_HOST_CAP) {
                 if (ibex_try_call_cap_fast(vm, cl, cw0, ap, argc, out_ret)) return DISPATCH_OK;
-            } else if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {
+            } else if ((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64)) {
                 if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
-            } else if (nbid != 459u && argc <= 3u) {
+            } else if (nbid != BID_INVOKE_EXTERNAL_NATIVE && argc <= 3u) {
                 if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
             }
         }
@@ -1004,10 +1004,10 @@ int32_t ibex_aot_compact_construct(
             }
         } else if ((uint8_t)cw0 == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(cw0 >> 32);
-            if (argc == 1u && nbid == 30u && inline_try_array_ctor_fast(vm, cage, args, 1u, out_ret)) return DISPATCH_OK;
-            if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u
+            if (argc <= 1u && nbid == BID_ARRAY_CTOR && inline_try_array_ctor_fast(vm, cage, args, argc, out_ret)) return DISPATCH_OK;
+            if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
                 && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;
-            if (argc == 1u && nbid == 220u
+            if (argc == 1u && nbid == BID_SET_CTOR
                 && ibex_try_new_set_from_array_fast(vm, cage, args[0], out_ret)) return DISPATCH_OK;
         }
     }

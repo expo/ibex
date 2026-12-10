@@ -43,6 +43,14 @@ L_get_global_by_id_body: {
     int is8 = (*ip == OP_GET_GLOBAL_BY_ID8);
     uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
     Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
+    if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
+        uint32_t meta; memcpy(&meta, gobj, 4);
+        uint64_t mv;
+        if (__builtin_expect(ibex_try_mega_get(vm, cage, gobj, meta, sh, atom, &mv) == 1, 1)) {
+            regs[dst] = mv;
+            NEXT_AT(ip + OP_LENGTHS[*ip]);
+        }
+    }
     PREP_SLOW();
     spic->entries[0].shape_id = 0;
     uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, atom, spic);
@@ -89,6 +97,12 @@ L_put_global_by_id_body: {
     int is8 = (*ip == OP_PUT_GLOBAL_BY_ID8);
     uint16_t atom = is8 ? (uint16_t)ip[2] : rd_u16(ip + 2);
     Pic4 *spic = &ics[is8 ? ip[3] : ip[4]];
+    if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
+        uint32_t meta; memcpy(&meta, gobj, 4);
+        if ((meta & FLAG_FROZEN) == 0u && __builtin_expect(ibex_try_mega_put(vm, cage, g_off, gobj, meta, sh, atom, vv), 1)) {
+            NEXT_AT(ip + OP_LENGTHS[*ip]);
+        }
+    }
     PREP_SLOW();
     spic->entries[0].shape_id = 0;
     int32_t err = ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, vv, atom, spic);
@@ -839,7 +853,7 @@ L_call_prop1_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nch >> 32);
-            if (nbid == 73u && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
+            if (nbid == BID_STRING_CHAR_CODE_AT && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
                 const uint8_t *sc = cage + (uint32_t)ov;
                 uint64_t shdr; memcpy(&shdr, sc, 8);
                 if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
@@ -853,7 +867,7 @@ L_call_prop1_body: {
                         }
                     }
                 }
-            } else if (nbid == 61u && a0 < FIRST_TAG_BITS) {
+            } else if (nbid == BID_STRING_FROM_CHAR_CODE && a0 < FIRST_TAG_BITS) {
                 uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(a0));
                 if (__builtin_expect(u < 128u && vm->ascii_chars[u] != 0u, 1)) {
                     regs[dst] = PTAG_STRING | (uint64_t)vm->ascii_chars[u];

@@ -112,14 +112,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let unit = analysis.functions[id as usize];
         let num_params = if let Some((p, _)) = unit.fixed_signature() {
             p as usize
-        } else if matches!(unit, Unit::ResumableDriver(_)) {
-            2
-        } else if matches!(unit, Unit::Script(_)) && analysis.is_module {
-            1
-        } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
-            0
         } else {
-            unit.params().map_or(0, |p| p.items.len())
+            crate::spill::fn_num_params(unit, analysis.is_module)
         };
         if num_params > 255 {
             return Err(CompileError::new("more than 255 incoming parameters"));
@@ -176,7 +170,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         result.allocate_frame_slots(unit, id)?;
         result.local_top = result.next_reg;
         if let Unit::ResumableDriver(outer_id) = unit {
-            if let Some(&state_reg) = result.synth_upvalues.get(&SynthId::ResumableState(outer_id)) {
+            let state_synth = SynthId::ResumableState(outer_id);
+            if !analysis.array_boxed_synths.contains(&state_synth)
+                && let Some(&state_reg) = result.synth_upvalues.get(&state_synth)
+            {
                 result.ir.private_cells.insert(state_reg);
             }
             for (&sym, &reg) in &result.upvalue_regs {
@@ -1304,7 +1301,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let pack_reg = if !layout.packed.is_empty() {
             let pack = self.alloc()?;
             self.emit_u16(Opcode::NewArray, pack, 0);
-            for slot in layout.packed {
+            for &slot in &layout.packed {
                 let (uv, m) = resolve_slot(self, slot)?;
                 self.emit(Opcode::ArrayPush, &[pack, uv]);
                 self.release(m);
@@ -1324,7 +1321,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         } else {
             self.emit(Opcode::NewClosure, &[dst, a, b, total as u8]);
-            for (index, slot) in layout.direct.into_iter().enumerate() {
+            for (index, &slot) in layout.direct.iter().enumerate() {
                 let (uv, m) = resolve_slot(self, slot)?;
                 self.emit(Opcode::SetClosureUpval, &[dst, index as u8, uv]);
                 self.release(m);

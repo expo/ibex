@@ -38,6 +38,7 @@ impl AgentSession {
         plan_guard: Option<crate::tools::PlanEffectGuard>,
         mut opts: TurnOptions<'_>,
     ) -> AgentTurnReport {
+        let epoch_before = self.turn_epoch();
         // Optional pre-turn checkpoint for safe `rollback_on_invalid_result` (ONLY used when 0
         // Effect/Idempotent calls ran during the turn, ~33 µs zero-mmap!) (`LLP 0017.002 §2.4`).
         let pre_schema_ckpt = if opts.result_schema.is_some()
@@ -943,6 +944,10 @@ impl AgentSession {
         if !schema_rolled_back {
             self.advance_base_state_chain(source, &report);
         }
+        assert!(
+            self.turn_epoch() >= epoch_before,
+            "AgentSession turn_epoch rewound during turn execution"
+        );
         report
     }
 

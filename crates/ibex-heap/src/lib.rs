@@ -37,8 +37,8 @@ pub use cell::{
     double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
-    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HostArena, LARGE_PAYLOAD_THRESHOLD,
-    OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
+    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
+    LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
 pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
 
@@ -903,5 +903,138 @@ mod tests {
             assert_eq!((*p).header.kind(), Some(CellKind::BoxedDouble));
             assert_eq!((*p).value, 12345.625);
         }
+    }
+
+    #[test]
+    fn llp0028_001_compute_layout_matches_heap_and_rejects_overflow() {
+        for req in [1024usize, 4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024] {
+            let layout = Heap::compute_layout(req).unwrap();
+            let heap = Heap::new(req).unwrap();
+            assert_eq!(heap.max_heap_bytes, layout.max_heap_bytes);
+            assert_eq!(heap.nursery_start, layout.nursery_start);
+            assert_eq!(heap.nursery_end, layout.nursery_end);
+            assert_eq!(heap.old_start_for(false), layout.old_start_for(false));
+            assert_eq!(heap.old_start_for(true), layout.old_start_for(true));
+            heap.assert_structural_invariants();
+        }
+        assert!(Heap::compute_layout(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn llp0028_001_weakmap_ephemeron_chain_converges_minor_and_major() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+
+        // Allocate a chain k0 -> k1 -> k2 -> k3 in reverse insertion order inside a WeakMap.
+        let mut keys = Vec::new();
+        for i in 0..4 {
+            let k = heap.alloc_gc(object_size(0), &mut roots).unwrap();
+            unsafe {
+                let obj = heap.ptr_to_raw(k) as *mut ObjectCell;
+                (*obj).header = CellHeader::new(CellKind::Object, 0, 0, i as u32 + 1);
+                (*obj).overflow = HeapPtr32::NULL;
+                (*obj).proto = HeapPtr32::NULL;
+            }
+            keys.push(k);
+        }
+        // Only k0 is strongly rooted; k1..k3 survive exclusively through ephemeron fixpoint!
+        roots.0.push(Value::from_object(keys[0]));
+
+        let entries = heap.alloc_gc(sv_array_size(6), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(entries);
+            let sva = p as *mut SmallValueArrayCell;
+            (*sva).header = CellHeader::new(CellKind::SmallValueArray, FLAG_WEAK_ENTRIES, 0, 6);
+            (*sva).len = 6;
+            (*sva).pad = 0;
+            let slots = p.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
+            // Reverse order: (k2->k3), (k1->k2), (k0->k1) requires 3 ephemeron passes!
+            *slots.add(0) = SmallValue::from_object(keys[2]);
+            *slots.add(1) = SmallValue::from_object(keys[3]);
+            *slots.add(2) = SmallValue::from_object(keys[1]);
+            *slots.add(3) = SmallValue::from_object(keys[2]);
+            *slots.add(4) = SmallValue::from_object(keys[0]);
+            *slots.add(5) = SmallValue::from_object(keys[1]);
+        }
+        let wm = heap.alloc_gc(core::mem::size_of::<CollectionCell>(), &mut roots).unwrap();
+        unsafe {
+            let c = heap.ptr_to_raw(wm) as *mut CollectionCell;
+            (*c).header = CellHeader::new(CellKind::WeakMap, 0, 0, 3);
+            (*c).proto = HeapPtr32::NULL;
+            (*c).entries = entries;
+            (*c).props = HeapPtr32::NULL;
+            (*c).hash_table = HeapPtr32::NULL;
+            (*c).pad = 0;
+        }
+        roots.0.push(Value::from_object(wm));
+
+        heap.collect_minor(&mut roots).unwrap();
+        heap.collect_major(&mut roots).unwrap();
+
+        let wm_live = roots.0[1].as_ptr().unwrap();
+        unsafe {
+            let c = &*(heap.ptr_to_raw(wm_live) as *const CollectionCell);
+            assert_eq!(c.header.extra, 3, "all 3 chained WeakMap entries must survive");
+            let ep = heap.ptr_to_raw(c.entries);
+            let sva = &*(ep as *const SmallValueArrayCell);
+            assert_eq!(sva.len, 6);
+            let slots = ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
+            for idx in 0..6 {
+                let p = (*slots.add(idx)).as_ptr().unwrap();
+                assert!(!p.is_null() && !heap.is_nursery(p));
+            }
+        }
+    }
+
+    #[test]
+    fn llp0028_001_post_major_verifier_handles_owned_ro_and_detached_buffers() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+
+        // 1. Owned ArrayBuffer
+        let (ext_rw, h_rw) = heap
+            .alloc_external(vec![1u8; 32 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
+            .unwrap();
+        let ab_rw = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(ab_rw) as *mut ArrayBufferCell;
+            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32 * 1024);
+            (*p).ext_id = ext_rw;
+            (*p).ept_handle = h_rw;
+        }
+        roots.0.push(Value::from_object(ab_rw));
+
+        // 2. Read-only shared ArrayBuffer (`EPT_KIND_BUFFER_RO`)
+        let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![2u8; 4096]);
+        let (ext_ro, h_ro) = heap.alloc_external_shared(shared).unwrap();
+        let ab_ro = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(ab_ro) as *mut ArrayBufferCell;
+            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 4096);
+            (*p).ext_id = ext_ro;
+            (*p).ept_handle = h_ro;
+        }
+        roots.0.push(Value::from_object(ab_ro));
+
+        // 3. Detached ArrayBuffer (`ept_handle == 0`)
+        let ab_det = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(ab_det) as *mut ArrayBufferCell;
+            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 0);
+            (*p).ext_id = 0;
+            (*p).ept_handle = 0;
+        }
+        roots.0.push(Value::from_object(ab_det));
+
+        heap.collect_major(&mut roots).unwrap();
+        assert_eq!(heap.external_bytes(), 32 * 1024);
+    }
+
+    #[test]
+    fn llp0028_003_unaligned_snapshot_region_returns_err_instead_of_panicking() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let tpl = [0u8; 13];
+        let old = [0u8; 16];
+        assert!(heap.restore_snapshot_regions(&tpl, false, &old, Vec::new()).is_err());
     }
 }

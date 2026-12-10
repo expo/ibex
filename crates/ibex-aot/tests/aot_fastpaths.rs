@@ -1019,3 +1019,103 @@ fn aot_select_packer_skips_oversized_candidate() {
         "oversized hugeMid must be skipped so tinyTail still packs within budget"
     );
 }
+
+#[test]
+fn aot_fn_apply_call_bound_dict_global_and_max_heap_parity() {
+    let (dir, rt) = (TempDir::new("fn_apply_dict"), ensure_aot_rt_lib());
+    let mut src = String::new();
+    for i in 0..290 {
+        src.push_str(&format!("globalThis.dg_{i} = {i};\n"));
+    }
+    src.push_str(
+        r#"
+function makeCtor() {
+  return function() {
+    return this.init.apply(this, arguments);
+  };
+}
+const Vec = makeCtor();
+Vec.prototype.init = function(x, y, z) {
+  this.x = x; this.y = y; this.z = z;
+  return this;
+};
+Vec.prototype.dot = function(other) {
+  return this.x * other.x + this.y * other.y + this.z * other.z;
+};
+function add3(a, b, c) { return this.base + a + b + c; }
+const boundAdd = add3.bind({ base: 100 }, 5);
+
+let sum = 0;
+for (let i = 0; i < 40; i++) {
+  const v1 = new Vec(i, i + 1, i + 2);
+  const v2 = new Vec(2, 3, 4);
+  sum += Vec.prototype.dot.call(v1, v2);
+  sum += Reflect.apply(add3, { base: 1 }, [i, 2, 3]);
+  sum += boundAdd(i, 7);
+  dg_270 = dg_270 + 1;
+}
+const emptyArr = new Array();
+emptyArr.push(sum, dg_270);
+let threw = 0;
+function boom(x) { if (x === 7) throw new Error("bang"); return x; }
+try { boom.apply(null, [7]); } catch (e) { threw = 1; }
+print(emptyArr.join("|") + "|" + threw);
+"#,
+    );
+    let ibc = compile_js(&src);
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    vm.set_fuel_budget(1_000_000);
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.run_module(ibc.clone()).expect("interp run failed");
+    let interp_out = buf.lock().unwrap().trim().to_owned();
+    let interp_fuel = vm.fuel_spent();
+
+    let bin = dir.path().join("fn_apply_dict_aot");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .expect("AOT compile failed");
+
+    for (args, gc_stress, expect_pauses) in [
+        (&["--no-lockdown", "--max-heap-mb", "128"][..], false, false),
+        (&["--no-lockdown"][..], true, false),
+        (&["--no-lockdown", "--step-fuel", "50", "--print-fuel"][..], false, true),
+    ] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let run = cmd.output().expect("run AOT binary");
+        assert!(
+            run.status.success(),
+            "AOT binary failed ({args:?}, gc_stress={gc_stress}): {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), interp_out);
+        if expect_pauses {
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                stderr.contains("pauses=") && !stderr.contains("pauses=0\n"),
+                "expected stepped fuel pauses in stderr: {stderr}"
+            );
+        }
+    }
+    let _ = interp_fuel;
+}

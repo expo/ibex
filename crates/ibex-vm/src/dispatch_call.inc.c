@@ -203,16 +203,16 @@
             if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN) {
                 uint32_t nbid = (uint32_t)(ch >> 32);
                 uint64_t ar;
-                if (argc == 1u && nbid == 30u
-                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
+                if (argc <= 1u && nbid == BID_ARRAY_CTOR
+                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
-                } else if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u
+                } else if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
                     && ibex_try_construct_coll_fast(vm, cage, nbid, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
                 }
-                if (argc == 1u && nbid == 220u
+                if (argc == 1u && nbid == BID_SET_CTOR
                     && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
@@ -228,19 +228,19 @@
     OP_LABEL(OP_CALL_BUILTIN, call_builtin) {
         uint8_t dst = ip[1], base = ip[4], argc = ip[5];
         uint16_t bid = rd_u16(ip + 2);
-        if (__builtin_expect(bid == 550u && argc == 2u, 1)) {
+        if (__builtin_expect(bid == BID_BIGINT_STEP && argc == 2u, 1)) {
             uint64_t a = regs[base], b = regs[base + 1];
             if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
                 regs[dst] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 549u && argc >= 1u) {
+        } else if (bid == BID_TO_PROPERTY_KEY && argc >= 1u) {
             uint64_t a = regs[base];
             if (__builtin_expect((a & PTAG_MASK) != PTAG_OBJECT, 1)) {
                 regs[dst] = a;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 408u && argc >= 1u) {
+        } else if (bid == BID_IS_FAST_ARRAY && argc >= 1u) {
             uint64_t a = regs[base];
             if ((a & PTAG_MASK) != PTAG_OBJECT) {
                 regs[dst] = ETAG_FALSE;
@@ -260,13 +260,13 @@
                 regs[dst] = ETAG_TRUE;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 402u && argc == 2u) {
+        } else if (bid == BID_PRIVATE_BRAND_GET && argc == 2u) {
             uint64_t pbr;
             if (__builtin_expect(ibex_try_private_brand_get(vm, cage, regs[base], regs[base + 1], &pbr), 1)) {
                 regs[dst] = pbr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 412u || bid == 413u || bid == 415u) {
+        } else if (bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD || bid == BID_CALL_SUPER_FORWARD) {
             CallFrame *snxt = NULL;
             const uint8_t *scode = NULL;
             if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT
@@ -280,32 +280,32 @@
                 if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
                 NEXT_AT(scode);
             }
-            if (bid == 412u) {
+            if (bid == BID_CALL_SUPER) {
                 uint64_t br;
                 if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                     regs[dst] = br;
                     NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
                 }
             }
-        } else if (bid == 407u && argc >= 2u && argc <= 4u) {
+        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 4u) {
             uint64_t rr;
             if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, &regs[base], argc, &rr), 1)) {
                 regs[dst] = rr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 503u && argc == 1u) {
+        } else if (bid == BID_SET_GENERATOR_PROTO && argc == 1u) {
             uint64_t gpr;
             if (__builtin_expect(ibex_try_set_generator_proto_fast(vm, cage, regs[base], fp->closure, &gpr), 1)) {
                 regs[dst] = gpr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 572u && argc == 3u) {
+        } else if (bid == BID_AWAIT_PROMISE_THEN && argc == 3u) {
             uint64_t awr;
             if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {
                 regs[dst] = awr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 411u || bid == 250u || bid == 574u) {
+        } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES) {
             uint64_t br;
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;

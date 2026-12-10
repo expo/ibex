@@ -8,7 +8,8 @@ pub unsafe extern "C" fn ibex_slow_new_closure(
     fn_id: u32,
     num_upvals: u32,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let Ok(ptr) = vm.alloc_gc(closure_size(num_upvals as u16)) else {
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
@@ -37,7 +38,8 @@ pub unsafe extern "C" fn ibex_slow_new_closure1(
     fn_id: u32,
     uv0_raw: u64,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let mut scope = vm.root_scope();
     let h_uv0 = scope.root(Value(uv0_raw));
     let Ok(ptr) = scope.vm().alloc_gc(closure_size(1)) else {
@@ -76,7 +78,8 @@ pub unsafe extern "C" fn ibex_slow_new_closure1(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_cell(state: *mut VmState, init_raw: u64) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let mut scope = vm.root_scope();
     let h_init = scope.root(Value(init_raw));
     let Ok(ptr) = scope.vm().alloc_gc(core::mem::size_of::<UpvalCell>()) else {
@@ -113,7 +116,8 @@ pub unsafe extern "C" fn ibex_slow_store_cell(
     cell_raw: u64,
     val_raw: u64,
 ) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let cell_v = Value(cell_raw);
     let val_v = Value(val_raw);
     let Some(_ptr) = cell_v.as_ptr() else {
@@ -137,7 +141,8 @@ pub unsafe extern "C" fn ibex_slow_store_cell(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_box_double(state: *mut VmState, val: f64) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match vm.pack_small_value(Value::from_f64(val)) {
         Ok(sv) => sv.0,
         Err(_) => {
@@ -149,7 +154,8 @@ pub unsafe extern "C" fn ibex_slow_box_double(state: *mut VmState, val: f64) -> 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_verify_fn(state: *mut VmState, fn_id: u32) -> *const u8 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     match vm.ensure_verified(fn_id) {
         Ok(ptr) => ptr,
         Err(_) => {
@@ -168,7 +174,8 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_call_cnt += 1;
     let mut scope = vm.root_scope();
     let h_callee = scope.root(Value(callee_raw));
@@ -184,15 +191,23 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     let live_callee = scope.get(h_callee);
     let live_this = scope.get(h_this);
     let mut stack_args = [Value::UNDEFINED; 8];
-    let heap_args: Vec<Value>;
+    let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
     let live_args: &[Value] = if n <= 8 {
         for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
             *slot = scope.slice_get(h_args, i);
         }
         &stack_args[..n]
     } else {
-        heap_args = scope.slice_to_vec(h_args);
-        &heap_args
+        match scope.try_slice_to_scratch(h_args) {
+            Ok(s) => {
+                heap_args = Some(s);
+                heap_args.as_ref().unwrap().as_slice()
+            }
+            Err(_) => {
+                scope.vm().state.status = DISPATCH_OOM;
+                return Value::UNDEFINED.raw();
+            }
+        }
     };
     let res = if live_callee.is_object() {
         let ptr = live_callee.as_ptr().unwrap();
@@ -225,6 +240,9 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     } else {
         Err(scope.vm().make_type_error("value is not a function"))
     };
+    if let Some(s) = heap_args {
+        s.release(&mut scope.vm().heap);
+    }
     match res {
         Ok(v) => v.raw(),
         Err(exc) => {
@@ -246,7 +264,8 @@ pub unsafe extern "C" fn ibex_slow_construct(
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let mut scope = vm.root_scope();
     let h_callee = scope.root(Value(callee_raw));
     let n = argc as usize;
@@ -266,9 +285,14 @@ pub unsafe extern "C" fn ibex_slow_construct(
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
     scope.vm().slow_stats.record_construct(hdr);
     if hdr.kind() == Some(CellKind::Proxy) {
-        let live_args = scope.slice_to_vec(h_args);
+        let Ok(live_args) = scope.try_slice_to_scratch(h_args) else {
+            scope.vm().state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        };
         let nt = scope.get(h_callee);
-        return match crate::proxy::proxy_construct(scope.vm(), ptr, &live_args, nt) {
+        let out = crate::proxy::proxy_construct(scope.vm(), ptr, live_args.as_slice(), nt);
+        live_args.release(&mut scope.vm().heap);
+        return match out {
             Ok(v) => v.raw(),
             Err(exc) => {
                 let vm = scope.vm();
@@ -293,17 +317,28 @@ pub unsafe extern "C" fn ibex_slow_construct(
             return Value::UNDEFINED.raw();
         }
         let mut stack_args = [Value::UNDEFINED; 8];
-        let heap_args: Vec<Value>;
+        let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
         let live_args: &[Value] = if n <= 8 {
             for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
                 *slot = scope.slice_get(h_args, i);
             }
             &stack_args[..n]
         } else {
-            heap_args = scope.slice_to_vec(h_args);
-            &heap_args
+            match scope.try_slice_to_scratch(h_args) {
+                Ok(s) => {
+                    heap_args = Some(s);
+                    heap_args.as_ref().unwrap().as_slice()
+                }
+                Err(_) => {
+                    scope.vm().state.status = DISPATCH_OOM;
+                    return Value::UNDEFINED.raw();
+                }
+            }
         };
         if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
+            if let Some(s) = heap_args {
+                s.release(&mut scope.vm().heap);
+            }
             let err = scope
                 .vm()
                 .make_type_error("Cannot convert a Symbol value to a string");
@@ -363,6 +398,9 @@ pub unsafe extern "C" fn ibex_slow_construct(
             }
             other => other,
         };
+        if let Some(s) = heap_args {
+            s.release(&mut scope.vm().heap);
+        }
         return settle_slow_call(scope.vm(), res);
     }
     if hdr.kind() == Some(CellKind::Closure) {
@@ -400,20 +438,31 @@ pub unsafe extern "C" fn ibex_slow_construct(
         let h_inst = scope.root(inst_v);
         let callee_live = scope.get(h_callee);
         let mut stack_args = [Value::UNDEFINED; 8];
-        let heap_args: Vec<Value>;
+        let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
         let live_args: &[Value] = if n <= 8 {
             for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
                 *slot = scope.slice_get(h_args, i);
             }
             &stack_args[..n]
         } else {
-            heap_args = scope.slice_to_vec(h_args);
-            &heap_args
+            match scope.try_slice_to_scratch(h_args) {
+                Ok(s) => {
+                    heap_args = Some(s);
+                    heap_args.as_ref().unwrap().as_slice()
+                }
+                Err(_) => {
+                    scope.vm().state.status = DISPATCH_OOM;
+                    return Value::UNDEFINED.raw();
+                }
+            }
         };
         let expected_fp = unsafe { scope.vm_ref().state.fp.add(1) as usize };
         let nt_root = scope.vm().push_root(callee_live);
         scope.vm().construct_targets.push((expected_fp, nt_root));
         let res = scope.vm().construct_closure(callee_live, inst_v, live_args);
+        if let Some(s) = heap_args {
+            s.release(&mut scope.vm().heap);
+        }
         scope.vm().construct_targets.pop();
         scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
@@ -432,7 +481,8 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.record_builtin_call(builtin_id);
     let mut scope = vm.root_scope();
     let n = argc as usize;
@@ -443,15 +493,23 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         scope.root_slice(&[])
     };
     let mut stack_args = [Value::UNDEFINED; 8];
-    let heap_args: Vec<Value>;
+    let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
     let live_args: &[Value] = if n <= 8 {
         for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
             *slot = scope.slice_get(h_args, i);
         }
         &stack_args[..n]
     } else {
-        heap_args = scope.slice_to_vec(h_args);
-        &heap_args
+        match scope.try_slice_to_scratch(h_args) {
+            Ok(s) => {
+                heap_args = Some(s);
+                heap_args.as_ref().unwrap().as_slice()
+            }
+            Err(_) => {
+                scope.vm().state.status = DISPATCH_OOM;
+                return Value::UNDEFINED.raw();
+            }
+        }
     };
     let bid = BuiltinId::from_u32(builtin_id);
     if !u16::try_from(builtin_id)
@@ -459,6 +517,9 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         .zip(u8::try_from(argc).ok())
         .is_some_and(|(b, a)| ibex_bc::is_allowed_call_builtin(b, a))
     {
+        if let Some(s) = heap_args {
+            s.release(&mut scope.vm().heap);
+        }
         let err = scope.vm().make_type_error("forbidden internal builtin");
         set_throw(scope.vm(), err);
         return Value::UNDEFINED.raw();
@@ -466,6 +527,9 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     let res = scope
         .vm()
         .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0);
+    if let Some(s) = heap_args {
+        s.release(&mut scope.vm().heap);
+    }
     settle_slow_call(scope.vm(), res)
 }
 
@@ -475,7 +539,8 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
 /// and returns NULL.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *const u8 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     let exc = Value(exc_raw);
     let mut fp = vm.state.fp;
     let entry_fp = vm.state.entry_fp;
@@ -532,7 +597,8 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
 /// Reads each argument directly from the GC-rooted `reg_stack` after allocating so GC stress is safe.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u32) -> u64 {
-    let vm = unsafe { vm_from_state(state) };
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
     vm.sync_heap_from_state();
     let (reg_base_idx, argc) = unsafe {
         let fp = &*vm.state.fp;

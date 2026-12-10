@@ -1037,3 +1037,45 @@ pub(crate) mod dispatch;
 pub mod resume;
 pub use dispatch::{alloc_vm_u8_array, materialize_replay_payload, wrap_resolved_promise};
 pub use resume::PlanEffectGuard;
+
+#[cfg(test)]
+mod llp0028_budget_tests {
+    use super::TaskBudget;
+
+    #[test]
+    fn settle_fuel_reservation_covers_refund_exact_overdraw_and_unlimited() {
+        // 1. Finite budget: under-spend refunds difference.
+        let b = TaskBudget {
+            max_total_fuel: 1000,
+            ..TaskBudget::default()
+        };
+        let r1 = b.reserve_fuel(400);
+        assert_eq!(r1, 400);
+        assert_eq!(b.fuel_used(), 400);
+        b.settle_fuel_reservation(r1, 150);
+        assert_eq!(b.fuel_used(), 150);
+
+        // 2. Exact spend leaves total unchanged.
+        let r2 = b.reserve_fuel(200);
+        assert_eq!(r2, 200);
+        b.settle_fuel_reservation(r2, 200);
+        assert_eq!(b.fuel_used(), 350);
+
+        // 3. Bounded nested overdraw (`actual_spent > reserved`) debits the excess cleanly.
+        let r3 = b.reserve_fuel(100);
+        assert_eq!(r3, 100);
+        b.settle_fuel_reservation(r3, 175);
+        assert_eq!(b.fuel_used(), 525);
+
+        // 4. Unlimited budget (`u64::MAX`) adds `actual_spent` once at settle.
+        let u = TaskBudget {
+            max_total_fuel: u64::MAX,
+            ..TaskBudget::default()
+        };
+        let ru = u.reserve_fuel(500);
+        assert_eq!(ru, 500);
+        assert_eq!(u.fuel_used(), 0);
+        u.settle_fuel_reservation(ru, 321);
+        assert_eq!(u.fuel_used(), 321);
+    }
+}

@@ -6,11 +6,13 @@
 //! (`frame_spill.array_reg`) and store excess locals/cells/TDZ flags by slot index.
 //!
 //! Because `ibex-bc` Pass 4 forbids storing VM-internal `UpvalCell`s inside JS Arrays
-//! (`inst.cell_escape`), any captured binding belonging to or captured by an overflowing
-//! function is marked in `Analysis::array_boxed_cells` and boxed in a 1-element JS Array
-//! (`[value]`) instead of `Opcode::NewCell`.
+//! (`inst.cell_escape`), overflowing functions prioritize keeping cell-backed bindings
+//! in fixed registers (and in `UpvalLayout::direct` when a closure has `> 255` captures).
+//! Only cells that actually spill into `frame_spill.array_reg` or `UpvalLayout::packed`
+//! in their owner or any capturing function are marked in `Analysis::array_boxed_cells`
+//! (or `array_boxed_synths`) and boxed in a 1-element JS Array (`[value]`).
 
-use std::collections::HashMap;
+use std::{borrow::Cow, cmp::Reverse, collections::HashMap};
 
 use ibex_bc::Opcode;
 use oxc_ast::ast::BindingPattern;
@@ -19,6 +21,7 @@ use oxc_semantic::SymbolId;
 use crate::{
     CompileError, Result,
     lower::Lower,
+    pool::{FxHashMap, FxHashSet},
     scope::{Analysis, SynthId, Unit},
 };
 
@@ -48,6 +51,9 @@ pub(crate) fn capture_slots(analysis: &Analysis<'_>, id: u16) -> Vec<CaptureSlot
 }
 
 pub(crate) const MAX_FIXED_REGS: u16 = 180;
+const OWNED_REG_CAP: usize = (MAX_FIXED_REGS - 16) as usize;
+const UPVAL_REG_CAP: usize = (MAX_FIXED_REGS - 4) as usize;
+const MAX_DIRECT_WITH_PACK: usize = 254;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SpillLoc {
@@ -62,6 +68,7 @@ impl From<u32> for SpillLoc {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct UpvalLayout {
     pub direct: Vec<CaptureSlot>,
     pub packed: Vec<CaptureSlot>,
@@ -74,31 +81,121 @@ impl UpvalLayout {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct FramePlan {
+    pub spilled_owned_synths: FxHashSet<SynthId>,
+    pub spilled_locals: FxHashSet<SymbolId>,
+    pub spilled_tdz: FxHashSet<SymbolId>,
+    pub spilled_direct_upvals: Vec<bool>,
+}
+
+pub(crate) fn fn_num_params(unit: Unit<'_>, is_module: bool) -> usize {
+    if matches!(unit, Unit::ResumableDriver(_)) {
+        2
+    } else if matches!(unit, Unit::Script(_)) && is_module {
+        1
+    } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
+        0
+    } else {
+        unit.params().map_or(0, |p| p.items.len())
+    }
+}
+
+fn fn_has_raw_args(analysis: &Analysis<'_>, unit: Unit<'_>, id: u16) -> bool {
+    (analysis.fns_using_arguments.contains(&id)
+        && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
+        || matches!(unit, Unit::DerivedEmptyConstructor(_))
+}
+
+#[inline]
+fn cell_symbol_sort_key(
+    analysis: &Analysis<'_>,
+    capture_counts: &FxHashMap<SymbolId, u32>,
+    sym: SymbolId,
+) -> (Reverse<usize>, Reverse<u32>, SymbolId) {
+    let ref_count = analysis.all_refs.get(&sym).map_or(0, Vec::len);
+    let cap_count = capture_counts.get(&sym).copied().unwrap_or(0);
+    (Reverse(ref_count), Reverse(cap_count), sym)
+}
+
+fn plan_closure_upval_layout(
+    analysis: &Analysis<'_>,
+    id: u16,
+    capture_counts: &FxHashMap<SymbolId, u32>,
+) -> UpvalLayout {
+    let mut direct = Vec::new();
+    let mut packed = Vec::new();
+    let mut cell_synths = Vec::new();
+    let mut non_cell_synths = Vec::new();
+    for &synth in &analysis.synth_upvalues[id as usize] {
+        if analysis.is_synth_cell(synth) {
+            if synth_must_stay_in_reg(synth) {
+                direct.push(CaptureSlot::Synth(synth));
+            } else {
+                cell_synths.push(synth);
+            }
+        } else {
+            non_cell_synths.push(synth);
+        }
+    }
+    for synth in cell_synths {
+        if direct.len() < MAX_DIRECT_WITH_PACK {
+            direct.push(CaptureSlot::Synth(synth));
+        } else {
+            packed.push(CaptureSlot::Synth(synth));
+        }
+    }
+    let mut cell_syms = Vec::new();
+    let mut non_cell_syms = Vec::new();
+    for &sym in &analysis.upvalues[id as usize] {
+        if analysis.is_cell(sym) {
+            cell_syms.push(sym);
+        } else {
+            non_cell_syms.push(sym);
+        }
+    }
+    cell_syms.sort_by_key(|&sym| cell_symbol_sort_key(analysis, capture_counts, sym));
+    for sym in cell_syms {
+        let has_tdz = analysis.needs_tdz(sym);
+        let cost = 1 + usize::from(has_tdz);
+        if direct.len() + cost <= MAX_DIRECT_WITH_PACK {
+            direct.push(CaptureSlot::Binding(sym));
+            if has_tdz {
+                direct.push(CaptureSlot::TdzCell(sym));
+            }
+        } else {
+            packed.push(CaptureSlot::Binding(sym));
+            if has_tdz {
+                packed.push(CaptureSlot::TdzCell(sym));
+            }
+        }
+    }
+    for sym in non_cell_syms {
+        packed.push(CaptureSlot::Binding(sym));
+    }
+    if analysis.facts.arrow_this[id as usize] {
+        packed.push(CaptureSlot::ArrowThis);
+    }
+    for synth in non_cell_synths {
+        packed.push(CaptureSlot::Synth(synth));
+    }
+    UpvalLayout { direct, packed }
+}
+
 /// Split closure capture slots into direct VM upvalues (`<= 255`) and an optional packed
 /// JS-Array upvalue when a closure (e.g. top-level `await` driver on a large bundle)
 /// captures more than 255 bindings.
-pub(crate) fn closure_upval_layout(analysis: &Analysis<'_>, id: u16) -> UpvalLayout {
-    let slots = capture_slots(analysis, id);
-    if slots.len() <= 255 {
-        return UpvalLayout {
-            direct: slots,
-            packed: Vec::new(),
-        };
+pub(crate) fn closure_upval_layout<'s>(
+    analysis: &'s Analysis<'_>,
+    id: u16,
+) -> Cow<'s, UpvalLayout> {
+    if let Some(layout) = analysis.packed_upval_layouts.get(&id) {
+        return Cow::Borrowed(layout);
     }
-    let mut direct = Vec::new();
-    let mut packed = Vec::new();
-    for slot in slots {
-        let must_be_direct = matches!(
-            slot,
-            CaptureSlot::Synth(s) if synth_must_stay_in_reg(s) && analysis.is_synth_cell(s)
-        );
-        if must_be_direct {
-            direct.push(slot);
-        } else {
-            packed.push(slot);
-        }
-    }
-    UpvalLayout { direct, packed }
+    Cow::Owned(UpvalLayout {
+        direct: capture_slots(analysis, id),
+        packed: Vec::new(),
+    })
 }
 
 #[derive(Default)]
@@ -159,13 +256,20 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
             | SynthId::ResumableThis(_)
             | SynthId::AsyncRawParam(_, _)
             | SynthId::AsyncRawRest(_)
+            | SynthId::DerivedRawThis(_)
+            | SynthId::ArrowNewTarget(_)
     )
 }
 
+fn slot_must_stay_in_reg(slot: CaptureSlot) -> bool {
+    matches!(slot, CaptureSlot::ArrowThis)
+        || matches!(slot, CaptureSlot::Synth(s) if synth_must_stay_in_reg(s))
+}
+
 impl<'a> Analysis<'a> {
-    /// Identify every function whose fixed locals + upvalues exceed `MAX_FIXED_REGS`, and
-    /// mark all cell-backed symbols owned by or captured by those functions as array-boxed
-    /// (`[val]`) so Pass 4 bytecode verification accepts spilling them into a JS Array.
+    /// Plan frame-overflow spilling and packed upvalue layouts for every function, and mark
+    /// only the cell-backed symbols/synths that actually spill into a JS Array (in their
+    /// owner or any capturing closure) in `array_boxed_cells` / `array_boxed_synths`.
     pub(crate) fn finalize_frame_spills(&mut self) {
         let mut owned_by: Vec<Vec<SymbolId>> = vec![Vec::new(); self.functions.len()];
         let root_scope = self.scoping.root_scope_id();
@@ -190,70 +294,278 @@ impl<'a> Analysis<'a> {
         for synths in &mut owned_synths_by {
             synths.sort_unstable();
         }
+        let mut capture_counts: Option<FxHashMap<SymbolId, u32>> = None;
+        fn get_capture_counts<'b>(
+            counts: &'b mut Option<FxHashMap<SymbolId, u32>>,
+            upvalues: &[Vec<SymbolId>],
+        ) -> &'b FxHashMap<SymbolId, u32> {
+            counts.get_or_insert_with(|| {
+                let mut map = FxHashMap::default();
+                for uvs in upvalues {
+                    for &sym in uvs {
+                        *map.entry(sym).or_insert(0) += 1;
+                    }
+                }
+                map
+            })
+        }
         for id in 0..self.functions.len() {
             let unit = self.functions[id];
             if unit.fixed_signature().is_some() {
                 continue;
             }
-            let num_params = if matches!(unit, Unit::ResumableDriver(_)) {
-                2
-            } else if matches!(unit, Unit::Script(_)) && self.is_module {
-                1
-            } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
-                0
+            let fid = id as u16;
+            let slots = capture_slots(self, fid);
+            let layout = if slots.len() > 255 {
+                let counts = get_capture_counts(&mut capture_counts, &self.upvalues);
+                let l = plan_closure_upval_layout(self, fid, counts);
+                self.packed_upval_layouts.insert(fid, l.clone());
+                l
             } else {
-                unit.params().map_or(0, |p| p.items.len())
+                UpvalLayout {
+                    direct: slots,
+                    packed: Vec::new(),
+                }
             };
-            let mut param_direct = 0usize;
+            for &slot in &layout.packed {
+                match slot {
+                    CaptureSlot::Binding(sym) | CaptureSlot::TdzCell(sym) if self.is_cell(sym) => {
+                        self.array_boxed_cells.insert(sym);
+                    }
+                    CaptureSlot::Synth(synth) if self.is_synth_cell(synth) => {
+                        self.array_boxed_synths.insert(synth);
+                    }
+                    _ => {}
+                }
+            }
+            let num_params = fn_num_params(unit, self.is_module);
+            let mut direct_param_syms = FxHashSet::default();
             if let Some(params) = unit.params() {
                 for param in &params.items {
                     if let BindingPattern::BindingIdentifier(b) = &param.pattern
                         && let Some(sym) = b.symbol_id.get()
                         && !self.is_cell(sym)
                     {
-                        param_direct += 1;
+                        direct_param_syms.insert(sym);
                     }
                 }
             }
+            let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
+            let has_raw_args = fn_has_raw_args(self, unit, fid);
+            let base_regs = num_params + usize::from(has_raw_args) + usize::from(has_rest);
+            let owned_synth_regs = owned_synths_by[id]
+                .iter()
+                .filter(|&&s| !(s == SynthId::ModulesArray && self.is_module && id == 0))
+                .count();
             let owned_sym_regs: usize = owned_by[id]
                 .iter()
-                .map(|&s| 1 + usize::from(self.needs_tdz(s)))
-                .sum::<usize>()
-                .saturating_sub(param_direct);
-            let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
-            let slots = capture_slots(self, id as u16);
-            let fixed_est = num_params
+                .map(|&s| {
+                    usize::from(!direct_param_syms.contains(&s)) + usize::from(self.needs_tdz(s))
+                })
+                .sum();
+            let packed_unpacked_regs = layout
+                .packed
+                .iter()
+                .filter(|&&slot| slot_must_stay_in_reg(slot))
+                .count();
+            let fixed_est = base_regs
+                + owned_synth_regs
                 + owned_sym_regs
-                + owned_synths_by[id].len()
-                + usize::from(has_rest)
-                + slots.len();
-            if fixed_est > MAX_FIXED_REGS as usize {
-                for &sym in &owned_by[id] {
-                    if self.is_cell(sym) {
+                + layout.direct.len()
+                + usize::from(!layout.packed.is_empty())
+                + packed_unpacked_regs;
+            if fixed_est <= MAX_FIXED_REGS as usize {
+                continue;
+            }
+            let mandatory_owned_synths = owned_synths_by[id]
+                .iter()
+                .filter(|&&s| {
+                    synth_must_stay_in_reg(s)
+                        && !(s == SynthId::ModulesArray && self.is_module && id == 0)
+                })
+                .count();
+            let mandatory_direct = layout
+                .direct
+                .iter()
+                .filter(|&&slot| slot_must_stay_in_reg(slot))
+                .count();
+            let mandatory_regs = base_regs
+                + 1 // frame_spill.array_reg
+                + usize::from(!layout.packed.is_empty()) // upval_pack_reg
+                + packed_unpacked_regs
+                + mandatory_owned_synths
+                + mandatory_direct;
+            let mut used = mandatory_regs;
+            let mut plan = FramePlan {
+                spilled_direct_upvals: vec![false; layout.direct.len()],
+                ..FramePlan::default()
+            };
+
+            // Tier 1a: optional owned cell synths.
+            for &synth in &owned_synths_by[id] {
+                if synth_must_stay_in_reg(synth) || !self.is_synth_cell(synth) {
+                    continue;
+                }
+                if used < OWNED_REG_CAP {
+                    used += 1;
+                } else {
+                    plan.spilled_owned_synths.insert(synth);
+                    self.array_boxed_synths.insert(synth);
+                }
+            }
+            // Tier 1b: optional direct upvalue cell synths.
+            for (i, &slot) in layout.direct.iter().enumerate() {
+                let CaptureSlot::Synth(synth) = slot else {
+                    continue;
+                };
+                if synth_must_stay_in_reg(synth) || !self.is_synth_cell(synth) {
+                    continue;
+                }
+                if used < UPVAL_REG_CAP {
+                    used += 1;
+                } else {
+                    plan.spilled_direct_upvals[i] = true;
+                    self.array_boxed_synths.insert(synth);
+                }
+            }
+            // Tier 1c: all cell-backed symbols (owned + direct upvalues), keeping binding
+            // and TDZ cell paired and prioritizing hotter symbols deterministically.
+            enum CellSymOrigin {
+                Owned {
+                    has_tdz: bool,
+                },
+                DirectUpval {
+                    binding_idx: usize,
+                    tdz_idx: Option<usize>,
+                },
+            }
+            let mut cell_candidates: Vec<(SymbolId, CellSymOrigin)> = Vec::new();
+            for &sym in &owned_by[id] {
+                if self.is_cell(sym) {
+                    cell_candidates.push((
+                        sym,
+                        CellSymOrigin::Owned {
+                            has_tdz: self.needs_tdz(sym),
+                        },
+                    ));
+                }
+            }
+            for (i, &slot) in layout.direct.iter().enumerate() {
+                match slot {
+                    CaptureSlot::Binding(sym) if self.is_cell(sym) => {
+                        let tdz_idx = matches!(
+                            layout.direct.get(i + 1),
+                            Some(CaptureSlot::TdzCell(s)) if *s == sym
+                        )
+                        .then_some(i + 1);
+                        cell_candidates.push((
+                            sym,
+                            CellSymOrigin::DirectUpval {
+                                binding_idx: i,
+                                tdz_idx,
+                            },
+                        ));
+                    }
+                    CaptureSlot::TdzCell(sym) => {
+                        debug_assert!(
+                            i > 0
+                                && matches!(
+                                    layout.direct[i - 1],
+                                    CaptureSlot::Binding(s) if s == sym
+                                )
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if !cell_candidates.is_empty() {
+                let counts = get_capture_counts(&mut capture_counts, &self.upvalues);
+                cell_candidates.sort_by_key(|(sym, _)| cell_symbol_sort_key(self, counts, *sym));
+                for (sym, origin) in cell_candidates {
+                    let (cost, cap) = match origin {
+                        CellSymOrigin::Owned { has_tdz } => {
+                            (1 + usize::from(has_tdz), OWNED_REG_CAP)
+                        }
+                        CellSymOrigin::DirectUpval { tdz_idx, .. } => {
+                            (1 + usize::from(tdz_idx.is_some()), UPVAL_REG_CAP)
+                        }
+                    };
+                    if used + cost <= cap {
+                        used += cost;
+                    } else {
                         self.array_boxed_cells.insert(sym);
-                    }
-                }
-                for &synth in &owned_synths_by[id] {
-                    if !synth_must_stay_in_reg(synth) && self.is_synth_cell(synth) {
-                        self.array_boxed_synths.insert(synth);
-                    }
-                }
-                for slot in &slots {
-                    match *slot {
-                        CaptureSlot::Binding(sym) | CaptureSlot::TdzCell(sym) => {
-                            if self.is_cell(sym) {
-                                self.array_boxed_cells.insert(sym);
+                        match origin {
+                            CellSymOrigin::Owned { has_tdz } => {
+                                plan.spilled_locals.insert(sym);
+                                if has_tdz {
+                                    plan.spilled_tdz.insert(sym);
+                                }
+                            }
+                            CellSymOrigin::DirectUpval {
+                                binding_idx,
+                                tdz_idx,
+                            } => {
+                                plan.spilled_direct_upvals[binding_idx] = true;
+                                if let Some(ti) = tdz_idx {
+                                    plan.spilled_direct_upvals[ti] = true;
+                                }
                             }
                         }
-                        CaptureSlot::Synth(synth) => {
-                            if !synth_must_stay_in_reg(synth) && self.is_synth_cell(synth) {
-                                self.array_boxed_synths.insert(synth);
-                            }
-                        }
-                        CaptureSlot::ArrowThis => {}
                     }
                 }
             }
+            // Tier 2a: optional non-cell owned synths.
+            for &synth in &owned_synths_by[id] {
+                if synth_must_stay_in_reg(synth) || self.is_synth_cell(synth) {
+                    continue;
+                }
+                if used < OWNED_REG_CAP {
+                    used += 1;
+                } else {
+                    plan.spilled_owned_synths.insert(synth);
+                }
+            }
+            // Tier 2b: non-cell owned symbols (keep binding and TDZ paired).
+            for &sym in &owned_by[id] {
+                if self.is_cell(sym) {
+                    continue;
+                }
+                let needs_local = !direct_param_syms.contains(&sym);
+                let needs_tdz = self.needs_tdz(sym);
+                let cost = usize::from(needs_local) + usize::from(needs_tdz);
+                if cost == 0 {
+                    continue;
+                }
+                if used + cost <= OWNED_REG_CAP {
+                    used += cost;
+                } else {
+                    if needs_local {
+                        plan.spilled_locals.insert(sym);
+                    }
+                    if needs_tdz {
+                        plan.spilled_tdz.insert(sym);
+                    }
+                }
+            }
+            // Tier 2c: optional non-cell direct upvalues.
+            for (i, &slot) in layout.direct.iter().enumerate() {
+                let is_optional_non_cell = match slot {
+                    CaptureSlot::Binding(sym) => !self.is_cell(sym),
+                    CaptureSlot::Synth(synth) => {
+                        !synth_must_stay_in_reg(synth) && !self.is_synth_cell(synth)
+                    }
+                    CaptureSlot::TdzCell(_) | CaptureSlot::ArrowThis => false,
+                };
+                if !is_optional_non_cell {
+                    continue;
+                }
+                if used < UPVAL_REG_CAP {
+                    used += 1;
+                } else {
+                    plan.spilled_direct_upvals[i] = true;
+                }
+            }
+            self.frame_plans.insert(fid, plan);
         }
         self.owned_by_fn = owned_by;
         self.owned_synths_by_fn = owned_synths_by;
@@ -308,22 +620,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if layout.vm_upval_count() > 255 {
             return Err(CompileError::new("more than 255 unboxed closure upvalues"));
         }
-        let owned_sym_regs: usize = owned_syms
-            .iter()
-            .map(|&s| usize::from(!self.locals.contains_key(&s)) + usize::from(analysis.needs_tdz(s)))
-            .sum();
+        let plan = analysis.frame_plans.get(&id);
         let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
-        let is_derived_empty_ctor = matches!(unit, Unit::DerivedEmptyConstructor(_));
-        let has_raw_args = (analysis.fns_using_arguments.contains(&id)
-            && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
-            || is_derived_empty_ctor;
-        let fixed_est = self.next_reg as usize
-            + owned_sym_regs
-            + owned_synths.len()
-            + usize::from(has_rest)
-            + usize::from(has_raw_args)
-            + layout.direct.len()
-            + usize::from(!layout.packed.is_empty());
+        let has_raw_args = fn_has_raw_args(analysis, unit, id);
         // Capture incoming frame arguments at instruction 0 BEFORE any local/spill init writes
         // to registers >= num_params (which would clobber extra args when argc > num_params).
         if has_raw_args {
@@ -359,7 +658,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.rest_reg = Some(reg);
             self.needs_argc = true;
         }
-        if fixed_est > MAX_FIXED_REGS as usize {
+        if plan.is_some() {
             let spill_reg = self.alloc()?;
             self.emit_u16(Opcode::NewArray, spill_reg, 0);
             self.frame_spill.array_reg = Some(spill_reg);
@@ -367,10 +666,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         for &synth in owned_synths {
             if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
                 self.synth_locals.insert(synth, 0);
-            } else if !synth_must_stay_in_reg(synth)
-                && self.frame_spill.array_reg.is_some()
-                && self.next_reg + 16 >= MAX_FIXED_REGS
-            {
+            } else if plan.is_some_and(|p| p.spilled_owned_synths.contains(&synth)) {
+                debug_assert!(!analysis.is_synth_cell(synth) || self.is_synth_array_boxed(synth));
                 let slot = self.frame_spill.alloc_slot();
                 self.frame_spill.synths.insert(synth, slot);
             } else {
@@ -379,10 +676,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         for &symbol in owned_syms {
-            let spill_now =
-                self.frame_spill.array_reg.is_some() && self.next_reg + 16 >= MAX_FIXED_REGS;
             if !self.locals.contains_key(&symbol) {
-                if spill_now {
+                if plan.is_some_and(|p| p.spilled_locals.contains(&symbol)) {
+                    debug_assert!(!analysis.is_cell(symbol) || self.is_array_boxed(symbol));
                     let slot = self.frame_spill.alloc_slot();
                     self.frame_spill.locals.insert(symbol, slot);
                 } else {
@@ -391,7 +687,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
             if analysis.needs_tdz(symbol) {
-                if spill_now {
+                if plan.is_some_and(|p| p.spilled_tdz.contains(&symbol)) {
+                    debug_assert!(!analysis.is_cell(symbol) || self.is_array_boxed(symbol));
                     let slot = self.frame_spill.alloc_slot();
                     self.frame_spill.tdz.insert(symbol, slot);
                 } else {
@@ -404,14 +701,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         // Collect hoisted immutable-cell loads until AFTER all `GetUpval` instructions so
         // `opt::fuse_upval_runs` collapses the entire closure prologue into a single `GetUpvals`.
         let mut pending_hoists: Vec<(SymbolId, u8, bool)> = Vec::new();
-        for (index, slot) in layout.direct.into_iter().enumerate() {
-            let spill_uv = self.frame_spill.array_reg.is_some()
-                && self.next_reg + 4 >= MAX_FIXED_REGS
-                && match slot {
-                    CaptureSlot::Binding(_) | CaptureSlot::TdzCell(_) => true,
-                    CaptureSlot::Synth(s) => !synth_must_stay_in_reg(s),
-                    CaptureSlot::ArrowThis => false,
-                };
+        for (index, &slot) in layout.direct.iter().enumerate() {
+            let spill_uv = plan.is_some_and(|p| p.spilled_direct_upvals[index]);
             if spill_uv {
                 let mark = self.mark();
                 let tmp = self.alloc()?;
@@ -421,12 +712,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.release(mark);
                 match slot {
                     CaptureSlot::Binding(symbol) => {
+                        debug_assert!(!analysis.is_cell(symbol) || self.is_array_boxed(symbol));
                         self.frame_spill.upvalues.insert(symbol, SpillLoc::Local(s));
                     }
                     CaptureSlot::TdzCell(symbol) => {
+                        debug_assert!(!analysis.is_cell(symbol) || self.is_array_boxed(symbol));
                         self.frame_spill.tdz_upvalues.insert(symbol, SpillLoc::Local(s));
                     }
                     CaptureSlot::Synth(synth) => {
+                        debug_assert!(
+                            !analysis.is_synth_cell(synth) || self.is_synth_array_boxed(synth)
+                        );
                         self.frame_spill.synth_upvalues.insert(synth, SpillLoc::Local(s));
                     }
                     CaptureSlot::ArrowThis => unreachable!(),
@@ -471,7 +767,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             let pack_reg = self.alloc()?;
             self.emit(Opcode::GetUpval, &[pack_reg, direct_len as u8]);
             self.frame_spill.upval_pack_reg = Some(pack_reg);
-            for (pack_idx, slot) in layout.packed.into_iter().enumerate() {
+            for (pack_idx, &slot) in layout.packed.iter().enumerate() {
                 let loc = SpillLoc::UpvalPack(pack_idx as u32);
                 match slot {
                     CaptureSlot::ArrowThis => {
@@ -1030,3 +1326,4 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
     }
 }
+

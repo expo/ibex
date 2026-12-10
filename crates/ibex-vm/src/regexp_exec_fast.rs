@@ -154,6 +154,29 @@ impl CompiledRegExp {
         {
             return Ok(Some(fast));
         }
+        if *steps_left > 0
+            && let (RegExpInput::Utf16(u16_bytes), Some(req)) = (input, self.required_ascii_byte)
+            && !matches!(self.fast_matcher, crate::regexp_fast::FastMatcher::RequiredByte(_))
+        {
+            let len = u16_bytes.len() / 2;
+            if start_index > len {
+                charge_steps(steps_left, 1)?;
+                return Ok(Some(None));
+            }
+            let rem_units = len - start_index;
+            let max_scan = (*steps_left).saturating_mul(32);
+            let search_units = rem_units.min(max_scan);
+            let slice = &u16_bytes[start_index * 2..(start_index + search_units) * 2];
+            if let Some(off) = crate::simd::find_u16_le_bytes_simd(slice, req as u16) {
+                charge_steps(steps_left, ((off + 1) / 32).max(1))?;
+            } else if search_units < rem_units {
+                *steps_left = 0;
+                return Err(RegExpError::BudgetExceeded);
+            } else {
+                charge_steps(steps_left, (rem_units / 32).max(1))?;
+                return Ok(Some(None));
+            }
+        }
         if let Some(fast) = self.try_fast_single_atom(input, start_index, steps_left)? {
             return Ok(Some(fast));
         }
@@ -278,10 +301,22 @@ impl CompiledRegExp {
         scratch: &mut ExecScratch,
     ) -> (Result<FlatMatches, RegExpError>, usize) {
         let fast_cost = input.len().max(1);
-        if step_budget >= fast_cost
-            && let Some(fm) = self.fast_matcher.try_exec_all_latin1(input, global, self.flags, self.num_captures)
-        {
-            return (Ok(fm), fast_cost);
+        if step_budget >= fast_cost {
+            if let Some(fm) = self.fast_matcher.try_exec_all_latin1(input, global, self.flags, self.num_captures) {
+                return (Ok(fm), fast_cost);
+            }
+            if (self.flags & FLAG_Y) == 0
+                && let (RegExpInput::Utf16(u16_bytes), Some(req)) = (input, self.required_ascii_byte)
+                && crate::simd::find_u16_le_bytes_simd(u16_bytes, req as u16).is_none()
+            {
+                return (
+                    Ok(FlatMatches {
+                        num_captures: self.num_captures,
+                        caps: Vec::new(),
+                    }),
+                    fast_cost,
+                );
+            }
         }
         if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
         let len = input.len();

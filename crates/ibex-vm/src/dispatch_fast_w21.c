@@ -23,6 +23,18 @@ extern int ibex_try_array_hof_fast(
     uint32_t nbid, uint64_t arr_v, const uint64_t *args, uint32_t argc,
     uint32_t *io_budget, uint64_t *out_res
 );
+extern int ibex_try_fn_call_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
+extern int ibex_try_bound_fn_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
+    const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
 extern void ibex_slow_throw_proxy_set_falsy(VmState *vm) IBEX_COLD;
 extern int32_t ibex_slow_check_proxy_set_invariants(VmState *vm, uint64_t target, uint64_t key, uint64_t val) IBEX_COLD;
 extern double ibex_slow_to_number_raw(VmState *vm, uint64_t val_raw) IBEX_COLD;
@@ -718,9 +730,10 @@ L_sort_err:
 }
 
 /*
- * AOT slow-call native wrapper: routes `Array.prototype.{map,filter,reduce,forEach,some,every,find,sort}`
- * through the C trampolines (`ibex_try_array_hof_fast` / `ibex_try_array_sort_fast`) before falling back
- * to `ibex_slow_call_native`, so AOT-compiled callers avoid Rust<->C callback re-entry too.
+ * AOT slow-call native wrapper: routes `Function.prototype.{call,apply}`, `Reflect.apply`,
+ * `BoundFn`, and `Array.prototype.{map,filter,reduce,forEach,some,every,find,sort}` through
+ * pure-C trampolines before falling back to `ibex_slow_call_native`, so AOT-compiled callers
+ * avoid Rust<->C callback re-entry too.
  */
 uint64_t ibex_aot_call_native_or_hof(
     VmState *vm,
@@ -731,13 +744,64 @@ uint64_t ibex_aot_call_native_or_hof(
 ) {
     uint8_t *cage = vm->cage_base;
     if (__builtin_expect((callee & PTAG_MASK) == PTAG_OBJECT && vm->fp != NULL && vm->aot_depth < 64u, 1)) {
-        uint64_t nhdr; memcpy(&nhdr, cage + (uint32_t)callee, 8);
+        const uint8_t *nf = cage + (uint32_t)callee;
+        uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if ((nbid >= 39u && nbid <= 45u) || (nbid == 50u && argc <= 1u)) {
+            if (__builtin_expect(vm->fuel_remaining_u64 == UINT64_MAX && (
+                ((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (this_val & PTAG_MASK) == PTAG_OBJECT)
+                || (nbid == BID_REFLECT_APPLY && argc == 3u
+                    && (args[0] & PTAG_MASK) == PTAG_OBJECT && (args[2] & PTAG_MASK) == PTAG_OBJECT)
+                || nbid == BID_BOUND_CALLBACK), 1)) {
+                CallFrame *caller_fp = vm->fp;
+                const uint8_t *ret_ip = vm->cur_ip;
+                CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
+                int fk;
+                if (nbid == BID_BOUND_CALLBACK) {
+                    fk = ibex_try_bound_fn_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, nf, args, argc, &fnxt, &fcode, &fres);
+                } else {
+                    uint64_t ftgt = (nbid == BID_REFLECT_APPLY) ? args[0] : this_val;
+                    const uint64_t *fargs = (nbid == BID_REFLECT_APPLY) ? (args + 1) : args;
+                    uint32_t fargc = (nbid == BID_REFLECT_APPLY) ? 2u : argc;
+                    fk = ibex_try_fn_call_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
+                }
+                if (fk == 2) return fres;
+                if (fk == 1) {
+                    FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
+                    uint32_t budget = vm->fuel_budget_left;
+                    if (__builtin_expect(--budget == 0u, 0)) {
+                        vm->fp = fnxt;
+                        vm->cur_ip = fcode;
+                        budget = ibex_slow_budget(vm);
+                        if (__builtin_expect(budget == 0u, 0)) {
+                            vm->fp = caller_fp;
+                            vm->fuel_budget_left = 0u;
+                            return ETAG_UNDEFINED;
+                        }
+                    }
+                    vm->fp = fnxt;
+                    vm->fuel_budget_left = budget;
+                    int32_t cst;
+                    if (__builtin_expect(ffm->aot_fn != NULL, 1)) {
+                        vm->aot_depth++;
+                        cst = ffm->aot_fn(vm, fnxt, &fres);
+                        vm->aot_depth--;
+                    } else {
+                        cst = ibex_aot_dispatch_interpreted(vm, fnxt, fnxt->fn_id, &fres);
+                    }
+                    vm->fp = caller_fp;
+                    vm->cur_ip = ret_ip;
+                    if (__builtin_expect(cst != DISPATCH_OK, 0)) {
+                        vm->status = cst;
+                        return ETAG_UNDEFINED;
+                    }
+                    return fres;
+                }
+            }
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
-                int k = (nbid == 50u)
+                int k = (nbid == BID_ARRAY_SORT)
                     ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
                     : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res);
                 vm->fuel_budget_left = budget;

@@ -149,10 +149,11 @@ pub fn alloc_array(
             p
         }
     };
+    let mut scope = vm.root_scope();
+    let vm = scope.vm();
     let saved = vm.push_root(Value::from_cell(storage));
     let arr = vm.alloc_gc(core::mem::size_of::<ArrayCell>())?;
     let storage_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
     let aproto = vm.roots.intrinsics.array_proto;
     unsafe {
         let cell = vm.heap.ptr_to_raw(arr) as *mut ArrayCell;
@@ -254,22 +255,25 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
     if idx >= len {
         return Ok(true);
     }
-    let saved = vm.push_root(Value::from_object(arr_ptr));
-    if kind == (ElementsKind::PackedDouble as u16) {
-        let cap = unsafe {
-            let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
-            if arr.storage.is_null() {
-                0
-            } else {
-                (*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell))
-                    .header
-                    .extra as usize
-            }
-        };
-        array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap))?;
-    }
-    let arr_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let arr_live = {
+        let mut scope = vm.root_scope();
+        let vm = scope.vm();
+        let saved = vm.push_root(Value::from_object(arr_ptr));
+        if kind == (ElementsKind::PackedDouble as u16) {
+            let cap = unsafe {
+                let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
+                if arr.storage.is_null() {
+                    0
+                } else {
+                    (*(vm.heap.ptr_to_raw(arr.storage) as *const DoubleArrayCell))
+                        .header
+                        .extra as usize
+                }
+            };
+            array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap))?;
+        }
+        vm.root_at(saved).as_ptr().unwrap()
+    };
     let props_ptr = unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell);
         arr.header = CellHeader::new(
@@ -352,6 +356,8 @@ fn array_transition_double_to_values(
     new_kind: ElementsKind,
     min_cap: usize,
 ) -> Result<(), OutOfMemory> {
+    let mut scope = vm.root_scope();
+    let vm = scope.vm();
     let saved = vm.push_root(Value::from_object(arr_ptr));
     let (old_len, old_cap) = unsafe {
         let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
@@ -401,7 +407,6 @@ fn array_transition_double_to_values(
         arr.storage = st_live;
     }
     vm.heap.write_barrier_ptr(arr_live, st_live);
-    vm.pop_roots(saved);
     Ok(())
 }
 

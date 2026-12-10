@@ -1144,8 +1144,8 @@ pub unsafe extern "C" fn ibex_slow_derived_ctor_bad_ret(
     state: *mut crate::abi::VmState,
     ret_raw: u64,
 ) {
-    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
-    if let Err(exc) = crate::es2024_ops::check_derived_ctor_return(vm, Value(ret_raw)) {
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    if let Err(exc) = crate::es2024_ops::check_derived_ctor_return(&mut vm, Value(ret_raw)) {
         vm.roots.pending_exception = exc;
         vm.state.exception = exc;
         vm.state.status = crate::abi::DISPATCH_THROW;

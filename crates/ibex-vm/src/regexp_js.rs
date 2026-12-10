@@ -1032,6 +1032,11 @@ pub fn string_replace_regexp(
 
     // Zero-copy Latin-1 and UTF-16 fast paths (no UTF-8 conversion, no unit_to_byte, no per-match String!)
     if !repl_is_fn && repl_str.is_ascii() {
+        if repl_str.is_empty() && (0..flat.len()).all(|mi| { let (ms, me) = flat.match_span(mi); ms == me }) {
+            let orig = vm.root_at(saved);
+            vm.pop_roots(saved);
+            return Ok(orig);
+        }
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let (is_two_byte, out_buf) = {
             let (raw, tb, _, _) = unsafe { string_parts(&vm.heap, s_live) };

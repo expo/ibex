@@ -40,9 +40,9 @@ int ibex_try_call_coll_obj_fast(
     uint32_t ck = cmeta & 0xffu;
 
     /* WeakMap.get(231) / WeakMap.has(233) on non-object, non-symbol key */
-    if ((bid == 231u || bid == 233u) && ck == CELL_WEAKMAP) {
+    if ((bid == BID_WEAKMAP_GET || bid == BID_WEAKMAP_HAS) && ck == CELL_WEAKMAP) {
         if ((slow_args[0] & PTAG_MASK) != PTAG_OBJECT && (slow_args[0] & ETAG_MASK) != ETAG_SYMBOL) {
-            *out_res = (bid == 231u) ? ETAG_UNDEFINED : ETAG_FALSE;
+            *out_res = (bid == BID_WEAKMAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
             return 1;
         }
     }
@@ -50,11 +50,11 @@ int ibex_try_call_coll_obj_fast(
     uint32_t kptr = (uint32_t)slow_args[0];
     uint32_t ksv = kptr; /* SmallValue for PTAG_OBJECT is ptr.raw() (low 3 bits == 0) */
 
-    if (bid == 211u || bid == 213u || bid == 222u || bid == 231u || bid == 233u) {
+    if (bid == BID_MAP_GET || bid == BID_MAP_HAS || bid == BID_SET_HAS || bid == BID_WEAKMAP_GET || bid == BID_WEAKMAP_HAS) {
         /* Map.get(211)/has(213), Set.has(222), WeakMap.get(231)/has(233) */
-        uint32_t exp_kind = (bid == 222u) ? CELL_SET : ((bid >= 231u) ? CELL_WEAKMAP : CELL_MAP);
+        uint32_t exp_kind = (bid == BID_SET_HAS) ? CELL_SET : ((bid >= BID_WEAKMAP_GET) ? CELL_WEAKMAP : CELL_MAP);
         if (__builtin_expect(ck != exp_kind || (cmeta >> 16) != 0u, 0)) return 0;
-        int is_get = (bid == 211u || bid == 231u);
+        int is_get = (bid == BID_MAP_GET || bid == BID_WEAKMAP_GET);
         if (clive == 0u) {
             *out_res = is_get ? ETAG_UNDEFINED : ETAG_FALSE;
             return 1;
@@ -69,7 +69,7 @@ int ibex_try_call_coll_obj_fast(
         uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
         if (__builtin_expect(elen > ecap, 0)) return 0;
         const uint32_t *eslots = (const uint32_t *)(ent + 16);
-        uint32_t stride = (bid == 222u) ? 1u : 2u;
+        uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
         if (ht_off != 0u) {
             uint32_t kh = mix32_coll(kptr >> 3);
             const uint8_t *ht = cage + ht_off;
@@ -108,10 +108,10 @@ int ibex_try_call_coll_obj_fast(
         return 0;
     }
 
-    if (bid == 212u || bid == 221u || bid == 232u) {
+    if (bid == BID_MAP_SET || bid == BID_SET_ADD || bid == BID_WEAKMAP_SET) {
         /* Map.set(212) / Set.add(221) / WeakMap.set(232) */
-        uint32_t is_map = (bid == 212u || bid == 232u);
-        uint32_t is_weak = (bid == 232u);
+        uint32_t is_map = (bid == BID_MAP_SET || bid == BID_WEAKMAP_SET);
+        uint32_t is_weak = (bid == BID_WEAKMAP_SET);
         uint32_t exp_kind = is_weak ? CELL_WEAKMAP : (is_map ? CELL_MAP : CELL_SET);
         if (__builtin_expect(ck != exp_kind || (cmeta >> 16) != 0u, 0)) return 0;
         uint32_t val_sv = SV_UNDEFINED;
@@ -212,9 +212,9 @@ int ibex_try_call_coll_obj_fast(
         return 0;
     }
 
-    if (bid == 214u || bid == 223u) {
+    if (bid == BID_MAP_DELETE || bid == BID_SET_DELETE) {
         /* Map.delete(214) / Set.delete(223) */
-        uint32_t is_map = (bid == 214u);
+        uint32_t is_map = (bid == BID_MAP_DELETE);
         uint32_t exp_kind = is_map ? CELL_MAP : CELL_SET;
         if (__builtin_expect(ck != exp_kind || (cmeta >> 16) != 0u, 0)) return 0;
         if (clive == 0u) { *out_res = ETAG_FALSE; return 1; }
@@ -904,10 +904,10 @@ int ibex_try_call_builtin_extra2(
     uint32_t argc,
     uint64_t *out_val
 ) {
-    if (bid == 574u && argc == 2u) {
+    if (bid == BID_COPY_DATA_PROPERTIES && argc == 2u) {
         return ibex_try_object_assign_fast(vm, cage, args, argc, out_val);
     }
-    if (bid == 412u && argc == 2u && args[1] == ETAG_UNDEFINED) {
+    if (bid == BID_CALL_SUPER && argc == 2u && args[1] == ETAG_UNDEFINED) {
         uint64_t base = args[0];
         if (__builtin_expect((base & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
         const uint8_t *o = cage + (uint32_t)base;
@@ -926,7 +926,7 @@ int ibex_try_call_builtin_extra2(
         *out_val = (proto == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)proto);
         return 1;
     }
-    if (bid == 411u && argc == 2u && vm->fast_array_valid_epoch == vm->proto_epoch) {
+    if (bid == BID_ARRAY_APPEND_ITERABLE && argc == 2u && vm->fast_array_valid_epoch == vm->proto_epoch) {
         uint32_t nlen;
         if (ibex_try_array_append_dense_array(vm, cage, args[0], args[1], &nlen)) {
             *out_val = ETAG_UNDEFINED;
@@ -1157,25 +1157,25 @@ int ibex_try_call_extra_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
-    if (bid == 14u) {
+    if (bid == BID_OBJECT_ASSIGN) {
         return ibex_try_object_assign_fast(vm, cage, slow_args, slow_argc, out_res);
     }
-    if (bid == 33u) {
+    if (bid == BID_ARRAY_PUSH) {
         return ibex_try_array_push_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 35u) {
+    if (bid == BID_ARRAY_SLICE) {
         return ibex_try_array_slice_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 48u) {
+    if (bid == BID_ARRAY_FILL) {
         return ibex_try_array_fill_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 49u) {
+    if (bid == BID_ARRAY_SHIFT) {
         return ibex_try_array_shift_fast(vm, cage, slow_this, out_res);
     }
-    if (bid == 61u) {
+    if (bid == BID_STRING_FROM_CHAR_CODE) {
         return ibex_try_from_char_code_fast(vm, cage, slow_args, slow_argc, out_res);
     }
-    if (bid == 132u && slow_argc == 2u
+    if (bid == BID_FUNCTION_APPLY && slow_argc == 2u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && vm->array_push_clean_epoch == vm->proto_epoch) {
         /* Function.prototype.apply(dstArr, srcArr) when callee is Array.prototype.push(33) */
@@ -1190,13 +1190,13 @@ int ibex_try_call_extra_fast(
         }
         return 0;
     }
-    if (bid == 191u) {
+    if (bid == BID_PROMISE_RESOLVE) {
         return ibex_try_promise_resolve_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 250u) {
+    if (bid == BID_REFLECT_GET) {
         return ibex_try_reflect_get_fast(vm, cage, slow_args, slow_argc, out_res);
     }
-    if (bid == 323u) {
+    if (bid == BID_DECODE_URI_COMPONENT) {
         if (slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
             const uint8_t *sc = cage + (uint32_t)slow_args[0];
             uint32_t smeta; memcpy(&smeta, sc, 4);
@@ -1210,7 +1210,7 @@ int ibex_try_call_extra_fast(
         }
         return 0;
     }
-    if (bid >= 231u && bid <= 233u) {
+    if (bid >= BID_WEAKMAP_GET && bid <= BID_WEAKMAP_HAS) {
         return ibex_try_call_coll_obj_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     return 0;
@@ -1395,14 +1395,14 @@ int ibex_try_construct_coll_fast(
 ) {
     if (__builtin_expect(vm->gc_stress != 0u || vm->nursery_end < vm->nursery_ptr
                          || vm->nursery_end - vm->nursery_ptr < 80u, 0)) return 0;
-    if (nbid == 210u && argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL) {
+    if (nbid == BID_MAP_CTOR && argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL) {
         return ibex_try_new_map_from_array_fast(vm, cage, args[0], out_res);
     }
     if (argc > 1u || (argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL)) return 0;
     uint32_t kind, proto, eflags = 0u;
-    if (nbid == 230u) { kind = CELL_WEAKMAP; proto = vm->weakmap_proto; eflags = 0x8000u; }
-    else if (nbid == 210u) { kind = CELL_MAP; proto = vm->map_proto; }
-    else if (nbid == 220u) { kind = CELL_SET; proto = vm->set_proto; }
+    if (nbid == BID_WEAKMAP_CTOR) { kind = CELL_WEAKMAP; proto = vm->weakmap_proto; eflags = 0x8000u; }
+    else if (nbid == BID_MAP_CTOR) { kind = CELL_MAP; proto = vm->map_proto; }
+    else if (nbid == BID_SET_CTOR) { kind = CELL_SET; proto = vm->set_proto; }
     else return 0;
     if (__builtin_expect(proto == 0u, 0)) return 0;
     uint32_t ea_off = vm->nursery_ptr;

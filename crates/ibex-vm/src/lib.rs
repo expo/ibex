@@ -40,6 +40,7 @@ mod fast_paths_w19;
 #[cfg(test)]
 mod fast_paths_w20;
 pub mod fuel;
+pub(crate) mod getter_fast;
 pub mod host;
 pub mod inspect_fmt;
 pub mod inspect_hooks;

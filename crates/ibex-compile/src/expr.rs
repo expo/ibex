@@ -1066,7 +1066,6 @@ impl<'a> Lower<'_, '_, 'a> {
         let old = self.alloc()?;
         self.load_place(old, &place)?;
         self.emit_simple_target_ts_wrappers(&expression.argument, old)?;
-        let value = self.alloc()?;
         let delta: i8 = if expression.operator.as_str() == "++" {
             1
         } else {
@@ -1074,18 +1073,24 @@ impl<'a> Lower<'_, '_, 'a> {
         };
         let numeric =
             matches!(&place, Place::Binding(Some(symbol), _) if self.numbers.contains(symbol));
-        if numeric {
-            self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
+        let value = if numeric {
+            let v = self.alloc()?;
+            self.emit(Opcode::AddI8N, &[v, old, delta as u8]);
+            v
         } else {
             if !expression.prefix && !discard {
                 // ES2024 UpdateExpression: ToNumeric(old) preserving -0 and BigInt with one valueOf.
                 self.emit(Opcode::Neg, &[old, old]);
                 self.emit(Opcode::Neg, &[old, old]);
             }
+            // Allocate `d_reg` right after `old` so `call_builtin(550, &[old, d_reg])` uses the
+            // contiguous-window fast path with zero redundant `Mov` instructions.
             let d_reg = self.alloc()?;
             self.number(d_reg, delta as f64)?;
-            self.call_builtin(value, 550, &[old, d_reg])?;
-        }
+            let v = self.alloc()?;
+            self.call_builtin(v, 550, &[old, d_reg])?;
+            v
+        };
         self.store_place(&place, value)?;
         if !discard {
             self.mov(dst, if expression.prefix { value } else { old });

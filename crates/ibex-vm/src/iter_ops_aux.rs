@@ -300,6 +300,13 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
             return Ok(Value::UNDEFINED);
         }
         let len = array_len(vm, src.as_ptr().unwrap());
+        // Upfront O(1) T2 storage check: pushing `len` elements cannot possibly fit if `len * 4 > max_heap_bytes`.
+        if len.saturating_mul(4) > vm.heap.max_heap_bytes {
+            vm.heap.latch_oom();
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            vm.pop_roots(saved);
+            return Err(vm.make_range_error("Out of memory"));
+        }
         for i in 0..len {
             let s_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
             let v = array_get(vm, s_ptr, i);

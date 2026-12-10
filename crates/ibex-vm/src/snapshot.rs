@@ -154,6 +154,23 @@ impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+    /// O(1) upfront check that at least `count * min_bytes_per_elem` wire bytes remain (`LLP 0028.003` §2.1).
+    ///
+    /// @ref LLP 0028.003#21-pre-validation-geometryalignment-check-quadratic-amplification-cap--fallible-snapshotcells-gcrs-gc_snapshotrs-snapshot_validate_restorers — upfront wire-remaining count check
+    #[inline]
+    fn check_min_bytes(&self, count: usize, min_bytes_per_elem: usize) -> Result<(), VmError> {
+        let need = count
+            .checked_mul(min_bytes_per_elem)
+            .ok_or_else(|| verr("IBS0 section count overflow"))?;
+        if need > self.remaining() {
+            return Err(verr("IBS0 section count exceeds remaining snapshot bytes"));
+        }
+        Ok(())
+    }
     fn u8(&mut self) -> Result<u8, VmError> {
         if self.pos >= self.data.len() {
             return Err(verr("truncated IBS0 snapshot"));
@@ -510,6 +527,7 @@ pub fn save_snapshot_with_prelude_caps(
 
     // 1. Intrinsics table + host_slots (v9)
     let intr = vm.roots.intrinsics.to_u32_vec();
+    assert_eq!(intr.len(), 86, "IBS0 intrinsics table count invariant violated");
     w.u32(intr.len() as u32);
     for p in intr {
         w.u32(p);
@@ -593,8 +611,17 @@ pub fn save_snapshot_with_prelude_caps(
     }
 
     // 5. Template + compacted old semi-space + externals
-    w.bytes(vm.heap.template_snapshot());
+    let tpl_snap = vm.heap.template_snapshot();
     let (old_start, old_in_b, old_bytes) = vm.heap.old_space_snapshot();
+    assert!(
+        tpl_snap.len() >= 8
+            && tpl_snap.len() <= TEMPLATE_END as usize
+            && (tpl_snap.len() & 7) == 0
+            && (old_bytes.len() & 7) == 0
+            && old_start >= TEMPLATE_END,
+        "IBS0 serialize-side region invariants violated"
+    );
+    w.bytes(tpl_snap);
     w.u32(old_start);
     w.u8(if old_in_b { 1 } else { 0 });
     w.bytes(old_bytes);
@@ -755,6 +782,10 @@ pub fn save_snapshot_with_prelude_caps(
 
     let checksum = snapshot_checksum(&w.0[HEADER_LEN..]);
     w.0[8..16].copy_from_slice(&checksum.to_le_bytes());
+    assert!(
+        w.0.len() >= HEADER_LEN && &w.0[0..4] == SNAPSHOT_MAGIC,
+        "IBS0 serialized header invariant violated"
+    );
     Ok(w.0)
 }
 
