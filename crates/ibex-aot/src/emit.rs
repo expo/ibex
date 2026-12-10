@@ -872,23 +872,19 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::LoadCell { dst, cell } => {
-            let _ = writeln!(
-                out,
-                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) {{ vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR; }}"
-            );
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
+            // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
+            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
         }
         DecodedOp::StoreCell { cell, val } => {
-            let _ = writeln!(
-                out,
-                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) {{ vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR; }}"
-            );
             let _ = write!(out, "    {{ uint32_t _sv; ");
             ctx.pack_sv(out, "_sv", val, inst_idx, pc, live_in);
             if ctx.use_ool_helpers {
-                let _ = writeln!(out, " {}_ool_store_cell(vm, cage, r{cell}, _sv); }}", ctx.prefix);
+                // Pass-4 `check_js_val` forbids storing `STAG_CELL` into an `UpvalCell`, so heap
+                // pointers are strictly `STAG_OBJECT (0)..=STAG_BOXED_DOUBLE (3)` (`STAG_SMI == 4`).
+                let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cell}; memcpy(cage + _off + OFF_UPVAL_VALUE, &_sv, 4); if (__builtin_expect((_off - vm->nursery_start) >= vm->nursery_size && (_sv & STAG_MASK) <= STAG_BOXED_DOUBLE, 0)) {{ {}_ool_wb(vm, cage, _off, _sv); }} }}", ctx.prefix);
             } else {
-                let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cell}; memcpy(cage + _off + 8, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
+                let _ = writeln!(out, " uint32_t _off = (uint32_t)r{cell}; memcpy(cage + _off + OFF_UPVAL_VALUE, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); }}");
             }
         }
         DecodedOp::Call { dst, base, argc } => {
