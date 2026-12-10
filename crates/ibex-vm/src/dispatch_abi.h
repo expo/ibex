@@ -610,7 +610,10 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     if (tag == STAG_BOXED_DOUBLE) {
         uint64_t u;
         memcpy(&u, cage + (sv & ~7u) + 8, 8);
-        if (__builtin_expect(u >= FIRST_TAG_BITS, 0)) u = CANONICAL_NAN_BITS;
+        /* Integer-ALU exact NaN check: any NaN (positive/negative, any payload) has abs_bits > +Inf. */
+        if (__builtin_expect((u << 1) > UINT64_C(0xffe0000000000000), 0)) {
+            u = CANONICAL_NAN_BITS;
+        }
         return u;
     }
     switch (tag) {

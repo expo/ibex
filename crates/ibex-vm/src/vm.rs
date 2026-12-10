@@ -1125,12 +1125,8 @@ impl Vm {
             Ok(v) => v,
             Err(ptr) => unsafe {
                 let cell = &*(self.heap.ptr_to_raw(ptr) as *const BoxedDoubleCell);
-                let bits = cell.value.to_bits();
-                Value(if bits >= ibex_value::FIRST_TAG_BITS {
-                    ibex_value::CANONICAL_NAN_BITS
-                } else {
-                    bits
-                })
+                let val = cell.value;
+                Value::from_f64(val)
             },
         }
     }
