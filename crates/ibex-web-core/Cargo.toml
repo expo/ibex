@@ -11,6 +11,7 @@ core = []
 web-fetch = ["core", "dep:ibex-web-data"]
 websocket = ["core", "dep:ibex-web-data"]
 compression = ["web-fetch", "dep:flate2"]
+compressed-shims = ["dep:flate2"]
 subtle-crypto = [
     "core",
     "dep:sha1",
@@ -37,6 +38,7 @@ aes = { version = "0.8", optional = true }
 subtle = { version = "2.6", optional = true }
 
 [build-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ibex-compile = { path = "../ibex-compile" }
 
 [dev-dependencies]

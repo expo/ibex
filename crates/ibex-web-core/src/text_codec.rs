@@ -65,10 +65,10 @@ fn get_td_atoms(vm: &mut Vm) -> (u32, u32, u32, u32) {
     let c = TD_ATOM_CACHE.with(|cell| cell.get());
     if c.vm_addr == addr
         && c.a_fatal != 0
-        && vm.roots.atoms.get_str(c.a_fatal) == TD_FATAL_KEY
-        && vm.roots.atoms.get_str(c.a_bom) == TD_IGNORE_BOM_KEY
-        && vm.roots.atoms.get_str(c.a_pend) == TD_PENDING_KEY
-        && vm.roots.atoms.get_str(c.a_bom_seen) == TD_BOM_SEEN_KEY
+        && vm.roots.atoms.try_get_str(c.a_fatal) == Some(TD_FATAL_KEY)
+        && vm.roots.atoms.try_get_str(c.a_bom) == Some(TD_IGNORE_BOM_KEY)
+        && vm.roots.atoms.try_get_str(c.a_pend) == Some(TD_PENDING_KEY)
+        && vm.roots.atoms.try_get_str(c.a_bom_seen) == Some(TD_BOM_SEEN_KEY)
     {
         return (c.a_fatal, c.a_bom, c.a_pend, c.a_bom_seen);
     }
