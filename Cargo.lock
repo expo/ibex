@@ -605,12 +605,15 @@ dependencies = [
 name = "ibex-compiler-cli"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "ibex-aot",
  "ibex-bc",
  "ibex-compile",
  "ibex-ts",
  "ibex-value",
  "ibex-vm",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
