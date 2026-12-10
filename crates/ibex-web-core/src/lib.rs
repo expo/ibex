@@ -230,12 +230,32 @@ pub(crate) fn def_accessor(
     Ok(())
 }
 
+/// Materialize an embedded build-time `.ibc` shim (inflating raw DEFLATE when
+/// `compressed-shims` is active).
+pub(crate) fn decode_embedded_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
+    #[cfg(feature = "compressed-shims")]
+    {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read as _;
+        let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
+        DeflateDecoder::new(raw)
+            .read_to_end(&mut out)
+            .map_err(|e| VmError::Thrown(format!("failed to inflate embedded web shim: {e}")))?;
+        Ok(out)
+    }
+    #[cfg(not(feature = "compressed-shims"))]
+    {
+        Ok(raw.to_vec())
+    }
+}
+
 /// Decode and run an AOT-compiled `.ibc` factory module (`export function init(bridge)`), passing
 /// `bridge_obj` privately and returning its internal bridge object.
 pub(crate) fn run_aot_init(vm: &mut Vm, ibc: &[u8], bridge: Value) -> Result<Value, VmError> {
     let saved = vm.push_root(bridge);
+    let bytes = decode_embedded_ibc(ibc).inspect_err(|_| vm.pop_roots(saved))?;
     let ns = vm
-        .run_module(ibc.to_vec())
+        .run_module(bytes)
         .inspect_err(|_| vm.pop_roots(saved))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");

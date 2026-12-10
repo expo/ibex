@@ -382,8 +382,10 @@ pub fn install_websocket_with_options(
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
+    let ws_bytes = crate::decode_embedded_ibc(WEBSOCKET_IBC)
+        .inspect_err(|_| vm.pop_roots(r_b))?;
     let ns = vm
-        .run_module(WEBSOCKET_IBC.to_vec())
+        .run_module(ws_bytes)
         .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");

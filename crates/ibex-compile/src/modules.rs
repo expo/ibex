@@ -450,7 +450,7 @@ impl<'a> Graph<'a> {
         }
 
         let entry_name = entry_path.to_string_lossy().into_owned();
-        let entry_file_str = module.set_source_file(&entry_name);
+        let entry_file_str = (!options.strip_debug_info).then(|| module.set_source_file(&entry_name));
 
         // 6. Compute function ID bases:
         //    fn#0 = bundle bootstrap
@@ -487,23 +487,31 @@ impl<'a> Graph<'a> {
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
-        module.set_func_source_file_id(boot_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(boot_id, sf);
+        }
 
         // 8. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
         let run_dep_fn = build_run_dep_fn(&mut module)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
-        module.set_func_source_file_id(run_dep_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(run_dep_id, sf);
+        }
 
         let import_lazy_fn = build_import_lazy_fn(&mut module, helpers.resolve_ns)?;
         let import_lazy_id = module.add_function(import_lazy_fn);
         debug_assert_eq!(import_lazy_id, helpers.import_lazy);
-        module.set_func_source_file_id(import_lazy_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(import_lazy_id, sf);
+        }
 
         let resolve_ns_fn = build_resolve_ns_fn(&mut module)?;
         let resolve_ns_id = module.add_function(resolve_ns_fn);
         debug_assert_eq!(resolve_ns_id, helpers.resolve_ns);
-        module.set_func_source_file_id(resolve_ns_id, entry_file_str);
+        if let Some(sf) = entry_file_str {
+            module.set_func_source_file_id(resolve_ns_id, sf);
+        }
 
         // 9. Compile each module directly from its own AST, LineIndex, and source_file_str.
         let entry_canon = &paths[entry_idx];
@@ -515,7 +523,7 @@ impl<'a> Graph<'a> {
             } else {
                 display_module_path(entry_path, entry_canon, &paths[mod_idx])
             };
-            let file_str_id = module.intern_string(&file_label);
+            let file_str_id = (!options.strip_debug_info).then(|| module.intern_string(&file_label));
             let fn_base = fn_bases[mod_idx];
             let analysis = &analyses[mod_idx];
             let boundary_ctx = options.check_boundaries.then(|| {
@@ -539,8 +547,10 @@ impl<'a> Graph<'a> {
                 let (function, lines) = lower.compile(*unit, &line_index)?;
                 let actual_id = module.add_function(function);
                 debug_assert_eq!(actual_id, fn_base + local_id as u16);
-                module.set_func_source_file_id(actual_id, file_str_id);
-                if !lines.is_empty() {
+                if let Some(f_id) = file_str_id {
+                    module.set_func_source_file_id(actual_id, f_id);
+                }
+                if !options.strip_debug_info && !lines.is_empty() {
                     module.set_func_line_table(actual_id, lines);
                 }
             }

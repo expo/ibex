@@ -474,6 +474,16 @@ fn attach_restored_cli_host_inner(
     Ok(CliHostHandle::new(root_idx, http_server_root_idx))
 }
 
+fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read as _;
+    let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
+    DeflateDecoder::new(raw)
+        .read_to_end(&mut out)
+        .map_err(|e| VmError::Thrown(format!("failed to inflate embedded CLI shim: {e}")))?;
+    Ok(out)
+}
+
 fn run_shim_init(vm: &mut Vm, ibc: &[u8], args: &[Value]) -> Result<Value, VmError> {
     let mut rooted = Vec::with_capacity(args.len());
     let base = if let Some(&first) = args.first() {
@@ -487,7 +497,17 @@ fn run_shim_init(vm: &mut Vm, ibc: &[u8], args: &[Value]) -> Result<Value, VmErr
         None
     };
 
-    let ns = match vm.run_module(ibc.to_vec()) {
+    let decoded = match inflate_shim_ibc(ibc) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Some(b) = base {
+                vm.pop_roots(b);
+            }
+            return Err(e);
+        }
+    };
+
+    let ns = match vm.run_module(decoded) {
         Ok(v) => v,
         Err(e) => {
             if let Some(b) = base {
