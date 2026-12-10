@@ -614,3 +614,189 @@ console.log(acc);
     let c_src = verify_aot_parity("sharded_reg_upval", &src, 37);
     assert!(c_src.contains("_compact_call_reg("));
 }
+
+#[test]
+fn aot_selective_and_pgo_hot_skip_large_module_compact_penalty() {
+    // Module with > 96 functions where `hotUpdate` and `coldUpdate` exceed 128 B bytecode.
+    // - Full-module builds (unselected, full all-true mask like `--aot-text-report`, or
+    //   mismatched-hash PGO) keep `large_unselected` compact/OOL/compact_calls guards.
+    // - Selective AOT subsets (<= 50% of functions, including sharded > 64 compiled fns) and
+    //   functions with populated PGO ICs get full 2-way inline PIC, unified CSE, and inline calls,
+    //   while functions only in `verified_fns` (no populated ICs) stay compact.
+    let mut src = String::from("\"use strict\";\n");
+    for i in 0..140 {
+        src.push_str(&format!("function pad_{i}(x) {{ return x + {i}; }}\n"));
+    }
+    src.push_str(
+        r#"
+function hotUpdate(o, d, cb) {
+  o.a = o.a + cb(d);
+  o.b = o.b + o.a;
+  o.c = o.c + o.b;
+  o.d = o.d + o.c;
+  o.e = o.e + o.d;
+  o.f = o.f + o.e;
+  o.g = o.g + o.f;
+  o.h = o.h + o.g;
+  return o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+}
+function coldUpdate(o, d, cb) {
+  o.a = o.a + cb(d);
+  o.b = o.b + o.a;
+  o.c = o.c + o.b;
+  o.d = o.d + o.c;
+  o.e = o.e + o.d;
+  o.f = o.f + o.e;
+  o.g = o.g + o.f;
+  o.h = o.h + o.g;
+  return o.a + o.b + o.c + o.d + o.e + o.f + o.g + o.h;
+}
+const obj = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+let acc = 0;
+for (let i = 0; i < 4; i++) acc += hotUpdate(obj, i + 1, pad_0);
+acc += coldUpdate(obj, 1, pad_1) + pad_139(2);
+console.log(acc);
+"#,
+    );
+    let ibc = compile_js(&src);
+    let view = ibex_bc::verify_module_header(&ibc).expect("valid ibc");
+    let nf = view.header.num_functions as usize;
+    assert!(nf > 130, "expected > 130 functions, got {nf}");
+    let find_fn = |name: &[u8]| -> u32 {
+        (0..nf as u32)
+            .find(|&id| {
+                view.function_meta(id)
+                    .and_then(|m| view.string_entry(m.name_str))
+                    .is_some_and(|se| se.raw == name)
+            })
+            .expect("missing named fn")
+    };
+    let hot_fid = find_fn(b"hotUpdate");
+    let cold_fid = find_fn(b"coldUpdate");
+    assert!(view.function_meta(hot_fid).unwrap().code_len > 128);
+    assert!(view.function_meta(cold_fid).unwrap().code_len > 128);
+
+    let extract_fn_body = |c_src: &str, fid: u32| -> String {
+        let marker = format!("ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+        let start = c_src.find(&marker).expect("missing emitted fn body");
+        let rest = &c_src[start..];
+        let body = &rest[marker.len()..];
+        let end = body
+            .find("\nIBEX_AOT_FN_LINK ")
+            .or_else(|| body.find("\nstatic const IbexAotFn "))
+            .map_or(rest.len(), |i| marker.len() + i);
+        rest[..end].to_owned()
+    };
+
+    // 1. Full-module (unselected, no PGO) and all-true mask (`--aot-text-report` shape): compact/OOL.
+    for opts in [
+        EmitOptions::default(),
+        EmitOptions {
+            compile_mask: Some(vec![true; nf]),
+            ..EmitOptions::default()
+        },
+    ] {
+        let full_c = emit_c_module_with_options(&ibc, &opts).expect("full emit");
+        let full_body = extract_fn_body(&full_c, hot_fid);
+        assert!(full_body.contains("#define try_pack_sv_fast"));
+        assert!(!full_body.contains("_cse_hdr_0"));
+        assert!(full_body.contains("_compact_call_reg("));
+    }
+
+    // 2. Selective AOT subset (65 fns: > 64 to exercise sharded build, and 65 * 2 <= nf):
+    //    hotUpdate gets full inline PIC, unified CSE, and inline call (no compact_call_reg).
+    let mut mask = vec![false; nf];
+    mask[hot_fid as usize] = true;
+    let mut selected = 1usize;
+    for (id, slot) in mask.iter_mut().enumerate() {
+        if selected >= 65 {
+            break;
+        }
+        if !*slot && id != view.header.entry_func as usize {
+            *slot = true;
+            selected += 1;
+        }
+    }
+    assert!(selected > 64 && selected * 2 <= nf);
+    let sel_opts = EmitOptions {
+        compile_mask: Some(mask),
+        ..EmitOptions::default()
+    };
+    let sel_c = emit_c_module_with_options(&ibc, &sel_opts).expect("selective emit");
+    let sel_body = extract_fn_body(&sel_c, hot_fid);
+    assert!(!sel_body.contains("#define try_pack_sv_fast"));
+    assert!(sel_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
+    assert!(sel_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
+    assert!(!sel_body.contains("_compact_call_reg("));
+
+    // 3. PGO feedback: hotUpdate (populated ICs) skips compact/OOL, while coldUpdate (only
+    //    in verified_fns + Cold IC) and mismatched-hash feedback stay compact/OOL.
+    let mut verified_fns = BTreeSet::new();
+    verified_fns.insert(hot_fid);
+    verified_fns.insert(cold_fid);
+    let mut ic_kinds = BTreeMap::new();
+    for ic in 0..32u8 {
+        ic_kinds.insert((hot_fid, ic), IcFeedbackKind::DiOwnInline);
+    }
+    ic_kinds.insert((cold_fid, 0), IcFeedbackKind::Cold);
+    let fb = Arc::new(PgoFeedback {
+        module_hash: 0,
+        verified_fns: verified_fns.clone(),
+        ic_kinds: ic_kinds.clone(),
+        mono_calls: BTreeMap::new(),
+    });
+    let pgo_opts = EmitOptions {
+        pgo_feedback: Some(fb),
+        ..EmitOptions::default()
+    };
+    let pgo_c = emit_c_module_with_options(&ibc, &pgo_opts).expect("pgo emit");
+    let pgo_hot_body = extract_fn_body(&pgo_c, hot_fid);
+    assert!(!pgo_hot_body.contains("#define try_pack_sv_fast"));
+    assert!(pgo_hot_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
+    assert!(pgo_hot_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
+    assert!(!pgo_hot_body.contains("_compact_call_reg("));
+
+    let pgo_cold_body = extract_fn_body(&pgo_c, cold_fid);
+    assert!(pgo_cold_body.contains("#define try_pack_sv_fast"));
+    assert!(!pgo_cold_body.contains("_cse_hdr_0"));
+    assert!(pgo_cold_body.contains("_compact_call_reg("));
+
+    let bad_fb = Arc::new(PgoFeedback {
+        module_hash: 0xdead_beef_cafe_babe,
+        verified_fns,
+        ic_kinds,
+        mono_calls: BTreeMap::new(),
+    });
+    let bad_pgo_c = emit_c_module_with_options(
+        &ibc,
+        &EmitOptions {
+            pgo_feedback: Some(bad_fb),
+            ..EmitOptions::default()
+        },
+    )
+    .expect("mismatched pgo emit");
+    let bad_pgo_body = extract_fn_body(&bad_pgo_c, hot_fid);
+    assert!(bad_pgo_body.contains("#define try_pack_sv_fast"));
+    assert!(!bad_pgo_body.contains("_cse_hdr_0"));
+
+    // Runtime parity + UBSan + GC-stress on both sharded selective and PGO binaries.
+    let (exp, _) = run_interpreted(&ibc, false);
+    let dir = TempDir::new("selective_pgo_large_mod");
+    let rt = ensure_aot_rt_lib();
+    for (name, emit_opts) in [("bin_sel_sharded", &sel_opts), ("bin_pgo", &pgo_opts)] {
+        let bin = dir.path().join(name);
+        compile_aot_binary_with_emit(
+            &ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(rt.clone()),
+                ubsan: true,
+                ..CompileAotOptions::default()
+            },
+            emit_opts,
+        )
+        .expect("AOT UBSan compile failed");
+        assert_eq!(run_aot_bin(&bin, false, None).0, exp);
+        assert_eq!(run_aot_bin(&bin, true, None).0, exp);
+    }
+}

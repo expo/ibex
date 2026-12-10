@@ -572,6 +572,8 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     if has_dispatch_leaves {
         fast_leaf::emit_fast_leaf_dispatcher(&mut out, prefix, &prep.dispatch_leaves);
     }
+    let selective_mode =
+        opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
@@ -579,6 +581,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
+        selective_mode,
     };
     let active_fb = opts
         .pgo_feedback
@@ -991,6 +994,8 @@ fn compile_aot_sharded(
         buckets[cur_shard].push(fa);
         cur_weight += w;
     }
+    let selective_mode = emit_opts.compile_mask.is_some()
+        && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
@@ -998,6 +1003,7 @@ fn compile_aot_sharded(
         upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
+        selective_mode,
     };
     let active_fb = emit_opts
         .pgo_feedback
