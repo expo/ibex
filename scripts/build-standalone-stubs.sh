@@ -44,7 +44,7 @@ if [[ "$TINY_STD" == "1" ]]; then
 fi
 
 echo "Building ibex-aot-rt (release-size staticlib for ibex3c --aot-size)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-aot-rt
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-aot-rt
 if [[ "$OUT_DIR" != "target/release-size" ]]; then
   cp "${OUT_DIR}/libibex_aot_rt.a" target/release-size/libibex_aot_rt.a
 fi
@@ -57,30 +57,38 @@ if [[ "$AOT_RT_ONLY" == "1" ]]; then
 fi
 
 echo "Building ibex-stub-cli (web-fetch, zlib)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib --bin ibex-stub
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone --no-default-features --features web-fetch,zlib --bin ibex-stub
 cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-cli
 
 echo "Building ibex-stub-crypto (+crypto)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto --bin ibex-stub
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto --bin ibex-stub
 cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-crypto
 
 echo "Building ibex-stub-net (+net: tokio/hyper/rustls/platform-verifier/WebSocket)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net --bin ibex-stub
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net --bin ibex-stub
 cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-net
 
 echo "Building ibex-stub-sqlite (+sqlite: bundled SQLite / node:sqlite DatabaseSync)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net,sqlite --bin ibex-stub
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone --no-default-features --features web-fetch,zlib,crypto,net,sqlite --bin ibex-stub
 cp "${OUT_DIR}/ibex-stub" target/release-size/ibex-stub-sqlite
 
-echo "Building ibex-standalone-aot-rt (release-size staticlib for ibex build --aot)..."
-RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size "${EXTRA_BUILD_ARGS[@]}" -p ibex-standalone-aot-rt
-if [[ "$OUT_DIR" != "target/release-size" ]]; then
-  cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalone_aot_rt.a
-fi
+echo "Building per-profile ibex-standalone-aot-rt archives (cli, crypto, net, sqlite)..."
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone-aot-rt --no-default-features --features web-fetch,zlib
+cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalone_aot_rt-cli.a
+
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone-aot-rt --no-default-features --features web-fetch,zlib,crypto
+cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalone_aot_rt-crypto.a
+
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone-aot-rt --no-default-features --features web-fetch,zlib,crypto,net
+cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalone_aot_rt-net.a
+
+RUSTFLAGS="$SIZE_RUSTFLAGS" "${CARGO_CMD[@]}" build --profile release-size ${EXTRA_BUILD_ARGS[@]+"${EXTRA_BUILD_ARGS[@]}"} -p ibex-standalone-aot-rt --no-default-features --features web-fetch,zlib,crypto,net,sqlite
+cp "${OUT_DIR}/libibex_standalone_aot_rt.a" target/release-size/libibex_standalone_aot_rt-sqlite.a
+cp target/release-size/libibex_standalone_aot_rt-sqlite.a target/release-size/libibex_standalone_aot_rt.a
 
 echo "Building ibex (release, full in-process features: net,sqlite)..."
 cargo build --release -p ibex-standalone --features builder,web-fetch,zlib,crypto,net,sqlite --bin ibex
 
 echo ""
 echo "Built standalone artifacts:"
-ls -lh target/release-size/libibex_aot_rt.a target/release-size/ibex-stub-cli target/release-size/ibex-stub-crypto target/release-size/ibex-stub-net target/release-size/ibex-stub-sqlite target/release-size/libibex_standalone_aot_rt.a target/release/ibex
+ls -lh target/release-size/libibex_aot_rt.a target/release-size/ibex-stub-cli target/release-size/ibex-stub-crypto target/release-size/ibex-stub-net target/release-size/ibex-stub-sqlite target/release-size/libibex_standalone_aot_rt-cli.a target/release-size/libibex_standalone_aot_rt-crypto.a target/release-size/libibex_standalone_aot_rt-net.a target/release-size/libibex_standalone_aot_rt-sqlite.a target/release/ibex

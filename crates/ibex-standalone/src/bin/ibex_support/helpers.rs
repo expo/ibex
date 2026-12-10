@@ -40,28 +40,21 @@ pub(super) fn locate_aot_rt_lib(
     if let Ok(home) = env::var("HOME") {
         dirs.push(PathBuf::from(&home).join(".ibex").join("stubs").join(host));
     }
+    // Prefer release-size per-profile archives so shipped `--aot` / `--aot-leaves-only`
+    // binaries stay compact (LLP 0027); `release` remains a fallback when release-size isn't built.
+    let _ = optimize_size;
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        dirs.push(dir.to_path_buf());
         if let Some(td) = dir.parent() {
-            if optimize_size {
-                dirs.push(td.join("release-size"));
-                dirs.push(td.join("release"));
-            } else {
-                dirs.push(td.join("release"));
-                dirs.push(td.join("release-size"));
-            }
+            dirs.push(td.join("release-size"));
+            dirs.push(td.join("release"));
             dirs.push(td.join("debug"));
         }
+        dirs.push(dir.to_path_buf());
     }
-    if optimize_size {
-        dirs.push(PathBuf::from("target/release-size"));
-        dirs.push(PathBuf::from("target/release"));
-    } else {
-        dirs.push(PathBuf::from("target/release"));
-        dirs.push(PathBuf::from("target/release-size"));
-    }
+    dirs.push(PathBuf::from("target/release-size"));
+    dirs.push(PathBuf::from("target/release"));
     dirs.push(PathBuf::from("target/debug"));
     for name in names {
         for dir in &dirs {
@@ -78,6 +71,7 @@ pub(super) fn locate_aot_rt_lib(
 
 pub(super) struct StandaloneAotSelectOpts<'a> {
     pub leaves_only: bool,
+    pub aot_all: bool,
     pub select: Option<&'a Path>,
     pub text_budget_kb: Option<u64>,
     pub feedback: Option<&'a Path>,
@@ -124,11 +118,31 @@ pub(super) fn build_aot_cli_binary(
             }
             None => None,
         };
-        let is_auto_select = sel_opts.select == Some(Path::new("auto"));
-        let manifest = match sel_opts.select {
-            Some(_) if is_auto_select => Some(ibex_aot::auto_select_manifest(ibc_bytes)?),
-            Some(path) => Some(ibex_aot::load_selection_manifest(path)?),
-            None => None,
+        // Guard bare `--aot` on large npm bundles (> 256 functions): auto-select hot loops under
+        // a 512 KiB `.text` cap instead of compiling thousands of cold functions into one giant TU,
+        // unless the user explicitly passed `--aot-all`, `--aot-select`, or `--aot-text-budget-kb` (`LLP 0027` §2.2).
+        const LARGE_BUNDLE_AUTO_AOT_THRESHOLD: u32 = 256;
+        let auto_guarded_large = !sel_opts.aot_all
+            && sel_opts.select.is_none()
+            && sel_opts.text_budget_kb.is_none()
+            && sel_opts.feedback.is_none()
+            && ibex_bc::verify_module_header(ibc_bytes)
+                .is_ok_and(|v| v.header.num_functions > LARGE_BUNDLE_AUTO_AOT_THRESHOLD);
+        if auto_guarded_large {
+            let nf = ibex_bc::verify_module_header(ibc_bytes)
+                .map(|v| v.header.num_functions)
+                .unwrap_or(0);
+            eprintln!(
+                "ibex: note: bundle has {nf} functions (> {LARGE_BUNDLE_AUTO_AOT_THRESHOLD}); enabling selective AOT (`--aot-select auto --aot-text-budget-kb 512`; pass `--aot-all` to force full-module AOT)"
+            );
+        }
+        let is_auto_select = auto_guarded_large || sel_opts.select == Some(Path::new("auto"));
+        let manifest = if is_auto_select {
+            Some(ibex_aot::auto_select_manifest(ibc_bytes)?)
+        } else if let Some(path) = sel_opts.select {
+            Some(ibex_aot::load_selection_manifest(path)?)
+        } else {
+            None
         };
         let effective_budget_kb = if is_auto_select {
             sel_opts.text_budget_kb.or(Some(512))

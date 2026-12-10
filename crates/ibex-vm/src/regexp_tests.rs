@@ -356,3 +356,26 @@ fn regexp_bounded_quantifier_loops_and_optional_prefix_mask() {
     assert_eq!((m.start, m.end), (6, 14));
     assert_eq!(m.captures[1], Some((8, 13)));
 }
+
+#[test]
+fn regexp_default_ignorable_code_point_and_table_budget() {
+    use crate::regexp_unicode::{UNICODE_TABLE_BYTES, UnicodeProperty};
+    const {
+        assert!(
+            UNICODE_TABLE_BYTES < 20 * 1024,
+            "UNICODE_TABLE_BYTES must stay < 20 KiB"
+        );
+    }
+    let p = UnicodeProperty::parse("Default_Ignorable_Code_Point").expect("parse DI");
+    assert_eq!(UnicodeProperty::parse("DI").unwrap(), p);
+    for cp in [0x00AD, 0x034F, 0x061C, 0x200B, 0x200D, 0x2060, 0xFE0F, 0xFEFF, 0xE0001] {
+        assert!(p.matches(cp), "expected U+{cp:04X} to match Default_Ignorable_Code_Point");
+    }
+    for cp in [0x0020, 0x0041, 0x007A, 0x00A0, 0x200A, 0x3000, 0x1F680] {
+        assert!(!p.matches(cp), "expected U+{cp:04X} NOT to match Default_Ignorable_Code_Point");
+    }
+    let re = compile_regexp(r"^\p{Default_Ignorable_Code_Point}$", FLAG_U).unwrap();
+    let zwsp: Vec<u8> = [0x200Bu16].iter().flat_map(|u| u.to_le_bytes()).collect();
+    assert!(re.exec_at(RegExpInput::Utf16(&zwsp), 0).unwrap().is_some());
+    assert!(re.exec_at(RegExpInput::Latin1(b"a"), 0).unwrap().is_none());
+}

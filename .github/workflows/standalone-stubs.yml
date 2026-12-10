@@ -74,6 +74,10 @@ jobs:
           cp target/release-size/ibex-stub-crypto "$STAGE/"
           cp target/release-size/ibex-stub-net "$STAGE/"
           cp target/release-size/ibex-stub-sqlite "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-cli.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-crypto.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-net.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-sqlite.a "$STAGE/"
           cp target/release-size/libibex_standalone_aot_rt.a "$STAGE/"
           cp target/release/ibex "$STAGE/"
           (cd "$STAGE" && (shasum -a 256 * 2>/dev/null || sha256sum *) > SHA256SUMS.txt)

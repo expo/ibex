@@ -18,7 +18,7 @@ pub enum UnicodeProperty {
     C, Cc, Cf, Cs, Co, Cn,
     // Binary properties
     Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue,
-    ExtendedPictographic,
+    ExtendedPictographic, DefaultIgnorableCodePoint,
     // Scripts
     ScriptLatin, ScriptGreek, ScriptCyrillic, ScriptArabic, ScriptHebrew,
     ScriptHan, ScriptHiragana, ScriptKatakana, ScriptHangul, ScriptDevanagari, ScriptCommon,
@@ -89,6 +89,7 @@ impl UnicodeProperty {
             "ID_Start" | "IDS" => Ok(Self::IdStart),
             "ID_Continue" | "IDC" => Ok(Self::IdContinue),
             "Extended_Pictographic" | "ExtPict" => Ok(Self::ExtendedPictographic),
+            "Default_Ignorable_Code_Point" | "DI" => Ok(Self::DefaultIgnorableCodePoint),
             _ => Err(format!("Unknown Unicode property \\p{{{val}}} in RegExp")),
         }
     }
@@ -258,6 +259,7 @@ impl UnicodeProperty {
                     || in_ranges(IDC_ADD_RANGES, cp)
             }
             Self::ExtendedPictographic => in_ranges(EXTENDED_PICTOGRAPHIC, cp),
+            Self::DefaultIgnorableCodePoint => in_ranges(DEFAULT_IGNORABLE_RANGES, cp),
             Self::ScriptLatin => in_ranges(SCRIPT_LATIN, cp),
             Self::ScriptGreek => in_ranges(SCRIPT_GREEK, cp),
             Self::ScriptCyrillic => in_ranges(SCRIPT_CYRILLIC, cp),
@@ -295,6 +297,7 @@ pub const UNICODE_TABLE_BYTES: usize = core::mem::size_of_val(GC_RUNS)
     + core::mem::size_of_val(SCRIPT_DEVANAGARI)
     + core::mem::size_of_val(SCRIPT_COMMON)
     + core::mem::size_of_val(EXTENDED_PICTOGRAPHIC)
+    + core::mem::size_of_val(DEFAULT_IGNORABLE_RANGES)
     + core::mem::size_of_val(PI_RANGES)
     + core::mem::size_of_val(PF_RANGES)
     + core::mem::size_of_val(PD_RANGES)
@@ -965,5 +968,12 @@ const MC_RANGES: &[(u32, u32)] = &[
     (0x11f03, 0x11f03), (0x11f34, 0x11f35), (0x11f3e, 0x11f3f), (0x11f41, 0x11f41),
     (0x1612a, 0x1612c), (0x16f51, 0x16f87), (0x16ff0, 0x16ff1), (0x1d165, 0x1d166),
     (0x1d16d, 0x1d172),
+];
+
+const DEFAULT_IGNORABLE_RANGES: &[(u32, u32)] = &[
+    (0x00ad, 0x00ad), (0x034f, 0x034f), (0x061c, 0x061c), (0x115f, 0x1160), (0x17b4, 0x17b5),
+    (0x180b, 0x180f), (0x200b, 0x200f), (0x202a, 0x202e), (0x2060, 0x206f), (0x3164, 0x3164),
+    (0xfe00, 0xfe0f), (0xfeff, 0xfeff), (0xffa0, 0xffa0), (0xfff0, 0xfff8), (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a), (0xe0000, 0xe0fff),
 ];
 

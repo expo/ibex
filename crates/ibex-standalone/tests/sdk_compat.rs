@@ -453,3 +453,99 @@ fn coding_agent_dogfood_example_passes_self_test() {
         "unexpected dogfood output: {stdout}"
     );
 }
+
+#[test]
+fn unicode_default_ignorable_code_point_regexp_and_large_bundle_auto_aot_guard() {
+    let tmp = TempDir::new("llp0027");
+
+    // 1. `\p{Default_Ignorable_Code_Point}` / `\p{DI}` / `\P{DI}`
+    let re_script = tmp.path().join("di.ts");
+    std::fs::write(
+        &re_script,
+        r#"
+const re = /^\p{Default_Ignorable_Code_Point}$/u;
+const shortRe = /^\p{DI}$/u;
+const negRe = /^\P{Default_Ignorable_Code_Point}$/u;
+console.log(JSON.stringify({
+  zwsp: re.test("\u200b"),
+  shy: re.test("\u00ad"),
+  bom: shortRe.test("\ufeff"),
+  vs16: re.test("\ufe0f"),
+  tagChar: re.test("\u{e0001}"),
+  asciiA: re.test("A"),
+  space: re.test(" "),
+  negA: negRe.test("A"),
+  negZwsp: negRe.test("\u200b"),
+}));
+"#,
+    )
+    .unwrap();
+    let out = Command::new(ibex_bin())
+        .args(["run", "--bundler", "native", re_script.to_str().unwrap()])
+        .output()
+        .expect("ibex run di.ts");
+    assert!(
+        out.status.success(),
+        "Default_Ignorable_Code_Point test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"{"zwsp":true,"shy":true,"bom":true,"vs16":true,"tagChar":true,"asciiA":false,"space":false,"negA":true,"negZwsp":false}"#
+    );
+
+    // 2. Large-bundle (>256 functions) bare `--aot` automatically enables selective AOT guard
+    //    instead of compiling all cold functions into one giant TU.
+    let bin = ibex_bin();
+    let target_dir = bin.parent().and_then(|p| p.parent());
+    if let Some(td) = target_dir {
+        let aot_rt = [
+            td.join("release-size").join("libibex_standalone_aot_rt-cli.a"),
+            td.join("release-size").join("libibex_standalone_aot_rt.a"),
+            td.join("release").join("libibex_standalone_aot_rt.a"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(rt) = aot_rt {
+            let mut src = String::new();
+            for i in 0..270 {
+                src.push_str(&format!("function f{i}(x: number) {{ return x + {i}; }}\n"));
+            }
+            src.push_str("function hotSum(n: number) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\n");
+            src.push_str("console.log(JSON.stringify({ sum: hotSum(100), sample: f269(1) }));\n");
+            let big = tmp.path().join("big_bundle.ts");
+            let out_bin = tmp.path().join("big_bundle_aot");
+            std::fs::write(&big, src).unwrap();
+
+            let build = Command::new(&bin)
+                .args([
+                    "build",
+                    "--bundler",
+                    "native",
+                    "--aot",
+                    "--aot-rt",
+                    rt.to_str().unwrap(),
+                    big.to_str().unwrap(),
+                    "-o",
+                    out_bin.to_str().unwrap(),
+                ])
+                .output()
+                .expect("ibex build --aot big_bundle");
+            let b_err = String::from_utf8_lossy(&build.stderr);
+            assert!(
+                build.status.success(),
+                "bare --aot large bundle failed: {b_err}"
+            );
+            assert!(
+                b_err.contains("enabling selective AOT"),
+                "expected large-bundle selective AOT notice, got stderr: {b_err}"
+            );
+            let run = Command::new(&out_bin).output().expect("run big_bundle_aot");
+            assert!(run.status.success(), "run failed: {}", String::from_utf8_lossy(&run.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).trim(),
+                r#"{"sum":4950,"sample":270}"#
+            );
+        }
+    }
+}

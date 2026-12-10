@@ -66,7 +66,8 @@ Build Options:
   -o, --outfile <path>       Output binary path (default: ./<stem>)
   --no-emit                  Validate, resolve, and compile without packaging or writing output
   --json                     Emit structured JSON build/check report to stdout
-  --aot[=speed|size]         Compile via GNU C11 AOT (`--aot=size` / `--aot-size` optimizes size)
+  --aot[=speed|size]         Compile via GNU C11 AOT (auto-selects hot loops on large bundles)
+  --aot-all                  Force full-module AOT even on large bundles (> 256 functions)
   --aot-size                 Implies --aot with -Os and strip
   --aot-leaves-only          Link native `.ibx.ts` C11 leaves with 0 JS functions AOT-compiled
   --aot-select <src>         Selective AOT: `auto`, `<manifest.json>`, or `<file.cpuprofile>`
@@ -133,6 +134,7 @@ struct BuildOpts {
     snapshot: bool,
     snapshot_entry: Option<String>,
     aot: bool,
+    aot_all: bool,
     aot_size: bool,
     aot_leaves_only: bool,
     aot_select: Option<PathBuf>,
@@ -325,6 +327,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     let mut snapshot = false;
     let mut snapshot_entry: Option<String> = None;
     let mut aot = false;
+    let mut aot_all = false;
     let mut aot_size = false;
     let mut aot_leaves_only = false;
     let mut aot_select: Option<PathBuf> = None;
@@ -394,6 +397,10 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
             }
             "--snapshot" => snapshot = true,
             "--aot" | "--aot=speed" => aot = true,
+            "--aot-all" => {
+                aot = true;
+                aot_all = true;
+            }
             "--aot=size" | "--aot-size" => {
                 aot = true;
                 aot_size = true;
@@ -519,6 +526,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
         snapshot,
         snapshot_entry,
         aot,
+        aot_all,
         aot_size,
         aot_leaves_only,
         aot_select,
@@ -1006,6 +1014,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
         };
         let sel_opts = StandaloneAotSelectOpts {
             leaves_only: opts.aot_leaves_only,
+            aot_all: opts.aot_all,
             select: opts.aot_select.as_deref(),
             text_budget_kb: opts.aot_text_budget_kb,
             feedback: opts.aot_feedback.as_deref(),
