@@ -39,13 +39,17 @@ jobs:
         with:
           components: clippy
 
+      - name: Install nightly toolchain + rust-src (for IBEX_TINY_STD=1 stubs)
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+
       - uses: Swatinem/rust-cache@v2
         with:
           key: standalone-stubs-${{ matrix.target }}
 
-      - name: Install clang (Linux)
+      - name: Install clang & lld (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
 
       - name: Test & lint standalone crates
         run: |
@@ -55,6 +59,8 @@ jobs:
           cargo check -p ibex-standalone --no-default-features --bin ibex-stub
 
       - name: Build stripped prebuilt stubs, AOT staticlib, and ibex
+        env:
+          IBEX_TINY_STD: "1"
         run: ./scripts/build-standalone-stubs.sh
 
       - name: End-to-end zero-bun standalone & --aot smoke test
@@ -64,7 +70,20 @@ jobs:
           /tmp/ibex-caps-smoke
           ./target/release/ibex build scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
           /tmp/ibex-caps-aot-smoke
-          rm -f /tmp/ibex-caps-smoke /tmp/ibex-caps-aot-smoke
+          cat <<'EOF' > /tmp/ibex-sqlite-smoke.ts
+          import { DatabaseSync } from "node:sqlite";
+          const db = new DatabaseSync(":memory:");
+          db.exec("PRAGMA journal_mode = WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);");
+          db.prepare("INSERT INTO kv VALUES (?, json_object('n', ?))").run("a", 42);
+          const row = db.prepare("SELECT k, json_extract(v, '$.n') AS n FROM kv WHERE k = ?").get("a") as { k: string; n: number };
+          if (row.k !== "a" || row.n !== 42) throw new Error("sqlite smoke mismatch: " + JSON.stringify(row));
+          console.log("sqlite-smoke-ok", row.k, row.n);
+          EOF
+          ./target/release/ibex build /tmp/ibex-sqlite-smoke.ts --bundler native -o /tmp/ibex-sqlite-smoke
+          /tmp/ibex-sqlite-smoke
+          ./target/release/ibex build /tmp/ibex-sqlite-smoke.ts --bundler native --aot -o /tmp/ibex-sqlite-aot-smoke
+          /tmp/ibex-sqlite-aot-smoke
+          rm -f /tmp/ibex-caps-smoke /tmp/ibex-caps-aot-smoke /tmp/ibex-sqlite-smoke.ts /tmp/ibex-sqlite-smoke /tmp/ibex-sqlite-aot-smoke
 
       - name: Package target archive & checksums
         run: |
@@ -74,6 +93,10 @@ jobs:
           cp target/release-size/ibex-stub-crypto "$STAGE/"
           cp target/release-size/ibex-stub-net "$STAGE/"
           cp target/release-size/ibex-stub-sqlite "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-cli.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-crypto.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-net.a "$STAGE/"
+          cp target/release-size/libibex_standalone_aot_rt-sqlite.a "$STAGE/"
           cp target/release-size/libibex_standalone_aot_rt.a "$STAGE/"
           cp target/release/ibex "$STAGE/"
           (cd "$STAGE" && (shasum -a 256 * 2>/dev/null || sha256sum *) > SHA256SUMS.txt)

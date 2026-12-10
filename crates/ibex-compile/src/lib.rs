@@ -120,6 +120,9 @@ pub struct CompileOptions {
     pub check_boundaries: bool,
     /// Controls which `as T` / `<T>expr` assertions are checked when `check_boundaries == true`.
     pub boundary_cast_scope: BoundaryCastScope,
+    /// Omit trailing `.ibc` debug filename and `(pc -> line, col)` tables (used for embedded
+    /// built-in runtime shims to trim binary size; default `false`).
+    pub strip_debug_info: bool,
     /// Called at every poll of `cancel`, before the flag is read, so a test can set the flag
     /// at a chosen point once compilation is under way.
     #[cfg(test)]
@@ -184,6 +187,7 @@ impl Default for CompileOptions {
             raw_source_for_diagnostics: None,
             check_boundaries: false,
             boundary_cast_scope: BoundaryCastScope::TrustBoundaries,
+            strip_debug_info: false,
             #[cfg(test)]
             poll_hook: None,
         }
@@ -473,7 +477,9 @@ fn compile_parsed_with_report<'a>(
             ));
         }
     }
-    module.set_source_file(filename);
+    if !opts.strip_debug_info {
+        module.set_source_file(filename);
+    }
     for (id, unit) in analysis.functions.iter().enumerate() {
         opts.check_cancelled(CancelPoint::Lower)?;
         let mut lower = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?;
@@ -481,12 +487,14 @@ fn compile_parsed_with_report<'a>(
         let (function, lines) = lower.compile(*unit, &line_index)?;
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
-        if let Some(orig_file) = line_index.mapped_unit_file(*unit, &analysis) {
-            let sid = module.intern_string(orig_file);
-            module.set_func_source_file_id(actual_id, sid);
-        }
-        if !lines.is_empty() {
-            module.set_func_line_table(actual_id, lines);
+        if !opts.strip_debug_info {
+            if let Some(orig_file) = line_index.mapped_unit_file(*unit, &analysis) {
+                let sid = module.intern_string(orig_file);
+                module.set_func_source_file_id(actual_id, sid);
+            }
+            if !lines.is_empty() {
+                module.set_func_line_table(actual_id, lines);
+            }
         }
     }
     if opts.required_profiles != 0 {
