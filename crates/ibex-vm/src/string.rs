@@ -1209,6 +1209,11 @@ impl AtomTable {
         &self.names[id as usize]
     }
 
+    #[inline]
+    pub fn try_get_str(&self, id: u32) -> Option<&str> {
+        self.names.get(id as usize).map(String::as_str)
+    }
+
     pub fn lookup(&self, s: &str) -> Option<u32> {
         self.by_name.get(s).copied()
     }
