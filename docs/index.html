@@ -1,0 +1,1118 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ibex TS (.ibx.ts) &amp; Ibex3 Benchmarks — vs. Bun AOT, Rust, Go &amp; Node</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-2: #eff3f8;
+      --border: #dfe5ef;
+      --text: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --accent: #0f766e;
+      --accent-soft: rgba(15, 118, 110, 0.10);
+      --c-ibx: #0d9488;
+      --c-ibx-fast: #14b8a6;
+      --c-rust: #d97706;
+      --c-go: #0284c7;
+      --c-go-std: #64748b;
+      --c-bun-aot: #e11d48;
+      --c-bun: #f43f5e;
+      --c-node: #16a34a;
+      --c-ibex-aot: #6366f1;
+      --c-ibex-vm: #8b5cf6;
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 6px 18px rgba(15, 23, 42, 0.04);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #192234;
+      --border: #253147;
+      --text: #edf2f7;
+      --muted: #9aa7bd;
+      --subtle: #6e7c94;
+      --accent: #2dd4bf;
+      --accent-soft: rgba(45, 212, 191, 0.14);
+      --c-ibx: #2dd4bf;
+      --c-ibx-fast: #5eead4;
+      --c-rust: #f59e0b;
+      --c-go: #38bdf8;
+      --c-go-std: #94a3b8;
+      --c-bun-aot: #fb7185;
+      --c-bun: #fda4af;
+      --c-node: #4ade80;
+      --c-ibex-aot: #818cf8;
+      --c-ibex-vm: #a78bfa;
+      --shadow: 0 2px 14px rgba(0, 0, 0, 0.36);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 32px 24px 80px;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 22px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--accent);
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      margin: 0 0 8px;
+      font-size: clamp(24px, 3vw, 35px);
+      line-height: 1.15;
+      letter-spacing: -0.025em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 15px;
+      max-width: 780px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    button.pill, a.pill {
+      appearance: none;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    button.pill:hover, a.pill:hover { border-color: var(--accent); color: var(--accent); }
+    button.pill.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .meta-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .tag {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 3px 9px;
+      border-radius: 6px;
+    }
+
+    .nav-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 24px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+      gap: 14px;
+      margin-bottom: 26px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow);
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 27px;
+      font-weight: 700;
+      color: var(--accent);
+      letter-spacing: -0.02em;
+      margin: 4px 0;
+    }
+    .kpi-sub {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 11px 16px;
+      margin-bottom: 24px;
+      font-size: 12.5px;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--text);
+    }
+    .swatch {
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+
+    section {
+      margin-bottom: 40px;
+      scroll-margin-top: 20px;
+    }
+
+    .section-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 21px;
+      letter-spacing: -0.015em;
+    }
+    .section-note {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+      gap: 18px;
+    }
+    .charts-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 18px;
+    }
+    .card, .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+    }
+
+    .chart-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 4px;
+    }
+    .chart-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .chart-unit {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--subtle);
+      white-space: nowrap;
+    }
+    .chart-desc {
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 0 0 14px;
+    }
+
+    .bar-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: 165px 1fr 125px;
+      align-items: center;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+    .bar-label {
+      color: var(--text);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .bar-label.best {
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .bar-track {
+      height: 20px;
+      background: var(--surface-2);
+      border-radius: 6px;
+      overflow: hidden;
+      position: relative;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 6px;
+      transition: width 0.35s cubic-bezier(.22,1,.36,1);
+      min-width: 3px;
+    }
+    .bar-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      text-align: right;
+      white-space: nowrap;
+    }
+    .bar-mult {
+      font-size: 10.5px;
+      color: var(--subtle);
+      margin-left: 4px;
+    }
+    .bar-mult.best {
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .scatter-wrap {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 20px;
+      align-items: center;
+    }
+    svg.chart-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      overflow: visible;
+    }
+    .takeaway-list {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      font-size: 13.5px;
+    }
+    .takeaway-item {
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border-left: 3px solid var(--accent);
+    }
+    .takeaway-item.rust { border-left-color: var(--c-rust); }
+    .takeaway-item.red { border-left-color: var(--c-bun-aot); }
+    .takeaway-item.go { border-left-color: var(--c-go); }
+    .takeaway-item strong { display: block; margin-bottom: 3px; font-size: 13.5px; }
+    .takeaway-item p { margin: 0; color: var(--muted); font-size: 12.8px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 10px 13px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: var(--surface-2);
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    tr:last-child td { border-bottom: none; }
+    tr.highlight { background: var(--accent-soft); }
+    .win { color: var(--accent); font-weight: 700; }
+    .muted { color: var(--muted); }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      background: var(--surface-2);
+      white-space: nowrap;
+    }
+    .badge.ibx {
+      color: var(--accent);
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .callout {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      padding: 14px 18px;
+      font-size: 13.5px;
+      color: var(--muted);
+      margin-bottom: 18px;
+    }
+    .callout strong { color: var(--text); }
+
+    .footnote {
+      font-size: 12.5px;
+      color: var(--muted);
+      line-height: 1.65;
+    }
+    .footnote code {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      background: var(--surface-2);
+      padding: 1px 5px;
+      border-radius: 4px;
+      color: var(--text);
+    }
+
+    .tab-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+
+    @media (max-width: 860px) {
+      .charts-grid, .charts-grid-3 { grid-template-columns: 1fr; }
+      .scatter-wrap { grid-template-columns: 1fr; }
+      .bar-row { grid-template-columns: 125px 1fr 100px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <div class="eyebrow">expo/ibex3 · Performance Benchmarks</div>
+        <h1>Ibex TS (<code>.ibx.ts</code>) vs. Bun AOT, Rust, Go &amp; Node</h1>
+        <p class="subtitle">
+          How statically certified TypeScript kernels (<code>.ibx.ts</code> compiled to verified C11 <code>-O3</code>)
+          and the hybrid <code>ibex3</code> stack compare against <strong>Bun AOT</strong> (<code>bun build --compile</code>),
+          <strong>Rust <code>-O3</code> LTO</strong>, <strong>Frontier Go</strong>, and <strong>Node V8</strong>
+          across compute kernels, cold boot, binary size, memory footprint, and full coding-agent workloads.
+        </p>
+        <div class="meta-strip">
+          <span class="tag">Apple Silicon arm64 (M5 Pro / M5 Max)</span>
+          <span class="tag">Bun 1.4.2–1.4.5 (JSC JIT)</span>
+          <span class="tag">Node v26.9 (V8)</span>
+          <span class="tag">rustc -O3 -C lto=fat</span>
+          <span class="tag">ibex3c --ibx + Clang -O3</span>
+          <span class="tag">Commit dff2d61 / c8d837a</span>
+        </div>
+      </div>
+      <div class="controls">
+        <button class="pill" id="btn-scale" onclick="toggleScale()">Scale: Linear</button>
+        <button class="pill" id="btn-theme" onclick="toggleTheme()">Dark Mode</button>
+        <a class="pill" href="./tui-comparison.html">TUI vs. React Ink Report →</a>
+        <a class="pill" href="https://github.com/expo/ibex3">GitHub Repo</a>
+      </div>
+    </header>
+
+    <nav class="nav-pills" aria-label="Benchmark sections">
+      <a class="pill" href="#kernels">1. .ibx.ts vs. Bun AOT &amp; Rust</a>
+      <a class="pill" href="#footprint">2. Cold Boot, Binary Size &amp; RAM</a>
+      <a class="pill" href="#coding-harness">3. Coding-Agent App vs. Bun AOT</a>
+      <a class="pill" href="#go-track1">4. Systems Kernels vs. Go</a>
+      <a class="pill" href="#methodology">5. Methodology &amp; Caveats</a>
+    </nav>
+
+    <!-- Hero KPIs -->
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Kernel Speed vs. Bun AOT</div>
+        <div class="kpi-val">1.0× – 17.7×</div>
+        <div class="kpi-sub"><strong>2.53× geomean faster</strong> across 6 live kernels; matches Rust <code>-O3</code> LTO (0.97×)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Standalone Kernel Binary</div>
+        <div class="kpi-val">33.2 KiB</div>
+        <div class="kpi-sub">vs. <strong>85.0 MiB</strong> Bun AOT (2,600× smaller) &amp; 419 KiB Rust LTO</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Cold Boot Latency</div>
+        <div class="kpi-val">3.59 ms</div>
+        <div class="kpi-sub"><strong>3.8× faster</strong> than Bun AOT (13.8 ms) at <strong>1.8 MiB</strong> RSS (6.4× less)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Full Coding-Agent Turn (S3)</div>
+        <div class="kpi-val">133.9 ms</div>
+        <div class="kpi-sub">Ibex + 4 <code>.ibx.ts</code> leaves beats Bun AOT (150.0 ms) at <strong>8.2× smaller binary</strong></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">10-Tab Fleet Footprint (S4)</div>
+        <div class="kpi-val">86.7 MiB</div>
+        <div class="kpi-sub"><strong>2.4× less</strong> <code>phys_footprint</code> than Bun AOT (205.6 MiB · 551 MiB RSS)</div>
+      </div>
+    </div>
+
+    <div class="legend" id="global-legend"></div>
+
+    <!-- SECTION 1: Live .ibx.ts vs Bun AOT, Rust, Bun, Node, ibex3 -->
+    <section id="kernels">
+      <div class="section-head">
+        <h2>1. Direct Kernel Benchmarks: <code>.ibx.ts</code> vs. Bun AOT, Rust, Node &amp; Ibex3</h2>
+        <span class="section-note">Live measurements on Apple M5 Pro (darwin/arm64, median of 5 runs, bit-exact checksum parity)</span>
+      </div>
+
+      <div class="callout">
+        <strong>What is Bun AOT (<code>bun build --compile</code>)?</strong>
+        Bun AOT bundles JS/TS into a standalone single-file executable embedding JavaScriptCore (JSC) + JIT (~85 MiB on Bun 1.4.5, ~59 MiB on Bun 1.4.2).
+        <strong><code>.ibx.ts</code></strong> takes a different approach: a strict, statically certified TypeScript subset verified for zero-allocation, bounds-eliminated loops and compiled ahead-of-time to native C11 (<code>clang -O3 -ffp-contract=off -fno-fast-math</code>) with <strong>no JS runtime or JIT required</strong>.
+      </div>
+
+      <div class="tab-bar" role="tablist">
+        <button class="pill active" id="tab-exec" onclick="setKernelMetric('ms')">Warm Execution (ms)</button>
+        <button class="pill" id="tab-wall" onclick="setKernelMetric('wall_ms')">Cold End-to-End Wall (ms)</button>
+        <button class="pill" id="tab-rss" onclick="setKernelMetric('rss_mib')">Peak RSS (MiB)</button>
+      </div>
+
+      <div class="charts-grid" id="kernel-charts"></div>
+
+      <div class="card scatter-wrap" style="margin-top: 18px;">
+        <div>
+          <div class="chart-head">
+            <h3 class="chart-title">Kernel Efficiency Frontier: Geomean Speed vs. Peak RSS</h3>
+          </div>
+          <p class="chart-desc">X: Geomean warm execution across all 6 kernels (ms, log scale · faster ←) · Y: Median RSS (MiB · lower ↓) · Bubble area ∝ standalone binary size</p>
+          <svg id="kernel-scatter" class="chart-svg" viewBox="0 0 640 340" role="img" aria-label="Scatter plot of geomean execution time vs memory footprint"></svg>
+        </div>
+        <div class="takeaway-list">
+          <div class="takeaway-item">
+            <strong><code>.ibx.ts</code> native (Bottom-Left · 33 KiB)</strong>
+            <p>Geomean <strong>0.81 ms</strong> — virtually tied with Rust <code>-O3</code> LTO (0.84 ms) while compiling <strong>15× faster</strong> (~87 ms vs. 1,350 ms) and shipping in 33 KiB.</p>
+          </div>
+          <div class="takeaway-item red">
+            <strong>Bun AOT (<code>bun build --compile</code> · 85 MiB)</strong>
+            <p>Geomean <strong>2.06 ms</strong> (2.53× slower than <code>.ibx.ts</code>) — ties on scalar FP (<code>mandelbrot</code>), but trails <strong>17.7×</strong> on SIMD byte scans and <strong>2.1–2.3×</strong> on packed structs, unions, and zero-copy slabs.</p>
+          </div>
+          <div class="takeaway-item rust">
+            <strong>Why <code>.ibx.ts</code> beats JITs on data kernels</strong>
+            <p><code>Value&lt;T&gt;</code> structs, flat <code>ValueArray</code>/<code>SlabView</code> memory layouts, and verified <code>disjoint-buffers</code> (<code>restrict</code>) let Clang emit packed loads &amp; ARM64 NEON vector instructions with zero GC or pointer chasing.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: Cold Boot, Binary Size, Compile Time -->
+    <section id="footprint">
+      <div class="section-head">
+        <h2>2. Cold Boot, Binary Footprint &amp; Build Speed</h2>
+        <span class="section-note">Standalone executables measured on Apple M5 Pro (10-run median after 1 dyld warmup)</span>
+      </div>
+      <div class="charts-grid-3" id="footprint-charts"></div>
+    </section>
+
+    <!-- SECTION 3: Full Coding-Harness App vs Bun AOT (LLP 0025) -->
+    <section id="coding-harness">
+      <div class="section-head">
+        <h2>3. Real-World App: Headless Coding Agent vs. Bun AOT (<code>LLP 0025</code> S1–S4)</h2>
+        <span class="section-note">Apple M5 Max (<code>c8d837a</code>) · 16-tool registry, 25k Anthropic SSE events, 5,000-file workspace, 50 Myers diffs, SQLite WAL, 10-tab fleet</span>
+      </div>
+
+      <div class="callout">
+        <strong>Hybrid Architecture in Practice:</strong> Instead of rewriting a whole TypeScript app in Rust,
+        <code>ibex-leaves</code> (<code>--aot-leaves-only</code>) keeps all orchestration in normal TypeScript on <code>ibex3</code> and compiles just <strong>4 hot <code>.ibx.ts</code> leaf kernels</strong>
+        (<code>scanSseFrames</code>, <code>myersDiffLines</code>, <code>scoreFuzzyBatch</code>, <code>grepLiteralLines</code>/<code>diffTerminalGrid</code>) to native C11.
+        That single step speeds up pure-interpreted Ibex by <strong>2.3×–7.7×</strong> and beats <strong>Bun AOT</strong> on full agent turns (S3), cold boot (S1), binary size, and 10-tab RAM.
+      </div>
+
+      <div class="charts-grid" id="harness-charts"></div>
+
+      <div class="table-wrap" style="margin-top: 18px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Coding-Harness Scenario (<code>LLP 0025</code>)</th>
+              <th class="num">Bun AOT (Idiomatic)</th>
+              <th class="num">Bun AOT (Emitted JS)</th>
+              <th class="num">Ibex3 (Interp)</th>
+              <th class="num">Ibex3 + 4 <code>.ibx.ts</code> Leaves</th>
+              <th class="num">Leaves vs. Bun AOT</th>
+            </tr>
+          </thead>
+          <tbody id="harness-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 4: Systems Kernels vs Frontier Go -->
+    <section id="go-track1">
+      <div class="section-head">
+        <h2>4. Systems Kernels: <code>.ibx.ts</code> vs. Frontier Go &amp; Go Stdlib (Track 1)</h2>
+        <span class="section-note">Blind-authored head-to-head kernels (<code>bench/go-vs-ibx</code>) · Live M5 Pro <code>.ibx.ts</code> runs alongside committed arm64 Go baselines</span>
+      </div>
+
+      <div class="charts-grid" id="go-charts"></div>
+
+      <div class="table-wrap" style="margin-top: 18px;">
+        <table>
+          <thead>
+            <tr>
+              <th>Kernel</th>
+              <th class="num"><code>.ibx.ts</code> (Live M5 Pro)</th>
+              <th class="num"><code>.ibx.ts</code> p99</th>
+              <th class="num">Frontier Go</th>
+              <th class="num">Go Stdlib / Tuned</th>
+              <th class="num">Binary (<code>.ibx.ts</code> / Go)</th>
+              <th>Highlight</th>
+            </tr>
+          </thead>
+          <tbody id="go-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- SECTION 5: Methodology -->
+    <section id="methodology">
+      <div class="section-head">
+        <h2>5. Methodology, Reproducibility &amp; Fair Caveats</h2>
+      </div>
+      <div class="card footnote">
+        <ul style="margin: 0; padding-left: 18px;">
+          <li><strong>Live Section 1 &amp; 2 runs (2026-12-10, Apple M5 Pro, macOS arm64, commit <code>dff2d61</code>):</strong> Each kernel ran identical algorithms and verified bit-identical answers across all 7 engines (<code>.ibx.ts</code> native, Rust 1.99 <code>-O3 -C lto=fat</code>, Bun 1.4.5 <code>build --compile</code>, Bun 1.4.5 runtime, Node v26.9, <code>ibex3 --aot</code>, and <code>ibex3</code> bytecode VM). Warm execution uses 2 warmup iterations + 5 timed iterations, reporting the median across 5 subprocess runs (3 for <code>ibex3</code> VM/AOT). Cold boot reports median wall time across 10 subprocesses after 1 dyld warmup.</li>
+          <li><strong>Coding-Harness Section 3 (commit <code>c8d837a</code>, Apple M5 Max, Bun 1.4.2):</strong> Taken directly from committed <code>bench/coding-harness/history/2026-12-09-c8d837a.json</code>. Every arm verifies identical SHA-256 digests across all 4 scenarios (S1–S4). Memory uses macOS <code>phys_footprint</code> (true physical dirty memory) alongside RSS. Note that Bun AOT's JSC JIT still leads on <code>S2a</code> (25k JSON-heavy Anthropic SSE streaming: 33.7 ms vs. 90.9 ms wall) because JSON parsing &amp; orchestration stay in interpreted JS on <code>ibex-leaves</code>, while Ibex uses 2.1× less RAM.</li>
+          <li><strong>Go Track 1 Section 4 (<code>bench/go-vs-ibx</code>):</strong> <code>.ibx.ts</code> numbers were re-measured live on M5 Pro with <code>ibex3c --ibx --no-main --verify --contracts=boundary</code> + <code>clang -O3 -ffp-contract=off -fno-fast-math</code>. Go baselines come from committed <code>bench/go-vs-ibx/results-track1.json</code> (Apple Silicon arm64). On <code>k3-physics-aos</code>, Frontier Go's explicit SoA-friendly loop runs faster (5.39 ms) than <code>.ibx.ts</code> (matches pure hand-written C AoS at ~9.4 ms).</li>
+          <li><strong>Scope &amp; Honest Tradeoffs:</strong> <code>.ibx.ts</code> is a restricted, statically verified TypeScript subset for hot compute/data kernels — not general dynamic JS/TS. For general JS/TS without a JIT, V8 and JSC (Node/Bun) remain faster on long-running megamorphic JS code (see the <a href="./tui-comparison.html" style="color:var(--accent)">TUI vs. React Ink report</a> for a detailed breakdown of where JIT vs. native Rust/<code>.ibx.ts</code> wins).</li>
+        </ul>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const ENGINE_META = {
+      ibx:      { label: ".ibx.ts native",  short: ".ibx.ts native", color: "var(--c-ibx)" },
+      rust:     { label: "Rust -O3 LTO",    short: "Rust -O3 LTO",   color: "var(--c-rust)" },
+      bunAot:   { label: "Bun AOT (compile)", short: "Bun AOT",      color: "var(--c-bun-aot)" },
+      bun:      { label: "Bun (JSC)",       short: "Bun (JSC)",      color: "var(--c-bun)" },
+      node:     { label: "Node (V8)",       short: "Node (V8)",      color: "var(--c-node)" },
+      ibexAot:  { label: "ibex3 --aot",     short: "ibex3 --aot",    color: "var(--c-ibex-aot)" },
+      ibexVm:   { label: "ibex3 interp",    short: "ibex3 interp",   color: "var(--c-ibex-vm)" },
+      go:       { label: "Frontier Go",     short: "Frontier Go",    color: "var(--c-go)" },
+      goStd:    { label: "Go stdlib",       short: "Go stdlib",      color: "var(--c-go-std)" },
+    };
+
+    // Live measurements from 2026-12-10 on Apple M5 Pro (darwin/arm64, commit dff2d61)
+    const KERNELS = [
+      {
+        id: "k-u8-16m",
+        title: "Uint8 Checksum (16 MiB)",
+        desc: "Linear byte reduction over a 16 MiB Uint8Array — showcases Clang ARM64 NEON auto-vectorization.",
+        engines: {
+          ibx:     { ms: 0.274,  wall_ms: 17.40, rss_mib: 17.84, build_ms: 78.2,   bytes: 34016 },
+          rust:    { ms: 0.186,  wall_ms: 6.95,  rss_mib: 17.94, build_ms: 1273.6, bytes: 428960 },
+          bunAot:  { ms: 4.855,  wall_ms: 59.08, rss_mib: 36.39, build_ms: 172.1,  bytes: 89160066 },
+          bun:     { ms: 4.021,  wall_ms: 137.85,rss_mib: 78.53 },
+          node:    { ms: 7.257,  wall_ms: 134.49,rss_mib: 60.86 },
+          ibexAot: { ms: 55.265, wall_ms: 138.33,rss_mib: 19.70, bytes: 3128208 },
+          ibexVm:  { ms: 148.80, wall_ms: 303.37,rss_mib: 19.80 },
+        }
+      },
+      {
+        id: "k-points-dot",
+        title: "Packed Value Structs (8,192 × 50)",
+        desc: "Contiguous Value<{x, y, z}> struct array dot-product pass — zero boxing, zero GC tracing.",
+        engines: {
+          ibx:     { ms: 0.305,  wall_ms: 6.79,  rss_mib: 2.02,  build_ms: 77.8,   bytes: 34040 },
+          rust:    { ms: 0.425,  wall_ms: 11.68, rss_mib: 2.11,  build_ms: 1274.2, bytes: 429024 },
+          bunAot:  { ms: 0.704,  wall_ms: 16.29, rss_mib: 20.84, build_ms: 184.0,  bytes: 89160066 },
+          bun:     { ms: 0.600,  wall_ms: 103.67,rss_mib: 64.59 },
+          node:    { ms: 0.419,  wall_ms: 78.60, rss_mib: 47.56 },
+          ibexAot: { ms: 5.657,  wall_ms: 13.17, rss_mib: 4.08,  bytes: 3128160 },
+          ibexVm:  { ms: 6.939,  wall_ms: 11.37, rss_mib: 4.16 },
+        }
+      },
+      {
+        id: "k-slab-scan",
+        title: "Zero-Copy TypedSlab Scan (65k × 10)",
+        desc: "Filtered scan over an IBSL v1 binary slab (f64 + u32 + bool rows & directory revisions).",
+        engines: {
+          ibx:     { ms: 0.350,  wall_ms: 9.43,  rss_mib: 4.36,  build_ms: 105.4,  bytes: 34032 },
+          rust:    { ms: 0.457,  wall_ms: 10.91, rss_mib: 4.44,  build_ms: 1325.3, bytes: 429024 },
+          bunAot:  { ms: 0.737,  wall_ms: 18.10, rss_mib: 23.70, build_ms: 191.5,  bytes: 89160066 },
+          bun:     { ms: 0.642,  wall_ms: 101.81,rss_mib: 66.88 },
+          node:    { ms: 0.928,  wall_ms: 83.27, rss_mib: 49.11 },
+          ibexAot: { ms: 4.672,  wall_ms: 12.53, rss_mib: 6.31,  bytes: 3177776 },
+          ibexVm:  { ms: 8.723,  wall_ms: 16.98, rss_mib: 6.37 },
+        }
+      },
+      {
+        id: "k-union-ast",
+        title: "Discriminated Union AST (65k × 20)",
+        desc: "Flat pool of 4-variant tagged Value unions evaluated in a tight switch loop.",
+        engines: {
+          ibx:     { ms: 0.814,  wall_ms: 29.22, rss_mib: 4.34,  build_ms: 76.6,   bytes: 34032 },
+          rust:    { ms: 0.782,  wall_ms: 13.89, rss_mib: 3.92,  build_ms: 1366.0, bytes: 429008 },
+          bunAot:  { ms: 1.718,  wall_ms: 23.94, rss_mib: 25.94, build_ms: 236.3,  bytes: 89160066 },
+          bun:     { ms: 1.704,  wall_ms: 111.25,rss_mib: 68.59 },
+          node:    { ms: 3.165,  wall_ms: 106.15,rss_mib: 70.25 },
+          ibexAot: { ms: 13.761, wall_ms: 19.42, rss_mib: 6.84,  bytes: 3144672 },
+          ibexVm:  { ms: 20.990, wall_ms: 27.32, rss_mib: 6.86 },
+        }
+      },
+      {
+        id: "k-saxpy-1m",
+        title: "SAXPY 1M Float64Array × 10 Passes",
+        desc: "Memory-bandwidth vector loop with verified disjoint-buffers (C99 restrict) & bounds elimination.",
+        engines: {
+          ibx:     { ms: 2.416,  wall_ms: 22.89, rss_mib: 24.80, build_ms: 84.7,   bytes: 34064 },
+          rust:    { ms: 2.452,  wall_ms: 22.93, rss_mib: 24.89, build_ms: 1304.3, bytes: 432992 },
+          bunAot:  { ms: 3.579,  wall_ms: 39.91, rss_mib: 44.75, build_ms: 185.0,  bytes: 89160066 },
+          bun:     { ms: 3.788,  wall_ms: 135.48,rss_mib: 87.06 },
+          node:    { ms: 5.284,  wall_ms: 113.70,rss_mib: 68.94 },
+          ibexAot: { ms: 3.987,  wall_ms: 18.13, rss_mib: 26.70, bytes: 3144752 },
+          ibexVm:  { ms: 118.01, wall_ms: 134.22,rss_mib: 26.84 },
+        }
+      },
+      {
+        id: "m-mandelbrot",
+        title: "Mandelbrot 256×256×200 (Scalar FP)",
+        desc: "Pure unboxed f64 inner loop — shows JIT parity with native code when no memory layout gap exists.",
+        engines: {
+          ibx:     { ms: 5.060,  wall_ms: 39.99, rss_mib: 1.83,  build_ms: 100.0,  bytes: 33864 },
+          rust:    { ms: 4.992,  wall_ms: 38.57, rss_mib: 1.91,  build_ms: 1550.3, bytes: 428016 },
+          bunAot:  { ms: 4.980,  wall_ms: 46.21, rss_mib: 19.52, build_ms: 206.6,  bytes: 89160066 },
+          bun:     { ms: 5.004,  wall_ms: 140.68,rss_mib: 61.72 },
+          node:    { ms: 5.608,  wall_ms: 128.33,rss_mib: 45.86 },
+          ibexAot: { ms: 20.091, wall_ms: 24.78, rss_mib: 3.58,  bytes: 3111720 },
+          ibexVm:  { ms: 53.865, wall_ms: 58.83, rss_mib: 3.73 },
+        }
+      }
+    ];
+
+    const BOOT_DATA = [
+      { id: "ibx",     wall_ms: 3.59,  rss_mib: 1.80,  bin_mib: 0.032, build_ms: 87.1  },
+      { id: "rust",    wall_ms: 3.69,  rss_mib: 1.86,  bin_mib: 0.388, build_ms: 1349.0 },
+      { id: "ibexVm",  wall_ms: 3.85,  rss_mib: 3.53,  bin_mib: 2.658, build_ms: 3.0   },
+      { id: "ibexAot", wall_ms: 4.33,  rss_mib: 3.28,  bin_mib: 2.935, build_ms: 420.0 },
+      { id: "bunAot",  wall_ms: 13.76, rss_mib: 11.53, bin_mib: 85.03, build_ms: 195.9 },
+      { id: "node",    wall_ms: 73.53, rss_mib: 40.59, bin_mib: null,  build_ms: null  },
+      { id: "bun",     wall_ms: 95.62, rss_mib: 54.05, bin_mib: null,  build_ms: null  },
+    ];
+
+    // Committed coding-harness results (bench/coding-harness/history/2026-12-09-c8d837a.json)
+    const HARNESS_ARMS = [
+      { id: "ibex-leaves",       label: "Ibex3 + 4 .ibx.ts leaves", color: "var(--c-ibx)",      bin: 7.27,  s1: 11.51, s2a_ms: 90.88,  s2a_fp: 25.14, s2b_fp: 10.95, s3: 133.95, s4_fp: 86.68,  s4_rss: 210.09 },
+      { id: "ibex-interp",       label: "Ibex3 (pure interp)",      color: "var(--c-ibex-vm)",  bin: 6.44,  s1: 13.26, s2a_ms: 196.27, s2a_fp: 25.27, s2b_fp: 14.44, s3: 340.84, s4_fp: 84.33,  s4_rss: 206.91 },
+      { id: "bun-aot-idiomatic", label: "Bun AOT (idiomatic TS)",   color: "var(--c-bun-aot)",  bin: 59.41, s1: 20.10, s2a_ms: 33.74,  s2a_fp: 52.66, s2b_fp: 54.66, s3: 150.00, s4_fp: 205.63, s4_rss: 551.14 },
+      { id: "bun-aot-emitted",   label: "Bun AOT (emitted JS)",     color: "var(--c-bun)",      bin: 59.42, s1: 17.22, s2a_ms: 34.90,  s2a_fp: 51.81, s2b_fp: 72.83, s3: 134.17, s4_fp: 194.37, s4_rss: 490.80 },
+    ];
+
+    // Track 1: live M5 Pro .ibx.ts vs committed arm64 Frontier Go / Go stdlib
+    const GO_KERNELS = [
+      {
+        id: "k1-json-scan-fmt",
+        title: "k1: JSON Scan & Format",
+        ibx_ms: 3.57, ibx_p99_us: 3937, go_ms: 3.32, go_std_ms: 41.10, go_std_lbl: "Go encoding/json",
+        ibx_kib: 33.9, go_mib: 2.37,
+        note: "11.5× faster than Go encoding/json; within 7% of hand-tuned Frontier Go"
+      },
+      {
+        id: "k2-frame-sha256",
+        title: "k2: Frame Protocol + SHA-256",
+        ibx_ms: 2.23, ibx_p99_us: 2723, go_ms: 3.02, go_std_ms: null,
+        ibx_kib: 49.9, go_mib: 2.64,
+        note: "1.35× faster than Go (ARMv8 hardware sha256CompressBlock intrinsic)"
+      },
+      {
+        id: "k4-dfa-router",
+        title: "k4: Compiled DFA HTTP Router",
+        ibx_ms: 4.91, ibx_p99_us: 5535, go_ms: 5.22, go_std_ms: 44.57, go_std_lbl: "Go regexp",
+        ibx_kib: 65.9, go_mib: 2.35,
+        note: "1.06× faster than Frontier Go; 9.1× faster than Go stdlib regexp"
+      },
+      {
+        id: "k5-pool-map-churn",
+        title: "k5: Map & Pool Churn",
+        ibx_ms: 6.54, ibx_fast_ms: 5.62, ibx_p99_us: 156, go_ms: 9.55, go_std_ms: 3.99, go_std_lbl: "go-tuned (unsafe slice)",
+        ibx_kib: 50.2, go_mib: 2.37,
+        note: "1.46× faster than Go map (1.70× ibx-fast) with 2× lower p99 (156 µs vs. 303 µs)"
+      },
+      {
+        id: "k6-stencil-dsp",
+        title: "k6: 2D Stencil DSP Filter",
+        ibx_ms: 7.06, ibx_p99_us: 9281, go_ms: 7.81, go_std_ms: null,
+        ibx_kib: 49.9, go_mib: 2.37,
+        note: "1.11× faster than Frontier Go; zero GC pauses"
+      },
+      {
+        id: "k3-physics-aos",
+        title: "k3: Physics AoS Integrator",
+        ibx_ms: 10.91, ibx_p99_us: 17149, go_ms: 5.39, go_std_ms: null,
+        ibx_kib: 33.5, go_mib: 2.35,
+        note: "Matches hand-written C AoS (~9.4 ms); Go auto-vectorized its layout"
+      },
+    ];
+
+    let logScale = false;
+    let kernelMetric = "ms";
+
+    function scalePct(val, maxVal) {
+      if (!logScale) return Math.max(1.5, (val / maxVal) * 100);
+      const lo = Math.log10(Math.max(0.01, val) + 1);
+      const hi = Math.log10(Math.max(0.01, maxVal) + 1);
+      return Math.max(2, (lo / hi) * 100);
+    }
+
+    function fmtNum(v, unit) {
+      if (unit === "MiB") {
+        if (v < 0.1) return `${(v * 1024).toFixed(1)} KiB`;
+        return v >= 10 ? `${v.toFixed(1)} MiB` : `${v.toFixed(2)} MiB`;
+      }
+      if (unit === "ms") {
+        if (v < 1) return `${v.toFixed(3)} ms`;
+        if (v < 10) return `${v.toFixed(2)} ms`;
+        return `${v.toFixed(1)} ms`;
+      }
+      return `${v}`;
+    }
+
+    function renderBarRows(rows, unit) {
+      const vals = rows.map((r) => r.val);
+      const minV = Math.min(...vals);
+      const maxV = Math.max(...vals);
+      return rows.map((r) => {
+        const pct = scalePct(r.val, maxV).toFixed(2);
+        const ratio = r.val / minV;
+        const isBest = Math.abs(r.val - minV) < 1e-6;
+        const mult = isBest
+          ? `<span class="bar-mult best">1.0×</span>`
+          : `<span class="bar-mult">${ratio >= 10 ? ratio.toFixed(0) : ratio.toFixed(1)}×</span>`;
+        return `
+          <div class="bar-row" title="${r.label}: ${fmtNum(r.val, unit)}">
+            <div class="bar-label ${isBest ? "best" : ""}">${r.label}</div>
+            <div class="bar-track">
+              <div class="bar-fill" style="width:${pct}%;background:${r.color}"></div>
+            </div>
+            <div class="bar-val">${fmtNum(r.val, unit)}${mult}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderLegend() {
+      const ids = ["ibx", "rust", "go", "bunAot", "bun", "node", "ibexAot", "ibexVm"];
+      document.getElementById("global-legend").innerHTML = ids
+        .map((id) => `<span class="legend-item"><span class="swatch" style="background:${ENGINE_META[id].color}"></span>${ENGINE_META[id].label}</span>`)
+        .join("");
+    }
+
+    function renderKernelCharts() {
+      const unit = kernelMetric === "rss_mib" ? "MiB" : "ms";
+      const unitLabel = kernelMetric === "ms"
+        ? "ms warm · lower is better"
+        : kernelMetric === "wall_ms"
+          ? "ms cold wall · lower is better"
+          : "MiB peak RSS · lower is better";
+      const order = ["ibx", "rust", "bunAot", "bun", "node", "ibexAot", "ibexVm"];
+
+      document.getElementById("kernel-charts").innerHTML = KERNELS.map((k) => {
+        const rows = order
+          .map((id) => ({ id, label: ENGINE_META[id].short, color: ENGINE_META[id].color, val: k.engines[id][kernelMetric] }))
+          .sort((a, b) => a.val - b.val);
+        return `
+          <div class="chart-card">
+            <div class="chart-head">
+              <h3 class="chart-title">${k.title}</h3>
+              <span class="chart-unit">${unitLabel}${logScale ? " · LOG" : ""}</span>
+            </div>
+            <p class="chart-desc">${k.desc}</p>
+            <div class="bar-list">${renderBarRows(rows, unit)}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderKernelScatter() {
+      const svg = document.getElementById("kernel-scatter");
+      const W = 640, H = 340;
+      const pad = { l: 56, r: 28, t: 22, b: 48 };
+      const plotW = W - pad.l - pad.r;
+      const plotH = H - pad.t - pad.b;
+
+      const engIds = ["ibx", "rust", "bunAot", "bun", "node", "ibexAot", "ibexVm"];
+      const pts = engIds.map((id) => {
+        const gmMs = Math.exp(KERNELS.reduce((acc, k) => acc + Math.log(k.engines[id].ms), 0) / KERNELS.length);
+        const rsss = KERNELS.map((k) => k.engines[id].rss_mib).sort((a, b) => a - b);
+        const medRss = rsss[Math.floor(rsss.length / 2)];
+        const bytes = KERNELS[0].engines[id].bytes || (id === "bun" ? 89e6 : id === "node" ? 110e6 : 2.8e6);
+        return { id, gmMs, medRss, mib: bytes / (1024 * 1024) };
+      });
+
+      const xMin = Math.log10(0.4), xMax = Math.log10(55);
+      const yMin = 0, yMax = 80;
+      const xOf = (v) => pad.l + ((Math.log10(v) - xMin) / (xMax - xMin)) * plotW;
+      const yOf = (v) => pad.t + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
+      const rOf = (mib) => Math.max(6, Math.min(26, Math.sqrt(mib) * 2.7));
+
+      let out = "";
+      out += `<rect x="${pad.l}" y="${yOf(16)}" width="${xOf(1.6) - pad.l}" height="${yOf(0) - yOf(16)}" fill="var(--accent-soft)" rx="8" />`;
+      out += `<text x="${pad.l + 8}" y="${yOf(12)}" font-size="10.5" font-family="var(--mono)" fill="var(--accent)" font-weight="700">NATIVE SWEET SPOT</text>`;
+
+      for (const xt of [0.5, 1, 2, 5, 10, 25, 50]) {
+        const x = xOf(xt);
+        out += `<line x1="${x}" y1="${pad.t}" x2="${x}" y2="${H - pad.b}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+        out += `<text x="${x}" y="${H - pad.b + 18}" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--subtle)">${xt}ms</text>`;
+      }
+      for (const yt of [0, 20, 40, 60, 80]) {
+        const y = yOf(yt);
+        out += `<line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />`;
+        out += `<text x="${pad.l - 8}" y="${y + 4}" text-anchor="end" font-size="11" font-family="var(--mono)" fill="var(--subtle)">${yt}</text>`;
+      }
+
+      out += `<line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="var(--muted)" />`;
+      out += `<line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="var(--muted)" />`;
+      out += `<text x="${pad.l + plotW / 2}" y="${H - 10}" text-anchor="middle" font-size="12" fill="var(--muted)" font-weight="600">6-Kernel Geomean Execution Time (ms, log scale · faster ←)</text>`;
+      out += `<text x="15" y="${pad.t + plotH / 2}" text-anchor="middle" font-size="12" fill="var(--muted)" font-weight="600" transform="rotate(-90 15 ${pad.t + plotH / 2})">Median Peak RSS (MiB · lower ↓)</text>`;
+
+      const offsets = {
+        ibx:     { dx: 12,  dy: -10, anchor: "start", lbl: ".ibx.ts (0.81ms · 33 KiB)" },
+        rust:    { dx: 12,  dy: 14,  anchor: "start", lbl: "Rust -O3 (0.84ms · 419 KiB)" },
+        bunAot:  { dx: 30,  dy: 4,   anchor: "start", lbl: "Bun AOT (2.06ms · 85 MiB)" },
+        bun:     { dx: 30,  dy: 4,   anchor: "start", lbl: "Bun JSC (1.92ms)" },
+        node:    { dx: 30,  dy: 4,   anchor: "start", lbl: "Node V8 (2.53ms)" },
+        ibexAot: { dx: 0,   dy: -14, anchor: "middle",lbl: "ibex3 --aot (10.8ms)" },
+        ibexVm:  { dx: -10, dy: -14, anchor: "end",   lbl: "ibex3 interp (32.6ms)" },
+      };
+
+      for (const p of pts) {
+        const cx = xOf(p.gmMs);
+        const cy = yOf(p.medRss);
+        const r = rOf(p.mib);
+        const o = offsets[p.id];
+        const col = ENGINE_META[p.id].color;
+        out += `<g>
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="${col}" fill-opacity="0.22" stroke="${col}" stroke-width="2" />
+          <circle cx="${cx}" cy="${cy}" r="3.2" fill="${col}" />
+          <text x="${cx + o.dx}" y="${cy + o.dy}" text-anchor="${o.anchor}" font-size="11" font-weight="600" fill="var(--text)">${o.lbl}</text>
+          <title>${ENGINE_META[p.id].label}: ${p.gmMs.toFixed(2)} ms geomean, ${p.medRss.toFixed(1)} MiB median RSS</title>
+        </g>`;
+      }
+      svg.innerHTML = out;
+    }
+
+    function renderFootprintCharts() {
+      const charts = [
+        {
+          title: "Cold Boot Latency (Hello World)",
+          unit: "ms",
+          unitLbl: "ms wall median · lower is better",
+          desc: "Spawn process → print 42 → exit (10-run median, M5 Pro).",
+          rows: BOOT_DATA.map((d) => ({ label: ENGINE_META[d.id].short, color: ENGINE_META[d.id].color, val: d.wall_ms })).sort((a, b) => a.val - b.val),
+        },
+        {
+          title: "Cold Boot Peak RSS",
+          unit: "MiB",
+          unitLbl: "MiB RSS · lower is better",
+          desc: "Resident set size for a trivial process invocation.",
+          rows: BOOT_DATA.map((d) => ({ label: ENGINE_META[d.id].short, color: ENGINE_META[d.id].color, val: d.rss_mib })).sort((a, b) => a.val - b.val),
+        },
+        {
+          title: "Standalone Executable Size",
+          unit: "MiB",
+          unitLbl: "MiB on disk · lower is better",
+          desc: "Self-contained arm64 binary size (Bun AOT embeds full JSC).",
+          rows: BOOT_DATA.filter((d) => d.bin_mib !== null).map((d) => ({ label: ENGINE_META[d.id].short, color: ENGINE_META[d.id].color, val: d.bin_mib })).sort((a, b) => a.val - b.val),
+        },
+      ];
+
+      document.getElementById("footprint-charts").innerHTML = charts.map((c) => `
+        <div class="chart-card">
+          <div class="chart-head">
+            <h3 class="chart-title">${c.title}</h3>
+            <span class="chart-unit">${c.unitLbl}${logScale ? " · LOG" : ""}</span>
+          </div>
+          <p class="chart-desc">${c.desc}</p>
+          <div class="bar-list">${renderBarRows(c.rows, c.unit)}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderHarnessSection() {
+      const specs = [
+        { title: "Single-File Binary Size", key: "bin", unit: "MiB", unitLbl: "MiB · lower is better", desc: "Standalone coding-agent CLI binary (net + sqlite + 4 .ibx.ts leaves)." },
+        { title: "S1: Cold Boot + 16-Tool Registry", key: "s1", unit: "ms", unitLbl: "ms median · lower is better", desc: "Cold start, load 16 JSON-Schema tools, .gitignore glob compiler, and TUI state." },
+        { title: "S3: Full 5,000-File Coding Turn", key: "s3", unit: "ms", unitLbl: "ms total · lower is better", desc: "Workspace scan, 20 fuzzy queries, 1k-file grep, 50 Myers diffs, 25 MCP RPCs, 300 SQLite turns." },
+        { title: "S4: 10-Tab Agent Fleet Memory", key: "s4_fp", unit: "MiB", unitLbl: "MiB phys_footprint · lower is better", desc: "True physical dirty memory for 10 simultaneous active/idle coding-agent tabs." },
+        { title: "S2a: 25k Anthropic SSE Deltas + TUI", key: "s2a_ms", unit: "ms", unitLbl: "ms wall · lower is better", desc: "JSON-heavy SSE stream (JSC JIT leads speed; Ibex uses 2.1× less RAM: 25.1 vs 52.7 MiB)." },
+        { title: "S2b: 128 MiB Gzip Backpressure Peak RAM", key: "s2b_fp", unit: "MiB", unitLbl: "MiB phys_footprint · lower is better", desc: "Sustained throttled gzip HTTP stream — bounded memory with zero heap bloat." },
+      ];
+
+      document.getElementById("harness-charts").innerHTML = specs.map((s) => {
+        const rows = HARNESS_ARMS
+          .map((a) => ({ label: a.label, color: a.color, val: a[s.key] }))
+          .sort((a, b) => a.val - b.val);
+        return `
+          <div class="chart-card">
+            <div class="chart-head">
+              <h3 class="chart-title">${s.title}</h3>
+              <span class="chart-unit">${s.unitLbl}${logScale ? " · LOG" : ""}</span>
+            </div>
+            <p class="chart-desc">${s.desc}</p>
+            <div class="bar-list">${renderBarRows(rows, s.unit)}</div>
+          </div>
+        `;
+      }).join("");
+
+      const rowsHtml = [
+        ["Single-file binary size", "59.41 MiB", "59.42 MiB", "6.44 MiB", "<strong>7.27 MiB</strong>", "<span class='win'>8.2× smaller</span>"],
+        ["S1: Cold boot + 16-tool registry", "20.10 ms", "17.22 ms", "13.26 ms", "<strong>11.51 ms</strong>", "<span class='win'>1.75× faster</span>"],
+        ["S2a: 25k SSE deltas + TUI (wall / RAM)", "33.74 ms / 52.7 MiB", "34.90 ms / 51.8 MiB", "196.27 ms / 25.3 MiB", "90.88 ms / <strong>25.1 MiB</strong>", "2.7× slower · <span class='win'>2.1× less RAM</span>"],
+        ["S2b: 128 MiB gzip peak footprint", "54.66 MiB", "72.83 MiB", "14.44 MiB", "<strong>10.95 MiB</strong>", "<span class='win'>5.0× less RAM</span>"],
+        ["S3: Full coding turn (5k files + diff + SQLite)", "150.00 ms", "134.17 ms", "340.84 ms", "<strong>133.95 ms</strong>", "<span class='win'>1.12× faster</span>"],
+        ["S4: 10-tab fleet (phys_footprint / RSS)", "205.6 / 551.1 MiB", "194.4 / 490.8 MiB", "84.3 / 206.9 MiB", "<strong>86.7 / 210.1 MiB</strong>", "<span class='win'>2.4× less footprint</span>"],
+      ];
+      document.getElementById("harness-tbody").innerHTML = rowsHtml.map((r) => `
+        <tr>
+          <td><strong>${r[0]}</strong></td>
+          <td class="num">${r[1]}</td>
+          <td class="num">${r[2]}</td>
+          <td class="num">${r[3]}</td>
+          <td class="num">${r[4]}</td>
+          <td class="num">${r[5]}</td>
+        </tr>
+      `).join("");
+    }
+
+    function renderGoSection() {
+      document.getElementById("go-charts").innerHTML = GO_KERNELS.map((k) => {
+        const rows = [
+          { label: ".ibx.ts (default)", color: "var(--c-ibx)", val: k.ibx_ms },
+          ...(k.ibx_fast_ms ? [{ label: ".ibx.ts (ibx-fast)", color: "var(--c-ibx-fast)", val: k.ibx_fast_ms }] : []),
+          { label: "Frontier Go", color: "var(--c-go)", val: k.go_ms },
+          ...(k.go_std_ms ? [{ label: k.go_std_lbl, color: "var(--c-go-std)", val: k.go_std_ms }] : []),
+        ].sort((a, b) => a.val - b.val);
+        return `
+          <div class="chart-card">
+            <div class="chart-head">
+              <h3 class="chart-title">${k.title}</h3>
+              <span class="chart-unit">ms mean · lower is better${logScale ? " · LOG" : ""}</span>
+            </div>
+            <p class="chart-desc">${k.note}</p>
+            <div class="bar-list">${renderBarRows(rows, "ms")}</div>
+          </div>
+        `;
+      }).join("");
+
+      document.getElementById("go-tbody").innerHTML = GO_KERNELS.map((k) => {
+        const ibxWin = (k.ibx_fast_ms || k.ibx_ms) < k.go_ms;
+        return `
+          <tr class="${ibxWin ? "highlight" : ""}">
+            <td><strong>${k.id}</strong></td>
+            <td class="num ${ibxWin ? "win" : ""}">${k.ibx_ms.toFixed(2)} ms${k.ibx_fast_ms ? ` (${k.ibx_fast_ms.toFixed(2)})` : ""}</td>
+            <td class="num">${k.ibx_p99_us >= 1000 ? (k.ibx_p99_us / 1000).toFixed(2) + " ms" : k.ibx_p99_us + " µs"}</td>
+            <td class="num">${k.go_ms.toFixed(2)} ms</td>
+            <td class="num">${k.go_std_ms ? `${k.go_std_ms.toFixed(2)} ms` : "<span class='muted'>—</span>"}</td>
+            <td class="num">${k.ibx_kib.toFixed(1)} KiB / ${k.go_mib.toFixed(2)} MiB</td>
+            <td>${k.note}</td>
+          </tr>
+        `;
+      }).join("");
+    }
+
+    function setKernelMetric(m) {
+      kernelMetric = m;
+      document.getElementById("tab-exec").classList.toggle("active", m === "ms");
+      document.getElementById("tab-wall").classList.toggle("active", m === "wall_ms");
+      document.getElementById("tab-rss").classList.toggle("active", m === "rss_mib");
+      renderKernelCharts();
+    }
+
+    function toggleScale() {
+      logScale = !logScale;
+      const btn = document.getElementById("btn-scale");
+      btn.textContent = logScale ? "Scale: Log₁₀" : "Scale: Linear";
+      btn.classList.toggle("active", logScale);
+      renderKernelCharts();
+      renderFootprintCharts();
+      renderHarnessSection();
+      renderGoSection();
+    }
+
+    function toggleTheme() {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      document.getElementById("btn-theme").textContent = next === "dark" ? "Light Mode" : "Dark Mode";
+    }
+
+    renderLegend();
+    renderKernelCharts();
+    renderKernelScatter();
+    renderFootprintCharts();
+    renderHarnessSection();
+    renderGoSection();
+  </script>
+</body>
+</html>
