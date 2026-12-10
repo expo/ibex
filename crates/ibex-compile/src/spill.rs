@@ -1675,4 +1675,80 @@ mod tests {
         // c starts at 219 -> inc()=220, inc()=221 -> 441
         assert_eq!(run_vm(&bytes_mp), "441");
     }
+
+    #[test]
+    fn immutable_upvalue_hoist_only_runs_for_unconditional_loops_or_entry_reads() {
+        let mut src = String::from("function outer() {\n");
+        for i in 0..220 {
+            src.push_str(&format!("  const c{i} = {i};\n"));
+        }
+        src.push_str("  var k = 7;\n");
+        // 1. Read inside a top-level loop (including direct-parent `while (k)`) -> hoisted.
+        src.push_str(
+            "  function loopHoist(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) { if (i >= 0) s += k; }\n    return s;\n  }\n",
+        );
+        src.push_str(
+            "  function whileCondHoist(n) {\n    let s = 0;\n    while (k) { s += 1; if (s >= n) break; }\n    return s;\n  }\n",
+        );
+        // 2. Read unconditionally >= 2 times in straight-line entry prefix -> hoisted.
+        src.push_str("  function entryHoist(x) { const a = k + x; return a + k; }\n");
+        // 3. Read multiple times only in `if`/`switch` branches (or loop inside switch) -> NOT hoisted.
+        src.push_str(
+            "  function branchNoHoist(tag) {\n    switch (tag) {\n      case 1: return k + 1;\n      case 2: return k + 2;\n      case 3: { let s = 0; for (let i = 0; i < 3; i++) s += k; return s; }\n      default: return 0;\n    }\n  }\n",
+        );
+        // 4. Read >= 2 times only after an early-return guard -> NOT hoisted.
+        src.push_str(
+            "  function earlyReturnNoHoist(x) {\n    if (!x) return 0;\n    return k + k + x;\n  }\n",
+        );
+        // 5. Direct-parent short-circuit / ternary / logical-assignment RHS -> NOT hoisted.
+        src.push_str(
+            "  function shortCircuitNoHoist(a, b) {\n    let x = a && k;\n    let y = b ? k : 0;\n    let z = a;\n    z ||= k;\n    return (x || 0) + y + z;\n  }\n",
+        );
+        src.push_str(
+            "  return loopHoist(3) + whileCondHoist(2) + entryHoist(1) + branchNoHoist(0) + branchNoHoist(3) + earlyReturnNoHoist(0) + earlyReturnNoHoist(2) + shortCircuitNoHoist(0, false) + shortCircuitNoHoist(1, true) + c0 + c219;\n}\nfunction benchMain() { return outer(); }\n",
+        );
+
+        let bytes = compile_and_verify(&src);
+        let load_cells = |name: &str| {
+            fn_opcodes(&bytes, name)
+                .into_iter()
+                .filter(|&o| o == Opcode::LoadCell)
+                .count()
+        };
+        let first_after_upvals = |name: &str| {
+            fn_opcodes(&bytes, name)
+                .into_iter()
+                .find(|&op| op != Opcode::GetUpval && op != Opcode::GetUpvals)
+        };
+
+        assert_eq!(first_after_upvals("loopHoist"), Some(Opcode::LoadCell));
+        assert_eq!(load_cells("loopHoist"), 1);
+        assert_eq!(first_after_upvals("whileCondHoist"), Some(Opcode::LoadCell));
+        assert_eq!(load_cells("whileCondHoist"), 1);
+        assert_eq!(first_after_upvals("entryHoist"), Some(Opcode::LoadCell));
+        assert_eq!(load_cells("entryHoist"), 1);
+        assert_eq!(
+            load_cells("branchNoHoist"),
+            3,
+            "switch branches and branch-nested loops must not hoist LoadCell into prologue"
+        );
+        assert_eq!(
+            load_cells("earlyReturnNoHoist"),
+            1, // peephole::optimize_cells folds the second `k` in `k + k`, so 1 in-body load, not prologue
+        );
+        assert_ne!(
+            first_after_upvals("earlyReturnNoHoist"),
+            Some(Opcode::LoadCell),
+            "reads after an early return must not hoist LoadCell into prologue"
+        );
+        assert_eq!(
+            load_cells("shortCircuitNoHoist"),
+            3,
+            "short-circuit, ternary, and logical-assignment RHS reads must not hoist"
+        );
+        // loopHoist(3)=21, whileCondHoist(2)=2, entryHoist(1)=15, branchNoHoist(0)=0,
+        // branchNoHoist(3)=21, earlyReturnNoHoist(0)=0, earlyReturnNoHoist(2)=16,
+        // shortCircuitNoHoist(0,false)=7, shortCircuitNoHoist(1,true)=15, c0=0, c219=219 -> 316
+        assert_eq!(run_vm(&bytes), "316");
+    }
 }
