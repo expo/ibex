@@ -275,6 +275,9 @@ impl<'a> Analysis<'a> {
         let root_scope = self.scoping.root_scope_id();
         let mut root_const_globals = Vec::new();
         for symbol in self.scoping.symbol_ids() {
+            if self.is_elided_const(symbol) {
+                continue;
+            }
             if let Some(&owner) = self.owners.get(&symbol) {
                 owned_by[owner as usize].push(symbol);
             } else if self.scoping.symbol_scope_id(symbol) == root_scope

@@ -8,7 +8,6 @@ use oxc_span::{GetSpan, Span};
 use crate::{
     Result,
     lower::Lower,
-    opt,
     pool::{FxHashMap, FxHashSet},
 };
 
@@ -544,7 +543,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let mut const_nums: FxHashMap<SymbolId, f64> = FxHashMap::default();
         for (i, &psym) in leaf.params.iter().enumerate() {
             if let Some(arg) = call.arguments.get(i).and_then(Argument::as_expression) {
-                if let Some(n) = opt::numeric_constant(arg, self.boundary.is_some()) {
+                if let Some(n) = self.numeric_constant(arg) {
                     const_nums.insert(psym, n);
                     let r = self.alloc()?;
                     self.number(r, n)?;

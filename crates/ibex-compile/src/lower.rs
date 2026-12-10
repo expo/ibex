@@ -787,6 +787,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(());
         }
         if let Some(symbol) = symbol
+            && let Some(prim) = self.active_const_prim(symbol, name).cloned()
+        {
+            self.emit_const_prim(dst, &prim)?;
+            return Ok(());
+        }
+        if let Some(symbol) = symbol
             && let Some(target) = self.analysis.module_imports.get(&symbol).cloned()
         {
             let mark = self.mark();
@@ -1176,8 +1182,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub fn literal(&mut self, expression: &Expression<'_>) -> Option<LiteralConst> {
         use LiteralConst::*;
-        if let Some(n) = crate::opt::numeric_constant(expression, self.boundary.is_some()) {
+        if let Some(n) = self.numeric_constant(expression) {
             return Some(F64(n));
+        }
+        if let Some(lit) = self.const_literal_const(expression) {
+            return Some(lit);
         }
         match expression {
             Expression::BooleanLiteral(b) => Some(Bool(b.value)),
