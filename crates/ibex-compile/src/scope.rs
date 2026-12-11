@@ -41,6 +41,7 @@ pub(crate) struct AsyncHelpers {
     pub run: u16,
     pub executor: u16,
     pub step: u16,
+    #[allow(dead_code)]
     pub fulfilled: u16,
     pub rejected: u16,
 }
@@ -50,6 +51,7 @@ pub(crate) struct AsyncGenHelpers {
     pub next: u16,
     pub ret: u16,
     pub throw: u16,
+    #[allow(dead_code)]
     pub run: u16,
     pub executor: u16,
     pub step: u16,

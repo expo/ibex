@@ -226,6 +226,7 @@
 #define BID_NUMBER_IS_INTEGER       83u
 #define BID_NUMBER_TO_FIXED         84u
 #define BID_NUMBER_TO_STRING        85u
+#define BID_BOOLEAN_CTOR            86u
 #define BID_MATH_ABS                90u
 #define BID_MATH_FLOOR              91u
 #define BID_MATH_CEIL               92u
@@ -261,6 +262,7 @@
 #define BID_MAP_SET                 212u
 #define BID_MAP_HAS                 213u
 #define BID_MAP_DELETE              214u
+#define BID_MAP_CLEAR               215u
 #define BID_MAP_KEYS                217u
 #define BID_MAP_VALUES              218u
 #define BID_MAP_ENTRIES             219u
@@ -268,6 +270,7 @@
 #define BID_SET_ADD                 221u
 #define BID_SET_HAS                 222u
 #define BID_SET_DELETE              223u
+#define BID_SET_CLEAR               224u
 #define BID_SET_VALUES              226u
 #define BID_WEAKMAP_CTOR            230u
 #define BID_WEAKMAP_GET             231u
@@ -276,6 +279,7 @@
 #define BID_REFLECT_GET             250u
 #define BID_REFLECT_APPLY           254u
 #define BID_OBJECT_IS               260u
+#define BID_ARRAY_UNSHIFT           272u
 #define BID_ARRAY_AT                279u
 #define BID_ARRAY_VALUES            283u
 #define BID_STRING_LAST_INDEX_OF    290u
@@ -320,5 +324,8 @@
 #define BID_CREATE_DATA_PROPERTY    571u
 #define BID_AWAIT_PROMISE_THEN      572u
 #define BID_COPY_DATA_PROPERTIES    574u
+#define BID_ITER_REST               575u
+#define BID_PROMISE_RESOLVE_DIRECT  577u
+#define BID_PROMISE_REJECT_DIRECT   578u
 
 #endif /* IBEX_DISPATCH_CELL_LAYOUT_H */

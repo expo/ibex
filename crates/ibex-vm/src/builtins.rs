@@ -673,7 +673,9 @@ pub fn call_builtin(
         | BuiltinId::PromiseFinally
         | BuiltinId::QueueMicrotask
         | BuiltinId::AwaitPromiseThen
-        | BuiltinId::AsyncFromSyncFulfill => {
+        | BuiltinId::AsyncFromSyncFulfill
+        | BuiltinId::PromiseResolveDirect
+        | BuiltinId::PromiseRejectDirect => {
             let Some(h) = vm.subsystems.promise else {
                 return Err(vm.make_type_error("Promise subsystem not linked"));
             };

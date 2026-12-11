@@ -1091,6 +1091,46 @@ fn call_promise_subsys(
         BuiltinId::AsyncFromSyncFulfill => {
             crate::promise_es2024::builtin_async_from_sync_fulfill(vm, args, bound_cap)
         }
+        BuiltinId::PromiseResolveDirect => {
+            let promise = HeapPtr32::new(bound_cap);
+            if promise.is_null() {
+                return Ok(Value::UNDEFINED);
+            }
+            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
+            if p_hdr.kind() != Some(ibex_heap::CellKind::Promise)
+                || (p_hdr.meta & 0x2000) != 0
+                || p_hdr.aux() != crate::promise::PROMISE_PENDING
+            {
+                return Ok(Value::UNDEFINED);
+            }
+            unsafe {
+                (*(vm.heap.ptr_to_raw(promise) as *mut CellHeader)).meta |= 0x2000;
+            }
+            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
+            crate::promise::resolve_promise(vm, promise, val)
+                .map(|()| Value::UNDEFINED)
+                .map_err(|_| vm.make_range_error("Out of memory"))
+        }
+        BuiltinId::PromiseRejectDirect => {
+            let promise = HeapPtr32::new(bound_cap);
+            if promise.is_null() {
+                return Ok(Value::UNDEFINED);
+            }
+            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
+            if p_hdr.kind() != Some(ibex_heap::CellKind::Promise)
+                || (p_hdr.meta & 0x2000) != 0
+                || p_hdr.aux() != crate::promise::PROMISE_PENDING
+            {
+                return Ok(Value::UNDEFINED);
+            }
+            unsafe {
+                (*(vm.heap.ptr_to_raw(promise) as *mut CellHeader)).meta |= 0x2000;
+            }
+            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
+            crate::promise::settle_promise(vm, promise, crate::promise::PROMISE_REJECTED, reason)
+                .map(|()| Value::UNDEFINED)
+                .map_err(|_| vm.make_range_error("Out of memory"))
+        }
         _ => Err(vm.make_type_error("unsupported Promise builtin")),
     }
 }

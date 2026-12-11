@@ -775,6 +775,13 @@ uint64_t ibex_aot_call_native_or_hof(
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
+            if (__builtin_expect(nbid == BID_PROMISE_RESOLVE_DIRECT && vm->fuel_remaining_u64 == UINT64_MAX, 0)) {
+                uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);
+                uint64_t pres = ETAG_UNDEFINED;
+                if (__builtin_expect(p_off != 0u && ibex_try_bound_promise_resolve_fast(vm, cage, p_off, args, argc, &pres) == 2, 1)) {
+                    return pres;
+                }
+            }
             if (__builtin_expect(vm->fuel_remaining_u64 == UINT64_MAX && (
                 ((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (this_val & PTAG_MASK) == PTAG_OBJECT)
                 || (nbid == BID_REFLECT_APPLY && argc == 3u
@@ -1001,11 +1008,25 @@ int ibex_try_iter_open_fast(
         uint32_t proto, props;
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
-        if (props == 0u && proto == vm->map_proto && vm->iter_protos[1] != 0u) {
-            ikind = 6u;
-            iproto = vm->iter_protos[1];
-            memcpy(&ep, obj + 20, 4);
-            ep &= 0x0fffffffu;
+        if (props == 0u && vm->iter_protos[1] != 0u) {
+            int proto_ok = (proto == vm->map_proto);
+            if (!proto_ok && proto != 0u) {
+                /* 1-level Map subclass (e.g. `class AccumulatorMap extends Map`): check `proto->proto == map_proto`
+                 * and that `proto` has no own `[Symbol.iterator]` cached in `by_val_get` as PIC_ABSENT! */
+                const uint8_t *po = cage + proto;
+                uint64_t phdr; memcpy(&phdr, po, 8);
+                uint32_t pproto; memcpy(&pproto, po + 12, 4);
+                if (((uint32_t)phdr & 0xffu) == CELL_OBJECT && pproto == vm->map_proto) {
+                    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
+                    if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) proto_ok = 1;
+                }
+            }
+            if (proto_ok) {
+                ikind = 6u;
+                iproto = vm->iter_protos[1];
+                memcpy(&ep, obj + 20, 4);
+                ep &= 0x0fffffffu;
+            }
         }
     } else if (kind == CELL_SET) {
         uint32_t proto, props;
@@ -1189,246 +1210,3 @@ int ibex_try_create_data_prop_fast(
     return 0;
 }
 
-/*
- * Pure-C `new Promise(executor)` trampoline for JS closure executors in the active module.
- * Eliminates the `ibex_slow_construct` -> `builtin_promise_ctor` -> `enter_closure_inner` Rust
- * re-entry on every `async` function call and `new Promise(fn)` while preserving exact ES2024
- * synchronous throw -> `reject(exc)` semantics and GC-rooted frames.
- * Returns: 0 = bail before running executor, 1 = completed (*out_res = promise), 2 = OOM/budget.
- */
-int ibex_try_construct_promise_fast(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    const uint8_t *ret_ip,
-    uint64_t exec_v,
-    uint32_t *io_budget,
-    uint64_t *out_res
-) {
-    if (__builtin_expect(vm->gc_stress != 0u
-        || vm->fuel_remaining_u64 != UINT64_MAX
-        || (exec_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
-    const uint8_t *cl = cage + (uint32_t)exec_v;
-    uint64_t cw0; memcpy(&cw0, cl, 8);
-    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;
-    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4);
-    uint32_t efid = (uint32_t)(cw0 >> 32);
-    if (__builtin_expect(cl_mod != vm->cur_module_id || efid >= vm->num_funcs, 0)) return 0;
-    FuncExecMeta *efm = &vm->funcs[efid];
-    if (__builtin_expect(efm->code == NULL
-        || (efm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
-        || (efm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
-
-    uint32_t enregs = (efm->num_regs > 2u) ? (uint32_t)efm->num_regs : 2u;
-    if (__builtin_expect(fp + 2 >= vm->frames_end
-        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)enregs, 0)) return 0;
-
-    /* Root executor on a synthetic holder frame across allocation (which may trigger GC). */
-    uint64_t *hregs = fp->regs + fp->num_regs;
-    hregs[0] = exec_v;
-    hregs[1] = ETAG_UNDEFINED;
-    hregs[2] = ETAG_UNDEFINED;
-    hregs[3] = ETAG_UNDEFINED;
-
-    CallFrame *hfp = fp + 1;
-    hfp->saved_ip = ret_ip;
-    hfp->saved_regs = fp->regs;
-    hfp->saved_ics = NULL;
-    hfp->regs = hregs;
-    hfp->closure = fp->closure;
-    hfp->this_val = fp->this_val;
-    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
-    memcpy(&hfp->fn_id, &hfmeta, 8);
-    hfp->argc = 0u;
-    hfp->mod_id = fp->mod_id;
-
-    CallFrame *prev_entry_fp = vm->entry_fp;
-    const uint8_t *prev_cur_ip = vm->cur_ip;
-    uint32_t budget = *io_budget;
-
-    vm->fp = hfp;
-    vm->cur_ip = ret_ip;
-    vm->fuel_budget_left = budget;
-    uint64_t p_v = ETAG_UNDEFINED, r1_v = ETAG_UNDEFINED, r2_v = ETAG_UNDEFINED;
-    int32_t ok = ibex_slow_alloc_promise_pair(vm, &p_v, &r1_v, &r2_v);
-    cage = vm->cage_base;
-    budget = vm->fuel_budget_left;
-    if (__builtin_expect(!ok || vm->status != DISPATCH_OK, 0)) {
-        vm->fp = fp;
-        vm->cur_ip = prev_cur_ip;
-        *io_budget = budget;
-        return 2;
-    }
-    hregs[1] = p_v;
-    hregs[2] = r1_v;
-    hregs[3] = r2_v;
-
-    CallFrame *efp = hfp + 1;
-    uint64_t *eregs = hregs + 4;
-    eregs[0] = r1_v;
-    eregs[1] = r2_v;
-    if (enregs > 2u) fill_undef_regs(eregs, 2u, enregs);
-
-    efp->saved_ip = NULL;
-    efp->saved_regs = NULL;
-    efp->saved_ics = NULL;
-    efp->regs = eregs;
-    efp->closure = hregs[0];
-    efp->this_val = ETAG_UNDEFINED;
-    uint64_t efmeta = (uint64_t)efid | ((uint64_t)enregs << 32);
-    memcpy(&efp->fn_id, &efmeta, 8);
-    efp->argc = 2u;
-    efp->mod_id = cl_mod;
-
-    vm->fp = efp;
-    vm->entry_fp = efp;
-    vm->cur_ip = efm->code;
-    vm->status = DISPATCH_OK;
-    uint64_t exec_ret = ETAG_UNDEFINED;
-    int32_t st;
-    if (efm->aot_fn != NULL) {
-        vm->aot_depth++;
-        vm->fuel_budget_left = budget;
-        st = efm->aot_fn(vm, efp, &exec_ret);
-        vm->aot_depth--;
-        budget = vm->fuel_budget_left;
-    } else {
-        st = ibex_dispatch_enter(vm, efm->code, eregs, cage, efm->ics, budget);
-        budget = vm->fuel_budget_left;
-    }
-    if (__builtin_expect(st == DISPATCH_THROW, 0)) {
-        uint64_t exc = vm->exception;
-        vm->fp = hfp;
-        vm->entry_fp = prev_entry_fp;
-        vm->cur_ip = ret_ip;
-        vm->fuel_budget_left = budget;
-        ibex_slow_reject_promise_exc(vm, hregs[3], exc);
-        budget = vm->fuel_budget_left;
-        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {
-            vm->fp = fp;
-            vm->cur_ip = prev_cur_ip;
-            *io_budget = budget;
-            return 2;
-        }
-    } else if (__builtin_expect(st != DISPATCH_OK, 0)) {
-        vm->status = st;
-        vm->entry_fp = prev_entry_fp;
-        vm->fp = fp;
-        vm->cur_ip = prev_cur_ip;
-        *io_budget = budget;
-        return 2;
-    }
-    *out_res = hregs[1];
-    vm->entry_fp = prev_entry_fp;
-    vm->fp = fp;
-    vm->cur_ip = prev_cur_ip;
-    *io_budget = budget;
-    return 1;
-}
-
-/*
- * Pure-C fast microtask drain loop (`drain_microtasks_stepped` fast path when
- * `!allow_pause && roots.microtasks.is_empty() && fuel_remaining_u64 == UINT64_MAX && !profiler`).
- * Pops jobs directly from `vm->c_microtasks[0..len]` and executes same-module verified closures
- * or `child` Promise resolutions inside C without per-job Rust FFI / HandleScope / sync_state overhead!
- *
- * Returns: 0 = queue fully drained, 1 = needs Rust fallback (remaining jobs left in `c_microtasks`),
- * <0 = dispatch error `-status` (throw/OOM/budget).
- */
-int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64_t *base_regs) {
-    if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
-        || vm->gc_stress != 0u
-        || vm->funcs == NULL, 0)) {
-        return 1;
-    }
-    uint32_t budget = vm->fuel_budget_left;
-    if (budget == 0u) budget = 0x0fffffffu;
-    CallFrame *prev_entry_fp = vm->entry_fp;
-    CallFrame *prev_fp = vm->fp;
-    const uint8_t *prev_cur_ip = vm->cur_ip;
-
-    while (vm->c_microtasks_len > 0u) {
-        uint8_t *cage = vm->cage_base;
-        CMicrotaskJob job = vm->c_microtasks[0];
-        uint32_t rem = vm->c_microtasks_len - 1u;
-        if (rem > 0u) {
-            memmove(&vm->c_microtasks[0], &vm->c_microtasks[1], (size_t)rem * sizeof(CMicrotaskJob));
-        }
-        vm->c_microtasks[rem].callback = ETAG_UNDEFINED;
-        vm->c_microtasks[rem].arg = ETAG_UNDEFINED;
-        vm->c_microtasks[rem].child = 0u;
-        vm->c_microtasks[rem].pad = 0u;
-        vm->c_microtasks_len = rem;
-
-        /* Case A: callback == undefined && child != 0 -> direct Promise adoption! */
-        if (job.callback == ETAG_UNDEFINED && job.child != 0u) {
-            uint64_t dummy = ETAG_UNDEFINED;
-            uint64_t arg_buf[1] = { job.arg };
-            int rk = ibex_try_bound_promise_resolve_fast(vm, cage, job.child, arg_buf, 1u, &dummy);
-            if (__builtin_expect(rk == 2, 1)) continue;
-            if (rem > 0u) {
-                memmove(&vm->c_microtasks[1], &vm->c_microtasks[0], (size_t)rem * sizeof(CMicrotaskJob));
-            }
-            vm->c_microtasks[0] = job;
-            vm->c_microtasks_len = rem + 1u;
-            vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
-            vm->fuel_budget_left = budget;
-            return 1;
-        }
-
-        /* Case B: same-module verified ClosureCell with no child Promise (99% of async/await steps)! */
-        if (__builtin_expect((job.callback & PTAG_MASK) == PTAG_OBJECT && job.child == 0u, 1)) {
-            const uint8_t *cl = cage + (uint32_t)job.callback;
-            uint64_t cw0; memcpy(&cw0, cl, 8);
-            uint32_t cmod; memcpy(&cmod, cl + 20, 4);
-            uint32_t cfid = (uint32_t)(cw0 >> 32);
-            if (__builtin_expect((uint8_t)cw0 == CELL_CLOSURE
-                && cmod == vm->cur_module_id
-                && cfid < vm->num_funcs
-                && vm->funcs[cfid].code != NULL
-                && (vm->funcs[cfid].flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
-                FuncExecMeta *cfm = &vm->funcs[cfid];
-                uint16_t nregs = cfm->num_regs;
-                uint16_t fregs = (nregs > 1u) ? nregs : 1u;
-                base_regs[0] = job.arg;
-                if (fregs > 1u) fill_undef_regs(base_regs, 1u, fregs);
-                base_fp->saved_ip = NULL;
-                base_fp->saved_regs = NULL;
-                base_fp->saved_ics = NULL;
-                base_fp->regs = base_regs;
-                base_fp->closure = job.callback;
-                base_fp->this_val = ETAG_UNDEFINED;
-                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32);
-                memcpy(&base_fp->fn_id, &fmeta, 8);
-                base_fp->argc = 1u;
-                base_fp->mod_id = cmod;
-
-                vm->fp = base_fp;
-                vm->entry_fp = base_fp;
-                vm->cur_ip = cfm->code;
-                vm->status = DISPATCH_OK;
-                int32_t st = ibex_dispatch_enter(vm, cfm->code, base_regs, cage, cfm->ics, budget);
-                budget = vm->fuel_budget_left;
-                if (__builtin_expect(st == DISPATCH_OK, 1)) continue;
-                vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
-                vm->status = st;
-                return -st;
-            }
-        }
-
-        if (rem > 0u) {
-            memmove(&vm->c_microtasks[1], &vm->c_microtasks[0], (size_t)rem * sizeof(CMicrotaskJob));
-        }
-        vm->c_microtasks[0] = job;
-        vm->c_microtasks_len = rem + 1u;
-        vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
-        vm->fuel_budget_left = budget;
-        return 1;
-    }
-
-    vm->fp = prev_fp;
-    vm->entry_fp = prev_entry_fp;
-    vm->cur_ip = prev_cur_ip;
-    vm->fuel_budget_left = budget;
-    return 0;
-}

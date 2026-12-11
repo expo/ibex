@@ -1121,6 +1121,11 @@ int ibex_try_call_w16_fast(
         }
         return 0;
     }
+    if (bid == BID_BOOLEAN_CTOR) {
+        if (slow_argc == 0u) { *out_res = ETAG_FALSE; return 1; }
+        *out_res = inline_truthy(vm, cage, slow_args[0]) ? ETAG_TRUE : ETAG_FALSE;
+        return 1;
+    }
     if (bid == BID_NUMBER_CTOR) {
         if (slow_argc == 0u) { *out_res = f64_to_u64(0.0); return 1; }
         uint64_t a0 = slow_args[0];

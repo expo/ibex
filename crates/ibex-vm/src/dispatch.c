@@ -1376,6 +1376,13 @@ L_call_native_slow: {
                     regs[slow_dst] = fres;
                     NEXT_AT(slow_ret_ip);
                 }
+            } else if (__builtin_expect(nbid == BID_PROMISE_RESOLVE_DIRECT, 0)) {
+                uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);
+                uint64_t pres = ETAG_UNDEFINED;
+                if (__builtin_expect(p_off != 0u && ibex_try_bound_promise_resolve_fast(vm, cage, p_off, slow_args, slow_argc, &pres) == 2, 1)) {
+                    regs[slow_dst] = pres;
+                    NEXT_AT(slow_ret_ip);
+                }
             } else if (__builtin_expect(nbid == BID_BOUND_CALLBACK, 0)) {
                 CallFrame *bnxt = NULL; const uint8_t *bcode = NULL; uint64_t bres = ETAG_UNDEFINED;
                 int bk = ibex_try_bound_fn_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, nf, slow_args, slow_argc, &bnxt, &bcode, &bres);

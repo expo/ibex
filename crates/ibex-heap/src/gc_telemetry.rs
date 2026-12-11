@@ -5,7 +5,7 @@
 
 use crate::cell::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED,
-    FLAG_WEAK_ENTRIES,
+    FLAG_NF_BOUND_PTR, FLAG_WEAK_ENTRIES,
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
     StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
@@ -223,6 +223,11 @@ pub(crate) unsafe fn scan_cell_pointers_with<V: SlotVisitor>(
         CellKind::NativeFn => {
             let nf = unsafe { &mut *(p as *mut NativeFnCell) };
             v.visit_ptr(&mut nf.proto);
+            if (hdr.flags() & FLAG_NF_BOUND_PTR) != 0 {
+                let mut bp = HeapPtr32::new(nf.bound_cap);
+                v.visit_ptr(&mut bp);
+                nf.bound_cap = bp.raw();
+            }
             v.visit_ptr(&mut nf.props);
             v.visit_ptr(&mut nf.name_str);
         }
@@ -408,6 +413,9 @@ unsafe fn visit_cell_ptrs_readonly<F: Fn(u32)>(cage_base: *mut u8, cell: HeapPtr
         CellKind::NativeFn => {
             let nf = unsafe { &*(p as *const NativeFnCell) };
             chk_ptr(nf.proto);
+            if (hdr.flags() & FLAG_NF_BOUND_PTR) != 0 {
+                chk_ptr(HeapPtr32::new(nf.bound_cap));
+            }
             chk_ptr(nf.props);
             chk_ptr(nf.name_str);
         }

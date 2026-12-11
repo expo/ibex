@@ -72,6 +72,10 @@ pub const FLAG_CAP_DENIED: u32 = 1 << 15;
 /// preserved across shape/prototype mutations).
 /// @ref LLP 0007.023#21-flag_dataview-1--12-on-cellkindobject--c-arraybufferisview331-cellrs-dispatch_abih-dataviewrs-dispatch_fast_w16c — DataView header flag
 pub const FLAG_DATAVIEW: u32 = 1 << 12;
+/// On `CellKind::NativeFn`, bit 12 marks that `NativeFnCell.bound_cap` stores a GC-traced
+/// `HeapPtr32` (currently used by direct Promise resolve/reject functions pointing at their
+/// `PromiseCell`, avoiding `BoundCallback` side-table growth and major GC churn).
+pub const FLAG_NF_BOUND_PTR: u32 = 1 << 12;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

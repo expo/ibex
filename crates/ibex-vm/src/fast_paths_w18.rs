@@ -9,7 +9,7 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 
 use crate::abi::{PIC_OWN_SETTER, PIC_PROTO_SETTER, Pic4, PicEntry};
 use crate::builtins::BuiltinId;
-use crate::vm::{BoundCallback, Vm};
+use crate::vm::Vm;
 
 /// Record `PIC_OWN_SETTER` or `PIC_PROTO_SETTER` when an accessor's setter is a JS `ClosureCell`.
 ///
@@ -81,12 +81,11 @@ pub(crate) fn alloc_promise_with_resolvers(
         vm.heap.nursery_ptr = r2_off + nf_sz;
         let p_proto = vm.roots.intrinsics.promise_proto;
         let f_proto = vm.roots.intrinsics.function_proto;
-        let bid = BuiltinId::BoundCallback as u32;
+        let res_bid = BuiltinId::PromiseResolveDirect as u32;
+        let rej_bid = BuiltinId::PromiseRejectDirect as u32;
         let p_ptr = HeapPtr32::new(p_off);
         let r1_ptr = HeapPtr32::new(r1_off);
         let r2_ptr = HeapPtr32::new(r2_off);
-        let settled_id = vm.roots.promise_settled.len() as u32;
-        vm.roots.promise_settled.push(false);
         unsafe {
             let base = vm.state.cage_base;
             let pc = base.add(p_off as usize) as *mut PromiseCell;
@@ -97,33 +96,19 @@ pub(crate) fn alloc_promise_with_resolvers(
             (*pc).props = HeapPtr32::NULL;
 
             let n1 = base.add(r1_off as usize) as *mut NativeFnCell;
-            (*n1).header = CellHeader::new(CellKind::NativeFn, 0, 0, bid);
+            (*n1).header = CellHeader::new(CellKind::NativeFn, ibex_heap::FLAG_NF_BOUND_PTR, 0, res_bid);
             (*n1).proto = f_proto;
-            (*n1).bound_cap = u32::MAX;
+            (*n1).bound_cap = p_off;
             (*n1).props = HeapPtr32::NULL;
             (*n1).name_str = empty_str;
 
             let n2 = base.add(r2_off as usize) as *mut NativeFnCell;
-            (*n2).header = CellHeader::new(CellKind::NativeFn, 0, 0, bid);
+            (*n2).header = CellHeader::new(CellKind::NativeFn, ibex_heap::FLAG_NF_BOUND_PTR, 0, rej_bid);
             (*n2).proto = f_proto;
-            (*n2).bound_cap = u32::MAX;
+            (*n2).bound_cap = p_off;
             (*n2).props = HeapPtr32::NULL;
             (*n2).name_str = empty_str;
         }
-        vm.attach_bound_callback(
-            r1_ptr,
-            BoundCallback::PromiseResolve {
-                promise: p_ptr,
-                settled_id,
-            },
-        );
-        vm.attach_bound_callback(
-            r2_ptr,
-            BoundCallback::PromiseReject {
-                promise: p_ptr,
-                settled_id,
-            },
-        );
         return Ok((p_ptr, Value::from_object(r1_ptr), Value::from_object(r2_ptr)));
     }
     let mut scope = vm.root_scope();

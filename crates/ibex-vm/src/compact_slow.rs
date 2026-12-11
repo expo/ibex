@@ -246,12 +246,59 @@ pub unsafe extern "C" fn ibex_slow_require_object(state: *mut VmState) {
 pub unsafe extern "C" fn ibex_slow_iter_open(state: *mut VmState, src_raw: u64) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    let res = iter_open(vm, Value(src_raw));
+    let mut scope = vm.root_scope();
+    let h_src = scope.root(Value(src_raw));
+    let res = iter_open(scope.vm(), Value(src_raw));
+    let sv = scope.get(h_src);
+    drop(scope);
     let out = settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
         vm.sync_epoch_and_caches();
         if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
             crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+        // Cache absence of own `[Symbol.iterator]` on 1-level `Map` subclass prototypes
+        // (e.g. GraphQL `AccumulatorMap`) under sentinel `0xFFFF_FFFC` so C `OP_ITER_OPEN`
+        // skips Rust FFI on subsequent `for (const [k, v] of accMap)` loops.
+        if vm.state.iter_proto_clean_epoch == vm.state.proto_epoch
+            && sv.is_object()
+            && let Some(sp) = sv.as_ptr()
+        {
+            let (is_map, proto, props) = unsafe {
+                let hdr = *(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CellHeader);
+                if hdr.kind() == Some(ibex_heap::CellKind::Map) {
+                    let cc = &*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CollectionCell);
+                    (true, cc.proto, cc.props)
+                } else {
+                    (false, ibex_value::HeapPtr32::NULL, ibex_value::HeapPtr32::NULL)
+                }
+            };
+            if is_map
+                && props.is_null()
+                && !proto.is_null()
+                && proto != vm.roots.intrinsics.map_proto
+            {
+                let (p_ok, p_sh) = unsafe {
+                    let po = &*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell);
+                    (
+                        po.header.kind() == Some(ibex_heap::CellKind::Object)
+                            && po.proto == vm.roots.intrinsics.map_proto,
+                        po.header.extra,
+                    )
+                };
+                if p_ok && p_sh != 0 && !vm.shapes.is_dict(p_sh) {
+                    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+                    if vm.shapes.lookup(p_sh, a_iter).is_none() {
+                        crate::pic_cache::record_by_val_get_raw(
+                            vm,
+                            p_sh,
+                            0xFFFF_FFFC,
+                            crate::abi::PIC_ABSENT << 24,
+                            0,
+                        );
+                    }
+                }
+            }
         }
     }
     out

@@ -650,6 +650,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_NUMBER_IS_INTEGER", BuiltinId::NumberIsInteger as u32),
         ("BID_NUMBER_TO_FIXED", BuiltinId::NumberToFixed as u32),
         ("BID_NUMBER_TO_STRING", BuiltinId::NumberToString as u32),
+        ("BID_BOOLEAN_CTOR", BuiltinId::BooleanCtor as u32),
         ("BID_MATH_ABS", BuiltinId::MathAbs as u32),
         ("BID_MATH_FLOOR", BuiltinId::MathFloor as u32),
         ("BID_MATH_CEIL", BuiltinId::MathCeil as u32),
@@ -684,6 +685,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_MAP_SET", BuiltinId::MapSet as u32),
         ("BID_MAP_HAS", BuiltinId::MapHas as u32),
         ("BID_MAP_DELETE", BuiltinId::MapDelete as u32),
+        ("BID_MAP_CLEAR", BuiltinId::MapClear as u32),
         ("BID_MAP_KEYS", BuiltinId::MapKeys as u32),
         ("BID_MAP_VALUES", BuiltinId::MapValues as u32),
         ("BID_MAP_ENTRIES", BuiltinId::MapEntries as u32),
@@ -691,6 +693,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_SET_ADD", BuiltinId::SetAdd as u32),
         ("BID_SET_HAS", BuiltinId::SetHas as u32),
         ("BID_SET_DELETE", BuiltinId::SetDelete as u32),
+        ("BID_SET_CLEAR", BuiltinId::SetClear as u32),
         ("BID_SET_VALUES", BuiltinId::SetValues as u32),
         ("BID_WEAKMAP_CTOR", BuiltinId::WeakMapCtor as u32),
         ("BID_WEAKMAP_GET", BuiltinId::WeakMapGet as u32),
@@ -699,6 +702,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_REFLECT_GET", BuiltinId::ReflectGet as u32),
         ("BID_REFLECT_APPLY", BuiltinId::ReflectApply as u32),
         ("BID_OBJECT_IS", BuiltinId::ObjectIs as u32),
+        ("BID_ARRAY_UNSHIFT", BuiltinId::ArrayUnshift as u32),
         ("BID_ARRAY_AT", BuiltinId::ArrayAt as u32),
         ("BID_ARRAY_VALUES", BuiltinId::ArrayValues as u32),
         ("BID_STRING_LAST_INDEX_OF", BuiltinId::StringLastIndexOf as u32),
@@ -743,6 +747,9 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_CREATE_DATA_PROPERTY", BuiltinId::CreateDataProperty as u32),
         ("BID_AWAIT_PROMISE_THEN", BuiltinId::AwaitPromiseThen as u32),
         ("BID_COPY_DATA_PROPERTIES", BuiltinId::CopyDataProperties as u32),
+        ("BID_ITER_REST", BuiltinId::IterRest as u32),
+        ("BID_PROMISE_RESOLVE_DIRECT", BuiltinId::PromiseResolveDirect as u32),
+        ("BID_PROMISE_REJECT_DIRECT", BuiltinId::PromiseRejectDirect as u32),
     ];
 
     let mut c_src = String::from("#include \"dispatch_cell_layout.h\"\n");

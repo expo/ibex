@@ -298,7 +298,7 @@ pub fn builtin_promise_resolve_es2024(
     let x = args.first().copied().unwrap_or(Value::UNDEFINED);
     let default_ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
     if ctor == default_ctor {
-        if !x.is_object() || is_non_thenable_plain_object(vm, x) {
+        if !x.is_object() || is_non_thenable_plain_object_and_cache(vm, x) {
             let p = alloc_fulfilled_promise_fast(vm, x)?;
             return Ok(Value::from_object(p));
         }

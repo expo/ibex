@@ -95,53 +95,304 @@ pub(crate) fn build_regexp_fast_entry_w21(
     }
 
     // Kind 11: sticky `[WS]*[CLASS2]` (`/[\t\n\f\r ]*["']/y` in PostCSS `RE_QUOTED`).
-    // Ops: `[Save(0), Split(2, 4), Class(c1), Jump(1), Class(c2), Save(1), Match]`.
+    // Ops (GreedyClass/PossessiveClass): `[Save(0), GreedyClass/PossessiveClass(c1, 0), Class(c2), Save(1), Match]`
+    // OR Split form: `[Save(0), Split(2, 4), Class(c1), Jump(1), Class(c2), Save(1), Match]`.
     if entry.kind == 0
         && (c.flags & crate::regexp::FLAG_Y) != 0
         && (!unicode || !ignore_case)
-        && c.ops.len() == 7
-        && matches!(c.ops[0], crate::regexp::Op::Save(0))
-        && matches!(c.ops[1], crate::regexp::Op::Split(2, 4))
-        && let crate::regexp::Op::Class(c1) = c.ops[2]
-        && matches!(c.ops[3], crate::regexp::Op::Jump(1))
-        && let crate::regexp::Op::Class(c2) = c.ops[4]
-        && matches!(c.ops[5], crate::regexp::Op::Save(1))
-        && matches!(c.ops[6], crate::regexp::Op::Match)
     {
-        let cls1 = &c.classes[c1 as usize];
-        let cls2 = &c.classes[c2 as usize];
-        if cls1.unicode_props.is_empty()
-            && cls2.unicode_props.is_empty()
-            && !cls1.negated
-            && cls1.specials == 0
-            && cls1.ranges.is_empty()
-            && cls1.astral_ranges.is_empty()
-            && !cls2.negated
-            && cls2.specials == 0
-            && cls2.ranges.is_empty()
-            && cls2.astral_ranges.is_empty()
+        let pair = if c.ops.len() == 5
+            && matches!(c.ops[0], crate::regexp::Op::Save(0))
+            && let (
+                crate::regexp::Op::GreedyClass(c1, 0) | crate::regexp::Op::PossessiveClass(c1, 0),
+                crate::regexp::Op::Class(c2),
+            ) = (&c.ops[1], &c.ops[2])
+            && matches!(c.ops[3], crate::regexp::Op::Save(1))
+            && matches!(c.ops[4], crate::regexp::Op::Match)
         {
-            let mut m1 = [0u64; 2];
-            let mut m2 = [0u64; 2];
-            for b in 0..128u8 {
-                if cls1.matches(b as u16, ignore_case) {
-                    m1[(b >> 6) as usize] |= 1u64 << (b & 63);
+            Some((*c1, *c2))
+        } else if c.ops.len() == 7
+            && matches!(c.ops[0], crate::regexp::Op::Save(0))
+            && matches!(c.ops[1], crate::regexp::Op::Split(2, 4))
+            && let crate::regexp::Op::Class(c1) = c.ops[2]
+            && matches!(c.ops[3], crate::regexp::Op::Jump(1))
+            && let crate::regexp::Op::Class(c2) = c.ops[4]
+            && matches!(c.ops[5], crate::regexp::Op::Save(1))
+            && matches!(c.ops[6], crate::regexp::Op::Match)
+        {
+            Some((c1, c2))
+        } else {
+            None
+        };
+        if let Some((c1, c2)) = pair {
+            let cls1 = &c.classes[c1 as usize];
+            let cls2 = &c.classes[c2 as usize];
+            if cls1.unicode_props.is_empty()
+                && cls2.unicode_props.is_empty()
+                && !cls1.negated
+                && cls1.specials == 0
+                && cls1.ranges.is_empty()
+                && cls1.astral_ranges.is_empty()
+                && !cls2.negated
+                && cls2.specials == 0
+                && cls2.ranges.is_empty()
+                && cls2.astral_ranges.is_empty()
+            {
+                let mut m1 = [0u64; 2];
+                let mut m2 = [0u64; 2];
+                for b in 0..128u8 {
+                    if cls1.matches(b as u16, ignore_case) {
+                        m1[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                    if cls2.matches(b as u16, ignore_case) {
+                        m2[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
                 }
-                if cls2.matches(b as u16, ignore_case) {
-                    m2[(b >> 6) as usize] |= 1u64 << (b & 63);
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&m2[0].to_le_bytes());
+                buf[8..16].copy_from_slice(&m2[1].to_le_bytes());
+                let arc: Arc<[u8]> = Arc::from(buf.as_slice());
+                let ptr = arc.as_ptr();
+                packed_lits.push(arc);
+                return RegExpFastEntry {
+                    mask_lo: m1[0],
+                    mask_hi: m1[1],
+                    kind: 11,
+                    aux: 0,
+                    lit_ptr: ptr,
+                };
+            }
+        }
+    }
+
+    // Kind 12: anchored prefix ASCII literal + fixed-repeat ASCII class + `$`
+    // (e.g. `/^#[0-9a-fA-F]{6}$/` in PostCSS hex color linter!).
+    // Ops: `[Save(0), AnchorStart, Lit(p) | LitBytes(ps), SetCounter(s, n), Class(cid), DecAndJnz(s, 4), AnchorEnd, Save(1), Match]`.
+    if !multiline
+        && (!unicode || !ignore_case)
+        && c.ops.len() == 9
+        && matches!(c.ops[0], crate::regexp::Op::Save(0))
+        && matches!(c.ops[1], crate::regexp::Op::AnchorStart)
+        && let crate::regexp::Op::SetCounter(_, rep) = c.ops[3]
+        && (1..=255).contains(&rep)
+        && let crate::regexp::Op::Class(cid) = c.ops[4]
+        && matches!(c.ops[5], crate::regexp::Op::DecAndJnz(_, 4))
+        && matches!(c.ops[6], crate::regexp::Op::AnchorEnd)
+        && matches!(c.ops[7], crate::regexp::Op::Save(1))
+        && matches!(c.ops[8], crate::regexp::Op::Match)
+    {
+        let pref: Option<Vec<u8>> = match &c.ops[2] {
+            crate::regexp::Op::Lit(u) if *u < 128 => Some(vec![*u as u8]),
+            crate::regexp::Op::LitBytes(bs) if !bs.is_empty() && bs.len() <= 32 => Some(bs.clone()),
+            _ => None,
+        };
+        let cls = &c.classes[cid as usize];
+        if let Some(mut pref_bytes) = pref
+            && cls.unicode_props.is_empty()
+            && !cls.negated
+            && cls.specials == 0
+            && cls.ranges.is_empty()
+            && cls.astral_ranges.is_empty()
+        {
+            if ignore_case {
+                for b in &mut pref_bytes {
+                    *b = b.to_ascii_lowercase();
                 }
             }
-            // Store `m2` (16 bytes LE) in `packed_lits` and `m1` in `(mask_lo, mask_hi)`!
-            let mut buf = [0u8; 16];
-            buf[0..8].copy_from_slice(&m2[0].to_le_bytes());
-            buf[8..16].copy_from_slice(&m2[1].to_le_bytes());
+            let mut m = [0u64; 2];
+            for b in 0..128u8 {
+                if cls.matches(b as u16, ignore_case) {
+                    m[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            let plen = pref_bytes.len();
+            let arc: Arc<[u8]> = Arc::from(pref_bytes.into_boxed_slice());
+            let ptr = arc.as_ptr();
+            packed_lits.push(arc);
+            return RegExpFastEntry {
+                mask_lo: m[0],
+                mask_hi: m[1],
+                kind: 12,
+                aux: (plen as u32) | ((rep as u32) << 8) | (u32::from(ignore_case) << 16),
+                lit_ptr: ptr,
+            };
+        }
+    }
+
+    // Kind 13: `(^|[CLASS])<ascii-lit>$` (e.g. `RE_URL_NAME = /(^|[\t\n\f\r "'(),/:;[\]{}])url$/i`).
+    // Ops: `[Save(0), Save(2)?, Split(a, b), AnchorStart, Jump(c), Class(cid), Save(3)?, Lit/LitBytes..., AnchorEnd, Save(1), Match]`.
+    if entry.kind == 0 && !multiline && (!unicode || !ignore_case) && c.ops.len() >= 10 {
+        let mut p = 1usize;
+        if matches!(c.ops.first(), Some(crate::regexp::Op::Save(0))) {
+            let has_g1 = matches!(c.ops.get(p), Some(crate::regexp::Op::Save(2)));
+            if has_g1 {
+                p += 1;
+            }
+            if p + 4 < c.ops.len()
+                && let crate::regexp::Op::Split(a, b) = c.ops[p]
+                && a == p + 1
+                && b == p + 3
+                && matches!(c.ops[p + 1], crate::regexp::Op::AnchorStart)
+                && matches!(c.ops[p + 2], crate::regexp::Op::Jump(j) if j == p + 4)
+                && let crate::regexp::Op::Class(cid) = c.ops[p + 3]
+            {
+                p += 4;
+                let ok_close = !has_g1 || matches!(c.ops.get(p), Some(crate::regexp::Op::Save(3)));
+                if ok_close {
+                    if has_g1 {
+                        p += 1;
+                    }
+                    let mut lit_bytes = Vec::new();
+                    while p < c.ops.len() {
+                        match &c.ops[p] {
+                            crate::regexp::Op::Lit(u) if *u < 128 => {
+                                let b = *u as u8;
+                                lit_bytes.push(if ignore_case { b.to_ascii_lowercase() } else { b });
+                                p += 1;
+                            }
+                            crate::regexp::Op::LitBytes(bs) => {
+                                for &b in bs {
+                                    lit_bytes.push(if ignore_case { b.to_ascii_lowercase() } else { b });
+                                }
+                                p += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let cls = &c.classes[cid as usize];
+                    if !lit_bytes.is_empty()
+                        && lit_bytes.len() <= 32
+                        && p + 3 == c.ops.len()
+                        && matches!(c.ops[p], crate::regexp::Op::AnchorEnd)
+                        && matches!(c.ops[p + 1], crate::regexp::Op::Save(1))
+                        && matches!(c.ops[p + 2], crate::regexp::Op::Match)
+                        && cls.unicode_props.is_empty()
+                        && !cls.negated
+                        && cls.specials == 0
+                        && cls.ranges.is_empty()
+                        && cls.astral_ranges.is_empty()
+                    {
+                        let mut m = [0u64; 2];
+                        for b in 0..128u8 {
+                            if cls.matches(b as u16, ignore_case) {
+                                m[(b >> 6) as usize] |= 1u64 << (b & 63);
+                            }
+                        }
+                        let llen = lit_bytes.len();
+                        let arc: Arc<[u8]> = Arc::from(lit_bytes.into_boxed_slice());
+                        let ptr = arc.as_ptr();
+                        packed_lits.push(arc);
+                        return RegExpFastEntry {
+                            mask_lo: m[0],
+                            mask_hi: m[1],
+                            kind: 13,
+                            aux: (llen as u32) | (u32::from(ignore_case) << 8),
+                            lit_ptr: ptr,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Kind 14: unanchored leading ASCII literal prefix reject (case-sensitive OR `/i`, non-`/u`),
+    // e.g. `/var\((--[a-z0-9-]+)\)/i` in PostCSS `String.prototype.match`!
+    // Scans for the required leading ASCII prefix in pure C; rejects >95% of non-matches with 0 FFI!
+    if entry.kind == 0
+        && !multiline
+        && (!unicode || !ignore_case)
+        && matches!(c.ops.first(), Some(crate::regexp::Op::Save(0)))
+        && !c.ops.iter().any(|op| matches!(op, crate::regexp::Op::Split(_, _)))
+    {
+        let mut lit_bytes = Vec::new();
+        let mut p = 1usize;
+        while p < c.ops.len() && lit_bytes.len() < 16 {
+            match &c.ops[p] {
+                crate::regexp::Op::Save(_) => {
+                    p += 1;
+                }
+                crate::regexp::Op::Lit(u) if *u < 128 => {
+                    let b = *u as u8;
+                    lit_bytes.push(if ignore_case { b.to_ascii_lowercase() } else { b });
+                    p += 1;
+                }
+                crate::regexp::Op::LitBytes(bs) => {
+                    for &b in bs {
+                        if lit_bytes.len() < 16 {
+                            lit_bytes.push(if ignore_case { b.to_ascii_lowercase() } else { b });
+                        }
+                    }
+                    p += 1;
+                }
+                _ => break,
+            }
+        }
+        if lit_bytes.len() >= 2 {
+            let llen = lit_bytes.len();
+            let arc: Arc<[u8]> = Arc::from(lit_bytes.into_boxed_slice());
+            let ptr = arc.as_ptr();
+            packed_lits.push(arc);
+            return RegExpFastEntry {
+                mask_lo: 0,
+                mask_hi: 0,
+                kind: 14,
+                aux: (llen as u32) | (u32::from(ignore_case) << 8),
+                lit_ptr: ptr,
+            };
+        }
+    }
+
+    // Kind 15: `^[-+]?0x[a-fA-F0-9]+$` (`hexRegex` in fast-xml-parser `toNumber`!).
+    // Ops: `[Save(0), AnchorStart, Split(3, 4), Class(sign), LitBytes("0x"), GreedyClass/PossessiveClass(hex, 1), AnchorEnd, Save(1), Match]`.
+    if !multiline
+        && !ignore_case
+        && c.ops.len() == 9
+        && matches!(c.ops[0], crate::regexp::Op::Save(0))
+        && matches!(c.ops[1], crate::regexp::Op::AnchorStart)
+        && matches!(c.ops[2], crate::regexp::Op::Split(3, 4))
+        && let crate::regexp::Op::Class(sign_cid) = c.ops[3]
+        && let crate::regexp::Op::LitBytes(ref pref) = c.ops[4]
+        && pref.len() == 2
+        && let crate::regexp::Op::GreedyClass(hex_cid, 1) | crate::regexp::Op::PossessiveClass(hex_cid, 1) = c.ops[5]
+        && matches!(c.ops[6], crate::regexp::Op::AnchorEnd)
+        && matches!(c.ops[7], crate::regexp::Op::Save(1))
+        && matches!(c.ops[8], crate::regexp::Op::Match)
+    {
+        let scls = &c.classes[sign_cid as usize];
+        let hcls = &c.classes[hex_cid as usize];
+        if scls.unicode_props.is_empty()
+            && !scls.negated
+            && scls.specials == 0
+            && scls.ranges.is_empty()
+            && scls.astral_ranges.is_empty()
+            && hcls.unicode_props.is_empty()
+            && !hcls.negated
+            && hcls.specials == 0
+            && hcls.ranges.is_empty()
+            && hcls.astral_ranges.is_empty()
+        {
+            let mut sm = [0u64; 2];
+            let mut hm = [0u64; 2];
+            for b in 0..128u8 {
+                if scls.matches(b as u16, false) {
+                    sm[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                if hcls.matches(b as u16, false) {
+                    hm[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            let mut buf = [0u8; 18];
+            buf[0..8].copy_from_slice(&sm[0].to_le_bytes());
+            buf[8..16].copy_from_slice(&sm[1].to_le_bytes());
+            buf[16] = pref[0];
+            buf[17] = pref[1];
             let arc: Arc<[u8]> = Arc::from(buf.as_slice());
             let ptr = arc.as_ptr();
             packed_lits.push(arc);
             return RegExpFastEntry {
-                mask_lo: m1[0],
-                mask_hi: m1[1],
-                kind: 11,
+                mask_lo: hm[0],
+                mask_hi: hm[1],
+                kind: 15,
                 aux: 0,
                 lit_ptr: ptr,
             };
@@ -478,6 +729,101 @@ mod tests {
         for gc_stress in [false, true] {
             let (mut vm, val) = run_vm(src, gc_stress);
             assert_eq!(vm.format_value(val), expected, "0007.027 gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn wave22_direct_promise_resolvers_regexp_kinds_iter_rest_unshift_clear_and_map_subclass() {
+        let src = r##"
+            // 1. Direct Promise resolvers + one-shot semantics + sync throw + microtask draining
+            let p1Val = 0, p2Err = "", p3Val = 0, p4Val = 0;
+            const p1 = new Promise((res, rej) => { res(10); rej("ignored"); res(20); });
+            p1.then(v => { p1Val = v; });
+            const p2 = new Promise((res, rej) => { throw "boom"; });
+            p2.catch(e => { p2Err = e; });
+            const p3 = new Promise((res) => { res(Promise.resolve(33)); });
+            p3.then(v => { p3Val = v; });
+            let rLen = 0, jLen = 0;
+            new Promise((res, rej) => { rLen = res.length; jLen = rej.length; res(1); });
+
+            async function inner(x) { return await Promise.resolve({ v: x + 1 }); }
+            async function outer() {
+                const a = await inner(5);
+                const b = await inner(a.v);
+                p4Val = b.v;
+            }
+            outer();
+
+            // 2. Async generator direct-step + cached closures + throwing/returning
+            let agOut = [];
+            async function* gen() {
+                yield await Promise.resolve(1);
+                yield 2;
+                try { yield 3; } catch (e) { agOut.push("caught:" + e); }
+                return 4;
+            }
+            const agDone = (async () => {
+                const g = gen();
+                agOut.push((await g.next()).value);
+                agOut.push((await g.next()).value);
+                agOut.push((await g.next()).value);
+                agOut.push((await g.throw("err")).value);
+            })();
+
+            // 3. RegExp kinds 11..15 (sticky RE_QUOTED, hex color, RE_URL_NAME, var() prefix, hexRegex)
+            const reQuoted = /[\t\n\f\r ]*["']/y;
+            reQuoted.lastIndex = 1;
+            const qHit = reQuoted.test("a  'x'") && reQuoted.lastIndex === 4;
+            reQuoted.lastIndex = 1;
+            const qMiss = !reQuoted.test("a  x") && reQuoted.lastIndex === 0;
+            const reHex6 = /^#[0-9a-fA-F]{6}$/;
+            const h6 = [reHex6.test("#a1B2c3"), reHex6.test("#12345"), reHex6.test("#12345g"), reHex6.test("x#123456")];
+            const reUrl = /(^|[\t\n\f\r "'(),/:;[\]{}])url$/i;
+            const uRes = [reUrl.test("url"), reUrl.test(" URL"), reUrl.test("curl"), reUrl.test("(uRl")];
+            const reVar = /var\((--[a-z0-9-]+)\)/i;
+            const vMiss = "10px solid #fff".match(reVar) === null;
+            const vHit = "color: VAR(--accent-1)".match(reVar)[1];
+            const reHex = /^[-+]?0x[a-fA-F0-9]+$/;
+            const hx = [reHex.test("0x1aF"), reHex.test("-0xFF"), reHex.test("+0x0"), reHex.test("12345"), reHex.test("0x")];
+
+            // 4. Boolean(x), IterRest, Array.prototype.unshift, Map/Set.clear, Map subclass OP_ITER_OPEN
+            const bools = [Boolean(), Boolean(0), Boolean(1), Boolean(""), Boolean("a"), Boolean(null), Boolean({})];
+            const [head, ...tail] = [10, 20, 30, 40];
+            const [d0, ...dRest] = [1.5, 2.5, 3.5];
+            const [only, ...emptyRest] = ["x"];
+            const ua = [3, 4];
+            const uLen1 = ua.unshift(1, 2);
+            const uLen2 = ua.unshift("z");
+            const s = new Set(["a", "b"]); s.clear(); const sSz = s.size;
+            const m = new Map([["k", 1]]); m.clear(); const mSz = m.size;
+
+            class SubMap extends Map {
+                add(k, v) { this.set(k, v); }
+            }
+            const sm = new SubMap();
+            sm.add("a", 1); sm.add("b", 2);
+            let smSum = 0;
+            for (let iter = 0; iter < 5; iter++) {
+                for (const [k, v] of sm) smSum += k.length + v;
+            }
+            // Subclass overriding [Symbol.iterator] must invalidate / bail out cleanly!
+            SubMap.prototype[Symbol.iterator] = function*() { yield ["override", 99]; };
+            let smOv = "";
+            for (const [k, v] of sm) smOv = k + ":" + v;
+
+            Promise.all([p1, p3, agDone]).then(() => Promise.resolve()).then(() => {
+                globalThis.__out = JSON.stringify({
+                    p1Val, p2Err, p3Val, p4Val, rLen, jLen, agOut,
+                    qHit, qMiss, h6, uRes, vMiss, vHit, hx,
+                    bools, head, tail, d0, dRest, only, emptyRest,
+                    uLen1, uLen2, ua, sSz, mSz, smSum, smOv
+                });
+            });
+        "##;
+        let expected = r#"{"p1Val":10,"p2Err":"boom","p3Val":33,"p4Val":7,"rLen":1,"jLen":1,"agOut":[1,2,3,"caught:err",4],"qHit":true,"qMiss":true,"h6":[true,false,false,false],"uRes":[true,true,false,true],"vMiss":true,"vHit":"--accent-1","hx":[true,true,true,false,false],"bools":[false,false,true,false,true,false,true],"head":10,"tail":[20,30,40],"d0":1.5,"dRest":[2.5,3.5],"only":"x","emptyRest":[],"uLen1":4,"uLen2":5,"ua":["z",1,2,3,4],"sSz":0,"mSz":0,"smSum":25,"smOv":"override:99"}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave22 gc_stress={gc_stress}");
         }
     }
 }

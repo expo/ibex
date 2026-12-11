@@ -795,6 +795,8 @@ int ibex_try_regexp_lit_test_fast(
             uint64_t m = (ch < 64u) ? fe->mask_lo : fe->mask_hi;
             if (((m >> (ch & 63u)) & 1ull) == 0ull) { *out_val = ETAG_FALSE; return 1; }
         }
+    } else if (fe->kind >= 12u && fe->kind <= 15u) {
+        if (ibex_try_regexp_w22_fast(fe, BID_REGEXP_TEST, sdata, slen, out_val)) return 1;
     }
     return 0;
 }
@@ -937,8 +939,8 @@ int ibex_try_call_builtin_extra(
             || (args[0] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
         const uint8_t *ar = cage + (uint32_t)args[0];
         uint64_t ahdr; memcpy(&ahdr, ar, 8);
-        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        if ((ameta & 0xffu) != CELL_ARRAY || (ameta >> 16) != 1u || alen > 8u) return 0;
+        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32), ek = ameta >> 16;
+        if ((ameta & 0xffu) != CELL_ARRAY || (ek != 1u && !(ek == 0u && alen == 0u)) || alen > 8u) return 0;
         uint32_t sh = vm->args_shapes[alen];
         if (sh == 0u) return 0;
         uint32_t st_off; memcpy(&st_off, ar + 12, 4);
@@ -996,6 +998,7 @@ int ibex_try_call_builtin_extra(
     }
     if (bid == BID_CALL_SUPER) return inline_try_call_super_get_proto(cage, args, argc, out_val);
     if (bid == BID_REFLECT_GET) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
+    if (bid == BID_ITER_REST && argc >= 2u) return ibex_try_iter_rest_fast(vm, cage, args[0], args[1], out_val);
     if (bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_COPY_DATA_PROPERTIES || bid == BID_OBJECT_ASSIGN || bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
     return 0;
 }
