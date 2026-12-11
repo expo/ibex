@@ -517,6 +517,49 @@ pub fn run_rules(hir: &mut HirFunction) {
                         }
                     }
                 }
+                HirOp::GetLength { obj, .. } => {
+                    // `GetLength` on a `GuardTypedArray` (or `GuardPackedDoubleArr`) is a pure
+                    // `I32ToF64(ArrOrTaLen(obj))` — zero `MAY_GC` / `CALL_ALL`!
+                    if matches!(
+                        hir.inst(obj).op,
+                        HirOp::GuardTypedArray { .. } | HirOp::GuardPackedDoubleArr { .. }
+                    ) {
+                        let bc_pc = hir.insts[idx].bc_pc;
+                        let len_iid = crate::hir::InstId(hir.insts.len() as u32);
+                        let len_v = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(len_iid);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: len_iid,
+                            val: len_v,
+                            ty: ValueType::i32_range(0, i32::MAX),
+                            op: HirOp::ArrOrTaLen(obj),
+                            bc_pc,
+                            dead: false,
+                        });
+                        let f_iid = crate::hir::InstId(hir.insts.len() as u32);
+                        let f_v = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(f_iid);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: f_iid,
+                            val: f_v,
+                            ty: ValueType::UNBOXED_F64,
+                            op: HirOp::I32ToF64(len_v),
+                            bc_pc,
+                            dead: false,
+                        });
+                        let target_iid = crate::hir::InstId(idx as u32);
+                        for bl in &mut hir.blocks {
+                            if let Some(pos) = bl.insts.iter().position(|&id| id == target_iid) {
+                                bl.insts.insert(pos, f_iid);
+                                bl.insts.insert(pos, len_iid);
+                                break;
+                            }
+                        }
+                        hir.insts[idx].op = HirOp::BoxF64(f_v);
+                        hir.insts[idx].ty = ValueType::TAGGED_NUMBER;
+                        changed = true;
+                    }
+                }
                 HirOp::I32ToF64(inner) => {
                     if let HirOp::ConstI32(iv) = hir.inst(inner).op {
                         hir.insts[idx].op = HirOp::ConstF64((iv as f64).to_bits());

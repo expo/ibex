@@ -405,11 +405,21 @@ fn walk_dom(
                 }
             }
             HirOp::GuardTypedArray { val, kind, .. } => {
-                if let Some(&prev) = facts.typed_arr_vals.get(&(val, kind)) {
+                // Also recognize `val` itself as already being a guarded TypedArray of `kind`
+                // (`GuardTypedArray(GuardTypedArray(x, k), k) -> GuardTypedArray(x, k)`!), e.g. when
+                // `bb0` eagerly guarded `this._halfedges` and `bb14` emits `GuardTypedArray(v202, 5)`!
+                if let HirOp::GuardTypedArray { kind: inner_k, .. } = hir.inst(val).op
+                    && inner_k == kind
+                    && facts.typed_arr_vals.contains_key(&(val, kind))
+                {
+                    replace[inst.val.0 as usize] = Some(val);
+                    to_kill.push(inst_id);
+                } else if let Some(&prev) = facts.typed_arr_vals.get(&(val, kind)) {
                     replace[inst.val.0 as usize] = Some(prev);
                     to_kill.push(inst_id);
                 } else {
                     facts.typed_arr_vals.insert((val, kind), inst.val);
+                    facts.typed_arr_vals.insert((inst.val, kind), inst.val);
                 }
             }
             HirOp::LoadTaDataPtr { ta, .. } => {
