@@ -295,6 +295,33 @@ static inline int sort_call_cmp(
         rc = cfm->aot_fn(vm, cfp, &rv);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
+#ifdef IBEX_JIT
+    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+        IbexAotFn jf = vm->jit_fns[fn_id];
+        if (jf == NULL && vm->jit_hotness != NULL) {
+            uint16_t hc = vm->jit_hotness[fn_id];
+            if (hc != 0xffffu && --vm->jit_hotness[fn_id] == 0u) {
+                vm->fp = hfp;
+                vm->cur_ip = ret_ip;
+                vm->fuel_budget_left = budget;
+                jf = ibex_slow_jit_compile(vm, fn_id);
+                cage = vm->cage_base;
+                budget = vm->fuel_budget_left;
+                vm->fp = cfp;
+            }
+        }
+        if (jf != NULL) {
+            vm->jit_depth++;
+            vm->fuel_budget_left = budget;
+            rc = jf(vm, cfp, &rv);
+            vm->jit_depth--;
+            budget = vm->fuel_budget_left;
+        } else {
+            rc = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
+            rv = vm->return_val;
+            budget = vm->fuel_budget_left;
+        }
+#endif
     } else {
         rc = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
         rv = vm->return_val;

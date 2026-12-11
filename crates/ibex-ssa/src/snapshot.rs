@@ -52,6 +52,8 @@ pub struct FeedbackSnapshot {
     /// Observed same-module closure `fn_id` inside caller's upvalue `uv_idx` (direct or via `UpvalCell`).
     /// Used for guarded speculative leaf inlining (`GuardClosureFn` + entry-fuel check)!
     pub upval_closures: HashMap<u8, u32>,
+    /// Observed `NativeFnCell` builtin IDs inside caller's upvalue `uv_idx` (e.g. `const pow = Math.pow;` in d3-delaunay!).
+    pub upval_natives: HashMap<u8, u32>,
     /// Observed TypedArray `kind` (`0=Uint8`, `5=Int32`, `6=Uint32`, `8=Float64`) for entry parameter `r`,
     /// `this` inline slot `slot`, or upvalue `uv` (`capture_live` inspects `nxt->regs`, `nxt->this_val`,
     /// and `nxt->closure`!). Enables LICM-hoisted `GuardTypedArray` + 3-insn raw buffer loads/stores!
@@ -73,6 +75,7 @@ impl FeedbackSnapshot {
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
             upval_closures: HashMap::new(),
+            upval_natives: HashMap::new(),
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
@@ -101,6 +104,7 @@ impl FeedbackSnapshot {
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
             upval_closures: HashMap::new(),
+            upval_natives: HashMap::new(),
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
@@ -221,6 +225,8 @@ impl FeedbackSnapshot {
                                             && tmod == mod_id
                                         {
                                             snap.upval_closures.insert(ui as u8, th.extra);
+                                        } else if th.kind() == Some(ibex_heap::CellKind::NativeFn) {
+                                            snap.upval_natives.insert(ui as u8, th.extra);
                                         } else if let Some(k) = classify_ta_off(to) {
                                             snap.upval_ta_kinds.insert(ui as u8, k);
                                         }

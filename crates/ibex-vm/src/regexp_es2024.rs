@@ -1121,21 +1121,39 @@ pub fn builtin_string_split(
         && (lim_arg.is_undefined() || lim_arg.is_number())
         && is_plain_fast_regexp(vm, sep_arg)
     {
-        let rp = Value::from_object(vm.roots.intrinsics.regexp_proto);
-        let a_sym = vm.roots.atoms.intern_symbol(SYM_SPLIT);
-        let s_fn = get_prop_by_atom(vm, rp, a_sym);
-        let split_builtin = s_fn.is_object() && {
-            let h = unsafe { *(vm.heap.ptr_to_raw(s_fn.as_ptr().unwrap()) as *const CellHeader) };
-            h.kind() == Some(CellKind::NativeFn) && h.extra == BuiltinId::RegExpSymbolSplit as u32
+        // Fast path: `is_plain_fast_regexp` already verified `is_regexp_proto_clean(vm)` (which
+        // checked `RegExp.prototype[Symbol.split] === RegExpSymbolSplit` AND `constructor === RegExp`
+        // AND `RegExp[Symbol.species]`!). Wait: `RegExp[Symbol.species]` is on `RegExp` (not a
+        // prototype), so verify `RegExp.props` directly without invoking the getter (zero JS/Rust call)!
+        let ctor_ptr = vm.roots.intrinsics.regexp_ctor;
+        let species_unmodified = !ctor_ptr.is_null() && unsafe {
+            let nf = &*(vm.heap.ptr_to_raw(ctor_ptr) as *const ibex_heap::NativeFnCell);
+            if nf.props.is_null() {
+                false
+            } else {
+                let ph = (*(vm.heap.ptr_to_raw(nf.props) as *const ibex_heap::ObjectCell)).header;
+                let a_sp = vm.roots.atoms.intern_symbol(SYM_SPECIES);
+                if let Some(d) = vm.shapes.lookup(ph.extra, a_sp) {
+                    if (d.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                        let (getter, _) = crate::descriptor::read_accessor_pair(
+                            vm,
+                            crate::object::read_own_slot(vm, nf.props, d.slot),
+                        );
+                        getter.is_object() && {
+                            let gh = *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader);
+                            gh.kind() == Some(CellKind::NativeFn)
+                                && gh.extra == BuiltinId::ReturnThisSpecies as u32
+                        }
+                    } else {
+                        let sv = crate::object::read_own_slot(vm, nf.props, d.slot);
+                        sv == Value::from_object(ctor_ptr) || sv.is_undefined()
+                    }
+                } else {
+                    true
+                }
+            }
         };
-        let a_ctor = vm.roots.atoms.intern("constructor");
-        let ctor_v = get_prop_by_atom(vm, rp, a_ctor);
-        let species_ok = if split_builtin && ctor_v.is_object() {
-            let a_sp = vm.roots.atoms.intern_symbol(SYM_SPECIES);
-            let sp = get_prop_by_atom(vm, ctor_v, a_sp);
-            sp == ctor_v || sp.is_undefined()
-        } else { false };
-        if species_ok {
+        if species_unmodified {
             let _ = refresh_regexp_proto_clean_epoch(vm);
             return crate::regexp_js::string_split_regexp(vm, this_val, sep_arg, lim_arg);
         }

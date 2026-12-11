@@ -63,7 +63,9 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
                 pre_compute_ops += 1;
             }
-            DecodedOp::GetByVal { .. }
+            | DecodedOp::GetById { .. }
+            | DecodedOp::PutById { .. }
+            | DecodedOp::GetByVal { .. }
             | DecodedOp::PutByVal { .. }
             | DecodedOp::GetByIdx { .. }
             | DecodedOp::PutByIdx { .. }
@@ -114,8 +116,6 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::JStrictEqI8 { .. }
             | DecodedOp::JStrictNeqI8 { .. }
             | DecodedOp::GetLength { .. }
-            | DecodedOp::GetById { .. }
-            | DecodedOp::PutById { .. }
             | DecodedOp::GetGlobalById { .. }
             | DecodedOp::GetUpval { .. }
             | DecodedOp::GetUpvals { .. }
@@ -519,14 +519,16 @@ pub(crate) fn branch_target(op: &DecodedOp) -> Option<usize> {
 /// Pre-scan single-def registers initialized in `bb0` (or function entry params) so every loop-body
 /// block knows which bytecode registers stably hold a same-module closure `fn_id` or a live
 /// `TypedArray` (`kind` in `{0, 5, 6, 8}`) without needing full inter-block dataflow!
+#[allow(clippy::type_complexity)]
 pub(crate) fn scan_bb0_invariant_hints(
     bb_insts: &[Vec<DecodedInst>],
     nregs: usize,
     view: &ibex_bc::format::ModuleView<'_>,
     snap: &crate::snapshot::FeedbackSnapshot,
-) -> (Vec<Option<u32>>, Vec<Option<u8>>) {
+) -> (Vec<Option<u32>>, Vec<Option<u8>>, Vec<Option<u32>>) {
     let mut inv_closure: Vec<Option<u32>> = vec![None; nregs];
     let mut inv_ta: Vec<Option<u8>> = vec![None; nregs];
+    let mut inv_native: Vec<Option<u32>> = vec![None; nregs];
     let mut reg_uv_src: Vec<Option<u8>> = vec![None; nregs];
     let mut reg_is_this = vec![false; nregs];
     let mut reg_ta_kind: Vec<Option<u8>> = vec![None; nregs];
@@ -646,16 +648,19 @@ pub(crate) fn scan_bb0_invariant_hints(
         if written_outside_bb0[r] {
             continue;
         }
-        if let Some(ui) = reg_uv_src[r]
-            && let Some(&cfid) = snap.upval_closures.get(&ui)
-        {
-            inv_closure[r] = Some(cfid);
+        if let Some(ui) = reg_uv_src[r] {
+            if let Some(&cfid) = snap.upval_closures.get(&ui) {
+                inv_closure[r] = Some(cfid);
+            }
+            if let Some(&nbid) = snap.upval_natives.get(&ui) {
+                inv_native[r] = Some(nbid);
+            }
         }
         if let Some(tk) = reg_ta_kind[r] {
             inv_ta[r] = Some(tk);
         }
     }
-    (inv_closure, inv_ta)
+    (inv_closure, inv_ta, inv_native)
 }
 
 /// Post-lowering HIR profitability gate (`LLP 0029` §3.5):
@@ -789,7 +794,7 @@ pub(crate) fn is_hir_worth_compiling(
         if call_ops > 0 && pure_compute_ops < call_ops * 3 {
             return false;
         }
-        if !has_native_loop && (native_ops < 4 || call_ops > 0) {
+        if !has_native_loop && (native_ops < 3 || call_ops > 0) {
             return false;
         }
     }

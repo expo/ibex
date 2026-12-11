@@ -159,15 +159,14 @@ pub fn build_hir(
 
     // 4. Lower each basic block into SSA HIR.
     // Pre-scan single-def bb0/entry registers for same-module closure & TypedArray hints!
-    let (invariant_reg_closure, invariant_reg_ta) =
+    let (invariant_reg_closure, invariant_reg_ta, invariant_reg_native) =
         crate::build_cfg::scan_bb0_invariant_hints(&bb_insts, nregs, view, snap);
 
     for bi in 0..leader_vec.len() {
         let bb = BlockId(bi as u32);
         let mut regs = bb_entry_regs[bi].clone();
-        // Track known `NativeFn` builtin IDs loaded from `GetById` (e.g. `Math.imul` -> `CallThis2`,
-        // `s.charCodeAt` -> `CallThis1`!).
-        let mut known_native_fn: Vec<Option<u32>> = vec![None; nregs];
+        // Track known `NativeFn` builtin IDs loaded from `GetById` or upvalues (`Math.imul`, `const pow = Math.pow`, `s.charCodeAt`).
+        let mut known_native_fn: Vec<Option<u32>> = invariant_reg_native.clone();
         let mut known_str_method_obj: Vec<Option<u8>> = vec![None; nregs];
         let mut known_str_method_pc: Vec<Option<u32>> = vec![None; nregs];
         let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
@@ -1108,12 +1107,12 @@ pub fn build_hir(
                         )
                     {
                         regs[dst as usize] = inlined;
-                    } else if cfg.specialize_math && is_const_two {
-                        // Emit fast guarded `Math.pow(x, 2)` inline (`GuardNativeFn(BID_MATH_POW)` -> `x * x`),
-                        // falling back cleanly to `Call2` if callee isn't `Math.pow`!
-                        // Note: `Math.pow` is `BuiltinId::MathPow = 98`.
+                    } else if cfg.specialize_math
+                        && is_const_two
+                        && known_native_fn[callee as usize] == Some(crate::abi::BID_MATH_POW)
+                    {
                         let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: 98, deopt });
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: crate::abi::BID_MATH_POW, deopt });
                         let sq = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Mul, a: fa, b: fa });
                         regs[dst as usize] = sq;
                     } else {

@@ -108,10 +108,142 @@ fn simplify_single_pred_params(hir: &mut HirFunction) -> bool {
 /// 14. `ToTruthy(BoxBool(b)) -> b` (`ETAG_BOOL | b` truthiness equals `b`)
 /// 15. Cross-block phi unboxing: if all incoming arguments to a `BlockParam` are `BoxF64(v_k)` (or `BoxF64`/`BlockParam` self-loop),
 ///     promote the `BlockParam` directly to `Repr::F64` (eliminating per-iteration box/unbox across loops!).
+// Eliminate ANY `BlockParam` across ANY merge block (not just single-predecessor!) whose incoming
+// arguments on all predecessor edges are identical to a single dominating value `v` (ignoring
+// self-references `arg == param_v` on loop backedges!).
+//
+// This is the classic Braun-et-al. trivial-phi elimination: collapses invariant pass-through phis
+// across nested `if/else` diamonds inside loops (e.g. Delaunator `_step` and `_legalize`, where
+// `triangles`, `halfedges`, `points`, `pow` previously copied through 14 block params per merge,
+// preventing LICM & `promote_gc_free_ta_loops` from seeing they were loop-invariant!).
+fn simplify_trivial_block_params(hir: &mut HirFunction) -> bool {
+    hir.recompute_preds();
+    let (idom, _) = crate::prove::compute_dom_tree(hir);
+    let nvals = hir.val_to_inst.len();
+    // Map each ValId -> defining block index.
+    let mut def_bb: Vec<Option<usize>> = vec![None; nvals];
+    for (bi, b) in hir.blocks.iter().enumerate() {
+        for &p in &b.params {
+            def_bb[p.0 as usize] = Some(bi);
+        }
+        for &iid in &b.insts {
+            let inst = &hir.insts[iid.0 as usize];
+            if !inst.dead {
+                def_bb[inst.val.0 as usize] = Some(bi);
+            }
+        }
+    }
+    let strictly_dom = |a: usize, mut b: usize| -> bool {
+        if a == b {
+            return false;
+        }
+        loop {
+            match idom[b] {
+                Some(p) if p == a => return true,
+                Some(p) if p != b => b = p,
+                _ => return false,
+            }
+        }
+    };
+    let mut changed = false;
+    // Track which blocks are branch-backedge targets (we still rewrite uses of trivial params to `v`,
+    // just don't delete the param slot on branch-backedge targets unless `eliminate_dead_insts` allows it).
+    let mut is_branch_backedge_target = vec![false; hir.blocks.len()];
+    for b in &hir.blocks {
+        if let Terminator::Branch {
+            then_bb,
+            else_bb,
+            then_backedge,
+            else_backedge,
+            ..
+        } = b.term
+        {
+            if then_backedge {
+                is_branch_backedge_target[then_bb.0 as usize] = true;
+            }
+            if else_backedge {
+                is_branch_backedge_target[else_bb.0 as usize] = true;
+            }
+        }
+    }
+    for bi in 1..hir.blocks.len() {
+        if hir.blocks[bi].params.is_empty() || idom[bi].is_none() {
+            continue;
+        }
+        let target_bb = BlockId(bi as u32);
+        let nparams = hir.blocks[bi].params.len();
+        let mut unique: Vec<Option<ValId>> = vec![None; nparams];
+        let mut valid: Vec<bool> = vec![true; nparams];
+        let mut saw_edge = false;
+        for b in &hir.blocks {
+            let mut visit_args = |args: &[ValId]| {
+                saw_edge = true;
+                for (pi, &a) in args.iter().enumerate() {
+                    if !valid[pi] {
+                        continue;
+                    }
+                    let pv = hir.blocks[bi].params[pi];
+                    if a == pv {
+                        continue; // self-loop!
+                    }
+                    match unique[pi] {
+                        None => unique[pi] = Some(a),
+                        Some(prev) if prev == a => {}
+                        Some(_) => valid[pi] = false,
+                    }
+                }
+            };
+            match &b.term {
+                Terminator::Jump { target, args, .. } if *target == target_bb => visit_args(args),
+                Terminator::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    if *then_bb == target_bb {
+                        visit_args(then_args);
+                    }
+                    if *else_bb == target_bb {
+                        visit_args(else_args);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !saw_edge {
+            continue;
+        }
+        let mut local_rep: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+        let mut any_rep = false;
+        for pi in 0..nparams {
+            if valid[pi]
+                && let Some(u) = unique[pi]
+                && let Some(db) = def_bb[u.0 as usize]
+                && strictly_dom(db, bi)
+            {
+                let pv = hir.blocks[bi].params[pi];
+                // Never eliminate if `db > bi` on a backward-positioned loop body (LIR linear-scan order safety).
+                if db < bi && !is_branch_backedge_target[bi] {
+                    local_rep[pv.0 as usize] = Some(u);
+                    any_rep = true;
+                }
+            }
+        }
+        if any_rep {
+            apply_replacements(hir, &local_rep);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn run_rules(hir: &mut HirFunction) {
     for _pass in 0..6 {
         let mut changed = false;
         changed |= simplify_single_pred_params(hir);
+        changed |= simplify_trivial_block_params(hir);
         changed |= unbox_f64_block_params(hir);
         changed |= unbox_i32_block_params(hir);
         let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
@@ -1067,6 +1199,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::LoadPackedDoubleElem { deopt, .. }
         | HirOp::StorePackedDoubleElem { deopt, .. }
         | HirOp::LoadTypedArrayElem { deopt, .. }
+        | HirOp::SumU8RangeFast { deopt, .. }
         | HirOp::StoreTypedArrayElem { deopt, .. }
         | HirOp::StoreCell { deopt, .. }
         | HirOp::AllocObjBuf { deopt, .. }

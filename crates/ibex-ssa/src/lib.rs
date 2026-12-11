@@ -122,6 +122,7 @@ fn build_and_opt_lir(
             rules::run_rules(&mut hir);
             // Final dominator-tree GVN/BCE cleanup pass after `promote_gc_free_ta_loops` & `narrow_counted_i32_loops`.
             prove::run_gvn_and_bce_only(&mut hir);
+            sink::vectorize_u8_sum_loops(&mut hir);
             if cfg.verify_always {
                 check_hir(&hir).map_err(CompileError::Verify)?;
             }

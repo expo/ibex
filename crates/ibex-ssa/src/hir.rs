@@ -328,6 +328,9 @@ pub enum HirOp {
     LoadTypedArrayElem { ta: ValId, idx: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx]` load after `LoadTaDataPtr` + `GuardBounds` -> unboxed `f64` (2 x86-64 instructions!).
     LoadTaElemFast { data_ptr: ValId, idx: ValId, kind: u8 },
+    /// Vectorized SSE2 `psadbw` horizontal sum `sum(data_ptr[0..len])` for `Uint8Array` (`kind == 0`)!
+    /// Executes ONLY when `vm->fuel_remaining_u64 == u64::MAX` (unlimited fuel), else deopts to the exact scalar loop (`--step-fuel` 100% parity!).
+    SumU8RangeFast { data_ptr: ValId, len: ValId, deopt: u32 },
     /// Store `ta[idx] = val` into a guarded `TypedArray`.
     StoreTypedArrayElem { ta: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx] = val` store after `LoadTaDataPtr` + `GuardBounds`.
@@ -628,9 +631,9 @@ impl HirOp {
             Self::StoreObjSlot { .. } => Effect::WRITE_OBJ.union(Effect::MAY_GC).union(Effect::MAY_DEOPT),
             Self::ArrOrTaLen(_) => Effect::READ_ARR,
             Self::LoadTaElemFast { .. } => Effect::READ_ARR,
-            Self::LoadPackedDoubleElem { .. } | Self::LoadTypedArrayElem { .. } => {
-                Effect::READ_ARR.union(Effect::MAY_DEOPT)
-            }
+            Self::LoadPackedDoubleElem { .. }
+            | Self::LoadTypedArrayElem { .. }
+            | Self::SumU8RangeFast { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
             Self::StorePackedDoubleElem { .. }
             | Self::StoreTypedArrayElem { .. }
             | Self::StoreTaElemFast { .. } => Effect::WRITE_ARR.union(Effect::MAY_DEOPT),
@@ -733,6 +736,7 @@ impl HirOp {
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
+            | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
             | Self::SetClosureUpval { closure: a, val: b, .. }
@@ -844,6 +848,7 @@ impl HirOp {
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
+            | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
             | Self::SetClosureUpval { closure: a, val: b, .. }

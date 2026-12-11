@@ -47,6 +47,7 @@ pub const VM_OFF_CUR_IP: usize = core::mem::offset_of!(VmState, cur_ip);
 pub const VM_OFF_CONSTS: usize = core::mem::offset_of!(VmState, consts);
 pub const VM_OFF_TYPEOF_STRS: usize = core::mem::offset_of!(VmState, typeof_strs);
 pub const VM_OFF_FUEL_BUDGET_LEFT: usize = core::mem::offset_of!(VmState, fuel_budget_left);
+pub const VM_OFF_FUEL_REMAINING_U64: usize = core::mem::offset_of!(VmState, fuel_remaining_u64);
 pub const VM_OFF_PAUSED_REGS: usize = core::mem::offset_of!(VmState, paused_regs);
 pub const VM_OFF_PAUSED_ICS: usize = core::mem::offset_of!(VmState, paused_ics);
 pub const VM_OFF_MOD_STRINGS: usize = core::mem::offset_of!(VmState, mod_strings);
@@ -214,6 +215,7 @@ pub const BID_MATH_FLOOR: u32 = 91;
 pub const BID_MATH_CEIL: u32 = 92;
 pub const BID_MATH_TRUNC: u32 = 94;
 pub const BID_MATH_SQRT: u32 = 97;
+pub const BID_MATH_POW: u32 = 98;
 pub const BID_MATH_IMUL: u32 = 103;
 pub const BID_MATH_CLZ32: u32 = 104;
 
