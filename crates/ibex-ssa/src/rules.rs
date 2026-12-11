@@ -245,6 +245,7 @@ pub fn run_rules(hir: &mut HirFunction) {
         changed |= simplify_single_pred_params(hir);
         changed |= simplify_trivial_block_params(hir);
         changed |= unbox_f64_block_params(hir);
+        changed |= unbox_f64_phi_cycles(hir);
         changed |= unbox_i32_block_params(hir);
         let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
 
@@ -474,6 +475,14 @@ pub fn run_rules(hir: &mut HirFunction) {
                         };
                         hir.insts[idx].op = HirOp::ConstF64(out_bits);
                         changed = true;
+                    } else if fop == NumBinOp::Sub
+                        && matches!(hir.inst(b).op, HirOp::ConstF64(0))
+                        && matches!(hir.inst(a).op, HirOp::I32ToF64(_))
+                    {
+                        // `I32ToF64(x) - +0.0 === I32ToF64(x)` (IEEE-754 exact because `I32ToF64` NEVER
+                        // produces `-0.0` or `NaN`! Eliminates redundant `subsd` in MiniSearch `+different`!).
+                        replace[val.0 as usize] = Some(a);
+                        changed = true;
                     }
                 }
                 _ => {}
@@ -536,8 +545,10 @@ fn unbox_f64_block_params(hir: &mut HirFunction) -> bool {
             if !all_incoming_are_boxed_f64(hir, BlockId(bi as u32), pi, pval) {
                 continue;
             }
-            // Promote whenever at least one `GuardNum(pval)` exists OR it's a loop-carried BoxF64!
-            if !has_guard_num_use(hir, pval) {
+            // Promote whenever at least one `GuardNum(pval)` exists OR `pval` feeds another
+            // `BlockParam` that has a `GuardNum` use (e.g. MiniSearch `bb22` diamond merge
+            // feeding `bb17` loop header `minDistance`!).
+            if !has_guard_num_use(hir, pval) && !feeds_guard_num_param(hir, pval) {
                 continue;
             }
             // Promote parameter to `Repr::F64`, unwrap incoming `BoxF64` args, and insert a single
@@ -842,6 +853,218 @@ fn all_incoming_are_boxed_f64(hir: &HirFunction, target_bb: BlockId, pi: usize, 
     saw_any && saw_non_self
 }
 
+/// Detect mutually-dependent `Tagged` phi cycles where EVERY incoming edge into a closed set of
+/// `BlockParam`s (e.g. a loop header `bb17` <-> inner diamond merge `bb22` where `bb17` enters with
+/// `BoxF64` and `bb22` takes `(bb17.p, BoxF64)`!) is either `BoxF64` or another member of the cycle!
+fn unbox_f64_phi_cycles(hir: &mut HirFunction) -> bool {
+    // Find any `BlockParam` `p` in `bi` where one incoming arg is `BoxF64` and the other is a
+    // `BlockParam` `q` whose own incoming args are `{p, BoxF64(...)}`!
+    let mut changed = false;
+    let nb = hir.blocks.len();
+    for bi in 1..nb {
+        let nparams = hir.blocks[bi].params.len();
+        for pi in 0..nparams {
+            let pval = hir.blocks[bi].params[pi];
+            if hir.blocks[bi].param_types[pi].repr != Repr::Tagged || !has_guard_num_use(hir, pval) {
+                continue;
+            }
+            let target_bb = BlockId(bi as u32);
+            let mut other_param: Option<(usize, usize, ValId)> = None;
+            let mut ok = true;
+            let mut saw_box = false;
+            for b in &hir.blocks {
+                let mut visit = |a: ValId| {
+                    if a == pval {
+                        return;
+                    }
+                    if matches!(hir.inst(a).op, HirOp::BoxF64(_)) {
+                        saw_box = true;
+                    } else if let HirOp::BlockParam { block, .. } = hir.inst(a).op
+                        && let Some(qi) = hir.blocks[block.0 as usize].params.iter().position(|&x| x == a)
+                        && hir.blocks[block.0 as usize].param_types[qi].repr == Repr::Tagged
+                    {
+                        match other_param {
+                            None => other_param = Some((block.0 as usize, qi, a)),
+                            Some((_, _, prev)) if prev == a => {}
+                            _ => ok = false,
+                        }
+                    } else {
+                        ok = false;
+                    }
+                };
+                match &b.term {
+                    Terminator::Jump { target, args, .. } if *target == target_bb => visit(args[pi]),
+                    Terminator::Branch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        if *then_bb == target_bb {
+                            visit(then_args[pi]);
+                        }
+                        if *else_bb == target_bb {
+                            visit(else_args[pi]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some((qbi, qpi, qval)) = other_param else {
+                continue;
+            };
+            if !ok || !saw_box || qbi == bi {
+                continue;
+            }
+            // Verify every incoming edge into `qval` is either `pval`, `qval`, or `BoxF64(_)`!
+            let q_target = BlockId(qbi as u32);
+            let mut q_ok = true;
+            for b in &hir.blocks {
+                let mut visit_q = |a: ValId| {
+                    if a != pval && a != qval && !matches!(hir.inst(a).op, HirOp::BoxF64(_)) {
+                        q_ok = false;
+                    }
+                };
+                match &b.term {
+                    Terminator::Jump { target, args, .. } if *target == q_target => visit_q(args[qpi]),
+                    Terminator::Branch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        if *then_bb == q_target {
+                            visit_q(then_args[qpi]);
+                        }
+                        if *else_bb == q_target {
+                            visit_q(else_args[qpi]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !q_ok {
+                continue;
+            }
+            // Promote BOTH `pval` and `qval` simultaneously to `Repr::F64`!
+            for &(tbi, tpi, tv) in &[(bi, pi, pval), (qbi, qpi, qval)] {
+                hir.blocks[tbi].param_types[tpi] = ValueType::UNBOXED_F64;
+                let p_inst_id = hir.val_to_inst[tv.0 as usize];
+                hir.insts[p_inst_id.0 as usize].ty = ValueType::UNBOXED_F64;
+                let tbb = BlockId(tbi as u32);
+                for pred_i in 0..hir.blocks.len() {
+                    let unwrap = |a: &mut ValId, insts: &[crate::hir::HirInst], v2i: &[crate::hir::InstId]| {
+                        if *a != pval && *a != qval {
+                            let iid = v2i[a.0 as usize];
+                            if let HirOp::BoxF64(inner) = insts[iid.0 as usize].op {
+                                *a = inner;
+                            }
+                        }
+                    };
+                    match &mut hir.blocks[pred_i].term {
+                        Terminator::Jump { target, args, .. } if *target == tbb => {
+                            unwrap(&mut args[tpi], &hir.insts, &hir.val_to_inst);
+                        }
+                        Terminator::Branch {
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                            ..
+                        } => {
+                            if *then_bb == tbb {
+                                unwrap(&mut then_args[tpi], &hir.insts, &hir.val_to_inst);
+                            }
+                            if *else_bb == tbb {
+                                unwrap(&mut else_args[tpi], &hir.insts, &hir.val_to_inst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let bc_pc = hir.blocks[tbi].bc_pc;
+                let box_inst_id = crate::hir::InstId(hir.insts.len() as u32);
+                let box_val = ValId(hir.val_to_inst.len() as u32);
+                hir.val_to_inst.push(box_inst_id);
+                hir.insts.push(crate::hir::HirInst {
+                    id: box_inst_id,
+                    val: box_val,
+                    ty: ValueType::TAGGED_NUMBER,
+                    op: HirOp::BoxF64(tv),
+                    bc_pc,
+                    dead: false,
+                });
+                for ii in 0..hir.insts.len() {
+                    if ii == box_inst_id.0 as usize {
+                        continue;
+                    }
+                    hir.insts[ii].op.rewrite_uses(|u| {
+                        if *u == tv {
+                            *u = box_val;
+                        }
+                    });
+                }
+                for b in &mut hir.blocks {
+                    match &mut b.term {
+                        Terminator::Return(v) if *v == tv => *v = box_val,
+                        Terminator::Jump { target, args, .. } => {
+                            for (idx, a) in args.iter_mut().enumerate() {
+                                if *a == tv
+                                    && !(*target == BlockId(bi as u32) && idx == pi)
+                                    && !(*target == BlockId(qbi as u32) && idx == qpi)
+                                {
+                                    *a = box_val;
+                                }
+                            }
+                        }
+                        Terminator::Branch {
+                            cond,
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                            ..
+                        } => {
+                            if *cond == tv {
+                                *cond = box_val;
+                            }
+                            for (idx, a) in then_args.iter_mut().enumerate() {
+                                if *a == tv
+                                    && !(*then_bb == BlockId(bi as u32) && idx == pi)
+                                    && !(*then_bb == BlockId(qbi as u32) && idx == qpi)
+                                {
+                                    *a = box_val;
+                                }
+                            }
+                            for (idx, a) in else_args.iter_mut().enumerate() {
+                                if *a == tv
+                                    && !(*else_bb == BlockId(bi as u32) && idx == pi)
+                                    && !(*else_bb == BlockId(qbi as u32) && idx == qpi)
+                                {
+                                    *a = box_val;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for d in &mut hir.deopts {
+                    for (_, v) in &mut d.reg_map {
+                        if *v == tv {
+                            *v = box_val;
+                        }
+                    }
+                }
+                hir.blocks[tbi].insts.insert(0, box_inst_id);
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn exact_i32_from_f64_bits(bits: u64) -> Option<i32> {
     if bits == (1u64 << 63) {
         return None; // -0.0 must not fold to i32 0!
@@ -898,6 +1121,32 @@ fn all_incoming_are_i32_to_f64(hir: &HirFunction, target_bb: BlockId, pi: usize,
 
 fn has_guard_num_use(hir: &HirFunction, pval: ValId) -> bool {
     hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::GuardNum { val, .. } if val == pval))
+}
+
+fn feeds_guard_num_param(hir: &HirFunction, pval: ValId) -> bool {
+    for b in &hir.blocks {
+        let check_edge = |target: BlockId, args: &[ValId]| -> bool {
+            let tb = &hir.blocks[target.0 as usize];
+            for (idx, &a) in args.iter().enumerate() {
+                if a == pval && idx < tb.params.len() && has_guard_num_use(hir, tb.params[idx]) {
+                    return true;
+                }
+            }
+            false
+        };
+        match &b.term {
+            Terminator::Jump { target, args, .. } if check_edge(*target, args) => return true,
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } if check_edge(*then_bb, then_args) || check_edge(*else_bb, else_args) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn has_f64_to_i32_use(hir: &HirFunction, pval: ValId) -> bool {
