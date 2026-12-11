@@ -1034,6 +1034,41 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
 
             a.buf.bind(lbl_unpack);
+            // Inline fast unpack for the 3 dominant SmallValue kinds (`LLP 0030.002` §2.3,
+            // exact tags from `value_core.rs:56-64`: OBJECT=0, STRING=1, SMI=4), eliminating nested
+            // `call_rel(unpack_sv_stub)` on 95%+ of property loads!
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            let lbl_not_obj_sv = a.buf.new_label();
+            a.test32_rr(SCR1, SCR1); // SV_TAG_OBJECT == 0
+            a.jcc(Cc::Ne, lbl_not_obj_sv);
+            a.mov32_rr(SCR0, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.or_rr(SCR0, SCR1);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_obj_sv);
+            let lbl_not_smi_sv = a.buf.new_label();
+            a.cmp32_ri(SCR1, SV_TAG_SMI as i32); // SV_TAG_SMI == 4
+            a.jcc(Cc::Ne, lbl_not_smi_sv);
+            a.sar32_imm(SCR0, 3);
+            a.cvtsi2sd_r32(F_SCR0, SCR0);
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_smi_sv);
+            let lbl_not_str_sv = a.buf.new_label();
+            a.cmp32_ri(SCR1, SV_TAG_STRING as i32); // SV_TAG_STRING == 1
+            a.jcc(Cc::Ne, lbl_not_str_sv);
+            a.and32_ri(SCR0, !7u32);
+            a.mov_ri64(SCR1, VAL_PTAG_STRING);
+            a.or_rr(SCR0, SCR1);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_str_sv);
             a.call_rel(unpack_lbl);
             a.mov_ri32(SCR1, 1);
             a.ret();

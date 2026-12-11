@@ -486,6 +486,12 @@ impl<'a> X64Asm<'a> {
         self.buf.emit_u32(imm);
     }
 
+    pub fn test_rr(&mut self, a: Gpr, b: Gpr) {
+        self.rex(true, b as u8, 0, a as u8);
+        self.buf.emit_u8(0x85);
+        self.buf.emit_u8(0xC0 | (((b as u8) & 7) << 3) | ((a as u8) & 7));
+    }
+
     pub fn cmp_rr(&mut self, a: Gpr, b: Gpr) {
         self.rex(true, b as u8, 0, a as u8);
         self.buf.emit_u8(0x39);

@@ -1156,8 +1156,9 @@ impl<'a> X64Emitter<'a> {
             // Fast `PIC_OWN_OVERFLOW` write (e.g. MsgPack `Decoder.pos` / `headByte` / `Encoder.pos`!):
             // writes `ov->data[slot] = sv` directly and runs WB on `ov_off` (`SCR2`)!
             a.buf.bind(lbl_try_ov);
+            let lbl_try_add = a.buf.new_label();
             a.cmp32_ri(SCR0, C_PIC_OWN_OVERFLOW as i32);
-            a.jcc(Cc::Ne, lbl_miss);
+            a.jcc(Cc::Ne, lbl_try_add);
             a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32); // ov_off
             a.test32_rr(SCR2, SCR2);
             a.jcc(Cc::E, lbl_miss);
@@ -1175,6 +1176,36 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16);
             a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
             a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);
+            a.jmp(lbl_check_wb);
+
+            // Fast `PIC_ADD_INLINE` transition (`LLP 0030.002` §2.3): add new inline property on
+            // non-frozen `CELL_OBJECT` when `slot < inline_cap` and `proto_epoch` matches!
+            a.buf.bind(lbl_try_add);
+            a.cmp32_ri(SCR0, C_PIC_ADD_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
+            a.shr32_imm(SCR0, 8);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+            a.and32_ri(SCR3, 0x00FF_FFFF);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.cmp32_rr(SCR3, SCR1); // slot < inline_cap (`SCR1`)
+            a.jcc(Cc::Ae, lbl_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_AUX_U32 as i32); // new_shape_id
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2);        // obj_off
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3);       // slot
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 24, SCR0);       // new_shape_id
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);            // val
+            a.call_rel(pack_lbl);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);        // obj_off
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16);       // slot
+            a.mov_rm32(Gpr::Rdi, Gpr::Rbp, OFF_TMP_OUT - 24);   // new_shape_id
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, Gpr::Rdi);       // obj->shape_id = new_shape_id
+            a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);         // obj->slots[slot] = sv
 
             a.buf.bind(lbl_check_wb);
             // Skip write barrier completely for non-pointer SmallValues (SMI / immediate / symbol)!

@@ -137,8 +137,12 @@ pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
     let (_idom, children) = compute_dom_tree(hir);
     let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
     let mut to_kill: Vec<InstId> = Vec::new();
+    let mut op_rewrites: Vec<(InstId, HirOp)> = Vec::new();
     let scope = FactsScope::default();
-    walk_dom(hir, 0, &children, scope, &mut replace, &mut to_kill);
+    walk_dom(hir, 0, &children, scope, &mut replace, &mut to_kill, &mut op_rewrites);
+    for (id, new_op) in op_rewrites {
+        hir.insts[id.0 as usize].op = new_op;
+    }
     for id in to_kill {
         hir.insts[id.0 as usize].dead = true;
     }
@@ -197,8 +201,12 @@ pub fn run_prove_and_opt(hir: &mut HirFunction) {
     let (idom, children) = compute_dom_tree(hir);
     let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
     let mut to_kill: Vec<InstId> = Vec::new();
+    let mut op_rewrites: Vec<(InstId, HirOp)> = Vec::new();
     let scope = FactsScope::default();
-    walk_dom(hir, 0, &children, scope, &mut replace, &mut to_kill);
+    walk_dom(hir, 0, &children, scope, &mut replace, &mut to_kill, &mut op_rewrites);
+    for (id, new_op) in op_rewrites {
+        hir.insts[id.0 as usize].op = new_op;
+    }
     for id in to_kill {
         hir.insts[id.0 as usize].dead = true;
     }
@@ -220,6 +228,7 @@ fn walk_dom(
     mut facts: FactsScope,
     replace: &mut [Option<ValId>],
     to_kill: &mut Vec<InstId>,
+    op_rewrites: &mut Vec<(InstId, HirOp)>,
 ) {
         // Notice: `facts` are propagated along the dominator tree!
         // A loop header `hdr` dominates its loop body, AND if `hdr` has a backedge from the body,
@@ -477,6 +486,34 @@ fn walk_dom(
             HirOp::StoreObjOverflowSlot { obj, ov_slot, val, .. } => {
                 facts.obj_ov_slots.insert((obj, ov_slot), val);
             }
+            HirOp::TaggedStrictEq { a, b } | HirOp::TaggedStrictNeq { a, b } => {
+                // `LLP 0030.003` §2.2.1: if one side is `BoxF64(fa)` and the other has a dominating
+                // `GuardNum(b) -> fb` (e.g. `Delaunay._step`: `triangles[e] === i` where `i` is a
+                // loop param already guarded by `GuardNum`!), fold directly to `F64Cmp(Eq/Neq, fa, fb)`!
+                let cmp_op = if matches!(inst.op, HirOp::TaggedStrictNeq { .. }) {
+                    CmpOp::Neq
+                } else {
+                    CmpOp::Eq
+                };
+                let unboxed_a = match hir.inst(a).op {
+                    HirOp::BoxF64(fa) => Some(fa),
+                    _ => facts.guarded_nums.get(&a).copied(),
+                };
+                let unboxed_b = match hir.inst(b).op {
+                    HirOp::BoxF64(fb) => Some(fb),
+                    _ => facts.guarded_nums.get(&b).copied(),
+                };
+                if let (Some(fa), Some(fb)) = (unboxed_a, unboxed_b) {
+                    op_rewrites.push((
+                        inst_id,
+                        HirOp::F64Cmp {
+                            op: cmp_op,
+                            a: fa,
+                            b: fb,
+                        },
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -513,7 +550,7 @@ fn walk_dom(
                 _ => {}
             }
         }
-        walk_dom(hir, child, children, child_facts, replace, to_kill);
+        walk_dom(hir, child, children, child_facts, replace, to_kill, op_rewrites);
     }
 }
 

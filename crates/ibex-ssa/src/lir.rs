@@ -49,8 +49,12 @@ pub struct LirFunction {
     pub num_root_slots: u16,
     pub num_int_stack: u16,
     pub num_fp_stack: u16,
-    /// Bitmask of `FpReg(0..14)` actually allocated in this function (so x86_64 only saves/restores used XMMs!).
+    /// Bitmask of `FpReg(0..14)` actually allocated in this function.
     pub used_fp_mask: u16,
+    /// Bitmask of caller-saved `GpReg(1..5)` (`r8, r9, r10, rcx`) live across ANY `MAY_GC` / call op (`LLP 0030.002` §2.2.1).
+    pub call_live_gp_mask: u8,
+    /// Bitmask of `FpReg(0..14)` live across ANY `MAY_GC` / call op (`LLP 0030.002` §2.2.1).
+    pub call_live_fp_mask: u16,
     pub block_live_in: Vec<Vec<ValId>>,
     pub block_live_out: Vec<Vec<ValId>>,
     /// True if any instruction in the function may trigger GC.
@@ -197,13 +201,34 @@ pub fn allocate_registers_for_target(
         }
     }
 
-    // 2. Identify every `ValId` that is live *across* any `Effect::MAY_GC` safepoint.
+    // 2. Identify every `ValId` that is live *across* any `Effect::MAY_GC` safepoint (for RootSlots)
+    //    AND every `ValId` live across ANY C helper call (incl. `FuelCheck`, `F64Floor`, `F64Bin(Mod)`,
+    //    `TaggedStrictEq`, `ToTruthy`, `TaggedTypeOf`, `TaggedToNum`, backedge `SlowBudget`, etc.!).
     let mut crosses_gc = vec![false; nvals];
-    let crosses_call = vec![false; nvals];
+    let mut crosses_helper = vec![false; nvals];
     let mut live_cur = vec![0u64; words];
     for (bi, b) in hir.blocks.iter().enumerate() {
         let base = bi * words;
         live_cur.copy_from_slice(&live_out[base..base + words]);
+        let has_backedge = matches!(
+            b.term,
+            Terminator::Jump { is_backedge: true, .. }
+                | Terminator::Branch { then_backedge: true, .. }
+                | Terminator::Branch { else_backedge: true, .. }
+        );
+        if has_backedge {
+            for (w, &bits) in live_cur.iter().enumerate() {
+                let mut m = bits;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    let vi = (w << 6) + tz;
+                    if vi < nvals {
+                        crosses_helper[vi] = true;
+                    }
+                    m &= m - 1;
+                }
+            }
+        }
         match &b.term {
             Terminator::Return(v) => bs_set(&mut live_cur, 0, *v),
             Terminator::Jump { args, .. } => {
@@ -235,14 +260,30 @@ pub fn allocate_registers_for_target(
             }
             bs_clear(&mut live_cur, 0, inst.val);
             let eff = inst.op.effect();
-            if eff.has(Effect::MAY_GC) {
+            let may_gc = eff.has(Effect::MAY_GC);
+            let may_helper = may_gc
+                || matches!(
+                    inst.op,
+                    HirOp::FuelCheck { .. }
+                        | HirOp::F64Floor(_)
+                        | HirOp::F64Bin { op: crate::hir::NumBinOp::Mod, .. }
+                        | HirOp::TaggedStrictEq { .. }
+                        | HirOp::TaggedStrictNeq { .. }
+                        | HirOp::ToTruthy(_)
+                        | HirOp::TaggedTypeOf(_)
+                        | HirOp::TaggedToNum { .. }
+                );
+            if may_helper {
                 for (w, &bits) in live_cur.iter().enumerate() {
                     let mut m = bits;
                     while m != 0 {
                         let tz = m.trailing_zeros() as usize;
                         let vi = (w << 6) + tz;
                         if vi < nvals {
-                            crosses_gc[vi] = true;
+                            if may_gc {
+                                crosses_gc[vi] = true;
+                            }
+                            crosses_helper[vi] = true;
                         }
                         m &= m - 1;
                     }
@@ -256,6 +297,7 @@ pub fn allocate_registers_for_target(
             }
         }
     }
+    let crosses_call = vec![false; nvals];
 
     // 3. Compute linear instruction order & live intervals `[start, end]` for greedy register coloring.
     // Identify blocks inside natural loops (`target_bb <= bi`) so loop-used values get register priority
@@ -571,6 +613,18 @@ pub fn allocate_registers_for_target(
         }
     }
 
+    let mut call_live_gp_mask: u8 = 0;
+    let mut call_live_fp_mask: u16 = 0;
+    for (vi, &loc) in val_loc.iter().enumerate() {
+        if crosses_helper[vi] {
+            match loc {
+                Loc::GpReg(r) if r >= 1 => call_live_gp_mask |= 1u8 << r,
+                Loc::FpReg(r) => call_live_fp_mask |= 1u16 << r,
+                _ => {}
+            }
+        }
+    }
+
     let bs_to_vec = |slice: &[u64]| -> Vec<ValId> {
         let mut v = Vec::new();
         for (w, &bits) in slice.iter().enumerate() {
@@ -599,6 +653,8 @@ pub fn allocate_registers_for_target(
         num_int_stack,
         num_fp_stack,
         used_fp_mask,
+        call_live_gp_mask,
+        call_live_fp_mask,
         block_live_in,
         block_live_out,
         has_gc_safepoint,

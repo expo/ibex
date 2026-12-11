@@ -69,6 +69,8 @@ pub const VM_OFF_JIT_HELPERS: usize = core::mem::offset_of!(VmState, jit_helpers
 #[cfg(feature = "jit")]
 pub const VM_OFF_JIT_FNS: usize = core::mem::offset_of!(VmState, jit_fns);
 #[cfg(feature = "jit")]
+pub const VM_OFF_JIT_HOTNESS: usize = core::mem::offset_of!(VmState, jit_hotness);
+#[cfg(feature = "jit")]
 pub const VM_OFF_JIT_DEPTH: usize = core::mem::offset_of!(VmState, jit_depth);
 
 pub const FP_OFF_SAVED_IP: usize = core::mem::offset_of!(CallFrame, saved_ip);

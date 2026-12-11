@@ -496,25 +496,32 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
-    /// Save caller-saved allocatable GPRs (`r8, r9, r10, rcx` = 32 bytes, keeps 16B alignment!),
-    /// invoke `vm->jit_helpers[helper]`, reload `R_CAGE`, and restore `r8, r9, r10, rcx`.
-    /// Caller sets up `rdi, rsi, rdx, rcx, r8, r9` AFTER `save_caller_gprs` (or passes args in
-    /// registers before calling `emit_call_helper_raw`).
+    /// Save ONLY caller-saved allocatable GPRs (`r8, r9, r10, rcx`) and XMMs (`xmm0..xmm13`) that
+    /// are actually live across a `MAY_GC`/call site (`LLP 0030.002` §2.2.1 — often 0 XMMs and 0 GPRs
+    /// in call-heavy object code!), preserving 16-byte stack alignment!
     pub(super) fn emit_save_alloc_caller_gprs(&mut self) {
-        let mask = self.lir.used_fp_mask;
+        let gp_mask = self.lir.call_live_gp_mask;
+        let fp_mask = self.lir.call_live_fp_mask;
         let mut a = X64Asm::new(&mut self.buf);
-        a.push(Gpr::R8);
-        a.push(Gpr::R9);
-        a.push(Gpr::R10);
-        a.push(Gpr::Rcx);
-        // Save ONLY the allocatable XMM registers actually used by this function (16B-aligned)!
-        if mask != 0 {
-            let n = mask.count_ones() as i32;
+        if gp_mask != 0 {
+            let mut n_gp = 0usize;
+            for (i, &gr) in ALLOC_GP.iter().enumerate().skip(1) {
+                if (gp_mask & (1u8 << i)) != 0 {
+                    a.push(gr);
+                    n_gp += 1;
+                }
+            }
+            if (n_gp & 1) != 0 {
+                a.sub_ri32(Gpr::Rsp, 8);
+            }
+        }
+        if fp_mask != 0 {
+            let n = fp_mask.count_ones() as i32;
             let bytes = ((n * 8) + 15) & !15;
             a.sub_ri32(Gpr::Rsp, bytes);
             let mut slot = 0i32;
             for (i, &xr) in ALLOC_FP.iter().enumerate() {
-                if (mask & (1u16 << i)) != 0 {
+                if (fp_mask & (1u16 << i)) != 0 {
                     a.movsd_mr(Gpr::Rsp, slot * 8, xr);
                     slot += 1;
                 }
@@ -523,24 +530,34 @@ impl<'a> X64Emitter<'a> {
     }
 
     pub(super) fn emit_restore_alloc_caller_gprs(&mut self) {
-        let mask = self.lir.used_fp_mask;
+        let gp_mask = self.lir.call_live_gp_mask;
+        let fp_mask = self.lir.call_live_fp_mask;
         let mut a = X64Asm::new(&mut self.buf);
-        if mask != 0 {
-            let n = mask.count_ones() as i32;
+        if fp_mask != 0 {
+            let n = fp_mask.count_ones() as i32;
             let bytes = ((n * 8) + 15) & !15;
             let mut slot = 0i32;
             for (i, &xr) in ALLOC_FP.iter().enumerate() {
-                if (mask & (1u16 << i)) != 0 {
+                if (fp_mask & (1u16 << i)) != 0 {
                     a.movsd_rm(xr, Gpr::Rsp, slot * 8);
                     slot += 1;
                 }
             }
             a.add_ri32(Gpr::Rsp, bytes);
         }
-        a.pop(Gpr::Rcx);
-        a.pop(Gpr::R10);
-        a.pop(Gpr::R9);
-        a.pop(Gpr::R8);
+        if gp_mask != 0 {
+            let n_gp = (1..ALLOC_GP.len())
+                .filter(|&i| (gp_mask & (1u8 << i)) != 0)
+                .count();
+            if (n_gp & 1) != 0 {
+                a.add_ri32(Gpr::Rsp, 8);
+            }
+            for (i, &gr) in ALLOC_GP.iter().enumerate().skip(1).rev() {
+                if (gp_mask & (1u8 << i)) != 0 {
+                    a.pop(gr);
+                }
+            }
+        }
     }
 
     pub(super) fn emit_call_helper(&mut self, id: JitHelperId) {

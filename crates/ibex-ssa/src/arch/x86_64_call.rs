@@ -128,17 +128,29 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32(SCR1, R_VM, VM_OFF_NUM_FUNCS as i32);
             a.cmp32_rr(SCR3, SCR1);
             a.jcc(Cc::Ae, lbl_miss);
-            a.mov_rm64_sib(SCR0, Gpr::Rdi, SCR3, 8, 0); // SCR0 = jf
+            a.mov_rm64_sib(SCR0, Gpr::Rdi, SCR3, 8, 0); // SCR0 = jf (may be NULL -> direct C JIT->INT if declined!)
+            let lbl_have_jf = a.buf.new_label();
             a.xor32_rr(SCR1, SCR1);
             a.cmp_rr(SCR0, SCR1);
+            a.jcc(Cc::Ne, lbl_have_jf);
+            // `jf == NULL`: check `vm->jit_hotness != NULL && vm->jit_hotness[cfid] == 0xFFFF` (already declined,
+            // so no hotness decrement or compile trigger needed!), then proceed with prepared-frame C JIT->INT!
+            a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_JIT_HOTNESS as i32);
+            a.cmp_rr(Gpr::Rdi, SCR1);
             a.jcc(Cc::E, lbl_miss);
+            a.movzx_rm16_sib(SCR1, Gpr::Rdi, SCR3, 2, 0);
+            a.cmp32_ri(SCR1, 0xFFFF);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.buf.bind(lbl_have_jf);
 
-            // 3. Load `cfm = &vm->funcs[cfid]`, check `!CLASS_CTOR` && `nregs <= 96` (covers MiniSearch `recurse`
-            //    with 44 regs & Delaunator `_legalize`/`update` without falling back to C FFI!).
+            // 3. Load `cfm = &vm->funcs[cfid]`, check `cfm->code != NULL`, `!CLASS_CTOR` && `nregs <= 96`!
             a.lea_sib(SCR1, SCR3, SCR3, 2, 0);
             a.shl32_imm(SCR1, 4);
             a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_FUNCS as i32);
             a.add_rr(Gpr::Rdi, SCR1);
+            a.mov_rm64(SCR1, Gpr::Rdi, FM_OFF_CODE as i32);
+            a.test_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_miss);
             a.movzx_rm16(SCR1, Gpr::Rdi, FM_OFF_FLAGS as i32);
             a.test32_ri(SCR1, C_FUNC_FLAG_CLASS_CTOR);
             a.jcc(Cc::Ne, lbl_miss);
@@ -239,22 +251,48 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
             a.mov_mr32(SCR2, FP_OFF_MOD_ID as i32, SCR3);
 
-            // Set `vm->fp = nxt`, `vm->jit_depth++`, pop `nxt` & `jf`!
+            // Set `vm->fp = nxt`, pop `nxt` & `jf`!
+            // If `jf != NULL`: bump `jit_depth`, invoke `jf(vm, nxt, &OFF_TMP_OUT)`, dec `jit_depth`.
+            // If `jf == NULL`: invoke C `ibex_aot_enter_interp_prepared(vm, nxt, cfm, &OFF_TMP_OUT)` directly
+            // (which owns its own single `jit_depth++`/`--`, avoiding double-increment!).
             a.mov_mr64(R_VM, VM_OFF_FP as i32, SCR2);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_JIT_DEPTH as i32);
-            a.add_ri32(SCR3, 1);
-            a.mov_mr32(R_VM, VM_OFF_JIT_DEPTH as i32, SCR3);
             a.pop(SCR2); // nxt
             a.pop(SCR0); // jf (`rsp % 16 == 0`!)
         }
         self.emit_save_alloc_caller_gprs();
         {
+            let lbl_call_interp = self.buf.new_label();
+            let lbl_call_done = self.buf.new_label();
             let mut a = X64Asm::new(&mut self.buf);
+            a.test_rr(SCR0, SCR0);
+            a.jcc(Cc::E, lbl_call_interp);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_JIT_DEPTH as i32);
+            a.add_ri32(SCR3, 1);
+            a.mov_mr32(R_VM, VM_OFF_JIT_DEPTH as i32, SCR3);
             a.mov_rr(Gpr::R11, SCR0); // jf
             a.mov_rr(Gpr::Rdi, R_VM);
             a.mov_rr(Gpr::Rsi, SCR2); // nxt
             a.lea(Gpr::Rdx, Gpr::Rbp, OFF_TMP_OUT);
             a.call_r(Gpr::R11);
+            a.dec_m32(R_VM, VM_OFF_JIT_DEPTH as i32);
+            a.jmp(lbl_call_done);
+
+            a.buf.bind(lbl_call_interp);
+            // Load `cfm = &vm->funcs[nxt->fn_id]` (`rdx`) and call `EnterInterpPrepared(vm, nxt, cfm, &OFF_TMP_OUT)`!
+            // NOTE: `SCR2` is `Gpr::Rdx`, so move `nxt` into `Gpr::Rsi` FIRST before clobbering `Gpr::Rdx`!
+            a.mov_rr(Gpr::Rsi, SCR2); // 2nd arg: nxt (`rsi`)
+            a.mov_rm32(SCR0, Gpr::Rsi, FP_OFF_FN_ID as i32); // cfid (`rax`)
+            a.lea_sib(SCR1, SCR0, SCR0, 2, 0);
+            a.shl32_imm(SCR1, 4);
+            a.mov_rm64(Gpr::Rdx, R_VM, VM_OFF_FUNCS as i32);
+            a.add_rr(Gpr::Rdx, SCR1); // 3rd arg: cfm (`rdx`)
+            a.mov_rr(Gpr::Rdi, R_VM); // 1st arg: vm (`rdi`)
+            a.lea(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT); // 4th arg: out_ret (`rcx`)
+            a.mov_rm64(Gpr::R11, R_VM, VM_OFF_JIT_HELPERS as i32);
+            a.mov_rm64(Gpr::R11, Gpr::R11, ((JitHelperId::EnterInterpPrepared as usize) * 8) as i32);
+            a.call_r(Gpr::R11);
+
+            a.buf.bind(lbl_call_done);
             a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
             // Invalidate per-frame TypedArray cache ONLY if this function actually uses it!
             if self.uses_ta_cache {
@@ -267,7 +305,6 @@ impl<'a> X64Emitter<'a> {
         self.emit_restore_alloc_caller_gprs();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.dec_m32(R_VM, VM_OFF_JIT_DEPTH as i32);
             a.cmp32_ri(Gpr::Rax, STATUS_BUDGET);
             a.jcc(Cc::E, lbl_ret_ok);
             a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);

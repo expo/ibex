@@ -730,6 +730,19 @@ pub fn build_hir(
                                     && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
                                 {
                                     known_ta_kind[dst as usize] = Some(tk);
+                                    // `LLP 0030.003` §2.2.2: eagerly guard `this.<ta_slot>` right at its
+                                    // entry/preheader `LoadObjSlot` (when `!despec`), so `promote_typed_array_loops`
+                                    // hoists `LoadTaDataPtr` + `ArrOrTaLen` out of loops even when `GetByVal` sits
+                                    // inside a conditional block (`Delaunay._step` `bb14` `halfedges[e]`)!
+                                    if cfg.specialize_typed_loops && bi == 0 {
+                                        let loaded = regs[dst as usize];
+                                        regs[dst as usize] = hir.emit(
+                                            bb,
+                                            pc,
+                                            ValueType::TAGGED_OBJECT,
+                                            HirOp::GuardTypedArray { val: loaded, kind: tk, deopt },
+                                        );
+                                    }
                                 }
                             }
                             IcHint::MonoOwnOverflow { shape_id, ov_slot } if shape_id != 0 => {
