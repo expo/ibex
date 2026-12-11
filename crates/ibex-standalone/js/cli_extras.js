@@ -5,14 +5,20 @@ export function init(host, handle) {
   const { Buffer, modules } = handle._ctx;
   const { Transform } = modules["node:stream"];
 
-  function toBuf(input) {
-    return typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+  // Pass TypedArray/ArrayBuffer views zero-copy straight to Rust `with_bytes` (`LLP 0031` Slice 1A).
+  function toHostBytes(input, enc) {
+    if (typeof input === "string") {
+      if (!enc || enc === "utf8" || enc === "utf-8") return input;
+      return Buffer.from(input, enc);
+    }
+    if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) return input;
+    return Buffer.from(input);
   }
 
   // --- node:zlib (when Rust zlib ops are linked) ---
   if (typeof host.zlibOp === "function") {
     function runZlib(kind, input) {
-      const raw = host.zlibOp(kind, toBuf(input));
+      const raw = host.zlibOp(kind, toHostBytes(input));
       return new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
     }
     function cbWrap(syncFn) {
@@ -101,23 +107,57 @@ export function init(host, handle) {
     }
 
     function timingSafeEqual(a, b) {
-      const ba = Buffer.from(a);
-      const bb = Buffer.from(b);
-      if (ba.length !== bb.length) throw new RangeError("Input buffers must have the same byte length");
-      return host.cryptoTimingSafeEqual(ba, bb);
+      if (!(ArrayBuffer.isView(a) || a instanceof ArrayBuffer) || !(ArrayBuffer.isView(b) || b instanceof ArrayBuffer)) {
+        const ba = Buffer.from(a);
+        const bb = Buffer.from(b);
+        if (ba.byteLength !== bb.byteLength) throw new RangeError("Input buffers must have the same byte length");
+        return host.cryptoTimingSafeEqual(ba, bb);
+      }
+      if (a.byteLength !== b.byteLength) throw new RangeError("Input buffers must have the same byte length");
+      return host.cryptoTimingSafeEqual(a, b);
     }
 
+    // Streaming zero-copy Rust Hash & Hmac handles (`LLP 0031` Slice 1A):
+    // - 0 updates / 1 update uses direct one-shot `cryptoHash`/`cryptoHmac` with 0 handle table overhead.
+    // - 2+ updates upgrades lazily to an incremental Rust `StreamingHash`/`StreamingHmac` handle,
+    //   eliminating JS `Buffer.from` copies and `Buffer.concat` memory amplification.
     class Hash {
-      constructor(alg) { this._alg = String(alg).toLowerCase(); this._chunks = []; this._done = false; }
+      constructor(alg) {
+        this._alg = String(alg).toLowerCase();
+        this._id = 0;
+        this._first = null;
+        this._hasFirst = false;
+        this._done = false;
+      }
       update(data, enc) {
         if (this._done) throw new Error("Digest already called");
-        this._chunks.push(typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data));
+        const chunk = toHostBytes(data, enc);
+        if (this._id !== 0) {
+          host.cryptoHashUpdate(this._id, chunk);
+        } else if (!this._hasFirst) {
+          this._first = chunk;
+          this._hasFirst = true;
+        } else {
+          this._id = host.cryptoHashInit(this._alg);
+          host.cryptoHashUpdate(this._id, this._first);
+          this._first = null;
+          host.cryptoHashUpdate(this._id, chunk);
+        }
         return this;
       }
       digest(enc) {
         if (this._done) throw new Error("Digest already called");
         this._done = true;
-        const raw = host.cryptoHash(this._alg, Buffer.concat(this._chunks));
+        let raw;
+        if (this._id !== 0) {
+          const id = this._id;
+          this._id = 0;
+          raw = host.cryptoHashDigest(id);
+        } else {
+          const first = this._hasFirst ? this._first : "";
+          this._first = null;
+          raw = host.cryptoHash(this._alg, first);
+        }
         const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
         return enc ? buf.toString(enc) : buf;
       }
@@ -126,19 +166,44 @@ export function init(host, handle) {
     class Hmac {
       constructor(alg, key) {
         this._alg = String(alg).toLowerCase();
-        this._key = toBuf(key);
-        this._chunks = [];
+        this._key = toHostBytes(key);
+        this._id = 0;
+        this._first = null;
+        this._hasFirst = false;
         this._done = false;
       }
       update(data, enc) {
         if (this._done) throw new Error("Digest already called");
-        this._chunks.push(typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data));
+        const chunk = toHostBytes(data, enc);
+        if (this._id !== 0) {
+          host.cryptoHmacUpdate(this._id, chunk);
+        } else if (!this._hasFirst) {
+          this._first = chunk;
+          this._hasFirst = true;
+        } else {
+          this._id = host.cryptoHmacInit(this._alg, this._key);
+          this._key = null;
+          host.cryptoHmacUpdate(this._id, this._first);
+          this._first = null;
+          host.cryptoHmacUpdate(this._id, chunk);
+        }
         return this;
       }
       digest(enc) {
         if (this._done) throw new Error("Digest already called");
         this._done = true;
-        const raw = host.cryptoHmac(this._alg, this._key, Buffer.concat(this._chunks));
+        let raw;
+        if (this._id !== 0) {
+          const id = this._id;
+          this._id = 0;
+          raw = host.cryptoHmacDigest(id);
+        } else {
+          const first = this._hasFirst ? this._first : "";
+          const key = this._key;
+          this._first = null;
+          this._key = null;
+          raw = host.cryptoHmac(this._alg, key, first);
+        }
         const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
         return enc ? buf.toString(enc) : buf;
       }
@@ -148,7 +213,7 @@ export function init(host, handle) {
     function createHmac(alg, key) { return new Hmac(alg, key); }
 
     function pbkdf2Sync(password, salt, iterations, keylen, digest) {
-      const raw = host.cryptoPbkdf2(toBuf(password), toBuf(salt), Number(iterations), Number(keylen), String(digest).toLowerCase());
+      const raw = host.cryptoPbkdf2(toHostBytes(password), toHostBytes(salt), Number(iterations), Number(keylen), String(digest).toLowerCase());
       return new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
     }
     function pbkdf2(password, salt, iterations, keylen, digest, cb) {
@@ -158,7 +223,7 @@ export function init(host, handle) {
     }
 
     function hkdfSync(digest, ikm, salt, info, keylen) {
-      const raw = host.cryptoHkdf(String(digest).toLowerCase(), toBuf(ikm), toBuf(salt), toBuf(info), Number(keylen));
+      const raw = host.cryptoHkdf(String(digest).toLowerCase(), toHostBytes(ikm), toHostBytes(salt), toHostBytes(info), Number(keylen));
       return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
     }
 

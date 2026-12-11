@@ -844,11 +844,29 @@ pub fn make_server_request(
         scope.get(h_hdrs),
         scope.get(h_body),
         scope.get(h_sig),
+        Value::TRUE,
     ];
     scope
         .vm()
         .call_value(func, Value::UNDEFINED, &args)
         .map_err(|e| VmError::Thrown(scope.vm().format_value(e)))
+}
+
+/// Return the private `(requestMakeServer, responseTakeForServer)` JS helpers from
+/// `WEB_SLOT_FETCH` so an embedder HTTP server shim can invoke them directly in JS without
+/// re-marshaling strings/headers/bytes through Rust (`LLP 0031` Slice 1C).
+///
+/// @ref LLP 0031#slice-1c--delete-ibexserve-double-allocation-round-trip--trim-response-ffi-b1 — direct WebCore server helpers
+pub fn get_server_fetch_helpers(vm: &mut Vm) -> Result<(Value, Value), VmError> {
+    let slot = vm.web_slot(WEB_SLOT_FETCH);
+    if slot.is_undefined() {
+        return Err(VmError::Internal("web-fetch tier is not installed".into()));
+    }
+    let a_req = vm.roots.atoms.intern("requestMakeServer");
+    let a_resp = vm.roots.atoms.intern("responseTakeForServer");
+    let req_fn = get_prop_by_atom(vm, slot, a_req);
+    let resp_fn = get_prop_by_atom(vm, slot, a_resp);
+    Ok((req_fn, resp_fn))
 }
 
 /// Extract `{ status, statusText, headers, rawBytes, stream }` from a JS `Response` for server

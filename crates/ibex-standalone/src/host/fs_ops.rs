@@ -1,8 +1,8 @@
 //! Tier 1 OS filesystem host operations with faithful Node `err.code` (`LLP 0019`).
 
 use super::{
-    EMBEDDED_VFS, alloc_str_array, alloc_str_val, alloc_u8_array, extract_bytes, set_prop,
-    throw_errno, throw_io,
+    EMBEDDED_VFS, alloc_str_array, alloc_str_val, alloc_u8_array, set_prop, throw_errno, throw_io,
+    with_bytes,
 };
 use ibex_heap::ElementsKind;
 use ibex_value::Value;
@@ -148,20 +148,19 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         }
         OP_FS_WRITE_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            fs::write(&path, &bytes).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
+            let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let res = with_bytes(vm, data_val, |bytes| fs::write(&path, bytes))?;
+            res.map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
         OP_FS_APPEND_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            f.write_all(&bytes)
-                .map_err(|e| throw_errno(vm, &e, "write", Some(&path)))?;
+            let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let res = with_bytes(vm, data_val, |bytes| -> io::Result<()> {
+                let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
+                f.write_all(bytes)
+            })?;
+            res.map_err(|e| throw_errno(vm, &e, "write", Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
         OP_FS_EXISTS => {
@@ -556,7 +555,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         }
         OP_FS_WRITE_FD => {
             let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+            let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let pos = match args.get(2).and_then(|v| v.as_f64()) {
                 Some(n) if !n.is_finite() || n < 0.0 => {
                     return Err(throw_io(
@@ -567,16 +566,19 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 Some(n) => Some(n as u64),
                 None => None,
             };
-            let res: io::Result<usize> = FD_TABLE.with(|t| {
-                let mut t = t.borrow_mut();
-                let f =
-                    t.1.get_mut(&fd)
+            let res: io::Result<usize> = with_bytes(vm, data_val, |bytes| {
+                FD_TABLE.with(|t| {
+                    let mut t = t.borrow_mut();
+                    let f = t
+                        .1
+                        .get_mut(&fd)
                         .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
-                if let Some(off) = pos {
-                    f.seek(SeekFrom::Start(off))?;
-                }
-                f.write(&bytes)
-            });
+                    if let Some(off) = pos {
+                        f.seek(SeekFrom::Start(off))?;
+                    }
+                    f.write(bytes)
+                })
+            })?;
             let written = res.map_err(|e| throw_errno(vm, &e, "write", None))?;
             Ok(Value::from_f64(written as f64))
         }

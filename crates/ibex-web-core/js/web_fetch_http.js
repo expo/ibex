@@ -9,6 +9,11 @@
 export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
+  const INTERNAL_CTOR = {};
+
+  function isNullBodyStatusFast(status) {
+    return status === 101 || status === 204 || status === 205 || status === 304;
+  }
 
   function extractBody(object) {
     if (object === null || object === undefined) {
@@ -278,6 +283,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         return r;
       };
       // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-stream buffered/streaming Response extraction for Ibex.serve
+      // @ref LLP 0031#slice-1c--delete-ibexserve-double-allocation-round-trip--trim-response-ffi-b1 — JS null-body status check
       responseTakeForServer = (resp) => {
         if (resp === null || resp === undefined || typeof resp !== "object" || !(#status in resp)) {
           throw new TypeError("Ibex.serve fetch handler must return a Response");
@@ -294,7 +300,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         const status = resp.#status;
         const statusText = resp.#statusText;
         const headers = dataInternal.headersGetRawEntries(resp.#headers);
-        if (bridge.isNullBodyStatus(status) || (!resp.#hadBody && resp.#body === null && resp.#rawBytes === null)) {
+        if (isNullBodyStatusFast(status) || (!resp.#hadBody && resp.#body === null && resp.#rawBytes === null)) {
           return { status, statusText, headers, rawBytes: null, stream: null };
         }
         if (resp.#body === null && resp.#rawBytes !== null) {
@@ -310,6 +316,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     constructor(body = null, init = undefined) {
+      if (body === INTERNAL_CTOR) return;
       let status = 200;
       let statusText = "";
       let initHeaders = undefined;
@@ -330,8 +337,10 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (!Number.isInteger(status) || status < 200 || status > 599) {
         throw new RangeError("Failed to construct 'Response': The status provided (" + status + ") is outside the range [200, 599].");
       }
-      bridge.validateStatusText(statusText);
-      if (body !== null && body !== undefined && bridge.isNullBodyStatus(status)) {
+      if (statusText.length !== 0) {
+        bridge.validateStatusText(statusText);
+      }
+      if (body !== null && body !== undefined && isNullBodyStatusFast(status)) {
         throw new TypeError("Failed to construct 'Response': Response with null body status cannot have body");
       }
       this.#status = status;
@@ -341,8 +350,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       this.#body = extracted.stream;
       this.#rawBytes = extracted.bytes;
       this.#hadBody = extracted.stream !== null || extracted.bytes !== null;
-      if (extracted.contentType !== null && !this.#headers.has("content-type")) {
-        this.#headers.append("content-type", extracted.contentType);
+      if (extracted.contentType !== null && !dataInternal.headersHasTrusted(this.#headers, "content-type")) {
+        dataInternal.headersAppendTrusted(this.#headers, "content-type", extracted.contentType);
       }
     }
 
@@ -464,8 +473,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         throw new TypeError("Failed to execute 'json' on 'Response': Value is not JSON serializable");
       }
       const r = new Response(UTF8_ENC.encode(encoded), init);
-      if (!r.#headers.has("content-type")) {
-        r.#headers.set("content-type", "application/json");
+      if (!dataInternal.headersHasTrusted(r.#headers, "content-type")) {
+        dataInternal.headersAppendTrusted(r.#headers, "content-type", "application/json");
       }
       return r;
     }
@@ -520,11 +529,14 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         };
       };
       // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-copy inbound server Request builder
-      requestMakeServer = (method, url, headerPairs, ownedBodyOrNull, signal) => {
-        const r = new Request(url);
+      // @ref LLP 0031#slice-1c--delete-ibexserve-double-allocation-round-trip--trim-response-ffi-b1 — sentinel Request bypass & trusted wire headers
+      requestMakeServer = (method, url, headerPairs, ownedBodyOrNull, signal, trustedHeaders = false) => {
+        const r = new Request(INTERNAL_CTOR);
         r.#method = String(method);
         r.#url = String(url);
-        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        r.#headers = trustedHeaders
+          ? dataInternal.headersMakeTrustedImmutable(headerPairs ?? [])
+          : dataInternal.headersMakeImmutable(headerPairs ?? []);
         r.#signal = signal ?? coreInternal.createAbortSignal(false, undefined);
         if (ownedBodyOrNull !== null && ownedBodyOrNull !== undefined) {
           r.#bodyBytes = ownedBodyOrNull;
@@ -538,6 +550,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     constructor(input, init = undefined) {
+      if (input === INTERNAL_CTOR) return;
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to construct 'Request': 1 argument required.");
       }
@@ -777,6 +790,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     requestExtractSync,
     requestMakeServer,
     headersMakeImmutable: dataInternal.headersMakeImmutable,
+    headersMakeTrustedImmutable: dataInternal.headersMakeTrustedImmutable,
     headersGetRawEntries: dataInternal.headersGetRawEntries,
     blobIsBlob: dataInternal.blobIsBlob,
     blobGetBytes: dataInternal.blobGetBytes,

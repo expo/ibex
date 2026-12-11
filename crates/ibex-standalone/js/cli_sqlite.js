@@ -5,22 +5,14 @@ export function init(bridge, _handle) {
   const mods = globalThis.__ibex_node_modules;
   if (!bridge.sqliteOpen) return;
 
-  function splitParams(args) {
-    if (
-      args.length === 1 &&
-      args[0] !== null &&
-      typeof args[0] === "object" &&
-      !Array.isArray(args[0]) &&
-      !(args[0] instanceof Uint8Array) &&
-      !(args[0] instanceof ArrayBuffer)
-    ) {
-      const obj = args[0];
-      const keys = Object.keys(obj);
-      const vals = new Array(keys.length);
-      for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
-      return { isNamed: true, keys, vals };
-    }
-    return { isNamed: false, keys: null, vals: args };
+  function isNamedObj(a0) {
+    return (
+      a0 !== null &&
+      typeof a0 === "object" &&
+      !Array.isArray(a0) &&
+      !(a0 instanceof Uint8Array) &&
+      !(a0 instanceof ArrayBuffer)
+    );
   }
 
   class StatementSync {
@@ -33,18 +25,39 @@ export function init(bridge, _handle) {
     }
     run(...args) {
       const id = this._db._ensureOpen();
-      const { isNamed, keys, vals } = splitParams(args);
-      return bridge.sqliteRun(id, this._sql, isNamed, keys, vals);
+      if (args.length === 0) return bridge.sqliteRun(id, this._sql, false, null, null);
+      if (args.length === 1 && isNamedObj(args[0])) {
+        const obj = args[0];
+        const keys = Object.keys(obj);
+        const vals = new Array(keys.length);
+        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
+        return bridge.sqliteRun(id, this._sql, true, keys, vals);
+      }
+      return bridge.sqliteRun(id, this._sql, false, null, args);
     }
     get(...args) {
       const id = this._db._ensureOpen();
-      const { isNamed, keys, vals } = splitParams(args);
-      return bridge.sqliteGet(id, this._sql, isNamed, keys, vals);
+      if (args.length === 0) return bridge.sqliteGet(id, this._sql, false, null, null);
+      if (args.length === 1 && isNamedObj(args[0])) {
+        const obj = args[0];
+        const keys = Object.keys(obj);
+        const vals = new Array(keys.length);
+        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
+        return bridge.sqliteGet(id, this._sql, true, keys, vals);
+      }
+      return bridge.sqliteGet(id, this._sql, false, null, args);
     }
     all(...args) {
       const id = this._db._ensureOpen();
-      const { isNamed, keys, vals } = splitParams(args);
-      return bridge.sqliteAll(id, this._sql, isNamed, keys, vals);
+      if (args.length === 0) return bridge.sqliteAll(id, this._sql, false, null, null);
+      if (args.length === 1 && isNamedObj(args[0])) {
+        const obj = args[0];
+        const keys = Object.keys(obj);
+        const vals = new Array(keys.length);
+        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
+        return bridge.sqliteAll(id, this._sql, true, keys, vals);
+      }
+      return bridge.sqliteAll(id, this._sql, false, null, args);
     }
     iterate(...args) {
       return this.all(...args)[Symbol.iterator]();

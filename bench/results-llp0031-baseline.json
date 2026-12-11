@@ -1,0 +1,162 @@
+{
+  "meta": {
+    "date": "2026-12-11T03:41:18.146Z",
+    "samples": 5,
+    "engines": [
+      "ibex",
+      "bun",
+      "node"
+    ],
+    "ibexBin": "/home/ccheever/projects/ibex3/target/release/ibex"
+  },
+  "pillars": {
+    "r1_r2": {
+      "ibex": {
+        "parityHash": "113000:175000:350000:83500:9437484",
+        "peakRssMiB": 19.92,
+        "text_c1_ms": 206.81,
+        "text_c1_rps": 4835,
+        "json_c1_ms": 275.68,
+        "json_c1_rps": 3627,
+        "json_c8_ms": 125.1,
+        "json_c8_rps": 15987,
+        "mcp_c1_ms": 87.67,
+        "mcp_c1_rps": 5703,
+        "sse3m_ms": 18.1
+      },
+      "bun": {
+        "parityHash": "113000:175000:350000:83500:9437484",
+        "peakRssMiB": 56.77,
+        "text_c1_ms": 78.97,
+        "text_c1_rps": 12664,
+        "json_c1_ms": 75.8,
+        "json_c1_rps": 13192,
+        "json_c8_ms": 102.35,
+        "json_c8_rps": 19541,
+        "mcp_c1_ms": 48.15,
+        "mcp_c1_rps": 10385,
+        "sse3m_ms": 29.21
+      },
+      "node": {
+        "parityHash": "113000:175000:350000:83500:9437484",
+        "peakRssMiB": 71.13,
+        "text_c1_ms": 81.12,
+        "text_c1_rps": 12328,
+        "json_c1_ms": 90.11,
+        "json_c1_rps": 11098,
+        "json_c8_ms": 95.28,
+        "json_c8_rps": 20991,
+        "mcp_c1_ms": 46.94,
+        "mcp_c1_rps": 10651,
+        "sse3m_ms": 8.03
+      }
+    },
+    "r3": {
+      "ibex": {
+        "parityHash": "51364300:100197788",
+        "insert10kMs": 19.78,
+        "all100x1kMs": 71.23,
+        "get20kMs": 45.93,
+        "peakRssMiB": 18.72
+      },
+      "bun": {
+        "parityHash": "51364300:100197788",
+        "insert10kMs": 11.29,
+        "all100x1kMs": 47.67,
+        "get20kMs": 21.44,
+        "peakRssMiB": 70.5
+      },
+      "node": {
+        "parityHash": "51364300:100197788",
+        "insert10kMs": 15.55,
+        "all100x1kMs": 118.22,
+        "get20kMs": 51.65,
+        "peakRssMiB": 70.47
+      }
+    },
+    "r4": {
+      "ibex": {
+        "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
+        "hexMs": 1662.48,
+        "base64Ms": 738.82,
+        "searchMs": 4063.4,
+        "shaSingleMs": 27.8,
+        "shaChunkedMs": 17.52,
+        "tseMs": 46.67,
+        "zlibMs": 8.26,
+        "peakRssMiB": 20.59
+      },
+      "bun": {
+        "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
+        "hexMs": 5.96,
+        "base64Ms": 3.19,
+        "searchMs": 2.71,
+        "shaSingleMs": 10.44,
+        "shaChunkedMs": 10.3,
+        "tseMs": 0.52,
+        "zlibMs": 5.25,
+        "peakRssMiB": 72.38
+      },
+      "node": {
+        "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
+        "hexMs": 12.07,
+        "base64Ms": 1.77,
+        "searchMs": 2.9,
+        "shaSingleMs": 10.77,
+        "shaChunkedMs": 10.27,
+        "tseMs": 17.92,
+        "zlibMs": 11.3,
+        "peakRssMiB": 64.69
+      }
+    },
+    "r5": {
+      "ibex": {
+        "parityHash": "141890:83886085:10000",
+        "read1kMs": 7.88,
+        "write16mMs": 184.41,
+        "read16mMs": 20.99,
+        "readdirMs": 13.37,
+        "peakRssMiB": 76.68
+      },
+      "bun": {
+        "parityHash": "141890:83886085:10000",
+        "read1kMs": 5.34,
+        "write16mMs": 20.47,
+        "read16mMs": 38.19,
+        "readdirMs": 7.88,
+        "peakRssMiB": 123.5
+      },
+      "node": {
+        "parityHash": "141890:83886085:10000",
+        "read1kMs": 9.75,
+        "write16mMs": 142.45,
+        "read16mMs": 49.52,
+        "readdirMs": 38.7,
+        "peakRssMiB": 122.48
+      }
+    },
+    "r6": {
+      "ibex": {
+        "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
+        "cssMs": 18.38,
+        "xmlMs": 11.58,
+        "logMs": 13.99,
+        "peakRssMiB": 17.21
+      },
+      "bun": {
+        "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
+        "cssMs": 4.63,
+        "xmlMs": 5.63,
+        "logMs": 3.69,
+        "peakRssMiB": 52.25
+      },
+      "node": {
+        "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
+        "cssMs": 6.99,
+        "xmlMs": 4.6,
+        "logMs": 4.63,
+        "peakRssMiB": 57.92
+      }
+    }
+  }
+}

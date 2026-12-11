@@ -12,6 +12,9 @@ export function init(bridge, streamsInternal) {
   let headersIsImmutable;
   let headersGetRawEntries;
   let headersMakeImmutable;
+  let headersMakeTrustedImmutable;
+  let headersAppendTrusted;
+  let headersHasTrusted;
   let headersCheckBrand;
   let blobGetBytes;
   let blobIsBlob;
@@ -63,6 +66,27 @@ export function init(bridge, streamsInternal) {
         }
         h.#guard = "immutable";
         return h;
+      };
+      // Strictly private (`WEB_SLOT_FETCH` only): pairs already RFC-9110 validated + OWS-trimmed
+      // by `hyper` in Rust (`LLP 0031` Slice 1C). Never exposed to user JS.
+      headersMakeTrustedImmutable = (pairs) => {
+        const h = new Headers();
+        if (pairs !== undefined && pairs !== null) {
+          h.#entries = pairs;
+        }
+        h.#guard = "immutable";
+        return h;
+      };
+      // Strictly private fast path for internal default `content-type` checks/appends (`LLP 0031` Slice 1C).
+      headersHasTrusted = (h, lowerKey) => {
+        const entries = h.#entries;
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i][0] === lowerKey) return true;
+        }
+        return false;
+      };
+      headersAppendTrusted = (h, lowerKey, normalizedVal) => {
+        h.#entries.push([lowerKey, normalizedVal]);
       };
     }
 
@@ -566,6 +590,9 @@ export function init(bridge, streamsInternal) {
     headersIsImmutable,
     headersGetRawEntries,
     headersMakeImmutable,
+    headersMakeTrustedImmutable,
+    headersHasTrusted,
+    headersAppendTrusted,
     blobIsBlob,
     blobGetBytes,
     fileIsFile,

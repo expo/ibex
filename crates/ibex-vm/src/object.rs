@@ -113,6 +113,92 @@ pub fn alloc_object_with_proto(
     Ok(ptr)
 }
 
+/// Allocate an `ObjectCell` directly at a pre-registered non-dictionary `shape_id` and populate
+/// its inline slots `[0..values.len()]` in one pass with proper GC rooting and write barriers
+/// (`LLP 0031` Slice 1B).
+///
+/// Precondition: `shape_id` was obtained via `vm.shapes` transitions from `root_shape_for_proto(proto)`
+/// with `values.len() <= inline_cap as usize` and all slots are inline data properties.
+///
+/// @ref LLP 0031#slice-1b--streaming-nodesqlite-row-materialization--cached-column-metadata-b3 — pre-shaped direct inline-slot object allocation
+pub fn alloc_object_with_shape_slots(
+    vm: &mut Vm,
+    proto: HeapPtr32,
+    shape_id: u32,
+    inline_cap: u16,
+    values: &[Value],
+) -> Result<HeapPtr32, OutOfMemory> {
+    debug_assert!(values.len() <= inline_cap as usize);
+    let mut scope = vm.root_scope();
+    let h_proto = (!proto.is_null()).then(|| scope.root(Value::from_object(proto)));
+    let h_vals = scope.root_slice(values);
+
+    let sz = object_size(inline_cap);
+    let ptr = if scope.vm_ref().can_nursery_bump()
+        && scope
+            .vm_ref()
+            .state
+            .nursery_ptr
+            .checked_add(sz as u32)
+            .is_some_and(|n| n <= scope.vm_ref().state.nursery_end)
+    {
+        let vm = scope.vm();
+        let off = vm.state.nursery_ptr;
+        vm.state.nursery_ptr = off + sz as u32;
+        vm.heap.nursery_ptr = off + sz as u32;
+        HeapPtr32::new(off)
+    } else {
+        scope.vm().alloc_gc(sz)?
+    };
+    let h_obj = scope.root(Value::from_object(ptr));
+
+    let proto_live = h_proto.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
+    {
+        let vm = scope.vm();
+        if !proto_live.is_null() && proto_live != vm.roots.intrinsics.object_proto {
+            mark_as_prototype_chain(vm, proto_live);
+        }
+        let obj_ptr = scope.get_ptr(h_obj);
+        let vm = scope.vm();
+        unsafe {
+            let raw = vm.heap.ptr_to_raw(obj_ptr);
+            let obj = raw as *mut ObjectCell;
+            (*obj).header = CellHeader::new(CellKind::Object, 0, inline_cap, shape_id);
+            (*obj).overflow = HeapPtr32::NULL;
+            (*obj).proto = proto_live;
+            let slots = core::slice::from_raw_parts_mut(
+                raw.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
+                inline_cap as usize,
+            );
+            slots.fill(SmallValue::EMPTY);
+        }
+        if !proto_live.is_null() && !vm.heap.is_nursery(obj_ptr) {
+            vm.heap.write_barrier_ptr(obj_ptr, proto_live);
+        }
+    }
+
+    let n = values.len();
+    for i in 0..n {
+        let v = scope.slice_get(h_vals, i);
+        let sv = if let Ok(inline_sv) = SmallValue::try_pack_inline(v) {
+            inline_sv
+        } else {
+            scope.vm().pack_small_value(v)?
+        };
+        let obj_live = scope.get_ptr(h_obj);
+        let vm = scope.vm();
+        unsafe {
+            let slots = object_inline_slots_mut(vm.heap.cage_base(), obj_live);
+            slots[i] = sv;
+        }
+        if !vm.heap.is_nursery(obj_live) {
+            vm.heap.write_barrier_sv(obj_live, sv);
+        }
+    }
+
+    Ok(scope.get_ptr(h_obj))
+}
+
 pub use crate::pic_cache::{alloc_native_fn, freeze_intrinsic};
 
 /// Read an own slot by slot index (handles inline and overflow storage).

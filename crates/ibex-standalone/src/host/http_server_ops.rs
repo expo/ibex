@@ -519,7 +519,10 @@ async fn handle_hyper_request(
     let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
     for (k, v) in req.headers() {
         if let Ok(vs) = v.to_str() {
-            headers.push((k.as_str().to_string(), vs.to_string()));
+            // Trim RFC 9110 OWS (' ' / '\t') in Rust so `headersMakeTrustedImmutable`
+            // satisfies WHATWG Fetch normalization without per-header FFI (`LLP 0031` Slice 1C).
+            let trimmed = vs.trim_matches(|c: char| c == ' ' || c == '\t');
+            headers.push((k.as_str().to_string(), trimmed.to_string()));
         }
     }
 
@@ -1020,6 +1023,8 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             Ok(Value::UNDEFINED)
         }
         OP_HTTP_SRV_MAKE_REQUEST => {
+            // Retained only for legacy compatibility if invoked; `cli_http_server.js` now invokes
+            // WebCore's private `requestMakeServer` directly (`LLP 0031` Slice 1C).
             let method = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let url = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
             let headers = read_header_pairs(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))?;

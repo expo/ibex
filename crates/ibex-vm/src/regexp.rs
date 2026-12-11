@@ -761,19 +761,32 @@ impl Compiler {
                     }
                     self.emit(ops, inner, reverse);
                 } else if min_count >= 2 {
-                    if self.num_progress_slots >= u16::MAX as usize {
-                        self.error = Some("RegExp progress/counter slot limit exceeded".into());
-                        return;
+                    // Unroll short fixed/minimum single-atom repeats (2..=8) with no captures
+                    // directly instead of emitting SetCounter/DecAndJnz so AsciiDfa compiles
+                    // patterns like `/^#[0-9a-fA-F]{6}$/` directly (`LLP 0031` Slice 1D).
+                    let single_consuming = matches!(
+                        inner.as_ref(),
+                        Ast::Lit(_) | Ast::Class(_) | Ast::Dot | Ast::Digit(_) | Ast::Word(_) | Ast::Space(_)
+                    );
+                    if single_consuming && cap_range.is_none() && min_count <= 8 {
+                        for _ in 0..min_count {
+                            self.emit(ops, inner, reverse);
+                        }
+                    } else {
+                        if self.num_progress_slots >= u16::MAX as usize {
+                            self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                            return;
+                        }
+                        let cslot = self.num_progress_slots as u16;
+                        self.num_progress_slots += 1;
+                        ops.push(Op::SetCounter(cslot, min_count));
+                        let loop_top = ops.len();
+                        if let Some((lo, hi)) = cap_range {
+                            ops.push(Op::ClearCaptures(lo, hi));
+                        }
+                        self.emit(ops, inner, reverse);
+                        ops.push(Op::DecAndJnz(cslot, loop_top));
                     }
-                    let cslot = self.num_progress_slots as u16;
-                    self.num_progress_slots += 1;
-                    ops.push(Op::SetCounter(cslot, min_count));
-                    let loop_top = ops.len();
-                    if let Some((lo, hi)) = cap_range {
-                        ops.push(Op::ClearCaptures(lo, hi));
-                    }
-                    self.emit(ops, inner, reverse);
-                    ops.push(Op::DecAndJnz(cslot, loop_top));
                 }
                 match *max {
                     Some(mx) if mx <= min_count => {}

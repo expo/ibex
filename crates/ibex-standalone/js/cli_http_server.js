@@ -7,9 +7,15 @@
 // @ref LLP 0019.002#3-public-api-globalthisibexserveoptions — Ibex.serve Web-standard API
 // @ref LLP 0019.002#43-outbound-streaming-backpressure-deadlock-free-non-blocking — non-blocking streaming pump
 
-export function init(host) {
+export function init(host, requestMakeServerFn, responseTakeForServerFn) {
   const servers = new Map();       // serverId -> serverState
   const activeReqs = new Map();    // reqId -> { server, ac, reader, closed }
+  const makeRequest = typeof requestMakeServerFn === "function"
+    ? (m, u, h, b, s) => requestMakeServerFn(m, u, h, b, s, true)
+    : (m, u, h, b, s) => host.httpSrvMakeRequest(m, u, h, b, s);
+  const takeResponse = typeof responseTakeForServerFn === "function"
+    ? responseTakeForServerFn
+    : (r) => host.httpSrvTakeResponse(r);
 
   function normalizeStringList(arr, optName) {
     if (arr === undefined || arr === null) return null;
@@ -30,28 +36,30 @@ export function init(host) {
     if (state.server.pending > 0) state.server.pending--;
   }
 
-  async function pumpResponse(reqId, state, respVal) {
-    let info;
-    try {
-      info = host.httpSrvTakeResponse(respVal);
-    } catch (e) {
-      throw e;
-    }
+  // @ref LLP 0031#slice-1c--delete-ibexserve-double-allocation-round-trip--trim-response-ffi-b1 — sync buffered Response fast path with zero Promise allocations
+  function dispatchResponseSyncOrAsync(reqId, state, respVal) {
+    const info = takeResponse(respVal);
     if (state.closed) {
       if (info.stream) {
-        try { await info.stream.cancel("client disconnected"); } catch (_) {}
+        return Promise.resolve(info.stream.cancel("client disconnected"))
+          .catch(() => {})
+          .then(() => finishReq(reqId, state));
       }
       finishReq(reqId, state);
-      return;
+      return null;
     }
 
-    // Fast path: buffered or null-body Response in one host op (zero stream allocation).
+    // Fast path: buffered or null-body Response in one host op (zero stream/Promise allocation).
     if (info.stream === null) {
       host.httpSrvRespondFull(reqId, info.status, info.statusText, info.headers, info.rawBytes);
       finishReq(reqId, state);
-      return;
+      return null;
     }
 
+    return pumpStreamingResponse(reqId, state, info);
+  }
+
+  async function pumpStreamingResponse(reqId, state, info) {
     // Streaming path: flush headers immediately, then pump chunks with async backpressure.
     const opened = host.httpSrvRespHead(reqId, info.status, info.statusText, info.headers);
     if (!opened) {
@@ -110,6 +118,39 @@ export function init(host) {
     }
   }
 
+  function handleHandlerError(reqId, state, srv, err) {
+    if (state.closed || state.finished) {
+      finishReq(reqId, state);
+      return;
+    }
+    if (typeof srv.errorFn === "function") {
+      try {
+        const errRes = srv.errorFn(err);
+        if (errRes && typeof errRes.then === "function") {
+          errRes.then(
+            (r) => {
+              try {
+                const p = dispatchResponseSyncOrAsync(reqId, state, r);
+                if (p) p.catch((e2) => sendFallback500(reqId, state, e2));
+              } catch (e2) {
+                sendFallback500(reqId, state, e2);
+              }
+            },
+            (e2) => sendFallback500(reqId, state, e2),
+          );
+          return;
+        }
+        const p = dispatchResponseSyncOrAsync(reqId, state, errRes);
+        if (p) p.catch((e2) => sendFallback500(reqId, state, e2));
+        return;
+      } catch (err2) {
+        sendFallback500(reqId, state, err2);
+        return;
+      }
+    }
+    sendFallback500(reqId, state, err);
+  }
+
   function sendFallback500(reqId, state, err) {
     if (state.closed || state.finished) return;
     try {
@@ -128,42 +169,39 @@ export function init(host) {
     finishReq(reqId, state);
   }
 
-  async function handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull) {
+  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull) {
     const srv = servers.get(serverId);
     if (!srv) {
       host.httpSrvRespAbort(reqId);
       return;
     }
     const ac = new AbortController();
-    const req = host.httpSrvMakeRequest(method, url, headerPairs, bodyOrNull, ac.signal);
+    const req = makeRequest(method, url, headerPairs, bodyOrNull, ac.signal);
     const state = { server: srv, ac, reader: null, closed: false, finished: false };
     activeReqs.set(reqId, state);
     srv.pending++;
 
     try {
-      const resp = await srv.fetchFn(req, srv.api);
-      await pumpResponse(reqId, state, resp);
-    } catch (err) {
-      if (state.closed || state.finished) {
-        finishReq(reqId, state);
+      const resp = srv.fetchFn(req, srv.api);
+      if (resp && typeof resp.then === "function") {
+        resp.then(
+          (resolved) => {
+            try {
+              const p = dispatchResponseSyncOrAsync(reqId, state, resolved);
+              if (p) p.catch((e) => handleHandlerError(reqId, state, srv, e));
+            } catch (e) {
+              handleHandlerError(reqId, state, srv, e);
+            }
+          },
+          (err) => handleHandlerError(reqId, state, srv, err),
+        );
         return;
       }
-      if (typeof srv.errorFn === "function") {
-        try {
-          const errResp = await srv.errorFn(err);
-          await pumpResponse(reqId, state, errResp);
-          return;
-        } catch (err2) {
-          sendFallback500(reqId, state, err2);
-          return;
-        }
-      }
-      sendFallback500(reqId, state, err);
+      const p = dispatchResponseSyncOrAsync(reqId, state, resp);
+      if (p) p.catch((e) => handleHandlerError(reqId, state, srv, e));
+    } catch (err) {
+      handleHandlerError(reqId, state, srv, err);
     }
-  }
-
-  function onHttpRequest(serverId, reqId, method, url, headerPairs, bodyOrNull) {
-    handleRequest(serverId, reqId, method, url, headerPairs, bodyOrNull);
   }
 
   function onHttpClientClosed(reqId) {

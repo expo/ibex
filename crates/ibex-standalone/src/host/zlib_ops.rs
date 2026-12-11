@@ -1,6 +1,6 @@
 //! Feature-gated `node:zlib` host operations over already-linked `flate2` (`LLP 0019`).
 
-use super::{alloc_u8_array, extract_bytes, throw_io};
+use super::{alloc_u8_array, throw_io, with_bytes};
 use flate2::Compression;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
@@ -31,35 +31,35 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         return Ok(Value::UNDEFINED);
     }
     let kind = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
-    let input = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+    let in_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
 
-    let out = match kind {
-        0 => {
-            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&input)
-                .and_then(|()| enc.finish())
-                .map_err(|e| throw_io(vm, &format!("gzip failed: {e}")))?
+    let out = with_bytes(vm, in_val, |input| -> Result<Vec<u8>, String> {
+        match kind {
+            0 => {
+                let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(input)
+                    .and_then(|()| enc.finish())
+                    .map_err(|e| format!("gzip failed: {e}"))
+            }
+            1 => read_decompressed_bounded(GzDecoder::new(input), "gunzip"),
+            2 => {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(input)
+                    .and_then(|()| enc.finish())
+                    .map_err(|e| format!("deflate failed: {e}"))
+            }
+            3 => read_decompressed_bounded(ZlibDecoder::new(input), "inflate"),
+            4 => {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(input)
+                    .and_then(|()| enc.finish())
+                    .map_err(|e| format!("deflateRaw failed: {e}"))
+            }
+            5 => read_decompressed_bounded(DeflateDecoder::new(input), "inflateRaw"),
+            _ => Err("unknown zlib operation".to_string()),
         }
-        1 => read_decompressed_bounded(GzDecoder::new(&input[..]), "gunzip")
-            .map_err(|e| throw_io(vm, &e))?,
-        2 => {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&input)
-                .and_then(|()| enc.finish())
-                .map_err(|e| throw_io(vm, &format!("deflate failed: {e}")))?
-        }
-        3 => read_decompressed_bounded(ZlibDecoder::new(&input[..]), "inflate")
-            .map_err(|e| throw_io(vm, &e))?,
-        4 => {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&input)
-                .and_then(|()| enc.finish())
-                .map_err(|e| throw_io(vm, &format!("deflateRaw failed: {e}")))?
-        }
-        5 => read_decompressed_bounded(DeflateDecoder::new(&input[..]), "inflateRaw")
-            .map_err(|e| throw_io(vm, &e))?,
-        _ => return Err(throw_io(vm, "unknown zlib operation")),
-    };
+    })?
+    .map_err(|e| throw_io(vm, &e))?;
 
     alloc_u8_array(vm, out)
 }

@@ -221,21 +221,30 @@ export function init(host, handle) {
   }
   function writeFileSync(path, data, opts) {
     const enc = parseEncodingOpt(opts);
-    if (typeof data === "string" && (!enc || normEnc(enc) === "utf8")) {
-      host.fsWriteFile(toPathStr(path), data);
+    if (typeof data === "string") {
+      if (!enc || normEnc(enc) === "utf8") {
+        host.fsWriteFile(toPathStr(path), data);
+        return;
+      }
+      host.fsWriteFile(toPathStr(path), Buffer.from(data, enc));
       return;
     }
-    const bytes = typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data);
-    host.fsWriteFile(toPathStr(path), bytes);
+    // Pass TypedArray / ArrayBuffer views zero-copy straight to Rust `with_bytes` (`LLP 0031` Slice 1A).
+    const payload = ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? data : Buffer.from(data);
+    host.fsWriteFile(toPathStr(path), payload);
   }
   function appendFileSync(path, data, opts) {
     const enc = parseEncodingOpt(opts);
-    if (typeof data === "string" && (!enc || normEnc(enc) === "utf8")) {
-      host.fsAppendFile(toPathStr(path), data);
+    if (typeof data === "string") {
+      if (!enc || normEnc(enc) === "utf8") {
+        host.fsAppendFile(toPathStr(path), data);
+        return;
+      }
+      host.fsAppendFile(toPathStr(path), Buffer.from(data, enc));
       return;
     }
-    const bytes = typeof data === "string" ? Buffer.from(data, enc || "utf8") : Buffer.from(data);
-    host.fsAppendFile(toPathStr(path), bytes);
+    const payload = ArrayBuffer.isView(data) || data instanceof ArrayBuffer ? data : Buffer.from(data);
+    host.fsAppendFile(toPathStr(path), payload);
   }
   function existsSync(path) { return host.fsExists(toPathStr(path)); }
   function statSync(path) { return makeStatObj(host.fsStat(toPathStr(path), false)); }

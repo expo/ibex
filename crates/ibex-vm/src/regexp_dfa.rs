@@ -42,9 +42,18 @@ pub(crate) struct AsciiDfa {
     accept_eof: u64,
     /// Start-byte bitmask for fast unanchored skipping (`trans[0][b] != DEAD`).
     first_mask: [u64; 2],
+    /// When `first_mask` permits only a single ASCII byte (or an ASCII case pair `(b1, b2)`),
+    /// unanchored scanning uses SIMD `find_byte_simd` / `find_byte2_simd` instead of byte-by-byte probing.
+    first_simd: Option<(u8, u8)>,
     pub(crate) anchored_start: bool,
     pub(crate) exact_end: bool,
     pub(crate) bail_non_ascii: bool,
+    /// `true` iff the compiled pattern has > 1 capture group (`num_captures > 1`).
+    /// When `has_captures` is true, the DFA is ONLY used for:
+    /// (a) non-`/g`, non-`/y` boolean `test()`, and
+    /// (b) exact earliest candidate `start` lookup followed by NFA `try_at` on the FULL unsliced input
+    /// (`LLP 0031` Fork 4 — never slicing `hay` to `[start..end]`).
+    pub(crate) has_captures: bool,
 }
 
 impl AsciiDfa {
@@ -165,17 +174,37 @@ impl AsciiDfa {
         let mut failed_probe_budget = 64usize;
         while pos <= len {
             if !nullable && pos < len {
-                let b = hay[pos];
-                if b >= 128 {
-                    if self.bail_non_ascii {
-                        return None;
+                if let Some((b1, b2)) = self.first_simd && !self.bail_non_ascii {
+                    let found = if b1 == b2 {
+                        crate::simd::find_byte_simd(&hay[pos..], b1)
+                    } else {
+                        crate::simd::find_byte2_simd(&hay[pos..], b1, b2)
+                    };
+                    match found {
+                        Some(rel) => pos += rel,
+                        None => {
+                            let tail_cost = ((len - start_pos) >> 4).max(1);
+                            if *steps_left < tail_cost {
+                                *steps_left = 0;
+                                return Some(Err(RegExpError::BudgetExceeded));
+                            }
+                            *steps_left -= tail_cost;
+                            return Some(Ok(None));
+                        }
                     }
-                    pos += 1;
-                    continue;
-                }
-                if !self.first_allows(b) {
-                    pos += 1;
-                    continue;
+                } else {
+                    let b = hay[pos];
+                    if b >= 128 {
+                        if self.bail_non_ascii {
+                            return None;
+                        }
+                        pos += 1;
+                        continue;
+                    }
+                    if !self.first_allows(b) {
+                        pos += 1;
+                        continue;
+                    }
                 }
             }
             let before_steps = *steps_left;
@@ -246,9 +275,10 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
     let multiline = (c.flags & FLAG_M) != 0;
     let dot_all = (c.flags & FLAG_S) != 0;
     let unicode = (c.flags & FLAG_U) != 0;
-    if c.num_captures > 1 || multiline || (unicode && icase) || c.ops.is_empty() || c.ops.len() > 56 {
+    if multiline || (unicode && icase) || c.ops.is_empty() || c.ops.len() > 56 {
         return None;
     }
+    let has_captures = c.num_captures > 1;
 
     let mut nodes: Vec<NfaNode> = Vec::with_capacity(c.ops.len() + 8);
     let mut op_to_node: Vec<usize> = vec![usize::MAX; c.ops.len()];
@@ -276,7 +306,7 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                 op_to_node[pc] = nodes.len();
                 nodes.push(NfaNode::EndAnchor(usize::MAX));
             }
-            Op::Save(_) => {
+            Op::Save(_) | Op::ClearCaptures(_, _) => {
                 op_to_node[pc] = nodes.len();
                 nodes.push(NfaNode::Eps(usize::MAX));
             }
@@ -390,7 +420,7 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
             }
             Op::GreedyClass(cid, min)
             | Op::PossessiveClass(cid, min) => {
-                if *min > 4 || nodes.len() + min + 2 > MAX_NFA_NODES {
+                if *min > 8 || nodes.len() + min + 2 > MAX_NFA_NODES {
                     return None;
                 }
                 let cls = &c.classes[*cid as usize];
@@ -640,26 +670,39 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
     }
 
     let mut first_mask = [0u64; 2];
+    let mut first_bytes = [0u8; 2];
+    let mut first_count = 0usize;
     for b in 0..128u8 {
         if trans[0][b as usize] != DEAD {
             set_bit(&mut first_mask, b);
+            if first_count < 2 {
+                first_bytes[first_count] = b;
+            }
+            first_count += 1;
         }
     }
+    let first_simd = match first_count {
+        1 => Some((first_bytes[0], first_bytes[0])),
+        2 => Some((first_bytes[0], first_bytes[1])),
+        _ => None,
+    };
 
     let only_eof_accept = accept == 0 && accept_eof != 0;
     let is_prefix_free = (0..trans.len()).all(|s| {
         ((accept >> s) & 1) == 0 || trans[s].iter().all(|&t| t == DEAD)
     });
-    let exact_end = only_eof_accept || is_prefix_free || !saw_user_split;
+    let exact_end = !has_captures && (only_eof_accept || is_prefix_free || !saw_user_split);
 
     Some(AsciiDfa {
         trans: trans.into_boxed_slice(),
         accept,
         accept_eof,
         first_mask,
+        first_simd,
         anchored_start,
         exact_end,
         bail_non_ascii,
+        has_captures,
     })
 }
 
@@ -675,6 +718,17 @@ fn push_greedy_mask(nodes: &mut Vec<NfaNode>, mask: [u64; 2], min: usize) -> usi
     first
 }
 
+/// Compact 24-byte outcome of `try_dfa_exec_latin1`: either a complete capture-free match span,
+/// a proven no-match/error, or a verified earliest candidate `start` for a capture-bearing pattern
+/// so the caller runs NFA `try_at(input, start)` on the **original unsliced input** (`LLP 0031` Fork 4).
+pub(crate) enum DfaExecHint {
+    MatchedSpan(usize, usize, usize),
+    NoMatch(usize),
+    Err(RegExpError, usize),
+    /// Earliest matching `start` found by the capture-free DFA, plus DFA steps consumed.
+    CandidateStart(usize, usize),
+}
+
 /// Try `CompiledRegExp::dfa` on `RegExpInput::Latin1` for `exec_at_budgeted_with_scratch`.
 #[inline]
 pub(crate) fn try_dfa_exec_latin1(
@@ -682,23 +736,31 @@ pub(crate) fn try_dfa_exec_latin1(
     input: crate::regexp::RegExpInput<'_>,
     start_index: usize,
     step_budget: usize,
-) -> Option<(Result<Option<crate::regexp::RegExpMatch>, RegExpError>, usize)> {
+) -> Option<DfaExecHint> {
     let dfa = c.dfa.as_ref()?;
     let crate::regexp::RegExpInput::Latin1(hay) = input else {
         return None;
     };
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
     let mut steps_left = step_budget;
+    if dfa.has_captures {
+        // Sound capture-bearing path (`LLP 0031` Fork 4):
+        // Find exact earliest start (stop_on_first_accept = true) or prove no match in O(N).
+        let res = dfa.find_latin1(hay, start_index, sticky, false, &mut steps_left)?;
+        let used = step_budget.saturating_sub(steps_left);
+        return match res {
+            Ok(Some((start, _))) => Some(DfaExecHint::CandidateStart(start, used)),
+            Ok(None) => Some(DfaExecHint::NoMatch(used)),
+            Err(e) => Some(DfaExecHint::Err(e, used)),
+        };
+    }
     let res = dfa.find_latin1(hay, start_index, sticky, true, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
-    let out = res.map(|opt| {
-        opt.map(|(start, end)| crate::regexp::RegExpMatch {
-            start,
-            end,
-            captures: crate::regexp::CaptureSlots::from_single(Some((start, end)), false),
-        })
-    });
-    Some((out, used))
+    match res {
+        Ok(Some((start, end))) => Some(DfaExecHint::MatchedSpan(start, end, used)),
+        Ok(None) => Some(DfaExecHint::NoMatch(used)),
+        Err(e) => Some(DfaExecHint::Err(e, used)),
+    }
 }
 
 /// Try `CompiledRegExp::dfa` on `RegExpInput::Latin1` for `test_at_budgeted_with_scratch`.
@@ -716,6 +778,10 @@ pub(crate) fn try_dfa_test_latin1(
     let global = (c.flags & crate::regexp::FLAG_G) != 0;
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
     let need_exact = global || sticky;
+    if dfa.has_captures && need_exact {
+        // `/g` or `/y` `test()` needs exact `lastIndex = match.end`; let NFA compute exact end.
+        return None;
+    }
     let mut steps_left = step_budget;
     let res = dfa.find_latin1(hay, start_index, sticky, need_exact, &mut steps_left)?;
     let used = step_budget.saturating_sub(steps_left);
@@ -930,6 +996,68 @@ mod tests {
                     let got = dfa.find_latin1(hay, 0, false, false, &mut steps).unwrap().unwrap().is_some();
                     let nfa = re.exec_at(RegExpInput::Latin1(hay), 0).unwrap().is_some();
                     assert_eq!(got, nfa, "test mismatch for /{pat}/{fl} on {:?}", s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_bearing_dfa_matches_nfa_on_adversarial_and_real_patterns() {
+        let cases: &[(&str, &str, bool)] = &[
+            (r"(a$)|(a)", "", true),
+            (r"(a$)|(a)", "g", true),
+            (r"(a|ab)(b|)", "", true),
+            (r"a(.*?)b", "", false), // MarkProgress/CheckProgress on lazy `*?` stays on NFA
+            (r"a(.*?)b", "g", false),
+            (r"^#[0-9a-fA-F]{6}$", "", true),
+            (r"var\((--[a-z0-9-]+)\)", "i", true),
+            (r"var\((--[a-z0-9-]+)\)", "ig", true),
+            (r"\[ERROR\] req=([0-9]+) latency=([0-9]+)ms", "g", true),
+            (r"\[ERROR\] req=([0-9]+) latency=([0-9]+)ms", "", true),
+        ];
+        let inputs = [
+            "",
+            "a",
+            "ab",
+            "axbxb",
+            "#a1b2c3",
+            "#a1b2c",
+            "#a1b2c34",
+            "color: var(--primary-1); bg: VAR(--bg-2);",
+            "2026 [INFO] req=1 latency=2ms\n2026 [ERROR] req=42 latency=99ms\n[ERROR] req=7 latency=3ms",
+            "no match here at all",
+        ];
+        for &(pat, fl, expect_dfa) in cases {
+            let flags = parse_flags(fl).unwrap();
+            let re = compile_regexp(pat, flags).unwrap();
+            if expect_dfa {
+                assert!(
+                    re.dfa.is_some(),
+                    "expected AsciiDfa to compile for /{pat}/{fl}"
+                );
+            }
+            let mut no_dfa = re.clone();
+            no_dfa.dfa = None;
+            for &s in &inputs {
+                let input = RegExpInput::Latin1(s.as_bytes());
+                for pos in 0..=s.len().min(6) {
+                    let got_exec = re.exec_at(input, pos).unwrap();
+                    let ref_exec = no_dfa.exec_at(input, pos).unwrap();
+                    assert_eq!(
+                        got_exec.as_ref().map(|m| (m.start, m.end, m.captures.iter().copied().collect::<Vec<_>>())),
+                        ref_exec.as_ref().map(|m| (m.start, m.end, m.captures.iter().copied().collect::<Vec<_>>())),
+                        "exec mismatch for /{pat}/{fl} on {:?} @ {pos}",
+                        s
+                    );
+                    let mut sc1 = crate::regexp_exec::ExecScratch::new(re.num_captures * 2, re.num_progress_slots);
+                    let mut sc2 = crate::regexp_exec::ExecScratch::new(re.num_captures * 2, re.num_progress_slots);
+                    let got_test = re.test_at_budgeted_with_scratch(input, pos, 100_000, &mut sc1).0.unwrap();
+                    let ref_test = no_dfa.test_at_budgeted_with_scratch(input, pos, 100_000, &mut sc2).0.unwrap();
+                    if (flags & (FLAG_G | FLAG_Y)) != 0 {
+                        assert_eq!(got_test, ref_test, "g/y test mismatch for /{pat}/{fl} on {:?} @ {pos}", s);
+                    } else {
+                        assert_eq!(got_test.is_some(), ref_test.is_some(), "test mismatch for /{pat}/{fl} on {:?} @ {pos}", s);
+                    }
                 }
             }
         }

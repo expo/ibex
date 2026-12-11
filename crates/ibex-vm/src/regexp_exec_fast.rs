@@ -224,9 +224,48 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
-        if let Some(r) = crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, step_budget) { return r; }
+        let mut dfa_candidate_start: Option<usize> = None;
+        if let Some(hint) =
+            crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, steps_left)
+        {
+            match hint {
+                crate::regexp_dfa::DfaExecHint::MatchedSpan(start, end, used) => {
+                    return (
+                        Ok(Some(RegExpMatch {
+                            start,
+                            end,
+                            captures: CaptureSlots::from_single(Some((start, end)), false),
+                        })),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::NoMatch(used) => {
+                    return (
+                        Ok(None),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::Err(e, used) => {
+                    return (
+                        Err(e),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::CandidateStart(start, used) => {
+                    steps_left = steps_left.saturating_sub(used);
+                    dfa_candidate_start = Some(start);
+                }
+            }
+        }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
-        let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
+        let matched = if let Some(cand_start) = dfa_candidate_start {
+            // Sound capture extraction (`LLP 0031` Fork 4): run NFA once anchored at `cand_start`
+            // on the FULL unsliced `input` with remaining deterministic fuel.
+            self.try_at(input, cand_start, scratch, &mut steps_left)
+        } else {
+            self.exec_next_into(input, start_index, scratch, &mut steps_left)
+        };
+        let res = match matched {
             Ok(true) => {
                 let start = scratch.caps[0];
                 let end = scratch.caps[1];
@@ -261,7 +300,48 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
-        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, step_budget) { return r; }
+        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, steps_left) {
+            return (
+                r.0,
+                step_budget.saturating_sub(steps_left).saturating_add(r.1),
+            );
+        }
+        // For `/g`/`/y` `test()` on capture-bearing patterns, use DFA candidate start + unsliced `try_at`
+        // (and honor `Done(Ok(None) | Err(_))` immediately without re-scanning in NFA!).
+        if let Some(hint) =
+            crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, steps_left)
+        {
+            match hint {
+                crate::regexp_dfa::DfaExecHint::MatchedSpan(_, end, used) => {
+                    return (
+                        Ok(Some(end)),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::NoMatch(used) => {
+                    return (
+                        Ok(None),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::Err(e, used) => {
+                    return (
+                        Err(e),
+                        step_budget.saturating_sub(steps_left).saturating_add(used),
+                    );
+                }
+                crate::regexp_dfa::DfaExecHint::CandidateStart(cand_start, used) => {
+                    steps_left = steps_left.saturating_sub(used);
+                    scratch.prepare(self.num_captures * 2, self.num_progress_slots);
+                    let res = match self.try_at(input, cand_start, scratch, &mut steps_left) {
+                        Ok(true) => Ok(Some(scratch.caps[1])),
+                        Ok(false) => Ok(None),
+                        Err(e) => Err(e),
+                    };
+                    return (res, step_budget.saturating_sub(steps_left));
+                }
+            }
+        }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
         let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
             Ok(true) => Ok(Some(scratch.caps[1])),

@@ -6,6 +6,7 @@
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+pub mod buffer_ops;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
 pub mod event_loop;
@@ -32,6 +33,7 @@ use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_un
 use ibex_vm::stack_trace::make_error_with_proto;
 use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
+    typed_array_effective_byte_len,
 };
 use ibex_vm::{
     ConsoleLevel, ExternalNativeFn, HostConsole, Vm, VmError, alloc_external_native_fn,
@@ -411,6 +413,8 @@ fn attach_restored_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset_crypto_handles();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -647,6 +651,8 @@ fn install_cli_host_inner(
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset_crypto_handles();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -763,6 +769,18 @@ fn install_cli_host_inner(
         ("fsWriteFd", fs_ops::OP_FS_WRITE_FD),
         ("fsCloseFd", fs_ops::OP_FS_CLOSE_FD),
         ("fsFstat", fs_ops::OP_FS_FSTAT),
+        ("bufEncodeHex", buffer_ops::OP_BUF_ENCODE_HEX),
+        ("bufDecodeHex", buffer_ops::OP_BUF_DECODE_HEX),
+        ("bufEncodeB64", buffer_ops::OP_BUF_ENCODE_B64),
+        ("bufDecodeB64", buffer_ops::OP_BUF_DECODE_B64),
+        ("bufEncodeLatin1", buffer_ops::OP_BUF_ENCODE_LATIN1),
+        ("bufDecodeLatin1", buffer_ops::OP_BUF_DECODE_LATIN1),
+        ("bufEncodeUtf16le", buffer_ops::OP_BUF_ENCODE_UTF16LE),
+        ("bufDecodeUtf16le", buffer_ops::OP_BUF_DECODE_UTF16LE),
+        ("bufCompare", buffer_ops::OP_BUF_COMPARE),
+        ("bufIndexOf", buffer_ops::OP_BUF_INDEX_OF),
+        ("bufIsAscii", buffer_ops::OP_BUF_IS_ASCII),
+        ("bufByteLength", buffer_ops::OP_BUF_BYTE_LENGTH),
     ];
 
     #[cfg(feature = "zlib")]
@@ -776,6 +794,12 @@ fn install_cli_host_inner(
             ("cryptoTimingSafeEqual", crypto_ops::OP_CRYPTO_TIMING_SAFE_EQ),
             ("cryptoHash", crypto_ops::OP_CRYPTO_HASH),
             ("cryptoHmac", crypto_ops::OP_CRYPTO_HMAC),
+            ("cryptoHashInit", crypto_ops::OP_CRYPTO_HASH_INIT),
+            ("cryptoHashUpdate", crypto_ops::OP_CRYPTO_HASH_UPDATE),
+            ("cryptoHashDigest", crypto_ops::OP_CRYPTO_HASH_DIGEST),
+            ("cryptoHmacInit", crypto_ops::OP_CRYPTO_HMAC_INIT),
+            ("cryptoHmacUpdate", crypto_ops::OP_CRYPTO_HMAC_UPDATE),
+            ("cryptoHmacDigest", crypto_ops::OP_CRYPTO_HMAC_DIGEST),
             ("cryptoPbkdf2", crypto_ops::OP_CRYPTO_PBKDF2),
             ("cryptoHkdf", crypto_ops::OP_CRYPTO_HKDF),
         ]);
@@ -850,9 +874,15 @@ fn install_cli_host_inner(
     let mut http_server_val = Value::UNDEFINED;
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
+        let (req_make_fn, resp_take_fn) = ibex_web_core::get_server_fetch_helpers(vm)
+            .inspect_err(|_| vm.pop_roots(r_b))?;
+        let r_rf = vm.push_root(req_make_fn);
+        let r_tf = vm.push_root(resp_take_fn);
         let b5 = vm.root_at(r_b);
-        http_server_val =
-            run_shim_init(vm, CLI_HTTP_SERVER_IBC, &[b5]).inspect_err(|_| vm.pop_roots(r_b))?;
+        let rf_v = vm.root_at(r_rf);
+        let tf_v = vm.root_at(r_tf);
+        http_server_val = run_shim_init(vm, CLI_HTTP_SERVER_IBC, &[b5, rf_v, tf_v])
+            .inspect_err(|_| vm.pop_roots(r_b))?;
         let r_srv = vm.push_root(http_server_val);
         let a_srv = vm.roots.atoms.intern("__ibex_http_server_handle");
         let g = vm.roots.intrinsics.global_obj;
@@ -891,13 +921,14 @@ fn dispatch_cli_host(
         #[cfg(feature = "zlib")]
         50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
         #[cfg(feature = "crypto")]
-        60..=69 => crypto_ops::dispatch_crypto(vm, args, op),
+        60..=69 | 120..=125 => crypto_ops::dispatch_crypto(vm, args, op),
         #[cfg(feature = "sqlite")]
         70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
         #[cfg(feature = "net")]
         80..=89 => net_ops::dispatch_net(vm, args, op),
         #[cfg(feature = "net")]
         90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
+        100..=119 => buffer_ops::dispatch_buffer(vm, args, op),
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -992,48 +1023,101 @@ pub(crate) fn alloc_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value
     Ok(Value::from_object(ta))
 }
 
-pub(crate) fn extract_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
-    if val.is_string() {
-        return to_string_val(vm, val).map(String::into_bytes);
+/// Zero-copy borrow of a `TypedArray` or `ArrayBuffer` byte slice directly from `vm.heap.ept`.
+///
+/// Takes `&Vm` (immutable) so callers can hold multiple zero-copy byte borrows simultaneously
+/// while Rust's borrow checker statically forbids any GC allocation.
+/// Honors `FLAG_TA_AUTO_LEN` resizable views via `typed_array_effective_byte_len` and returns
+/// `Err(&'static str)` on detached buffers. Returns `Ok(None)` when `val` is not a buffer/view.
+///
+/// @ref LLP 0031#contract-2--vm--gc-host-boundary--ownership-invariants-jit-safe — scoped raw buffer borrow
+pub(crate) fn try_borrow_raw_bytes(
+    vm: &Vm,
+    val: Value,
+) -> Result<Option<&[u8]>, &'static str> {
+    if !val.is_object() {
+        return Ok(None);
     }
-    if val.is_object()
-        && let Some(ptr) = val.as_ptr()
-    {
-        let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
-        match kind {
-            Some(CellKind::TypedArray) => {
-                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-                if is_typed_array_detached(vm, ta) {
-                    return Err(throw_io(vm, "Detached TypedArray"));
-                }
-                let bytes = unsafe {
-                    vm.heap.ept.resolve_subslice(
-                        ta.ept_handle,
-                        ibex_heap::EPT_KIND_BUFFER,
-                        ta.byte_offset as usize,
-                        ta.byte_len as usize,
-                    )
-                }
-                .map(|s| s.to_vec());
-                return bytes.ok_or_else(|| throw_io(vm, "Detached TypedArray"));
+    let Some(ptr) = val.as_ptr() else {
+        return Ok(None);
+    };
+    let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
+    match kind {
+        Some(CellKind::TypedArray) => {
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+            if is_typed_array_detached(vm, ta) {
+                return Err("Detached TypedArray");
             }
-            Some(CellKind::ArrayBuffer) => {
-                let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-                let bytes = unsafe {
-                    vm.heap.ept.resolve_subslice(
-                        ab.ept_handle,
-                        ibex_heap::EPT_KIND_BUFFER,
-                        0,
-                        ab.header.extra as usize,
-                    )
-                }
-                .map(|s| s.to_vec());
-                return bytes.ok_or_else(|| throw_io(vm, "Detached ArrayBuffer"));
+            let eff_len = typed_array_effective_byte_len(vm, ta);
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ta.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    ta.byte_offset as usize,
+                    eff_len,
+                )
+            };
+            match slice {
+                Some(s) => Ok(Some(s)),
+                None => Err("Detached TypedArray"),
             }
-            _ => {}
         }
+        Some(CellKind::ArrayBuffer) => {
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ab.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    0,
+                    ab.header.extra as usize,
+                )
+            };
+            match slice {
+                Some(s) => Ok(Some(s)),
+                None => Err("Detached ArrayBuffer"),
+            }
+        }
+        _ => Ok(None),
     }
-    to_string_val(vm, val).map(String::into_bytes)
+}
+
+/// Scoped zero-copy byte borrow for synchronous host consumers (`fs`, `crypto`, `zlib`, `buffer`,
+/// `sqlite` BLOB bind).
+///
+/// Encoding & lifetime contract (`LLP 0031` Contract 2 §2):
+/// - `TypedArray` / `ArrayBuffer`: borrows `&[u8]` directly from `vm.heap.ept` (0 copies).
+/// - Strings: borrows raw bytes zero-copy ONLY when 1-byte pure ASCII (`< 0x80`, byte-identical
+///   to UTF-8); non-ASCII Latin-1 (e.g. `"é"` = `0xE9` -> `0xC3 0xA9`) and UTF-16 strings are
+///   UTF-8 encoded into an owned buffer before invoking `f`.
+/// - Other values: coerced via `to_string_val` before borrowing.
+///
+/// @ref LLP 0031#contract-2--vm--gc-host-boundary--ownership-invariants-jit-safe — UTF-8-safe scoped with_bytes
+pub(crate) fn with_bytes<R>(
+    vm: &mut Vm,
+    val: Value,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, Value> {
+    if val.is_string() {
+        if let Some(ptr) = val.as_ptr() {
+            let (bytes, is_two_byte, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, ptr) };
+            if !is_two_byte && ibex_vm::string::is_all_ascii(bytes) {
+                return Ok(f(bytes));
+            }
+        }
+        let s = to_string_val(vm, val)?;
+        return Ok(f(s.as_bytes()));
+    }
+    match try_borrow_raw_bytes(vm, val) {
+        Ok(Some(raw)) => return Ok(f(raw)),
+        Ok(None) => {}
+        Err(msg) => return Err(throw_io(vm, msg)),
+    }
+    let s = to_string_val(vm, val)?;
+    Ok(f(s.as_bytes()))
+}
+
+pub(crate) fn extract_bytes(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
+    with_bytes(vm, val, |b| b.to_vec())
 }
 
 pub(crate) fn alloc_str_array(vm: &mut Vm, items: &[String]) -> Result<Value, Value> {
