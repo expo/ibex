@@ -450,6 +450,7 @@ impl Vm {
                 rng_state,
                 entropy_draws,
                 deadline,
+                preempt_check: _host_preserved_preempt,
                 timed_out,
                 print_sink: _host_preserved_print,
                 slow_get_by_id_cnt,

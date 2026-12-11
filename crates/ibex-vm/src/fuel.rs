@@ -47,6 +47,21 @@ impl Vm {
         self.timed_out = false;
     }
 
+    /// Install or clear an optional host preemption predicate polled alongside
+    /// [`Self::set_deadline`] at every fuel-slice refill, native call boundary, and
+    /// runtime-fuel check (for example, a `CLOCK_THREAD_CPUTIME_ID` thread-CPU budget).
+    /// Returning `true` terminates execution with `VmError::BudgetExceeded`.
+    pub fn set_preempt_check(&mut self, check: Option<Box<dyn Fn() -> bool>>) {
+        self.preempt_check = check;
+        self.timed_out = false;
+    }
+
+    /// Clear any latched timeout flag before starting a new turn on a reused VM.
+    #[inline]
+    pub fn clear_timed_out(&mut self) {
+        self.timed_out = false;
+    }
+
     #[inline]
     pub fn deadline(&self) -> Option<std::time::Instant> {
         self.deadline
@@ -114,6 +129,12 @@ impl Vm {
             self.timed_out = true;
             return true;
         }
+        if let Some(ref check) = self.preempt_check
+            && check()
+        {
+            self.timed_out = true;
+            return true;
+        }
         false
     }
 
@@ -127,6 +148,7 @@ impl Vm {
             || self
                 .deadline
                 .is_some_and(|dl| std::time::Instant::now() >= dl)
+            || self.preempt_check.as_ref().is_some_and(|check| check())
         {
             return 0;
         }
