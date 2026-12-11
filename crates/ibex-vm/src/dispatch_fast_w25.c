@@ -899,7 +899,7 @@ uint32_t ibex_jit_strict_eq(VmState *vm, uint64_t a, uint64_t b) {
 }
 
 uint64_t ibex_jit_get_length(VmState *vm, uint64_t ov) {
-    const uint8_t *cage = vm->cage_base;
+    uint8_t *cage = vm->cage_base;
     if ((ov & PTAG_MASK) == PTAG_OBJECT) {
         const uint8_t *obj = cage + (uint32_t)ov;
         uint64_t hdr; memcpy(&hdr, obj, 8);
@@ -922,6 +922,92 @@ uint64_t ibex_jit_get_length(VmState *vm, uint64_t ov) {
                 if (sl < icap) {
                     uint32_t sv; memcpy(&sv, obj + 16 + (size_t)sl * 4u, 4);
                     return unpack_sv(cage, sv);
+                }
+                uint64_t mv = ETAG_UNDEFINED;
+                int mr = ibex_aot_try_mega_get_key(vm, cage, obj, sh, icap, 0xffffffffu, &mv);
+                if (mr == 1) return mv;
+                if (mr == 2 && vm->fp != NULL && (mv & PTAG_MASK) == PTAG_OBJECT) {
+                    const uint8_t *gc = cage + (uint32_t)mv;
+                    uint64_t gch; memcpy(&gch, gc, 8);
+                    if ((uint8_t)gch == CELL_CLOSURE) {
+                        uint32_t gmod; memcpy(&gmod, gc + 20, 4);
+                        uint32_t gfid = (uint32_t)(gch >> 32);
+                        if (gmod == vm->cur_module_id && gfid < vm->num_funcs) {
+                            FuncExecMeta *gfm = &vm->funcs[gfid];
+                            CallFrame *caller_fp = vm->fp;
+                            CallFrame *nxt = caller_fp + 1;
+                            uint64_t *new_regs = caller_fp->regs + caller_fp->num_regs;
+                            uint16_t gnregs = gfm->num_regs;
+                            if ((gfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u && gfm->code != NULL
+                                && nxt < vm->frames_end
+                                && (size_t)(vm->reg_stack_end - new_regs) >= (size_t)gnregs) {
+                                uint32_t budget = vm->fuel_budget_left;
+                                if (__builtin_expect(--budget == 0u, 0)) {
+                                    vm->fp = nxt; vm->cur_ip = gfm->code;
+                                    budget = ibex_slow_budget(vm);
+                                    if (__builtin_expect(budget == 0u, 0)) {
+                                        vm->fp = caller_fp; vm->fuel_budget_left = 0u;
+                                        return ETAG_UNDEFINED;
+                                    }
+                                    cage = vm->cage_base;
+                                }
+                                if (gnregs > 0u) fill_undef_regs(new_regs, 0u, gnregs);
+                                const uint8_t *saved_cur_ip = vm->cur_ip;
+                                nxt->saved_ip = saved_cur_ip;
+                                nxt->saved_regs = caller_fp->regs;
+                                nxt->saved_ics = NULL;
+                                nxt->regs = new_regs;
+                                nxt->closure = mv;
+                                nxt->this_val = ov;
+                                uint64_t fmeta = (uint64_t)gfid | ((uint64_t)gnregs << 32);
+                                memcpy(&nxt->fn_id, &fmeta, 8);
+                                nxt->argc = 0u;
+                                nxt->mod_id = gmod;
+                                vm->fp = nxt;
+                                vm->fuel_budget_left = budget;
+                                uint64_t gres = ETAG_UNDEFINED;
+                                int32_t cst;
+                                if (__builtin_expect(gfm->aot_fn != NULL, 0)) {
+                                    vm->aot_depth++;
+                                    cst = gfm->aot_fn(vm, nxt, &gres);
+                                    vm->aot_depth--;
+#ifdef IBEX_JIT
+                                } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                                    IbexAotFn jf = vm->jit_fns[gfid];
+                                    if (jf == NULL && vm->jit_hotness != NULL) {
+                                        uint16_t hc = vm->jit_hotness[gfid];
+                                        if (hc != 0xffffu && --vm->jit_hotness[gfid] == 0u) {
+                                            vm->fp = caller_fp; vm->cur_ip = saved_cur_ip;
+                                            jf = ibex_slow_jit_compile(vm, gfid);
+                                            vm->fp = nxt;
+                                        }
+                                    }
+                                    if (jf != NULL) {
+                                        vm->jit_depth++;
+                                        cst = jf(vm, nxt, &gres);
+                                        vm->jit_depth--;
+                                    } else {
+                                        cst = ibex_aot_dispatch_interpreted(vm, nxt, gfid, &gres);
+                                    }
+#endif
+                                } else {
+                                    cst = ibex_aot_dispatch_interpreted(vm, nxt, gfid, &gres);
+                                }
+                                vm->fp = caller_fp;
+                                vm->cur_ip = saved_cur_ip;
+                                if (__builtin_expect(cst != DISPATCH_OK, 0)) {
+                                    vm->status = cst;
+                                    return ETAG_UNDEFINED;
+                                }
+                                return gres;
+                            }
+                        }
+                    } else if ((uint8_t)gch == CELL_NATIVE_FN) {
+                        uint64_t gres = ETAG_UNDEFINED;
+                        if (ibex_try_call_native_fast(vm, cage, (uint32_t)(gch >> 32), ov, NULL, 0u, &gres)) {
+                            return gres;
+                        }
+                    }
                 }
             }
         } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {

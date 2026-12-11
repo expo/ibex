@@ -1000,7 +1000,45 @@ int ibex_try_iter_next_raw(
         isl[1] = ((idx + 1u) << 3) | STAG_SMI;
         return 1;
     }
-    if (kind_raw == 4 || kind_raw == 5 || kind_raw == 6 || kind_raw == 7) {
+    if (kind_raw == 4) {
+        /* Dedicated Map.keys() hot path (MiniSearch `createPath`/`fuzzySearch`, zero stride shifts/div). */
+        uint32_t tgt_sv = isl[0];
+        if (__builtin_expect((tgt_sv & 7u) != STAG_OBJECT, 0)) return 0;
+        const uint8_t *col = cage + (tgt_sv & ~7u);
+        uint32_t cmeta; memcpy(&cmeta, col, 4);
+        if (__builtin_expect((cmeta & 0xffu) != CELL_MAP, 0)) return 0;
+        uint32_t ent_off, cur_ep;
+        memcpy(&ent_off, col + 12, 4);
+        memcpy(&cur_ep, col + 20, 4);
+        cur_ep &= 0x0fffffffu;
+        uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
+        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
+        if (__builtin_expect(cur_ep != it_ep, 0)) { idx = 0u; it_ep = cur_ep; }
+        if (__builtin_expect(ent_off != 0u, 1)) {
+            const uint8_t *ent = cage + ent_off;
+            uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+            if (__builtin_expect(elen > ecap, 0)) return 0;
+            const uint32_t *eslots = (const uint32_t *)(ent + 16);
+            uint32_t skips = 0u;
+            if (idx <= (elen >> 1)) {
+                uint32_t i = idx << 1;
+                while (i + 2u <= elen) {
+                    uint32_t sv = eslots[i];
+                    if (__builtin_expect(sv != SV_EMPTY, 1)) {
+                        *out_val = unpack_sv(cage, sv);
+                        isl[1] = (((i >> 1) + 1u) << 3) | STAG_SMI;
+                        isl[3] = (it_ep << 3) | STAG_SMI;
+                        return 1;
+                    }
+                    i += 2u;
+                    if (++skips > 64u) return 0;
+                }
+            }
+        }
+        isl[2] = ((4u | 256u) << 3) | STAG_SMI;
+        return 2;
+    }
+    if (kind_raw == 5 || kind_raw == 6 || kind_raw == 7) {
         uint32_t tgt_sv = isl[0];
         if ((tgt_sv & 7u) != STAG_OBJECT) return 0;
         if (kind_raw == 6 && vm->nursery_ptr + 48u > vm->nursery_end) return 0;

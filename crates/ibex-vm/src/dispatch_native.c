@@ -16,6 +16,9 @@ extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
 extern int ibex_try_array_from_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_coll_lookup_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_coll_iter_create_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, uint64_t *out_res);
+extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
@@ -52,12 +55,18 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     IBEX_ASSERT(vm != NULL && cage != NULL && out_res != NULL);
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     switch (bid) {
-    case BID_MAP_GET: case BID_MAP_SET: case BID_MAP_HAS: case BID_MAP_DELETE:
-    case BID_MAP_KEYS: case BID_MAP_VALUES: case BID_MAP_ENTRIES:
-    case BID_SET_ADD: case BID_SET_HAS: case BID_SET_DELETE: case BID_SET_VALUES:
+    case BID_MAP_GET: case BID_MAP_HAS: case BID_SET_HAS:
+        return ibex_try_coll_lookup_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    case BID_MAP_SET: case BID_MAP_DELETE:
+    case BID_SET_ADD: case BID_SET_DELETE:
     case BID_MAP_CTOR: case BID_SET_CTOR: case BID_WEAKMAP_CTOR:
-    case BID_ARRAY_VALUES: case BID_ITERATOR_NEXT:
+    case BID_ITERATOR_NEXT:
         return ibex_try_call_coll_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    case BID_MAP_KEYS: case BID_MAP_VALUES: case BID_MAP_ENTRIES:
+    case BID_SET_VALUES: case BID_ARRAY_VALUES:
+        return ibex_try_coll_iter_create_fast(vm, cage, bid, slow_this, out_res);
+    case BID_STRING_AT:
+        return ibex_try_string_at_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_OBJECT_ASSIGN: case BID_ARRAY_PUSH: case BID_ARRAY_SLICE: case BID_ARRAY_FILL:
     case BID_ARRAY_SHIFT: case BID_STRING_FROM_CHAR_CODE: case BID_FUNCTION_APPLY:
     case BID_PROMISE_RESOLVE: case BID_REFLECT_GET: case BID_DECODE_URI_COMPONENT:
@@ -81,7 +90,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     case BID_DATAVIEW_GET_INT32: case BID_DATAVIEW_GET_UINT32: case BID_DATAVIEW_GET_FLOAT32: case BID_DATAVIEW_GET_FLOAT64:
     case BID_DATAVIEW_SET_INT8: case BID_DATAVIEW_SET_UINT8: case BID_DATAVIEW_SET_INT16: case BID_DATAVIEW_SET_UINT16:
     case BID_DATAVIEW_SET_INT32: case BID_DATAVIEW_SET_UINT32: case BID_DATAVIEW_SET_FLOAT32: case BID_DATAVIEW_SET_FLOAT64:
-        return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+        return ibex_call_dataview_fast_ool(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     default:
         return ibex_try_call_native_body(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }

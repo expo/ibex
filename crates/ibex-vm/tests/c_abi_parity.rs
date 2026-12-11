@@ -717,6 +717,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_STRING_LAST_INDEX_OF", BuiltinId::StringLastIndexOf as u32),
         ("BID_STRING_TRIM_START", BuiltinId::StringTrimStart as u32),
         ("BID_STRING_TRIM_END", BuiltinId::StringTrimEnd as u32),
+        ("BID_STRING_AT", BuiltinId::StringAt as u32),
         ("BID_DECODE_URI_COMPONENT", BuiltinId::DecodeURIComponent as u32),
         ("BID_ARRAY_BUFFER_IS_VIEW", BuiltinId::ArrayBufferIsView as u32),
         ("BID_STRING_LOCALE_COMPARE", BuiltinId::StringLocaleCompare as u32),

@@ -416,12 +416,23 @@
     OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+        uint64_t a0 = regs[ip[4]];
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
-            new_regs[0] = regs[ip[4]];
+            new_regs[0] = a0;
             if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
+        if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
+            uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
+            if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_IS_ARRAY, 0)) {
+                uint64_t ar_res;
+                if (inline_try_array_is_array(vm, cage, a0, &ar_res)) {
+                    regs[dst] = ar_res;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+            }
+        }
         slow_callee = callee_v; slow_this = this_v;
-        slow_abuf[0] = regs[ip[4]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
         goto L_call_native_slow;
     }

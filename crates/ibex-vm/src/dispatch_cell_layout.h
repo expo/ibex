@@ -294,6 +294,7 @@
 #define BID_STRING_LAST_INDEX_OF    290u
 #define BID_STRING_TRIM_START       293u
 #define BID_STRING_TRIM_END         294u
+#define BID_STRING_AT               295u
 #define BID_DECODE_URI_COMPONENT    323u
 #define BID_ARRAY_BUFFER_IS_VIEW    331u
 #define BID_STRING_LOCALE_COMPARE   382u

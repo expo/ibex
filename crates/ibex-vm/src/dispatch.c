@@ -610,8 +610,8 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     return 1;
 }
 
-/* Exposed for `ibex_aot_call_native_or_hof` so AOT shares `call`/`apply`/`Reflect.apply` forwarding. */
-__attribute__((noinline)) int ibex_try_fn_call_fast(
+/* Defined in `dispatch_fast_w26.c`; shared with `ibex_aot_call_native_or_hof`. */
+extern int ibex_try_fn_call_fast(
     VmState *vm,
     uint8_t *cage,
     CallFrame *fp,
@@ -626,104 +626,7 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
     CallFrame **out_nxt,
     const uint8_t **out_code,
     uint64_t *out_native_res
-) {
-    uint64_t new_this = call_argc >= 1u ? call_args[0] : ETAG_UNDEFINED;
-    uint64_t apply_buf[16];
-    const uint64_t *new_args = NULL;
-    uint32_t new_argc = 0u;
-    if (!is_apply) {
-        new_args = call_argc >= 1u ? (call_args + 1) : NULL;
-        new_argc = call_argc >= 1u ? (call_argc - 1u) : 0u;
-    } else if (call_argc >= 2u && call_args[1] != ETAG_UNDEFINED && call_args[1] != ETAG_NULL) {
-        if ((call_args[1] & PTAG_MASK) != PTAG_OBJECT) return 0;
-        const uint8_t *arr = cage + (uint32_t)call_args[1];
-        uint64_t ahdr; memcpy(&ahdr, arr, 8);
-        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        if ((ameta & 0xffu) == CELL_ARRAY) {
-            uint32_t aproto, st_off, aprops;
-            memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-            if (aprops != 0u || (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u || aproto != vm->array_proto) return 0;
-            if (alen > 16u) {
-                return ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res) ? 2 : 0;
-            }
-            if (alen > 0u) {
-                if (st_off == 0u) return 0;
-                const uint8_t *st = cage + st_off;
-                uint32_t slen; memcpy(&slen, st + 8, 4);
-                uint16_t ek = (uint16_t)(ameta >> 16);
-                if (ek == 0u) {
-                    if (alen > slen) return 0;
-                    const double *dp = (const double *)(st + 16);
-                    for (uint32_t _i = 0; _i < alen; _i++) apply_buf[_i] = f64_to_u64(dp[_i]);
-                } else if (ek == 1u || ek == 2u) {
-                    const uint32_t *sp = (const uint32_t *)(st + 16);
-                    for (uint32_t _i = 0; _i < alen; _i++) {
-                        uint32_t sv = (_i < slen) ? sp[_i] : SV_EMPTY;
-                        if (sv == SV_EMPTY) {
-                            if (ek == 1u || vm->array_push_clean_epoch != vm->proto_epoch) return 0;
-                            apply_buf[_i] = ETAG_UNDEFINED;
-                        } else {
-                            apply_buf[_i] = unpack_sv(cage, sv);
-                        }
-                    }
-                } else {
-                    return 0;
-                }
-                new_args = apply_buf;
-                new_argc = alen;
-            }
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — unmapped arguments object in apply */
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
-            const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
-            for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
-            new_args = apply_buf;
-            new_argc = ak_found;
-        } else {
-            return 0;
-        }
-    }
-    const uint8_t *tc = cage + (uint32_t)target;
-    uint64_t thdr; memcpy(&thdr, tc, 8);
-    uint8_t tk = (uint8_t)thdr;
-    if (tk == CELL_CLOSURE) {
-        uint32_t tmod; memcpy(&tmod, tc + 20, 4);
-        if (tmod != vm->cur_module_id) return 0;
-        uint32_t fn_id = (uint32_t)(thdr >> 32);
-        if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
-        FuncExecMeta *fm = &vm->funcs[fn_id];
-        if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL) return 0;
-        CallFrame *nxt = fp + 1;
-        uint64_t *new_regs = regs + fp->num_regs;
-        uint16_t nregs = fm->num_regs;
-        uint16_t fregs = new_argc > (uint32_t)nregs ? (uint16_t)new_argc : nregs;
-        if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
-        for (uint32_t _i = 0; _i < new_argc; _i++) new_regs[_i] = new_args[_i];
-        if (new_argc < nregs) fill_undef_regs(new_regs, new_argc, nregs);
-        nxt->saved_ip = ret_ip;
-        nxt->saved_regs = regs;
-        nxt->saved_ics = ics;
-        nxt->regs = new_regs;
-        nxt->closure = target;
-        nxt->this_val = new_this;
-        uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
-        memcpy(&nxt->fn_id, &fmeta, 8);
-        nxt->argc = new_argc;
-        nxt->mod_id = tmod;
-        *out_nxt = nxt;
-        *out_code = fm->code;
-        return 1;
-    }
-    if (tk == CELL_NATIVE_FN) {
-        if (ibex_try_call_native_fast(vm, cage, (uint32_t)(thdr >> 32), new_this, new_args, new_argc, out_native_res)) {
-            return 2;
-        }
-    }
-    return 0;
-}
+);
 
 /* Exposed for `ibex_aot_call_native_or_hof` so AOT shares bound-function forwarding. */
 __attribute__((noinline)) int ibex_try_bound_fn_fast(
@@ -1301,19 +1204,7 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
-            if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
-                uint64_t nres = ETAG_UNDEFINED;
-                if (__builtin_expect(ibex_call_cap_fast_ool(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
-                    regs[slow_dst] = nres;
-                    NEXT_AT(slow_ret_ip);
-                }
-            } else if (__builtin_expect((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64), 0)) {
-                uint64_t nres = ETAG_UNDEFINED;
-                if (__builtin_expect(ibex_call_dataview_fast_ool(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
-                    regs[slow_dst] = nres;
-                    NEXT_AT(slow_ret_ip);
-                }
-            } else if (__builtin_expect(((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
+            if (__builtin_expect(((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
                 || (nbid == BID_REFLECT_APPLY && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT
                     && (slow_args[2] & PTAG_MASK) == PTAG_OBJECT), 0)) {
                 /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — C closure forwarding for call/apply/Reflect.apply */
@@ -1334,6 +1225,18 @@ L_call_native_slow: {
                     NEXT_AT(fcode);
                 } else if (fk == 2) { regs[slow_dst] = fres; NEXT_AT(slow_ret_ip);
                 } else if (nbid != BID_FUNCTION_CALL) { uint32_t _tb = budget; int ahk = ibex_try_fn_apply_hof_fast(vm, cage, fp, slow_ret_ip, ftgt, fargs, fargc, &_tb, &fres); budget = _tb; cage = vm->cage_base; if (ahk == 1) { regs[slow_dst] = fres; NEXT_AT(slow_ret_ip); } else if (ahk == 2) { if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); return vm->status; } }
+            } else if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
+                uint64_t nres = ETAG_UNDEFINED;
+                if (__builtin_expect(ibex_call_cap_fast_ool(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
+                    regs[slow_dst] = nres;
+                    NEXT_AT(slow_ret_ip);
+                }
+            } else if (__builtin_expect((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64), 0)) {
+                uint64_t nres = ETAG_UNDEFINED;
+                if (__builtin_expect(ibex_call_dataview_fast_ool(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
+                    regs[slow_dst] = nres;
+                    NEXT_AT(slow_ret_ip);
+                }
             } else if (__builtin_expect(nbid == BID_PROMISE_RESOLVE_DIRECT, 0)) {
                 uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);
                 uint64_t pres = ETAG_UNDEFINED;

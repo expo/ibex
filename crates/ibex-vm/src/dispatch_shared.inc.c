@@ -912,6 +912,13 @@ L_call_prop1_body: {
             } else if (nbid == BID_ARRAY_IS_ARRAY) {
                 uint64_t ar_res;
                 if (inline_try_array_is_array(vm, cage, a0, &ar_res)) { regs[dst] = ar_res; NEXT_AT(ret_ip); }
+            } else if (nbid == BID_FUNCTION_CALL && (ov & PTAG_MASK) == PTAG_OBJECT) {
+                /* 0-arg `fn.call(recv)` inline closure push (Prettier's 146k `e.call(n)`!). */
+                TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 0u, 0, {
+                    if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
+                    else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
+                    else { fill_undef_regs(new_regs, 0u, nregs); }
+                });
             } else if (nbid == BID_STRING_FROM_CHAR_CODE && a0 < FIRST_TAG_BITS) {
                 uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(a0));
                 if (__builtin_expect(u < 128u && vm->ascii_chars[u] != 0u, 1)) {
@@ -950,14 +957,42 @@ L_call_prop2_body: {
         new_regs[0] = a0; new_regs[1] = a1;
         if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
     });
-    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 1)) {
+    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MATH_IMUL, 0)) {
-            int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
-            double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
-            uint64_t u; memcpy(&u, &d, 8);
-            regs[dst] = u;
-            NEXT_AT(ret_ip);
+        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
+            uint32_t nbid = (uint32_t)(nch >> 32);
+            if (__builtin_expect(nbid == BID_FUNCTION_APPLY && (ov & PTAG_MASK) == PTAG_OBJECT && (a1 & PTAG_MASK) == PTAG_OBJECT, 0)) {
+                /* 1-elem PackedValues `fn.apply(recv, restArr)` inline closure push (Prettier's 146k `Ku.apply(n, o)`!). */
+                const uint8_t *arr = cage + (uint32_t)a1;
+                uint64_t ahdr; memcpy(&ahdr, arr, 8);
+                if (__builtin_expect(ahdr == ((uint64_t)(CELL_ARRAY | (1u << 16)) | (1ull << 32)), 1)) {
+                    uint32_t aproto, st_off, aprops;
+                    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+                    if (__builtin_expect(aprops == 0u && aproto == vm->array_proto && st_off != 0u, 1)) {
+                        const uint8_t *st = cage + st_off;
+                        uint32_t slen, sv0; memcpy(&slen, st + 8, 4); memcpy(&sv0, st + 16, 4);
+                        if (__builtin_expect(slen >= 1u && sv0 != SV_EMPTY, 1)) {
+                            uint64_t arg0 = unpack_sv(cage, sv0);
+                            TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
+                                new_regs[0] = arg0;
+                                if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+                            });
+                        }
+                    }
+                }
+            } else if (__builtin_expect(nbid == BID_FUNCTION_CALL && (ov & PTAG_MASK) == PTAG_OBJECT, 0)) {
+                /* 1-arg `fn.call(recv, a1)` inline closure push. */
+                TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
+                    new_regs[0] = a1;
+                    if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+                });
+            } else if (__builtin_expect(nbid == BID_MATH_IMUL && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 0)) {
+                int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
+                double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
+                uint64_t u; memcpy(&u, &d, 8);
+                regs[dst] = u;
+                NEXT_AT(ret_ip);
+            }
         }
     }
     slow_callee = callee_v; slow_this = ov;

@@ -489,4 +489,120 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "w24 gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave25d_call_apply_rest_string_at_map_keys_and_jit_len_getter() {
+        let src = r#"
+            // 1. Prettier Q("at") / Z2 / nr3 pattern: 1-elem rest array + e.call(n) + fn.apply(n, o)
+            function Ku(t) { return this[t < 0 ? this.length + t : t]; }
+            const Q = (name, pred) => (flag, recv, ...rest) =>
+                (flag | 1) && recv == null ? undefined : (pred.call(recv) ?? recv[name]).apply(recv, rest);
+            const qAt = Q("at", function() {
+                if (Array.isArray(this) || typeof this === "string") return Ku;
+            });
+            const arrPacked = [10, 20, 30, 40];
+            const arrMixed = ["a", { v: 2 }, 3];
+            const arrHoley = new Array(3);
+            arrHoley[0] = 7;
+            arrHoley[2] = 9;
+            let qSum = 0;
+            for (let i = 0; i < 40; i++) {
+                qSum += qAt(0, arrPacked, -1);
+                qSum += qAt(0, arrPacked, 0);
+                qSum += qAt(0, arrMixed, 1).v;
+                if (qAt(0, "hello", -1) === "o") qSum += 1;
+                if (qAt(0, null, -1) === undefined) qSum += 1;
+            }
+            // Also exercise multi-elem / 0-elem rest arrays, PackedDouble apply, HoleyValues apply,
+            // arguments-object apply, and chained Function.prototype.call.apply!
+            function sumArgs(a, b, c) { return (a || 0) + (b || 0) + (c || 0) + this.base; }
+            const ctx = { base: 100 };
+            const restMulti = (...xs) => sumArgs.apply(ctx, xs);
+            const applyEdge = [
+                restMulti(),
+                restMulti(5),
+                restMulti(5, 6),
+                restMulti(5, 6, 7),
+                sumArgs.apply(ctx, [1.5, 2.5]),
+                sumArgs.apply(ctx, arrHoley),
+                sumArgs.call(ctx, 11),
+                sumArgs.call(ctx),
+                (function() { return sumArgs.apply(ctx, arguments); })(3, 4, 5),
+                Function.prototype.call.apply(sumArgs, [ctx, 8, 9]),
+            ];
+
+            // 2. String.prototype.at & Array.prototype.at (ASCII, Latin-1, UTF-16, neg, OOB, undef, NaN, via .apply)
+            const sAscii = "abcdef";
+            const sLat1 = "caf\u00e9";
+            const sU16 = "a\u2603z";
+            const atChecks = [
+                sAscii.at(0), sAscii.at(-1), sAscii.at(6), sAscii.at(-7),
+                sAscii.at(), sAscii.at(undefined), sAscii.at(NaN), sAscii.at(1.9),
+                sLat1.at(-1), sU16.at(1),
+                String.prototype.at.apply(sAscii, [-2]),
+                Array.prototype.at.apply(arrPacked, [-2]),
+                Array.prototype.at.apply(arrMixed, [-3]),
+            ].map((v) => String(v)).join(",");
+
+            // 3. Array.isArray via CallThis1 (non-prop) & CallProp1 + Proxy target
+            const isArrRef = Array.isArray;
+            const proxyArr = new Proxy([1, 2], {});
+            let isArrCnt = 0;
+            for (let i = 0; i < 20; i++) {
+                if (Array.isArray(arrPacked)) isArrCnt += 1;
+                if (!Array.isArray("str")) isArrCnt += 1;
+                if (isArrRef.call(Array, arrMixed)) isArrCnt += 1;
+                if (Array.isArray(proxyArr)) isArrCnt += 1;
+            }
+
+            // 4. Map.keys() / values() / entries() + Set.values() + Array.values() + epoch reset on clear/delete
+            const m = new Map([["a", 1], ["b", 2], ["c", 3], ["d", 4]]);
+            const mNum = new Map([[10, 100], [20, 200], [NaN, 300]]);
+            const st = new Set(["x", "y", "z"]);
+            let collSum = 0;
+            for (let r = 0; r < 15; r++) {
+                for (const k of m.keys()) collSum += m.get(k);
+                for (const v of m.values()) collSum += v;
+                for (const [k, v] of m.entries()) collSum += k.length + v;
+                for (const s of st.values()) collSum += st.has(s) ? 1 : 0;
+                for (const x of arrPacked.values()) collSum += x;
+                collSum += mNum.get(10) + mNum.get(NaN) + (mNum.has(99) ? 1 : 0);
+            }
+            // Live clear() mid-iteration must observe epoch bump and terminate cleanly
+            const mClear = new Map([["k1", 1], ["k2", 2], ["k3", 3]]);
+            const seenClear = [];
+            for (const k of mClear.keys()) {
+                seenClear.push(k);
+                if (k === "k1") mClear.clear();
+            }
+            // Delete next key mid-iteration must skip SV_EMPTY hole cleanly
+            const mDel = new Map([["p", 1], ["q", 2], ["r", 3]]);
+            const seenDel = [];
+            for (const k of mDel.keys()) {
+                seenDel.push(k);
+                if (k === "p") mDel.delete("q");
+            }
+
+            // 5. Object with prototype getter `.length` (StackPool pattern for JIT/INT GetLength)
+            class StackLike {
+                constructor() { this.head = -1; }
+                get length() { return this.head + 1; }
+            }
+            const sk = new StackLike();
+            let lenGetterSum = 0;
+            for (let i = 0; i < 30; i++) {
+                sk.head = i & 7;
+                lenGetterSum += sk.length;
+            }
+
+            globalThis.__out = JSON.stringify({
+                qSum, applyEdge, atChecks, isArrCnt, collSum, seenClear, seenDel, lenGetterSum,
+            });
+        "#;
+        let expected = r#"{"qSum":2160,"applyEdge":[100,105,111,118,104,116,111,100,112,117],"atChecks":"a,f,undefined,undefined,a,a,a,b,é,☃,e,30,a","isArrCnt":80,"collSum":8055,"seenClear":["k1"],"seenDel":["p","r"],"lenGetterSum":129}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w25d gc_stress={gc_stress}");
+        }
+    }
 }
