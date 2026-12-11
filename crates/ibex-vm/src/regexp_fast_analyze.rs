@@ -17,7 +17,16 @@ pub(crate) fn analyze_fast_matcher(
         let bits = extract_required_ascii_bits(ast);
         pick_best_required_byte(bits).or_else(|| literal_prefix.first().copied())
     } else {
-        None
+        // Under `/i` (non-Unicode), non-letter ASCII punctuation/digits are case-invariant;
+        // exclude `/iu` conservatively.
+        if !unicode {
+            let mut bits = extract_required_ascii_bits(ast);
+            // Clear A-Z (65..=90) and a-z (97..=122) so only case-invariant ASCII bytes remain!
+            bits[1] &= !((0x03ff_ffffu64 << (65 - 64)) | (0x03ff_ffffu64 << (97 - 64)));
+            pick_best_required_byte(bits)
+        } else {
+            None
+        }
     };
 
     if !icase
@@ -247,17 +256,31 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
         };
     }
 
-    // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml).
+    // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml/PostCSS).
+    // Include exact fixed length `(min_len, max_len)` in `aux` when derivable (`/^#[0-9a-fA-F]{6}$/`)
+    // so C fast path rejects wrong-length strings before calling Rust!
     if c.anchored_start && !multiline && c.has_first_ascii_mask {
+        let aux = match extract_exact_anchored_len(&c.ops) {
+            Some((min_l, max_l)) if min_l >= 1 && max_l <= 255 => {
+                (min_l as u32) | ((max_l as u32) << 8)
+            }
+            _ => 0,
+        };
         return RegExpFastEntry {
             mask_lo: c.first_ascii_mask[0],
             mask_hi: c.first_ascii_mask[1],
             kind: 2,
-            aux: 0, lit_ptr: core::ptr::null(),
+            aux,
+            lit_ptr: core::ptr::null(),
         };
     }
 
-    // Kind 5: unanchored required ASCII byte reject via `memchr` (`/[ \t]\n|\n[ \t]/`, `/&#...;/`).
+    // Kind 5: unanchored required ASCII byte reject via `memchr` (`/[ \t]\n|\n[ \t]/`, `/&#...;/`, `/\[ERROR\] .../`).
+    // Note: also handles case-insensitive patterns that have a case-invariant required punctuation
+    // byte (e.g. `(` in `/var\((--[a-z0-9-]+)\)/i`)!
+    // When the required byte is an exact literal prefix >= 2 bytes (`[ERROR] req=`), pick the rarest
+    // byte (e.g. `'E'` instead of `'['` which is present in `[INFO]` too!) via `pick_best_required_byte`
+    // preferring uppercase letters/rare symbols before generic brackets.
     if let Some(req) = c.required_ascii_byte {
         return RegExpFastEntry {
             mask_lo: 0,
@@ -712,12 +735,36 @@ fn extract_required_ascii_bits(ast: &Ast) -> [u64; 2] {
     }
 }
 
+/// Compute exact `(min_len, max_len)` for straight-line anchored bytecode sequences
+/// (`^`, literals, classes, `Save`, `$`, `Match`) such as `/^#[0-9a-fA-F]{6}$/`.
+fn extract_exact_anchored_len(ops: &[Op]) -> Option<(usize, usize)> {
+    let mut saw_end = false;
+    let mut len = 0usize;
+    for op in ops {
+        match op {
+            Op::AnchorStart | Op::Save(_) | Op::ClearCaptures(_, _) | Op::Match => {}
+            Op::AnchorEnd => saw_end = true,
+            Op::Lit(_) | Op::Class(_) | Op::Dot | Op::Digit(_) | Op::Word(_) | Op::Space(_) => {
+                len += 1;
+            }
+            Op::LitBytes(bs) => len += bs.len(),
+            _ => return None,
+        }
+    }
+    if saw_end && len > 0 {
+        Some((len, len))
+    } else {
+        None
+    }
+}
+
 fn pick_best_required_byte(bits: [u64; 2]) -> Option<u8> {
     if bits == [0, 0] {
         return None;
     }
-    // Prefer rare control/punctuation delimiters that reject most strings immediately.
-    const PREFERRED: &[u8] = b"\n\r\t&#<>\\|%~`;:={}[]@$^?!";
+    // Prefer rare control/punctuation delimiters over common letters; only pick uppercase letters
+    // ahead of generic punctuation (`=`, `[`, `]`, `(`, `)`, `:`, `-`) that often collide in logs/CSS.
+    const PREFERRED: &[u8] = b"\n\r\t&#<>\\|%~`;{}@$^?!ZQJXKVBWYGPCFDMRHLSTNEAIOU=[]():-";
     for &b in PREFERRED {
         if ((bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0 {
             return Some(b);

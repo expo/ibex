@@ -123,6 +123,8 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     el.shutdown_http_servers();
                 }
             });
+            #[cfg(feature = "net")]
+            crate::host::event_loop::reset_local_net_reactor();
             restore_tty_on_exit();
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();

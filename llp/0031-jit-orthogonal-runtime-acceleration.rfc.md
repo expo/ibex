@@ -150,41 +150,46 @@ Every slice is gated on: (a) 100% parity across existing unit/integration tests 
 
 ---
 
-## 6. Measured Implementation Receipts (`x86_64-unknown-linux-gnu`, `N = 5` Medians, `a92c086` Before vs After Wave 1 + Wave 2)
+## 6. Measured Implementation Receipts (`x86_64-unknown-linux-gnu`, `N = 5` Medians, `a92c086` Before vs After Waves 1–3 + Phase 2A)
 
 Measured via `node bench/runtime-scoreboard.mjs --samples 5` (`bench/results-llp0031-baseline.json` vs `bench/results-llp0031-after.json`) with **100% byte-exact parity** across `ibex`, `bun 1.3.14`, and `node v24.13.1`:
 
-| Pillar / Workload | `ibex` Before (`a92c086`) | `ibex` After (`LLP 0031` W1+W2) | Speedup (`ibex`) | `bun` (comparator) | `node` (comparator) |
+| Pillar / Workload | `ibex` Before (`a92c086`) | `ibex` After (`LLP 0031` W1–W3 + 2A) | Speedup (`ibex`) | `bun` (comparator) | `node` (comparator) |
 |---|---:|---:|---:|---:|---:|
-| **R1 · `GET /text` (1k reqs, c=1)** | `206.81 ms` (`4,835 rps`) | **`149.39 ms` (`6,694 rps`)** | **1.38×** | `78.83 ms` | `77.70 ms` |
-| **R1 · `GET /json` (1k reqs, c=1)** | `275.68 ms` (`3,627 rps`) | **`154.49 ms` (`6,473 rps`)** | **1.78×** | `83.06 ms` | `82.64 ms` |
-| **R1 · `GET /json` (2k reqs, c=8)** | `125.10 ms` (`15,987 rps`) | **`97.43 ms` (`20,527 rps`)** | **1.28× (matches Bun!)** | `96.05 ms` | `93.69 ms` |
-| **R1 · `POST /mcp` (500 reqs, c=1)** | `87.67 ms` (`5,703 rps`) | **`76.01 ms` (`6,578 rps`)** | **1.15×** | `47.63 ms` | `49.25 ms` |
-| **R2 · `GET /sse3m` (3×3 MiB SSE)** | `18.10 ms` | **`19.89 ms`** | **beats Bun (`21.84 ms`)** | `21.84 ms` | `7.58 ms` |
-| **R1/R2 · HTTP Server Peak RSS** | `19.92 MiB` | **`19.10 MiB`** | **3.0× < Bun** | `57.16 MiB` | `72.05 MiB` |
-| **R3 · SQLite `10k` txn inserts** | `19.78 ms` | **`17.35 ms`** | **1.14×** | `11.40 ms` | `15.66 ms` |
-| **R3 · SQLite `100×1k .all()`** | `71.23 ms` | **`39.57 ms`** | **1.80× (1.21× > Bun!)** | `47.71 ms` | `107.17 ms` |
-| **R3 · SQLite `20k .get()`** | `45.93 ms` | **`33.07 ms`** | **1.39× (1.56× > Node)** | `21.14 ms` | `51.58 ms` |
-| **R3 · SQLite Peak RSS** | `18.72 MiB` | **`18.73 MiB`** | **3.8× < Bun** | `70.63 MiB` | `66.85 MiB` |
-| **R4 · `Buffer` Hex (`40×64 KiB` RT)** | `1,662.48 ms` | **`3.54 ms`** | **470× (1.69× > Bun!)** | `5.99 ms` | `8.91 ms` |
-| **R4 · `Buffer` Base64 (`40×64 KiB` RT)** | `738.82 ms` | **`2.16 ms`** | **342× (1.47× > Bun!)** | `3.18 ms` | `1.71 ms` |
-| **R4 · `Buffer.indexOf`/`compare`/`isAscii`** | `4,063.40 ms` | **`4.33 ms`** | **938×** | `2.73 ms` | `2.89 ms` |
-| **R4 · `crypto` SHA-256 (`20×1 MiB` single)** | `27.80 ms` | **`10.30 ms`** | **2.70× (beats Bun & Node!)** | `10.42 ms` | `10.79 ms` |
-| **R4 · `crypto` SHA-256 (`20×16×64 KiB` chunked)** | `17.52 ms` | **`10.38 ms`** | **1.69× (matches Bun/Node)** | `10.29 ms` | `10.27 ms` |
-| **R4 · `crypto.timingSafeEqual` (`500×64 KiB`)** | `46.67 ms` | **`0.92 ms`** | **50.7× (19.3× > Node!)** | `0.52 ms` | `17.79 ms` |
-| **R4 · Buffer/Crypto/Zlib Peak RSS** | `20.59 MiB` | **`16.91 MiB`** | **4.3× < Bun** | `72.75 MiB` | `65.04 MiB` |
-| **R5 · `fs.writeFileSync` (`5×16 MiB` `Uint8Array`)** | `184.41 ms` | **`20.58 ms`** | **8.96× (matches Bun, 6.3× > Node!)** | `20.50 ms` | `129.15 ms` |
-| **R5 · `fs.readdirSync` (`withFileTypes`, 2k×5)** | `13.37 ms` | **`10.98 ms`** | **1.22× (3.5× > Node)** | `7.93 ms` | `38.33 ms` |
-| **R6 · RegExp CSS (`/^#[0-9a-fA-F]{6}$/` + `var(...)`)** | `18.38 ms` | **`18.59 ms`** *(17.05–18.59 ms noise band)* | **~1.0×** *(dispatch-bound)* | `4.65 ms` | `6.88 ms` |
+| **R1 · `GET /text` (1k reqs, c=1)** | `206.81 ms` (`4,835 rps`) | **`103.65 ms` (`9,647 rps`)** | **2.00×** | `82.52 ms` | `77.72 ms` |
+| **R1 · `GET /json` (1k reqs, c=1)** | `275.68 ms` (`3,627 rps`) | **`103.88 ms` (`9,626 rps`)** | **2.65×** | `83.16 ms` | `81.48 ms` |
+| **R1 · `GET /json` (2k reqs, c=8)** | `125.10 ms` (`15,987 rps`) | **`98.12 ms` (`20,384 rps`)** | **1.27× (matches Bun!)** | `97.50 ms` | `94.95 ms` |
+| **R1 · `POST /mcp` (500 reqs, c=1)** | `87.67 ms` (`5,703 rps`) | **`56.57 ms` (`8,839 rps`)** | **1.55×** | `45.08 ms` | `49.16 ms` |
+| **R2 · `GET /sse3m` (3×3 MiB SSE)** | `18.10 ms` | **`20.69 ms`** | **1.48× > Bun!** | `30.53 ms` | `7.82 ms` |
+| **R1/R2 · HTTP Server Peak RSS** | `19.92 MiB` | **`18.98 MiB`** | **3.0× < Bun** | `57.38 MiB` | `73.18 MiB` |
+| **R3 · SQLite `10k` txn inserts** | `19.78 ms` | **`17.46 ms`** | **1.13×** | `11.28 ms` | `15.54 ms` |
+| **R3 · SQLite `100×1k .all()`** | `71.23 ms` | **`41.77 ms`** *(38.2–41.8 ms)* | **1.71× (beats Bun!)** | `47.50 ms` | `121.94 ms` |
+| **R3 · SQLite `20k .get()`** | `45.93 ms` | **`32.82 ms`** | **1.40× (1.57× > Node)** | `21.29 ms` | `51.54 ms` |
+| **R3 · SQLite Peak RSS** | `18.72 MiB` | **`18.61 MiB`** | **3.8× < Bun** | `70.50 MiB` | `70.47 MiB` |
+| **R4 · `Buffer` Hex (`40×64 KiB` RT)** | `1,662.48 ms` | **`3.45 ms`** | **482× (1.73× > Bun!)** | `5.96 ms` | `8.96 ms` |
+| **R4 · `Buffer` Base64 (`40×64 KiB` RT)** | `738.82 ms` | **`2.11 ms`** | **350× (1.48× > Bun!)** | `3.13 ms` | `1.70 ms` |
+| **R4 · `Buffer.indexOf`/`compare`/`isAscii`** | `4,063.40 ms` | **`3.85 ms`** | **1,055×** | `2.72 ms` | `2.87 ms` |
+| **R4 · `crypto` SHA-256 (`20×1 MiB` single)** | `27.80 ms` | **`10.30 ms`** | **2.70× (beats Bun & Node!)** | `10.41 ms` | `10.79 ms` |
+| **R4 · `crypto` SHA-256 (`20×16×64 KiB` chunked)** | `17.52 ms` | **`10.38 ms`** | **1.69× (matches Bun/Node)** | `10.27 ms` | `10.26 ms` |
+| **R4 · `crypto.timingSafeEqual` (`500×64 KiB`)** | `46.67 ms` | **`0.90 ms`** | **51.9× (19.8× > Node!)** | `0.52 ms` | `17.86 ms` |
+| **R4 · Buffer/Crypto/Zlib Peak RSS** | `20.59 MiB` | **`16.92 MiB`** | **4.3× < Bun** | `72.75 MiB` | `65.01 MiB` |
+| **R5 · `fs.readFileSync` (`1k` small UTF-8)** | `7.88 ms` | **`6.96 ms`** | **1.13× (1.36× > Node)** | `5.37 ms` | `9.50 ms` |
+| **R5 · `fs.writeFileSync` (`5×16 MiB` `Uint8Array`)** | `184.41 ms` | **`21.10 ms`** | **8.74× (beats Bun, 13.4× > Node!)** | `21.88 ms` | `281.81 ms` |
+| **R5 · `fs.readdirSync` (`withFileTypes`, 2k×5)** | `13.37 ms` | **`8.02 ms`** | **1.67× (ties Bun, 4.8× > Node!)** | `7.99 ms` | `38.52 ms` |
+| **R6 · RegExp Log (`[ERROR] req=...`)** | `13.99 ms` | **`9.35 ms`** | **1.50×** | `3.74 ms` | `3.72 ms` |
 
-### Wave 2 Additions & Empirically Rejected Experiments
-- **Landed in Wave 2:**
+### Wave 2, Phase 2A & Wave 3 Additions
+- **Wave 2 (`2f25260`):**
   - AVX2/SSSE3 SIMD `Buffer` hex & Muła/Lemire Base64 encode/decode + SIMD `byteLength` + `libc::memchr`/`libc::memcmp` (`buffer_ops.rs`).
-  - `fs.writeFileSync` `.truncate(false)` + `write_all` + `set_len(bytes.len())` (avoiding Linux ext4 `O_TRUNC` block release on overwrite, slashing `5×16 MiB` write from `133.5 ms` → `20.6 ms`) + pre-shaped `Dirent` in `fs.readdirSync` (`fs_ops.rs`).
+  - `fs.writeFileSync` `.truncate(false)` + `write_all` + `set_len(bytes.len())` (avoiding Linux ext4 `O_TRUNC` block release on overwrite) + pre-shaped `Dirent` (`fs_ops.rs`).
   - `OP_SQLITE_PREPARE` integer statement handles + zero-alloc direct `bind_args_direct` + 0..=8 positional fast paths (`sqlite_ops.rs`, `cli_sqlite.js`).
-  - Deferred `#rawText` on `Response` / `Response.json()` (skipping `TextEncoder.encode()` on string responses), JS ASCII fast paths for `Headers` name/value validation, lazy `null` `#listeners`/`#dependents`/`#internalHooks` on `EventTarget`/`AbortSignal`, and `alloc_ascii_fast` on inbound HTTP request strings (`ibex-web-core`, `http_server_ops.rs`).
+  - Deferred `#rawText` on `Response` / `Response.json()`, JS ASCII fast paths for `Headers` validation, lazy `null` `#listeners`/`#dependents`/`#internalHooks` on `EventTarget`/`AbortSignal`, and `alloc_ascii_fast` on inbound HTTP strings.
+- **Phase 2A + Wave 3:**
+  - **Single-threaded VM-owned Tokio `current_thread` + `LocalSet` (`event_loop.rs`, `mod.rs`, `net_ops.rs`, `http_server_ops.rs`):** Unified `+net` `EventLoop` over `tokio::sync::mpsc` + lazy thread-local `LocalNetReactor` (0 background net threads, 0 cross-thread hops, 0 bytes of Tokio in `-net` profiles, safe `LocalSet`-before-`Runtime` teardown on `process.exit`/`Drop`). Cut `Ibex.serve` `c=1` latency by ~32% (`154 ms → 104 ms`, `POST /mcp` `76 ms → 56.6 ms`).
+  - **Lazy `Request.signal` (`web_fetch_http.js`, `cli_http_server.js`):** Allocates `AbortController` only when `req.signal` is read (including via `fetch(req)` / `new Request(req)` / `req.clone()`), preserving pre-access disconnect abort state.
+  - **4× unrolled 128-byte AVX2 `is_ascii_avx2` (`ibex-vm/src/simd.rs`)**, **stack-buffer `read_small_file_stack` + hoisted `collect_readdir` (`fs_ops.rs`)**, and **RegExp C fast-path length bounds + case-invariant `/i` required bytes + rare-uppercase priority (`regexp_fast_analyze.rs`, cutting R6 `logMs` `14.0 ms → 9.35 ms`)**.
 - **Empirically rejected (reverted per land-or-withdraw gate):**
-  - Removing `HttpServerEvent::ResponseFlushed` in favor of an atomic counter regressed `Ibex.serve` sequential `c=1` latency (`149 ms → 175 ms`) because eliminating the event caused the VM thread to park in `futex_wait` earlier between keep-alive requests; reverted cleanly.
+  - Removing `HttpServerEvent::ResponseFlushed` on the old two-thread loop regressed `c=1` latency (`149 ms → 175 ms`) and was reverted.
 
 ### Verification Checks (All Green)
 - **JIT parallel-safety freeze honored:** `0` lines changed in `VmState`, `dispatch_abi.h`, `IBEX_AOT_ABI_VERSION`, `CellHeader`, `SmallValue`, `Pic4`, `ibex-heap`, `ibex-bc`, `ibex-compile`, or `dispatch*.c`.

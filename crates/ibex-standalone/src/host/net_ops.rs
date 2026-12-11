@@ -13,7 +13,7 @@
 //!   `make_streaming_fetch_response` + `http_stream_deliver_*` bridge!
 
 use super::EVENT_LOOP;
-use super::event_loop::HostEvent;
+use super::event_loop::{HostEvent, HostEventSender, spawn_local_net};
 use flate2::write::{GzDecoder, ZlibDecoder};
 use http::Uri;
 use http_body_util::{BodyExt, Full};
@@ -37,14 +37,12 @@ use std::env;
 use std::fs::File;
 use std::future::Future;
 use std::io::{BufReader as StdBufReader, Write};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc as tokio_mpsc, oneshot};
+use tokio::sync::{Notify, oneshot};
 use tokio_rustls::TlsConnector;
 
 pub const OP_GLOBAL_FETCH: u16 = 80;
@@ -213,7 +211,7 @@ struct NetTaskCmd {
     req: HttpRequest,
     cancel_rx: oneshot::Receiver<()>,
     pull_gate: Arc<StreamPullGate>,
-    event_tx: std::sync::mpsc::Sender<HostEvent>,
+    event_tx: HostEventSender,
 }
 
 struct PendingFetch {
@@ -228,13 +226,7 @@ thread_local! {
     static PENDING_FETCHES: RefCell<HashMap<u64, PendingFetch>> = RefCell::new(HashMap::new());
 }
 
-enum NetWorkerMsg {
-    Fetch(NetTaskCmd),
-    Spawn(Pin<Box<dyn Future<Output = ()> + Send + 'static>>),
-}
-
 static NEXT_FETCH_ID: AtomicU64 = AtomicU64::new(1);
-static NET_CMD_TX: OnceLock<tokio_mpsc::UnboundedSender<NetWorkerMsg>> = OnceLock::new();
 static CANCEL_MAP: OnceLock<Mutex<HashMap<u64, oneshot::Sender<()>>>> = OnceLock::new();
 static PULL_MAP: OnceLock<Mutex<HashMap<u64, Arc<StreamPullGate>>>> = OnceLock::new();
 static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -294,44 +286,11 @@ pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
     Ok(arc)
 }
 
-fn net_worker_tx() -> &'static tokio_mpsc::UnboundedSender<NetWorkerMsg> {
-    NET_CMD_TX.get_or_init(|| {
-        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<NetWorkerMsg>();
-        thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .expect("failed to build ibex-standalone tokio current_thread runtime");
-            rt.block_on(async move {
-                let local = tokio::task::LocalSet::new();
-                local
-                    .run_until(async move {
-                        while let Some(msg) = rx.recv().await {
-                            match msg {
-                                NetWorkerMsg::Fetch(cmd) => {
-                                    tokio::task::spawn_local(async move {
-                                        run_fetch_task(cmd).await;
-                                    });
-                                }
-                                NetWorkerMsg::Spawn(fut) => {
-                                    tokio::task::spawn_local(fut);
-                                }
-                            }
-                        }
-                    })
-                    .await;
-            });
-        });
-        tx
-    })
-}
-
 pub(crate) fn net_runtime_spawn<F>(fut: F)
 where
-    F: Future<Output = ()> + Send + 'static,
+    F: Future<Output = ()> + 'static,
 {
-    let _ = net_worker_tx().send(NetWorkerMsg::Spawn(Box::pin(fut)));
+    spawn_local_net(fut);
 }
 
 struct StandaloneStreamActions;
@@ -452,7 +411,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
         el.sender()
     });
 
-    let _ = net_worker_tx().send(NetWorkerMsg::Fetch(NetTaskCmd {
+    spawn_local_net(run_fetch_task(NetTaskCmd {
         id,
         req,
         cancel_rx,
@@ -1254,7 +1213,7 @@ async fn deliver_pull_gated(
     bytes: Vec<u8>,
     pull_gate: &StreamPullGate,
     cancel_rx: &mut oneshot::Receiver<()>,
-    event_tx: &std::sync::mpsc::Sender<HostEvent>,
+    event_tx: &HostEventSender,
 ) -> bool {
     if bytes.len() <= STREAM_DELIVER_CHUNK_CAP {
         let len = bytes.len();

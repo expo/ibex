@@ -553,7 +553,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #method = "GET";
     #url = "";
     #headers;
-    #signal;
+    #signal = null;
+    #signalFactory = null;
     #redirect = "follow";
     #mode = "cors";
     #credentials = "same-origin";
@@ -566,6 +567,15 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #bodyBytes = null;
     #hadBody = false;
     #bodyUsed = false;
+
+    #getSignal() {
+      if (this.#signal === null) {
+        const f = this.#signalFactory;
+        this.#signalFactory = null;
+        this.#signal = f !== null ? f() : coreInternal.createAbortSignal(false, undefined);
+      }
+      return this.#signal;
+    }
 
     static {
       requestIsRequest = (v) => v !== null && v !== undefined && typeof v === "object" && (#method in v);
@@ -588,19 +598,25 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           headers: dataInternal.headersGetRawEntries(req.#headers),
           body,
           redirect: req.#redirect,
-          signal: req.#signal,
+          signal: req.#getSignal(),
         };
       };
       // @ref LLP 0019.002#2-pay-for-what-you-use-guarantees--upstream-change-ledger — zero-copy inbound server Request builder
       // @ref LLP 0031#slice-1c--delete-ibexserve-double-allocation-round-trip--trim-response-ffi-b1 — sentinel Request bypass & trusted wire headers
-      requestMakeServer = (method, url, headerPairs, ownedBodyOrNull, signal, trustedHeaders = false) => {
+      requestMakeServer = (method, url, headerPairs, ownedBodyOrNull, signalOrFactory, trustedHeaders = false) => {
         const r = new Request(INTERNAL_CTOR);
         r.#method = String(method);
         r.#url = String(url);
         r.#headers = trustedHeaders
           ? dataInternal.headersMakeTrustedImmutable(headerPairs ?? [])
           : dataInternal.headersMakeImmutable(headerPairs ?? []);
-        r.#signal = signal ?? coreInternal.createAbortSignal(false, undefined);
+        if (typeof signalOrFactory === "function") {
+          r.#signal = null;
+          r.#signalFactory = signalOrFactory;
+        } else {
+          r.#signal = signalOrFactory ?? coreInternal.createAbortSignal(false, undefined);
+          r.#signalFactory = null;
+        }
         if (ownedBodyOrNull !== null && ownedBodyOrNull !== undefined) {
           r.#bodyBytes = ownedBodyOrNull;
           r.#hadBody = true;
@@ -639,7 +655,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         method = input.#method;
         url = input.#url;
         headers = new Headers(input.#headers);
-        signal = input.#signal;
+        signal = input.#getSignal();
         redirect = input.#redirect;
         mode = input.#mode;
         credentials = input.#credentials;
@@ -741,7 +757,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     get method() { return this.#method; }
     get url() { return this.#url; }
     get headers() { return this.#headers; }
-    get signal() { return this.#signal; }
+    get signal() { return this.#getSignal(); }
     get redirect() { return this.#redirect; }
     get mode() { return this.#mode; }
     get credentials() { return this.#credentials; }
@@ -785,7 +801,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         referrerPolicy: this.#referrerPolicy,
         integrity: this.#integrity,
         keepalive: this.#keepalive,
-        signal: this.#signal,
+        signal: this.#getSignal(),
       });
       cloned.#body = bodyClone;
       cloned.#bodyBytes = this.#bodyBytes ? this.#bodyBytes.slice() : null;

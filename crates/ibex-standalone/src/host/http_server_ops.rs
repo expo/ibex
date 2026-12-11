@@ -15,7 +15,7 @@
 //!
 //! @ref LLP 0019.002#4-architecture-security--concurrency-model — local HTTP/1.1 server engine
 
-use super::event_loop::HostEvent;
+use super::event_loop::{HostEvent, HostEventSender};
 use super::net_ops::net_runtime_spawn;
 use super::{EVENT_LOOP, alloc_str_val, extract_bytes, set_prop, throw_errno, throw_io};
 use http::{HeaderName, HeaderValue, StatusCode};
@@ -142,7 +142,7 @@ struct ResponseFlushGuard {
     req_id: u64,
     in_flight: Arc<AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
-    event_tx: std::sync::mpsc::Sender<HostEvent>,
+    event_tx: HostEventSender,
     client_closed_sent: Arc<AtomicBool>,
     finished_normally: bool,
 }
@@ -443,7 +443,7 @@ impl hyper::rt::Sleep for TokioSleep {}
 async fn handle_hyper_request(
     req: hyper::Request<Incoming>,
     cfg: Arc<ServerConfig>,
-    event_tx: std::sync::mpsc::Sender<HostEvent>,
+    event_tx: HostEventSender,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) -> Result<hyper::Response<HyperRespBody>, Infallible> {
     // 1. Validate Host header (RFC 9112 + loopback DNS-rebinding protection).
@@ -637,7 +637,7 @@ async fn handle_hyper_request(
     struct CancelBeforeHead {
         req_id: u64,
         pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
-        event_tx: std::sync::mpsc::Sender<HostEvent>,
+        event_tx: HostEventSender,
         client_closed_sent: Arc<AtomicBool>,
         armed: bool,
     }
@@ -683,7 +683,7 @@ async fn run_server_loop(
     std_listener: StdTcpListener,
     cfg: Arc<ServerConfig>,
     mut shutdown_rx: oneshot::Receiver<bool>,
-    event_tx: std::sync::mpsc::Sender<HostEvent>,
+    event_tx: HostEventSender,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) {
     let listener = match TcpListener::from_std(std_listener) {

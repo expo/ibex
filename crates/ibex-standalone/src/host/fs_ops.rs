@@ -65,68 +65,218 @@ fn collect_readdir(
     recursive: bool,
     out: &mut Vec<(String, String, bool, bool, bool)>,
 ) -> io::Result<()> {
+    // Hoist the directory's parent string once per directory instead of re-allocating it on every file!
+    let dir_str = dir.to_string_lossy().into_owned();
+    let rel_prefix = if recursive {
+        dir.strip_prefix(root)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let mut subdirs: Vec<std::path::PathBuf> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
         let ft = entry.file_type()?;
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .into_owned();
-        let parent = path.parent().unwrap_or(root).to_string_lossy().into_owned();
-        let name = if recursive {
-            rel
-        } else {
-            entry.file_name().to_string_lossy().into_owned()
+        let is_file = ft.is_file();
+        let is_dir = ft.is_dir();
+        let is_sym = ft.is_symlink();
+        let fname = entry.file_name();
+        let fname_s = fname.to_string_lossy();
+        let name = match rel_prefix.as_deref() {
+            Some(pref) => {
+                let mut s = String::with_capacity(pref.len() + 1 + fname_s.len());
+                s.push_str(pref);
+                s.push(std::path::MAIN_SEPARATOR);
+                s.push_str(&fname_s);
+                s
+            }
+            None => fname_s.into_owned(),
         };
-        out.push((name, parent, ft.is_file(), ft.is_dir(), ft.is_symlink()));
-        if recursive && ft.is_dir() && !ft.is_symlink() {
-            collect_readdir(root, &path, true, out)?;
+        out.push((name, dir_str.clone(), is_file, is_dir, is_sym));
+        if recursive && is_dir && !is_sym {
+            subdirs.push(entry.path());
         }
+    }
+    for sub in subdirs {
+        collect_readdir(root, &sub, true, out)?;
     }
     Ok(())
 }
 
+/// Read a small regular file (<= 8 KiB) in 2 syscalls (`open` + `read` + `close`, skipping `fstat`
+/// and heap `Vec<u8>` allocation!). Returns `Ok(None)` if the file is > 8 KiB so caller falls back
+/// to `read_file_fast`.
+#[cfg(unix)]
+fn read_small_file_stack(path: &str) -> io::Result<Option<([u8; 8192], usize)>> {
+    use std::ffi::CString;
+    let Ok(c_path) = CString::new(path) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains NUL byte",
+        ));
+    };
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = [0u8; 8192];
+    let mut off = 0usize;
+    loop {
+        let n = unsafe {
+            libc::read(
+                fd,
+                buf.as_mut_ptr().add(off) as *mut libc::c_void,
+                buf.len() - off,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+            if off == buf.len() {
+                // Might have more bytes; fall back cleanly to `read_file_fast`.
+                unsafe { libc::close(fd) };
+                return Ok(None);
+            }
+        } else if n == 0 {
+            unsafe { libc::close(fd) };
+            return Ok(Some((buf, off)));
+        } else {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+    }
+}
+
 /// Fast exact-size file reader avoiding `fs::read`'s extra zero-fill & reallocs on large files.
 fn read_file_fast(path: &str) -> io::Result<Vec<u8>> {
-    let mut f = File::open(path)?;
-    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
-    if len > 0 {
-        let mut buf = Vec::with_capacity(len);
-        #[allow(clippy::uninit_vec)]
-        unsafe {
-            buf.set_len(len);
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let Ok(c_path) = CString::new(path) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"));
+        };
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
         }
-        let mut off = 0usize;
-        while off < len {
-            match f.read(&mut buf[off..]) {
-                Ok(0) => break,
-                Ok(n) => off += n,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let st_ok = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0;
+        let len = if st_ok {
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                unsafe { libc::close(fd) };
+                return Err(io::Error::from_raw_os_error(libc::EISDIR));
             }
-        }
-        buf.truncate(off);
-        if off == len {
-            let mut extra = [0u8; 64];
-            match f.read(&mut extra) {
-                Ok(0) => {}
-                Ok(n) => {
-                    buf.extend_from_slice(&extra[..n]);
-                    f.read_to_end(&mut buf)?;
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
-                    f.read_to_end(&mut buf)?;
-                }
-                Err(e) => return Err(e),
+            if st.st_size > 0 { st.st_size as usize } else { 0 }
+        } else {
+            0
+        };
+        let res = if len > 0 {
+            let mut buf: Vec<u8> = Vec::with_capacity(len);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                buf.set_len(len);
             }
+            let mut off = 0usize;
+            while off < len {
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        buf.as_mut_ptr().add(off) as *mut libc::c_void,
+                        len - off,
+                    )
+                };
+                if n > 0 {
+                    off += n as usize;
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    unsafe { libc::close(fd) };
+                    return Err(e);
+                }
+            }
+            buf.truncate(off);
+            if off == len {
+                let mut extra = [0u8; 64];
+                loop {
+                    let n = unsafe {
+                        libc::read(fd, extra.as_mut_ptr() as *mut libc::c_void, extra.len())
+                    };
+                    if n > 0 {
+                        buf.extend_from_slice(&extra[..n as usize]);
+                    } else if n == 0 {
+                        break;
+                    } else {
+                        let e = io::Error::last_os_error();
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        unsafe { libc::close(fd) };
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(buf)
+        } else {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
+                };
+                if n > 0 {
+                    buf.extend_from_slice(&chunk[..n as usize]);
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    unsafe { libc::close(fd) };
+                    return Err(e);
+                }
+            }
+            Ok(buf)
+        };
+        unsafe { libc::close(fd) };
+        res
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = File::open(path)?;
+        let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        if len > 0 {
+            let mut buf = Vec::with_capacity(len);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                buf.set_len(len);
+            }
+            let mut off = 0usize;
+            while off < len {
+                match f.read(&mut buf[off..]) {
+                    Ok(0) => break,
+                    Ok(n) => off += n,
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            buf.truncate(off);
+            Ok(buf)
+        } else {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            Ok(buf)
         }
-        Ok(buf)
-    } else {
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        Ok(buf)
     }
 }
 
@@ -177,6 +327,22 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     "read",
                     Some(&path),
                 ));
+            }
+            // Fast stack-buffer path for small files <= 16 KiB: zero heap `Vec<u8>` malloc/free!
+            #[cfg(unix)]
+            if let Some(bytes_len_and_buf) = read_small_file_stack(&path)
+                .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?
+            {
+                let (buf, n) = bytes_len_and_buf;
+                let slice = &buf[..n];
+                if ibex_vm::string::is_all_ascii(slice) {
+                    return vm
+                        .alloc_ascii_fast(slice)
+                        .map(Value::from_string)
+                        .map_err(|_| throw_io(vm, "Out of memory allocating string"));
+                }
+                let s = String::from_utf8_lossy(slice);
+                return alloc_str_val(vm, &s);
             }
             let bytes =
                 read_file_fast(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;

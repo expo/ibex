@@ -175,9 +175,19 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
       host.httpSrvRespAbort(reqId);
       return;
     }
-    const ac = new AbortController();
-    const req = makeRequest(method, url, headerPairs, bodyOrNull, ac.signal);
-    const state = { server: srv, ac, reader: null, closed: false, finished: false };
+    const state = { server: srv, ac: null, reader: null, closed: false, finished: false };
+    // Lazily allocate AbortController ONLY if the handler reads `req.signal` (preserving exact
+    // disconnect semantics if `onHttpClientClosed` fires before `req.signal` is accessed!).
+    const signalFactory = () => {
+      if (state.ac === null) {
+        state.ac = new AbortController();
+        if (state.closed) {
+          try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
+        }
+      }
+      return state.ac.signal;
+    };
+    const req = makeRequest(method, url, headerPairs, bodyOrNull, signalFactory);
     activeReqs.set(reqId, state);
     srv.pending++;
 
@@ -208,7 +218,9 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
     const state = activeReqs.get(reqId);
     if (!state || state.closed) return;
     state.closed = true;
-    try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
+    if (state.ac !== null) {
+      try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
+    }
     if (state.reader) {
       try { state.reader.cancel("client disconnected"); } catch (_) {}
     }

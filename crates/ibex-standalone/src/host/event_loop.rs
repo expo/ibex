@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::process::Child;
 use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+#[cfg(not(feature = "net"))]
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -26,6 +27,146 @@ use crate::host::http_server_ops::{HttpServerControl, HttpServerEvent};
 use crate::host::net_ops::NetEvent;
 #[cfg(feature = "net")]
 use crate::host::ws_ops::WsEvent;
+#[cfg(feature = "net")]
+use tokio::sync::mpsc as tokio_mpsc;
+
+/// Unified host-event sender (`tokio::sync::mpsc::UnboundedSender` under `+net` so the
+/// single-threaded Tokio reactor parks directly on external events without polling, and
+/// `std::sync::mpsc::Sender` under `-net` so `cli`/`crypto` link 0 bytes of Tokio).
+#[cfg(feature = "net")]
+pub type HostEventSender = tokio_mpsc::UnboundedSender<HostEvent>;
+#[cfg(not(feature = "net"))]
+pub type HostEventSender = Sender<HostEvent>;
+
+/// Thread-local single-threaded Tokio reactor (`current_thread` + `LocalSet`) owned by the VM
+/// thread when `#[cfg(feature = "net")]` is enabled (`LLP 0031` Phase 2A).
+///
+/// Lazily constructed on first `fetch()` / `WebSocket` / `Ibex.serve()` call so non-network runs
+/// pay 0 ms startup and 0 threads!
+#[cfg(feature = "net")]
+pub struct LocalNetReactor {
+    /// Drop `local` BEFORE `rt`: dropping a `LocalSet` while Tokio's runtime context TLS is
+    /// already torn down (during `std::process::exit`) would panic if `rt` dropped first!
+    local: Option<tokio::task::LocalSet>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+#[cfg(feature = "net")]
+impl Drop for LocalNetReactor {
+    fn drop(&mut self) {
+        // Enter the runtime before dropping `LocalSet` so tasks see an active Tokio context,
+        // or skip if TLS is already tearing down via `std::process::exit`.
+        if let Some(rt) = self.rt.take() {
+            if let Some(local) = self.local.take() {
+                let _guard = rt.enter();
+                drop(local);
+            }
+            drop(rt);
+        } else {
+            // Shouldn't happen, but never panic during Drop.
+            let _ = self.local.take();
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+impl LocalNetReactor {
+    pub fn new() -> Self {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("failed to build ibex-standalone local tokio current_thread runtime");
+        Self {
+            local: Some(tokio::task::LocalSet::new()),
+            rt: Some(rt),
+        }
+    }
+
+    pub fn spawn_local<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        if let Some(local) = self.local.as_ref() {
+            local.spawn_local(fut);
+        }
+    }
+
+    /// Non-blocking poll of ready Tokio I/O and local tasks (advances accept/read/write/backpressure
+    /// tasks on the VM thread without parking).
+    pub fn poll_ready(&self) {
+        if let (Some(rt), Some(local)) = (self.rt.as_ref(), self.local.as_ref()) {
+            rt.block_on(local.run_until(async {
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            }));
+        }
+    }
+
+    /// Park on BOTH Tokio's OS reactor (epoll/kqueue) AND external `HostEvent`s (`stdin`,
+    /// `child_process`, `Signal`, embedder `Wake`) up to `timeout` — zero polling, zero extra OS threads!
+    pub fn wait_next(
+        &self,
+        rx: &mut tokio_mpsc::UnboundedReceiver<HostEvent>,
+        timeout: Duration,
+    ) -> Option<HostEvent> {
+        let (Some(rt), Some(local)) = (self.rt.as_ref(), self.local.as_ref()) else {
+            return None;
+        };
+        rt.block_on(local.run_until(async {
+            tokio::select! {
+                biased;
+                ev = rx.recv() => ev,
+                _ = tokio::time::sleep(timeout) => None,
+            }
+        }))
+    }
+}
+
+#[cfg(feature = "net")]
+impl Default for LocalNetReactor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "net")]
+thread_local! {
+    static LOCAL_NET_REACTOR: std::cell::RefCell<Option<LocalNetReactor>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Spawn a `!Send`-capable async task onto the VM thread's lazy single-threaded Tokio `LocalSet`.
+#[cfg(feature = "net")]
+pub fn spawn_local_net<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    LOCAL_NET_REACTOR.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        let reactor = opt.get_or_insert_with(LocalNetReactor::new);
+        reactor.spawn_local(fut);
+    });
+}
+
+/// Poll any ready local Tokio tasks on the VM thread without blocking (no-op if never started).
+#[cfg(feature = "net")]
+pub fn poll_local_net_ready() {
+    LOCAL_NET_REACTOR.with(|cell| {
+        if let Some(reactor) = cell.borrow().as_ref() {
+            reactor.poll_ready();
+        }
+    });
+}
+
+/// Reset the VM thread's local Tokio reactor (drops pending tasks cleanly on VM reset).
+#[cfg(feature = "net")]
+pub fn reset_local_net_reactor() {
+    let _ = LOCAL_NET_REACTOR.try_with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            *opt = None;
+        }
+    });
+}
 
 /// Events delivered from background helper threads into the single-threaded VM turn loop.
 pub enum HostEvent {
@@ -83,7 +224,10 @@ pub struct ChildControl {
 }
 
 pub struct EventLoop {
-    tx: Sender<HostEvent>,
+    tx: HostEventSender,
+    #[cfg(feature = "net")]
+    rx: tokio_mpsc::UnboundedReceiver<HostEvent>,
+    #[cfg(not(feature = "net"))]
     rx: Receiver<HostEvent>,
     next_timer_id: u64,
     next_seq: u64,
@@ -105,6 +249,9 @@ pub struct EventLoop {
 
 impl EventLoop {
     pub fn new() -> Self {
+        #[cfg(feature = "net")]
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        #[cfg(not(feature = "net"))]
         let (tx, rx) = mpsc::channel();
         Self {
             tx,
@@ -140,10 +287,12 @@ impl EventLoop {
 
     pub fn reset(&mut self) {
         self.shutdown_http_servers();
+        #[cfg(feature = "net")]
+        reset_local_net_reactor();
         *self = Self::new();
     }
 
-    pub fn sender(&self) -> Sender<HostEvent> {
+    pub fn sender(&self) -> HostEventSender {
         self.tx.clone()
     }
 
@@ -351,12 +500,12 @@ impl EventLoop {
     }
 
     /// Non-blocking pop of one queued `HostEvent`.
-    pub fn try_recv_event(&self) -> Option<HostEvent> {
+    pub fn try_recv_event(&mut self) -> Option<HostEvent> {
         self.rx.try_recv().ok()
     }
 
     /// Non-blocking drain of all currently queued `HostEvent`s.
-    pub fn try_drain_events(&self) -> Vec<HostEvent> {
+    pub fn try_drain_events(&mut self) -> Vec<HostEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx.try_recv() {
             out.push(ev);
@@ -376,6 +525,19 @@ impl EventLoop {
             Some(t) => t.min(max_wait),
             None => max_wait,
         };
+        #[cfg(feature = "net")]
+        {
+            // Fast non-blocking check first so already-queued events never enter Tokio sleep.
+            if let Ok(ev) = self.rx.try_recv() {
+                return Some(ev);
+            }
+            LOCAL_NET_REACTOR.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let reactor = opt.get_or_insert_with(LocalNetReactor::new);
+                reactor.wait_next(&mut self.rx, timeout)
+            })
+        }
+        #[cfg(not(feature = "net"))]
         match self.rx.recv_timeout(timeout) {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
@@ -386,6 +548,8 @@ impl EventLoop {
 impl Drop for EventLoop {
     fn drop(&mut self) {
         self.shutdown_http_servers();
+        #[cfg(feature = "net")]
+        reset_local_net_reactor();
     }
 }
 
@@ -398,7 +562,7 @@ impl Default for EventLoop {
 static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 static SIGNAL_WATCH_MASK: AtomicUsize = AtomicUsize::new(0);
-static SIGNAL_TX: Mutex<Option<(Sender<HostEvent>, ibex_vm::InterruptHandle)>> = Mutex::new(None);
+static SIGNAL_TX: Mutex<Option<(HostEventSender, ibex_vm::InterruptHandle)>> = Mutex::new(None);
 
 #[cfg(unix)]
 extern "C" fn unix_signal_handler(sig: libc::c_int) {
@@ -430,7 +594,7 @@ pub fn ignore_sigpipe_once() {
 }
 
 /// Wire Unix `SIGINT` / `SIGTERM` via an async-signal-safe self-pipe into `EventLoop` and `InterruptHandle`.
-pub fn attach_signal_bridge(tx: Sender<HostEvent>, interrupt: ibex_vm::InterruptHandle) {
+pub fn attach_signal_bridge(tx: HostEventSender, interrupt: ibex_vm::InterruptHandle) {
     *SIGNAL_TX.lock().unwrap() = Some((tx, interrupt));
     #[cfg(unix)]
     {

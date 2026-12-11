@@ -311,6 +311,18 @@ mod x86 {
         unsafe {
             let ptr = bytes.as_ptr();
             let mut i = 0;
+            // 4x unrolled 128-byte blocks: single `vpmovmskb` per 128 bytes cuts branch overhead ~3x.
+            while i + 128 <= len {
+                let v0 = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
+                let v1 = _mm256_loadu_si256(ptr.add(i + 32) as *const __m256i);
+                let v2 = _mm256_loadu_si256(ptr.add(i + 64) as *const __m256i);
+                let v3 = _mm256_loadu_si256(ptr.add(i + 96) as *const __m256i);
+                let or_all = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                if _mm256_movemask_epi8(or_all) != 0 {
+                    return false;
+                }
+                i += 128;
+            }
             while i + 32 <= len {
                 let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
                 if _mm256_movemask_epi8(v) != 0 {

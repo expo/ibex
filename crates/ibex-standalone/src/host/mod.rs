@@ -24,7 +24,9 @@ pub mod ws_ops;
 pub mod zlib_ops;
 
 use crate::vfs::EmbeddedVfs;
-use event_loop::{EventLoop, HostEvent, attach_signal_bridge, ignore_sigpipe_once};
+use event_loop::{
+    EventLoop, HostEvent, HostEventSender, attach_signal_bridge, ignore_sigpipe_once,
+};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::array::{alloc_array, array_push};
@@ -42,7 +44,6 @@ use ibex_vm::{
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 /// Output sink callback for embedded hosts: `(is_stderr, bytes)`.
@@ -136,6 +137,8 @@ impl Drop for CliHostHandle {
                 el.shutdown_http_servers();
             }
         });
+        #[cfg(feature = "net")]
+        event_loop::reset_local_net_reactor();
     }
 }
 
@@ -167,13 +170,19 @@ impl CliHostHandle {
                 vm.drain_microtasks()?;
             }
 
-            // 3. Drain all queued HostEvents without blocking.
+            // 3. Poll any ready local Tokio tasks on the VM thread (0 threads, 0 channel hops)
+            // and drain all queued HostEvents without blocking.
+            #[cfg(feature = "net")]
+            event_loop::poll_local_net_ready();
+
             // Pull one event at a time so each chunk/message runs its microtask handler
             // (and releases short-lived external buffers) before allocating the next chunk.
-            while let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) {
+            while let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().try_recv_event()) {
                 progressed = true;
                 self.dispatch_event(vm, ev)?;
                 vm.drain_microtasks()?;
+                #[cfg(feature = "net")]
+                event_loop::poll_local_net_ready();
             }
 
             if progressed {
@@ -301,7 +310,7 @@ impl CliHostHandle {
     }
 
     /// Clone a sender for waking or posting events into this thread's `EventLoop`.
-    pub fn event_sender(&self) -> Sender<HostEvent> {
+    pub fn event_sender(&self) -> HostEventSender {
         EVENT_LOOP.with(|el| el.borrow().sender())
     }
 
@@ -322,12 +331,17 @@ impl CliHostHandle {
             }
         }
 
-        let queued = EVENT_LOOP.with(|el| el.borrow().try_drain_events());
+        #[cfg(feature = "net")]
+        event_loop::poll_local_net_ready();
+
+        let queued = EVENT_LOOP.with(|el| el.borrow_mut().try_drain_events());
         if !queued.is_empty() {
             progressed = true;
             for ev in queued {
                 self.dispatch_event(vm, ev)?;
                 vm.drain_microtasks()?;
+                #[cfg(feature = "net")]
+                event_loop::poll_local_net_ready();
             }
         }
 
