@@ -154,7 +154,8 @@ impl<'a> X64Emitter<'a> {
             a.cmp_rr(SCR0, SCR1);
             a.jcc(Cc::E, lbl_miss);
 
-            // 3. Load `cfm = &vm->funcs[cfid]`, check `!CLASS_CTOR` && `nregs <= 32`
+            // 3. Load `cfm = &vm->funcs[cfid]`, check `!CLASS_CTOR` && `nregs <= 96` (covers MiniSearch `recurse`
+            //    with 44 regs & Delaunator `_legalize`/`update` without falling back to C FFI!).
             a.lea_sib(SCR1, SCR3, SCR3, 2, 0);
             a.shl32_imm(SCR1, 4);
             a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_FUNCS as i32);
@@ -163,7 +164,7 @@ impl<'a> X64Emitter<'a> {
             a.test32_ri(SCR1, C_FUNC_FLAG_CLASS_CTOR);
             a.jcc(Cc::Ne, lbl_miss);
             a.movzx_rm16(SCR3, Gpr::Rdi, FM_OFF_NUM_REGS as i32); // nregs
-            a.cmp32_ri(SCR3, 32);
+            a.cmp32_ri(SCR3, 96);
             a.jcc(Cc::A, lbl_miss);
             // fregs = max(nregs, argc)
             a.movzx_rm16(SCR1, Gpr::Rsp, 0); // argc
@@ -173,7 +174,7 @@ impl<'a> X64Emitter<'a> {
             a.mov32_rr(SCR3, SCR1);
             a.buf.bind(lbl_keep);
 
-            // 4. Check `fuel_budget_left > 1`, `nxt = fp + 1 < frames_end`, `nr + 256 <= reg_stack_end`
+            // 4. Check `fuel_budget_left > 1`, `nxt = fp + 1 < frames_end`, `nr + 768 <= reg_stack_end` (96 * 8 = 768B!)
             a.mov_rm32(SCR2, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
             a.cmp32_ri(SCR2, 1);
             a.jcc(Cc::Be, lbl_miss);
@@ -184,7 +185,7 @@ impl<'a> X64Emitter<'a> {
             a.movzx_rm16(SCR1, R_FP, FP_OFF_NUM_REGS as i32);
             a.mov_rm64(Gpr::Rdi, R_FP, FP_OFF_REGS as i32);
             a.lea_sib(SCR1, Gpr::Rdi, SCR1, 8, 0); // SCR1 = nr
-            a.lea(Gpr::Rdi, SCR1, 256);
+            a.lea(Gpr::Rdi, SCR1, 768);
             a.mov_mr32(SCR2, FP_OFF_NUM_REGS as i32, SCR3); // store fregs provisionally
             a.mov_rm64(SCR3, R_VM, VM_OFF_REG_STACK_END as i32);
             a.cmp_rr(Gpr::Rdi, SCR3);
@@ -603,9 +604,10 @@ impl<'a> X64Emitter<'a> {
             a.jmp(lbl_synth_probe);
 
             // `CELL_SET` (`proto == set_proto && props == 0`) -> `SYNTH_SHAPE_SET`
+            let lbl_check_map = a.buf.new_label();
             a.buf.bind(lbl_check_set);
             a.cmp32_ri(SCR3, CELL_SET as i32);
-            a.jcc(Cc::Ne, lbl_get_slow);
+            a.jcc(Cc::Ne, lbl_check_map);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::Ne, lbl_get_slow);
@@ -614,6 +616,20 @@ impl<'a> X64Emitter<'a> {
             a.cmp32_rr(SCR1, SCR0);
             a.jcc(Cc::Ne, lbl_get_slow);
             a.mov_ri32(SCR3, C_SYNTH_SHAPE_SET as i32);
+            a.jmp(lbl_synth_probe);
+
+            // `CELL_MAP` (`proto == map_proto && props == 0`) -> `SYNTH_SHAPE_MAP` (`node.keys()`, `node.get()`, `results.set()`)
+            a.buf.bind(lbl_check_map);
+            a.cmp32_ri(SCR3, CELL_MAP as i32);
+            a.jcc(Cc::Ne, lbl_get_slow);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_get_slow);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_MAP_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_get_slow);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_MAP as i32);
 
             // Probe entry 0 of `ics[ic]` for synthetic shape `SCR3` (string/array/set proto method!)
             a.buf.bind(lbl_synth_probe);

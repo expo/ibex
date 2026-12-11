@@ -9,7 +9,7 @@ use ibex_vm::abi::{
     SYNTH_SHAPE_STRING,
 };
 use ibex_vm::vm::Vm;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Observed feedback for a single inline cache slot (`ic_slot`) in one function.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -63,6 +63,9 @@ pub struct FeedbackSnapshot {
     /// Observed same-module closure `fn_id` passed as entry parameter `r` (e.g. `compare` callback
     /// in `quickselect(arr, k, left, right, compare)` -> `compareMinX`/`compareMinY`!).
     pub param_closures: HashMap<u8, u32>,
+    /// Entry parameters observed to be 1-byte ASCII strings (`query` in MiniSearch `recurse`!).
+    /// Enables pure `GuardInlineAsciiStr + InlineStrCharCode` specialization of `str[j]` (zero GC!).
+    pub param_ascii_strs: HashSet<u8>,
     /// Observed same-module `IcHint::MonoOwnInline` property slots inside the callees referenced by
     /// `upval_closures`, `param_closures`, or `ProtoJsMethod` hints (enables speculative inlining of
     /// property-reading helpers like `compareMinX`, `compareMinY`, `intersects`, `contains`, `_link`!).
@@ -87,6 +90,7 @@ impl FeedbackSnapshot {
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
+            param_ascii_strs: HashSet::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: false,
         };
@@ -118,6 +122,7 @@ impl FeedbackSnapshot {
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
+            param_ascii_strs: HashSet::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: true,
         };
@@ -178,6 +183,20 @@ impl FeedbackSnapshot {
                                 let cmod = unsafe { *(cage.add(off + 20) as *const u32) };
                                 if h.kind() == Some(ibex_heap::CellKind::Closure) && cmod == mod_id {
                                     snap.param_closures.insert(r as u8, h.extra);
+                                }
+                            }
+                        } else if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_STRING {
+                            let off = (v as u32) as usize;
+                            if off != 0 && off + 16 <= cl_len {
+                                let h = unsafe { *(cage.add(off) as *const ibex_heap::CellHeader) };
+                                let two_byte = (h.flags() & crate::abi::C_FLAG_TWO_BYTE) != 0;
+                                if !two_byte
+                                    && matches!(
+                                        h.kind(),
+                                        Some(ibex_heap::CellKind::StringInline | ibex_heap::CellKind::StringSlice)
+                                    )
+                                {
+                                    snap.param_ascii_strs.insert(r as u8);
                                 }
                             }
                         }

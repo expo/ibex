@@ -170,6 +170,18 @@ pub fn build_hir(
     // Pre-scan single-def bb0/entry registers for same-module closure & TypedArray hints!
     let (invariant_reg_closure, invariant_reg_ta, invariant_reg_native) =
         crate::build_cfg::scan_bb0_invariant_hints(&bb_insts, nregs, view, snap);
+    // Track which bytecode registers are NEVER written in any block (so entry params like `query`
+    // in MiniSearch `recurse` stay known ASCII strings across every block in the function!).
+    let mut reg_ever_written = vec![false; nregs];
+    for blk in &bb_insts {
+        for di in blk {
+            if let Some(d) = decoded_dst_reg(&di.op)
+                && (d as usize) < nregs
+            {
+                reg_ever_written[d as usize] = true;
+            }
+        }
+    }
 
     for bi in 0..leader_vec.len() {
         let bb = BlockId(bi as u32);
@@ -181,6 +193,12 @@ pub fn build_hir(
         let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
         let mut known_closure_uv0: Vec<Option<ValId>> = vec![None; nregs];
         let mut known_ta_kind: Vec<Option<u8>> = invariant_reg_ta.clone();
+        let mut known_ascii_str: Vec<bool> = vec![false; nregs];
+        for &r in &snap.param_ascii_strs {
+            if (r as usize) < nregs && !reg_ever_written[r as usize] {
+                known_ascii_str[r as usize] = true;
+            }
+        }
         let mut terminated = false;
 
         for (di_idx, di) in bb_insts[bi].iter().enumerate() {
@@ -898,6 +916,15 @@ pub fn build_hir(
                         let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
                         let elem = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::LoadTypedArrayElem { ta: gta, idx, kind, deopt });
                         regs[dst as usize] = elem;
+                    } else if cfg.specialize_str_char_code && known_ascii_str[obj as usize] {
+                        // Pure GC-free ASCII string indexing (`query[j]` in MiniSearch Levenshtein DP!):
+                        // unlocks LICM hoisting of `Math.min`, `GuardTypedArray`, AND `LoadTaDataPtr`!
+                        let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: to, deopt });
+                        let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
+                        let slen = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::InlineStrLen(gs));
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt });
+                        let code = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::AsciiCodeToStr { code, deopt });
                     } else {
                         let tk = ensure_tagged(&mut hir, bb, pc, regs[key as usize]);
                         regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt });

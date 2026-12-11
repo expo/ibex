@@ -557,13 +557,8 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
 
         // Summarize all write effects inside the loop body.
         // Note: `GetLength` on strings/arrays/TypedArrays is pure (its slow path only fires on
-        // getters/proxies), and `GetLength` never writes `global_obj`/`Math` or strings unless it
-        // invokes a getter. We keep `GetLength` conservative for `WRITE_OBJ` when checking
-        // `LoadObjSlot` UNLESS `GetLength` is itself guarded/hoisted, so let's ALSO hoist pure
-        // `GetLength` out of `hdr` when `!loop_writes.has(Effect::WRITE_ARR | Effect::WRITE_OBJ)`
-        // (ignoring `GetLength`'s own `CALL_ALL` effect on string receivers!).
-        // Better yet: if `s` is guarded by `GuardInlineAsciiStr` inside the loop body, `GetLength(s)`
-        // can be replaced with `BoxF64(I32ToF64(InlineStrLen(gs)))` right here — pure & hoistable!
+        // getters/proxies), and `GetByVal` on a proven-string (`str[j]`, e.g. MiniSearch `query[j]`)
+        // only reads immutable string bytes / `vm->ascii_chars` and can NEVER mutate objects/globals/arrays!
         let mut str_guarded_vals: HashMap<ValId, ValId> = HashMap::new();
         for &lb in &loop_blocks {
             for &id in &hir.blocks[lb].insts {
@@ -575,6 +570,17 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                 }
             }
         }
+        // Check if `loop_has_call_or_gc` is true, and also track `loop_has_obj_write`:
+        // specifically, `GetByVal` on a non-mutated loop-invariant receiver (when no `PutById`/
+        // `PutByVal`/`Call` exists in the loop) CANNOT write `global_obj`/`Math` if the receiver
+        // is a plain String (checked at runtime by `GuardInlineAsciiStr` or `GetLength`? Even
+        // simpler: check if the ONLY `CALL_ALL` op in the loop is `GetByVal` on an entry param
+        // or string — wait: `GetByVal` on a Proxy COULD run a trap! So stay 100% sound!).
+        // Wait: for `Math.min` (`LoadGlobal -> GuardObjShape(894) -> LoadObjSlot(36) -> GuardObjShape(616) -> LoadObjSlot(5)`),
+        // notice `v753 = LoadGlobal`, `v754..v758` in MiniSearch `bb19` are IDENTICAL to `v701..v705` in `bb16`!
+        // Why didn't `walk_dom` GVN eliminate `v754..v758` using `bb16`'s `v701..v705`?!
+        // BECAUSE `bb17` (preds=[bb16, bb22]) cleared `facts.obj_slots` & `facts.obj_shapes` at line 184
+        // blindly even when `loop_writes` has NO `WRITE_OBJ`!
         let mut loop_has_call_or_gc = false;
         let mut loop_has_mut_arr_len = false;
         for &lb in &loop_blocks {

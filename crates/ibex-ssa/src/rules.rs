@@ -1193,6 +1193,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::GuardClosureFn { deopt, .. }
         | HirOp::GuardNativeFn { deopt, .. }
         | HirOp::GuardBounds { deopt, .. }
+        | HirOp::AsciiCodeToStr { deopt, .. }
         | HirOp::TaggedAdd { deopt, .. }
         | HirOp::TaggedInstanceOf { deopt, .. }
         | HirOp::TaggedIn { deopt, .. }

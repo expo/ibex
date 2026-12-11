@@ -1059,6 +1059,22 @@ impl<'a> X64Emitter<'a> {
                 }
                 self.store_gp(dst, SCR0);
             }
+            HirOp::AsciiCodeToStr { code, deopt } => {
+                let dlbl = self.alloc_deopt_stub(*deopt);
+                self.load_gp(SCR0, *code);
+                {
+                    let mut a = X64Asm::new(&mut self.buf);
+                    a.cmp32_ri(SCR0, 128);
+                    a.jcc(Cc::Ae, dlbl);
+                    a.mov_rm64(SCR1, R_VM, VM_OFF_ASCII_CHARS as i32);
+                    a.mov_rm32_sib(SCR0, SCR1, SCR0, 4, 0);
+                    a.test32_rr(SCR0, SCR0);
+                    a.jcc(Cc::E, dlbl);
+                    a.mov_ri64(SCR1, VAL_PTAG_STRING);
+                    a.or_rr(SCR0, SCR1);
+                }
+                self.store_gp(dst, SCR0);
+            }
             HirOp::LoadObjSlot { obj, slot } => {
                 self.load_gp(SCR0, *obj);
                 {

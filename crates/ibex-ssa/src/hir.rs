@@ -331,6 +331,9 @@ pub enum HirOp {
     InlineStrLen(ValId),
     /// Read ASCII byte `str[idx]` of a guarded `CELL_STRING_INLINE` after `GuardBounds` (unboxed `i32` in `0..=255`).
     InlineStrCharCode { str_val: ValId, idx: ValId },
+    /// Map an unboxed ASCII byte (`0..=127`) to its canonical 1-char tagged `String` via `vm->ascii_chars[code]`
+    /// (pure `Effect::MAY_DEOPT`, zero GC, zero C call! Used to specialize `query[j]` in MiniSearch DP!).
+    AsciiCodeToStr { code: ValId, deopt: u32 },
     /// Read inline own property slot `slot` from a shape-guarded `ObjectCell` (unpacks `SmallValue` -> tagged `Value`).
     LoadObjSlot { obj: ValId, slot: u16 },
     /// Read overflow own property slot `ov_slot` from a shape-guarded `ObjectCell` (`obj->overflow[ov_slot]`).
@@ -646,7 +649,8 @@ impl HirOp {
             | Self::GuardInlineAsciiStr { .. }
             | Self::GuardClosureFn { .. }
             | Self::GuardNativeFn { .. }
-            | Self::GuardBounds { .. } => Effect::MAY_DEOPT,
+            | Self::GuardBounds { .. }
+            | Self::AsciiCodeToStr { .. } => Effect::MAY_DEOPT,
 
             Self::GuardObjShape { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
             Self::GuardProtoEpoch { .. } => Effect::READ_GLOBAL.union(Effect::MAY_DEOPT),
@@ -752,6 +756,7 @@ impl HirOp {
             | Self::TaggedTypeOf(val)
             | Self::TaggedIsTypeOf { val, .. }
             | Self::InlineStrLen(val)
+            | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::ArrOrTaLen(val)
@@ -873,6 +878,7 @@ impl HirOp {
             | Self::TaggedTypeOf(val)
             | Self::TaggedIsTypeOf { val, .. }
             | Self::InlineStrLen(val)
+            | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::ArrOrTaLen(val)
