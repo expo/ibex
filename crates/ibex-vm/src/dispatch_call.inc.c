@@ -131,38 +131,25 @@
         NEXT_AT(ip + OP_LEN_NEW_CELL);
     }
 
+    /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
+     * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
+     * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
     OP_LABEL(OP_LOAD_CELL, load_cell) {
-        uint64_t cv = regs[ip[2]];
-        if (__builtin_expect((cv & PTAG_MASK) != PTAG_CELL || (uint32_t)cv == 0u, 0)) {
-            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
-        }
-        uint32_t cell_off = (uint32_t)cv;
-        uint8_t ck; memcpy(&ck, cage + cell_off, 1);
-        if (__builtin_expect(ck != CELL_UPVAL_CELL, 0)) {
-            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
-        }
-        uint32_t sv; memcpy(&sv, cage + cell_off + 8, 4);
+        uint32_t cell_off = (uint32_t)regs[ip[2]];
+        uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
         regs[ip[1]] = unpack_sv(cage, sv);
         NEXT_AT(ip + OP_LEN_LOAD_CELL);
     }
 
     OP_LABEL(OP_STORE_CELL, store_cell) {
-        uint8_t cell_r = ip[1], val_r = ip[2];
-        uint64_t cv = regs[cell_r];
-        if (__builtin_expect((cv & PTAG_MASK) != PTAG_CELL || (uint32_t)cv == 0u, 0)) {
-            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
+        uint32_t sv;
+        if (__builtin_expect(pack_sv_noalloc(regs[ip[2]], &sv), 1)) {
+            uint32_t cell_off = (uint32_t)regs[ip[1]];
+            memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);
+            check_write_barrier(vm, cage, cell_off, sv);
+            NEXT_AT(ip + OP_LEN_STORE_CELL);
         }
-        uint32_t chk_off = (uint32_t)cv;
-        uint8_t ck; memcpy(&ck, cage + chk_off, 1);
-        if (__builtin_expect(ck != CELL_UPVAL_CELL, 0)) {
-            vm->fp = fp; vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;
-        }
-        uint32_t sv = pack_sv(vm, fp, &cage, regs[val_r]);
-        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
-        uint32_t cell_off = (uint32_t)regs[cell_r];
-        memcpy(cage + cell_off + 8, &sv, 4);
-        check_write_barrier(vm, cage, cell_off, sv);
-        NEXT_AT(ip + OP_LEN_STORE_CELL);
+        goto L_store_cell_slow;
     }
 
     OP_LABEL(OP_CALL, call) {

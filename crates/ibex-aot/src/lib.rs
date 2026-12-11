@@ -406,7 +406,6 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
     let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
-    let _ = writeln!(out, "#define {prefix}_ool_store_cell ibex_aot_ool_store_cell");
     let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval\n");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
