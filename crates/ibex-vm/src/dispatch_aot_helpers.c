@@ -495,17 +495,11 @@ int ibex_aot_compact_get_by_val(
                     }
                 } else if (k == CELL_TYPED_ARRAY && idx < len) {
                     if (inline_ta_get(vm, cage, o, m, idx, out_val)) return 1;
-                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
-                    for (uint32_t _ak = idx + 1u; _ak <= 16u; _ak++) {
-                        if (vm->args_shapes[_ak] == len) {
-                            if (idx < (m >> 16)) {
-                                uint32_t sv;
-                                memcpy(&sv, o + 16 + (size_t)idx * 4u, 4);
-                                *out_val = unpack_sv(cage, sv);
-                                return 1;
-                            }
-                            break;
-                        }
+                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && len != 0u) {
+                    uint32_t aic = m >> 16;
+                    if (aic >= 5u && aic <= 20u && idx < aic - 4u && vm->args_shapes[aic - 4u] == len) {
+                        uint32_t sv; memcpy(&sv, o + 16 + (size_t)idx * 4u, 4);
+                        *out_val = unpack_sv(cage, sv); return 1;
                     }
                 }
                 if (k == CELL_OBJECT && idx < 0x7fff0000u) {
@@ -1077,9 +1071,16 @@ int32_t ibex_jit_iter_next(VmState *vm, uint64_t iter_v, uint64_t next_v, uint64
 }
 
 int32_t ibex_jit_iter_close(VmState *vm, uint64_t iter_v, uint32_t flags) {
-    const uint8_t *cage = vm->cage_base;
+    uint8_t *cage = vm->cage_base;
     if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, iter_v), 1)) {
         return DISPATCH_OK;
+    }
+    if (vm->fp != NULL) {
+        uint32_t budget = vm->fuel_budget_left;
+        int ck = ibex_try_iter_close_closure_fast(vm, cage, vm->fp, vm->cur_ip, iter_v, flags, &budget);
+        vm->fuel_budget_left = budget;
+        if (ck == 1) return DISPATCH_OK;
+        if (ck == 2) return vm->status;
     }
     ibex_slow_iter_close(vm, iter_v, flags);
     return vm->status;

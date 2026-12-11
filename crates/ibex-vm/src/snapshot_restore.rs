@@ -524,6 +524,16 @@ pub fn restore_snapshot_with_caps(
 
     vm.sync_kernel_aux_bytes()
         .map_err(|_| VmError::OutOfMemory)?;
+    // Invalidate any object-key CollectionCell hash tables restored from snapshot (addresses moved during save GC).
+    vm.heap.for_each_live_cell(|_ptr, hdr, p| {
+        if matches!(hdr.kind(), Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet)) {
+            let cc = unsafe { &mut *(p as *mut ibex_heap::CollectionCell) };
+            if cc.pad != 0 {
+                cc.hash_table = HeapPtr32::NULL;
+                cc.pad = 0;
+            }
+        }
+    });
     vm.sync_state_from_heap();
     if cfg!(debug_assertions) || vm.heap.gc_stress {
         vm.assert_heap_wf();

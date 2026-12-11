@@ -419,7 +419,7 @@ impl Vm {
             float64_array_proto: HeapPtr32::NULL,
             proto_mutation_epoch: 1,
             match_props_shape: 0,
-            match_props_pad: 0,
+            obj_hash_epoch: 1,
             jit_root_sp: core::ptr::null_mut(),
             jit_root_end: core::ptr::null_mut(),
             jit_helpers: crate::jit_rt::jit_helper_table(),
@@ -990,10 +990,17 @@ impl Vm {
     ///
     /// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — post-GC cache reconciliation
     #[inline]
+    pub(crate) fn bump_obj_hash_epoch(&mut self) {
+        let next = self.state.obj_hash_epoch.wrapping_add(1);
+        self.state.obj_hash_epoch = if next == 0 { 1 } else { next };
+    }
+
+    #[inline]
     pub(crate) fn after_gc_caches(&mut self, prev_minor: u64, prev_major: u64) {
         if self.heap.major_gcs != prev_major {
             self.reclaim_dead_dict_shapes_after_major();
             self.shapes.bump_gc_proto_epoch();
+            self.bump_obj_hash_epoch();
             self.has_nursery_pic_holders.set(false);
             self.state.nursery_epoch_refs = 0;
             self.last_major_live_callbacks = self.roots.bound_callbacks.len();
@@ -1001,10 +1008,15 @@ impl Vm {
             // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
             let _ = self.sync_kernel_aux_bytes();
         } else if self.heap.minor_gcs != prev_minor {
-            if self.has_nursery_pic_holders.get() || self.state.nursery_epoch_refs != 0 {
+            // Decouple object-key Map/Set/WeakMap nursery invalidation from `proto_epoch` so
+            // minor GCs preserve `Pic4`, `by_val_get`/`put`, `mega_get`/`put`, `for_in_cache`, etc.
+            if self.state.nursery_epoch_refs != 0 {
+                self.bump_obj_hash_epoch();
+                self.state.nursery_epoch_refs = 0;
+            }
+            if self.has_nursery_pic_holders.get() {
                 self.shapes.bump_gc_proto_epoch();
                 self.has_nursery_pic_holders.set(false);
-                self.state.nursery_epoch_refs = 0;
             } else {
                 crate::fast_paths_w18::sweep_nursery_caches_after_minor_gc(self);
             }

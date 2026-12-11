@@ -1179,4 +1179,107 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "wave23b gc_stress={gc_stress}");
         }
     }
+
+
+    #[test]
+    fn wave24_in_obj_str_obj_hash_epoch_gen_open_close_spread_findlast_rest6_bool_byval() {
+        let src = r#"
+            // 1. OP_IN C fast path: own data, own getter, proto data, proto getter, absent, delete/dict invalidation
+            const baseProto = { inherited: 11, get pget() { return 22; } };
+            const o1 = Object.create(baseProto);
+            o1.own = 33;
+            Object.defineProperty(o1, "oget", { get() { return 44; }, configurable: true });
+            const oNull = Object.create(null);
+            let inSum = 0;
+            for (let i = 0; i < 6; i++) {
+                if ("own" in o1) inSum += 1;
+                if ("oget" in o1) inSum += 2;
+                if ("inherited" in o1) inSum += 4;
+                if ("pget" in o1) inSum += 8;
+                if (!("missing" in o1)) inSum += 16;
+                if (!("anything" in oNull)) inSum += 32;
+                if (Object.prototype.hasOwnProperty.call(o1, "oget")) inSum += 64;
+                if (!Object.prototype.hasOwnProperty.call(o1, "pget")) inSum += 128;
+            }
+            // Dict deletion invalidates cached OP_IN
+            const dObj = { a: 1, b: 2 };
+            const dBefore = "a" in dObj;
+            delete dObj.a;
+            const dAfter = "a" in dObj;
+
+            // 2. obj_hash_epoch decoupling: Map/Set with nursery object keys across GC preserves lookups
+            const m = new Map();
+            const keys = [];
+            for (let i = 0; i < 200; i++) {
+                const k = { id: i };
+                keys.push(k);
+                m.set(k, i * 3);
+            }
+            let mapSum = 0;
+            for (let i = 0; i < 200; i++) mapSum += m.get(keys[i]);
+            // Map & Set spread via ArrayAppendIterable(411)
+            const sm = new Map([["a", 1], ["b", 2], ["c", 3]]);
+            const ss = new Set([10, 20, 30]);
+            const mapSpread = [...sm].map(([k, v]) => k + v).join(",");
+            const setSpread = [...ss].reduce((a, b) => a + b, 0);
+
+            // 3. Generator OP_ITER_OPEN + OP_ITER_CLOSE (early break/return) + ArrayAppendIterable([...gen()])
+            let closedCount = 0;
+            function* counter(n) {
+                try {
+                    for (let i = 0; i < n; i++) yield i * 5;
+                } finally {
+                    closedCount++;
+                }
+            }
+            let earlySum = 0;
+            for (let r = 0; r < 6; r++) {
+                for (const v of counter(10)) {
+                    earlySum += v;
+                    if (v === 10) break;
+                }
+            }
+            const genSpread = [...counter(5)].join("-");
+
+            // 4. Array.prototype.findLast(277) direct + via Function.prototype.apply
+            const flArr = [1, 4, 7, 10, 3, 8, 2];
+            let flSum = 0;
+            for (let i = 0; i < 6; i++) {
+                flSum += flArr.findLast((x) => x > 5);
+                flSum += Array.prototype.findLast.apply(flArr, [(x) => (x & 1) === 1]);
+            }
+
+            // 5. ObjectRest with 5 exclusions (React Card pattern) + O(1) arguments[i] / arguments.length
+            let restSum = 0;
+            for (let i = 0; i < 6; i++) {
+                const { a, b, c, d, e, ...rest } = { a: 1, b: 2, c: 3, d: 4, e: 5, x: i, y: i + 10 };
+                restSum += rest.x + rest.y;
+            }
+            function sumTail(a, b) {
+                let s = 0;
+                for (let i = 2; i < arguments.length; i++) s += arguments[i];
+                return s;
+            }
+            let argSum = 0;
+            for (let i = 0; i < 6; i++) argSum += sumTail(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, i);
+
+            // 6. Boolean[str] by_val_get (PapaParse dynamicTyping[field]) + primitive GetById PIC_ABSENT
+            let boolMiss = 0;
+            for (let i = 0; i < 10; i++) {
+                const k = i % 2 === 0 ? "price" : "sku";
+                if (true[k] === undefined && false[k] === undefined && "abc".then === undefined) boolMiss++;
+            }
+            const boolProtoHit = typeof true["toString"];
+
+            globalThis.__out = JSON.stringify({
+                inSum, dBefore, dAfter, mapSum, mapSpread, setSpread,
+                closedCount, earlySum, genSpread, flSum, restSum, argSum, boolMiss, boolProtoHit
+            });
+        "#;
+        let expected = r#"{"inSum":1530,"dBefore":true,"dAfter":false,"mapSum":59700,"mapSpread":"a1,b2,c3","setSpread":60,"closedCount":7,"earlySum":90,"genSpread":"0-5-10-15-20","flSum":66,"restSum":90,"argSum":285,"boolMiss":10,"boolProtoHit":"function"}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave24 gc_stress={gc_stress}");
+        }
+    }
 }

@@ -173,7 +173,7 @@ typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; 
 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
 typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[24]; } ObjectAssignEntry;
-typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[8]; } ObjectRestEntry;
+typedef struct { uint32_t src_shape, out_shape, excl[6]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[12]; } ObjectRestEntry;
 typedef struct { uint32_t props_shape, old_iter_shape, proto_slot, target_proto, new_iter_shape, proto_epoch; } GenProtoEntry;
 
 #define CAP_FAST_NONE      0u
@@ -369,7 +369,7 @@ struct VmState {
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
     uint32_t map_proto_shape, map_set_slot;
     uint32_t iter_proto_clean_epoch, ta_subarray_clean_epoch;
-    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch, match_props_shape, match_props_pad;
+    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch, match_props_shape, obj_hash_epoch;
     uint64_t *jit_root_sp, *jit_root_end;
     const void *const *jit_helpers;
 #ifdef IBEX_JIT
@@ -389,7 +389,7 @@ _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 40, "ObjectAssignEntry size mismatch");
-_Static_assert(sizeof(ObjectRestEntry) == 32, "ObjectRestEntry size mismatch");
+_Static_assert(sizeof(ObjectRestEntry) == 48, "ObjectRestEntry size mismatch");
 _Static_assert(sizeof(GenProtoEntry) == 24, "GenProtoEntry size mismatch");
 _Static_assert(sizeof(InstanceOfEntry) == 16, "InstanceOfEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");

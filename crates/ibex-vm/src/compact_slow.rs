@@ -298,10 +298,72 @@ pub unsafe extern "C" fn ibex_slow_iter_open(state: *mut VmState, src_raw: u64) 
                         );
                     }
                 }
+            } else if !is_map && out == sv.raw() {
+                // Cache generator / self-iterator shapes whose own `[Symbol.iterator]` is `LoadThis r0; Ret r0`.
+                cache_self_iterator_shape(vm, sp);
             }
         }
     }
     out
+}
+
+/// If `obj_ptr` is a non-dict `ObjectCell` with an own data `[Symbol.iterator]` holding a verified
+/// `[LoadThis r0; Ret r0]` closure (`iter_self`), cache its slot under sentinel `0xFFFF_FFF8` (and
+/// its own data `"next"` slot under `0xFFFF_FFF6`) in `by_val_get` for zero-FFI C `OP_ITER_OPEN`
+/// and `ArrayAppendIterable(411)`!
+pub(crate) fn cache_self_iterator_shape(vm: &mut Vm, sp: ibex_value::HeapPtr32) {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const ibex_heap::CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::Object) {
+        return;
+    }
+    let sh = hdr.extra;
+    if sh == 0 || vm.shapes.is_dict(sh) {
+        return;
+    }
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    let Some(desc) = vm.shapes.lookup(sh, a_iter) else {
+        return;
+    };
+    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot > 0x00ff_ffff {
+        return;
+    }
+    let fn_v = crate::object::read_own_slot(vm, sp, desc.slot);
+    if !fn_v.is_object() {
+        return;
+    }
+    let cl_p = fn_v.as_ptr().unwrap();
+    let (is_cl, cl_fn_id, cl_mod) = unsafe {
+        let cl = &*(vm.heap.ptr_to_raw(cl_p) as *const ibex_heap::ClosureCell);
+        (cl.header.kind() == Some(ibex_heap::CellKind::Closure), cl.header.extra, cl.module_id)
+    };
+    if !is_cl || cl_fn_id > 0xffff || cl_mod > 0xffff {
+        return;
+    }
+    let is_load_this_ret = vm
+        .modules
+        .get(cl_mod as usize)
+        .and_then(|m| {
+            let fm = m.func_metas.get(cl_fn_id as usize)?;
+            m.view().function_code(fm)
+        })
+        .is_some_and(|code| {
+            code.len() == 4
+                && code[0] == ibex_bc::Opcode::LoadThis as u8
+                && code[2] == ibex_bc::Opcode::Ret as u8
+                && code[1] == code[3]
+        });
+    if !is_load_this_ret {
+        return;
+    }
+    let tag = (cl_mod << 16) | cl_fn_id;
+    crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, desc.slot, tag);
+    let a_next = vm.wk.next;
+    if let Some(nd) = vm.shapes.lookup(sh, a_next)
+        && (nd.attrs & crate::shape::PROP_ACCESSOR) == 0
+        && nd.slot <= 0x00ff_ffff
+    {
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF6, nd.slot, 0);
+    }
 }
 
 /// Writes the step value (or `undefined`) to `*out` and returns 1 when the iterator is done.
@@ -384,12 +446,35 @@ pub unsafe extern "C" fn ibex_slow_iter_extract_result(
 pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64, flags: u32) {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    let res = iter_close(vm, Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
+    let mut scope = vm.root_scope();
+    let h_iter = scope.root(Value(iter_raw));
+    let res = iter_close(scope.vm(), Value(iter_raw), flags != 0).map(|()| Value::UNDEFINED);
+    let live_iter = scope.get(h_iter);
+    drop(scope);
     settle_slow_call(vm, res);
     if vm.state.status == DISPATCH_OK {
         vm.sync_epoch_and_caches();
         if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
             crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+        // Cache own data `"return"` slot on generator / custom iterator shapes under `0xFFFF_FFF7`
+        // for zero-FFI C `OP_ITER_CLOSE` trampoline.
+        if live_iter.is_object()
+            && let Some(ip) = live_iter.as_ptr()
+        {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(ip) as *const ibex_heap::CellHeader) };
+            if hdr.kind() == Some(ibex_heap::CellKind::Object)
+                && hdr.extra != 0
+                && !vm.shapes.is_dict(hdr.extra)
+            {
+                let a_ret = vm.wk.return_;
+                if let Some(rd) = vm.shapes.lookup(hdr.extra, a_ret)
+                    && (rd.attrs & crate::shape::PROP_ACCESSOR) == 0
+                    && rd.slot <= 0x00ff_ffff
+                {
+                    crate::pic_cache::record_by_val_get_raw(vm, hdr.extra, 0xFFFF_FFF7, rd.slot, 0);
+                }
+            }
         }
     }
 }

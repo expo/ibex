@@ -211,7 +211,7 @@ L_jstrict_eq_body: {
     uint32_t eq;
     if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
     else if (a == b) eq = 1u;
-    else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
+    else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = dispatch_str_strict_eq(vm, cage, a, b);
     else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) {
         eq = ibex_slow_strict_eq(vm, a, b);
         if (eq) {
@@ -235,7 +235,7 @@ L_jstrict_neq_body: {
     uint32_t eq;
     if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
     else if (a == b) eq = 1u;
-    else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
+    else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = dispatch_str_strict_eq(vm, cage, a, b);
     else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) {
         eq = ibex_slow_strict_eq(vm, a, b);
         if (!eq) {
@@ -422,37 +422,12 @@ L_get_by_id_body: {
                 NEXT_AT(ip + OP_LENGTHS[*ip]);
             }
         }
-    } else if ((ov & PTAG_MASK) == PTAG_STRING) {
+    } else {
         int is8 = (*ip == OP_GET_BY_ID8);
         uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
         uint8_t ic = is8 ? ip[4] : ip[5];
         uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_STRING, atom, &sv_val))) {
-            regs[dst] = sv_val;
-            NEXT_AT(ip + OP_LENGTHS[*ip]);
-        }
-    } else if (ov < FIRST_TAG_BITS) {
-        int is8 = (*ip == OP_GET_BY_ID8);
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_NUMBER, atom, &sv_val) == 1)) {
-            regs[dst] = sv_val;
-            NEXT_AT(ip + OP_LENGTHS[*ip]);
-        }
-    } else if (ov == ETAG_TRUE || ov == ETAG_FALSE || (ov & ETAG_MASK) == ETAG_SYMBOL) {
-        int is8 = (*ip == OP_GET_BY_ID8);
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        uint32_t synth = ((ov & ETAG_MASK) == ETAG_SYMBOL) ? SYNTH_SHAPE_SYMBOL : SYNTH_SHAPE_BOOLEAN;
-        uint64_t sv_val;
-        if (inline_pic_get_proto_synth(vm, cage, synth, &ics[ic], &sv_val)
-            || (ics[ic].entries[3].shape_id != 0u
-                && ibex_try_mega_get(vm, cage, NULL, 0u, synth, atom, &sv_val) == 1)) {
+        if (ibex_try_get_by_id_prim(vm, cage, ov, atom, &ics[ic], &sv_val)) {
             regs[dst] = sv_val;
             NEXT_AT(ip + OP_LENGTHS[*ip]);
         }
@@ -1003,7 +978,7 @@ L_iter_next_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
         NEXT_AT(ip + sh_rel);
     }
-    int ck = ibex_try_iter_next_closure_fast(vm, cage, fp, sh_next, iter_v, next_v, &budget, &step_v);
+    uint32_t _tb = budget; int ck = ibex_try_iter_next_closure_fast(vm, cage, fp, sh_next, iter_v, next_v, &_tb, &step_v); budget = _tb;
     cage = vm->cage_base;
     if (ck == 1) {
         regs[dst] = step_v;

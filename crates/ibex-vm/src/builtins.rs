@@ -127,7 +127,7 @@ pub fn call_builtin(
                             && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
                             && desc.slot <= 0x00ff_ffff
                         {
-                            let key_ptr = raw_key.as_ptr().unwrap();
+                            let key_ptr = crate::pic_cache::tenured_by_val_key(vm, raw_key.as_ptr().unwrap(), atom);
                             crate::pic_cache::record_by_val_get(
                                 vm,
                                 sh,
@@ -168,7 +168,7 @@ pub fn call_builtin(
                                     op_pr.is_null() && vm.shapes.lookup(op_sh, atom).is_none()
                                 });
                             if proto_absent {
-                                let key_ptr = raw_key.as_ptr().unwrap();
+                                let key_ptr = crate::pic_cache::tenured_by_val_key(vm, raw_key.as_ptr().unwrap(), atom);
                                 crate::pic_cache::record_by_val_get(
                                     vm,
                                     sh,

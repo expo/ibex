@@ -382,6 +382,92 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
         set_throw(vm, err);
         return 0;
     }
+    if key.is_string() {
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Object) {
+            let sh = hdr.extra;
+            let key_ptr = key.as_ptr().unwrap();
+            let atom = crate::collections::prop_key_to_atom(vm, key);
+            if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+                vm.state.status = DISPATCH_OOM;
+                return 0;
+            }
+            if atom != vm.wk.proto_key && crate::es2024_ops::boxed_string_atom(vm, obj, atom).is_none() {
+                let is_dict = vm.shapes.is_dict(sh);
+                let cache_k = crate::pic_cache::tenured_by_val_key(vm, key_ptr, atom);
+                if let Some(desc) = vm.shapes.lookup(sh, atom) {
+                    if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {
+                        crate::pic_cache::record_by_val_get(
+                            vm,
+                            sh,
+                            cache_k,
+                            (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
+                            0,
+                        );
+                    } else if !is_dict {
+                        crate::pic_cache::record_by_val_get(
+                            vm,
+                            sh,
+                            cache_k,
+                            crate::abi::PIC_OWN_GETTER << 24,
+                            0,
+                        );
+                    }
+                    return 1;
+                }
+                let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+                let mut clean_chain = true;
+                for _ in 0..32 {
+                    if cur.is_null() {
+                        if is_dict {
+                            crate::fast_paths_w18::try_record_dict_absent_by_val(vm, ptr, sh, cache_k, atom);
+                        } else if sh != vm.state.null_proto_shape_id {
+                            crate::pic_cache::record_by_val_get(
+                                vm,
+                                sh,
+                                cache_k,
+                                crate::abi::PIC_ABSENT << 24,
+                                0,
+                            );
+                        }
+                        return 0;
+                    }
+                    let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
+                    if chdr.kind() != Some(CellKind::Object)
+                        || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some()
+                    {
+                        clean_chain = false;
+                        break;
+                    }
+                    let csh = chdr.extra;
+                    if let Some(desc) = vm.shapes.lookup(csh, atom) {
+                        if !is_dict && vm.shapes.is_proto(csh) {
+                            if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {
+                                let pk = if desc.slot < chdr.aux() as u32 {
+                                    crate::abi::PIC_PROTO_INLINE
+                                } else {
+                                    crate::abi::PIC_PROTO_OVERFLOW
+                                };
+                                crate::pic_cache::record_by_val_get(vm, sh, cache_k, (pk << 24) | desc.slot, cur.raw());
+                            } else {
+                                crate::pic_cache::record_by_val_get(
+                                    vm,
+                                    sh,
+                                    cache_k,
+                                    crate::abi::PIC_PROTO_GETTER << 24,
+                                    0,
+                                );
+                            }
+                        }
+                        return 1;
+                    }
+                    cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
+                }
+                let _ = clean_chain;
+            }
+        }
+    }
     let saved = vm.push_root(obj);
     let atom = match crate::es2024_wave2::to_property_key_atom(vm, key) {
         Ok(a) => a,
@@ -793,6 +879,31 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
         let err = vm.make_type_error("Cannot read properties of null or undefined");
         set_throw(vm, err);
         return Value::UNDEFINED.raw();
+    }
+    if obj.is_bool() && key.is_string() {
+        let key_ptr = key.as_ptr().unwrap();
+        let atom = crate::collections::prop_key_to_atom(vm, key);
+        if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+            vm.state.status = DISPATCH_OOM;
+            return Value::UNDEFINED.raw();
+        }
+        let bp = vm.roots.intrinsics.boolean_proto;
+        let epoch_before = vm.shapes.proto_epoch;
+        let mut tmp = Pic4::default();
+        let res = get_prop_with_ic(vm, Value::from_object(bp), atom, Some(&mut tmp));
+        if vm.shapes.proto_epoch == epoch_before && atom != vm.wk.proto_key {
+            let e = tmp.entries[0];
+            let k = e.kind_epoch & 0xff;
+            let cache_k = crate::pic_cache::tenured_by_val_key(vm, key_ptr, atom);
+            if k == crate::abi::PIC_ABSENT {
+                crate::pic_cache::record_by_val_get(vm, crate::abi::SYNTH_SHAPE_BOOLEAN, cache_k, crate::abi::PIC_ABSENT << 24, 0);
+            } else if k == crate::abi::PIC_OWN_INLINE && e.slot <= 0x00ff_ffff {
+                crate::pic_cache::record_by_val_get(vm, crate::abi::SYNTH_SHAPE_BOOLEAN, cache_k, (crate::abi::PIC_PROTO_INLINE << 24) | e.slot, bp.raw());
+            } else if k == crate::abi::PIC_PROTO_INLINE && e.slot <= 0x00ff_ffff && e.aux_u32 != 0 {
+                crate::pic_cache::record_by_val_get(vm, crate::abi::SYNTH_SHAPE_BOOLEAN, cache_k, (crate::abi::PIC_PROTO_INLINE << 24) | e.slot, e.aux_u32);
+            }
+        }
+        return res.raw();
     }
     if obj.is_string()
         && let Some(idx) = value_to_array_index(vm, key)

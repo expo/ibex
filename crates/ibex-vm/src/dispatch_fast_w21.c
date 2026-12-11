@@ -862,7 +862,7 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)
@@ -1068,14 +1068,34 @@ int ibex_try_iter_open_fast(
     uint64_t hdr;
     memcpy(&hdr, obj, 8);
     uint32_t kind = (uint32_t)hdr & 0xffu;
-    if (__builtin_expect(kind == CELL_OBJECT && (uint32_t)(hdr >> 32) == vm->iter_obj_shape, 1)) {
-        /* Case A: built-in iterator pass-through (ObjectCell.proto at +12). */
-        uint32_t proto;
-        memcpy(&proto, obj + 12, 4);
-        if (__builtin_expect(proto != 0u
-            && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
-            *out_iter = src;
-            return 1;
+    if (__builtin_expect(kind == CELL_OBJECT, 1)) {
+        uint32_t sh = (uint32_t)(hdr >> 32);
+        if (__builtin_expect(sh == vm->iter_obj_shape, 1)) {
+            /* Case A: built-in iterator pass-through (ObjectCell.proto at +12). */
+            uint32_t proto;
+            memcpy(&proto, obj + 12, 4);
+            if (__builtin_expect(proto != 0u
+                && (proto == vm->iter_protos[0] || proto == vm->iter_protos[1] || proto == vm->iter_protos[2]), 1)) {
+                *out_iter = src;
+                return 1;
+            }
+            return 0;
+        }
+        /* Case A2: generator / custom iterator with cached own `iter_self` (`LoadThis r0; Ret r0`). */
+        const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, sh, 0xfffffff8u);
+        if (__builtin_expect(be != NULL, 1)) {
+            uint64_t fn_v;
+            if (inline_read_own_slot(cage, obj, (uint32_t)hdr >> 16, be->slot_kind, &fn_v)
+                && (fn_v & PTAG_MASK) == PTAG_OBJECT) {
+                const uint8_t *cl = cage + (uint32_t)fn_v;
+                uint64_t cw0; memcpy(&cw0, cl, 8);
+                uint32_t cmod; memcpy(&cmod, cl + OFF_CL_MOD_ID, 4);
+                if ((uint8_t)cw0 == CELL_CLOSURE
+                    && (((cmod << 16) | ((uint32_t)(cw0 >> 32) & 0xffffu)) == be->new_shape_id)) {
+                    *out_iter = src;
+                    return 1;
+                }
+            }
         }
         return 0;
     }

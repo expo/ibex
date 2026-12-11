@@ -1261,3 +1261,106 @@ int ibex_try_push_proxy_apply_frame(
 }
 
 
+
+
+/* Out-of-line same-length string equality (`Eq`/`Neq`/`StrictEq`/`JStrictEq`) to keep `ibex_dispatch_enter` compact. */
+uint32_t ibex_str_eq_same_len(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b) {
+    const uint8_t *sa = cage + (uint32_t)a;
+    const uint8_t *sb = cage + (uint32_t)b;
+    uint32_t ma, mb;
+    memcpy(&ma, sa, 4);
+    memcpy(&mb, sb, 4);
+    const uint8_t *da, *db;
+    uint32_t la, lb, ba, bb;
+    if (__builtin_expect(str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb), 1)) {
+        if (la != lb) return 0u;
+        if (la == 0u) return 1u;
+        uint32_t tba = ma & FLAG_TWO_BYTE, tbb = mb & FLAG_TWO_BYTE;
+        if (__builtin_expect((tba | tbb) == 0u, 1)) {
+            if (la == 1u) return (uint32_t)(da[0] == db[0]);
+            return (uint32_t)(memcmp(da, db, la) == 0);
+        }
+        if (tba && tbb) {
+            return (uint32_t)(memcmp(da, db, (size_t)la * 2u) == 0);
+        }
+        const uint8_t *s1 = tba ? db : da;
+        const uint8_t *s2 = tba ? da : db;
+        for (uint32_t _i = 0u; _i < la; _i++) {
+            uint16_t u; memcpy(&u, s2 + (size_t)_i * 2u, 2);
+            if (u != (uint16_t)s1[_i]) return 0u;
+        }
+        return 1u;
+    }
+    return ibex_slow_strict_eq(vm, a, b);
+}
+
+/* Out-of-line `GetById` lookup for primitive receivers (`String`/`Number`/`Boolean`/`Symbol`). */
+int ibex_try_get_by_id_prim(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t ov,
+    uint16_t atom,
+    const Pic4 *pic,
+    uint64_t *out_val
+) {
+    uint32_t synth = 0u;
+    if ((ov & PTAG_MASK) == PTAG_STRING) synth = SYNTH_SHAPE_STRING;
+    else if (ov < FIRST_TAG_BITS) synth = SYNTH_SHAPE_NUMBER;
+    else if (ov == ETAG_TRUE || ov == ETAG_FALSE) synth = SYNTH_SHAPE_BOOLEAN;
+    else if ((ov & ETAG_MASK) == ETAG_SYMBOL) synth = SYNTH_SHAPE_SYMBOL;
+    else return 0;
+    if (inline_pic_get_proto_synth(vm, cage, synth, pic, out_val)) return 1;
+    if (pic->entries[3].shape_id != 0u) {
+        uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)atom;
+        uint32_t base = ((synth * 2654435761u) ^ (mkey * 40503u)) & 4094u;
+        const MegaGetEntry *me = &vm->mega_get[base];
+        if (!(me->shape_id == synth && me->mod_key == mkey)) {
+            me++;
+            if (!(me->shape_id == synth && me->mod_key == mkey)) return 0;
+        }
+        uint32_t ke = me->kind_epoch, k = ke & 0xffu;
+        if (k == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+            uint32_t sv; memcpy(&sv, cage + me->aux_u32 + 16 + (size_t)me->slot * 4u, 4);
+            *out_val = unpack_sv(cage, sv);
+            return 1;
+        }
+        if (k == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+            uint32_t ov_off, ov_len, sv;
+            memcpy(&ov_off, cage + me->aux_u32 + 8, 4);
+            if (ov_off != 0u) {
+                memcpy(&ov_len, cage + ov_off + 8, 4);
+                if (me->slot < ov_len) {
+                    memcpy(&sv, cage + ov_off + 16 + (size_t)me->slot * 4u, 4);
+                    *out_val = unpack_sv(cage, sv);
+                    return 1;
+                }
+            }
+        }
+        if (k == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+            *out_val = ETAG_UNDEFINED;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
+/* Out-of-line `by_val_get` lookup for primitive `Boolean[str]` (e.g. PapaParse `dynamicTyping[field]`). */
+int ibex_try_get_by_val_bool_str(
+    const VmState *vm,
+    uint8_t *cage,
+    uint64_t kv,
+    uint64_t *out_val
+) {
+    const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, SYNTH_SHAPE_BOOLEAN, (uint32_t)kv);
+    if (__builtin_expect(be != NULL, 1)) {
+        uint32_t bk = be->slot_kind >> 24;
+        if (bk == PIC_ABSENT) { *out_val = ETAG_UNDEFINED; return 1; }
+        if (bk == PIC_PROTO_INLINE) {
+            uint32_t sv; memcpy(&sv, cage + be->new_shape_id + 16 + (size_t)(be->slot_kind & 0x00ffffffu) * 4u, 4);
+            *out_val = unpack_sv(cage, sv);
+            return 1;
+        }
+    }
+    return 0;
+}

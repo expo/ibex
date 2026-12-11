@@ -709,6 +709,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_ARRAY_SPLICE", BuiltinId::ArraySplice as u32),
         ("BID_ARRAY_FLAT", BuiltinId::ArrayFlat as u32),
         ("BID_ARRAY_FIND_INDEX", BuiltinId::ArrayFindIndex as u32),
+        ("BID_ARRAY_FIND_LAST", BuiltinId::ArrayFindLast as u32),
         ("BID_ARRAY_AT", BuiltinId::ArrayAt as u32),
         ("BID_ARRAY_VALUES", BuiltinId::ArrayValues as u32),
         ("BID_STRING_LAST_INDEX_OF", BuiltinId::StringLastIndexOf as u32),

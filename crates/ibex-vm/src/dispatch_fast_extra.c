@@ -64,7 +64,7 @@ int ibex_try_call_coll_obj_fast(
         memcpy(&ht_off, col + 24, 4);
         memcpy(&cpad, col + 28, 4);
         if (__builtin_expect(ent_off == 0u, 0)) return 0;
-        if (cpad != 0u && cpad != vm->proto_epoch) return 0;
+        if (cpad != 0u && cpad != vm->obj_hash_epoch) return 0;
         const uint8_t *ent = cage + ent_off;
         uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
         if (__builtin_expect(elen > ecap, 0)) return 0;
@@ -120,7 +120,7 @@ int ibex_try_call_coll_obj_fast(
         memcpy(&ent_off, col + 12, 4);
         memcpy(&ht_off, col + 24, 4);
         memcpy(&cpad, col + 28, 4);
-        if (ent_off == 0u || (cpad != 0u && cpad != vm->proto_epoch)) return 0;
+        if (ent_off == 0u || (cpad != 0u && cpad != vm->obj_hash_epoch)) return 0;
         uint8_t *ent = cage + ent_off;
         uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
         if (__builtin_expect(elen > ecap, 0)) return 0;
@@ -167,7 +167,7 @@ int ibex_try_call_coll_obj_fast(
                     memcpy(col + 4, &new_live, 4);
                     buckets[ins_pos] = (elen << 3) | 4u;
                     if (ins_is_empty) { uint32_t nu = hused + 1u; memcpy(ht + 12, &nu, 4); }
-                    uint32_t ep = vm->proto_epoch;
+                    uint32_t ep = vm->obj_hash_epoch;
                     memcpy(col + 28, &ep, 4);
                     if (kptr >= vm->nursery_start && kptr < vm->nursery_ptr) vm->nursery_epoch_refs = 1u;
                     check_write_barrier(vm, cage, ent_off, ksv);
@@ -222,7 +222,7 @@ int ibex_try_call_coll_obj_fast(
         memcpy(&ent_off, col + 12, 4);
         memcpy(&ht_off, col + 24, 4);
         memcpy(&cpad, col + 28, 4);
-        if (ent_off == 0u || (cpad != 0u && cpad != vm->proto_epoch)) return 0;
+        if (ent_off == 0u || (cpad != 0u && cpad != vm->obj_hash_epoch)) return 0;
         uint8_t *ent = cage + ent_off;
         uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
         if (__builtin_expect(elen > ecap, 0)) return 0;

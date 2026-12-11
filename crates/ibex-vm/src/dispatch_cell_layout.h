@@ -286,6 +286,7 @@
 #define BID_ARRAY_SPLICE            273u
 #define BID_ARRAY_FLAT              274u
 #define BID_ARRAY_FIND_INDEX        276u
+#define BID_ARRAY_FIND_LAST         277u
 #define BID_ARRAY_AT                279u
 #define BID_ARRAY_VALUES            283u
 #define BID_STRING_LAST_INDEX_OF    290u

@@ -1276,6 +1276,20 @@ static inline int inline_prim_to_f64(uint64_t v, double *out) {
     return 0;
 }
 
+extern uint32_t ibex_str_eq_same_len(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b);
+extern int ibex_try_get_by_val_bool_str(const VmState *vm, uint8_t *cage, uint64_t kv, uint64_t *out_val);
+extern int ibex_try_get_by_id_prim(const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom, const Pic4 *pic, uint64_t *out_val);
+IBEX_ALWAYS_INLINE uint32_t dispatch_str_strict_eq(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b) {
+    uint32_t la, lb;
+    memcpy(&la, cage + (uint32_t)a + 4, 4);
+    memcpy(&lb, cage + (uint32_t)b + 4, 4);
+    if (__builtin_expect(la != lb, 1)) return 0u;
+    if (la == 0u) return 1u;
+    return ibex_str_eq_same_len(vm, cage, a, b);
+}
+
+extern int ibex_try_in_obj_str_fast(const VmState *vm, uint8_t *cage, uint64_t kv, uint64_t ov, uint64_t *out_res);
+
 /* Pure-C dense-array own-index fast check for OP_IN (returns 1 if definitely present, 0 to fall back). */
 static inline int inline_in_dense_array(
     const VmState *vm,
@@ -1333,6 +1347,9 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
     return hit ^ (t >> 7);
 }
 
+extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint32_t suppress, uint32_t *io_budget);
+extern int ibex_try_array_append_iterable_w24(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t dst_v, uint64_t src_v, uint32_t *io_budget);
+extern int ibex_try_fn_apply_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t target, const uint64_t *call_args, uint32_t call_argc, uint32_t *io_budget, uint64_t *out_res);
 extern int ibex_rt_instanceof_fast(
     const VmState *vm,
     const uint8_t *cage,

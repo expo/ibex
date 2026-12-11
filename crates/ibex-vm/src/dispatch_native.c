@@ -86,11 +86,8 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
 }
 
 static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res) {
-    if ((bid == BID_STRING_INDEX_OF || bid == BID_STRING_INCLUDES) && slow_argc == 1u) {
-        if (ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1;
-    }
-    if (bid == BID_FUNCTION_CALL && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
-        /* Function.prototype.call fast forward for zero-safepoint native builtins */
+    switch (bid) {
+    case BID_FUNCTION_CALL: if ((slow_this & PTAG_MASK) == PTAG_OBJECT) {
         const uint8_t *fn_c = cage + (uint32_t)slow_this;
         uint64_t fhdr; memcpy(&fhdr, fn_c, 8);
         if (((uint32_t)fhdr & 0xffu) == CELL_NATIVE_FN) {
@@ -102,8 +99,8 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 return ibex_try_call_native_fast(vm, cage, nbid, new_this, new_args, new_argc, out_res);
             }
         }
-    }
-    if (bid == BID_STRING_CHAR_CODE_AT && (slow_this & PTAG_MASK) == PTAG_STRING) {
+    } return 0;
+    case BID_STRING_CHAR_CODE_AT: if ((slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.charCodeAt inline C fast path */
         int32_t idx = 0;
         int ok = 1;
@@ -145,7 +142,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_MATH_IMUL && slow_argc >= 2u
+    } break; case BID_MATH_IMUL: if (slow_argc >= 2u
         && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
         /* Math.imul inline C fast path */
         double da = u64_to_f64(slow_args[0]), db = u64_to_f64(slow_args[1]);
@@ -155,13 +152,13 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         uint64_t u; memcpy(&u, &d, 8);
         *out_res = u;
         return 1;
-    } else if (bid == BID_MATH_FLOOR && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_FLOOR: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(floor(u64_to_f64(slow_args[0])));
         return 1;
-    } else if (bid == BID_MATH_CEIL && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_CEIL: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0])));
         return 1;
-    } else if (bid == BID_MATH_ROUND && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_ROUND: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         double x = u64_to_f64(slow_args[0]), r;
         if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) r = x;
         else if (x > 0.0 && x < 0.5) r = 0.0;
@@ -169,17 +166,17 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         else { double f = floor(x); r = (x - f >= 0.5) ? (f + 1.0) : f; }
         *out_res = f64_to_u64(r);
         return 1;
-    } else if (bid == BID_MATH_LOG && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_LOG: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(log(u64_to_f64(slow_args[0])));
         return 1;
-    } else if (bid == BID_MATH_CLZ32 && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_CLZ32: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         uint32_t u = (uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
         *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
         return 1;
-    } else if (bid == BID_MATH_SQRT && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_SQRT: if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(sqrt(u64_to_f64(slow_args[0])));
         return 1;
-    } else if (bid == BID_MATH_POW && slow_argc >= 2u
+    } break; case BID_MATH_POW: if (slow_argc >= 2u
         && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
         double x = u64_to_f64(slow_args[0]), y = u64_to_f64(slow_args[1]), r;
         if (y != y) r = NAN;
@@ -191,7 +188,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         else r = pow(x, y);
         *out_res = f64_to_u64(r);
         return 1;
-    } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && slow_argc >= 1u && slow_argc <= 8u) {
+    } break; case BID_MATH_MIN: case BID_MATH_MAX: if (slow_argc >= 1u && slow_argc <= 8u) {
         int all_num = 1;
         for (uint32_t _i = 0; _i < slow_argc; _i++) {
             if (slow_args[_i] >= FIRST_TAG_BITS) { all_num = 0; break; }
@@ -214,23 +211,23 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = out;
             return 1;
         }
-    } else if (bid == BID_RETURN_THIS) {
+    } break; case BID_RETURN_THIS: {
         *out_res = slow_this;
         return 1;
-    } else if (bid == BID_STRING_FROM_CHAR_CODE && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_STRING_FROM_CHAR_CODE: if (slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
         uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
         if (u < 128u && vm->ascii_chars[u] != 0u) {
             *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[u];
             return 1;
         }
-    } else if (bid == BID_STRING_CTOR && slow_argc <= 1u) {
+    } break; case BID_STRING_CTOR: if (slow_argc <= 1u) {
         if (inline_try_string_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
         if (slow_argc == 1u && ibex_try_string_ctor_f64_fast(vm, cage, slow_args[0], out_res)) return 1;
-    } else if (bid == BID_ARRAY_CTOR && slow_argc <= 1u) {
+    } break; case BID_ARRAY_CTOR: if (slow_argc <= 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
-    } else if (bid == BID_STRING_SPLIT && slow_argc == 1u) {
+    } break; case BID_STRING_SPLIT: if (slow_argc == 1u) {
         if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;
-    } else if ((bid == BID_ARRAY_FOR_EACH || bid == BID_ARRAY_SOME || bid == BID_ARRAY_EVERY) && slow_argc >= 1u
+    } break; case BID_ARRAY_FOR_EACH: case BID_ARRAY_SOME: case BID_ARRAY_EVERY: if (slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
         /* @ref LLP 0007.020#25-mapset212-nursery-growth-new-setarray-unicode-class-stringsplit68-gvalpval--arraymap39-dispatch_collc-dispatch_fast_w18c-dispatch_callincc-dispatch_nativec-regexp_fastrs-regexp_es2024rs-fast_pathsrs — 0-length C fast path for Array.prototype.{forEach,some,every} */
         uint64_t ahdr; memcpy(&ahdr, cage + (uint32_t)slow_this, 8);
@@ -240,7 +237,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = (bid == BID_ARRAY_SOME) ? ETAG_FALSE : ((bid == BID_ARRAY_EVERY) ? ETAG_TRUE : ETAG_UNDEFINED);
             return 1;
         }
-    } else if (bid == BID_NUMBER_IS_FINITE) {
+    } break; case BID_NUMBER_IS_FINITE: {
         /* Number.isFinite(x) inline C fast path */
         uint32_t ok = 0u;
         if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
@@ -249,7 +246,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
-    } else if (bid == BID_NUMBER_IS_INTEGER) {
+    } break; case BID_NUMBER_IS_INTEGER: {
         /* Number.isInteger(x) inline C fast path */
         uint32_t ok = 0u;
         if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
@@ -258,7 +255,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
-    } else if (bid == BID_NUMBER_IS_SAFE_INTEGER) {
+    } break; case BID_NUMBER_IS_SAFE_INTEGER: {
         /* Number.isSafeInteger(x) inline C fast path */
         uint32_t ok = 0u;
         if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
@@ -267,7 +264,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
-    } else if (bid == BID_ARRAY_AT && slow_argc == 1u
+    } break; case BID_ARRAY_AT: if (slow_argc == 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT
         && slow_args[0] < FIRST_TAG_BITS) {
         /* Array.prototype.at(i) inline C fast path for packed/holey dense arrays */
@@ -307,7 +304,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_NUMBER_IS_NAN) {
+    } break; case BID_NUMBER_IS_NAN: {
         /* Number.isNaN(x) inline C fast path */
         uint32_t ok = 0u;
         if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
@@ -316,11 +313,11 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
         return 1;
-    } else if (bid == BID_MATH_ABS && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_MATH_ABS: if (slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
         /* Math.abs(x) inline C fast path */
         *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0])));
         return 1;
-    } else if (bid == BID_ARRAY_IS_ARRAY) {
+    } break; case BID_ARRAY_IS_ARRAY: {
         /* Array.isArray(x) inline C fast path (falls back to Rust only for nested/revoked Proxy) */
         if (slow_argc == 0u) { *out_res = ETAG_FALSE; return 1; }
         if (inline_try_array_is_array(vm, cage, slow_args[0], out_res)) return 1;
@@ -335,7 +332,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 return 1;
             }
         }
-    } else if (bid == BID_STRING_TO_LOWER && (slow_this & PTAG_MASK) == PTAG_STRING) {
+    } break; case BID_STRING_TO_LOWER: if ((slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.toLowerCase() inline C fast path for ASCII */
         const uint8_t *sc = cage + (uint32_t)slow_this;
         uint32_t smeta; memcpy(&smeta, sc, 4);
@@ -373,7 +370,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if ((bid == BID_STRING_STARTS_WITH || bid == BID_STRING_ENDS_WITH) && slow_argc == 1u
+    } break; case BID_STRING_STARTS_WITH: case BID_STRING_ENDS_WITH: if (slow_argc == 1u
         && (slow_this & PTAG_MASK) == PTAG_STRING
         && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.startsWith(66) / endsWith(67) inline C fast path for 1-byte strings */
@@ -389,7 +386,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = ETAG_BOOL | (uint64_t)ok;
             return 1;
         }
-    } else if ((bid == BID_STRING_INCLUDES || bid == BID_STRING_INDEX_OF) && (slow_argc == 1u || slow_argc == 2u)
+    } break; case BID_STRING_INCLUDES: case BID_STRING_INDEX_OF: if (slow_argc == 1u && ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1; if ((slow_argc == 1u || slow_argc == 2u)
         && (slow_this & PTAG_MASK) == PTAG_STRING
         && (slow_args[0] & PTAG_MASK) == PTAG_STRING
         && (slow_argc == 1u || slow_args[1] < FIRST_TAG_BITS || slow_args[1] == ETAG_UNDEFINED)) {
@@ -449,7 +446,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 return 1;
             }
         }
-    } else if ((bid == BID_STRING_SLICE || bid == BID_STRING_SUBSTRING) && !vm->gc_stress
+    } break; case BID_STRING_SLICE: case BID_STRING_SUBSTRING: if (!vm->gc_stress
         && (slow_this & PTAG_MASK) == PTAG_STRING
         && slow_argc >= 1u && slow_argc <= 2u
         && (slow_args[0] < FIRST_TAG_BITS || slow_args[0] == ETAG_UNDEFINED)
@@ -544,7 +541,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_STRING_CHAR_AT && (slow_this & PTAG_MASK) == PTAG_STRING && slow_argc <= 1u) {
+    } break; case BID_STRING_CHAR_AT: if ((slow_this & PTAG_MASK) == PTAG_STRING && slow_argc <= 1u) {
         /* String.prototype.charAt(i) C fast path for 1-byte & 2-byte strings */
         const uint8_t *sc = cage + (uint32_t)slow_this;
         uint32_t smeta; memcpy(&smeta, sc, 4);
@@ -572,7 +569,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_STRING_REPEAT && !vm->gc_stress && (slow_this & PTAG_MASK) == PTAG_STRING
+    } break; case BID_STRING_REPEAT: if (!vm->gc_stress && (slow_this & PTAG_MASK) == PTAG_STRING
         && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
         /* String.prototype.repeat(n) C fast path for 1-byte strings <= 512B */
         double nd = u64_to_f64(slow_args[0]);
@@ -605,7 +602,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_PARSE_INT && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
+    } break; case BID_PARSE_INT: if (slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
         /* parseInt(str, radix) C fast path for 1-byte ASCII decimal/hex safe integers */
         int32_t rad = 0; int ok = 1;
         if (slow_argc >= 2u && slow_args[1] != ETAG_UNDEFINED) {
@@ -646,7 +643,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_OBJECT_CREATE && !vm->gc_stress && slow_argc == 1u) {
+    } break; case BID_OBJECT_CREATE: if (!vm->gc_stress && slow_argc == 1u) {
         if (slow_args[0] == ETAG_NULL && vm->null_proto_shape_id != 0u && vm->nursery_ptr + 32u <= vm->nursery_end) {
             /* Object.create(null) nursery bump-alloc fast path */
             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 32u;
@@ -662,7 +659,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             && ibex_try_object_create_proto_fast(vm, cage, slow_args[0], out_res)) {
             return 1;
         }
-    } else if (bid == BID_ARRAY_JOIN && !vm->gc_stress && vm->join_active == 0u && slow_argc <= 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+    } break; case BID_ARRAY_JOIN: if (!vm->gc_stress && vm->join_active == 0u && slow_argc <= 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.join(sep) C fast path for dense Latin-1 string/nullish arrays */
         const uint8_t *arr = cage + (uint32_t)slow_this;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
@@ -786,7 +783,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if ((bid == BID_ARRAY_INDEX_OF || bid == BID_ARRAY_INCLUDES) && slow_argc == 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+    } break; case BID_ARRAY_INDEX_OF: case BID_ARRAY_INCLUDES: if (slow_argc == 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.indexOf(37) / includes(38) 1-arg C fast path for dense arrays */
         const uint8_t *arr = cage + (uint32_t)slow_this;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
@@ -861,7 +858,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_ARRAY_POP && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+    } break; case BID_ARRAY_POP: if ((slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.pop() inline C fast path for dense non-frozen arrays */
         uint8_t *arr = cage + (uint32_t)slow_this;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
@@ -897,7 +894,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_GLOBAL_IS_NAN) {
+    } break; case BID_GLOBAL_IS_NAN: {
         /* Global isNaN(x) inline C fast path */
         if (slow_argc == 0u) {
             *out_res = ETAG_TRUE;
@@ -917,7 +914,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = ETAG_FALSE;
             return 1;
         }
-    } else if (bid == BID_STRING_TRIM && (slow_this & PTAG_MASK) == PTAG_STRING) {
+    } break; case BID_STRING_TRIM: if ((slow_this & PTAG_MASK) == PTAG_STRING) {
         /* String.prototype.trim() inline C fast path for 1-byte Latin-1/ASCII strings */
         const uint8_t *sc = cage + (uint32_t)slow_this;
         uint32_t smeta; memcpy(&smeta, sc, 4);
@@ -959,7 +956,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if ((bid == BID_REGEXP_EXEC || ((bid == BID_REGEXP_TEST || bid == BID_STRING_MATCH) && vm->regexp_replace_valid_epoch == vm->proto_epoch))
+    } break; case BID_REGEXP_EXEC: case BID_REGEXP_TEST: case BID_STRING_MATCH: if ((bid == BID_REGEXP_EXEC || vm->regexp_replace_valid_epoch == vm->proto_epoch)
         && vm->fuel_remaining_u64 == UINT64_MAX && slow_argc >= 1u
         && ((bid == BID_STRING_MATCH)
             ? ((slow_this & PTAG_MASK) == PTAG_STRING && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT)
@@ -1132,7 +1129,8 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
         if (bid == BID_REGEXP_TEST) {
             return ibex_try_call_w16_fast(vm, cage, 172u, slow_this, slow_args, slow_argc, out_res);
         }
-    } else if (((bid == BID_STRING_REPLACE && slow_argc >= 2u) || (bid == BID_STRING_MATCH && slow_argc >= 1u))
+    } if (bid != BID_STRING_MATCH) return 0; __attribute__((fallthrough));
+    case BID_STRING_REPLACE: if (((bid == BID_STRING_REPLACE && slow_argc >= 2u) || (bid == BID_STRING_MATCH && slow_argc >= 1u))
         && vm->fuel_remaining_u64 == UINT64_MAX
         && vm->regexp_replace_valid_epoch == vm->proto_epoch
         && (slow_this & PTAG_MASK) == PTAG_STRING
@@ -1231,7 +1229,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_OBJECT_PROTO_TO_STRING && vm->obj_to_str[0] != 0u) {
+    } break; case BID_OBJECT_PROTO_TO_STRING: if (vm->obj_to_str[0] != 0u) {
         /* Object.prototype.toString C fast path */
         if (slow_this == ETAG_UNDEFINED) {
             *out_res = PTAG_STRING | (uint64_t)vm->obj_to_str[0];
@@ -1288,7 +1286,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if ((bid == BID_OBJECT_PROTO_HAS_OWN && slow_argc >= 1u) || (bid == BID_OBJECT_HAS_OWN && slow_argc >= 2u)) {
+    } break; case BID_OBJECT_PROTO_HAS_OWN: case BID_OBJECT_HAS_OWN: if ((bid == BID_OBJECT_PROTO_HAS_OWN && slow_argc >= 1u) || (bid == BID_OBJECT_HAS_OWN && slow_argc >= 2u)) {
         /* Object.prototype.hasOwnProperty / Object.hasOwn fast hit via by_val_get cache */
         uint64_t ov = (bid == BID_OBJECT_PROTO_HAS_OWN) ? slow_this : slow_args[0];
         uint64_t kv = (bid == BID_OBJECT_PROTO_HAS_OWN) ? slow_args[0] : slow_args[1];
@@ -1301,10 +1299,11 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
                 if (be != NULL) {
                     uint32_t bk = be->slot_kind >> 24;
-                    if (bk == PIC_OWN_INLINE) {
+                    if (bk == PIC_OWN_INLINE || bk == PIC_OWN_GETTER) {
                         *out_res = ETAG_TRUE;
                         return 1;
-                    } else if (bk == PIC_ABSENT || bk == PIC_PROTO_INLINE) {
+                    } else if ((bk == PIC_ABSENT && be->new_shape_id == 0u)
+                        || bk == PIC_PROTO_INLINE || bk == PIC_PROTO_OVERFLOW || bk == PIC_PROTO_GETTER) {
                         *out_res = ETAG_FALSE;
                         return 1;
                     }
@@ -1330,7 +1329,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } else if (bid == BID_OBJECT_GET_PROTO && slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
+    } break; case BID_OBJECT_GET_PROTO: if (slow_argc >= 1u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
         /* Object.getPrototypeOf C fast path for ordinary objects and arrays */
         const uint8_t *o = cage + (uint32_t)slow_args[0];
         uint32_t ometa; memcpy(&ometa, o, 4);
@@ -1345,7 +1344,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
             return 1;
         }
-    } else if (bid == BID_OBJECT_FREEZE) {
+    } break; case BID_OBJECT_FREEZE: {
         /* Object.freeze(x) C fast path for primitives and already-frozen non-Proxy cells */
         uint64_t v = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
         if ((v & PTAG_MASK) != PTAG_OBJECT) {
@@ -1357,7 +1356,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = v;
             return 1;
         }
-    } else if (bid == BID_OBJECT_IS_FROZEN) {
+    } break; case BID_OBJECT_IS_FROZEN: {
         /* Object.isFrozen(x) C fast path */
         uint64_t v = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
         if ((v & PTAG_MASK) != PTAG_OBJECT) { *out_res = ETAG_TRUE; return 1; }
@@ -1371,12 +1370,12 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 if (ap == 0u) { *out_res = ETAG_FALSE; return 1; }
             }
         }
-    } else if (bid == BID_TYPED_ARRAY_FILL && slow_argc >= 1u && slow_argc <= 3u && slow_args[0] < FIRST_TAG_BITS) {
+    } break; case BID_TYPED_ARRAY_FILL: if (slow_argc >= 1u && slow_argc <= 3u && slow_args[0] < FIRST_TAG_BITS) {
         if (slow_argc <= 2u && slow_args[0] == 0ull && ibex_try_ta_fill_zero_fast(vm, cage, slow_this, slow_args, slow_argc, out_res)) return 1;
         if (ibex_try_ta_fill_byte_fast(vm, cage, slow_this, slow_args, slow_argc, out_res)) return 1;
-    } else if (bid == BID_OBJECT_KEYS && slow_argc >= 1u) {
+    } break; case BID_OBJECT_KEYS: if (slow_argc >= 1u) {
         if (ibex_try_call_builtin_extra(vm, cage, 11u, slow_args, slow_argc, out_res)) return 1;
-    } else if (bid == BID_OBJECT_IS) {
+    } break; case BID_OBJECT_IS: {
         /* Object.is(a, b) C fast path */
         uint64_t a = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
         uint64_t b = (slow_argc >= 2u) ? slow_args[1] : ETAG_UNDEFINED;
@@ -1385,7 +1384,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
             *out_res = inline_str_strict_eq(vm, cage, a, b) ? ETAG_TRUE : ETAG_FALSE;
             return 1;
         }
-    } else if (bid == BID_NUMBER_TO_STRING && slow_this < FIRST_TAG_BITS && !vm->gc_stress) {
+    } break; case BID_NUMBER_TO_STRING: if (slow_this < FIRST_TAG_BITS && !vm->gc_stress) {
         /* Number.prototype.toString(radix=10) C fast path for 32-bit integers */
         int ok_r10 = (slow_argc == 0u || slow_args[0] == ETAG_UNDEFINED);
         if (!ok_r10 && slow_args[0] < FIRST_TAG_BITS && u64_to_f64(slow_args[0]) == 10.0) ok_r10 = 1;
@@ -1420,7 +1419,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    }
+    } break; default: break; }
     return 0;
 }
 

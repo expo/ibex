@@ -982,7 +982,7 @@ int ibex_try_object_rest_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    if (__builtin_expect(vm->gc_stress != 0u || argc < 2u || argc > 4u
+    if (__builtin_expect(vm->gc_stress != 0u || argc < 2u || argc > 7u
         || (args[0] & PTAG_MASK) != PTAG_OBJECT || (args[1] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
     const uint8_t *src = cage + (uint32_t)args[0];
     uint64_t shdr; memcpy(&shdr, src, 8);
@@ -993,8 +993,9 @@ int ibex_try_object_rest_fast(
     uint32_t idx = ((sh * 2654435761u) ^ (e0 * 40503u) ^ (n_excl * 2246822519u)) & 63u;
     const ObjectRestEntry *re = &vm->rest_cache[idx];
     if (__builtin_expect(re->src_shape != sh || re->excl_cnt != n_excl || re->excl[0] != e0, 0)) return 0;
-    if (n_excl >= 2u && ((args[2] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[2] != re->excl[1])) return 0;
-    if (n_excl == 3u && ((args[3] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[3] != re->excl[2])) return 0;
+    for (uint32_t ei = 1u; ei < n_excl; ei++) {
+        if (__builtin_expect((args[1u + ei] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[1u + ei] != re->excl[ei], 0)) return 0;
+    }
     uint32_t out_icap = re->out_icap;
     uint32_t copy_cnt = re->copy_cnt;
     uint32_t src_icap = (uint32_t)shdr >> 16;
@@ -1244,7 +1245,9 @@ int ibex_try_array_hof_fast(
     uint64_t final_res = ETAG_UNDEFINED;
     int have_early = 0;
 
-    for (uint32_t i = start_i; i < len; i++) {
+    int rev = (nbid == BID_ARRAY_FIND_LAST);
+    for (uint32_t step_i = start_i; step_i < len; step_i++) {
+        uint32_t i = rev ? (len - 1u - step_i) : step_i;
         uint64_t cur_arr = hregs[0];
         const uint8_t *ao = cage + (uint32_t)cur_arr;
         uint64_t chdr; memcpy(&chdr, ao, 8);
@@ -1271,7 +1274,7 @@ int ibex_try_array_hof_fast(
         }
         if (__builtin_expect(!got_fast, 0)) {
             uint64_t idx_v = f64_to_u64((double)i);
-            if (nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_INDEX) {
+            if (nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST) {
                 vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
                 elem = ibex_slow_get_by_val(vm, hregs[0], idx_v);
                 budget = vm->fuel_budget_left;
@@ -1403,7 +1406,7 @@ int ibex_try_array_hof_fast(
             if (inline_truthy(vm, cage, cb_res)) { final_res = ETAG_TRUE; have_early = 1; break; }
         } else if (nbid == BID_ARRAY_EVERY) {
             if (!inline_truthy(vm, cage, cb_res)) { final_res = ETAG_FALSE; have_early = 1; break; }
-        } else if (nbid == BID_ARRAY_FIND) {
+        } else if (nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_LAST) {
             if (inline_truthy(vm, cage, cb_res)) { final_res = hregs[4]; have_early = 1; break; }
         } else if (nbid == BID_ARRAY_FIND_INDEX) {
             if (inline_truthy(vm, cage, cb_res)) { final_res = f64_to_u64((double)i); have_early = 1; break; }

@@ -446,11 +446,11 @@ impl Default for CallFrame {
 pub struct ObjectRestEntry {
     pub src_shape: u32,
     pub out_shape: u32,
-    pub excl: [u32; 3],
+    pub excl: [u32; 6],
     pub out_icap: u16,
     pub excl_cnt: u8,
     pub copy_cnt: u8,
-    pub src_slots: [u8; 8],
+    pub src_slots: [u8; 12],
 }
 
 /// Flat C-side `SetGeneratorProto(503)` cache entry (24 bytes, cleared on GC / proto_epoch).
@@ -715,7 +715,8 @@ pub struct VmState {
     pub proto_mutation_epoch: u32,
     /// Cached null-proto `{ index, input, groups }` shape ID for C RegExp match-array nursery allocation.
     pub match_props_shape: u32,
-    pub match_props_pad: u32,
+    /// GC-only object-key hash epoch for `CollectionCell::pad` (decoupled from `proto_epoch`).
+    pub obj_hash_epoch: u32,
     /// Dedicated GC-traced SSA/JIT temporary root stack cursor (`LLP 0029` §3.1).
     pub jit_root_sp: *mut u64,
     pub jit_root_end: *mut u64,
@@ -788,7 +789,7 @@ pub struct VmCaches {
     pub mega_get: [MegaGetEntry; 4096],
     pub mega_put: [MegaGetEntry; 1024],
     pub regexp_ctor_cache: [RegExpCtorEntry; 256],
-    pub for_in_cache: [ForInCacheEntry; 64],
+    pub for_in_cache: [ForInCacheEntry; 256],
     pub assign_cache: [ObjectAssignEntry; 64],
     pub rest_cache: [ObjectRestEntry; 64],
     pub gen_proto_cache: [GenProtoEntry; 64],
@@ -828,7 +829,7 @@ const _: () = {
     assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 40);
-    assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
+    assert!(core::mem::size_of::<ObjectRestEntry>() == 48);
     assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<InstanceOfEntry>() == 16);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 24);

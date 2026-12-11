@@ -217,7 +217,7 @@
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
                 } else if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
-                    int pk = ibex_try_construct_promise_fast(vm, cage, fp, ip + OP_LEN_CONSTRUCT, regs[base + 2], &budget, &ar);
+                    uint32_t _tb = budget; int pk = ibex_try_construct_promise_fast(vm, cage, fp, ip + OP_LEN_CONSTRUCT, regs[base + 2], &_tb, &ar); budget = _tb;
                     cage = vm->cage_base;
                     if (pk == 1) {
                         regs[dst] = ar;
@@ -297,7 +297,7 @@
                     NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
                 }
             }
-        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 4u) {
+        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 7u) {
             uint64_t rr;
             if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, &regs[base], argc, &rr), 1)) {
                 regs[dst] = rr;
@@ -320,6 +320,18 @@
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            if (bid == BID_ARRAY_APPEND_ITERABLE && argc == 2u) {
+                uint32_t _tb = budget; int ak = ibex_try_array_append_iterable_w24(vm, cage, fp, ip + OP_LEN_CALL_BUILTIN, regs[base], regs[base + 1], &_tb); budget = _tb;
+                cage = vm->cage_base;
+                if (ak == 1) {
+                    regs[dst] = ETAG_UNDEFINED;
+                    NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                }
+                if (ak == 2) {
+                    if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                    return vm->status;
+                }
             }
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
@@ -469,6 +481,15 @@
         if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
             NEXT_AT(ip + OP_LEN_ITER_CLOSE);
         }
+        uint32_t _tb = budget; int ck = ibex_try_iter_close_closure_fast(vm, cage, fp, ip + OP_LEN_ITER_CLOSE, regs[ip[1]], ip[2], &_tb); budget = _tb;
+        cage = vm->cage_base;
+        if (__builtin_expect(ck == 1, 1)) {
+            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+        }
+        if (__builtin_expect(ck == 2, 0)) {
+            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+            return vm->status;
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
@@ -488,7 +509,12 @@
     }
     OP_LABEL(OP_IN, in_op) {
         uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
-        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 1)) {
+        uint64_t in_r;
+        if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, kv, ov, &in_r), 1)) {
+            regs[ip[1]] = in_r;
+            NEXT_AT(ip + OP_LEN_IN);
+        }
+        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 0)) {
             regs[ip[1]] = ETAG_TRUE;
             NEXT_AT(ip + OP_LEN_IN);
         }

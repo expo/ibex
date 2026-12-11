@@ -181,6 +181,20 @@ fn insert_by_val_2way(
 /// Insert into 512x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
 ///
 /// @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 2-way by_val_get insert
+/// Prefer the already-tenured atom string cell for `by_val_get`/`by_val_put` cache keys so
+/// entries survive minor GCs (`sweep_nursery_caches_after_minor_gc`) without losing content hash parity.
+#[inline]
+pub(crate) fn tenured_by_val_key(vm: &Vm, key_ptr: HeapPtr32, atom: u32) -> HeapPtr32 {
+    if vm.heap.is_nursery(key_ptr)
+        && let Some(&cell) = vm.roots.atoms.cells.get(atom as usize)
+        && !cell.is_null()
+        && !vm.heap.is_nursery(cell)
+    {
+        return cell;
+    }
+    key_ptr
+}
+
 #[inline]
 pub(crate) fn record_by_val_get(
     vm: &mut Vm,
@@ -247,6 +261,7 @@ pub(crate) fn record_by_val_get_from_pic(
     atom: u32,
     e: crate::abi::PicEntry,
 ) {
+    let key_ptr = tenured_by_val_key(vm, key_ptr, atom);
     if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key {
             if let Some(desc) = vm.shapes.lookup(sh, atom) {
@@ -301,6 +316,7 @@ pub(crate) fn record_by_val_put_from_pic(
     _inline_cap: u32,
     e: crate::abi::PicEntry,
 ) {
+    let key_ptr = tenured_by_val_key(vm, key_ptr, atom);
     if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key
             && !vm.shapes.is_frozen(sh)

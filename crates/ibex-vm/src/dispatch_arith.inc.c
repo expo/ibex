@@ -152,7 +152,7 @@
         } else if (a == b && a >= FIRST_TAG_BITS) {
             r = 1u;
         } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
-            r = inline_str_strict_eq(vm, cage, a, b);
+            r = dispatch_str_strict_eq(vm, cage, a, b);
         } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
             r = 0u;
         } else {
@@ -171,7 +171,7 @@
         } else if (a == b && a >= FIRST_TAG_BITS) {
             r = 0u;
         } else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) {
-            r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+            r = dispatch_str_strict_eq(vm, cage, a, b) ^ 1u;
         } else if (((a & PTAG_MASK) == PTAG_OBJECT) & ((b & PTAG_MASK) == PTAG_OBJECT)) {
             r = 1u;
         } else {
@@ -185,7 +185,7 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
         else if (a == b) r = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b);
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = dispatch_str_strict_eq(vm, cage, a, b);
         else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b);
         else r = 0u;
         regs[ip[1]] = ETAG_BOOL | r;
@@ -196,7 +196,7 @@
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
         else if (a == b) r = 0u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = inline_str_strict_eq(vm, cage, a, b) ^ 1u;
+        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) r = dispatch_str_strict_eq(vm, cage, a, b) ^ 1u;
         else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) r = ibex_slow_strict_eq(vm, a, b) ^ 1u;
         else r = 1u;
         regs[ip[1]] = ETAG_BOOL | r;

@@ -238,9 +238,9 @@ pub(crate) fn record_object_rest_cache(
     out_shape: u32,
     out_icap: u16,
     copy_cnt: usize,
-    src_slots: [u8; 8],
+    src_slots: [u8; 12],
 ) {
-    let mut excl = [0u32; 3];
+    let mut excl = [0u32; 6];
     for (ei, slot) in excl.iter_mut().enumerate().take(n_excl) {
         let kv = vm.root_at(saved + 1 + ei);
         if kv.is_string() {
@@ -439,7 +439,7 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     if (dirty & 512) != 0 {
         for e in vm.caches.rest_cache.iter_mut() {
             if e.src_shape != 0 {
-                let n = (e.excl_cnt as usize).min(3);
+                let n = (e.excl_cnt as usize).min(6);
                 if e.excl[..n].iter().any(|&k| is_n(k)) {
                     *e = crate::abi::ObjectRestEntry::default();
                 }

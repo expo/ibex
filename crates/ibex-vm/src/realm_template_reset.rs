@@ -737,6 +737,7 @@ impl Vm {
         self.state.pad0 = TURN_IDLE;
         self.state.pad1 = 0;
         self.state.nursery_epoch_refs = 0;
+        self.bump_obj_hash_epoch();
         self.state.aot_depth = 0;
         if !self.roots.jit_root_stack.is_empty() {
             self.state.jit_root_sp = self.roots.jit_root_stack.as_mut_ptr() as *mut u64;

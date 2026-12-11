@@ -465,8 +465,16 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
         }
     }
 
-    // Fallback: general ECMAScript iterable protocol.
+    // Warm C-side caches for `Map` / `Set` / generator spread before general ES262 fallback.
+    if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+        crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+    }
     let src_live = vm.root_at(saved + 1);
+    if src_live.is_object()
+        && let Some(sp) = src_live.as_ptr()
+    {
+        crate::compact_slow::cache_self_iterator_shape(vm, sp);
+    }
     let items = match crate::collections::collect_iterable(vm, src_live) {
         Ok(v) => v,
         Err(e) => {

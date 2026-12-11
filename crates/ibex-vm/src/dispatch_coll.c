@@ -39,7 +39,7 @@ int ibex_try_call_coll_fast(
             memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
             memcpy(&ht_off, col + OFF_COLL_HT, 4);
             memcpy(&cpad, col + OFF_COLL_PAD, 4);
-            if (cpad != 0u && cpad != vm->proto_epoch) return 0;
+            if (cpad != 0u && cpad != vm->obj_hash_epoch) return 0;
             if ((cmeta >> 16) == 0u && ent_off != 0u) {
                 const uint8_t *ent = cage + ent_off;
                 uint32_t ecap, elen; memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
@@ -179,7 +179,7 @@ int ibex_try_call_coll_fast(
         if (__builtin_expect((cmeta & 0xffu) == (is_map ? CELL_MAP : CELL_SET) && (cmeta >> 16) == 0u, 1)) {
             uint32_t ent_off, ht_off, cpad;
             memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4); memcpy(&ht_off, col + OFF_COLL_HT, 4); memcpy(&cpad, col + OFF_COLL_PAD, 4);
-            if (cpad != 0u && cpad != vm->proto_epoch) return 0;
+            if (cpad != 0u && cpad != vm->obj_hash_epoch) return 0;
             uint32_t key_sv, val_sv = SV_UNDEFINED;
             uint64_t kv = slow_args[0];
             if (kv < FIRST_TAG_BITS && u64_to_f64(kv) == 0.0) kv = 0ull; /* SameValueZero: -0 -> +0 */
@@ -315,7 +315,7 @@ int ibex_try_call_coll_fast(
             if (clive == 0u) { *out_res = ETAG_FALSE; return 1; }
             uint32_t ent_off, ht_off, cpad;
             memcpy(&ent_off, col + 12, 4); memcpy(&ht_off, col + 24, 4); memcpy(&cpad, col + 28, 4);
-            if (cpad != 0u && cpad != vm->proto_epoch) return 0;
+            if (cpad != 0u && cpad != vm->obj_hash_epoch) return 0;
             if (ent_off != 0u) {
                 uint8_t *ent = cage + ent_off;
                 uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
@@ -858,7 +858,7 @@ int ibex_try_call_builtin_extra(
                 uint32_t proto; memcpy(&proto, o + 12, 4);
                 if (bid == BID_OBJECT_KEYS || proto == 0u || (proto == vm->object_proto && vm->for_in_clean_epoch == vm->proto_epoch)) {
                     uint32_t sh = (uint32_t)(ohdr >> 32);
-                    const ForInCacheEntry *fe = &vm->for_in_cache[sh & 63u];
+                    const ForInCacheEntry *fe = &vm->for_in_cache[sh & 255u];
                     if (fe->shape_id == sh) {
                         uint32_t n = fe->count;
                         if (n == 0u) goto L_empty_keys_arr;

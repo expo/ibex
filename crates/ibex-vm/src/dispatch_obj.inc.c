@@ -188,6 +188,13 @@
             }
         }
     L_get_by_val_slow:
+        if ((ov == ETAG_TRUE || ov == ETAG_FALSE) && (kv & PTAG_MASK) == PTAG_STRING) {
+            uint64_t bv;
+            if (__builtin_expect(ibex_try_get_by_val_bool_str(vm, cage, kv, &bv), 1)) {
+                regs[dst] = bv;
+                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+            }
+        }
         if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
             uint64_t iv;
             if (__builtin_expect(ibex_try_get_by_val_int_fast(vm, cage, ov, kv, &iv), 1)) {
