@@ -167,6 +167,7 @@ inductive Opcode where
   | callThis1
   | callThis2
   | defineOwn
+  | incDec
   deriving DecidableEq, Repr
 
 /-- Exact byte-to-opcode decoding matching `Opcode::from_u8`. -/
@@ -319,6 +320,7 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0xA0 => some .callThis1
   | 0xA1 => some .callThis2
   | 0xA2 => some .defineOwn
+  | 0xA3 => some .incDec
   | _ => none
 
 /-- Exact encoded byte width (including 1-byte opcode), matching `Opcode::byte_len`. -/
@@ -342,7 +344,7 @@ def Opcode.byteLen : Opcode → Nat
   | .newObjectWithBuffer | .getByVal | .putByVal | .getByIdx | .putByIdx | .newArray
   | .newArrayWithBuffer | .putOwnBySlot | .newObjectWithProto | .deleteByVal
   | .newClosure0 | .newClosure8 | .newClosure1_8 | .getUpvals | .throwError
-  | .setClosureUpval | .call | .call1 | .callThis0 | .construct | .instanceOf | .inOp => 4
+  | .setClosureUpval | .call | .call1 | .callThis0 | .construct | .instanceOf | .inOp | .incDec => 4
   | .jmp32 | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
   | .jstrictEqI8 | .jstrictNeqI8 | .jTypeOf | .iterNext8 | .bitAndU16N
   | .getById8 | .putById8 | .callProp0_8 | .getByIdx16 | .putByIdx16 | .defineOwn
@@ -392,7 +394,7 @@ def Opcode.regPattern : Opcode → RegPattern
   | .getGlobalById | .getGlobalById8 | .putGlobalById | .putGlobalById8
   | .newClosure | .newClosure8 | .newClosure0 | .newClosure0_8 | .getUpval | .newRestArray => .r1
   | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength | .iterOpen
-  | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .bitAndU16N
+  | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .bitAndU16N | .incDec
   | .jless | .jless8 | .jlessN | .jlessN8 | .jleN | .jleN8
   | .jstrictEq | .jstrictEq8 | .jstrictNeq | .jstrictNeq8 | .incAndJLessN | .incAndJLessN8
   | .getById | .getById8 | .putById | .putById8

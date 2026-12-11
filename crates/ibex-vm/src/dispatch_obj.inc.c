@@ -37,10 +37,70 @@
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
-    OP_LABEL(OP_GET_BY_ID8, get_by_id8) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+    OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
+        uint8_t dst = ip[1], obj_r = ip[2];
+        uint64_t ov = regs[obj_r];
+        if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
+            uint8_t *obj = cage + (uint32_t)ov;
+            uint64_t ohdr; memcpy(&ohdr, obj, 8);
+            uint32_t meta = (uint32_t)ohdr;
+            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
+                uint32_t sh = (uint32_t)(ohdr >> 32);
+                const PicEntry *e = ics[ip[4]].entries;
+                if (__builtin_expect(e->shape_id != sh, 0)) {
+                    if (e[1].shape_id == sh) e += 1;
+                    else if (e[2].shape_id == sh) e += 2;
+                    else if (e[3].shape_id == sh) e += 3;
+                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+                }
+                if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
+                    uint32_t sl = e->slot;
+                    if (__builtin_expect(sl < (meta >> 16), 1)) {
+                        uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, 4);
+                        if (__builtin_expect(sv != SV_EMPTY, 1)) {
+                            regs[dst] = unpack_sv(cage, sv);
+                            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+                        }
+                    }
+                }
+            }
+        }
+        sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
+    }
 
     OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
-    OP_LABEL(OP_PUT_BY_ID8, put_by_id8) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
+    OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {
+        uint8_t obj_r = ip[1], val_r = ip[2];
+        uint64_t ov = regs[obj_r], vv = regs[val_r];
+        if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
+            uint32_t obj_off = (uint32_t)ov;
+            uint8_t *obj = cage + obj_off;
+            uint64_t ohdr; memcpy(&ohdr, obj, 8);
+            uint32_t meta = (uint32_t)ohdr;
+            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
+                uint32_t sh = (uint32_t)(ohdr >> 32);
+                const PicEntry *e = ics[ip[4]].entries;
+                if (__builtin_expect(e->shape_id != sh, 0)) {
+                    if (e[1].shape_id == sh) e += 1;
+                    else if (e[2].shape_id == sh) e += 2;
+                    else if (e[3].shape_id == sh) e += 3;
+                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
+                }
+                if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
+                    uint32_t sl = e->slot;
+                    if (__builtin_expect(sl < (meta >> 16), 1)) {
+                        uint32_t sv;
+                        if (__builtin_expect(try_pack_sv_fast(vm, cage, vv, &sv), 1)) {
+                            memcpy(obj + OFF_OBJ_SLOTS + (size_t)sl * 4u, &sv, 4);
+                            check_write_barrier(vm, cage, obj_off, sv);
+                            NEXT_AT(ip + OP_LEN_PUT_BY_ID8);
+                        }
+                    }
+                }
+            }
+        }
+        sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body;
+    }
 
     OP_LABEL(OP_GET_BY_IDX, get_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_GET_BY_IDX; goto L_get_by_idx_body; }
     OP_LABEL(OP_GET_BY_IDX16, get_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_GET_BY_IDX16; goto L_get_by_idx_body; }

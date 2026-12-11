@@ -449,12 +449,7 @@ pub(crate) fn unpack_sv_fast(cage_base: *const u8, sv: SmallValue) -> Value {
         Ok(v) => v,
         Err(ptr) => unsafe {
             let cell = &*(cage_base.add(ptr.raw() as usize) as *const ibex_heap::BoxedDoubleCell);
-            let bits = cell.value.to_bits();
-            Value(if bits >= ibex_value::FIRST_TAG_BITS {
-                ibex_value::CANONICAL_NAN_BITS
-            } else {
-                bits
-            })
+            Value::from_f64(cell.value)
         },
     }
 }

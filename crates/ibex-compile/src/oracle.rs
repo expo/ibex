@@ -469,6 +469,10 @@ impl<'a> Oracle<'a> {
                         let v = r(src);
                         Some((dst, Value::Number(v.number() + imm as f64)))
                     }
+                    IncDec { dst, old, delta } => {
+                        let v = r(old);
+                        Some((dst, Value::Number(v.number() + delta as f64)))
+                    }
                     BitAndI8N { dst, src, imm } => {
                         let v = r(src);
                         Some((
