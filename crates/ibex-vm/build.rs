@@ -74,10 +74,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_cell_layout.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
+    println!("cargo:rerun-if-changed=src/laser/dispatch_arith_laser.h");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_USE");
+    println!("cargo:rerun-if-env-changed=IBEX_LASER_ARITH_DISPATCH");
     println!("cargo:rerun-if-env-changed=IBEX_C_ASSERTS");
 
     // @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — OUT_DIR ISA header
@@ -155,6 +157,16 @@ fn main() {
         if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");
+        }
+        let laser_arith = env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_some()
+            || env::var("IBEX_LASER_ARITH_DISPATCH")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+        if laser_arith {
+            build.include("src/laser");
+            build.define("IBEX_LASER_ARITH_DISPATCH", "1");
+            build.flag_if_supported("-Wno-parentheses-equality");
+            build.flag_if_supported("-Wno-unused-function");
         }
         if let Some(ref gen_path) = pgo_gen {
             if gen_path.ends_with(".profraw") {

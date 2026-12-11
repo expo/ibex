@@ -14,6 +14,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include "ibex_isa_gen.h"
+#ifdef IBEX_LASER_ARITH_DISPATCH
+#include "dispatch_arith_laser.h"
+#endif
 
 /*
  * Shared zero-GC-safepoint C fast paths for hot native builtins.
@@ -1073,6 +1076,49 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 
 /* inline_prim_to_f64 is defined in dispatch_fast_inline.h (shared with ibex-aot). */
 
+#ifdef IBEX_LASER_ARITH_DISPATCH
+#define NUM_BINOP(op_id_, expr_) \
+    do { \
+        uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
+        ArithFastResult _lr = {0}; \
+        (void)laser_arith_binop_fast((op_id_), _a, _b, &_lr); \
+        if (__builtin_expect(_lr.handled == 1u, 1)) { \
+            regs[ip[1]] = _lr.value; \
+        } else { \
+            double da, db; \
+            if (__builtin_expect(inline_prim_to_f64(_a, &da) && inline_prim_to_f64(_b, &db), 1)) { \
+                regs[ip[1]] = f64_to_u64(expr_); \
+            } else { \
+                PREP_SLOW(); \
+                uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
+                CHECK_SLOW_STATUS(); \
+                regs[ip[1]] = _r; \
+            } \
+        } \
+        NEXT_AT(ip + 4); \
+    } while (0)
+
+#define NUM_UNOP(op_id_, expr_) \
+    do { \
+        uint64_t _a = regs[ip[2]]; \
+        ArithFastResult _lr = {0}; \
+        (void)laser_arith_unop_fast((op_id_), _a, &_lr); \
+        if (__builtin_expect(_lr.handled == 1u, 1)) { \
+            regs[ip[1]] = _lr.value; \
+        } else { \
+            double da; \
+            if (__builtin_expect(inline_prim_to_f64(_a, &da), 1)) { \
+                regs[ip[1]] = f64_to_u64(expr_); \
+            } else { \
+                PREP_SLOW(); \
+                uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
+                CHECK_SLOW_STATUS(); \
+                regs[ip[1]] = _r; \
+            } \
+        } \
+        NEXT_AT(ip + 3); \
+    } while (0)
+#else
 #define NUM_BINOP(op_id_, expr_) \
     do { \
         uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
@@ -1112,6 +1158,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
         NEXT_AT(ip + 3); \
     } while (0)
+#endif
 
 #define TO_NUM(out_d, v_expr) \
     do { \
