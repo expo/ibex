@@ -128,11 +128,7 @@ int ibex_try_call_native_fast(
         uint64_t u; memcpy(&u, &d, 8);
         *out_res = u;
         return 1;
-    } else if (bid == BID_MATH_FLOOR && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(floor(u64_to_f64(slow_args[0])));
-        return 1;
-    } else if (bid == BID_MATH_CEIL && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0])));
+    } else if (slow_argc >= 1u && inline_unary_math(bid, slow_args[0], out_res)) {
         return 1;
     } else if (bid == BID_MATH_ROUND && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         double x = u64_to_f64(slow_args[0]), r;
@@ -148,9 +144,6 @@ int ibex_try_call_native_fast(
     } else if (bid == BID_MATH_CLZ32 && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         uint32_t u = (uint32_t)js_to_i32(u64_to_f64(slow_args[0]));
         *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
-        return 1;
-    } else if (bid == BID_MATH_SQRT && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(sqrt(u64_to_f64(slow_args[0])));
         return 1;
     } else if (bid == BID_MATH_POW && slow_argc >= 2u
         && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
@@ -287,10 +280,6 @@ int ibex_try_call_native_fast(
             ok = (uint32_t)(d != d);
         }
         *out_res = ETAG_BOOL | (uint64_t)ok;
-        return 1;
-    } else if (bid == BID_MATH_ABS && slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) {
-        /* Math.abs(x) inline C fast path */
-        *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0])));
         return 1;
     } else if (bid == BID_ARRAY_IS_ARRAY) {
         /* Array.isArray(x) inline C fast path (falls back to Rust only for nested/revoked Proxy) */
@@ -1378,22 +1367,7 @@ int ibex_try_call_native_or_cap_fast(
     if (nbid == BID_INVOKE_HOST_CAP) {
         return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
     }
-    if (nbid == BID_MATH_SQRT && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(sqrt(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_ABS && argc == 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(fabs(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_FLOOR && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(floor(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_CEIL && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
-        return 1;
-    }
+    if (argc >= 1u && inline_unary_math(nbid, args[0], out_res)) return 1;
     if ((nbid == BID_STRING_INDEX_OF || nbid == BID_STRING_INCLUDES) && argc == 1u) {
         /* @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — top-level 1-arg indexOf/includes */
         if (ibex_try_str_indexof_1_inline(cage, nbid, tv, args[0], out_res)) return 1;

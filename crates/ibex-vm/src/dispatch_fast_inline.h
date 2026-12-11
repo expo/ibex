@@ -110,10 +110,19 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     return 1;
 }
 
-/* Arity-specialized inline AOT leaf fast paths (register args, zero stack `_ca` on hit).
- * Handles exact-arity pure-f64 CapFast leaves (`CAP_FAST_F64[_VAL]_1..4`) and unary Math
- * (`sqrt`/`abs`/`floor`/`ceil`) inline, falling back to `ibex_try_call_native_or_cap_fast`
- * for descriptors, mismatched arity, or other builtins.
+IBEX_ALWAYS_INLINE int inline_unary_math(uint32_t bid, uint64_t arg, uint64_t *out) {
+    if (arg >= FIRST_TAG_BITS) return 0;
+    double x = u64_to_f64(arg);
+    if (bid == BID_MATH_ABS) *out = f64_to_u64(fabs(x));
+    else if (bid == BID_MATH_FLOOR) *out = f64_to_u64(floor(x));
+    else if (bid == BID_MATH_CEIL) *out = f64_to_u64(ceil(x));
+    else if (bid == BID_MATH_TRUNC) *out = f64_to_u64(trunc(x));
+    else if (bid == BID_MATH_SQRT) *out = f64_to_u64(sqrt(x));
+    else return 0;
+    return 1;
+}
+
+/* Register arguments keep CapFast and unary Math hits off the stack.
  * @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline AOT leaf dispatch
  */
 IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
@@ -181,11 +190,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
         }
     } else if (bid == BID_ARRAY_IS_ARRAY) {
         if (inline_try_array_is_array(vm, cage, a0, out_res)) return 1;
-    } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
-        if (bid == BID_MATH_SQRT) { *out_res = f64_to_u64(sqrt(u64_to_f64(a0))); return 1; }
-        if (bid == BID_MATH_ABS) { *out_res = f64_to_u64(fabs(u64_to_f64(a0))); return 1; }
-        if (bid == BID_MATH_FLOOR) { *out_res = f64_to_u64(floor(u64_to_f64(a0))); return 1; }
-        if (bid == BID_MATH_CEIL) { *out_res = f64_to_u64(ceil(u64_to_f64(a0))); return 1; }
+    } else if (inline_unary_math(bid, a0, out_res)) {
+        return 1;
     }
     uint64_t ca[1] = { a0 };
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 1u, out_res);

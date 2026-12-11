@@ -391,3 +391,38 @@ globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThi
     };
     assert_eq!(vm.format_value(wrote), "undefined");
 }
+
+#[test]
+fn unary_math_preserves_signed_zero_and_coercion() {
+    assert_all_modes(
+        r#"
+let hits = 0;
+const box = { valueOf() { hits++; return -3.75; } };
+const trunc = Math.trunc;
+let threw = false;
+try { trunc(1n); } catch (e) { threw = e instanceof TypeError; }
+globalThis.__out = [
+    Object.is(Math.trunc(-0.75), -0), Object.is(trunc(-0), -0),
+    trunc(3.75), trunc(-3.75, 1), trunc(Infinity), trunc(-Infinity),
+    Number.isNaN(trunc(NaN)), Number.isNaN(trunc()), trunc(box), hits, threw,
+    Math.abs(-2), Math.floor(-1.5), Math.ceil(-1.5), Math.sqrt(4)
+].join(",");
+"#,
+        "true,true,3,-3,Infinity,-Infinity,true,true,-3,1,true,2,-2,-1,2",
+    );
+}
+
+#[test]
+fn numeric_trunc_avoids_native_fallback() {
+    let ibc = compile_source(
+        "globalThis.__out = Math.trunc(-3.75);",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.slow_stats.detail = true;
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.get_global("__out").as_f64(), Some(-3.0));
+    let bid = ibex_vm::builtin_ids::BuiltinId::MathTrunc as u32;
+    assert!(!vm.slow_stats.native_bids.contains_key(&bid));
+}

@@ -1317,6 +1317,9 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
+            if (slow_argc == 1u && inline_unary_math(nbid, slow_args[0], &regs[slow_dst])) {
+                NEXT_AT(slow_ret_ip);
+            }
             if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (__builtin_expect(ibex_try_call_cap_fast(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
