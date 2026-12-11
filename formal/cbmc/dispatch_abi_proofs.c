@@ -329,6 +329,8 @@ void proof_unpack_sv_no_tag_forgery(void) {
 
     if (tag == STAG_BOXED_DOUBLE) {
         __CPROVER_assert(v < FIRST_TAG_BITS, "corrupted BoxedDouble can NEVER forge a tag or HostCap");
+        __CPROVER_assert(((v << 1) <= UINT64_C(0xffe0000000000000)) || (v == CANONICAL_NAN_BITS),
+                         "corrupted BoxedDouble NaN is always canonicalized to CANONICAL_NAN_BITS");
     } else if (tag == STAG_SMI) {
         __CPROVER_assert(v < FIRST_TAG_BITS, "unpacked Smi is always a number");
     } else if (tag == STAG_SYM_OR_CAP) {
