@@ -166,16 +166,24 @@ pub(crate) fn optimize_and_lower_lir(
         if cfg.verify_always {
             check_hir(hir).map_err(CompileError::Verify)?;
         }
-        if has_loop && std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
-            let live_insts = hir.insts.iter().filter(|i| !i.dead).count();
-            prove::run_prove_and_opt(hir);
-            rules::run_rules(hir);
-            // Only run the second prove+LICM pass on compact/numeric loops (skip on huge 800+ inst dispatchers!).
-            if live_insts <= 800 {
+        if std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
+            if has_loop {
+                let live_insts = hir.insts.iter().filter(|i| !i.dead).count();
                 prove::run_prove_and_opt(hir);
                 rules::run_rules(hir);
+                // Only run the second prove+LICM pass on compact/numeric loops (skip on huge 800+ inst dispatchers!).
+                if live_insts <= 800 {
+                    prove::run_prove_and_opt(hir);
+                    rules::run_rules(hir);
+                    prove::run_gvn_and_bce_only(hir);
+                    sink::vectorize_u8_sum_loops(hir);
+                }
+            } else {
+                // Lightweight single-pass GVN + `GuardObjShape` cap-hoist for loop-free methods
+                // (`Counter.step`, `writeU8`, `readU8`, etc.): collapses 6+ redundant `GuardObjShape(this)`
+                // checks into 1 and forwards `this.pos` loads across `StoreObjSlot` in ~5 µs!
                 prove::run_gvn_and_bce_only(hir);
-                sink::vectorize_u8_sum_loops(hir);
+                rules::run_rules(hir);
             }
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;

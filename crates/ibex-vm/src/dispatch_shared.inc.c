@@ -884,10 +884,10 @@ L_call_prop1_body: {
                 && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
                 uint8_t *ar = cage + (uint32_t)ov;
                 uint64_t ah; memcpy(&ah, ar, 8);
-                uint32_t am = (uint32_t)ah, al = (uint32_t)(ah >> 32), ap, sto, apr;
-                memcpy(&ap, ar + 8, 4); memcpy(&sto, ar + 12, 4); memcpy(&apr, ar + 16, 4);
+                uint32_t am = (uint32_t)ah, al = (uint32_t)(ah >> 32), ap, sto;
+                memcpy(&ap, ar + 8, 4); memcpy(&sto, ar + 12, 4);
                 if (__builtin_expect((am & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY
-                    && ap == vm->array_proto && apr == 0u && sto != 0u, 1)) {
+                    && ap == vm->array_proto && sto != 0u, 1)) {
                     uint8_t *st = cage + sto; uint32_t cap; memcpy(&cap, st + 4, 4);
                     if (__builtin_expect(al < cap, 1)) {
                         uint16_t ek = (uint16_t)(am >> 16);

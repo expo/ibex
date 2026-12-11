@@ -586,64 +586,20 @@ impl<'a> X64Emitter<'a> {
             #[cfg(feature = "jit")]
             self.buf.set_section(Section::Far);
             self.buf.bind(lbl_slow);
-            if args.len() <= 2 {
-                self.emit_save_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
-                    a.push(SCR0);
-                    a.mov_ri64(SCR0, dst_bc_reg as u64);
-                    a.push(SCR0);
-                    a.mov_ri64(SCR0, args.len() as u64);
-                    a.push(SCR0);
-                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 24);
-                    a.push(SCR0);
-                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
-                    a.push(SCR0);
-                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8);
-                    a.push(SCR0);
-                    a.mov_rr(Gpr::Rdi, R_VM);
-                    a.mov_rr(Gpr::Rsi, R_FP);
-                    a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_FM_PTR);
-                    a.mov_ri32(Gpr::Rcx, bc_pc as i32);
-                    a.mov_ri32(Gpr::R8, post_pc as i32);
-                    a.mov_rm64(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT);
+            {
+                let packed_ad = (args.len() as u32) | ((dst_bc_reg as u32) << 16);
+                let packed_pc = bc_pc | ((post_pc - bc_pc) << 24);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_ri32(SCR0, packed_ad as i32);
+                a.mov_ri32(Gpr::Rdi, packed_pc as i32);
+            }
+            self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::CallSlow, SCR1);
+            if self.uses_ta_cache {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.xor32_rr(SCR1, SCR1);
+                for k in 0..4 {
+                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, SCR1);
                 }
-                self.emit_call_helper(JitHelperId::CompactCallRegNoleaf);
-                X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 48);
-                self.emit_restore_alloc_caller_gprs();
-            } else {
-                let arg_buf_bytes = (((args.len() * 8) + 15) & !15) as i32;
-                self.emit_save_alloc_caller_gprs();
-                X64Asm::new(&mut self.buf).sub_ri32(Gpr::Rsp, arg_buf_bytes);
-                for i in 0..args.len() {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8);
-                    a.mov_mr64(Gpr::Rsp, (i as i32) * 8, SCR0);
-                }
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rr(SCR1, Gpr::Rsp);
-                    a.push(SCR1);
-                    a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
-                    a.push(SCR0);
-                    a.mov_ri64(SCR0, dst_bc_reg as u64);
-                    a.push(SCR0);
-                    a.mov_ri64(SCR0, args.len() as u64);
-                    a.push(SCR0);
-                    a.push(SCR1);
-                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8);
-                    a.push(SCR0);
-                    a.mov_rr(Gpr::Rdi, R_VM);
-                    a.mov_rr(Gpr::Rsi, R_FP);
-                    a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_FM_PTR);
-                    a.mov_ri32(Gpr::Rcx, bc_pc as i32);
-                    a.mov_ri32(Gpr::R8, post_pc as i32);
-                    a.mov_rm64(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT);
-                }
-                self.emit_call_helper(JitHelperId::CompactCallNoleaf);
-                X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 48 + arg_buf_bytes);
-                self.emit_restore_alloc_caller_gprs();
             }
             #[cfg(feature = "jit")]
             {
@@ -766,66 +722,25 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_get_slow);
-        self.emit_save_alloc_caller_gprs();
         {
+            let pic_off = (ic as u32) * (SIZE_PIC4 as u32);
+            let packed_ai = (atom as u32) | (pic_off << 16);
+            let packed_pc = bc_pc | ((post_pc - bc_pc) << 24);
             let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(Gpr::Rdi, R_VM);
-            a.mov_rr(Gpr::Rsi, R_CAGE);
-            a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_TMP_OUT - 8);
-            a.mov_ri32(Gpr::Rcx, atom as i32);
-            a.mov_rm64(Gpr::R8, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(Gpr::R8, Gpr::R8, FM_OFF_ICS as i32);
-            a.add_ri32(Gpr::R8, (ic as i32) * (SIZE_PIC4 as i32));
-            a.lea(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8); // receiver = obj
+            a.mov_ri32(Gpr::Rdi, packed_ai as i32);
+            a.mov_ri32(Gpr::Rsi, packed_pc as i32);
+            a.mov_ri32(Gpr::Rdx, dst_bc_reg as i32);
         }
-        self.emit_call_helper(JitHelperId::CompactGetById);
-        self.emit_restore_alloc_caller_gprs();
-        let lbl_pic_miss = self.buf.new_label();
-        {
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetByIdSlow, SCR1);
+        if self.uses_ta_cache {
             let mut a = X64Asm::new(&mut self.buf);
-            a.cmp32_ri(Gpr::Rax, 1);
-            a.jcc(Cc::Ne, lbl_pic_miss);
-            a.jmp(lbl_got_callee);
+            a.xor32_rr(SCR1, SCR1);
+            for k in 0..4 {
+                a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, SCR1);
+            }
         }
-        self.buf.bind(lbl_pic_miss);
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, Gpr::Rax); // save gk (`2` = getter, `0` = miss)
-        }
-        self.emit_save_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.sub_ri32(Gpr::Rsp, 48); // 16B aligned
-            a.mov_ri32(SCR0, atom as i32);
-            a.mov_mr64(Gpr::Rsp, 0, SCR0);
-            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(SCR0, SCR0, FM_OFF_ICS as i32);
-            a.add_ri32(SCR0, (ic as i32) * (SIZE_PIC4 as i32));
-            a.mov_mr64(Gpr::Rsp, 8, SCR0);
-            a.mov_ri32(SCR0, dst_bc_reg as i32);
-            a.mov_mr64(Gpr::Rsp, 16, SCR0);
-            a.mov_rm32(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
-            a.mov_mr64(Gpr::Rsp, 24, SCR0);
-            a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
-            a.mov_mr64(Gpr::Rsp, 32, SCR0);
-            a.mov_rr(Gpr::Rdi, R_VM);
-            a.mov_rr(Gpr::Rsi, R_FP);
-            a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_ri32(Gpr::Rcx, bc_pc as i32);
-            a.mov_ri32(Gpr::R8, post_pc as i32);
-            a.mov_rm64(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT - 8);
-        }
-        self.emit_call_helper(JitHelperId::CompactGetIdSlow);
-        X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 48);
-        self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.test32_rr(Gpr::Rax, Gpr::Rax);
-            let lbl_ok = a.buf.new_label();
-            a.jcc(Cc::E, lbl_ok);
-            a.mov_mr32(R_VM, VM_OFF_STATUS as i32, Gpr::Rax);
-            a.buf.bind(lbl_ok);
-        }
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0); // callee
         self.emit_check_vm_status_after_helper_ex(deopt, Some(dst_bc_reg), Some(bc_pc), Some(lbl_got_callee));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_got_callee);

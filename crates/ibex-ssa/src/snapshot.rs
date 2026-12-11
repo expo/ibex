@@ -94,9 +94,11 @@ pub struct FeedbackSnapshot {
     /// Entry parameters observed to be 1-byte ASCII strings (`query` in MiniSearch `recurse`!).
     /// Enables pure `GuardInlineAsciiStr + InlineStrCharCode` specialization of `str[j]` (zero GC!).
     pub param_ascii_strs: HashSet<u8>,
-    /// Observed `(shape_id, slot)` pairs whose current runtime value in `this` or entry params
-    /// is an IEEE-754 number (`STAG_SMI | STAG_BOXED_DOUBLE`), enabling speculative numeric
-    /// `GuardNum + F64Bin(Add)` on `c.a + c.b` without falsely speculating on string fields!
+    /// Entry parameters observed to be packed `CELL_ARRAY` (`elements_kind`: `0=PackedDouble`, `1=PackedValues`).
+    pub param_packed_arr_kinds: HashMap<u8, u8>,
+    /// Observed `(shape_id, slot)` pairs whose current runtime value in `this`, entry params,
+    /// or packed array elements is an IEEE-754 number (`STAG_SMI | STAG_BOXED_DOUBLE`), enabling
+    /// speculative numeric `GuardNum + F64Bin(Add)` on `c.a + c.b` without falsely speculating on strings!
     pub num_obj_slots: HashSet<(u32, u16)>,
     /// Observed `(shape_id, ov_slot)` overflow slots holding an IEEE-754 number (`Decoder.pos`!).
     pub num_obj_ov_slots: HashSet<(u32, u16)>,
@@ -152,6 +154,7 @@ impl FeedbackSnapshot {
             param_closures: HashMap::new(),
             param_closures_poly2: HashMap::new(),
             param_ascii_strs: HashSet::new(),
+            param_packed_arr_kinds: HashMap::new(),
             num_obj_slots: HashSet::new(),
             num_obj_ov_slots: HashSet::new(),
             callee_shared_upvals: HashMap::new(),
@@ -189,6 +192,7 @@ impl FeedbackSnapshot {
             param_closures: HashMap::new(),
             param_closures_poly2: HashMap::new(),
             param_ascii_strs: HashSet::new(),
+            param_packed_arr_kinds: HashMap::new(),
             num_obj_slots: HashSet::new(),
             num_obj_ov_slots: HashSet::new(),
             callee_shared_upvals: HashMap::new(),
@@ -252,6 +256,44 @@ impl FeedbackSnapshot {
                                 let cmod = unsafe { *(cage.add(off + 20) as *const u32) };
                                 if h.kind() == Some(ibex_heap::CellKind::Closure) && cmod == mod_id {
                                     snap.param_closures.insert(r as u8, h.extra);
+                                } else if h.kind() == Some(ibex_heap::CellKind::Array)
+                                    && (h.meta & (ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS)) == 0
+                                    && matches!(h.aux(), 0 | 1)
+                                {
+                                    let ek = h.aux() as u8;
+                                    let st_off = unsafe { *(cage.add(off + 12) as *const u32) } as usize;
+                                    if st_off != 0 && st_off + 16 <= cl_len {
+                                        snap.param_packed_arr_kinds.insert(r as u8, ek);
+                                        if ek == 1 {
+                                            // Sample first 4 elements to infer numeric inline slots on
+                                            // array-of-objects loops (e.g. `objs[i].a + objs[i].b`)!
+                                            let alen = (unsafe { *(cage.add(st_off + 8) as *const u32) } as usize).min(4);
+                                            if st_off + 16 + alen * 4 <= cl_len {
+                                                for ei in 0..alen {
+                                                    let esv = unsafe { *(cage.add(st_off + 16 + ei * 4) as *const ibex_value::SmallValue) };
+                                                    if esv.tag() == ibex_value::STAG_OBJECT
+                                                        && let Some(ep) = esv.as_ptr()
+                                                    {
+                                                        let eo = ep.raw() as usize;
+                                                        if eo != 0 && eo + 16 <= cl_len {
+                                                            let eh = unsafe { *(cage.add(eo) as *const ibex_heap::CellHeader) };
+                                                            if eh.kind() == Some(ibex_heap::CellKind::Object) && eh.extra != 0 {
+                                                                let eic = (eh.aux() as usize).min(16);
+                                                                if eo + 16 + eic * 4 <= cl_len {
+                                                                    for sl in 0..eic {
+                                                                        let sv = unsafe { *(cage.add(eo + 16 + sl * 4) as *const ibex_value::SmallValue) };
+                                                                        if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE) {
+                                                                            snap.num_obj_slots.insert((eh.extra, sl as u16));
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else if h.kind() == Some(ibex_heap::CellKind::Object) {
                                     let icap = (h.aux() as usize).min(32);
                                     let sid = h.extra;

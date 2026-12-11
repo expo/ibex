@@ -277,6 +277,8 @@ pub enum HirOp {
     GuardProtoEpoch { expected: u32, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_ARRAY` with `elements_kind == 0` (`PackedDouble`).
     GuardPackedDoubleArr { val: ValId, deopt: u32 },
+    /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_ARRAY` with `elements_kind == 1` (`PackedValues`, zero holes!).
+    GuardPackedValuesArr { val: ValId, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_TYPED_ARRAY` with `kind` (`0..=8`, e.g. `Float64Array=8`, `Int32Array=5`, `Uint8Array=0`).
     GuardTypedArray { val: ValId, kind: u8, deopt: u32 },
     /// Resolve & cache a guarded TypedArray's raw host data pointer (`Repr::RawPtr`, valid only across GC-free regions!).
@@ -339,6 +341,9 @@ pub enum HirOp {
     AsciiCodeToStr { code: ValId, deopt: u32 },
     /// Read inline own property slot `slot` from a shape-guarded `ObjectCell` (unpacks `SmallValue` -> tagged `Value`).
     LoadObjSlot { obj: ValId, slot: u16 },
+    /// Fused `GuardNum(LoadObjSlot(obj, slot))` -> unboxed `f64` directly in an XMM register
+    /// (zero tagged NaN-boxing, zero GP-to-XMM roundtrip, zero `UnpackSv` stub call!).
+    LoadObjSlotF64 { obj: ValId, slot: u16, deopt: u32 },
     /// Read inline own property slot for a 2-shape polymorphic `ObjectCell` (`shape0->slot0` or `shape1->slot1`).
     /// Pure `Effect::READ_OBJ | Effect::MAY_DEOPT`, ZERO GC, ZERO C FFI, inline SMI fast unpack!
     LoadObjSlotPoly2 {
@@ -360,6 +365,8 @@ pub enum HirOp {
     ArrOrTaLen(ValId),
     /// Read `arr[idx]` from a guarded `PackedDouble` `CELL_ARRAY` after `GuardBounds` (unboxed `f64`).
     LoadPackedDoubleElem { arr: ValId, idx: ValId, deopt: u32 },
+    /// Read `arr[idx]` from a guarded `PackedValues` `CELL_ARRAY` (`elements_kind == 1`, zero holes!) -> tagged `Value`.
+    LoadPackedValuesElem { arr: ValId, idx: ValId, deopt: u32 },
     /// Store `arr[idx] = val` into a guarded `PackedDouble` `CELL_ARRAY` after `GuardBounds`.
     StorePackedDoubleElem { arr: ValId, idx: ValId, val: ValId, deopt: u32 },
     /// Read `ta[idx]` from a guarded `TypedArray` (`kind`: `5=Int32`, `8=Float64`, `0=Uint8`, `6=Uint32`) -> unboxed `f64`.
@@ -739,10 +746,12 @@ impl HirOp {
             Self::GuardObjShape { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
             Self::GuardProtoEpoch { .. } => Effect::READ_GLOBAL.union(Effect::MAY_DEOPT),
             Self::GuardPackedDoubleArr { .. }
+            | Self::GuardPackedValuesArr { .. }
             | Self::GuardTypedArray { .. }
             | Self::LoadTaDataPtr { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
 
             Self::LoadObjSlot { .. } => Effect::READ_OBJ,
+            Self::LoadObjSlotF64 { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
             Self::LoadObjOverflowSlot { .. }
             | Self::LoadObjSlotPoly2 { .. }
             | Self::LoadProtoMethodUpval { .. } => {
@@ -754,6 +763,7 @@ impl HirOp {
             Self::ArrOrTaLen(_) => Effect::READ_ARR,
             Self::LoadTaElemFast { .. } => Effect::READ_ARR,
             Self::LoadPackedDoubleElem { .. }
+            | Self::LoadPackedValuesElem { .. }
             | Self::LoadTypedArrayElem { .. }
             | Self::DataViewGetU8 { .. }
             | Self::DataViewGetU16Be { .. }
@@ -842,6 +852,7 @@ impl HirOp {
             | Self::GuardInlineAsciiStr { val, .. }
             | Self::GuardObjShape { val, .. }
             | Self::GuardPackedDoubleArr { val, .. }
+            | Self::GuardPackedValuesArr { val, .. }
             | Self::GuardTypedArray { val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
@@ -857,6 +868,7 @@ impl HirOp {
             | Self::InlineStrLen(val)
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
+            | Self::LoadObjSlotF64 { obj: val, .. }
             | Self::LoadObjSlotPoly2 { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::LoadProtoMethodUpval { recv: val, .. }
@@ -884,6 +896,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::StoreObjOverflowSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
+            | Self::LoadPackedValuesElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::DataViewGetU16Be { dv: a, idx: b, .. }
@@ -982,6 +995,7 @@ impl HirOp {
             | Self::GuardInlineAsciiStr { val, .. }
             | Self::GuardObjShape { val, .. }
             | Self::GuardPackedDoubleArr { val, .. }
+            | Self::GuardPackedValuesArr { val, .. }
             | Self::GuardTypedArray { val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
@@ -997,6 +1011,7 @@ impl HirOp {
             | Self::InlineStrLen(val)
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
+            | Self::LoadObjSlotF64 { obj: val, .. }
             | Self::LoadObjSlotPoly2 { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::LoadProtoMethodUpval { recv: val, .. }
@@ -1024,6 +1039,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::StoreObjOverflowSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
+            | Self::LoadPackedValuesElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::DataViewGetU16Be { dv: a, idx: b, .. }

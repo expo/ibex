@@ -996,11 +996,14 @@ int ibex_try_array_push_fast(
     uint8_t *arr = cage + arr_off;
     uint64_t ahdr; memcpy(&ahdr, arr, 8);
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-    uint32_t aproto, st_off, aprops;
-    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+    uint32_t aproto, st_off;
+    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4);
+    /* Non-index own properties on `arr->props` (e.g. `allmatches.startIndex = ...` in XML parser)
+     * do NOT affect dense element push: index props, readonly length, freeze, seal, and
+     * preventExtensions all set `FLAG_ARRAY_HAS_INDEX_PROPS` or `FLAG_FROZEN`! */
     if (__builtin_expect((ameta & 0xffu) != CELL_ARRAY
                          || (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u
-                         || aproto != vm->array_proto || aprops != 0u, 0)) return 0;
+                         || aproto != vm->array_proto, 0)) return 0;
     if (slow_argc == 0u) { *out_res = f64_to_u64((double)alen); return 1; }
     uint16_t ek = (uint16_t)(ameta >> 16);
     if (ek > 2u) return 0;

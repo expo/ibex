@@ -177,7 +177,13 @@ pub(crate) fn narrow_counted_i32_loops(hir: &mut HirFunction) {
                         let ins = &hir.insts[id.0 as usize];
                         if !ins.dead {
                             match ins.op {
-                                HirOp::GuardTypedArray { val, .. } if val == obj => Some((ins.val, false)),
+                                HirOp::GuardTypedArray { val, .. }
+                                | HirOp::GuardPackedDoubleArr { val, .. }
+                                | HirOp::GuardPackedValuesArr { val, .. }
+                                    if val == obj =>
+                                {
+                                    Some((ins.val, false))
+                                }
                                 HirOp::GuardInlineAsciiStr { val, .. } if val == obj => Some((ins.val, true)),
                                 _ => None,
                             }
@@ -436,6 +442,8 @@ pub(crate) fn narrow_counted_i32_loops(hir: &mut HirFunction) {
                     if matches!(
                         hir.insts[idx].op,
                         HirOp::LoadTypedArrayElem { .. }
+                            | HirOp::LoadPackedDoubleElem { .. }
+                            | HirOp::LoadPackedValuesElem { .. }
                             | HirOp::StoreTypedArrayElem { .. }
                             | HirOp::StoreTaElemSilentOob { .. }
                             | HirOp::LoadTaElemFast { .. }

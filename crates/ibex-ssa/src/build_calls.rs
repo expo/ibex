@@ -135,6 +135,92 @@ pub(crate) fn emit_math_ic_guard(
     }
 }
 
+/// Lower `DecodedOp::GetLength` with optional TypedArray / PackedArray specialization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_get_length(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    to: ValId,
+    ta_kind: Option<u8>,
+    packed_arr_kind: Option<u8>,
+    specialize_typed_loops: bool,
+    despec: bool,
+    deopt: u32,
+) -> ValId {
+    if specialize_typed_loops && !despec {
+        if let Some(kind) = ta_kind {
+            let gta = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardTypedArray { val: to, kind, deopt });
+            let l32 = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::ArrOrTaLen(gta));
+            return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(l32));
+        }
+        if let Some(ek) = packed_arr_kind {
+            let ga = if ek == 0 {
+                hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardPackedDoubleArr { val: to, deopt })
+            } else {
+                hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardPackedValuesArr { val: to, deopt })
+            };
+            let l32 = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::ArrOrTaLen(ga));
+            return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(l32));
+        }
+    }
+    hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::GetLength { obj: to, deopt })
+}
+
+/// Lower `DecodedOp::GetByVal` with TypedArray, PackedArray, and ASCII String specialization.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_get_by_val(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    to: ValId,
+    key_val: ValId,
+    ta_kind: Option<u8>,
+    packed_arr_kind: Option<u8>,
+    is_ascii_str: bool,
+    specialize_typed_loops: bool,
+    specialize_str_char_code: bool,
+    despec: bool,
+    deopt: u32,
+) -> ValId {
+    let inferred_ta_kind = ta_kind.or_else(|| {
+        if let HirOp::GuardTypedArray { kind, .. } = hir.inst(to).op {
+            Some(kind)
+        } else {
+            None
+        }
+    });
+    if specialize_typed_loops
+        && let Some(kind) = inferred_ta_kind
+    {
+        let gta = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardTypedArray { val: to, kind, deopt });
+        let idx = unbox_i32(hir, bb, pc, key_val, deopt);
+        return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::LoadTypedArrayElem { ta: gta, idx, kind, deopt });
+    }
+    if specialize_typed_loops
+        && !despec
+        && let Some(ek) = packed_arr_kind
+    {
+        let idx = unbox_i32(hir, bb, pc, key_val, deopt);
+        if ek == 0 {
+            let ga = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardPackedDoubleArr { val: to, deopt });
+            return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::LoadPackedDoubleElem { arr: ga, idx, deopt });
+        }
+        let ga = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardPackedValuesArr { val: to, deopt });
+        return hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadPackedValuesElem { arr: ga, idx, deopt });
+    }
+    if specialize_str_char_code && is_ascii_str && !despec {
+        let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: to, deopt });
+        let idx = unbox_i32(hir, bb, pc, key_val, deopt);
+        let slen = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::InlineStrLen(gs));
+        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt });
+        let code = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
+        return hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::AsciiCodeToStr { code, deopt });
+    }
+    let tk = ensure_tagged(hir, bb, pc, key_val);
+    hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt })
+}
+
 /// Specialize `Call` (`Math.min(a,b,c)` / `Math.max(a,b,c)` / `Math.pow(x, 2)`) when
 /// `known_native_fn[callee]` matches a pure scalar math builtin!
 #[allow(clippy::too_many_arguments)]

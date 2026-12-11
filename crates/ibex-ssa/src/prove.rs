@@ -101,7 +101,8 @@ struct FactsScope {
     ascii_strs: HashMap<ValId, ValId>,
     guarded_nums: HashMap<ValId, ValId>,
     obj_shapes: HashMap<(ValId, u32, u16), ValId>,
-    packed_arrs: HashSet<ValId>,
+    packed_arrs: HashMap<ValId, ValId>,
+    packed_val_arrs: HashMap<ValId, ValId>,
     str_lens: HashMap<ValId, ValId>,
     /// Proved `(idx, len)` pairs satisfying `0 <= idx < len` (unsigned `idx < len`).
     proved_bounds: HashSet<(ValId, ValId)>,
@@ -134,6 +135,7 @@ struct FactsScope {
 /// Dominator-tree GVN + redundant guard / bounds elimination pass (no LICM or loop rewrites).
 pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
     hir.recompute_preds();
+    widen_block_obj_shape_caps(hir);
     let (_idom, children) = compute_dom_tree(hir);
     let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
     let mut to_kill: Vec<InstId> = Vec::new();
@@ -152,14 +154,7 @@ pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
     eliminate_dead_insts(hir);
 }
 
-/// Run dominator-tree guard elimination, bounds proof, GVN, load-forwarding, and effect-guided LICM.
-pub fn run_prove_and_opt(hir: &mut HirFunction) {
-    hir.recompute_preds();
-    // Run a quick per-block `GuardObjShape` cap-hoisting pass FIRST: if a single block contains
-    // `GuardObjShape(v, sid, c1)` followed later (with no intervening shape-changing write) by
-    // `GuardObjShape(v, sid, c2)` where `c2 > c1`, widen `c1 = c2` so `walk_dom` collapses ALL
-    // `this.a`, `this.b`, `this.c` shape guards into a SINGLE `GuardObjShape`!
-    // Note: `StoreObjSlot` writes an EXISTING inline slot and NEVER changes `obj->shape_id` or `inline_cap`!
+fn widen_block_obj_shape_caps(hir: &mut HirFunction) {
     for bi in 0..hir.blocks.len() {
         let mut first_guard: HashMap<(ValId, u32), InstId> = HashMap::new();
         let inst_ids = hir.blocks[bi].insts.clone();
@@ -198,6 +193,12 @@ pub fn run_prove_and_opt(hir: &mut HirFunction) {
             }
         }
     }
+}
+
+/// Run dominator-tree guard elimination, bounds proof, GVN, load-forwarding, and effect-guided LICM.
+pub fn run_prove_and_opt(hir: &mut HirFunction) {
+    hir.recompute_preds();
+    widen_block_obj_shape_caps(hir);
     let (idom, children) = compute_dom_tree(hir);
     let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
     let mut to_kill: Vec<InstId> = Vec::new();
@@ -244,6 +245,7 @@ fn walk_dom(
             facts.obj_shapes.clear();
             facts.proto_epochs.clear();
             facts.packed_arrs.clear();
+            facts.packed_val_arrs.clear();
             facts.ta_ptrs.clear();
         }
         // Mark any non-negative `i32` block params (`i32_min >= 0`, e.g. loop counters proven `>= 0`!)
@@ -298,6 +300,7 @@ fn walk_dom(
         }
         if eff.has(Effect::WRITE_ARR) {
             facts.packed_arrs.clear();
+            facts.packed_val_arrs.clear();
         }
 
         match inst.op {
@@ -397,11 +400,21 @@ fn walk_dom(
                 }
             }
             HirOp::GuardPackedDoubleArr { val, .. } => {
-                if facts.packed_arrs.contains(&val) {
-                    replace[inst.val.0 as usize] = Some(val);
+                if let Some(&prev) = facts.packed_arrs.get(&val) {
+                    replace[inst.val.0 as usize] = Some(prev);
                     to_kill.push(inst_id);
                 } else {
-                    facts.packed_arrs.insert(val);
+                    facts.packed_arrs.insert(val, inst.val);
+                    facts.packed_arrs.insert(inst.val, inst.val);
+                }
+            }
+            HirOp::GuardPackedValuesArr { val, .. } => {
+                if let Some(&prev) = facts.packed_val_arrs.get(&val) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.packed_val_arrs.insert(val, inst.val);
+                    facts.packed_val_arrs.insert(inst.val, inst.val);
                 }
             }
             HirOp::GuardTypedArray { val, kind, .. } => {
@@ -983,6 +996,9 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     HirOp::LoadObjSlot { slot, .. } => {
                         !loop_arbitrary_obj_write && !loop_mutated_slots.contains(&slot)
                     }
+                    HirOp::LoadObjSlotF64 { slot, .. } => {
+                        allow_deopt_hoist && !loop_arbitrary_obj_write && !loop_mutated_slots.contains(&slot)
+                    }
                     HirOp::LoadObjSlotPoly2 { slot0, slot1, .. } => {
                         allow_deopt_hoist
                             && !loop_changes_shape
@@ -1000,6 +1016,7 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                                 HirOp::GuardInlineAsciiStr { .. }
                                     | HirOp::GuardTypedArray { .. }
                                     | HirOp::GuardPackedDoubleArr { .. }
+                                    | HirOp::GuardPackedValuesArr { .. }
                                     | HirOp::AllocArr { .. }
                                     | HirOp::AllocArrBuf { .. }
                             );
@@ -1008,8 +1025,8 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                             && (str_guarded_vals.contains_key(&obj)
                                 || (!loop_has_call_or_gc && !loop_has_mut_arr_len))
                     }
-                    HirOp::GuardPackedDoubleArr { .. } => {
-                        allow_deopt_hoist && !loop_writes.has(Effect::WRITE_ARR)
+                    HirOp::GuardPackedDoubleArr { .. } | HirOp::GuardPackedValuesArr { .. } => {
+                        allow_deopt_hoist && !loop_writes.has(Effect::WRITE_ARR) && !loop_has_call_or_gc
                     }
                     HirOp::GuardTypedArray { .. } | HirOp::LoadTaDataPtr { .. } => {
                         allow_deopt_hoist && !loop_writes.has(Effect::MAY_GC) && !loop_has_call_or_gc
@@ -1057,11 +1074,13 @@ fn rewrite_op_deopt(op: &mut HirOp, new_deopt: u32) {
         | HirOp::GuardNum { deopt, .. }
         | HirOp::GuardNativeFn { deopt, .. }
         | HirOp::GuardObjShape { deopt, .. }
+        | HirOp::LoadObjSlotF64 { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
         | HirOp::LoadObjSlotPoly2 { deopt, .. }
         | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }
+        | HirOp::GuardPackedValuesArr { deopt, .. }
         | HirOp::GuardTypedArray { deopt, .. }
         | HirOp::LoadTaDataPtr { deopt, .. }
         | HirOp::StoreTaElemFast { deopt, .. } => *deopt = new_deopt,

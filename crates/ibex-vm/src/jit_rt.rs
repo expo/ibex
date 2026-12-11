@@ -23,7 +23,7 @@ pub const JIT_HELPER_COUNT: usize = 58;
 
 /// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
 /// (`LLP 0030.001` §2.3, unified across Arm A `.o` and Arm B runtime W^X JIT).
-pub const JIT_STUB_COUNT: usize = 8;
+pub const JIT_STUB_COUNT: usize = 13;
 
 /// Fixed indices into `VmState::jit_stubs` (`*const *const core::ffi::c_void`).
 #[repr(usize)]
@@ -37,6 +37,16 @@ pub enum JitStubId {
     PutById = 5,
     GetByVal = 6,
     PutByVal = 7,
+    /// Shared cold `GetById` / `GetGlobalById` / `CallProp` slow wrapper (`CompactGetById` -> `CompactGetIdSlow` / `SlowGetGlobalById`).
+    GetByIdSlow = 8,
+    /// Shared cold `PutById` slow wrapper (`CompactPutById` -> `SlowPutById`).
+    PutByIdSlow = 9,
+    /// Shared cold `GetByVal` slow wrapper (`CompactGetByVal` -> `SlowGetByVal`).
+    GetByValSlow = 10,
+    /// Shared cold `PutByVal` slow wrapper (`CompactPutByVal` -> `SlowPutByVal`).
+    PutByValSlow = 11,
+    /// Shared cold `Call` slow wrapper (`CompactCallRegNoleaf` / `CompactCallNoleaf` for `argc <= 8`).
+    CallSlow = 12,
 }
 
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated

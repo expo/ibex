@@ -202,6 +202,12 @@ pub fn build_hir(
         let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
         let mut known_closure_uv0: Vec<Option<ValId>> = vec![None; nregs];
         let mut known_ta_kind: Vec<Option<u8>> = invariant_reg_ta.clone();
+        let mut known_packed_arr_kind: Vec<Option<u8>> = vec![None; nregs];
+        for (&r, &ek) in &snap.param_packed_arr_kinds {
+            if (r as usize) < nregs && !reg_ever_written[r as usize] {
+                known_packed_arr_kind[r as usize] = Some(ek);
+            }
+        }
         let mut known_ascii_str: Vec<bool> = vec![false; nregs];
         for &r in &snap.param_ascii_strs {
             if (r as usize) < nregs && !reg_ever_written[r as usize] {
@@ -698,10 +704,14 @@ pub fn build_hir(
                 DecodedOp::GetLength { dst, obj } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                    // If `to` is already known to be an ASCII inline string (or dominates a charCodeAt site),
-                    // `prove.rs` / `InlineStrLen` keeps length unboxed; emit `GetLength` returning tagged number
-                    // (and `rules.rs` unboxes it cleanly!).
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::GetLength { obj: to, deopt });
+                    regs[dst as usize] = crate::build_calls::lower_get_length(
+                        &mut hir, bb, pc, to,
+                        known_ta_kind[obj as usize],
+                        known_packed_arr_kind[obj as usize],
+                        cfg.specialize_typed_loops,
+                        cfg.despec_pcs.contains(&pc),
+                        deopt,
+                    );
                 }
                 DecodedOp::GetById { dst, obj, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -931,36 +941,16 @@ pub fn build_hir(
                 DecodedOp::GetByVal { dst, obj, key } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                    let inferred_ta_kind = known_ta_kind[obj as usize].or_else(|| {
-                        if let HirOp::GuardTypedArray { kind, .. } = hir.inst(to).op {
-                            Some(kind)
-                        } else {
-                            None
-                        }
-                    });
-                    if cfg.specialize_typed_loops
-                        && let Some(kind) = inferred_ta_kind
-                    {
-                        let gta = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardTypedArray { val: to, kind, deopt });
-                        let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
-                        let elem = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::LoadTypedArrayElem { ta: gta, idx, kind, deopt });
-                        regs[dst as usize] = elem;
-                    } else if cfg.specialize_str_char_code
-                        && known_ascii_str[obj as usize]
-                        && !cfg.despec_pcs.contains(&pc)
-                    {
-                        // Pure GC-free ASCII string indexing (`query[j]` in MiniSearch Levenshtein DP!):
-                        // unlocks LICM hoisting of `Math.min`, `GuardTypedArray`, AND `LoadTaDataPtr`!
-                        let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: to, deopt });
-                        let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
-                        let slen = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::InlineStrLen(gs));
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt });
-                        let code = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::AsciiCodeToStr { code, deopt });
-                    } else {
-                        let tk = ensure_tagged(&mut hir, bb, pc, regs[key as usize]);
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt });
-                    }
+                    regs[dst as usize] = crate::build_calls::lower_get_by_val(
+                        &mut hir, bb, pc, to, regs[key as usize],
+                        known_ta_kind[obj as usize],
+                        known_packed_arr_kind[obj as usize],
+                        known_ascii_str[obj as usize],
+                        cfg.specialize_typed_loops,
+                        cfg.specialize_str_char_code,
+                        cfg.despec_pcs.contains(&pc),
+                        deopt,
+                    );
                 }
                 DecodedOp::PutByVal { obj, key, val } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);

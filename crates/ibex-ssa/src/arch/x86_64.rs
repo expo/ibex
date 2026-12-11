@@ -28,7 +28,7 @@
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
 use crate::abi::*;
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm, Xmm};
-use crate::hir::{CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId};
+use crate::hir::{CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Terminator, ValId};
 use crate::lir::{LirFunction, Loc, ParMove, resolve_parcopy};
 use ibex_vm::jit_rt::JitHelperId;
 
@@ -262,9 +262,9 @@ impl<'a> X64Emitter<'a> {
             }
         }
 
-        // Reserve `num_root_slots` on VM-owned `jit_root_stack` (initialized to `ETAG_UNDEFINED`).
-        a.mov_rm64(R_ROOTS, R_VM, VM_OFF_JIT_ROOT_SP as i32);
+        // Reserve `num_root_slots` on VM-owned `jit_root_stack` ONLY when `nroots > 0`!
         if nroots > 0 {
+            a.mov_rm64(R_ROOTS, R_VM, VM_OFF_JIT_ROOT_SP as i32);
             let need_bytes = nroots * 8;
             a.lea(SCR0, R_ROOTS, need_bytes);
             a.mov_rm64(SCR1, R_VM, VM_OFF_JIT_ROOT_END as i32);
@@ -647,40 +647,64 @@ impl<'a> X64Emitter<'a> {
                 then_backedge,
                 else_backedge,
             } => {
-                let lbl_else_edge = self.buf.new_label();
-                if fused_cmp_val == Some(cond) {
-                    self.emit_fused_branch_to_else(cond, lbl_else_edge);
+                // Fast zero-jump loop-header branch layout: when `else_args` is empty, `!else_backedge`,
+                // `sunk_else_box` is None, AND `then_args` is empty & `!then_backedge`, emit a SINGLE
+                // conditional jump directly to `else_bb` and let `then_bb` fall through when `then_bb == bi + 1`!
+                if else_args.is_empty()
+                    && !else_backedge
+                    && sunk_else_box.is_none()
+                    && then_args.is_empty()
+                    && !then_backedge
+                {
+                    let elbl = self.bb_labels[else_bb.0 as usize];
+                    if fused_cmp_val == Some(cond) {
+                        self.emit_fused_branch_to_else(cond, elbl);
+                    } else {
+                        self.load_gp(SCR0, cond);
+                        let mut a = X64Asm::new(&mut self.buf);
+                        a.test32_rr(SCR0, SCR0);
+                        a.jcc(Cc::E, elbl);
+                    }
+                    if then_bb.0 as usize != bi + 1 {
+                        let tlbl = self.bb_labels[then_bb.0 as usize];
+                        X64Asm::new(&mut self.buf).jmp(tlbl);
+                    }
                 } else {
-                    self.load_gp(SCR0, cond);
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.test32_rr(SCR0, SCR0);
-                    a.jcc(Cc::E, lbl_else_edge);
-                }
-                if then_backedge {
-                    let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
-                    self.emit_edge_moves(then_bb.0 as usize, &then_args);
-                    self.emit_backedge_fuel_check(target_pc, then_bb.0 as usize);
-                } else {
-                    self.emit_edge_moves(then_bb.0 as usize, &then_args);
-                }
-                let tlbl = self.bb_labels[then_bb.0 as usize];
-                X64Asm::new(&mut self.buf).jmp(tlbl);
+                    let lbl_else_edge = self.buf.new_label();
+                    if fused_cmp_val == Some(cond) {
+                        self.emit_fused_branch_to_else(cond, lbl_else_edge);
+                    } else {
+                        self.load_gp(SCR0, cond);
+                        let mut a = X64Asm::new(&mut self.buf);
+                        a.test32_rr(SCR0, SCR0);
+                        a.jcc(Cc::E, lbl_else_edge);
+                    }
+                    if then_backedge {
+                        let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
+                        self.emit_edge_moves(then_bb.0 as usize, &then_args);
+                        self.emit_backedge_fuel_check(target_pc, then_bb.0 as usize);
+                    } else {
+                        self.emit_edge_moves(then_bb.0 as usize, &then_args);
+                    }
+                    let tlbl = self.bb_labels[then_bb.0 as usize];
+                    X64Asm::new(&mut self.buf).jmp(tlbl);
 
-                self.buf.bind(lbl_else_edge);
-                if let Some((box_val, inner_f64)) = sunk_else_box {
-                    self.materialize_val_to_scr0(inner_f64);
-                    self.store_gp(box_val, SCR0);
-                }
-                if else_backedge {
-                    let target_pc = self.hir.blocks[else_bb.0 as usize].bc_pc;
-                    self.emit_edge_moves(else_bb.0 as usize, &else_args);
-                    self.emit_backedge_fuel_check(target_pc, else_bb.0 as usize);
-                } else {
-                    self.emit_edge_moves(else_bb.0 as usize, &else_args);
-                }
-                let elbl = self.bb_labels[else_bb.0 as usize];
-                if else_bb.0 as usize != bi + 1 {
-                    X64Asm::new(&mut self.buf).jmp(elbl);
+                    self.buf.bind(lbl_else_edge);
+                    if let Some((box_val, inner_f64)) = sunk_else_box {
+                        self.materialize_val_to_scr0(inner_f64);
+                        self.store_gp(box_val, SCR0);
+                    }
+                    if else_backedge {
+                        let target_pc = self.hir.blocks[else_bb.0 as usize].bc_pc;
+                        self.emit_edge_moves(else_bb.0 as usize, &else_args);
+                        self.emit_backedge_fuel_check(target_pc, else_bb.0 as usize);
+                    } else {
+                        self.emit_edge_moves(else_bb.0 as usize, &else_args);
+                    }
+                    let elbl = self.bb_labels[else_bb.0 as usize];
+                    if else_bb.0 as usize != bi + 1 {
+                        X64Asm::new(&mut self.buf).jmp(elbl);
+                    }
                 }
             }
             Terminator::Deopt { deopt } => {
@@ -739,42 +763,6 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_cont);
-    }
-
-    /// Materialize any SSA `ValId` (tagged, unboxed f64, unboxed i32, unboxed bool) into `SCR0` as a NaN-boxed `Value`.
-    pub(super) fn materialize_val_to_scr0(&mut self, v: ValId) {
-        let ty = self.hir.val_ty(v);
-        match ty.repr {
-            Repr::Tagged => self.load_gp(SCR0, v),
-            Repr::F64 => {
-                self.load_fp(F_SCR0, v);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.movq_gpr_xmm(SCR0, F_SCR0);
-                // Canonicalize NaN: if SCR0 >= FIRST_TAG_BITS, SCR0 = CANONICAL_NAN.
-                a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-                a.cmp_rr(SCR0, SCR1);
-                let ok = a.buf.new_label();
-                a.jcc(Cc::B, ok);
-                a.mov_ri64(SCR0, VAL_CANONICAL_NAN);
-                a.buf.bind(ok);
-            }
-            Repr::I32 => {
-                self.load_gp(SCR0, v);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.cvtsi2sd_r32(F_SCR0, SCR0);
-                a.movq_gpr_xmm(SCR0, F_SCR0);
-            }
-            Repr::Bool => {
-                self.load_gp(SCR0, v);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.and32_ri(SCR0, 1);
-                a.mov_ri64(SCR1, VAL_ETAG_FALSE);
-                a.or_rr(SCR0, SCR1);
-            }
-            Repr::RawPtr | Repr::Void => {
-                X64Asm::new(&mut self.buf).mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
-            }
-        }
     }
 
     fn emit_inst(&mut self, inst: &crate::hir::HirInst) -> Result<(), String> {
@@ -1005,6 +993,18 @@ impl<'a> X64Emitter<'a> {
             HirOp::GuardTypedArray { val, kind, deopt } => {
                 self.emit_guard_typed_array(dst, *val, *kind, *deopt);
             }
+            HirOp::GuardPackedDoubleArr { val, deopt } => {
+                self.emit_guard_packed_arr(dst, *val, 0, *deopt);
+            }
+            HirOp::GuardPackedValuesArr { val, deopt } => {
+                self.emit_guard_packed_arr(dst, *val, 1, *deopt);
+            }
+            HirOp::LoadPackedDoubleElem { arr, idx, deopt } => {
+                self.emit_load_packed_double_elem(dst, *arr, *idx, *deopt);
+            }
+            HirOp::LoadPackedValuesElem { arr, idx, deopt } => {
+                self.emit_load_packed_values_elem(dst, *arr, *idx, *deopt);
+            }
             HirOp::LoadTaDataPtr { ta, deopt } => {
                 self.emit_load_ta_data_ptr(dst, *ta, *deopt);
             }
@@ -1149,6 +1149,9 @@ impl<'a> X64Emitter<'a> {
             }
             HirOp::LoadObjSlot { obj, slot } => {
                 self.emit_load_obj_slot(dst, *obj, *slot);
+            }
+            HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
+                self.emit_load_obj_slot_f64(dst, *obj, *slot, *deopt);
             }
             HirOp::LoadObjSlotPoly2 {
                 obj,

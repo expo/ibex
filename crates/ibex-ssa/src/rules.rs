@@ -399,11 +399,38 @@ pub fn run_rules(hir: &mut HirFunction) {
                         }
                     }
                 }
-                HirOp::GuardNum { val: inner, .. } => {
-                    if let HirOp::BoxF64(x) = hir.inst(inner).op {
-                        replace[val.0 as usize] = Some(x);
-                        hir.insts[idx].dead = true;
-                        changed = true;
+                HirOp::GuardNum { val: inner, deopt } => {
+                    match hir.inst(inner).op {
+                        HirOp::BoxF64(x) => {
+                            replace[val.0 as usize] = Some(x);
+                            hir.insts[idx].dead = true;
+                            changed = true;
+                        }
+                        HirOp::LoadObjSlot { obj, slot } => {
+                            // Fuse `GuardNum(LoadObjSlot(obj, slot))` -> `LoadObjSlotF64(obj, slot, deopt)`
+                            // ONLY when both are in the same block with no intervening `WRITE_OBJ`!
+                            let src_iid = hir.val_to_inst[inner.0 as usize];
+                            let cur_iid = crate::hir::InstId(idx as u32);
+                            let safe_fuse = hir.blocks.iter().any(|b| {
+                                if let (Some(p1), Some(p2)) = (
+                                    b.insts.iter().position(|&id| id == src_iid),
+                                    b.insts.iter().position(|&id| id == cur_iid),
+                                ) && p1 < p2
+                                {
+                                    b.insts[p1 + 1..p2].iter().all(|&mid| {
+                                        let m = &hir.insts[mid.0 as usize];
+                                        m.dead || !m.op.effect().has(crate::hir::Effect::WRITE_OBJ)
+                                    })
+                                } else {
+                                    false
+                                }
+                            });
+                            if safe_fuse {
+                                hir.insts[idx].op = HirOp::LoadObjSlotF64 { obj, slot, deopt };
+                                changed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 HirOp::F64ToI32(inner) => match hir.inst(inner).op {
@@ -574,7 +601,9 @@ pub fn run_rules(hir: &mut HirFunction) {
                     // `I32ToF64(ArrOrTaLen(obj))` — zero `MAY_GC` / `CALL_ALL`!
                     if matches!(
                         hir.inst(obj).op,
-                        HirOp::GuardTypedArray { .. } | HirOp::GuardPackedDoubleArr { .. }
+                        HirOp::GuardTypedArray { .. }
+                            | HirOp::GuardPackedDoubleArr { .. }
+                            | HirOp::GuardPackedValuesArr { .. }
                     ) {
                         let bc_pc = hir.insts[idx].bc_pc;
                         let len_iid = crate::hir::InstId(hir.insts.len() as u32);

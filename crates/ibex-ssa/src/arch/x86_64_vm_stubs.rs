@@ -75,6 +75,11 @@ pub fn build_x86_64_shared_stubs() -> SharedStubBlob {
     let l_pi = lbls[JitStubId::PutById as usize];
     let l_gv = lbls[JitStubId::GetByVal as usize];
     let l_pv = lbls[JitStubId::PutByVal as usize];
+    let l_gis = lbls[JitStubId::GetByIdSlow as usize];
+    let l_pis = lbls[JitStubId::PutByIdSlow as usize];
+    let l_gvs = lbls[JitStubId::GetByValSlow as usize];
+    let l_pvs = lbls[JitStubId::PutByValSlow as usize];
+    let l_cs = lbls[JitStubId::CallSlow as usize];
 
     emit_unpack_sv(&mut buf, l_unpack);
     emit_pack_sv(&mut buf, l_pack);
@@ -84,6 +89,11 @@ pub fn build_x86_64_shared_stubs() -> SharedStubBlob {
     emit_put_by_id(&mut buf, l_pi, l_pack);
     super::x86_64_stubs::emit_vm_get_by_val(&mut buf, l_gv, l_unpack);
     super::x86_64_stubs::emit_vm_put_by_val(&mut buf, l_pv, l_pack);
+    super::x86_64_cold_stubs::emit_cold_get_by_id_slow(&mut buf, l_gis);
+    super::x86_64_cold_stubs::emit_cold_put_by_id_slow(&mut buf, l_pis);
+    super::x86_64_cold_stubs::emit_cold_get_by_val_slow(&mut buf, l_gvs);
+    super::x86_64_cold_stubs::emit_cold_put_by_val_slow(&mut buf, l_pvs);
+    super::x86_64_cold_stubs::emit_cold_call_slow(&mut buf, l_cs);
 
     let (bytes, offsets_vec) = buf
         .finish_with_labels(&lbls)

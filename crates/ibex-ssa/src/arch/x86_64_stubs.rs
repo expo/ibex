@@ -46,6 +46,42 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
+    /// Materialize any SSA `ValId` (tagged, unboxed f64, unboxed i32, unboxed bool) into `SCR0` as a NaN-boxed `Value`.
+    pub(super) fn materialize_val_to_scr0(&mut self, v: ValId) {
+        use crate::hir::Repr;
+        let ty = self.hir.val_ty(v);
+        match ty.repr {
+            Repr::Tagged => self.load_gp(SCR0, v),
+            Repr::F64 => {
+                self.load_fp(F_SCR0, v);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.movq_gpr_xmm(SCR0, F_SCR0);
+                a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+                a.cmp_rr(SCR0, SCR1);
+                let ok = a.buf.new_label();
+                a.jcc(Cc::B, ok);
+                a.mov_ri64(SCR0, VAL_CANONICAL_NAN);
+                a.buf.bind(ok);
+            }
+            Repr::I32 => {
+                self.load_gp(SCR0, v);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.cvtsi2sd_r32(F_SCR0, SCR0);
+                a.movq_gpr_xmm(SCR0, F_SCR0);
+            }
+            Repr::Bool => {
+                self.load_gp(SCR0, v);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.and32_ri(SCR0, 1);
+                a.mov_ri64(SCR1, VAL_ETAG_FALSE);
+                a.or_rr(SCR0, SCR1);
+            }
+            Repr::RawPtr | Repr::Void => {
+                X64Asm::new(&mut self.buf).mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
+            }
+        }
+    }
+
     pub(super) fn is_val_only_used_in_term_else(&self, val: ValId, bi: usize) -> bool {
         let vi = val.0 as usize;
         if self.val_inst_deopt_uses[vi] != 0 || self.val_term_uses[vi] == 0 {

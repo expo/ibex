@@ -245,6 +245,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::GuardObjShape { deopt, .. }
         | HirOp::GuardProtoEpoch { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }
+        | HirOp::GuardPackedValuesArr { deopt, .. }
         | HirOp::GuardTypedArray { deopt, .. }
         | HirOp::LoadTaDataPtr { deopt, .. }
         | HirOp::StoreTaElemFast { deopt, .. }
@@ -259,12 +260,14 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::IterOpen { deopt, .. }
         | HirOp::IterNext { deopt, .. }
         | HirOp::IterClose { deopt, .. }
+        | HirOp::LoadObjSlotF64 { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
         | HirOp::LoadObjSlotPoly2 { deopt, .. }
         | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::StoreObjSlot { deopt, .. }
         | HirOp::StoreObjOverflowSlot { deopt, .. }
         | HirOp::LoadPackedDoubleElem { deopt, .. }
+        | HirOp::LoadPackedValuesElem { deopt, .. }
         | HirOp::StorePackedDoubleElem { deopt, .. }
         | HirOp::LoadTypedArrayElem { deopt, .. }
         | HirOp::DataViewGetU8 { deopt, .. }

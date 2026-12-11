@@ -150,11 +150,11 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
         uint8_t *arr = cage + (uint32_t)tv;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        uint32_t aproto, st_off, props;
-        memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
+        uint32_t aproto, st_off;
+        memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4);
         if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY
             && (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u
-            && aproto == vm->array_proto && props == 0u && st_off != 0u, 1)) {
+            && aproto == vm->array_proto && st_off != 0u, 1)) {
             uint16_t ek = (uint16_t)(ameta >> 16);
             uint8_t *st = cage + st_off;
             uint32_t cap; memcpy(&cap, st + 4, 4);
