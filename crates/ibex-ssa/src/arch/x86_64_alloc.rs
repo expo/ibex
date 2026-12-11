@@ -698,16 +698,24 @@ impl<'a> X64Emitter<'a> {
         let lbl_mod_done = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.cvttsd2si_r64(SCR0, F_SCR0); // ia in rax
-            a.mov_ri64(SCR2, 0x7FFF_FFFFu64);
+            // Preserve `-0.0 % d == -0.0`: if sign bit is set (negative or `-0.0`), route to slow!
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            a.mov_ri64(SCR2, 0x41E0_0000_0000_0000u64); // 2^31 (rejects negative, -0.0, >= 2^31, NaN, Inf!)
             a.cmp_rr(SCR0, SCR2);
-            a.jcc(Cc::A, lbl_mod_slow);
+            a.jcc(Cc::Ae, lbl_mod_slow);
+            a.cvttsd2si_r64(SCR0, F_SCR0); // ia in rax (`0 <= ia <= 0x7FFF_FFFF`)
             a.cvtsi2sd_r32(F_SCR1, SCR0);
             a.ucomisd(F_SCR0, F_SCR1);
-            a.jcc(Cc::P, lbl_mod_slow);
             a.jcc(Cc::Ne, lbl_mod_slow);
         }
-        if const_divisor == Some(3) {
+        if let Some(d) = const_divisor
+            && d.is_power_of_two()
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.and32_ri(SCR0, d - 1);
+            a.cvtsi2sd_r32(F_SCR0, SCR0);
+            a.jmp(lbl_mod_done);
+        } else if const_divisor == Some(3) {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov32_rr(SCR1, SCR0);
             a.mov_ri64(SCR2, 0xAAAA_AAABu64);

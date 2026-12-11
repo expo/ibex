@@ -90,6 +90,8 @@ pub(super) struct X64Emitter<'a> {
     pub(super) pack_sv_stub: Option<Label>,
     pub(super) get_by_val_stub: Option<Label>,
     pub(super) put_by_val_stub: Option<Label>,
+    pub(super) get_by_id_stub: Option<Label>,
+    pub(super) put_by_id_stub: Option<Label>,
     #[cfg(feature = "jit")]
     pub(super) direct_call_stub: Option<Label>,
     pub(super) frame_bytes: i32,
@@ -116,6 +118,8 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
         pack_sv_stub: None,
         get_by_val_stub: None,
         put_by_val_stub: None,
+        get_by_id_stub: None,
+        put_by_id_stub: None,
         #[cfg(feature = "jit")]
         direct_call_stub: None,
         frame_bytes,

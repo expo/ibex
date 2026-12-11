@@ -47,11 +47,15 @@ impl<'a> X64Emitter<'a> {
     /// Emit shared per-function helper subroutines (`unpack_sv_stub`, `pack_sv_stub`,
     /// `get_by_val_stub`, `put_by_val_stub`, `direct_call_stub`).
     pub(super) fn emit_shared_farcode_stubs(&mut self) {
-        if self.get_by_val_stub.is_some() && self.unpack_sv_stub.is_none() {
+        if (self.get_by_val_stub.is_some() || self.get_by_id_stub.is_some())
+            && self.unpack_sv_stub.is_none()
+        {
             let l = self.buf.new_label();
             self.unpack_sv_stub = Some(l);
         }
-        if self.put_by_val_stub.is_some() && self.pack_sv_stub.is_none() {
+        if (self.put_by_val_stub.is_some() || self.put_by_id_stub.is_some())
+            && self.pack_sv_stub.is_none()
+        {
             let l = self.buf.new_label();
             self.pack_sv_stub = Some(l);
         }
@@ -168,6 +172,12 @@ impl<'a> X64Emitter<'a> {
         }
         if let Some(lbl_pv) = self.put_by_val_stub {
             self.emit_put_by_val_shared_stub(lbl_pv);
+        }
+        if let Some(lbl_gi) = self.get_by_id_stub {
+            self.emit_get_by_id_shared_stub(lbl_gi);
+        }
+        if let Some(lbl_pi) = self.put_by_id_stub {
+            self.emit_put_by_id_shared_stub(lbl_pi);
         }
         #[cfg(feature = "jit")]
         if let Some(lbl_dc) = self.direct_call_stub {
