@@ -1078,17 +1078,12 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::AddI8N, &[v, old, delta as u8]);
             v
         } else {
+            // @ref LLP 0030.003#2-implemented-superinstruction--empirical-outcomes-opcodeincdec--0xa3 — single-op IncDec superinstruction
             if !expression.prefix && !discard {
-                // ES2024 UpdateExpression: ToNumeric(old) preserving -0 and BigInt with one valueOf.
-                self.emit(Opcode::Neg, &[old, old]);
-                self.emit(Opcode::Neg, &[old, old]);
+                self.emit(Opcode::IncDec, &[old, old, 0]);
             }
-            // Allocate `d_reg` right after `old` so `call_builtin(550, &[old, d_reg])` uses the
-            // contiguous-window fast path with zero redundant `Mov` instructions.
-            let d_reg = self.alloc()?;
-            self.number(d_reg, delta as f64)?;
             let v = self.alloc()?;
-            self.call_builtin(v, 550, &[old, d_reg])?;
+            self.emit(Opcode::IncDec, &[v, old, delta as u8]);
             v
         };
         self.store_place(&place, value)?;

@@ -342,6 +342,7 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::UShr { .. }
             | DecodedOp::Not { .. }
             | DecodedOp::AddI8N { .. }
+            | DecodedOp::IncDec { .. }
             | DecodedOp::BitAndI8N { .. }
             | DecodedOp::BitAndU16N { .. }
             | DecodedOp::ShlI8 { .. }

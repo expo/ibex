@@ -76,6 +76,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Mod { .. }
         | DecodedOp::Neg { .. }
         | DecodedOp::AddI8N { .. }
+        | DecodedOp::IncDec { .. }
         | DecodedOp::BitAndI8N { .. }
         | DecodedOp::BitAndU16N { .. }
         | DecodedOp::ShlI8 { .. }
@@ -597,13 +598,10 @@ fn emit_fast_leaf_inner(
                 }
             }
             DecodedOp::LoadCell { dst, cell } => {
+                // Pass-4 verifier + IBS0 snapshot validation guarantee `r{cell}` is a live `CELL_UPVAL_CELL`.
                 let _ = writeln!(
                     out,
-                    "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) FL_BAIL();"
-                );
-                let _ = writeln!(
-                    out,
-                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8u, 4); r{dst} = unpack_sv(cage, _sv); }}"
+                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}"
                 );
             }
 
@@ -635,6 +633,16 @@ fn emit_fast_leaf_inner(
                     "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();"
                 );
                 let _ = writeln!(out, "    r{dst} = f64_to_u64(-u64_to_f64(r{src}));");
+            }
+            DecodedOp::IncDec { dst, old, delta } => {
+                let _ = writeln!(out, "    if (__builtin_expect(r{old} >= FIRST_TAG_BITS, 0)) FL_BAIL();");
+                if delta == 0 {
+                    if dst != old {
+                        let _ = writeln!(out, "    r{dst} = r{old};");
+                    }
+                } else {
+                    let _ = writeln!(out, "    r{dst} = f64_to_u64(u64_to_f64(r{old}) + (double)({delta}));");
+                }
             }
             DecodedOp::AddI8N { dst, src, imm } => {
                 let _ = writeln!(

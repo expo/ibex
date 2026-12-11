@@ -1,0 +1,526 @@
+//! ES2024 semantic, GC-stress, and fuel-determinism tests for pre-sized constructors,
+//! `PIC_ADD_INLINE` initialization chains, `CopyDataProperties` (`{ ...src }`),
+//! `Object.assign`, and `ObjectRest` (`{ a, ...rest }`).
+
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_vm::{RunOutcome, Vm, VmConfig};
+use std::sync::{Arc, Mutex};
+
+fn compile_js(src: &str) -> Vec<u8> {
+    compile_source(src, &CompileOptions::default()).expect("compile JS failed")
+}
+
+fn run_vm(ibc: &[u8], gc_stress: bool, lockdown: bool) -> (String, u64) {
+    let cfg = VmConfig {
+        lockdown,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).expect("Vm::new failed");
+    if gc_stress {
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+    }
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.run_module(ibc.to_vec()).expect("run_module failed");
+    (buf.lock().unwrap().trim().to_owned(), vm.fuel_spent())
+}
+
+fn run_vm_stepped(ibc: &[u8], slice: u64, lockdown: bool) -> (String, u64) {
+    let cfg = VmConfig {
+        fuel_budget: slice,
+        lockdown,
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).expect("Vm::new failed");
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.load_module(ibc.to_vec()).expect("load_module failed");
+    let mut out = vm.run_loaded_module_stepped().expect("step failed");
+    while matches!(out, RunOutcome::OutOfFuel) {
+        out = vm.resume_with_fuel(slice).expect("resume failed");
+    }
+    (buf.lock().unwrap().trim().to_owned(), vm.fuel_spent())
+}
+
+fn assert_parity_gc_and_fuel(
+    src: &str,
+    expected: &str,
+    lockdown: bool,
+    strict_gc_fuel: bool,
+    check_stepped: bool,
+) {
+    let ibc = compile_js(src);
+    let (out_norm, fuel_norm) = run_vm(&ibc, false, lockdown);
+    assert_eq!(out_norm, expected, "normal interpreter output mismatch");
+
+    let (out_gc, fuel_gc) = run_vm(&ibc, true, lockdown);
+    assert_eq!(out_gc, expected, "gc_stress interpreter output mismatch");
+    if strict_gc_fuel {
+        assert_eq!(
+            fuel_gc, fuel_norm,
+            "gc_stress fuel diverged from normal run ({fuel_gc} vs {fuel_norm})"
+        );
+    }
+
+    if check_stepped {
+        let (out_step, fuel_step) = run_vm_stepped(&ibc, 53, lockdown);
+        assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
+        assert_eq!(
+            fuel_step, fuel_norm,
+            "stepped fuel diverged from normal run ({fuel_step} vs {fuel_norm})"
+        );
+    }
+}
+
+#[test]
+fn constructor_presizing_and_put_add_chains() {
+    let src = r#"
+function EmptyProto() {}
+function Ctor2(a, b) {
+    this.a = a;
+    this.b = b;
+}
+function Ctor4(a, b, c, d) {
+    this.a = a;
+    this.b = b;
+    this.c = c;
+    this.d = d;
+}
+function Ctor12(v) {
+    this.f0 = v; this.f1 = v + 0.5; this.f2 = "s" + v; this.f3 = null;
+    this.f4 = true; this.f5 = -0; this.f6 = NaN; this.f7 = v + 7;
+    this.f8 = v + 8; this.f9 = v + 9; this.f10 = v + 10; this.f11 = { inner: v };
+}
+function Ctor20(v) {
+    this.a0 = v; this.a1 = v + 1; this.a2 = v + 2; this.a3 = v + 3;
+    this.a4 = v + 4; this.a5 = v + 5; this.a6 = v + 6; this.a7 = v + 7;
+    this.a8 = v + 8; this.a9 = v + 9; this.a10 = v + 10; this.a11 = v + 11;
+    this.a12 = v + 12; this.a13 = v + 13; this.a14 = v + 14; this.a15 = v + 15;
+    this.a16 = v + 16; this.a17 = v + 17; this.a18 = v + 18; this.a19 = v + 19;
+}
+function Ctor36(v) {
+    this.p0 = v; this.p1 = 1; this.p2 = 2; this.p3 = 3; this.p4 = 4; this.p5 = 5;
+    this.p6 = 6; this.p7 = 7; this.p8 = 8; this.p9 = 9; this.p10 = 10; this.p11 = 11;
+    this.p12 = 12; this.p13 = 13; this.p14 = 14; this.p15 = 15; this.p16 = 16; this.p17 = 17;
+    this.p18 = 18; this.p19 = 19; this.p20 = 20; this.p21 = 21; this.p22 = 22; this.p23 = 23;
+    this.p24 = 24; this.p25 = 25; this.p26 = 26; this.p27 = 27; this.p28 = 28; this.p29 = 29;
+    this.p30 = 30; this.p31 = 31; this.p32 = 32; this.p33 = 33; this.p34 = 34; this.p35 = 35;
+}
+function Base(x) {
+    this.b0 = x;
+    this.b1 = x + 1;
+    this.b2 = x + 2;
+}
+function Derived(x, y) {
+    Base.call(this, x);
+    this.d0 = y;
+    this.d1 = y + 1;
+}
+function PolyCtor(flag, v) {
+    this.x = v;
+    if (flag) {
+        this.extra1 = v + 1;
+        this.extra2 = v + 2;
+        this.extra3 = v + 3;
+    }
+    this.z = v + 10;
+}
+function ThrowingCtor(shouldThrow) {
+    this.a = 1;
+    this.b = 2;
+    if (shouldThrow) throw new Error("boom");
+    this.c = 3;
+}
+function CustomReturnCtor(retObj) {
+    this.a = 1;
+    if (retObj) return { custom: 42 };
+    return 123;
+}
+function MaybeReturnOther(retObj) {
+    if (retObj) return { other: 7 };
+}
+class EsBase {
+    constructor(a) { this.a = a; this.b = a + 1; }
+}
+class EsSub extends EsBase {
+    constructor(a, c) { super(a); this.c = c; this.d = c + 1; }
+}
+function factory16(v) {
+    const o = {};
+    o.k0 = v; o.k1 = v + 1; o.k2 = v + 2; o.k3 = v + 3;
+    o.k4 = v + 4; o.k5 = v + 5; o.k6 = v + 6; o.k7 = v + 7;
+    o.k8 = v + 8; o.k9 = v + 9; o.k10 = v + 10; o.k11 = v + 11;
+    o.k12 = v + 12; o.k13 = v + 13; o.k14 = v + 14; o.k15 = v + 15;
+    return o;
+}
+
+// Empty constructor used as prototype carrier.
+const protoObj = new EmptyProto();
+for (let i = 0; i < 14; i++) protoObj["m" + i] = i;
+
+let sum = 0;
+let negZeroOk = true;
+let nanOk = true;
+for (let i = 0; i < 40; i++) {
+    const o2 = new Ctor2(i, i + 1);
+    const o4 = new Ctor4(i, i + 1, i + 2, i + 3);
+    const o12 = new Ctor12(i);
+    const o20 = new Ctor20(i);
+    const o36 = new Ctor36(i);
+    const d = new Derived(i, i * 2);
+    const p = new PolyCtor((i & 1) === 0, i);
+    const s = new EsSub(i, i + 5);
+    const f = factory16(i);
+    if (!Object.is(o12.f5, -0)) negZeroOk = false;
+    if (!Number.isNaN(o12.f6)) nanOk = false;
+    sum += o2.b + o4.d + o12.f11.inner + o20.a19 + o36.p35 + d.b2 + d.d1 + p.z + s.d + f.k15;
+}
+
+let caught = 0;
+try { new ThrowingCtor(true); } catch (e) { caught = e.message === "boom" ? 1 : 0; }
+const okThrow = new ThrowingCtor(false);
+const r1 = new CustomReturnCtor(true);
+const r2 = new CustomReturnCtor(false);
+// Exercises lazy `.prototype` materialization under GC stress + first-call external return.
+const m1 = new MaybeReturnOther(true);
+const m2 = new MaybeReturnOther(false);
+for (let i = 0; i < 10; i++) m2["x" + i] = i;
+
+print([
+    protoObj.m13,
+    sum,
+    negZeroOk,
+    nanOk,
+    caught,
+    okThrow.c,
+    r1.custom,
+    r2.a,
+    m1.other,
+    m2.x9,
+].join(","));
+"#;
+    assert_parity_gc_and_fuel(src, "13,11480,true,true,1,3,42,1,7,9", true, false, true);
+}
+
+#[test]
+fn spread_and_object_assign_wide_class_frozen_and_2way_cache() {
+    let src = r#"
+class WideNode {
+    constructor(v) {
+        this.k0 = v; this.k1 = v + 1; this.k2 = v + 2; this.k3 = v + 3;
+        this.k4 = v + 4; this.k5 = v + 5; this.k6 = v + 6; this.k7 = v + 7;
+        this.k8 = v + 8; this.k9 = v + 9; this.k10 = v + 10; this.k11 = v + 11;
+        this.k12 = v + 12; this.k13 = v + 13; this.k14 = v + 14; this.k15 = v + 15;
+        this.k16 = v + 16; this.k17 = v + 17; this.k18 = v + 18; this.k19 = v + 19;
+    }
+    tag() { return "wide"; }
+}
+
+function makeN(n, base) {
+    const o = {};
+    for (let i = 0; i < n; i++) o["p" + i] = base + i;
+    return o;
+}
+
+const s12 = makeN(12, 10);
+const s20 = new WideNode(5);
+const s32 = makeN(32, 100);
+const s40 = makeN(40, 200);
+const frozen = Object.freeze({ f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8, f8: 9, f9: 10 });
+
+// Two distinct shapes alternating to exercise 2-way assign_cache sets.
+const altA = { a0: 1, a1: 2, a2: 3, a3: 4, a4: 5, a5: 6, a6: 7, a7: 8, a8: 9, a9: 10 };
+const altB = { b0: 10, b1: 20, b2: 30, b3: 40, b4: 50, b5: 60, b6: 70, b7: 80, b8: 90, b9: 100 };
+
+let acc = 0;
+let frozenWritableOk = true;
+let protoOk = true;
+for (let i = 0; i < 30; i++) {
+    const c12 = { ...s12, extra: i };
+    const c20 = { ...s20, k0: i };
+    const c32 = { ...s32 };
+    const c40 = { ...s40, tail: 1 };
+    const cf = { ...frozen };
+    cf.f0 = 99;
+    const descF = Object.getOwnPropertyDescriptor(cf, "f0");
+    if (!descF.writable || !descF.configurable || cf.f0 !== 99) frozenWritableOk = false;
+    if (Object.getPrototypeOf(c20) !== Object.prototype) protoOk = false;
+
+    const aEmpty = Object.assign({}, s20);
+    const aMerge = Object.assign({ k0: -1, pre: 7 }, s20);
+    const aFrozen = Object.assign({}, frozen);
+    aFrozen.f9 = 77;
+    if (aFrozen.f9 !== 77) frozenWritableOk = false;
+    const a32 = Object.assign({}, s32);
+    const a40 = Object.assign({}, s40);
+    const mAlt = Object.assign({}, (i & 1) ? altA : altB);
+    acc += c12.p11 + c12.extra + c20.k19 + c32.p31 + c40.p39 + aEmpty.k19 + aMerge.pre + aMerge.k0 + a32.p31 + a40.p39 + (mAlt.a9 || mAlt.b9);
+}
+
+// Verify frozen target still throws on Object.assign even when source is cached.
+let frozenTargetThrew = 0;
+try {
+    Object.assign(Object.freeze({}), s12);
+} catch (e) {
+    frozenTargetThrew = e instanceof TypeError ? 1 : 0;
+}
+
+print([acc, frozenWritableOk, protoOk, frozenTargetThrew].join(","));
+"#;
+    assert_parity_gc_and_fuel(src, "26715,true,true,1", true, true, true);
+}
+
+#[test]
+fn spread_vs_assign_es2024_semantics_getters_setters_proto_proxy_symbols_indices() {
+    // Run with lockdown=false so we can also test Object.prototype mutation invalidation!
+    let src = r#"
+// 1. Getters on source (including side effects & GC allocation during getter).
+let getterLog = [];
+const srcWithGetter = {
+    a: 1,
+    get b() {
+        getterLog.push("b");
+        const trash = [];
+        for (let i = 0; i < 20; i++) trash.push({ i, s: "g" + i });
+        this.dynamic = 99; // added during copy: must not be visited per ES2024 OwnPropertyKeys snapshot
+        return 2;
+    },
+    c: 3,
+};
+const spGetter = { ...srcWithGetter };
+const asGetter = Object.assign({}, srcWithGetter);
+const getterOk =
+    spGetter.a === 1 && spGetter.b === 2 && spGetter.c === 3 && !("dynamic" in spGetter) &&
+    asGetter.a === 1 && asGetter.b === 2 && asGetter.c === 3 && asGetter.dynamic === 99 &&
+    getterLog.join(",") === "b,b";
+
+// 2. Non-enumerable properties on source must NOT be copied.
+const srcNonEnum = { a: 1, b: 2 };
+Object.defineProperty(srcNonEnum, "hidden", { value: 42, enumerable: false, configurable: true, writable: true });
+const spNonEnum = { ...srcNonEnum };
+const asNonEnum = Object.assign({}, srcNonEnum);
+const nonEnumOk =
+    !("hidden" in spNonEnum) && !("hidden" in asNonEnum) &&
+    Object.keys(spNonEnum).join(",") === "a,b" &&
+    Object.keys(asNonEnum).join(",") === "a,b";
+
+// 3. Target setter: Object.assign invokes it; spread CreateDataProperty overwrites configurable accessor.
+let setCalls = [];
+const targetWithSetter = {
+    set x(v) { setCalls.push(v); },
+    y: 0,
+};
+Object.assign(targetWithSetter, { x: 10, y: 20 });
+const spOverAccessor = {
+    set x(v) { setCalls.push("SPREAD_SHOULD_NOT_CALL:" + v); },
+    ...{ x: 55, y: 66 },
+};
+const setterOk =
+    setCalls.join(",") === "10" &&
+    targetWithSetter.y === 20 &&
+    spOverAccessor.x === 55 &&
+    Object.getOwnPropertyDescriptor(spOverAccessor, "x").value === 55;
+
+// 4. Non-writable configurable own property on target: Object.assign throws, spread overwrites without cache poisoning.
+const srcSimple = { p0: 1, p1: 2, p2: 3, p3: 4, p4: 5, p5: 6, p6: 7, p7: 8, p8: 9, p9: 10 };
+// Warm cache first
+for (let i = 0; i < 6; i++) {
+    const _a = { ...srcSimple };
+    const _b = Object.assign({}, srcSimple);
+}
+const nwTarget = {};
+Object.defineProperty(nwTarget, "p3", { value: 100, writable: false, enumerable: true, configurable: true });
+let nwAssignThrew = false;
+try {
+    Object.assign(nwTarget, srcSimple);
+} catch (e) {
+    nwAssignThrew = e instanceof TypeError;
+}
+
+// 5. ["__proto__"] own data property: spread creates own data prop (never mutates proto or poisons assign_cache),
+//    Object.assign invokes Object.prototype.__proto__ setter.
+const customProto = { inherited: 777 };
+const srcProto = {};
+Object.defineProperty(srcProto, "__proto__", {
+    value: customProto,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+});
+srcProto.k = 1;
+let protoSpreadOk = true;
+let protoAssignOk = true;
+for (let i = 0; i < 8; i++) {
+    const spP = { ...srcProto };
+    if (Object.getPrototypeOf(spP) !== Object.prototype) protoSpreadOk = false;
+    if (Object.getOwnPropertyDescriptor(spP, "__proto__").value !== customProto) protoSpreadOk = false;
+    if (spP.k !== 1) protoSpreadOk = false;
+
+    const asP = Object.assign({}, srcProto);
+    if (Object.getPrototypeOf(asP) !== customProto) protoAssignOk = false;
+    if (asP.inherited !== 777 || asP.k !== 1) protoAssignOk = false;
+    if (Object.prototype.hasOwnProperty.call(asP, "__proto__")) protoAssignOk = false;
+}
+
+// 6. Symbols (enumerable, non-enumerable, getter, symbol-only, mixed with strings).
+const symA = Symbol("a");
+const symB = Symbol("b");
+const symHidden = Symbol("hidden");
+const symGet = Symbol("get");
+const symSrc = { x: 1, y: 2, [symA]: 10, [symB]: 20 };
+Object.defineProperty(symSrc, symHidden, { value: 99, enumerable: false, configurable: true });
+Object.defineProperty(symSrc, symGet, { get() { return 30; }, enumerable: true, configurable: true });
+const spSym = { ...symSrc };
+const asSym = Object.assign({}, symSrc);
+const symOnly = { [symA]: 7, [symB]: 8 };
+const spSymOnly = { ...symOnly };
+const asSymOnly = Object.assign({}, symOnly);
+const symOk =
+    spSym.x === 1 && spSym[symA] === 10 && spSym[symB] === 20 && spSym[symGet] === 30 && !(symHidden in spSym) &&
+    asSym.x === 1 && asSym[symA] === 10 && asSym[symB] === 20 && asSym[symGet] === 30 && !(symHidden in asSym) &&
+    spSymOnly[symA] === 7 && spSymOnly[symB] === 8 &&
+    asSymOnly[symA] === 7 && asSymOnly[symB] === 8 &&
+    Object.getOwnPropertySymbols(spSym).length === 3;
+
+// 8. Array-index key ordering: integer indices ascending before string keys in insertion order.
+const idxSrc = { b: 1, "2": 2, "0": 3, a: 4, "10": 5, "1": 6 };
+let idxOrderOk = true;
+for (let i = 0; i < 6; i++) {
+    const spIdx = { ...idxSrc };
+    const asIdx = Object.assign({}, idxSrc);
+    if (Object.keys(spIdx).join(",") !== "0,1,2,10,b,a") idxOrderOk = false;
+    if (Object.keys(asIdx).join(",") !== "0,1,2,10,b,a") idxOrderOk = false;
+    if (spIdx["0"] !== 3 || spIdx["10"] !== 5 || asIdx["2"] !== 2) idxOrderOk = false;
+}
+
+// 9. Object.prototype setter installed AFTER warming assign_cache.
+const warmSrc = { w0: 1, w1: 2, w2: 3, w3: 4, w4: 5, w5: 6, w6: 7, w7: 8, w8: 9, w9: 10 };
+for (let i = 0; i < 6; i++) {
+    const _a = Object.assign({}, warmSrc);
+    const _b = { ...warmSrc };
+}
+let protoSetHits = 0;
+Object.defineProperty(Object.prototype, "w5", {
+    set(v) { protoSetHits += v; },
+    configurable: true,
+});
+const afterAssign = Object.assign({}, warmSrc);
+const afterSpread = { ...warmSrc };
+delete Object.prototype.w5;
+const protoInvalidationOk =
+    protoSetHits === 6 &&
+    !Object.prototype.hasOwnProperty.call(afterAssign, "w5") &&
+    afterSpread.w5 === 6 &&
+    Object.prototype.hasOwnProperty.call(afterSpread, "w5");
+
+print([
+    getterOk,
+    nonEnumOk,
+    setterOk,
+    nwAssignThrew,
+    protoSpreadOk,
+    protoAssignOk,
+    symOk,
+    idxOrderOk,
+    protoInvalidationOk,
+].join(","));
+"#;
+    assert_parity_gc_and_fuel(
+        src,
+        "true,true,true,true,true,true,true,true,true",
+        false,
+        true,
+        true,
+    );
+
+    // Proxy source & Proxy target (re-entrant JS traps tested under normal + gc_stress).
+    let proxy_src = r#"
+const proxyEvents = [];
+const proxySrc = new Proxy({ a: 1, b: 2, c: 3 }, {
+    ownKeys(t) { proxyEvents.push("ownKeys"); return Reflect.ownKeys(t); },
+    getOwnPropertyDescriptor(t, k) {
+        proxyEvents.push("gopd:" + String(k));
+        return Reflect.getOwnPropertyDescriptor(t, k);
+    },
+    get(t, k, r) {
+        proxyEvents.push("get:" + String(k));
+        return Reflect.get(t, k, r);
+    },
+});
+const spProxy = { ...proxySrc };
+const proxyTargetLog = [];
+const proxyDst = new Proxy({}, {
+    set(t, k, v, r) {
+        proxyTargetLog.push(String(k) + "=" + v);
+        return Reflect.set(t, k, v, r);
+    },
+});
+Object.assign(proxyDst, { m: 1, n: 2 });
+print([
+    spProxy.a === 1 && spProxy.b === 2 && spProxy.c === 3,
+    proxyEvents.join(",") === "ownKeys,gopd:a,get:a,gopd:b,get:b,gopd:c,get:c",
+    proxyTargetLog.join(",") === "m=1,n=2",
+].join(","));
+"#;
+    assert_parity_gc_and_fuel(proxy_src, "true,true,true", true, true, false);
+}
+
+#[test]
+fn object_rest_wide_overflow_and_edge_cases() {
+    let src = r#"
+function rest16(obj) {
+    const { k0, k1, ...rest } = obj;
+    return [k0, k1, rest];
+}
+function rest20(obj) {
+    const { a0, a1, a2, ...rest } = obj;
+    return [a0, a1, a2, rest];
+}
+
+// Object with 16 properties (hits inline + overflow on source, 14 remaining in rest <= 16 fast path).
+const o16 = {};
+for (let i = 0; i < 16; i++) o16["k" + i] = i * 3;
+
+// Object with 20 properties (17 remaining in rest > 16 slow fallback).
+const o20 = {};
+for (let i = 0; i < 20; i++) o20["a" + i] = i * 2;
+
+let sum = 0;
+let keysOk = true;
+for (let i = 0; i < 25; i++) {
+    const [k0, k1, r16] = rest16(o16);
+    const [a0, a1, a2, r20] = rest20(o20);
+    if ("k0" in r16 || "k1" in r16 || Object.keys(r16).length !== 14) keysOk = false;
+    if ("a0" in r20 || "a2" in r20 || Object.keys(r20).length !== 17) keysOk = false;
+    sum += k0 + k1 + r16.k15 + a0 + a1 + a2 + r20.a19;
+}
+
+// Rest with getter, non-enumerable, symbol, array indices.
+const sym = Symbol("restSym");
+const mixed = { b: 1, "2": 2, "0": 3, a: 4, [sym]: 5 };
+Object.defineProperty(mixed, "hidden", { value: 99, enumerable: false, configurable: true });
+Object.defineProperty(mixed, "g", { get() { return 77; }, enumerable: true, configurable: true });
+const { a, ...rMixed } = mixed;
+const mixedOk =
+    a === 4 &&
+    !("a" in rMixed) &&
+    !("hidden" in rMixed) &&
+    rMixed.g === 77 &&
+    rMixed[sym] === 5 &&
+    Object.keys(rMixed).join(",") === "0,2,b,g";
+
+print([sum, keysOk, mixedOk].join(","));
+"#;
+    assert_parity_gc_and_fuel(src, "2300,true,true", true, true, true);
+}

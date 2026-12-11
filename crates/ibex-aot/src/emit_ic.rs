@@ -175,7 +175,7 @@ pub(crate) fn emit_cold_ic_helpers(
         let _ = writeln!(out, "    if (__builtin_expect(ish == 0u || cpr == 0u || cmod != vm->cur_module_id || cfid >= vm->num_funcs || !{prefix}_IS_CTOR_LEAF(cfid), 0)) return 0;");
         let _ = writeln!(out, "    const FuncExecMeta *cfm = &vm->funcs[cfid];");
         let _ = writeln!(out, "    if (__builtin_expect(cfm->code == NULL || (cfm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) != 0u, 0)) return 0;");
-        let _ = writeln!(out, "    if (__builtin_expect(!inline_alloc_ctor_inst(vm, cage, ish, cpr, out_inst), 0)) return 0;");
+        let _ = writeln!(out, "    if (__builtin_expect(!inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, out_inst), 0)) return 0;");
         let _ = writeln!(out, "    *out_cfid = cfid; return 1;");
         let _ = writeln!(out, "}}\n");
         let _ = writeln!(

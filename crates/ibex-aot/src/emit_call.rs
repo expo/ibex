@@ -817,7 +817,7 @@ pub(super) fn emit_construct(
         let _ = writeln!(out, "              if (__builtin_expect(_ish != 0u && _cpr != 0u && _cmod == vm->cur_module_id && {kid}u < vm->num_funcs, 1)) {{");
         let _ = writeln!(out, "                  FuncExecMeta *_cfm = &vm->funcs[{kid}u]; CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
         let _ = writeln!(out, "                  uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs; uint64_t _inst_v = ETAG_UNDEFINED;");
-        let _ = writeln!(out, "                  if (__builtin_expect(_cfm->aot_fn == {prefix}_fn_{kid} && _cfm->code != NULL && (_cfm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) == 0u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && _nxt < vm->frames_end && (size_t)(vm->reg_stack_end - _nr) >= (size_t)_fregs && inline_alloc_ctor_inst(vm, cage, _ish, _cpr, &_inst_v), 1)) {{");
+        let _ = writeln!(out, "                  if (__builtin_expect(_cfm->aot_fn == {prefix}_fn_{kid} && _cfm->code != NULL && (_cfm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) == 0u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && _nxt < vm->frames_end && (size_t)(vm->reg_stack_end - _nr) >= (size_t)_fregs && inline_alloc_ctor_inst(vm, cage, _ish, _cpr, _cfm->ctor_inline_cap, &_inst_v), 1)) {{");
         let _ = write!(out, "                      ");
         ctx.spill(out, live_after, pc);
         out.push('\n');

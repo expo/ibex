@@ -1075,7 +1075,7 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
   | callThis0 | callThis1 | callThis2
   | callProp0 | callProp0_8 | callProp1 | callProp1_8 | callProp2 | callProp2_8 | newRestArray
   | throwError | throwError8 | iterOpen | iterNext | iterNext8 | iterClose
-  | requireObject | defineOwn
+  | requireObject | defineOwn | incDec
   | instanceOf | inOp =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 

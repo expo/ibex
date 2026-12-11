@@ -209,6 +209,7 @@ fn validate_ptr_kind(
 enum SvCellPolicy {
     ForbidCell,
     UpvalOnly,
+    RequireUpvalCell,
 }
 
 fn validate_small_value_with(
@@ -220,6 +221,11 @@ fn validate_small_value_with(
 ) -> Result<(), VmError> {
     if sv_is_host_cap(sv) {
         return Err(verr("IBS0 snapshot contains forbidden HostCap SmallValue"));
+    }
+    if policy == SvCellPolicy::RequireUpvalCell && sv.tag() != STAG_CELL {
+        return Err(verr(
+            "IBS0 Closure cell-demanded upvalue is not STAG_CELL",
+        ));
     }
     let ptr = HeapPtr32::new(sv.0 & !7);
     match sv.tag() {
@@ -257,7 +263,7 @@ fn validate_small_value_with(
             SvCellPolicy::ForbidCell => {
                 Err(verr("IBS0 snapshot contains STAG_CELL in non-cell slot"))
             }
-            SvCellPolicy::UpvalOnly => validate_ptr_kind(
+            SvCellPolicy::UpvalOnly | SvCellPolicy::RequireUpvalCell => validate_ptr_kind(
                 cells,
                 ptr,
                 false,
@@ -417,13 +423,17 @@ fn validate_snapshot_image(
         return Err(verr("IBS0 snapshot active_module out of bounds"));
     }
     let mut mod_views = Vec::with_capacity(saved_modules.len());
+    let mut mod_verify_caches = Vec::with_capacity(saved_modules.len());
     for (mod_bytes, mod_strings) in saved_modules {
         let view = verify_module_header(mod_bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         if mod_strings.len() != view.header.num_strings as usize {
             return Err(verr("IBS0 snapshot mod_strings length mismatch"));
         }
+        mod_verify_caches.push(VerifyCache::new(view.header.num_functions as usize));
         mod_views.push(view);
     }
+    let mut verified_closure_demands: crate::shape::FxHashMap<(usize, u32), UpvalDemands> =
+        crate::shape::FxHashMap::default();
 
     // Pass A: walk every cell in tpl[8..] and old_bytes[0..] on bounded slices before heap install.
     let mut cells = SnapshotCells::try_new(tpl.len(), saved_old_start, old_bytes.len())?;
@@ -470,7 +480,8 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 BoxedDouble".into()));
                     }
                     let bits = rd_i64_le(buf, off + 8) as u64;
-                    if bits >= FIRST_TAG_BITS {
+                    let d = f64::from_bits(bits);
+                    if bits >= FIRST_TAG_BITS || (d.is_nan() && bits != ibex_value::CANONICAL_NAN_BITS) {
                         return Err(VmError::Verify(
                             "IBS0 BoxedDouble carries non-canonical NaN tag bits".into(),
                         ));
@@ -1125,13 +1136,34 @@ fn validate_snapshot_image(
                 if cell.aux < meta.num_upvalues {
                     return Err(verr("IBS0 Closure has fewer upvalues than fn metadata"));
                 }
+                let demands = if meta.num_upvalues == 0 {
+                    UpvalDemands::EMPTY
+                } else if let Some(&d) = verified_closure_demands.get(&(mod_id, cell.extra)) {
+                    d
+                } else {
+                    let d = verify_function_demands_cached(
+                        view,
+                        cell.extra,
+                        &mut mod_verify_caches[mod_id],
+                    )
+                    .map_err(|e| VmError::Verify(e.to_string()))?;
+                    verified_closure_demands.insert((mod_id, cell.extra), d);
+                    d
+                };
                 for i in 0..(cell.aux as usize) {
+                    let policy = if i < 256 && demands.cell.contains(i as u8) {
+                        SvCellPolicy::RequireUpvalCell
+                    } else if i < 256 && demands.value.contains(i as u8) {
+                        SvCellPolicy::ForbidCell
+                    } else {
+                        SvCellPolicy::UpvalOnly
+                    };
                     validate_small_value_with(
                         &cells,
                         symbols,
                         host_slots,
                         SmallValue(rd_u32_le(buf, off + 24 + i * 4)),
-                        SvCellPolicy::UpvalOnly,
+                        policy,
                     )?;
                 }
             }

@@ -173,6 +173,7 @@ pub enum Opcode {
     CallThis1 = 0xA0,
     CallThis2 = 0xA1,
     DefineOwn = 0xA2,
+    IncDec = 0xA3,
 }
 
 impl Opcode {

@@ -22,12 +22,6 @@ void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {
     check_write_barrier(vm, cage, off, sv);
 }
 
-void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {
-    uint32_t off = (uint32_t)cell;
-    memcpy(cage + off + OFF_UPVAL_VALUE, &sv, 4);
-    check_write_barrier(vm, cage, off, sv);
-}
-
 void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {
     uint32_t off = (uint32_t)cl;
     memcpy(cage + off + OFF_CL_UPVALS + (size_t)idx * 4u, &sv, 4);
@@ -929,7 +923,7 @@ int32_t ibex_aot_compact_construct(
                 uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
                 uint64_t inst_v = ETAG_UNDEFINED;
                 if (__builtin_expect(nxt < vm->frames_end && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs
-                    && inline_alloc_ctor_inst(vm, cage, ish, cpr, &inst_v), 1)) {
+                    && inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, &inst_v), 1)) {
                     for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
                     aot_fill_undef_fast(nr, argc, nregs);
                     nxt->saved_ip = fm->code + post_pc;

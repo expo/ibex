@@ -300,7 +300,7 @@ impl Vm {
                         num_upvalues: meta.num_upvalues,
                         num_ics: meta.num_ics,
                         flags: meta.flags,
-                        pad0: 0,
+                        ctor_inline_cap: 0,
                         pad1: 0,
                     });
                     ics_storage.push(ics);

@@ -439,7 +439,8 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::IterNext
         | Opcode::IterNext8
         | Opcode::IterClose
-        | Opcode::DefineOwn => (true, true, false),
+        | Opcode::DefineOwn
+        | Opcode::IncDec => (true, true, false),
 
         Opcode::IncAndJLessN
         | Opcode::IncAndJLessN8
@@ -587,6 +588,10 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             u.insert(obj);
             u.insert(key);
             u.insert(val);
+        }
+        DecodedOp::IncDec { dst, old, .. } => {
+            u.insert(old);
+            d.insert(dst);
         }
         DecodedOp::Mov { dst, src }
         | DecodedOp::Neg { dst, src }

@@ -157,6 +157,7 @@ pub enum DecodedOp {
     CallThis1 { dst: u8, callee: u8, this_r: u8, a0: u8 },
     CallThis2 { dst: u8, callee: u8, this_r: u8, a0: u8, a1: u8 },
     DefineOwn { obj: u8, key: u8, val: u8, flags: u8 },
+    IncDec { dst: u8, old: u8, delta: i8 },
 }
 
 impl DecodedOp {
@@ -274,7 +275,8 @@ impl DecodedOp {
             | Self::CallThis0 { .. }
             | Self::CallThis1 { .. }
             | Self::CallThis2 { .. }
-            | Self::DefineOwn { .. } => None,
+            | Self::DefineOwn { .. }
+            | Self::IncDec { .. } => None,
         }
     }
 }
@@ -460,6 +462,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::CallThis1 => DecodedOp::CallThis1 { dst: ins[1], callee: ins[2], this_r: ins[3], a0: ins[4] },
         Opcode::CallThis2 => DecodedOp::CallThis2 { dst: ins[1], callee: ins[2], this_r: ins[3], a0: ins[4], a1: ins[5] },
         Opcode::DefineOwn => DecodedOp::DefineOwn { obj: ins[1], key: ins[2], val: ins[3], flags: ins[4] },
+        Opcode::IncDec => DecodedOp::IncDec { dst: ins[1], old: ins[2], delta: ins[3] as i8 },
     };
 
     Ok(DecodedInst {

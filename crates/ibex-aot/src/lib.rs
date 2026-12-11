@@ -53,8 +53,8 @@ pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h"
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v5)
-pub const IBEX_AOT_ABI_VERSION: u32 = 5;
+/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v6)
+pub const IBEX_AOT_ABI_VERSION: u32 = 6;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -440,7 +440,6 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
     let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
-    let _ = writeln!(out, "#define {prefix}_ool_store_cell ibex_aot_ool_store_cell");
     let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval");
     let _ = writeln!(out, "static inline void {prefix}_ool_wb_fast(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ if (__builtin_expect((off - vm->nursery_start) >= vm->nursery_size, 0)) ibex_aot_ool_wb(vm, cage, off, sv); }}");
     let _ = writeln!(out, "static inline int {prefix}_ool_try_pack_sv_fast(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {{ if (__builtin_expect(pack_sv_noalloc(v, out_sv), 1)) return 1; return ibex_aot_ool_try_pack_sv(vm, cage, v, out_sv); }}\n");

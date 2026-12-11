@@ -991,7 +991,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                         let mut deferred_shape = false;
                         let mut cache_ok = (1..=3).contains(&n_excl) && dst_inline_cap <= 16;
                         let mut copy_cnt = 0usize;
-                        let mut src_slots = [0u8; 8];
+                        let mut src_slots = [0u8; crate::abi::REST_CACHE_MAX_COPY];
                         for i in (0..klen).rev() {
                             let (atom, desc) = stack_keys[i];
                             if (desc.attrs & PROP_ENUMERABLE) == 0
@@ -1000,12 +1000,15 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                             {
                                 continue;
                             }
-                            if desc.slot < src_inline_cap as u32
-                                && let Some((next_sh, dst_slot)) =
-                                    vm.shapes.transition_add(dst_shape, atom, PROP_DEFAULT)
+                            if let Some((next_sh, dst_slot)) =
+                                vm.shapes.transition_add(dst_shape, atom, PROP_DEFAULT)
                                 && dst_slot < dst_inline_cap as u32
                             {
-                                if cache_ok && copy_cnt < 8 && desc.slot < 256 && dst_slot == copy_cnt as u32 {
+                                if cache_ok
+                                    && copy_cnt < crate::abi::REST_CACHE_MAX_COPY
+                                    && desc.slot < 256
+                                    && dst_slot == copy_cnt as u32
+                                {
                                     src_slots[copy_cnt] = desc.slot as u8;
                                     copy_cnt += 1;
                                 } else {
@@ -1017,8 +1020,12 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                     vm.root_at(saved).as_ptr().unwrap()
                                 };
                                 let sv = unsafe {
-                                    object_inline_slots_mut(vm.heap.cage_base(), src_ptr)
-                                        [desc.slot as usize]
+                                    crate::object_fast::read_own_slot_sv(
+                                        vm.heap.cage_base(),
+                                        src_ptr,
+                                        src_inline_cap as u32,
+                                        desc.slot,
+                                    )
                                 };
                                 unsafe {
                                     object_inline_slots_mut(vm.heap.cage_base(), dst_now)

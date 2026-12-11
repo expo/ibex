@@ -192,7 +192,9 @@ fn print_help() {
     );
 }
 
-fn parse_args(args: &[String], bool_flags: &[&str]) -> Result<(BTreeMap<String, Vec<String>>, Vec<String>), String> {
+type ParsedArgs = (BTreeMap<String, Vec<String>>, Vec<String>);
+
+fn parse_args(args: &[String], bool_flags: &[&str]) -> Result<ParsedArgs, String> {
     let mut flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut pos = Vec::new();
     let mut i = 0;

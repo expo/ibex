@@ -253,7 +253,7 @@ pub(crate) fn record_object_rest_cache(
     out_shape: u32,
     out_icap: u16,
     copy_cnt: usize,
-    src_slots: [u8; 8],
+    src_slots: [u8; crate::abi::REST_CACHE_MAX_COPY],
 ) {
     let mut excl = [0u32; 3];
     for (ei, slot) in excl.iter_mut().enumerate().take(n_excl) {
