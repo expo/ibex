@@ -160,14 +160,19 @@ component App:
               fetchpriority="high",
               object-fit="contain"
             )
-          column(align-items="center", margin-top=14, margin-bottom=20):
-            h1(
+          h1(
+            display="flex",
+            flex-direction="column",
+            align-items="center",
+            margin-top=14,
+            margin-bottom=20
+          ):
+            text(
               "Ibex",
               font-size=32,
               line-height=1.14,
               letter-spacing=-1.0,
-              font-weight=750,
-              margin=0
+              font-weight=750
             )
             text(
               "The fastest JIT-less TypeScript VM\nMade for pairing with Rust",
@@ -177,25 +182,30 @@ component App:
               font-weight=500,
               white-space="pre-line"
             )
-          link(
-            href="https://github.com/expo/ibex#readme",
-            background-color=(dark ? "#ededf0" : "#000000"),
-            color=(dark ? "#151618" : "#ffffff"),
-            border-radius=30,
-            padding-top=9,
-            padding-bottom=9,
-            padding-left=17,
-            padding-right=17,
-            font-size=14,
-            font-weight=500,
-            text-decoration="none"
-          ):
-            text("Get started")
+          row(align-items="center", justify-content="center", gap=12, flex-wrap="wrap"):
+            link(
+              href="https://github.com/expo/ibex#readme",
+              background-color=(dark ? "#ededf0" : "#000000"),
+              color=(dark ? "#151618" : "#ffffff"),
+              border-radius=30,
+              padding-top=9,
+              padding-bottom=9,
+              padding-left=17,
+              padding-right=17,
+              font-size=14,
+              font-weight=500,
+              text-decoration="none"
+            ):
+              text("Get started")
+          row(align-items="center", justify-content="center", gap=4, margin-top=14, font-size=12, color=(dark ? "#a1a3ad" : "#606570")):
+            text("An open source project from")
+            link(href="https://expo.dev", color="inherit", text-decoration="underline"):
+              text("Expo")
 
         // Narrative essay + inline live benchmarks
         section(aria-label="Overview"):
           column(gap=18, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.6):
-            text("Ibex is a new JIT-less TypeScript VM where Rust and TypeScript share data directly. It is very fast, very petite (~3 MiB added to a Rust project), and made to pair with Rust in high-performance software.")
+            text("Ibex is a new JIT-less TypeScript VM from Expo where Rust and TypeScript share data directly. It is very fast, very petite (~2.7–2.8 MiB stripped VM binary, ~1.2–1.8 MiB on minimal arm64 release builds), and made to pair with Rust in high-performance software.")
 
           // Benchmark Card 1: Standard v8-v7 suite (live interactive chart, placed right after the intro)
           column(
@@ -212,7 +222,7 @@ component App:
             background-color=(dark ? "#1b1c20" : "#ffffff"),
             box-sizing="border-box"
           ):
-            h3("V8 Benchmark Suite v7", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
+            h2("V8 Benchmark Suite v7", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
             text(
               "Standard v8-v7 (bench-v8) composite score across 7 JIT-less JavaScript VMs on Apple M5 Ultra. Higher is faster.",
               color=(dark ? "#a1a3ad" : "#606570")
@@ -350,7 +360,7 @@ component App:
             background-color=(dark ? "#1b1c20" : "#ffffff"),
             box-sizing="border-box"
           ):
-            h3("Rust ↔ JavaScript boundary", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
+            h2("Rust ↔ JavaScript boundary", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
             text(
               "Structured object transfer between Rust and embedded script runtimes via ibex-seam. Lower is faster.",
               color=(dark ? "#a1a3ad" : "#606570")
@@ -497,7 +507,37 @@ component App:
               text("Ibex doesn't ship Chrome DevTools. Instead, it gives agents structured JSON output, exact TypeScript stack traces, deterministic replay (pinned clock and RNG), and microsecond heap checkpoints and rollback. It also enforces deterministic fuel budgets instead of flaky wall-clock timeouts, alongside hard memory caps that guest code cannot catch.")
             column(gap=10):
               h2("Where it runs", font-size=15, font-weight=650, color=(dark ? "#ededf0" : "#1d2024"), margin=0)
-              text("Ibex is the TypeScript/JS VM that powers the Exact framework across iOS, Android, and macOS, and it works just as well for standalone TypeScript CLIs, coding harnesses, and embedded Rust hosts. This is for all the computers currently on fire compiling gigantic agentic Rust rewrites 24/7.")
+              text("Ibex is the TypeScript/JS VM that powers [Exact](https://exact.expo.dev/) — Expo's agent-native, Rust-based app framework across iOS, Android, macOS, and the web — and it works just as well for standalone TypeScript CLIs, coding harnesses, and embedded Rust hosts. This is for all the computers currently on fire compiling gigantic agentic Rust rewrites 24/7.", markup="markdown")
+
+        // Quick start
+        section(aria-labelledby="quickstart", margin-top=72):
+          row(align-items="center", gap=6, margin-bottom=28):
+            h2("Quick start", id="quickstart", font-size=14, font-weight=600, margin=0)
+            view(flex=1, height=1, background-color=(dark ? "#33343a" : "#e0e1e6"), margin-left=4)
+
+          column(gap=16, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.55):
+            text("Build the TypeScript compiler (`ibex3c`) and bytecode runtime (`ibex3`) from source, compile a `.ts` file to `.ibc`, and run it with explicit memory and fuel limits:", markup="markdown")
+            column(
+              padding-top=14,
+              padding-bottom=14,
+              padding-left=16,
+              padding-right=16,
+              border-width=1,
+              border-style="solid",
+              border-color=(dark ? "#33343a" : "#e0e1e6"),
+              border-radius=8,
+              background-color=(dark ? "#1b1c20" : "#f7f7f9"),
+              overflow-x="auto"
+            ):
+              text(
+                "git clone https://github.com/expo/ibex.git && cd ibex\ncargo build --release -p ibex-compiler-cli -p ibex-cli\n\n./target/release/ibex3c app.ts -o app.ibc\n./target/release/ibex3 --max-heap-mb 32 --fuel 100000 app.ibc",
+                font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                font-size=12,
+                line-height=1.6,
+                color=(dark ? "#ededf0" : "#1d2024"),
+                white-space="pre"
+              )
+            text("To embed Ibex directly in a Rust host, link `ibex-vm` and `ibex-value` (and optionally `ibex-seam` for zero-copy Rust ↔ TS data sharing) from `https://github.com/expo/ibex` — unused crates link 0 bytes.", markup="markdown")
 
         // Highlights
         section(aria-labelledby="highlights", margin-top=80):
@@ -520,7 +560,7 @@ component App:
               text("Stream pre-shaped records, strings, and read-only binary buffers directly between Rust and TypeScript via ibex-seam with zero JSON serialization — pushing 10,000 objects up to 28× faster than V8.", color=(dark ? "#a1a3ad" : "#606570"))
             article:
               h3("Direct TypeScript to bytecode — zero JIT, tiny footprint", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
-              text("Compile .ts, .tsx, and .js in a single pass via Oxc with no bundler or tsc step. Ships as a ~2 MiB stripped runtime using ~4 MiB RAM, runs on iOS without JIT, and links 0 bytes for unused crates.", color=(dark ? "#a1a3ad" : "#606570"))
+              text("Compile .ts, .tsx, and .js in a single pass via Oxc with no bundler or tsc step. Ships as a ~2.7–2.8 MiB stripped PGO runtime (~1.2–1.8 MiB minimal arm64 release) using ~4 MiB cold RAM, runs on iOS without JIT, and links 0 bytes for unused crates.", color=(dark ? "#a1a3ad" : "#606570"))
             article:
               h3("Selective native AOT, on demand", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
               text("Compile whole modules or auto-selected hot functions ahead of time to native C11 machine code. Matches JIT-class speed on app workloads and DataView scans with exact interpreter fuel parity and zero JIT.", color=(dark ? "#a1a3ad" : "#606570"))
@@ -534,6 +574,35 @@ component App:
               h3("Machine-checked security core & 99.98% ES2024", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
               text("Backed by an offline-reproducible proof ledger across Verus (285 obligations), Lean 4 (42 theorems), CBMC (11 C ABI harnesses), and Z3, alongside 99.98% strict ES2024 conformance on tc39/test262.", color=(dark ? "#a1a3ad" : "#606570"))
 
+        // FAQ
+        section(aria-labelledby="faq", margin-top=80):
+          row(align-items="center", gap=6, margin-bottom=36):
+            h2("FAQ", id="faq", font-size=14, font-weight=600, margin=0)
+            view(flex=1, height=1, background-color=(dark ? "#33343a" : "#e0e1e6"), margin-left=4)
+
+          column(gap=32):
+            article:
+              h3("What is Ibex?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Ibex is an embeddable, JIT-less TypeScript and JavaScript VM written in Rust with a small C dispatch kernel. It compiles TypeScript directly to compact .ibc bytecode or native AOT code and shares structured data directly with Rust without JSON serialization.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Who makes Ibex?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Ibex is an open source project built by [Expo](https://expo.dev) to power [Exact](https://exact.expo.dev/) across iOS, Android, macOS, and the web, as well as standalone Rust and TypeScript tooling.", markup="markdown", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("How does Ibex compare to Hermes, QuickJS, and Bun?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("On Apple M5 Ultra running the standard v8-v7 suite, Ibex AOT scores 6,882 and the Ibex interpreter scores 6,552 — ahead of Hermes (5,191), V8 JIT-less (4,587), JSC JIT-less (3,255), and QuickJS (2,963). Bun uses a full multi-tier JIT (93,038 on v8-v7) with a ~96 MiB binary, whereas Ibex stays ~2.7–2.8 MiB stripped without a JIT and transfers 10,000 Rust ↔ TS objects in 197 µs push / 58.3 µs pull (up to 28× faster than V8).", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Does Ibex work on iOS without a JIT?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Yes. Ibex has no JIT by design, so .ibc bytecode runs on iOS with full App Store compliance and supports dynamic over-the-air updates. Build-time native AOT (--aot and .ibx.ts) can also be linked ahead of time into iOS binaries.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("How do I embed Ibex in a Rust project?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Add the ibex-vm and ibex-value crates from github.com/expo/ibex to your Cargo.toml, compile your TypeScript to .ibc at build time with ibex3c, and load the bytecode into a Vm with explicit heap and fuel limits. Add ibex-seam when you want zero-copy RowWriter, ArrayView, or serde bridging across the Rust ↔ TS boundary.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Is Ibex ready for production at v0.1.1?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Ibex is pre-1.0 (currently standalone-v0.1.1), passes 99.98% of strict ES2024 on tc39/test262, and backs its core security invariants with Verus, Lean 4, CBMC, and Z3 proofs. Bytecode and Rust APIs may still change before 1.0, and untrusted guest code should always be paired with an outer OS/process sandbox.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("What license is Ibex under?", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Ibex is open source under the MIT license, with full source code and benchmark harnesses published at github.com/expo/ibex.", color=(dark ? "#a1a3ad" : "#606570"))
+
         // Footer links
         footer(
           display="flex",
@@ -545,11 +614,18 @@ component App:
           padding-top=64,
           padding-bottom=82
         ):
+          text("Open source by")
+          link(href="https://expo.dev", color="inherit", text-decoration="underline"):
+            text("Expo")
+          text("·")
           link(href="https://github.com/expo/ibex/blob/main/LICENSE", color="inherit", text-decoration="none"):
             text("MIT license")
           text("·")
           link(href="https://github.com/expo/ibex/blob/main/llp/0000-ibex3.explainer.md", color="inherit", text-decoration="underline"):
             text("Explainer for Agents")
+          text("·")
+          link(href="https://ibex.expo.dev/llms.txt", color="inherit", text-decoration="underline"):
+            text("llms.txt")
 
       // Footer pillar illustration
       view(

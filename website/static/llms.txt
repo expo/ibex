@@ -1,0 +1,49 @@
+# Ibex
+
+> Ibex is an open source, embeddable, JIT-less TypeScript and JavaScript VM written in Rust by Expo (https://expo.dev). It is designed for pairing directly with Rust in high-performance native, CLI, and agentic software, sharing structured data between Rust and TypeScript with zero JSON serialization and enforcing per-package capability security.
+
+## Overview
+
+- **Author / Publisher:** [Expo](https://expo.dev)
+- **Website:** https://ibex.expo.dev/
+- **Repository:** https://github.com/expo/ibex
+- **Latest Release:** [standalone-v0.1.1](https://github.com/expo/ibex/releases/tag/standalone-v0.1.1)
+- **License:** MIT ([LICENSE](https://github.com/expo/ibex/blob/main/LICENSE))
+- **Footprint:** ~2.7–2.8 MiB stripped PGO VM binary (~1.2–1.8 MiB minimal arm64 release), ~4 MiB cold startup RAM, 0 bytes linked for unused crates.
+- **Conformance & Verification:** 99.98% strict ES2024 on `tc39/test262`; core security invariants backed by offline-reproducible Verus (285 obligations), Lean 4 (42 theorems), CBMC (11 C ABI harnesses), and Z3 proofs.
+
+## Four-Tier Compilation Ladder
+
+1. **Bytecode interpreter (default):** Precompile `.ts`/`.tsx`/`.js` to compact `.ibc` bytecode in a single pass via Oxc for tiny binaries, instant startup, iOS App Store compliance (no JIT), and OTA updates.
+2. **TS/JS Native AOT (`--aot`):** Compile normal JS/TS — or auto-selected hot functions — ahead of time to native C11 machine code running inside the same VM and GC with exact fuel parity.
+3. **Ibex TypeScript (`.ibx.ts`):** Strict, statically verified subset of TypeScript compiling directly to native code, plain browser JS, or Wasm with zero JS VM and no GC (< 100 KiB); typically within 10–20% of idiomatic C and Rust.
+4. **Rust:** Write the hottest paths directly in Rust and share records, strings, and read-only binary buffers across `ibex-seam` with zero JSON serialization.
+
+## Key Benchmarks
+
+- **V8 Benchmark Suite v7 (`v8-v7` / `bench-v8`, Apple M5 Ultra, Clang+Rust PGO, `--max-heap-mb 512`, higher is faster):**
+  - Ibex AOT: **6,882** (#1 JIT-less JS/TS VM)
+  - Ibex interpreter: **6,552** (1.43× V8 `--jitless`, 1.26× Hermes, 2.21× QuickJS)
+  - Hermes (`hermesc -O`): 5,191
+  - V8 JIT-less (`node --jitless`): 4,587
+  - JSC JIT-less (`jsc --useJIT=false`): 3,255
+  - QuickJS (`2026-06-04`): 2,963
+  - Boa (`0.22.0`): 565
+  - JIT reference on same M5 Ultra: Bun 93,038, Node.js 74,813
+- **Rust ↔ JavaScript boundary (`ibex-seam`, Apple M5 Ultra, lower is faster):**
+  - Push 10,000 5-field objects Rust → JS: **197 µs** (`RowWriter`) / **517 µs** (`serde::to_js`) vs. Hermes JSI 2,140 µs, LuaJIT C API 2,871 µs, QuickJS-NG 5,220 µs, V8 (`rusty_v8`) 5,533 µs (28× faster than V8).
+  - Pull 10,000 5-field objects JS → Rust: **58.3 µs** (`ArrayView`) / **308 µs** (`serde &str`) vs. Hermes JSI 363 µs, QuickJS-NG 506 µs, V8 (`rusty_v8`) 935 µs (16× faster than V8).
+
+## Agent-Native & Security Features
+
+- **Per-package capability security:** Frozen intrinsics and zero ambient filesystem, network, env, or `eval` authority by default; grant exact revocable capabilities per package via `CapTable` and `CapabilityResolver`.
+- **Deterministic execution for AI agents:** Hard fuel budgets (`--fuel`) and memory caps (`--max-heap-mb`) that `try/catch` cannot swallow, structured `--json` envelopes, exact TypeScript stack traces, pinned clock/RNG replay, and ~20–25 µs `RealmTemplate` heap resets, checkpoints, and rollback.
+
+## Documentation & Key Links
+
+- [GitHub README & Quickstart](https://github.com/expo/ibex#readme): Build instructions, CLI usage, Rust embedding examples, `ibex-seam` API, and modular crate breakdown.
+- [Explainer for Agents (LLP 0000)](https://github.com/expo/ibex/blob/main/llp/0000-ibex3.explainer.md): Architectural goals, design rationale, and agent-oriented overview of Ibex.
+- [Rust ↔ JS Boundary Benchmark Harness](https://github.com/expo/ibex/blob/main/crates/ibex-seam/examples/boundary_bench.rs): Reproducible source for `RowWriter`, `ArrayView`, `serde`, `SharedBytes`, and `CapFast` benchmarks.
+- [Latest Release (standalone-v0.1.1)](https://github.com/expo/ibex/releases/tag/standalone-v0.1.1): Prebuilt macOS ARM64, Linux x64, and Linux ARM64 archives.
+- [Exact Framework](https://exact.expo.dev/): Expo's agent-native, Rust-based app framework powered by Ibex across iOS, Android, macOS, and the web.
+- [Expo](https://expo.dev): Open source platform and maintainer of Ibex.
