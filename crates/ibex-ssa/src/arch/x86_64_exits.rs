@@ -199,15 +199,16 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Far);
 
-        // 1. Prologue root-stack-exhausted direct bypass (`bc_pc = 0`, zero register materialization,
-        //    never touches `jit_root_sp` because prologue jumped BEFORE bumping it!).
+        // 1. Prologue root-stack-exhausted direct bypass (`bc_pc = hir.entry_bc_pc`, zero register
+        //    materialization, never touches `jit_root_sp` because prologue jumped BEFORE bumping it!).
         if let Some(ov_lbl) = self.prologue_overflow_lbl {
+            let entry_pc = self.hir.entry_bc_pc;
             self.buf.bind(ov_lbl);
             {
                 let mut a = X64Asm::new(&mut self.buf);
                 a.mov_rr(Gpr::Rdi, R_VM);
                 a.mov_rr(Gpr::Rsi, R_FP);
-                a.xor32_rr(Gpr::Rdx, Gpr::Rdx); // bc_pc = 0
+                a.mov_ri32(Gpr::Rdx, entry_pc as i32);
                 a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_OUT_RET);
                 a.mov_rm64(Gpr::R11, R_VM, crate::abi::VM_OFF_JIT_HELPERS as i32);
                 a.mov_rm64(

@@ -381,6 +381,10 @@ impl Vm {
                     jit_evictions: vec![0u8; nf].into_boxed_slice(),
                     #[cfg(feature = "jit")]
                     jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_osr_fns: Vec::new(),
                 });
             }
         }
@@ -523,6 +527,8 @@ impl Vm {
                 host_seam_registry,
                 #[cfg(feature = "jit")]
                 jit_compile_hook: _jit_compile_preserved,
+                #[cfg(feature = "jit")]
+                jit_osr_hook: _jit_osr_preserved,
                 #[cfg(feature = "jit")]
                 jit_lifecycle_hook: _jit_lifecycle_preserved,
                 #[cfg(feature = "jit")]

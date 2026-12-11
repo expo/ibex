@@ -202,6 +202,14 @@ pub struct LoadedModule {
     /// specifically those sites (`LLP 0030.000` §2.3).
     #[cfg(feature = "jit")]
     pub jit_despec_pcs: Box<[Vec<u32>]>,
+    /// Per-function observed 2-way polymorphic closure callback parameters `(param_reg, fn_id)`
+    /// captured on entry deopts (`LLP 0030.003` §2.1.4, e.g. `RBush.quickselect` `compareMinX`/`compareMinY`).
+    #[cfg(feature = "jit")]
+    pub jit_param_poly2: Box<[Vec<(u8, u32)>]>,
+    /// Selective same-frame loop-header OSR compiled entries (`LLP 0030.003` §2.3):
+    /// `(fn_id, osr_pc, Option<IbexAotFn>)` where `None` means permanently retired (declined or deopted once!).
+    #[cfg(feature = "jit")]
+    pub jit_osr_fns: Vec<(u32, u32, Option<crate::abi::IbexAotFn>)>,
 }
 
 impl LoadedModule {
@@ -434,6 +442,10 @@ impl Vm {
             jit_evictions: vec![0u8; nf].into_boxed_slice(),
             #[cfg(feature = "jit")]
             jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_osr_fns: Vec::new(),
         });
         self.activate_module(mod_id);
         Ok(mod_id)

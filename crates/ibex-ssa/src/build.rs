@@ -726,15 +726,20 @@ pub fn build_hir(
                                     },
                                 );
                                 regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: guarded, slot });
-                                if matches!(hir.inst(to).op, HirOp::LoadThis)
-                                    && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
-                                {
+                                let slot_ta = if matches!(hir.inst(to).op, HirOp::LoadThis) {
+                                    snap.this_slot_ta_kinds.get(&slot).copied()
+                                } else {
+                                    None
+                                }
+                                .or_else(|| snap.obj_slot_ta_kinds.get(&(shape_id, slot)).copied());
+                                if let Some(tk) = slot_ta {
                                     known_ta_kind[dst as usize] = Some(tk);
-                                    // `LLP 0030.003` §2.2.2: eagerly guard `this.<ta_slot>` right at its
-                                    // entry/preheader `LoadObjSlot` (when `!despec`), so `promote_typed_array_loops`
-                                    // hoists `LoadTaDataPtr` + `ArrOrTaLen` out of loops even when `GetByVal` sits
-                                    // inside a conditional block (`Delaunay._step` `bb14` `halfedges[e]`)!
-                                    if cfg.specialize_typed_loops && bi == 0 {
+                                    // `LLP 0030.003` §2.2.2: eagerly guard `this.<ta_slot>` (or nested
+                                    // `record.bytes`) right at its `LoadObjSlot` (when `!despec`), so
+                                    // `promote_typed_array_loops` hoists `LoadTaDataPtr` + `ArrOrTaLen`!
+                                    if cfg.specialize_typed_loops
+                                        && (bi == 0 || snap.obj_slot_ta_kinds.contains_key(&(shape_id, slot)))
+                                    {
                                         let loaded = regs[dst as usize];
                                         regs[dst as usize] = hir.emit(
                                             bb,
@@ -785,6 +790,29 @@ pub fn build_hir(
                                     hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: guarded, slot })
                                 };
                                 known_native_fn[dst as usize] = Some(builtin_id);
+                            }
+                            IcHint::ProtoJsGetter {
+                                recv_shape_id,
+                                proto_mutation_epoch,
+                                fn_id: getter_fn,
+                            } if getter_fn != fn_id => {
+                                if let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
+                                    &mut hir,
+                                    view,
+                                    snap,
+                                    bb,
+                                    pc,
+                                    to,
+                                    recv_shape_id,
+                                    proto_mutation_epoch,
+                                    getter_fn,
+                                    &[],
+                                    deopt,
+                                ) {
+                                    regs[dst as usize] = inlined;
+                                } else {
+                                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetById { obj: to, atom, ic, dst_bc_reg: dst, bc_pc: pc, post_pc, deopt });
+                                }
                             }
                             IcHint::StringMethod { proto_mutation_epoch }
                                 if cfg.specialize_str_char_code
@@ -903,8 +931,15 @@ pub fn build_hir(
                 DecodedOp::GetByVal { dst, obj, key } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
+                    let inferred_ta_kind = known_ta_kind[obj as usize].or_else(|| {
+                        if let HirOp::GuardTypedArray { kind, .. } = hir.inst(to).op {
+                            Some(kind)
+                        } else {
+                            None
+                        }
+                    });
                     if cfg.specialize_typed_loops
-                        && let Some(kind) = known_ta_kind[obj as usize]
+                        && let Some(kind) = inferred_ta_kind
                     {
                         let gta = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardTypedArray { val: to, kind, deopt });
                         let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
@@ -930,8 +965,15 @@ pub fn build_hir(
                 DecodedOp::PutByVal { obj, key, val } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
+                    let inferred_ta_kind = known_ta_kind[obj as usize].or_else(|| {
+                        if let HirOp::GuardTypedArray { kind, .. } = hir.inst(to).op {
+                            Some(kind)
+                        } else {
+                            None
+                        }
+                    });
                     if cfg.specialize_typed_loops
-                        && let Some(kind) = known_ta_kind[obj as usize]
+                        && let Some(kind) = inferred_ta_kind
                     {
                         let gta = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::GuardTypedArray { val: to, kind, deopt });
                         let idx = unbox_i32(&mut hir, bb, pc, regs[key as usize], deopt);
@@ -1089,8 +1131,9 @@ pub fn build_hir(
                     for k in 0..argc {
                         raw_args.push(regs[(base + 2 + k) as usize]);
                     }
-                    let hint_fn = known_closure_fn[base as usize]
-                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    let hint_fn = (!cfg.despec_pcs.contains(&pc))
+                        .then(|| known_closure_fn[base as usize].or_else(|| snap.mono_callees.get(&post_pc).copied()))
+                        .flatten();
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
@@ -1118,8 +1161,9 @@ pub fn build_hir(
                 DecodedOp::Call3 { dst, callee, a0, a1, a2 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let hint_fn = known_closure_fn[callee as usize]
-                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    let hint_fn = (!cfg.despec_pcs.contains(&pc))
+                        .then(|| known_closure_fn[callee as usize].or_else(|| snap.mono_callees.get(&post_pc).copied()))
+                        .flatten();
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
@@ -1148,8 +1192,9 @@ pub fn build_hir(
                 DecodedOp::Call0 { dst, callee } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let hint_fn = known_closure_fn[callee as usize]
-                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    let hint_fn = (!cfg.despec_pcs.contains(&pc))
+                        .then(|| known_closure_fn[callee as usize].or_else(|| snap.mono_callees.get(&post_pc).copied()))
+                        .flatten();
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
@@ -1167,8 +1212,9 @@ pub fn build_hir(
                 DecodedOp::Call1 { dst, callee, a0 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let hint_fn = known_closure_fn[callee as usize]
-                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    let hint_fn = (!cfg.despec_pcs.contains(&pc))
+                        .then(|| known_closure_fn[callee as usize].or_else(|| snap.mono_callees.get(&post_pc).copied()))
+                        .flatten();
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
@@ -1187,8 +1233,9 @@ pub fn build_hir(
                 DecodedOp::Call2 { dst, callee, a0, a1 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let hint_fn = known_closure_fn[callee as usize]
-                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    let hint_fn = (!cfg.despec_pcs.contains(&pc))
+                        .then(|| known_closure_fn[callee as usize].or_else(|| snap.mono_callees.get(&post_pc).copied()))
+                        .flatten();
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(

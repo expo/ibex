@@ -1092,6 +1092,35 @@ L_refill_budget: {
         vm->paused_regs = regs; vm->paused_ics = ics; vm->fuel_budget_left = 0u;
         return vm->status;
     }
+#ifdef IBEX_JIT
+    /* @ref LLP 0030.003#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc — same-frame OSR hook */
+    if (__builtin_expect(vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH && (int32_t)fp->mod_id >= 0, 0)) {
+        const uint8_t *fcode = vm->funcs[fp->fn_id].code;
+        if (fcode != NULL && ip > fcode) {
+            IbexAotFn osr_fn = ibex_slow_jit_osr(vm, fp, (uint32_t)(ip - fcode));
+            if (osr_fn != NULL) {
+                vm->fp = fp; vm->fuel_budget_left = budget; vm->jit_depth++;
+                uint64_t osr_ret = ETAG_UNDEFINED;
+                int32_t ost = osr_fn(vm, fp, &osr_ret);
+                vm->jit_depth--;
+                if (__builtin_expect(ost == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
+                cage = vm->cage_base; budget = vm->fuel_budget_left;
+                if (__builtin_expect(ost == DISPATCH_OK, 1)) {
+                    /* Same-frame OSR return tail (non-ctor `(int32_t)fp->mod_id >= 0` verified above). */
+                    if (__builtin_expect(fp == vm->entry_fp, 0)) {
+                        vm->fp = fp; vm->cur_ip = ip; vm->return_val = osr_ret; vm->fuel_budget_left = budget;
+                        return DISPATCH_OK;
+                    }
+                    const uint8_t *onip = fp->saved_ip; uint64_t *opregs = fp->saved_regs; Pic4 *opics = fp->saved_ics;
+                    opregs[fp->dst_reg] = osr_ret; fp--; regs = opregs; ics = opics;
+                    NEXT_AT(onip);
+                }
+                if (ost == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                return ost;
+            }
+        }
+    }
+#endif
     NEXT_AT(ip);
 }
 L_verify_and_retry: {

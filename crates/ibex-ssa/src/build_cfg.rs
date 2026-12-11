@@ -954,8 +954,7 @@ pub(crate) fn is_hir_worth_compiling(
             // Leave pure object-literal factories (`ReactElement`, `buildResolveInfo`, Prettier AST builders)
             // in `dispatch.c` to eliminate cold compile tax with zero execution regression!
             let ok_straight = code_len <= 256
-                && pure_compute_ops >= 2
-                && ((call_ops == 0 && native_ops >= 2)
+                && ((call_ops == 0 && (pure_compute_ops >= 2 || (pure_compute_ops >= 1 && native_ops >= 3)))
                     || (call_ops <= 3 && native_ops >= call_ops * 2 && pure_compute_ops >= 4));
             if !ok_straight {
                 return false;

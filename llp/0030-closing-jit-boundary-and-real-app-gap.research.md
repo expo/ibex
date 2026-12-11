@@ -251,8 +251,34 @@ Verbatim individual panel brainstorm artifacts are archived under `llp/reviews/0
 The panel (4/5 seats: Fable, Astra, Opus, Grok) flagged that `<300 ms` across all 10 apps in one pass is not yet backed by attribution data for the remaining Prettier/React/GraphQL interpreter time — `0030.000`–`0030.004` has a realistic landing zone of **~380–450 ms** (beating or matching Node 24's 377 ms internal time and extending the wall-time lead over Bun/Node), with a **hard decision gate after `0030.002`** to decide whether a fast quick-compile tier (`0030.005`) or further runtime/GC work is needed to cross Bun's **299 ms** internal mark.
 
 ### 7.3 Sub-RFC Series (`0030.000`–`0030.004`)
-1. **[LLP 0030.000](./0030.000-jit-attribution-no-cliff-lowering-and-soft-ics.rfc.md)** — Attribution Counters, No-Cliff Lowering (`NewCell`, Generic `CallBuiltin`, `argc > 8`, String `GetByVal`), Soft Polymorphic ICs & GC Root-Scan Fix
-2. **[LLP 0030.001](./0030.001-ssa-compile-cost-collapse-and-compact-exits.rfc.md)** — Compile-Cost Collapse (Bitset Liveness, `O(1)` Use Counts, Loop-Free Fast Schedule) & Compact Side-Table Exits / Shared Stubs
-3. **[LLP 0030.002](./0030.002-mixed-tier-call-contract-and-inline-pics.rfc.md)** — Prepared-Frame C `JIT → INT` Entry, Lean Monomorphic `JIT → JIT` Call Protocol & Inline Hit-Path `Pic4` / Getter Fast Paths
-4. **[LLP 0030.003](./0030.003-method-getter-inlining-loop-precision-and-osr.rfc.md)** — Tiny Method / Getter / 2-Way Callback Inlining, Geometry Loop Precision (`_step`, `quickselect`) & Selective Loop-Header OSR
-5. **[LLP 0030.004](./0030.004-shared-vm-builtin-ceilings-map-keys-spread-sort.rfc.md)** — Wall-Time-Verified Shared VM Builtins (`Map.keys()` Iterator Elision, `CopyDataProperties` Plan, `Array.sort` Key/JIT Fast Path, `RegExp`/`WeakMap`)
+1. **[LLP 0030.000](./0030.000-jit-attribution-no-cliff-lowering-and-soft-ics.rfc.md)** — **Implemented** (`9682570`): Attribution Counters, No-Cliff Lowering (`NewCell`, Frame-Independent `CallBuiltin` Allowlist, `DefineOwn`, `argc <= 64`, `rc == 2` Getters), Per-PC `despec_pcs` Adaptive Recompile & Active-Prefix GC Root-Scan Fix
+2. **[LLP 0030.001](./0030.001-ssa-compile-cost-collapse-and-compact-exits.rfc.md)** — **Implemented** (`9682570`, `5651050`, `7ceaec7`): Linear Bitset Liveness, `O(1)` Use Counts, Loop-Free Fast Schedule, RIP-Relative Embedded Exit Tables + Two-Phase GC-Safe `HandleExit`, Shared Epilogue, and Unified Arm A/B Shared VM Stub Blob (`VmState::jit_stubs`)
+3. **[LLP 0030.002](./0030.002-mixed-tier-call-contract-and-inline-pics.rfc.md)** — **Implemented** (`ad5b1f8`, `7ceaec7`): Prepared-Frame C `JIT → INT` Entry (`40 ns → 30 ns`), Live-Only Caller-Save Masks, 128-Bit `movdqu` Undefined-Fill & Inline 1st-Entry `Pic4` + `mega_get` + `PIC_ADD_INLINE`
+4. **[LLP 0030.003](./0030.003-method-getter-inlining-loop-precision-and-osr.rfc.md)** — **Implemented** (`ad5b1f8`, `72e78c6`, final commit): Tiny-Callee 64-Site Budget, `PIC_PROTO_GETTER` Inlining, 2-Way Polymorphic Callback Inlining (`IsClosureFn`), Geometry/Nested-TA Loop Precision (`Delaunay._step`, `CachedKeyDecoder.find`), & Selective Same-Frame Loop-Header OSR (`osr.rs`)
+5. **[LLP 0030.004](./0030.004-shared-vm-builtin-ceilings-map-keys-spread-sort.rfc.md)** — **Implemented** (`438310b`, `77d1783`): Shared VM Builtins (`Q("at", ...)` 1-Elem Rest + `call`/`apply`/`String.at`, `Map.keys()`, `O(1)` `L_call_native_slow` Switch, 6-Arg Tail-Call Helpers)
+
+---
+
+## 8. Post-Implementation Results & Honest Decision Gate (`0030.000`–`0030.004`)
+
+### 8.1 Verified Microbenchmark & Code-Size Improvements
+- **`JIT → INT` call boundary (`/tmp/bench_call_4way.js`, 500k calls):** `40 ns → 30 ns` (`-25%`), `JIT → JIT`: `26 ns → 24 ns`.
+- **Compile latency & farcode collapse (`0030.001`):**
+  - `React.renderElement` (`fn#411`): compile `42.7 ms → 16.3 ms` (`-62%`), farcode `490 KiB → 340 KiB`.
+  - `PostCSS.nextToken` (`fn#269`): compile `~5 ms → 3.2 ms`, farcode `101 KiB → 68 KiB`; runs `41 ms` vs `44 ms` INT when force-compiled.
+  - `MsgPack.doDecodeSync` (`fn#186`): compile `~8 ms → 2.8 ms`, farcode `76 KiB → 60 KiB`.
+  - Shared VM stub blob (`x86_64_vm_stubs.rs`): eliminated `~1,400` lines of per-function stub emission (`unpack_sv`, `pack_sv`, `strict_eq`, `store_cell`, `get_by_id`, `put_by_id`, `get_by_val`, `put_by_val`) across both Arm A and Arm B.
+- **No-cliff & loop precision (`0030.000` + `0030.003`):**
+  - `Delaunay._step` (`fn#72`): ALL 3 loop TypedArrays (`triangles`, `coords`, `halfedges` incl. conditional `bb14`) promoted to hoisted `LoadTaDataPtr` + `LoadTaElemFast`; `spatial-delaunay-rbush` down to **`40–41 ms`** (from `66 ms` INT).
+  - `CachedKeyDecoder.find` (`fn#162`): nested `record.bytes` promoted via `obj_slot_ta_kinds` + `GetByVal(GuardTypedArray, BoxF64)` to 2× `LoadTaElemFast` + `F64Cmp` (zero boxing, zero `GetByVal`).
+  - `RBush.quickselect` (`fn#82`): 2-way polymorphic `compareMinX`/`compareMinY` callback inlined via non-deopting 3-way `IsClosureFn` diamond with zero post-recompile deopts.
+  - `ibex-ssa` E2E verification suite expanded to **10/10** tests (covering `NewCell`, `DefineOwn`, allowlisted `CallBuiltin`, `argc=9`, `rc==2` getters, `PIC_PROTO_GETTER` + mutation, 2-way polymorphic callbacks + 3rd fallback, mixed-`inline_cap` same-shape `GetById`, and nested-frame same-frame OSR return/throw/mid-deopt under `IBEX_GC_STRESS=1`, `verify_always=true`, `clobber_dead=true`, and `--step-fuel 7/13`).
+
+### 8.2 Interleaved `N = 5` 10-App Scoreboard & Next-Stage Decision Gate
+Interleaved `N = 5` median on Linux `x86_64` (release `--features jit`, `/tmp/notdz_*.ibc`; Bun 1.4.5 `297–299 ms`, Node 24 `367–370 ms`):
+- **Pre-`0030` baseline (`e5c239e`):** `624 ms` INT / `564 ms` JIT (`648.2 ms` wall vs Bun `472.4 ms`, Node `749.8 ms`).
+- **Post-`0030.000`–`0030.004`:** `614–627 ms` INT / **`550–561 ms` JIT** (`633–648 ms` wall — beating Node 24's `736 ms` wall by **~90–100 ms**, with `search-etl-minisearch` **106 → 68 ms** [`-38 ms`], `spatial-delaunay-rbush` **66 → 41 ms** [`-25 ms`], `protocols-msgpack-xml-csv` **83 → 75 ms** [`-8 ms`], `css-linter-postcss` **44 → 43 ms** [`-1 ms`]).
+- **Honest Decision Gate Finding:** As predicted by the Pass 1/2 panel, the remaining **~250 ms gap to Bun (299 ms)** is concentrated in **7 call-heavy / dynamic-JS apps** (`prettier-format-js` `164 vs 90 ms`, `protocols` MsgPack `doDecodeSync`/XML `getAllMatches` `75 vs 34 ms`, `react-dom-ssr` `59 vs 29 ms`, `graphql-engine` `67 vs 44 ms`, `css-linter-postcss` `43 vs 20 ms`) where `dispatch.c` still runs most JS bytecode because:
+  1. Single-pass `ibex-ssa` compile time (`2.8–16 ms` on 1–4 KiB dispatchers) + per-call `CallFrame` materialization still outweighs 1-shot run speedup on giant call-heavy functions (`doDecodeSync`, `renderElement`, `nextToken`, Prettier's AST walkers), and
+  2. Shared VM builtins (`getAllMatches` `RegExp` exec, `String.prototype.replace`, `WeakMap`/`Map` iteration in `createPath`, async Promise microtask frames) remain interpreter/runtime ceilings.
+- Closing `550 ms → <300 ms` therefore gates directly on a dedicated next-phase architecture (`LLP 0031+`): a sub-millisecond fast tier (`<0.3 ms`/fn) with direct in-register `CallMono` / inline-PIC compilation for call-heavy JS, paired with native `RegExp` / `Map`-iterator / async-frame VM ceilings.

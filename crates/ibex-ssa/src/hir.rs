@@ -283,6 +283,9 @@ pub enum HirOp {
     LoadTaDataPtr { ta: ValId, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_CLOSURE` with `fn_id` and `module_id == vm->cur_module_id`.
     GuardClosureFn { val: ValId, fn_id: u32, deopt: u32 },
+    /// Pure non-deopting predicate: returns unboxed `bool` (`1` iff `val` is a same-module
+    /// `CELL_CLOSURE` with exact `fn_id`), used for 2-way polymorphic callback inlining (`LLP 0030.003` §2.1.4).
+    IsClosureFn { val: ValId, fn_id: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to `CELL_NATIVE_FN` with exact `builtin_id` (`CellHeader.extra`).
     GuardNativeFn { val: ValId, builtin_id: u32, deopt: u32 },
     /// Guard `0 <= idx < len` (unsigned comparison `idx as u32 < len as u32`); deopts on OOB.
@@ -572,6 +575,9 @@ pub struct HirFunction {
     /// When true, every throwing call/helper hands off to `ibex_jit_throw_to_interp` after
     /// materializing live bytecode registers so enclosing handlers execute identically in `dispatch.c`!
     pub has_exc_handlers: bool,
+    /// Entry bytecode PC for prologue root-stack-exhausted direct bypass (`0` for normal entry,
+    /// `osr_pc` for selective loop-header OSR entry, `LLP 0030.003` §2.3.1!).
+    pub entry_bc_pc: u32,
     /// Bytecode register index corresponding to each block parameter `blocks[bi].params[pi]`.
     pub block_param_bc_regs: Vec<Vec<u8>>,
 }
@@ -589,6 +595,7 @@ impl HirFunction {
             has_cold_deopt: false,
             declined_ops: Vec::new(),
             has_exc_handlers: false,
+            entry_bc_pc: 0,
             block_param_bc_regs: Vec::new(),
         }
     }
@@ -714,6 +721,7 @@ impl HirOp {
             | Self::TaggedTypeOf(_)
             | Self::TaggedIsTypeOf { .. }
             | Self::IsFastArray { .. }
+            | Self::IsClosureFn { .. }
             | Self::ToTruthy(_)
             | Self::InlineStrLen(_)
             | Self::InlineStrCharCode { .. }
@@ -837,6 +845,7 @@ impl HirOp {
             | Self::GuardTypedArray { val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
+            | Self::IsClosureFn { val, .. }
             | Self::GuardNativeFn { val, .. }
             | Self::F64Neg(val)
             | Self::F64Sqrt(val)
@@ -976,6 +985,7 @@ impl HirOp {
             | Self::GuardTypedArray { val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
+            | Self::IsClosureFn { val, .. }
             | Self::GuardNativeFn { val, .. }
             | Self::F64Neg(val)
             | Self::F64Sqrt(val)

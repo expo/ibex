@@ -36,6 +36,11 @@ use ibex_bc::format::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_INLINE_SITES_PER_FN: usize = 24;
+/// Dedicated tiny-callee site budget (`<= 20` decoded insts, capped by total caller HIR size `<= 2400`)
+/// per `LLP 0030.003` §2.1.2 (unlocks MsgPack `doDecodeSync`'s 62 tiny helper sites!).
+const MAX_TINY_INLINE_SITES_PER_FN: usize = 64;
+const TINY_CALLEE_MAX_INSTS: usize = 20;
+const MAX_INLINE_CALLER_HIR_INSTS: usize = 2400;
 
 /// Speculatively inline small acyclic multi-block helpers & methods (`Call` and `CallProp`)
 /// by splitting the caller basic block at the call site into `pre -> callee_cfg -> post(ret_val)`.
@@ -51,137 +56,115 @@ pub(crate) fn run_post_ssa_cfg_inlining(
         return 0;
     }
     let mut inlined = 0usize;
+    let mut medium_inlined = 0usize;
     let mut bi = 0usize;
-    while bi < hir.blocks.len() && inlined < MAX_INLINE_SITES_PER_FN {
-        let mut found_site: Option<(usize, InlineSite)> = None;
+    let trace_inline = std::env::var_os("IBEX_JIT_INLINE_TRACE").is_some();
+    let is_tiny_callee = |cfid: u32| -> bool {
+        view.function_meta(cfid)
+            .and_then(|m| view.function_code(&m))
+            .and_then(|c| decode_all(c).ok())
+            .is_some_and(|v| v.len() <= TINY_CALLEE_MAX_INSTS)
+    };
+    while bi < hir.blocks.len()
+        && inlined < MAX_TINY_INLINE_SITES_PER_FN
+        && hir.insts.len() <= MAX_INLINE_CALLER_HIR_INSTS
+    {
+        let mut found_site: Option<(usize, InlineSite, bool)> = None;
         for (pos, &iid) in hir.blocks[bi].insts.iter().enumerate() {
             let inst = &hir.insts[iid.0 as usize];
             if inst.dead || despec_pcs.contains(&inst.bc_pc) {
                 continue;
             }
             match &inst.op {
-                HirOp::CallProp {
-                    obj,
-                    ic,
-                    args,
-                    bc_pc,
-                    deopt,
-                    ..
-                } => {
+                HirOp::CallProp { obj, ic, args, bc_pc, deopt, .. } => {
                     if let Some(&IcHint::ProtoJsMethod {
-                        recv_shape_id,
-                        proto_mutation_epoch,
-                        fn_id: cfid,
-                        holder_slot,
-                        holder_is_overflow,
-                        ..
+                        recv_shape_id, proto_mutation_epoch, fn_id: cfid, holder_slot, holder_is_overflow, ..
                     }) = snap.ic_hints.get(ic)
                         && cfid != hir.fn_id
-                        && is_eligible_cfg_callee(view, cfid, snap, true)
                     {
-                        found_site = Some((
-                            pos,
-                            InlineSite {
-                                call_iid: iid,
-                                call_val: inst.val,
-                                bc_pc: *bc_pc,
-                                deopt: *deopt,
-                                cfid,
-                                args: args.clone(),
-                                kind: InlineCallKind::ProtoMethod {
-                                    recv: *obj,
-                                    recv_shape_id,
-                                    proto_mutation_epoch,
-                                    holder_slot,
-                                    holder_is_overflow,
-                                    dead_get_by_id: None,
+                        let is_tiny = is_tiny_callee(cfid);
+                        if (is_tiny || medium_inlined < MAX_INLINE_SITES_PER_FN)
+                            && is_eligible_cfg_callee(view, cfid, snap, true)
+                        {
+                            found_site = Some((
+                                pos,
+                                InlineSite {
+                                    call_iid: iid, call_val: inst.val, bc_pc: *bc_pc, deopt: *deopt,
+                                    cfid, args: args.clone(),
+                                    kind: InlineCallKind::ProtoMethod {
+                                        recv: *obj, recv_shape_id, proto_mutation_epoch,
+                                        holder_slot, holder_is_overflow, dead_get_by_id: None,
+                                    },
                                 },
-                            },
-                        ));
-                        break;
+                                is_tiny,
+                            ));
+                            break;
+                        } else if trace_inline {
+                            eprintln!("[ibex-jit-inline] caller fn#{} pc={bc_pc} ic={ic} rejected fn#{cfid} (tiny={is_tiny})", hir.fn_id);
+                        }
+                    } else if trace_inline {
+                        eprintln!("[ibex-jit-inline] caller fn#{} pc={bc_pc} ic={ic} hint={:?}", hir.fn_id, snap.ic_hints.get(ic));
                     }
                 }
-                HirOp::Call {
-                    callee,
-                    this_val,
-                    args,
-                    bc_pc,
-                    deopt,
-                    ..
-                } => {
-                    let mut resolved =
-                        crate::build_inline::resolve_ssa_callee_hint_pub(hir, *callee, snap);
-                    // Also recognize `GetById(obj, atom, ic)` where `snap.ic_hints[ic]` is
-                    // `ProtoJsMethod { recv_shape_id, proto_mutation_epoch, fn_id }` (e.g.
-                    // `this._link(b, this._halfedges[ar])` where `GetById` + `CallThis2` couldn't fuse!).
+                HirOp::Call { callee, this_val, args, bc_pc, deopt, .. } => {
+                    let resolved = crate::build_inline::resolve_ssa_callee_hint_pub(hir, *callee, snap);
                     if resolved.0.is_none()
                         && let HirOp::GetById { obj: gobj, ic, .. } = hir.inst(*callee).op
                         && gobj == *this_val
                         && let Some(&IcHint::ProtoJsMethod {
-                            recv_shape_id,
-                            proto_mutation_epoch,
-                            fn_id: cfid,
-                            holder_slot,
-                            holder_is_overflow,
-                            ..
+                            recv_shape_id, proto_mutation_epoch, fn_id: cfid, holder_slot, holder_is_overflow, ..
                         }) = snap.ic_hints.get(&ic)
                         && cfid != hir.fn_id
                         && is_eligible_cfg_callee(view, cfid, snap, true)
                     {
-                        found_site = Some((
-                            pos,
-                            InlineSite {
-                                call_iid: iid,
-                                call_val: inst.val,
-                                bc_pc: *bc_pc,
-                                deopt: *deopt,
-                                cfid,
-                                args: args.clone(),
-                                kind: InlineCallKind::ProtoMethod {
-                                    recv: *this_val,
-                                    recv_shape_id,
-                                    proto_mutation_epoch,
-                                    holder_slot,
-                                    holder_is_overflow,
-                                    dead_get_by_id: Some(*callee),
+                        let is_tiny = is_tiny_callee(cfid);
+                        if is_tiny || medium_inlined < MAX_INLINE_SITES_PER_FN {
+                            found_site = Some((
+                                pos,
+                                InlineSite {
+                                    call_iid: iid, call_val: inst.val, bc_pc: *bc_pc, deopt: *deopt,
+                                    cfid, args: args.clone(),
+                                    kind: InlineCallKind::ProtoMethod {
+                                        recv: *this_val, recv_shape_id, proto_mutation_epoch,
+                                        holder_slot, holder_is_overflow, dead_get_by_id: Some(*callee),
+                                    },
                                 },
-                            },
-                        ));
-                        break;
+                                is_tiny,
+                            ));
+                            break;
+                        }
                     }
                     let (cfid_opt, known_uv0, needs_guard) = resolved;
-                    let _ = &mut resolved;
                     if known_uv0.is_none()
                         && let Some(cfid) = cfid_opt
                         && cfid != hir.fn_id
                         && is_eligible_cfg_callee(view, cfid, snap, false)
                     {
-                        found_site = Some((
-                            pos,
-                            InlineSite {
-                                call_iid: iid,
-                                call_val: inst.val,
-                                bc_pc: *bc_pc,
-                                deopt: *deopt,
-                                cfid,
-                                args: args.clone(),
-                                kind: InlineCallKind::ClosureCall {
-                                    callee: *callee,
-                                    this_val: *this_val,
-                                    needs_guard,
+                        let is_tiny = is_tiny_callee(cfid);
+                        if is_tiny || medium_inlined < MAX_INLINE_SITES_PER_FN {
+                            found_site = Some((
+                                pos,
+                                InlineSite {
+                                    call_iid: iid, call_val: inst.val, bc_pc: *bc_pc, deopt: *deopt,
+                                    cfid, args: args.clone(),
+                                    kind: InlineCallKind::ClosureCall { callee: *callee, this_val: *this_val, needs_guard },
                                 },
-                            },
-                        ));
-                        break;
+                                is_tiny,
+                            ));
+                            break;
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if let Some((pos, site)) = found_site
+        if let Some((pos, site, is_tiny)) = found_site
             && splice_cfg_callee(hir, view, snap, BlockId(bi as u32), pos, &site)
         {
             inlined += 1;
+            if !is_tiny {
+                medium_inlined += 1;
+            }
             continue;
         }
         bi += 1;

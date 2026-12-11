@@ -5,7 +5,7 @@
 
 use ibex_aot::pgo_feedback::{IcFeedbackKind, PgoFeedback};
 use ibex_vm::abi::{
-    PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, PIC_PROTO_OVERFLOW, Pic4,
+    PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_GETTER, PIC_PROTO_INLINE, PIC_PROTO_OVERFLOW, Pic4,
     SYNTH_SHAPE_STRING,
 };
 use ibex_vm::vm::Vm;
@@ -44,6 +44,13 @@ pub enum IcHint {
         holder_is_overflow: bool,
         proto_hops: u8,
     },
+    /// Monomorphic same-module JS accessor getter on an object's prototype (`PIC_PROTO_GETTER`,
+    /// e.g. `StackPool.prototype.length`, `LLP 0030.003` §2.1.3).
+    ProtoJsGetter {
+        recv_shape_id: u32,
+        proto_mutation_epoch: u32,
+        fn_id: u32,
+    },
     /// Monomorphic own-slot NativeFn property (inline or overflow on `Math`, e.g. `Math.imul`, `Math.floor`, `Math.abs`, `Math.sqrt`!).
     OwnNativeFn {
         shape_id: u32,
@@ -75,9 +82,15 @@ pub struct FeedbackSnapshot {
     pub param_ta_kinds: HashMap<u8, u8>,
     pub this_slot_ta_kinds: HashMap<u16, u8>,
     pub upval_ta_kinds: HashMap<u8, u8>,
+    /// Observed `(shape_id, slot) -> TypedArray kind` on nested objects reachable from `this`
+    /// (e.g. `CachedKeyDecoder.caches[i][j].bytes` -> `Uint8Array` `kind=0`!).
+    pub obj_slot_ta_kinds: HashMap<(u32, u16), u8>,
     /// Observed same-module closure `fn_id` passed as entry parameter `r` (e.g. `compare` callback
     /// in `quickselect(arr, k, left, right, compare)` -> `compareMinX`/`compareMinY`!).
     pub param_closures: HashMap<u8, u32>,
+    /// Observed 2-way polymorphic closure callback pair `(cfid0, cfid1)` per entry parameter `r`
+    /// (`LLP 0030.003` §2.1.4, e.g. `quickselect` receiving BOTH `compareMinX` and `compareMinY`!).
+    pub param_closures_poly2: HashMap<u8, (u32, u32)>,
     /// Entry parameters observed to be 1-byte ASCII strings (`query` in MiniSearch `recurse`!).
     /// Enables pure `GuardInlineAsciiStr + InlineStrCharCode` specialization of `str[j]` (zero GC!).
     pub param_ascii_strs: HashSet<u8>,
@@ -135,7 +148,9 @@ impl FeedbackSnapshot {
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
+            obj_slot_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
+            param_closures_poly2: HashMap::new(),
             param_ascii_strs: HashSet::new(),
             num_obj_slots: HashSet::new(),
             num_obj_ov_slots: HashSet::new(),
@@ -170,7 +185,9 @@ impl FeedbackSnapshot {
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
+            obj_slot_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
+            param_closures_poly2: HashMap::new(),
             param_ascii_strs: HashSet::new(),
             num_obj_slots: HashSet::new(),
             num_obj_ov_slots: HashSet::new(),
@@ -295,9 +312,65 @@ impl FeedbackSnapshot {
                                     };
                                     if sv.tag() == ibex_value::STAG_OBJECT
                                         && let Some(p) = sv.as_ptr()
-                                        && let Some(k) = classify_ta_off(p.raw() as usize)
                                     {
-                                        snap.this_slot_ta_kinds.insert(sl as u16, k);
+                                        let child_off = p.raw() as usize;
+                                        if let Some(k) = classify_ta_off(child_off) {
+                                            snap.this_slot_ta_kinds.insert(sl as u16, k);
+                                            if th.extra != 0 {
+                                                snap.obj_slot_ta_kinds.insert((th.extra, sl as u16), k);
+                                            }
+                                        } else if child_off != 0 && child_off + 24 <= cl_len {
+                                            // Probe 1-2 levels of `CELL_ARRAY` elements (e.g. `this.caches[i][j]`
+                                            // in `CachedKeyDecoder`) for nested objects holding a TypedArray field!
+                                            let scan_obj_for_ta = |o_off: usize, dst: &mut HashMap<(u32, u16), u8>| {
+                                                if o_off == 0 || o_off + 16 > cl_len { return; }
+                                                let oh = unsafe { *(cage.add(o_off) as *const ibex_heap::CellHeader) };
+                                                if oh.kind() != Some(ibex_heap::CellKind::Object) || oh.extra == 0 { return; }
+                                                let oic = (oh.aux() as usize).min(16);
+                                                if o_off + 16 + oic * 4 > cl_len { return; }
+                                                for osl in 0..oic {
+                                                    let osv = unsafe { *(cage.add(o_off + 16 + osl * 4) as *const ibex_value::SmallValue) };
+                                                    if osv.tag() == ibex_value::STAG_OBJECT
+                                                        && let Some(tp) = osv.as_ptr()
+                                                        && let Some(tk) = classify_ta_off(tp.raw() as usize)
+                                                    {
+                                                        dst.insert((oh.extra, osl as u16), tk);
+                                                    }
+                                                }
+                                            };
+                                            let scan_arr_elems = |a_off: usize, depth: u8, dst: &mut HashMap<(u32, u16), u8>| {
+                                                let mut queue = vec![(a_off, depth)];
+                                                while let Some((cur, d)) = queue.pop() {
+                                                    if cur == 0 || cur + 24 > cl_len { continue; }
+                                                    let ah = unsafe { *(cage.add(cur) as *const ibex_heap::CellHeader) };
+                                                    if ah.kind() == Some(ibex_heap::CellKind::Object) {
+                                                        scan_obj_for_ta(cur, dst);
+                                                        continue;
+                                                    }
+                                                    if ah.kind() != Some(ibex_heap::CellKind::Array) || ah.aux() == 0 {
+                                                        continue;
+                                                    }
+                                                    let st = unsafe { *(cage.add(cur + 12) as *const u32) } as usize;
+                                                    if st == 0 || st + 16 > cl_len { continue; }
+                                                    let alen = (unsafe { *(cage.add(st + 8) as *const u32) } as usize).min(16);
+                                                    if st + 16 + alen * 4 > cl_len { continue; }
+                                                    for ei in 0..alen {
+                                                        let esv = unsafe { *(cage.add(st + 16 + ei * 4) as *const ibex_value::SmallValue) };
+                                                        if esv.tag() == ibex_value::STAG_OBJECT
+                                                            && let Some(ep) = esv.as_ptr()
+                                                        {
+                                                            let eo = ep.raw() as usize;
+                                                            if d > 0 {
+                                                                queue.push((eo, d - 1));
+                                                            } else {
+                                                                scan_obj_for_ta(eo, dst);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            scan_arr_elems(child_off, 2, &mut snap.obj_slot_ta_kinds);
+                                        }
                                     } else if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE)
                                         && th.extra != 0
                                     {
@@ -374,6 +447,29 @@ impl FeedbackSnapshot {
                 }
             }
         }
+        #[cfg(feature = "jit")]
+        if let Some(poly) = m.jit_param_poly2.get(fn_id as usize) {
+            let mut by_param: HashMap<u8, Vec<u32>> = HashMap::new();
+            for &(pr, cfid) in poly {
+                let v = by_param.entry(pr).or_default();
+                if !v.contains(&cfid) {
+                    v.push(cfid);
+                }
+            }
+            for (pr, cfid) in &snap.param_closures {
+                let v = by_param.entry(*pr).or_default();
+                if !v.contains(cfid) {
+                    v.push(*cfid);
+                }
+            }
+            for (pr, v) in by_param {
+                if v.len() == 2 {
+                    snap.param_closures_poly2.insert(pr, (v[0], v[1]));
+                    // Remove monomorphic hint so we don't emit a deopting single-callee `GuardClosureFn`!
+                    snap.param_closures.remove(&pr);
+                }
+            }
+        }
         // Collect raw `SmallValue` upval entries of the caller's closure (`sv.raw() -> caller_uv_idx`)
         // so when inlining a sibling `ProtoJsMethod` / closure callee that captures the EXACT SAME
         // `UpvalCell` (e.g. `HEAD_BYTE_REQUIRED`, `STATE_ARRAY`, `STATE_MAP_KEY` shared across class
@@ -426,18 +522,31 @@ impl FeedbackSnapshot {
                 candidate_callees.push(cfid);
             }
         }
+        for &(c0, c1) in snap.param_closures_poly2.values() {
+            for cfid in [c0, c1] {
+                if cfid != fn_id && !candidate_callees.contains(&cfid) {
+                    candidate_callees.push(cfid);
+                }
+            }
+        }
         // Record `callee_fn_id -> closure_off` from `ProtoJsMethod` PIC entries to inspect callee upvals!
         let mut callee_cl_offs: HashMap<u32, usize> = HashMap::new();
         for (slot_idx, hint) in &snap.ic_hints {
-            if let &IcHint::ProtoJsMethod { fn_id: cfid, .. } = hint
-                && cfid != fn_id
-            {
-                if !candidate_callees.contains(&cfid) {
+            match *hint {
+                IcHint::ProtoJsMethod { fn_id: cfid, .. } if cfid != fn_id => {
+                    if !candidate_callees.contains(&cfid) {
+                        candidate_callees.push(cfid);
+                    }
+                    if let Some(cl_off) = pic_proto_closure_off(vm, &pics[*slot_idx as usize], cur_epoch) {
+                        callee_cl_offs.entry(cfid).or_insert(cl_off);
+                    }
+                }
+                IcHint::ProtoJsGetter { fn_id: cfid, .. }
+                    if cfid != fn_id && !candidate_callees.contains(&cfid) =>
+                {
                     candidate_callees.push(cfid);
                 }
-                if let Some(cl_off) = pic_proto_closure_off(vm, &pics[*slot_idx as usize], cur_epoch) {
-                    callee_cl_offs.entry(cfid).or_insert(cl_off);
-                }
+                _ => {}
             }
         }
         if let Some(m) = vm.modules.get(mod_id as usize) {
@@ -726,6 +835,72 @@ fn classify_live_pic(
                                 holder_is_overflow: kind == PIC_PROTO_OVERFLOW,
                                 proto_hops: 1,
                             });
+                        }
+                    }
+                }
+            }
+        }
+    } else if kind == PIC_PROTO_GETTER
+        && epoch == cur_gc_epoch
+        && e0.shape_id != 0
+        && e0.shape_id < 0x4000_0000
+        && vm.shapes.is_valid_id(e0.shape_id)
+        && !vm.shapes.is_dict(e0.shape_id)
+    {
+        // `LLP 0030.003` §2.1.3: classify monomorphic same-module prototype getter (`StackPool.length`).
+        let holder_off = e0.aux_u32 as usize;
+        let cl_len = vm.heap.cage_len();
+        if holder_off != 0 && holder_off + 16 <= cl_len {
+            let cage = vm.heap.cage_base();
+            let h_hdr = unsafe { *(cage.add(holder_off) as *const ibex_heap::CellHeader) };
+            if h_hdr.kind() == Some(ibex_heap::CellKind::Object) {
+                let hic = h_hdr.aux() as u32;
+                let acc_sv_opt = if e0.slot < hic && holder_off + 16 + (e0.slot as usize) * 4 + 4 <= cl_len {
+                    Some(unsafe {
+                        *(cage.add(holder_off + 16 + (e0.slot as usize) * 4) as *const ibex_value::SmallValue)
+                    })
+                } else {
+                    let ov_off = unsafe { *(cage.add(holder_off + 8) as *const u32) } as usize;
+                    if ov_off != 0 && ov_off + 16 <= cl_len {
+                        let ov_len = unsafe { *(cage.add(ov_off + 8) as *const u32) };
+                        let rel = e0.slot.saturating_sub(hic);
+                        if rel < ov_len && ov_off + 16 + (rel as usize) * 4 + 4 <= cl_len {
+                            Some(unsafe {
+                                *(cage.add(ov_off + 16 + (rel as usize) * 4) as *const ibex_value::SmallValue)
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(acc_sv) = acc_sv_opt
+                    && acc_sv.tag() == ibex_value::STAG_CELL
+                    && let Some(ap) = acc_sv.as_ptr()
+                {
+                    let aoff = ap.raw() as usize;
+                    if aoff != 0 && aoff + 20 <= cl_len {
+                        let gsv = unsafe { *(cage.add(aoff + 16) as *const ibex_value::SmallValue) };
+                        if gsv.tag() == ibex_value::STAG_OBJECT
+                            && let Some(gp) = gsv.as_ptr()
+                        {
+                            let goff = gp.raw() as usize;
+                            if goff != 0 && goff + 24 <= cl_len {
+                                let gh = unsafe { *(cage.add(goff) as *const ibex_heap::CellHeader) };
+                                let gmod = unsafe {
+                                    (*(cage.add(goff) as *const ibex_heap::ClosureCell)).module_id
+                                };
+                                if gh.kind() == Some(ibex_heap::CellKind::Closure)
+                                    && gmod == vm.state.cur_module_id
+                                {
+                                    return Some(IcHint::ProtoJsGetter {
+                                        recv_shape_id: e0.shape_id,
+                                        proto_mutation_epoch: proto_mut_epoch,
+                                        fn_id: gh.extra,
+                                    });
+                                }
+                            }
                         }
                     }
                 }

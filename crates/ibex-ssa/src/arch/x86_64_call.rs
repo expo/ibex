@@ -60,6 +60,40 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
+    /// Pure non-deopting `IsClosureFn(val, fn_id) -> bool` (`LLP 0030.003` §2.1.4): returns `1`
+    /// iff `val` is a same-module `CELL_CLOSURE` matching `fn_id`, else `0` (zero deopt!).
+    pub(super) fn emit_is_closure_fn(&mut self, dst: ValId, val: ValId, fn_id: u32) {
+        self.load_gp(SCR0, val);
+        let lbl_false = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_false);
+            a.mov32_rr(SCR2, SCR0);
+            a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
+            a.jcc(Cc::Ne, lbl_false);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, lbl_false);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4);
+            a.cmp32_ri(SCR1, fn_id as i32);
+            a.jcc(Cc::Ne, lbl_false);
+            a.mov_ri32(SCR0, 1);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_false);
+            a.xor32_rr(SCR0, SCR0);
+            a.buf.bind(lbl_done);
+        }
+        self.store_gp(dst, SCR0);
+    }
+
     /// Emit fast direct JIT-to-JIT / AOT call sequence when `callee` is a same-module
     /// `CELL_CLOSURE` with a compiled `vm->jit_fns[cfid]`, bypassing `CompactCall*Noleaf` C FFI!
     ///

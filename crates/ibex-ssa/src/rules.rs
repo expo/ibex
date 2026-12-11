@@ -517,6 +517,58 @@ pub fn run_rules(hir: &mut HirFunction) {
                         }
                     }
                 }
+                HirOp::GetByVal { obj, key, deopt } => {
+                    // Fold `GetByVal(GuardTypedArray(kind), BoxF64(f))` -> `BoxF64(LoadTypedArrayElem(obj, F64ToI32(f), kind))`!
+                    // Unlocks GC-free `LoadTaDataPtr` + `LoadTaElemFast` + `F64Cmp` in `CachedKeyDecoder.find`
+                    // (where `record.bytes` enters the inner byte loop via a block param simplified to `GuardTypedArray`!).
+                    if let HirOp::GuardTypedArray { kind, .. } = hir.inst(obj).op {
+                        let idx_f64 = match hir.inst(key).op {
+                            HirOp::BoxF64(inner) => Some(inner),
+                            _ => None,
+                        };
+                        if let Some(fv) = idx_f64 {
+                            let bc_pc = hir.insts[idx].bc_pc;
+                            let i_iid = crate::hir::InstId(hir.insts.len() as u32);
+                            let i_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(i_iid);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: i_iid,
+                                val: i_v,
+                                ty: ValueType::UNBOXED_I32,
+                                op: HirOp::F64ToI32(fv),
+                                bc_pc,
+                                dead: false,
+                            });
+                            let ld_iid = crate::hir::InstId(hir.insts.len() as u32);
+                            let ld_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(ld_iid);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: ld_iid,
+                                val: ld_v,
+                                ty: ValueType::UNBOXED_F64,
+                                op: HirOp::LoadTypedArrayElem {
+                                    ta: obj,
+                                    idx: i_v,
+                                    kind,
+                                    deopt,
+                                },
+                                bc_pc,
+                                dead: false,
+                            });
+                            let target_iid = crate::hir::InstId(idx as u32);
+                            for bl in &mut hir.blocks {
+                                if let Some(pos) = bl.insts.iter().position(|&id| id == target_iid) {
+                                    bl.insts.insert(pos, ld_iid);
+                                    bl.insts.insert(pos, i_iid);
+                                    break;
+                                }
+                            }
+                            hir.insts[idx].op = HirOp::BoxF64(ld_v);
+                            hir.insts[idx].ty = ValueType::TAGGED_NUMBER;
+                            changed = true;
+                        }
+                    }
+                }
                 HirOp::GetLength { obj, .. } => {
                     // `GetLength` on a `GuardTypedArray` (or `GuardPackedDoubleArr`) is a pure
                     // `I32ToF64(ArrOrTaLen(obj))` — zero `MAY_GC` / `CALL_ALL`!

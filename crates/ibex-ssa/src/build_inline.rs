@@ -206,6 +206,11 @@ fn resolve_ssa_callee_hint(
                 return (Some(fn_id as u32), None, false);
             }
             HirOp::EntryReg(r) => {
+                if snap.param_closures_poly2.contains_key(&r) {
+                    // Explicitly polymorphic 2-way callback param — let `run_post_ssa_poly2_callback_inlining`
+                    // emit a non-deopting 3-way diamond instead of falling back to default-param upval!
+                    return (None, None, true);
+                }
                 if let Some(&cfid) = snap.param_closures.get(&r) {
                     return (Some(cfid), None, true);
                 }
@@ -351,7 +356,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
     Some(ret_val)
 }
 
-fn callee_get_ids_have_inline_hints(
+pub(crate) fn callee_get_ids_have_inline_hints(
     insts: &[ibex_bc::decode::DecodedInst],
     callee_fn_id: u32,
     snap: &FeedbackSnapshot,
@@ -369,7 +374,7 @@ fn callee_get_ids_have_inline_hints(
     true
 }
 
-fn is_pure_leaf_body(
+pub(crate) fn is_pure_leaf_body(
     insts: &[ibex_bc::decode::DecodedInst],
     allow_uv0: bool,
     allow_this: bool,
@@ -510,7 +515,7 @@ pub(crate) fn try_inline_pure_leaf(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_pure_leaf_body(
+pub(crate) fn lower_pure_leaf_body(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
     bb: BlockId,

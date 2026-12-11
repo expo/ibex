@@ -1069,6 +1069,9 @@ impl<'a> X64Emitter<'a> {
             HirOp::GuardClosureFn { val, fn_id, deopt } => {
                 self.emit_guard_closure_fn(*val, *fn_id, *deopt);
             }
+            HirOp::IsClosureFn { val, fn_id } => {
+                self.emit_is_closure_fn(dst, *val, *fn_id);
+            }
             HirOp::ChargeCallFuel { count, deopt } => {
                 // Fast inline fuel decrement with cold `farcode` `SlowBudget` refill (ZERO deopt
                 // when fuel slice hits `<= count` under unlimited fuel, preserving exact `--step-fuel`!

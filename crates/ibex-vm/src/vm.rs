@@ -277,6 +277,9 @@ pub struct Vm {
     /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
     #[cfg(feature = "jit")]
     pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
+    /// Opt-in selective loop-header OSR compile callback (`LLP 0030.003` §2.3, `0 B` when `jit` disabled).
+    #[cfg(feature = "jit")]
+    pub jit_osr_hook: Option<crate::jit_rt::JitOsrHook>,
     /// Opt-in runtime JIT lifecycle hook (called at turn boundaries & `reset_from_template` when `jit_depth == 0`).
     #[cfg(feature = "jit")]
     pub jit_lifecycle_hook: Option<crate::jit_rt::JitLifecycleHook>,
@@ -577,6 +580,8 @@ impl Vm {
             host_seam_registry: None,
             #[cfg(feature = "jit")]
             jit_compile_hook: None,
+            #[cfg(feature = "jit")]
+            jit_osr_hook: None,
             #[cfg(feature = "jit")]
             jit_lifecycle_hook: None,
             #[cfg(feature = "jit")]

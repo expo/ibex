@@ -111,6 +111,10 @@ pub enum JitHelperId {
 #[cfg(feature = "jit")]
 pub type JitCompileHook = Box<dyn FnMut(&mut Vm, u32, u32) -> Option<IbexAotFn>>;
 
+/// Optional selective loop-header OSR compiler callback (`LLP 0030.003` §2.3, `0 B` when `jit` disabled).
+#[cfg(feature = "jit")]
+pub type JitOsrHook = Box<dyn FnMut(&mut Vm, u32, u32, u32) -> Option<IbexAotFn>>;
+
 /// Optional runtime JIT turn-boundary / reset callback (retires dead code slabs safely at `jit_depth == 0`).
 #[cfg(feature = "jit")]
 pub type JitLifecycleHook = Box<dyn FnMut(&mut Vm, bool)>;
@@ -192,28 +196,67 @@ pub unsafe fn ibex_jit_deopt_to_interp_with_reason(
         && status != DISPATCH_OOM
     {
         let mod_id = vm.active_module;
+        // Record any same-module closure parameters on `fp->regs[0..argc]` BEFORE eviction so
+        // 2-way polymorphic callback callers (e.g. `RBush.quickselect` `compareMinX`/`compareMinY`)
+        // capture BOTH observed comparator `fn_id`s on recompile (`LLP 0030.003` §2.1.4)!
+        let mut obs_param_cls: Vec<(u8, u32)> = Vec::new();
+        let argc = (unsafe { (*fp).argc } as usize).min(8);
+        let cage = vm.heap.cage_base();
+        let cl_len = vm.heap.cage_len();
+        if !regs_ptr.is_null() {
+            for r in 0..argc {
+                let v = unsafe { *regs_ptr.add(r) };
+                if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
+                    let off = (v as u32) as usize;
+                    if off != 0 && off + 24 <= cl_len {
+                        let h = unsafe { *(cage.add(off) as *const ibex_heap::CellHeader) };
+                        let cmod = unsafe { *(cage.add(off + 20) as *const u32) };
+                        if h.kind() == Some(ibex_heap::CellKind::Closure) && cmod == mod_id {
+                            obs_param_cls.push((r as u8, h.extra));
+                        }
+                    }
+                }
+            }
+        }
         let ptrs = if let Some(m) = vm.modules.get_mut(mod_id as usize)
             && (fn_id as usize) < m.jit_fns.len()
-            && m.jit_fns[fn_id as usize].is_some()
         {
-            if let Some(pcs) = m.jit_despec_pcs.get_mut(fn_id as usize)
-                && pcs.len() < 8
-                && !pcs.contains(&deopt_pc)
-            {
-                pcs.push(deopt_pc);
-            }
-            let hc = m.jit_hotness[fn_id as usize];
-            if hc > 0xFFF7 {
-                m.jit_hotness[fn_id as usize] = hc - 1;
-                None
-            } else {
-                m.jit_fns[fn_id as usize] = None;
-                let prev_ev = m.jit_evictions.get(fn_id as usize).copied().unwrap_or(2);
-                if let Some(e) = m.jit_evictions.get_mut(fn_id as usize) {
-                    *e = e.saturating_add(1);
+            // Retire any active OSR entry for `fn_id` immediately on first speculation deopt so
+            // a deopting OSR loop can NEVER self-reenter on the next budget refill (`LLP 0030.003` §2.3.1)!
+            for entry in &mut m.jit_osr_fns {
+                if entry.0 == fn_id && entry.2.is_some() {
+                    entry.2 = None;
                 }
-                m.jit_hotness[fn_id as usize] = if prev_ev == 0 { 8 } else { u16::MAX };
-                Some((m.jit_fns.as_mut_ptr(), m.jit_hotness.as_mut_ptr()))
+            }
+            if m.jit_fns[fn_id as usize].is_some() {
+                if let Some(poly) = m.jit_param_poly2.get_mut(fn_id as usize) {
+                    for &(pr, cfid) in &obs_param_cls {
+                        if poly.len() < 8 && !poly.contains(&(pr, cfid)) {
+                            poly.push((pr, cfid));
+                        }
+                    }
+                }
+                if let Some(pcs) = m.jit_despec_pcs.get_mut(fn_id as usize)
+                    && pcs.len() < 8
+                    && !pcs.contains(&deopt_pc)
+                {
+                    pcs.push(deopt_pc);
+                }
+                let hc = m.jit_hotness[fn_id as usize];
+                if hc > 0xFFF7 {
+                    m.jit_hotness[fn_id as usize] = hc - 1;
+                    None
+                } else {
+                    m.jit_fns[fn_id as usize] = None;
+                    let prev_ev = m.jit_evictions.get(fn_id as usize).copied().unwrap_or(2);
+                    if let Some(e) = m.jit_evictions.get_mut(fn_id as usize) {
+                        *e = e.saturating_add(1);
+                    }
+                    m.jit_hotness[fn_id as usize] = if prev_ev == 0 { 8 } else { u16::MAX };
+                    Some((m.jit_fns.as_mut_ptr(), m.jit_hotness.as_mut_ptr()))
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -325,6 +368,59 @@ pub unsafe extern "C" fn ibex_slow_jit_compile(
     {
         // Permanently mark uncompilable / over-cap so we never re-enter slow compile on hot loops.
         m.jit_hotness[fn_id as usize] = u16::MAX;
+    }
+    compiled
+}
+
+/// Selective same-frame loop-header OSR lookup/compile hook called ONLY from `dispatch.c`
+/// `L_refill_budget` on taken backward jumps after `ibex_slow_budget > 0` (`LLP 0030.003` §2.3).
+///
+/// Enforces all Pass 2 safety invariants:
+/// - Returns `None` if `vm->jit_depth >= AOT_MAX_DEPTH`, `osr_pc == 0`, or `(int32_t)fp->mod_id < 0`
+///   (constructor frame).
+/// - Once `(fn_id, osr_pc)` is recorded as `None` (declined OR retired on first speculation deopt),
+///   returns `None` in O(1) without re-compiling or self-reentering!
+#[cfg(feature = "jit")]
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_jit_osr(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    osr_pc: u32,
+) -> Option<IbexAotFn> {
+    if osr_pc == 0 || fp.is_null() {
+        return None;
+    }
+    let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    if vm.state.jit_depth >= crate::abi::AOT_MAX_DEPTH {
+        return None;
+    }
+    let fn_id = unsafe { (*fp).fn_id };
+    let mod_id_raw = unsafe { (*fp).mod_id };
+    if (mod_id_raw as i32) < 0 || mod_id_raw != vm.active_module {
+        return None;
+    }
+    let mod_id = vm.active_module;
+    if let Some(m) = vm.modules.get(mod_id as usize) {
+        // Don't OSR-compile a function that is already entry-compiled (or just waiting for its hotness
+        // countdown to finish its 2nd call) — OSR is strictly for cold-entry / 1-call hot-loop functions!
+        if (fn_id as usize) < m.jit_fns.len() && m.jit_fns[fn_id as usize].is_some() {
+            return None;
+        }
+        if let Some(&(_, _, cached)) = m
+            .jit_osr_fns
+            .iter()
+            .find(|&&(fid, pc, _)| fid == fn_id && pc == osr_pc)
+        {
+            return cached;
+        }
+    }
+    let mut hook = vm.jit_osr_hook.take()?;
+    let compiled = hook(vm, mod_id, fn_id, osr_pc);
+    vm.jit_osr_hook = Some(hook);
+    if let Some(m) = vm.modules.get_mut(mod_id as usize) {
+        m.jit_osr_fns.push((fn_id, osr_pc, compiled));
     }
     compiled
 }

@@ -1323,3 +1323,158 @@ fn jit_x86_64_llp0030_000_no_cliff_lowering_getters_despec_and_step_fuel() {
         assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "llp0030.000 case '{name}' stepped fuel mismatch");
     }
 }
+
+/// End-to-end verification of `LLP 0030.001`–`0030.003`:
+/// 1. `PIC_PROTO_GETTER` inlining + prototype-mutation invalidation + exact `--step-fuel`,
+/// 2. 2-way polymorphic closure callback inlining (`compareMinX`/`compareMinY` + 3rd-callee fallback),
+/// 3. Mixed-inline-cap same-shape `GetById` (`object_a` cap 4 vs `object_b` cap 2 sharing `shape_id`),
+/// 4. Nested-frame same-frame loop-header OSR (child loop triggers OSR on 1st call, returns value
+///    into parent `dst_reg`, handles mid-OSR exception caught by parent `try/catch`, mid-OSR deopt
+///    retiring OSR entry without re-entry, `gc_stress=true`, and exact `--step-fuel 13` parity!).
+#[cfg(all(feature = "jit", target_arch = "x86_64"))]
+#[test]
+fn jit_x86_64_llp0030_001_to_003_getters_poly2_inline_cap_and_nested_osr() {
+    let cases: &[(&str, &str, u16)] = &[
+        (
+            "proto_getter_inlining_and_mutation",
+            r#"
+            "use strict";
+            class Stack {
+                constructor() { this.arr = [1, 2, 3]; }
+                get size() { return this.arr.length; }
+            }
+            function sumLen(s, n) {
+                let acc = 0;
+                for (let i = 0; i < n; i++) acc = (acc + s.size) | 0;
+                return acc;
+            }
+            const st = new Stack();
+            let total = 0;
+            for (let k = 0; k < 20; k++) total = (total + sumLen(st, 8)) | 0;
+            Object.defineProperty(Stack.prototype, "size", { get() { return 99; } });
+            total = (total + sumLen(st, 4)) | 0;
+            total;
+            "#,
+            3,
+        ),
+        (
+            "poly2_callback_inlining_and_3rd_fallback",
+            r#"
+            "use strict";
+            function cmpX(a, b) { return a.x - b.x; }
+            function cmpY(a, b) { return a.y - b.y; }
+            function cmpZ(a, b) { return (a.x + a.y) - (b.x + b.y); }
+            function countLess(arr, cmp) {
+                let c = 0;
+                for (let i = 1; i < arr.length; i++) {
+                    if (cmp(arr[i - 1], arr[i]) < 0) c += 1;
+                }
+                return c;
+            }
+            const pts = [];
+            for (let i = 0; i < 20; i++) pts.push({ x: (i * 7) % 13, y: (i * 5) % 11 });
+            let acc = 0;
+            for (let k = 0; k < 25; k++) acc += countLess(pts, cmpX);
+            for (let k = 0; k < 25; k++) acc += countLess(pts, cmpY);
+            for (let k = 0; k < 10; k++) acc += countLess(pts, cmpZ);
+            acc;
+            "#,
+            3,
+        ),
+        (
+            "mixed_inline_cap_same_shape_get_by_id",
+            r#"
+            "use strict";
+            function readC(list) {
+                let s = 0;
+                for (let i = 0; i < list.length; i++) s = (s + list[i].c) | 0;
+                return s;
+            }
+            // Literal object gets inline_cap >= 4, while dynamic `{}` starts with default inline_cap
+            // and transitions through the same shapes when adding properties a, b, c, d, e!
+            const a = { a: 1, b: 2, c: 10, d: 4, e: 5 };
+            const b = {}; b.a = 1; b.b = 2; b.c = 20; b.d = 4; b.e = 5;
+            const list = [a, b, a, b, a, b];
+            let tot = 0;
+            for (let k = 0; k < 20; k++) tot = (tot + readC(list)) | 0;
+            tot;
+            "#,
+            3,
+        ),
+        (
+            "nested_frame_osr_return_throw_and_mid_deopt",
+            r#"
+            "use strict";
+            function hotChild(n, mode) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    if (mode === 1 && i === 18000) throw new Error("osr-boom");
+                    if (mode === 2 && i === 18000) s = "ok:" + s;
+                    else s = (s + (i & 15)) | 0;
+                }
+                return s;
+            }
+            function parentDriver() {
+                const r0 = hotChild(22000, 0);
+                let caught = "none";
+                try { hotChild(22000, 1); } catch (e) { caught = e.message; }
+                const r2 = hotChild(18005, 2);
+                return r0 + "|" + caught + "|" + r2;
+            }
+            parentDriver();
+            "#,
+            50,
+        ),
+    ];
+
+    for &(name, src, thresh) in cases {
+        let (interp_out, interp_fuel) = run_interp(src, None, false);
+        let (jit_out, jit_fuel, compiled) = run_jit(src, thresh, false, true);
+        assert!(compiled >= 1, "llp0030.001..003 case '{name}' expected >=1 compiled/OSR fn");
+        assert_eq!(jit_out, interp_out, "llp0030.001..003 case '{name}' output mismatch");
+        assert_eq!(jit_fuel, interp_fuel, "llp0030.001..003 case '{name}' fuel_spent mismatch");
+
+        let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, thresh, true, true);
+        assert_eq!(jit_gc_out, interp_out, "llp0030.001..003 case '{name}' GC_STRESS mismatch");
+        assert_eq!(jit_gc_fuel, interp_fuel, "llp0030.001..003 case '{name}' GC_STRESS fuel mismatch");
+
+        // Verify exact `--step-fuel 13` parity (including OSR `DISPATCH_BUDGET` pause & resume!).
+        let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut ivm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 13,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut iout = ivm.run_module_stepped(ibc.clone()).unwrap();
+        while matches!(iout, RunOutcome::OutOfFuel) {
+            iout = ivm.resume_with_fuel(13).unwrap();
+        }
+        let RunOutcome::Completed(ires) = iout else { unreachable!() };
+        assert_eq!(ivm.format_value(ires), interp_out);
+        let interp_stepped_fuel = ivm.fuel_spent();
+
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 13,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            thresh,
+        );
+        let mut out = vm.run_module_stepped(ibc).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(13).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else { unreachable!() };
+        assert_eq!(vm.format_value(res), interp_out, "llp0030.001..003 case '{name}' stepped output mismatch");
+        assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "llp0030.001..003 case '{name}' stepped fuel mismatch");
+    }
+}

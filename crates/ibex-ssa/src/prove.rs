@@ -991,7 +991,20 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                             && !loop_mutated_slots.contains(&slot1)
                     }
                     HirOp::GetLength { obj, .. } => {
+                        // NEVER hoist `GetLength` on an unguarded arbitrary object (it may invoke a
+                        // user `get length()` getter with observable side effects & call-entry fuel!).
+                        // Only hoist when `obj` is provably a String, TypedArray, or PackedDouble Array!
+                        let known_builtin_len = str_guarded_vals.contains_key(&obj)
+                            || matches!(
+                                hir.inst(obj).op,
+                                HirOp::GuardInlineAsciiStr { .. }
+                                    | HirOp::GuardTypedArray { .. }
+                                    | HirOp::GuardPackedDoubleArr { .. }
+                                    | HirOp::AllocArr { .. }
+                                    | HirOp::AllocArrBuf { .. }
+                            );
                         allow_deopt_hoist
+                            && known_builtin_len
                             && (str_guarded_vals.contains_key(&obj)
                                 || (!loop_has_call_or_gc && !loop_has_mut_arr_len))
                     }

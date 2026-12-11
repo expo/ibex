@@ -15,11 +15,14 @@ pub(crate) mod build_calls;
 pub(crate) mod build_cfg;
 pub(crate) mod build_inline;
 pub(crate) mod build_inline_cfg;
+pub(crate) mod build_inline_extra;
 pub(crate) mod build_inline_helpers;
 pub mod check;
 pub mod driver_obj;
 pub mod hir;
 pub mod lir;
+#[cfg(feature = "jit")]
+pub(crate) mod osr;
 pub mod prove;
 pub(crate) mod prove_loops;
 pub mod rules;
@@ -117,8 +120,11 @@ fn build_and_opt_lir(
     if opt_on {
         rules::run_rules(&mut hir);
         let inl1 = build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap);
+        // Run 2-way polymorphic callback inlining BEFORE `run_post_ssa_cfg_inlining` so a default-param
+        // `upval_closures` fallback (`defaultCompare`) never shadows `snap.param_closures_poly2`!
+        let inl3 = build_inline_extra::run_post_ssa_poly2_callback_inlining(&mut hir, view, snap);
         let inl2 = build_inline_cfg::run_post_ssa_cfg_inlining(&mut hir, view, snap, &cfg.build.despec_pcs);
-        if inl1 + inl2 > 0 {
+        if inl1 + inl2 + inl3 > 0 {
             rules::run_rules(&mut hir);
         }
     }
@@ -132,6 +138,22 @@ fn build_and_opt_lir(
     {
         return Err(CompileError::Build(BuildError::NotWorthCompiling));
     }
+    let lir = optimize_and_lower_lir(&mut hir, view, snap, cfg)?;
+    Ok((hir, lir))
+}
+
+/// Shared optimization (`prove`/GVN/LICM/`sink`), LIR register allocation, and verification tail
+/// used by both entry compilation and selective loop-header OSR (`osr.rs`).
+pub(crate) fn optimize_and_lower_lir(
+    hir: &mut HirFunction,
+    _view: &ModuleView<'_>,
+    _snap: &FeedbackSnapshot,
+    cfg: &CompileConfig,
+) -> Result<LirFunction, CompileError> {
+    let opt_on = cfg.optimize && std::env::var("IBEX_SSA_NO_OPT").as_deref() != Ok("1");
+    if opt_on && hir.entry_bc_pc != 0 {
+        rules::run_rules(hir);
+    }
     // Adaptive pass schedule (`LLP 0030.001` §2.1): loop-free functions skip `prove x2`/LICM/sink!
     let has_loop = hir.blocks.iter().any(|b| match b.term {
         hir::Terminator::Jump { is_backedge, .. } => is_backedge,
@@ -142,27 +164,27 @@ fn build_and_opt_lir(
     });
     if opt_on {
         if cfg.verify_always {
-            check_hir(&hir).map_err(CompileError::Verify)?;
+            check_hir(hir).map_err(CompileError::Verify)?;
         }
         if has_loop && std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
             let live_insts = hir.insts.iter().filter(|i| !i.dead).count();
-            prove::run_prove_and_opt(&mut hir);
-            rules::run_rules(&mut hir);
+            prove::run_prove_and_opt(hir);
+            rules::run_rules(hir);
             // Only run the second prove+LICM pass on compact/numeric loops (skip on huge 800+ inst dispatchers!).
             if live_insts <= 800 {
-                prove::run_prove_and_opt(&mut hir);
-                rules::run_rules(&mut hir);
-                prove::run_gvn_and_bce_only(&mut hir);
-                sink::vectorize_u8_sum_loops(&mut hir);
+                prove::run_prove_and_opt(hir);
+                rules::run_rules(hir);
+                prove::run_gvn_and_bce_only(hir);
+                sink::vectorize_u8_sum_loops(hir);
             }
             if cfg.verify_always {
-                check_hir(&hir).map_err(CompileError::Verify)?;
+                check_hir(hir).map_err(CompileError::Verify)?;
             }
         }
         if has_loop && cfg.alloc_sinking && std::env::var("IBEX_SSA_NO_SINK").as_deref() != Ok("1") {
-            let sunk = sink::run_allocation_sinking(&mut hir);
+            let sunk = sink::run_allocation_sinking(hir);
             if sunk > 0 && cfg.verify_always {
-                check_hir(&hir).map_err(CompileError::Verify)?;
+                check_hir(hir).map_err(CompileError::Verify)?;
             }
         }
     }
@@ -170,11 +192,11 @@ fn build_and_opt_lir(
         TargetArch::X86_64 => lir::NUM_ALLOC_FP_X64,
         TargetArch::Aarch64 => lir::NUM_ALLOC_FP_ARM64,
     };
-    let lir = lir::allocate_registers_for_target(&hir, cfg.clobber_dead, max_fp);
+    let lir = lir::allocate_registers_for_target(hir, cfg.clobber_dead, max_fp);
     if cfg.verify_always {
-        check_lir(&hir, &lir).map_err(CompileError::Verify)?;
+        check_lir(hir, &lir).map_err(CompileError::Verify)?;
     }
-    Ok((hir, lir))
+    Ok(lir)
 }
 
 /// Compile one `.ibc` function through the complete SSA pipeline and return its `HirFunction`,

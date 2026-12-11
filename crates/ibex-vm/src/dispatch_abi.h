@@ -511,6 +511,7 @@ extern int32_t ibex_aot_dispatch_interpreted(VmState *vm, CallFrame *nxt, uint32
 extern int32_t ibex_jit_deopt_to_interp(VmState *vm, CallFrame *fp, uint32_t deopt_pc, uint64_t *out_ret) IBEX_COLD;
 #ifdef IBEX_JIT
 extern IbexAotFn ibex_slow_jit_compile(VmState *vm, uint32_t fn_id) IBEX_COLD;
+extern IbexAotFn ibex_slow_jit_osr(VmState *vm, CallFrame *fp, uint32_t osr_pc) IBEX_COLD;
 #endif
 extern int32_t ibex_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const IbexAotFn *fns_ptr, size_t num_fns);
 

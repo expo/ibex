@@ -293,6 +293,18 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
+        // Record initial `param_closures` on the first compile so if this function later deopts
+        // on a 2nd callback closure (e.g. `RBush.quickselect` receiving `compareMinX` then `compareMinY`),
+        // `jit_param_poly2` has BOTH closures `(c0, c1)` for 2-way polymorphic callback inlining!
+        if let Some(m) = vm.modules.get_mut(mod_id as usize)
+            && let Some(poly) = m.jit_param_poly2.get_mut(fn_id as usize)
+        {
+            for (&pr, &cfid) in &snap.param_closures {
+                if poly.len() < 8 && !poly.contains(&(pr, cfid)) {
+                    poly.push((pr, cfid));
+                }
+            }
+        }
         let mut compile_cfg = vm
             .jit_engine_state
             .as_ref()
@@ -371,6 +383,65 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         }
     }));
 
+    vm.jit_osr_hook = Some(Box::new(move |vm: &mut Vm, mod_id: u32, fn_id: u32, osr_pc: u32| {
+        if let Some(max_fn) = env_max_fn
+            && fn_id > max_fn
+        {
+            return None;
+        }
+        if let Some(only_fn) = env_only_fn
+            && fn_id != only_fn
+        {
+            return None;
+        }
+        ibex_vm::jit_rt::ensure_jit_root_stack(vm);
+        let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
+        let compile_cfg = vm
+            .jit_engine_state
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<JitEngine>())
+            .map(|e| e.config.clone())
+            .unwrap_or_default();
+        let t_comp0 = if env_stats { Some(std::time::Instant::now()) } else { None };
+        let compiled = {
+            let m = vm.modules.get(mod_id as usize)?;
+            let view = m.view();
+            match crate::osr::compile_osr_host_detailed(&view, fn_id, osr_pc, &snap, compile_cfg) {
+                Ok((_, lir, c)) => {
+                    if let Some(t0) = t_comp0 {
+                        eprintln!(
+                            "[ibex-jit-stats] OSR compiled mod={mod_id} fn#{fn_id}@{osr_pc} us={} hot={}B far={}B roots={}",
+                            t0.elapsed().as_micros(),
+                            c.hot_len,
+                            c.farcode_len(),
+                            lir.num_root_slots,
+                        );
+                    }
+                    c
+                }
+                Err(_e) => {
+                    if env_trace {
+                        eprintln!("[ibex-jit] OSR declined mod={mod_id} fn#{fn_id}@{osr_pc}: {_e}");
+                    }
+                    return None;
+                }
+            }
+        };
+        let eng = vm
+            .jit_engine_state
+            .as_mut()
+            .and_then(|s| s.downcast_mut::<JitEngine>())?;
+        #[cfg(unix)]
+        {
+            eng.publish_code(&compiled.bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = compiled;
+            None
+        }
+    }));
+
     vm.jit_lifecycle_hook = Some(Box::new(move |vm: &mut Vm, retire_live: bool| {
         if let Some(eng) = vm
             .jit_engine_state
@@ -383,6 +454,7 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
                 for m in &mut vm.modules {
                     m.jit_fns.fill(None);
                     m.jit_hotness.fill(hotness_threshold.max(1));
+                    m.jit_osr_fns.clear();
                 }
             }
             if vm.state.jit_depth == 0 && vm.roots.active_frames == 0 {
