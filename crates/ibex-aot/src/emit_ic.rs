@@ -6,10 +6,11 @@
 //! - Cached `(obj_ptr, obj_hdr)` slots are tracked only within a straight-line basic block
 //!   (statically cleared at every label, call, construct, shape-mutating/element/cell store or
 //!   delete, jump/return/throw, and whenever the object register is written).
-//! - A CSE slot is populated ONLY on a fast shape-preserving PIC hit (`GetById` or inline
-//!   `PIC_OWN_INLINE`/`PIC_OWN_OVERFLOW` `PutById`, never on slow/polymorphic paths).
-//! - Every cold slow path (`EmitCtx::check_slow`, `cold_pic_put_poly`) reachable while a CSE
-//!   slot is live resets `_cse_hdr_{slot} = 0u`, so any getter, setter, shape transition,
+//! - A `GetById` populates its slot from the header it just read, and clears it again if it takes
+//!   the slow path (which may run a getter). A `PutById` populates it only after an inline store
+//!   that keeps the shape.
+//! - Every other cold path (`EmitCtx::check_slow`, `compact_put_by_id`) reachable while a slot is
+//!   live resets `_cse_hdr_{slot} = 0u`, so any getter, setter, shape transition,
 //!   `valueOf`/`toString`, Proxy trap, or moving GC immediately invalidates the cache before
 //!   the next consumer reads or writes the object.
 //!
@@ -58,16 +59,11 @@ impl GetByIdCsePlan {
 /// check inline in `{prefix}_compact_call` when `has_dispatch_leaves` is true (`LLP 0024.003` §2.1).
 /// @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT compact helpers
 pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_leaves: bool) {
-    let _ = writeln!(out, "#define {prefix}_try_mega_get_key ibex_aot_try_mega_get_key");
     let _ = writeln!(
         out,
         "static inline int {prefix}_try_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, uint64_t *out_val) {{ return ibex_aot_try_mega_get_key(vm, cage, o, sh, ic, (vm->cur_module_id << 16) | (uint32_t)atom_id, out_val); }}"
     );
-    let _ = writeln!(out, "#define {prefix}_cold_pic_get_extra ibex_aot_cold_pic_get_extra");
-    let _ = writeln!(out, "#define {prefix}_cold_pic_put_poly ibex_aot_cold_pic_put_poly");
-    let _ = writeln!(out, "#define {prefix}_pic_get_synth_cell ibex_aot_pic_get_synth_cell");
     let _ = writeln!(out, "#define {prefix}_compact_get_by_id ibex_aot_compact_get_by_id");
-    let _ = writeln!(out, "#define {prefix}_try_put_arr_len ibex_aot_try_put_arr_len");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_id ibex_aot_compact_put_by_id");
     let _ = writeln!(out, "#define {prefix}_compact_get_by_val ibex_aot_compact_get_by_val");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_val ibex_aot_compact_put_by_val");
