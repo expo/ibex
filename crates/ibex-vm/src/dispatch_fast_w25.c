@@ -1125,3 +1125,116 @@ int ibex_try_coll_obj_grow_and_insert_fast(
     check_write_barrier(vm, cage, col_off, ht_off);
     return 1;
 }
+
+/* ============================================================================
+ * 7. Out-of-line cold helpers split out of `ibex_dispatch_enter` to slash L1i
+ *    footprint (~104 KB -> ~75 KB) and register-spill pressure!
+ * ============================================================================ */
+
+int ibex_pic_get_obj_non_obj_ool(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t ov,
+    const Pic4 *pic,
+    uint64_t *out_callee
+) {
+    if ((ov & PTAG_MASK) == PTAG_STRING) {
+        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, pic, out_callee);
+    }
+    if (ov < FIRST_TAG_BITS) {
+        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, pic, out_callee);
+    }
+    if ((ov & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *obj = cage + (uint32_t)ov;
+    uint64_t ohdr; memcpy(&ohdr, obj, 8);
+    uint32_t meta = (uint32_t)ohdr;
+    uint32_t kind = meta & 0xffu;
+    uint32_t synth = 0u;
+    if (kind == CELL_ARRAY) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props != 0u) {
+            if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
+            if (proto == vm->array_proto) {
+                uint32_t psh; memcpy(&psh, cage + props + 4, 4);
+                if (psh < 0x80000000u) synth = psh | 0x80000000u;
+            }
+        } else if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
+    } else if (kind == CELL_MAP) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto != 0u) synth = (proto == vm->map_proto) ? SYNTH_SHAPE_MAP : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
+    } else if (kind == CELL_SET) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000001u | proto) : 0u);
+    } else if (kind == CELL_REGEXP) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 24, 4);
+        if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
+    } else if (kind == CELL_PROMISE) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 20, 4);
+        if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
+    } else if (kind == CELL_WEAKMAP) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
+    } else if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+        uint32_t ab_off, props;
+        memcpy(&ab_off, obj + 8, 4);
+        memcpy(&props, obj + 32, 4);
+        if (ab_off != 0u && props == 0u) {
+            const uint8_t *ab = cage + ab_off;
+            uint32_t ab_meta, ab_h;
+            memcpy(&ab_meta, ab, 4);
+            memcpy(&ab_h, ab + 16, 4);
+            const uint8_t *_ep; uint32_t _el;
+            if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
+                && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
+                synth = SYNTH_SHAPE_TYPED_ARRAY;
+            }
+        }
+    } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {
+        uint32_t proto, props;
+        memcpy(&proto, obj + 8, 4);
+        memcpy(&props, obj + 16, 4);
+        if (props != 0u) {
+            if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
+            if (proto == vm->function_proto) {
+                uint32_t psh; memcpy(&psh, cage + props + 4, 4);
+                if (psh < 0x40000000u) synth = psh | 0x40000000u;
+            }
+        } else if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
+    }
+    return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_callee) : 0;
+}
+
+int ibex_call_dataview_fast_ool(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+}
+
+int ibex_call_cap_fast_ool(
+    VmState *vm,
+    const uint8_t *nf,
+    uint64_t nhdr,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    return ibex_try_call_cap_fast(vm, nf, nhdr, args, argc, out_res);
+}

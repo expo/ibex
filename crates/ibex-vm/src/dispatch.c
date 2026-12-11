@@ -1303,13 +1303,13 @@ L_call_native_slow: {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
             if (__builtin_expect(nbid == BID_INVOKE_HOST_CAP, 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
-                if (__builtin_expect(ibex_try_call_cap_fast(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
+                if (__builtin_expect(ibex_call_cap_fast_ool(vm, nf, nhdr, slow_args, slow_argc, &nres), 1)) {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
             } else if (__builtin_expect((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64), 0)) {
                 uint64_t nres = ETAG_UNDEFINED;
-                if (__builtin_expect(ibex_try_call_dataview_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
+                if (__builtin_expect(ibex_call_dataview_fast_ool(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres), 1)) {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }

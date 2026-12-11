@@ -1235,6 +1235,31 @@ IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
     return 0;
 }
 
+extern int ibex_pic_get_obj_non_obj_ool(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t ov,
+    const Pic4 *pic,
+    uint64_t *out_callee
+);
+extern int ibex_call_dataview_fast_ool(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint32_t bid,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+);
+extern int ibex_call_cap_fast_ool(
+    VmState *vm,
+    const uint8_t *nf,
+    uint64_t nhdr,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+);
+
 IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     const VmState *vm,
     const uint8_t *cage,
@@ -1242,116 +1267,56 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     const Pic4 *pic,
     uint64_t *out_callee
 ) {
-    if (__builtin_expect((ov & PTAG_MASK) == PTAG_STRING, 0)) {
-        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, pic, out_callee);
+    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) {
+        return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
     }
-    if (__builtin_expect(ov < FIRST_TAG_BITS, 0)) {
-        return inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, pic, out_callee);
-    }
-    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     const uint8_t *obj = cage + (uint32_t)ov;
     uint64_t ohdr; memcpy(&ohdr, obj, 8);
     uint32_t meta = (uint32_t)ohdr;
-    uint32_t kind = meta & 0xffu;
-    if (__builtin_expect(kind != CELL_OBJECT, 0)) {
-        uint32_t synth = 0u;
-        if (kind == CELL_ARRAY) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 16, 4);
-            if (props != 0u) {
-                if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
-                if (proto == vm->array_proto) {
-                    uint32_t psh; memcpy(&psh, cage + props + 4, 4);
-                    if (psh < 0x80000000u) synth = psh | 0x80000000u;
-                }
-            } else if (proto == vm->array_proto) synth = SYNTH_SHAPE_ARRAY;
-        } else if (kind == CELL_MAP) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto != 0u) synth = (proto == vm->map_proto) ? SYNTH_SHAPE_MAP : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
-        } else if (kind == CELL_SET) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000001u | proto) : 0u);
-        } else if (kind == CELL_REGEXP) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 24, 4);
-            if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
-        } else if (kind == CELL_PROMISE) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 20, 4);
-            if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-        } else if (kind == CELL_WEAKMAP) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
-        } else if (kind == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
-            uint32_t ab_off, props;
-            memcpy(&ab_off, obj + 8, 4);
-            memcpy(&props, obj + 32, 4);
-            if (ab_off != 0u && props == 0u) {
-                const uint8_t *ab = cage + ab_off;
-                uint32_t ab_meta, ab_h;
-                memcpy(&ab_meta, ab, 4);
-                memcpy(&ab_h, ab + 16, 4);
-                const uint8_t *_ep; uint32_t _el;
-                if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
-                    && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
-                    synth = SYNTH_SHAPE_TYPED_ARRAY;
-                }
-            }
-        } else if (kind == CELL_NATIVE_FN || kind == CELL_CLOSURE) {
-            uint32_t proto, props;
-            memcpy(&proto, obj + 8, 4);
-            memcpy(&props, obj + 16, 4);
-            if (props != 0u) {
-                if (inline_pic_get_own_props(cage, props, pic, out_callee)) return 1;
-                if (proto == vm->function_proto) {
-                    uint32_t psh; memcpy(&psh, cage + props + 4, 4);
-                    if (psh < 0x40000000u) synth = psh | 0x40000000u;
-                }
-            } else if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
-        }
-        return synth ? inline_pic_get_proto_synth(vm, cage, synth, pic, out_callee) : 0;
+    if (__builtin_expect((meta & 0xffu) != CELL_OBJECT, 0)) {
+        return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
     }
     uint32_t sh = (uint32_t)(ohdr >> 32);
-    for (int _k = 0; _k < 4; _k++) {
-        if (pic->entries[_k].shape_id == sh) {
-            uint32_t ke = pic->entries[_k].kind_epoch, pkind = ke & 0xffu, sv;
-            if (pkind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
-                memcpy(&sv, cage + pic->entries[_k].aux_u32 + OFF_OBJ_SLOTS + pic->entries[_k].slot * 4u, 4);
+    const PicEntry *e = pic->entries;
+    if (__builtin_expect(e->shape_id != sh, 0)) {
+        if (e[1].shape_id == sh) e += 1;
+        else if (e[2].shape_id == sh) e += 2;
+        else if (e[3].shape_id == sh) e += 3;
+        else return 0;
+    }
+    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv;
+    if (__builtin_expect(pkind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+        memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
+        if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
+            *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+            return 1;
+        }
+    } else if (pkind == PIC_OWN_INLINE) {
+        if (e->slot < (meta >> 16)) {
+            memcpy(&sv, obj + 16 + (size_t)e->slot * 4u, 4);
+            if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
+                *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
+                return 1;
+            }
+        }
+    } else if (pkind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+        uint32_t ov_off, ov_len;
+        memcpy(&ov_off, cage + e->aux_u32 + OFF_OBJ_OVERFLOW, 4);
+        if (__builtin_expect(ov_off != 0u, 1)) {
+            memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
+            if (__builtin_expect(e->slot < ov_len, 1)) {
+                memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)e->slot * 4u, 4);
                 if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
                     *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
                     return 1;
                 }
-            } else if (pkind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
-                uint32_t ov_off, ov_len;
-                memcpy(&ov_off, cage + pic->entries[_k].aux_u32 + OFF_OBJ_OVERFLOW, 4);
-                if (__builtin_expect(ov_off != 0u, 1)) {
-                    memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
-                    if (__builtin_expect(pic->entries[_k].slot < ov_len, 1)) {
-                        memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)pic->entries[_k].slot * 4u, 4);
-                        if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
-                            *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
-                            return 1;
-                        }
-                    }
-                }
-            } else if (pkind == PIC_OWN_INLINE || pkind == PIC_OWN_OVERFLOW) {
-                uint32_t rsl = (pkind == PIC_OWN_INLINE) ? pic->entries[_k].slot : (pic->entries[_k].aux_u32 + pic->entries[_k].slot);
-                uint64_t tmp;
-                if (inline_read_own_slot(cage, obj, meta >> 16, rsl, &tmp) && __builtin_expect((tmp & PTAG_MASK) == PTAG_OBJECT, 1)) {
-                    *out_callee = tmp;
-                    return 1;
-                }
             }
-            return 0;
+        }
+    } else if (pkind == PIC_OWN_OVERFLOW) {
+        uint64_t tmp;
+        if (inline_read_own_slot(cage, obj, meta >> 16, e->aux_u32 + e->slot, &tmp) && (tmp & PTAG_MASK) == PTAG_OBJECT) {
+            *out_callee = tmp;
+            return 1;
         }
     }
     return 0;
