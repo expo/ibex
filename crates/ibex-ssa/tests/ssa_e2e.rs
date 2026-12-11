@@ -727,3 +727,251 @@ fn jit_x86_64_wave2_virtual_obj_deopt_direct_calls_leaf_inlining_and_f64_eq() {
         assert_eq!(vm.fuel_spent(), interp_fuel, "wave2 case '{name}' stepped fuel mismatch");
     }
 }
+
+/// Waves 7–11 differential, GC-stress, `-d=clobberdead`, and `--step-fuel` verification tests:
+/// 1. `try/catch` throw-to-interpreter handoff (`ibex_jit_throw_to_interp`) from compiled JIT frames.
+/// 2. `for..of` (`IterOpen`/`IterNext`/`IterClose`) over Array, Map, and Set + early break cleanup.
+/// 3. `Math.min`/`Math.max`/`Math.floor` + `% 3` edge cases (`-0`, `NaN`, negative, `> 2^31`, fractional).
+/// 4. Multi-block CFG-splitting inlining (`_link`-style diamond + `PutByVal`) & property-leaf inlining.
+/// 5. Adaptive deopt eviction on polymorphic shapes + `AsciiCodeToStr` non-ASCII deopt + `direct_call_stub` native fast-call (`Map.get`/`set`/`has`).
+/// 6. Intra-block GC-free TypedArray promotion (`LoadTaElemFast`/`StoreTaElemFast`) & 4x-unrolled counted i32 loops.
+#[cfg(feature = "jit")]
+#[test]
+fn jit_x86_64_waves7_to_11_try_catch_for_of_math_mod3_cfg_inline_and_ta_fast() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "try_catch_throw_from_jit_frame",
+            r#"
+            "use strict";
+            function helperThrow(n) {
+                throw new Error("boom:" + n);
+            }
+            function maybeThrow(arr, idx, boom) {
+                let s = 0;
+                try {
+                    for (let i = 0; i < arr.length; i++) {
+                        const v = arr[i];
+                        s += (v * 2) + (i * 3) - (v & 1);
+                        if (i === idx && boom) {
+                            helperThrow(s);
+                        }
+                    }
+                    return "ok:" + s;
+                } catch (e) {
+                    return "caught:" + e.message + ":" + s;
+                }
+            }
+            const a = new Int32Array([3, 5, 7, 11, 13]);
+            let last = "";
+            for (let k = 0; k < 20; k++) {
+                last = maybeThrow(a, 2, (k & 3) === 3);
+            }
+            last + "|" + maybeThrow(a, 0, true);
+            "#,
+        ),
+        (
+            "for_of_array_map_set_with_early_break",
+            r#"
+            "use strict";
+            function sumIterable(it, stopAt) {
+                let s = 0;
+                for (const x of it) {
+                    const y = (x * 3) + (x & 7) - 1;
+                    s += y + (y >> 1);
+                    if (s >= stopAt) break;
+                }
+                return s;
+            }
+            const arr = [1, 2, 3, 4, 5, 6, 7, 8];
+            const set = new Set([10, 20, 30, 40]);
+            const map = new Map([["a", 5], ["b", 15], ["c", 25]]);
+            let acc = 0;
+            for (let k = 0; k < 20; k++) {
+                acc += sumIterable(arr, 15);
+                acc += sumIterable(set, 55);
+                acc += sumIterable(map.values(), 30);
+            }
+            acc;
+            "#,
+        ),
+        (
+            "math_min_max_floor_and_mod3_edges",
+            r#"
+            "use strict";
+            function mathAndMod(vals, outM, outF, outMin, outMax) {
+                let s = 0;
+                for (let i = 0; i < vals.length; i++) {
+                    const x = vals[i];
+                    const m3 = x % 3;
+                    const fl = Math.floor(x);
+                    const mn = Math.min(x, 2.5);
+                    const mx = Math.max(x, -0);
+                    outM[i] = m3;
+                    outF[i] = fl;
+                    outMin[i] = mn;
+                    outMax[i] = mx;
+                    s += (m3 === m3 ? m3 : 0) + (fl === fl && fl !== Infinity && fl !== -Infinity ? fl : 0);
+                }
+                return s;
+            }
+            const vals = new Float64Array([0, -0, 1, 2, 3, 4, 5, 999999, -1, -3, -4, 3.5, -3.5, 2147483648, 3e10, NaN, Infinity, -Infinity]);
+            const outM = new Float64Array(vals.length);
+            const outF = new Float64Array(vals.length);
+            const outMin = new Float64Array(vals.length);
+            const outMax = new Float64Array(vals.length);
+            let s = 0;
+            for (let k = 0; k < 15; k++) s = mathAndMod(vals, outM, outF, outMin, outMax);
+            const fmt = (v) => Object.is(v, -0) ? "-0" : String(v);
+            const parts = [];
+            for (let i = 0; i < vals.length; i++) {
+                parts.push(fmt(outM[i]) + "/" + fmt(outF[i]) + "/" + fmt(outMin[i]) + "/" + fmt(outMax[i]));
+            }
+            s + "|" + parts.join(",");
+            "#,
+        ),
+        (
+            "cfg_inline_proto_link_and_adaptive_poly_eviction",
+            r#"
+            "use strict";
+            class Linker {
+                constructor(n) {
+                    this.edges = new Int32Array(n);
+                    this.edges.fill(-1);
+                }
+                _link(a, b) {
+                    this.edges[a] = b;
+                    if (b !== -1) this.edges[b] = a;
+                }
+                run(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) {
+                        this._link(i, (i & 1) === 0 ? i + 1 : -1);
+                        s += this.edges[i];
+                    }
+                    return s;
+                }
+            }
+            function readBox(o) {
+                let s = 0;
+                for (let i = 0; i < 4; i++) s += o.x + o.y;
+                return s;
+            }
+            const lk = new Linker(32);
+            let acc = 0;
+            for (let k = 0; k < 25; k++) acc += lk.run(20);
+            // Trigger adaptive deopt eviction (> 4 deopts on polymorphic shapes) -> must stay 100% exact!
+            const shapes = [
+                { x: 1, y: 2 },
+                { y: 3, x: 4 },
+                { z: 0, x: 5, y: 6 },
+                { a: 1, b: 2, x: 7, y: 8 },
+                { x: 9, w: 1, y: 10 },
+            ];
+            for (let k = 0; k < 30; k++) acc += readBox(shapes[k % shapes.length]);
+            acc + ":" + lk.edges[0] + ":" + lk.edges[1] + ":" + lk.edges[2];
+            "#,
+        ),
+        (
+            "ascii_str_index_dp_map_native_fast_and_unrolled_loop",
+            r#"
+            "use strict";
+            function scanMap(q, map, buf) {
+                let score = 0;
+                for (let j = 0; j < q.length; j++) {
+                    const ch = q[j];
+                    const v = map.get(ch);
+                    buf[j & 15] = (v === undefined ? 0 : v) + j;
+                    score += buf[j & 15];
+                }
+                // 4x-unrolled counted i32 loop pattern
+                let sum = 0;
+                for (let i = 0; i < 100; i++) {
+                    sum += i;
+                }
+                return score + sum;
+            }
+            const m = new Map([["a", 10], ["b", 20], ["c", 30], ["é", 99]]);
+            const buf = new Uint8Array(16);
+            let total = 0;
+            for (let k = 0; k < 20; k++) {
+                total += scanMap("abacaba_xyz", m, buf);
+            }
+            // Non-ASCII 2-byte string triggers AsciiCodeToStr / GuardInlineAsciiStr deopt cleanly!
+            total += scanMap("aéb🚀c", m, buf);
+            total;
+            "#,
+        ),
+        (
+            "intrablock_ta_promotion_heavy_reads_writes",
+            r#"
+            "use strict";
+            function stencil(coords, tris, out) {
+                let s = 0;
+                for (let k = 0; k < 6; k++) {
+                    const a = tris[k], b = tris[k + 1], c = tris[k + 2], d = tris[k + 3];
+                    const ax = coords[a * 2], ay = coords[a * 2 + 1];
+                    const bx = coords[b * 2], by = coords[b * 2 + 1];
+                    const cx = coords[c * 2], cy = coords[c * 2 + 1];
+                    const dx = coords[d * 2], dy = coords[d * 2 + 1];
+                    out[k] = ax + bx + cx + dx;
+                    out[k + 1] = ay + by + cy + dy;
+                    out[k + 2] = out[k] - out[k + 1];
+                    s += out[k] + out[k + 1] + out[k + 2];
+                }
+                return s;
+            }
+            const coords = new Float64Array(32);
+            const tris = new Uint32Array(16);
+            const out = new Float64Array(16);
+            for (let i = 0; i < 32; i++) coords[i] = i * 1.25 - 4.5;
+            for (let i = 0; i < 16; i++) tris[i] = i & 15;
+            let total = 0;
+            for (let r = 0; r < 20; r++) total += stencil(coords, tris, out);
+            total;
+            "#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let (interp_out, interp_fuel) = run_interp(src, None, false);
+        let (jit_out, jit_fuel, compiled) = run_jit(src, 4, false, true);
+        assert!(compiled >= 1, "waves7-11 case '{name}' expected >=1 compiled fn");
+        assert_eq!(
+            jit_out, interp_out,
+            "waves7-11 case '{name}' output mismatch (interp={interp_out}, jit={jit_out})"
+        );
+        assert_eq!(
+            jit_fuel, interp_fuel,
+            "waves7-11 case '{name}' fuel_spent mismatch (interp={interp_fuel}, jit={jit_fuel})"
+        );
+        let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, 4, true, true);
+        assert_eq!(jit_gc_out, interp_out, "waves7-11 case '{name}' GC_STRESS mismatch");
+        assert_eq!(jit_gc_fuel, interp_fuel, "waves7-11 case '{name}' GC_STRESS fuel mismatch");
+
+        let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 13,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            3,
+        );
+        let mut out = vm.run_module_stepped(ibc).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(13).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else {
+            unreachable!()
+        };
+        assert_eq!(vm.format_value(res), interp_out, "waves7-11 case '{name}' stepped output mismatch");
+        assert_eq!(vm.fuel_spent(), interp_fuel, "waves7-11 case '{name}' stepped fuel mismatch");
+    }
+}

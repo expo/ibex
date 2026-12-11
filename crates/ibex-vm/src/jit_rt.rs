@@ -205,13 +205,29 @@ pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     let regs_ptr = unsafe { (*fp).regs };
     unsafe { *regs_ptr.add(h.exc_reg as usize) = exc_val.raw() };
     let ics_ptr = unsafe { (*vm.state.funcs.add(fn_id as usize)).ics };
-    let budget = vm.state.fuel_budget_left;
+    let mut budget = vm.state.fuel_budget_left;
     let prev_entry_fp = vm.state.entry_fp;
     let handler_ip = unsafe { code_ptr.add(h.handler_pc as usize) };
     vm.state.entry_fp = fp;
     vm.state.fp = fp;
     vm.state.cur_ip = handler_ip;
     vm.state.status = DISPATCH_OK;
+    // Match `dispatch.c` `L_handle_throw` exact fuel parity: every exception handler transition
+    // consumes 1 fuel tick (refilling via `ibex_slow_budget` if `budget <= 1`, pausing cleanly on 0!).
+    if budget <= 1 {
+        vm.state.fuel_budget_left = 0;
+        budget = unsafe { crate::slow::ibex_slow_budget(state) };
+        if budget == 0 {
+            vm.state.paused_regs = regs_ptr;
+            vm.state.paused_ics = ics_ptr;
+            vm.state.fuel_budget_left = 0;
+            vm.state.entry_fp = prev_entry_fp;
+            return vm.state.status;
+        }
+    } else {
+        budget -= 1;
+    }
+    vm.state.fuel_budget_left = budget;
     let cage_ptr = vm.state.cage_base;
     let status = unsafe { vm.enter_c_dispatch(handler_ip, regs_ptr, cage_ptr, ics_ptr, budget) };
     vm.state.entry_fp = prev_entry_fp;
