@@ -409,6 +409,7 @@ pub const OPCODE_SPECS: &[OpcodeSpec] = &[
     spec(Opcode::CallThis1, 0xA0, "CallThis1", "CALL_THIS1", "L_call_this1", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("this_r", OperandKind::RegSrc, 3), opnd("a0", OperandKind::RegSrc, 4)], F_FUEL_THROW_GC.call_width(1)),
     spec(Opcode::CallThis2, 0xA1, "CallThis2", "CALL_THIS2", "L_call_this2", 6, &[opnd("dst", OperandKind::RegDst, 1), opnd("callee", OperandKind::RegSrc, 2), opnd("this_r", OperandKind::RegSrc, 3), opnd("a0", OperandKind::RegSrc, 4), opnd("a1", OperandKind::RegSrc, 5)], F_FUEL_THROW_GC.call_width(2)),
     spec(Opcode::DefineOwn, 0xA2, "DefineOwn", "DEFINE_OWN", "L_define_own", 5, &[opnd("obj", OperandKind::RegSrc, 1), opnd("key", OperandKind::RegSrc, 2), opnd("val", OperandKind::RegSrc, 3), opnd("flags", OperandKind::U8, 4)], F_THROW_GC),
+    spec(Opcode::IncDec, 0xA3, "IncDec", "INC_DEC", "L_inc_dec", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("delta", OperandKind::I8, 3)], F_THROW_GC),
 ];
 
 /// `JTypeOf` tags: the `typeof` result index (matching VM `typeof_strs` order)...
@@ -626,6 +627,7 @@ const fn opcode_spec_index(op: Opcode) -> usize {
         Opcode::CallThis1 => 144,
         Opcode::CallThis2 => 145,
         Opcode::DefineOwn => 146,
+        Opcode::IncDec => 147,
     }
 }
 
@@ -649,7 +651,7 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
         table[s.byte as usize] = Some(s);
         i += 1;
     }
-    assert!(OPCODE_SPECS.len() == 147, "Update OPCODE_SPECS count when adding/removing opcodes");
+    assert!(OPCODE_SPECS.len() == 148, "Update OPCODE_SPECS count when adding/removing opcodes");
     table
 }
 

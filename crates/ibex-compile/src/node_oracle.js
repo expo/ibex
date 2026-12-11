@@ -318,6 +318,14 @@ function executeIbc(blob, widths) {
             }
             break;
           }
+          case 0xa3:{
+            const d=blob.readInt8(p+3);
+            let v=r[b];
+            if(typeof v==='object'&&v!==null){const tp=v[Symbol.toPrimitive];if(tp!==undefined)v=tp.call(v,'number');else{v=v.valueOf();if(typeof v==='object'&&v!==null)v=v.toString();}}
+            if(typeof v==='bigint')r[a]=d===0?v:v+BigInt(d);
+            else{const n=Number(v);r[a]=d===0?n:n+d;}
+            break;
+          }
           default:throw Error('unsupported opcode '+op);
         }
         pc=next;

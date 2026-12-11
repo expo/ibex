@@ -223,6 +223,55 @@ pub unsafe extern "C" fn ibex_slow_num_unop(state: *mut VmState, op: u32, a_raw:
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_inc_dec(
+    state: *mut VmState,
+    src_raw: u64,
+    delta: i32,
+) -> u64 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let src_val = Value(src_raw);
+    let prim = if src_val.is_object() {
+        match crate::coerce::to_primitive(vm, src_val, crate::coerce::PrimHint::Number) {
+            Ok(v) => v,
+            Err(exc) => {
+                if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); }
+                return Value::UNDEFINED.raw();
+            }
+        }
+    } else {
+        src_val
+    };
+    if let Some(p) = prim.as_ptr().filter(|_| prim.is_bigint()) {
+        if delta == 0 {
+            return prim.raw();
+        }
+        let v = crate::bigint::read_bigint(vm, p).add(&crate::bigint::BigIntVal::from_i64(delta as i64));
+        match crate::bigint::alloc_bigint(vm, &v) {
+            Ok(out) => out.raw(),
+            Err(_) => {
+                vm.state.status = DISPATCH_OOM;
+                Value::UNDEFINED.raw()
+            }
+        }
+    } else {
+        match crate::coerce::to_number(vm, prim) {
+            Ok(n) => {
+                if delta == 0 {
+                    Value::from_f64(n).raw()
+                } else {
+                    Value::from_f64(n + delta as f64).raw()
+                }
+            }
+            Err(exc) => {
+                if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); }
+                Value::UNDEFINED.raw()
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_to_number(state: *mut VmState, v_raw: u64) -> f64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
