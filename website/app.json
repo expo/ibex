@@ -1,1 +1,8 @@
-{"name":"Ibex","lang":"en","app":{"id":"dev.expo.ibex.website","name":"Ibex"}}
+{
+  "name": "Ibex — The fastest JIT-less TypeScript VM, made for pairing with Rust",
+  "lang": "en",
+  "app": {
+    "id": "dev.expo.ibex.website",
+    "name": "Ibex"
+  }
+}

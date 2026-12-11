@@ -1,0 +1,95 @@
+[
+  {
+    "key": "push-objs",
+    "title": "Push 10k objects",
+    "unit": "µs",
+    "detail": "Rust → JS structured transfer of 10,000 5-field JS objects. Ibex uses pre-shaped RowWriter + HostArena zero-copy strings (ibex-seam). Lower is faster.",
+    "rows": [
+      {
+        "id": "ibex3",
+        "name": "Ibex (RowWriter)",
+        "isIbex": true,
+        "label": "197 µs",
+        "barPath": "M0 0H36V12H0Z"
+      },
+      {
+        "id": "ibex3-serde",
+        "name": "Ibex (serde::to_js)",
+        "isIbex": true,
+        "label": "517 µs",
+        "barPath": "M0 0H93V12H0Z"
+      },
+      {
+        "id": "hermes",
+        "name": "Hermes (C++ JSI)",
+        "isIbex": false,
+        "label": "2,140 µs",
+        "barPath": "M0 0H387V12H0Z"
+      },
+      {
+        "id": "luajit",
+        "name": "LuaJIT (C API)",
+        "isIbex": false,
+        "label": "2,871 µs",
+        "barPath": "M0 0H519V12H0Z"
+      },
+      {
+        "id": "quickjs",
+        "name": "QuickJS-NG",
+        "isIbex": false,
+        "label": "5,220 µs",
+        "barPath": "M0 0H943V12H0Z"
+      },
+      {
+        "id": "node",
+        "name": "V8 (rusty_v8)",
+        "isIbex": false,
+        "label": "5,533 µs",
+        "barPath": "M0 0H1000V12H0Z"
+      }
+    ]
+  },
+  {
+    "key": "pull-objs",
+    "title": "Pull 10k objects",
+    "unit": "µs",
+    "detail": "JS → Rust readback of 10,000 5-field JS objects. Ibex reads directly via ArrayView::iter_records or zero-copy serde::from_js (&str). Lower is faster.",
+    "rows": [
+      {
+        "id": "ibex3",
+        "name": "Ibex (ArrayView)",
+        "isIbex": true,
+        "label": "58.3 µs",
+        "barPath": "M0 0H62V12H0Z"
+      },
+      {
+        "id": "ibex3-serde",
+        "name": "Ibex (serde &str)",
+        "isIbex": true,
+        "label": "308 µs",
+        "barPath": "M0 0H329V12H0Z"
+      },
+      {
+        "id": "hermes",
+        "name": "Hermes (C++ JSI)",
+        "isIbex": false,
+        "label": "363 µs",
+        "barPath": "M0 0H388V12H0Z"
+      },
+      {
+        "id": "quickjs",
+        "name": "QuickJS-NG",
+        "isIbex": false,
+        "label": "506 µs",
+        "barPath": "M0 0H541V12H0Z"
+      },
+      {
+        "id": "node",
+        "name": "V8 (rusty_v8)",
+        "isIbex": false,
+        "label": "935 µs",
+        "barPath": "M0 0H1000V12H0Z"
+      }
+    ]
+  }
+]

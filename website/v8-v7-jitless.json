@@ -1,0 +1,58 @@
+[
+  {
+    "id": "ibex3-aot",
+    "name": "Ibex AOT",
+    "isIbex": true,
+    "score": 6882,
+    "label": "6,882",
+    "barPath": "M0 0H1000V12H0Z"
+  },
+  {
+    "id": "ibex3",
+    "name": "Ibex",
+    "isIbex": true,
+    "score": 6552,
+    "label": "6,552",
+    "barPath": "M0 0H952V12H0Z"
+  },
+  {
+    "id": "hermes",
+    "name": "Hermes",
+    "isIbex": false,
+    "score": 5191,
+    "label": "5,191",
+    "barPath": "M0 0H754V12H0Z"
+  },
+  {
+    "id": "v8-jitless",
+    "name": "V8 (JIT-less)",
+    "isIbex": false,
+    "score": 4587,
+    "label": "4,587",
+    "barPath": "M0 0H667V12H0Z"
+  },
+  {
+    "id": "jsc-jitless",
+    "name": "JSC (JIT-less)",
+    "isIbex": false,
+    "score": 3255,
+    "label": "3,255",
+    "barPath": "M0 0H473V12H0Z"
+  },
+  {
+    "id": "quickjs",
+    "name": "QuickJS",
+    "isIbex": false,
+    "score": 2963,
+    "label": "2,963",
+    "barPath": "M0 0H431V12H0Z"
+  },
+  {
+    "id": "boa",
+    "name": "Boa",
+    "isIbex": false,
+    "score": 565,
+    "label": "565",
+    "barPath": "M0 0H82V12H0Z"
+  }
+]
