@@ -2,6 +2,7 @@
 //! architecture-specific direct machine-code backends (`x86_64` and `aarch64`).
 
 pub mod aarch64;
+pub mod aarch64_enc;
 pub mod x86_64;
 pub mod x86_64_alloc;
 pub mod x86_64_call;

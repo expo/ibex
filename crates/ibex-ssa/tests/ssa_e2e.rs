@@ -160,7 +160,16 @@ fn arm_a_elf64_and_macho_aarch64_object_emission_and_objdump_validation() {
             for (let i = 0; i < n; i++) s += i * 3;
             return s;
         }
-        sumLoop(100);
+        function taKernel(buf, out) {
+            let acc = 0;
+            for (let i = 0; i < buf.length; i++) {
+                const v = Math.min(Math.max(buf[i], 1.5), 100.0);
+                out[i] = v + i;
+                acc += out[i];
+            }
+            return acc;
+        }
+        sumLoop(100) + taKernel(new Float64Array(8), new Float64Array(8));
     "#;
     let ibc = compile_source(src, &CompileOptions::default()).unwrap();
     let view = verify_module_header(&ibc).unwrap();
