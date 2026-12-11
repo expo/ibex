@@ -721,4 +721,194 @@ pub(crate) fn promote_gc_free_ta_loops(hir: &mut HirFunction) {
             hir.blocks[lb].insts = new_insts;
         }
     }
+    // Also promote intra-block GC-free runs of `>= 3` `LoadTypedArrayElem` / `StoreTypedArrayElem`
+    // on the same guarded `ta` (e.g. Delaunator `_legalize` `bb5` reading `coords` 8x + `triangles` 4x,
+    // `_addTriangle` `bb0` storing `triangles` 3x, `quicksort`!). Since `LoadTaDataPtr` + `ArrOrTaLen`
+    // are emitted at the start of the GC-free run and NEVER live past any `MAY_GC` instruction,
+    // `check_lir`'s `RawPtr` GC-safety invariant holds 100%!
+    for bi in 0..hir.blocks.len() {
+        let inst_ids = hir.blocks[bi].insts.clone();
+        // Split block into GC-free segments `[seg_start .. seg_end]` separated by `Effect::MAY_GC`.
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut s = 0usize;
+        for (idx, &id) in inst_ids.iter().enumerate() {
+            let inst = &hir.insts[id.0 as usize];
+            if !inst.dead && inst.op.effect().has(Effect::MAY_GC) {
+                if idx > s {
+                    segments.push((s, idx));
+                }
+                s = idx + 1;
+            }
+        }
+        if inst_ids.len() > s {
+            segments.push((s, inst_ids.len()));
+        }
+        // Check if any segment has `>= 3` TA accesses on the same `ta`!
+        let mut any_promote = false;
+        let mut seg_hot_tas: Vec<HashSet<ValId>> = Vec::with_capacity(segments.len());
+        for &(a, b) in &segments {
+            let mut counts: HashMap<ValId, usize> = HashMap::new();
+            for &id in &inst_ids[a..b] {
+                let inst = &hir.insts[id.0 as usize];
+                if inst.dead {
+                    continue;
+                }
+                match inst.op {
+                    HirOp::LoadTypedArrayElem { ta, .. } | HirOp::StoreTypedArrayElem { ta, .. } => {
+                        *counts.entry(ta).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let hot: HashSet<ValId> = counts
+                .into_iter()
+                .filter_map(|(ta, c)| (c >= 3).then_some(ta))
+                .collect();
+            if !hot.is_empty() {
+                any_promote = true;
+            }
+            seg_hot_tas.push(hot);
+        }
+        if !any_promote {
+            continue;
+        }
+        let mut new_insts = Vec::with_capacity(inst_ids.len() + 16);
+        let mut pos = 0usize;
+        for (si, &(a, b)) in segments.iter().enumerate() {
+            while pos < a {
+                new_insts.push(inst_ids[pos]);
+                pos += 1;
+            }
+            let hot = &seg_hot_tas[si];
+            if hot.is_empty() {
+                new_insts.extend_from_slice(&inst_ids[a..b]);
+                pos = b;
+                continue;
+            }
+            let mut hoisted: HashMap<ValId, (ValId, ValId)> = HashMap::new();
+            for &id in &inst_ids[a..b] {
+                let inst = hir.insts[id.0 as usize].clone();
+                if inst.dead {
+                    continue;
+                }
+                match inst.op {
+                    HirOp::LoadTypedArrayElem { ta, idx, kind, deopt } if hot.contains(&ta) => {
+                        let (dp, len) = *hoisted.entry(ta).or_insert_with(|| {
+                            let dp_id = InstId(hir.insts.len() as u32);
+                            let dp_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(dp_id);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: dp_id,
+                                val: dp_v,
+                                ty: crate::hir::ValueType {
+                                    repr: crate::hir::Repr::RawPtr,
+                                    tags: 0,
+                                    shape_id: 0,
+                                    i32_min: 0,
+                                    i32_max: 0,
+                                },
+                                op: HirOp::LoadTaDataPtr { ta, deopt },
+                                bc_pc: inst.bc_pc,
+                                dead: false,
+                            });
+                            new_insts.push(dp_id);
+                            let len_id = InstId(hir.insts.len() as u32);
+                            let len_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(len_id);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: len_id,
+                                val: len_v,
+                                ty: crate::hir::ValueType::i32_range(0, i32::MAX),
+                                op: HirOp::ArrOrTaLen(ta),
+                                bc_pc: inst.bc_pc,
+                                dead: false,
+                            });
+                            new_insts.push(len_id);
+                            (dp_v, len_v)
+                        });
+                        let gb_id = InstId(hir.insts.len() as u32);
+                        let gb_val = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(gb_id);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: gb_id,
+                            val: gb_val,
+                            ty: crate::hir::ValueType::VOID,
+                            op: HirOp::GuardBounds { idx, len, deopt },
+                            bc_pc: inst.bc_pc,
+                            dead: false,
+                        });
+                        new_insts.push(gb_id);
+                        hir.insts[id.0 as usize].op = HirOp::LoadTaElemFast {
+                            data_ptr: dp,
+                            idx,
+                            kind,
+                        };
+                        new_insts.push(id);
+                    }
+                    HirOp::StoreTypedArrayElem { ta, idx, val, kind, deopt } if hot.contains(&ta) => {
+                        let (dp, len) = *hoisted.entry(ta).or_insert_with(|| {
+                            let dp_id = InstId(hir.insts.len() as u32);
+                            let dp_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(dp_id);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: dp_id,
+                                val: dp_v,
+                                ty: crate::hir::ValueType {
+                                    repr: crate::hir::Repr::RawPtr,
+                                    tags: 0,
+                                    shape_id: 0,
+                                    i32_min: 0,
+                                    i32_max: 0,
+                                },
+                                op: HirOp::LoadTaDataPtr { ta, deopt },
+                                bc_pc: inst.bc_pc,
+                                dead: false,
+                            });
+                            new_insts.push(dp_id);
+                            let len_id = InstId(hir.insts.len() as u32);
+                            let len_v = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(len_id);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: len_id,
+                                val: len_v,
+                                ty: crate::hir::ValueType::i32_range(0, i32::MAX),
+                                op: HirOp::ArrOrTaLen(ta),
+                                bc_pc: inst.bc_pc,
+                                dead: false,
+                            });
+                            new_insts.push(len_id);
+                            (dp_v, len_v)
+                        });
+                        let gb_id = InstId(hir.insts.len() as u32);
+                        let gb_val = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(gb_id);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: gb_id,
+                            val: gb_val,
+                            ty: crate::hir::ValueType::VOID,
+                            op: HirOp::GuardBounds { idx, len, deopt },
+                            bc_pc: inst.bc_pc,
+                            dead: false,
+                        });
+                        new_insts.push(gb_id);
+                        hir.insts[id.0 as usize].op = HirOp::StoreTaElemFast {
+                            data_ptr: dp,
+                            idx,
+                            val,
+                            kind,
+                            deopt,
+                        };
+                        new_insts.push(id);
+                    }
+                    _ => new_insts.push(id),
+                }
+            }
+            pos = b;
+        }
+        while pos < inst_ids.len() {
+            new_insts.push(inst_ids[pos]);
+            pos += 1;
+        }
+        hir.blocks[bi].insts = new_insts;
+    }
 }

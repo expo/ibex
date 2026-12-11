@@ -422,6 +422,8 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_load_ta_data_ptr(&mut self, dst: ValId, ta: ValId, deopt: u32) {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, ta);
+        let lbl_done = self.buf.new_label();
+        let lbl_miss = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov32_rr(SCR2, SCR0); // ta_off
@@ -432,15 +434,16 @@ impl<'a> X64Emitter<'a> {
             a.lea_sib(SCR1, SCR1, SCR1, 2, 0);
             a.shl32_imm(SCR1, 3);
             a.lea_sib(Gpr::Rdi, Gpr::Rbp, SCR1, 1, OFF_TA_CACHE_0 - 72);
-            let lbl_done = a.buf.new_label();
             a.mov_rm32(SCR3, Gpr::Rdi, 0);
             a.cmp32_rr(SCR3, SCR2);
-            let lbl_miss = a.buf.new_label();
             a.jcc(Cc::Ne, lbl_miss);
             a.mov_rm64(SCR0, Gpr::Rdi, 16);
+            // Cold EPT lookup if cache entry wasn't populated yet (in `farcode` so `LoadTaDataPtr` hot path is 12 insns!)
             a.jmp(lbl_done);
-
-            // Cold EPT lookup if cache entry wasn't populated yet
+        }
+        self.buf.set_section(Section::Far);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
             a.buf.bind(lbl_miss);
             a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, TA_OFF_EPT as i32);
             a.test32_ri(SCR3, ibex_heap::ept_core::EPT_ARENA_BIT);
@@ -470,8 +473,10 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::B, dlbl);
             a.mov_rm64(SCR0, SCR0, 0);
             a.add_rr(SCR0, SCR3);
-            a.buf.bind(lbl_done);
+            a.jmp(lbl_done);
         }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
     }
 
