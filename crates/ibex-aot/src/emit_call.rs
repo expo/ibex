@@ -351,6 +351,9 @@ pub(super) fn emit_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -513,6 +516,9 @@ pub(super) fn emit_direct_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");

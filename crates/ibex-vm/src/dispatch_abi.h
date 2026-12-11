@@ -443,6 +443,9 @@ extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, Func
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t ov, uint16_t atom, Pic4 *pic, uint8_t dst, int gk, uint64_t *io_cr);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
+extern int ibex_try_construct_promise_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t exec_v, uint32_t *io_budget, uint64_t *out_res);
+extern int32_t ibex_slow_alloc_promise_pair(VmState *vm, uint64_t *out_p, uint64_t *out_r1, uint64_t *out_r2) IBEX_COLD;
+extern void ibex_slow_reject_promise_exc(VmState *vm, uint64_t rej_fn, uint64_t exc) IBEX_COLD;
 extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_unop(VmState *vm, uint32_t op, uint64_t a) IBEX_COLD;

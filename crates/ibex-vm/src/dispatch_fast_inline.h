@@ -222,6 +222,9 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
         }
     } else if (bid == BID_OBJECT_IS) {
         if (inline_try_object_is(a0, a1, out_res)) return 1;
+    } else if (bid == BID_MATH_IMUL && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
+        double d = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1)));
+        uint64_t u; memcpy(&u, &d, 8); *out_res = u; return 1;
     } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 2-arg Math.min/max */
         double x = u64_to_f64(a0), y = u64_to_f64(a1);

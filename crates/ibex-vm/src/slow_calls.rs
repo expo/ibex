@@ -638,3 +638,53 @@ pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u3
     vm.sync_state_from_heap();
     out.raw()
 }
+
+/// Allocate `(PromiseCell, resolveFn, rejectFn)` for the pure-C `new Promise(executor)` trampoline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_alloc_promise_pair(
+    state: *mut VmState,
+    out_p: *mut u64,
+    out_r1: *mut u64,
+    out_r2: *mut u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    match crate::fast_paths_w18::alloc_promise_with_resolvers(vm) {
+        Ok((p, r1, r2)) => {
+            unsafe {
+                *out_p = Value::from_object(p).raw();
+                *out_r1 = r1.raw();
+                *out_r2 = r2.raw();
+            }
+            1
+        }
+        Err(_) => {
+            if vm.state.status != DISPATCH_OOM {
+                vm.state.status = DISPATCH_OOM;
+            }
+            0
+        }
+    }
+}
+
+/// Forward a synchronous executor throw to `reject(exc)` for the pure-C `new Promise(executor)` trampoline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_reject_promise_exc(
+    state: *mut VmState,
+    rej_fn_raw: u64,
+    exc_raw: u64,
+) {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    if vm.state.status == DISPATCH_THROW {
+        vm.state.status = DISPATCH_OK;
+        vm.state.exception = Value::UNDEFINED;
+        vm.roots.pending_exception = Value::UNDEFINED;
+    }
+    let _ = vm.call_value(Value(rej_fn_raw), Value::UNDEFINED, &[Value(exc_raw)]);
+    if vm.state.status == DISPATCH_THROW {
+        vm.state.status = DISPATCH_OK;
+        vm.state.exception = Value::UNDEFINED;
+        vm.roots.pending_exception = Value::UNDEFINED;
+    }
+}

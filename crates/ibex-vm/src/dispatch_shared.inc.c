@@ -905,6 +905,16 @@ L_call_prop2_body: {
         new_regs[0] = a0; new_regs[1] = a1;
         if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
     });
+    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 1)) {
+        uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
+        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MATH_IMUL, 0)) {
+            int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
+            double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
+            uint64_t u; memcpy(&u, &d, 8);
+            regs[dst] = u;
+            NEXT_AT(ret_ip);
+        }
+    }
     slow_callee = callee_v; slow_this = ov;
     slow_abuf[0] = a0; slow_abuf[1] = a1; slow_args = slow_abuf; slow_argc = 2u;
     slow_dst = dst; slow_ret_ip = ret_ip;

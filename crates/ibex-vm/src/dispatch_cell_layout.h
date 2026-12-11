@@ -254,6 +254,7 @@
 #define BID_REGEXP_TEST             172u
 #define BID_STRING_MATCH            174u
 #define BID_STRING_SEARCH           176u
+#define BID_PROMISE_CTOR            190u
 #define BID_PROMISE_RESOLVE         191u
 #define BID_MAP_CTOR                210u
 #define BID_MAP_GET                 211u

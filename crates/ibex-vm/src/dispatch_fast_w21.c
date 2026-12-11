@@ -1161,3 +1161,140 @@ int ibex_try_create_data_prop_fast(
     }
     return 0;
 }
+
+/*
+ * Pure-C `new Promise(executor)` trampoline for JS closure executors in the active module.
+ * Eliminates the `ibex_slow_construct` -> `builtin_promise_ctor` -> `enter_closure_inner` Rust
+ * re-entry on every `async` function call and `new Promise(fn)` while preserving exact ES2024
+ * synchronous throw -> `reject(exc)` semantics and GC-rooted frames.
+ * Returns: 0 = bail before running executor, 1 = completed (*out_res = promise), 2 = OOM/budget.
+ */
+int ibex_try_construct_promise_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    uint64_t exec_v,
+    uint32_t *io_budget,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+        || vm->fuel_remaining_u64 != UINT64_MAX
+        || (exec_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *cl = cage + (uint32_t)exec_v;
+    uint64_t cw0; memcpy(&cw0, cl, 8);
+    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;
+    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4);
+    uint32_t efid = (uint32_t)(cw0 >> 32);
+    if (__builtin_expect(cl_mod != vm->cur_module_id || efid >= vm->num_funcs, 0)) return 0;
+    FuncExecMeta *efm = &vm->funcs[efid];
+    if (__builtin_expect(efm->code == NULL
+        || (efm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
+        || (efm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
+
+    uint32_t enregs = (efm->num_regs > 2u) ? (uint32_t)efm->num_regs : 2u;
+    if (__builtin_expect(fp + 2 >= vm->frames_end
+        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)enregs, 0)) return 0;
+
+    /* Root executor on a synthetic holder frame across allocation (which may trigger GC). */
+    uint64_t *hregs = fp->regs + fp->num_regs;
+    hregs[0] = exec_v;
+    hregs[1] = ETAG_UNDEFINED;
+    hregs[2] = ETAG_UNDEFINED;
+    hregs[3] = ETAG_UNDEFINED;
+
+    CallFrame *hfp = fp + 1;
+    hfp->saved_ip = ret_ip;
+    hfp->saved_regs = fp->regs;
+    hfp->saved_ics = NULL;
+    hfp->regs = hregs;
+    hfp->closure = fp->closure;
+    hfp->this_val = fp->this_val;
+    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
+    memcpy(&hfp->fn_id, &hfmeta, 8);
+    hfp->argc = 0u;
+    hfp->mod_id = fp->mod_id;
+
+    CallFrame *prev_entry_fp = vm->entry_fp;
+    const uint8_t *prev_cur_ip = vm->cur_ip;
+    uint32_t budget = *io_budget;
+
+    vm->fp = hfp;
+    vm->cur_ip = ret_ip;
+    vm->fuel_budget_left = budget;
+    uint64_t p_v = ETAG_UNDEFINED, r1_v = ETAG_UNDEFINED, r2_v = ETAG_UNDEFINED;
+    int32_t ok = ibex_slow_alloc_promise_pair(vm, &p_v, &r1_v, &r2_v);
+    cage = vm->cage_base;
+    budget = vm->fuel_budget_left;
+    if (__builtin_expect(!ok || vm->status != DISPATCH_OK, 0)) {
+        vm->fp = fp;
+        vm->cur_ip = prev_cur_ip;
+        *io_budget = budget;
+        return 2;
+    }
+    hregs[1] = p_v;
+    hregs[2] = r1_v;
+    hregs[3] = r2_v;
+
+    CallFrame *efp = hfp + 1;
+    uint64_t *eregs = hregs + 4;
+    eregs[0] = r1_v;
+    eregs[1] = r2_v;
+    if (enregs > 2u) fill_undef_regs(eregs, 2u, enregs);
+
+    efp->saved_ip = NULL;
+    efp->saved_regs = NULL;
+    efp->saved_ics = NULL;
+    efp->regs = eregs;
+    efp->closure = hregs[0];
+    efp->this_val = ETAG_UNDEFINED;
+    uint64_t efmeta = (uint64_t)efid | ((uint64_t)enregs << 32);
+    memcpy(&efp->fn_id, &efmeta, 8);
+    efp->argc = 2u;
+    efp->mod_id = cl_mod;
+
+    vm->fp = efp;
+    vm->entry_fp = efp;
+    vm->cur_ip = efm->code;
+    vm->status = DISPATCH_OK;
+    uint64_t exec_ret = ETAG_UNDEFINED;
+    int32_t st;
+    if (efm->aot_fn != NULL) {
+        vm->aot_depth++;
+        vm->fuel_budget_left = budget;
+        st = efm->aot_fn(vm, efp, &exec_ret);
+        vm->aot_depth--;
+        budget = vm->fuel_budget_left;
+    } else {
+        st = ibex_dispatch_enter(vm, efm->code, eregs, cage, efm->ics, budget);
+        budget = vm->fuel_budget_left;
+    }
+    if (__builtin_expect(st == DISPATCH_THROW, 0)) {
+        uint64_t exc = vm->exception;
+        vm->fp = hfp;
+        vm->entry_fp = prev_entry_fp;
+        vm->cur_ip = ret_ip;
+        vm->fuel_budget_left = budget;
+        ibex_slow_reject_promise_exc(vm, hregs[3], exc);
+        budget = vm->fuel_budget_left;
+        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {
+            vm->fp = fp;
+            vm->cur_ip = prev_cur_ip;
+            *io_budget = budget;
+            return 2;
+        }
+    } else if (__builtin_expect(st != DISPATCH_OK, 0)) {
+        vm->status = st;
+        vm->entry_fp = prev_entry_fp;
+        vm->fp = fp;
+        vm->cur_ip = prev_cur_ip;
+        *io_budget = budget;
+        return 2;
+    }
+    *out_res = hregs[1];
+    vm->entry_fp = prev_entry_fp;
+    vm->fp = fp;
+    vm->cur_ip = prev_cur_ip;
+    *io_budget = budget;
+    return 1;
+}

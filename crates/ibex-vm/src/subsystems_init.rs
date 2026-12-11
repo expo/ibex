@@ -1114,6 +1114,7 @@ fn invoke_bound_promise_cb_subsys(
             let (promise, settled_id) = (*promise, *settled_id);
             let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
             if vm.roots.promise_settled[settled_id as usize]
+                || (p_hdr.meta & 0x1000) != 0
                 || p_hdr.aux() != crate::promise::PROMISE_PENDING
             {
                 return Some(Ok(Value::UNDEFINED));
@@ -1133,6 +1134,7 @@ fn invoke_bound_promise_cb_subsys(
             let (promise, settled_id) = (*promise, *settled_id);
             let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const CellHeader) };
             if vm.roots.promise_settled[settled_id as usize]
+                || (p_hdr.meta & 0x1000) != 0
                 || p_hdr.aux() != crate::promise::PROMISE_PENDING
             {
                 return Some(Ok(Value::UNDEFINED));

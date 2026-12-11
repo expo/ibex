@@ -216,6 +216,16 @@
                     && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                } else if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
+                    int pk = ibex_try_construct_promise_fast(vm, cage, fp, ip + OP_LEN_CONSTRUCT, regs[base + 2], &budget, &ar);
+                    cage = vm->cage_base;
+                    if (pk == 1) {
+                        regs[dst] = ar;
+                        NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                    } else if (pk == 2) {
+                        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                        return vm->status;
+                    }
                 }
             }
         }

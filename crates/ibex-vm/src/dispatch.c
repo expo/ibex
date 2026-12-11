@@ -1390,6 +1390,12 @@ L_call_native_slow: {
                     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                     return vm->status;
                 }
+            } else if (nbid == BID_MATH_IMUL && slow_argc >= 2u
+                && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+                int32_t ia = js_to_i32(u64_to_f64(slow_args[0])), ib = js_to_i32(u64_to_f64(slow_args[1]));
+                double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
+                uint64_t u; memcpy(&u, &d, 8);
+                regs[slow_dst] = u; NEXT_AT(slow_ret_ip);
             } else if ((nbid == BID_MATH_MIN || nbid == BID_MATH_MAX) && (slow_argc == 2u || slow_argc == 3u)
                 && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS
                 && (slow_argc == 2u || slow_args[2] < FIRST_TAG_BITS)) {

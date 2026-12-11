@@ -1009,6 +1009,13 @@ int32_t ibex_aot_compact_construct(
                 && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;
             if (argc == 1u && nbid == BID_SET_CTOR
                 && ibex_try_new_set_from_array_fast(vm, cage, args[0], out_ret)) return DISPATCH_OK;
+            if (argc >= 1u && nbid == BID_PROMISE_CTOR) {
+                uint32_t budget = vm->fuel_budget_left;
+                int pk = ibex_try_construct_promise_fast(vm, cage, fp, fm->code + post_pc, args[0], &budget, out_ret);
+                vm->fuel_budget_left = budget;
+                if (pk == 1) return DISPATCH_OK;
+                if (pk == 2) return vm->status;
+            }
         }
     }
     *out_ret = ibex_slow_construct(vm, cv, args, argc);

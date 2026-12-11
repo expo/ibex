@@ -872,7 +872,53 @@ int ibex_try_bound_promise_resolve_fast(
     uint64_t val = (argc >= 1u) ? args[0] : ETAG_UNDEFINED;
     if ((val & PTAG_MASK) == PTAG_OBJECT) {
         uint32_t v_off = (uint32_t)val;
-        if (v_off == p_off || !is_cached_non_thenable_obj_c(vm, cage, v_off)) return 0;
+        if (v_off == p_off) return 0;
+        uint32_t vm0; memcpy(&vm0, cage + v_off, 4);
+        if ((vm0 & 0xffu) == CELL_PROMISE) {
+            if (vm->promise_clean_epoch != vm->proto_epoch || vm->gc_stress != 0u) return 0;
+            uint32_t iproto, iprops; memcpy(&iproto, cage + v_off + 8, 4); memcpy(&iprops, cage + v_off + 20, 4);
+            if (iproto != vm->promise_proto || iprops != 0u) return 0;
+            uint32_t istate = vm0 >> 16;
+            if (istate == 0u) {
+                /* Pending inner Promise: attach reaction [undef, undef, p_off] directly in C! */
+                uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x3000u;
+                uint32_t ir_off; memcpy(&ir_off, cage + v_off + 16, 4);
+                uint32_t p_sv = p_off | STAG_OBJECT;
+                if (ir_off == 0u) {
+                    uint32_t sz = 40u;
+                    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
+                    uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
+                    uint8_t *ra = cage + noff;
+                    uint64_t w0 = (uint64_t)CELL_SV_ARRAY | (6ull << 32), w1 = 3ull;
+                    memcpy(ra, &w0, 8); memcpy(ra + 8, &w1, 8);
+                    uint32_t *sl = (uint32_t *)(ra + 16);
+                    sl[0] = SV_UNDEFINED; sl[1] = SV_UNDEFINED; sl[2] = p_sv;
+                    sl[3] = SV_EMPTY; sl[4] = SV_EMPTY; sl[5] = SV_EMPTY;
+                    memcpy(p, &new_meta, 4);
+                    memcpy(cage + v_off + 16, &noff, 4);
+                    check_write_barrier(vm, cage, v_off, noff);
+                    *out_res = ETAG_UNDEFINED;
+                    return 2;
+                }
+                uint8_t *ra = cage + ir_off;
+                uint32_t rcap, rlen; memcpy(&rcap, ra + 4, 4); memcpy(&rlen, ra + 8, 4);
+                if (rlen + 3u <= rcap) {
+                    uint32_t *sl = (uint32_t *)(ra + 16);
+                    sl[rlen] = SV_UNDEFINED; sl[rlen + 1u] = SV_UNDEFINED; sl[rlen + 2u] = p_sv;
+                    uint32_t nl = rlen + 3u;
+                    memcpy(p, &new_meta, 4);
+                    memcpy(ra + 8, &nl, 4);
+                    check_write_barrier(vm, cage, ir_off, p_sv);
+                    *out_res = ETAG_UNDEFINED;
+                    return 2;
+                }
+                return 0;
+            } else {
+                return 0;
+            }
+        } else if (!is_cached_non_thenable_obj_c(vm, cage, v_off)) {
+            return 0;
+        }
     }
     uint32_t res_sv;
     if (!try_pack_sv_fast(vm, cage, val, &res_sv)) return 0;

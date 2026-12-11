@@ -568,7 +568,50 @@ pub fn builtin_promise_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
     let exec_live = scope.get(h_exec);
     let res_live = scope.get(h_res);
     let rej_live = scope.get(h_rej);
-    if let Err(err) = scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live]) {
+    // Fast direct closure entry for `new Promise(executor)` (avoids `call_value` root/arg-copy overhead).
+    let exec_res = if let Some(ep) = exec_live.as_ptr().filter(|_| exec_live.is_object())
+        && unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ep) as *const CellHeader)).kind() == Some(CellKind::Closure) }
+    {
+        let (fn_id, mod_id) = unsafe {
+            let cl = &*(scope.vm_ref().heap.ptr_to_raw(ep) as *const ibex_heap::ClosureCell);
+            (cl.header.extra, cl.module_id)
+        };
+        let fn_flags = scope.vm_ref().modules.get(mod_id as usize)
+            .and_then(|m| m.func_metas.get(fn_id as usize))
+            .map_or(0, |fm| fm.flags);
+        if (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 {
+            match scope.vm().ensure_verified_in(mod_id, fn_id) {
+                Ok(code_ptr) => {
+                    let el = scope.get(h_exec);
+                    let r1 = scope.get(h_res);
+                    let r2 = scope.get(h_rej);
+                    match scope.vm().enter_closure_inner(mod_id, fn_id, code_ptr, el, Value::UNDEFINED, &[r1, r2], false) {
+                        Ok(RunOutcome::Completed(v)) => Ok(v),
+                        Ok(RunOutcome::OutOfFuel) => {
+                            scope.vm().state.status = DISPATCH_BUDGET;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(VmError::Thrown(_)) => Err(scope.vm_ref().roots.pending_exception),
+                        Err(VmError::BudgetExceeded) => {
+                            scope.vm().state.status = DISPATCH_BUDGET;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(VmError::OutOfMemory) => {
+                            scope.vm().state.status = DISPATCH_OOM;
+                            Err(Value::UNDEFINED)
+                        }
+                        Err(e) => Err(scope.vm().make_type_error(&e.to_string())),
+                    }
+                }
+                Err(e) => Err(scope.vm().make_type_error(&e.to_string())),
+            }
+        } else {
+            scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live])
+        }
+    } else {
+        scope.vm().call_value(exec_live, Value::UNDEFINED, &[res_live, rej_live])
+    };
+    if let Err(err) = exec_res {
         if scope.vm_ref().state.status == DISPATCH_BUDGET || scope.vm_ref().state.status == DISPATCH_OOM {
             let is_budget =
                 scope.vm_ref().state.status == DISPATCH_BUDGET && scope.vm_ref().roots.active_frames > 0;
