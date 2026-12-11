@@ -138,7 +138,7 @@ impl Vm {
             self.enqueue_microtask_raw(MicrotaskJob {
                 callback: job.callback,
                 arg: job.arg,
-                child: ibex_value::HeapPtr32::NULL,
+                child: job.child,
                 is_reject: false,
             })?;
         }

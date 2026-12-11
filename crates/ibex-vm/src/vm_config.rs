@@ -391,6 +391,7 @@ impl RootVisitor for VmRoots {
         for job in self.c_microtasks.iter_mut() {
             v.visit_value(&mut job.callback);
             v.visit_value(&mut job.arg);
+            v.visit_ptr(&mut job.child);
         }
         // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
         //    during major GC, tracing and retention are driven strictly by live NativeFnCells!

@@ -467,7 +467,8 @@ pub struct GenProtoEntry {
     pub proto_epoch: u32,
 }
 
-/// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)` (16 bytes).
+/// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)`
+/// and pure-C `BoundCallback::PromiseResolve(160)` child promise adoption (24 bytes).
 ///
 /// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — CMicrotaskJob ABI
 #[repr(C)]
@@ -475,6 +476,8 @@ pub struct GenProtoEntry {
 pub struct CMicrotaskJob {
     pub callback: Value,
     pub arg: Value,
+    pub child: HeapPtr32,
+    pub pad: u32,
 }
 
 impl Default for CMicrotaskJob {
@@ -482,6 +485,8 @@ impl Default for CMicrotaskJob {
         Self {
             callback: Value::UNDEFINED,
             arg: Value::UNDEFINED,
+            child: HeapPtr32::NULL,
+            pad: 0,
         }
     }
 }
@@ -823,7 +828,7 @@ const _: () = {
     assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
     assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<InstanceOfEntry>() == 16);
-    assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
+    assert!(core::mem::size_of::<CMicrotaskJob>() == 24);
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<CapFastEntry>() == 24);

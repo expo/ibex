@@ -265,7 +265,7 @@ typedef struct {
 } PrivBrandEntry;
 
 typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;
-typedef struct { uint64_t callback, arg; } CMicrotaskJob;
+typedef struct { uint64_t callback, arg; uint32_t child, pad; } CMicrotaskJob;
 typedef struct { uint32_t rhs_props_shape, proto_epoch; uint16_t proto_slot, flags; uint32_t pad; } InstanceOfEntry;
 
 struct VmState {
@@ -393,7 +393,7 @@ _Static_assert(sizeof(GenProtoEntry) == 24, "GenProtoEntry size mismatch");
 _Static_assert(sizeof(InstanceOfEntry) == 16, "InstanceOfEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 _Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
-_Static_assert(sizeof(CMicrotaskJob) == 16, "CMicrotaskJob size mismatch");
+_Static_assert(sizeof(CMicrotaskJob) == 24, "CMicrotaskJob size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(RegExpFastEntry) == 32, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");

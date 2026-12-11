@@ -1325,3 +1325,110 @@ int ibex_try_construct_promise_fast(
     *io_budget = budget;
     return 1;
 }
+
+/*
+ * Pure-C fast microtask drain loop (`drain_microtasks_stepped` fast path when
+ * `!allow_pause && roots.microtasks.is_empty() && fuel_remaining_u64 == UINT64_MAX && !profiler`).
+ * Pops jobs directly from `vm->c_microtasks[0..len]` and executes same-module verified closures
+ * or `child` Promise resolutions inside C without per-job Rust FFI / HandleScope / sync_state overhead!
+ *
+ * Returns: 0 = queue fully drained, 1 = needs Rust fallback (remaining jobs left in `c_microtasks`),
+ * <0 = dispatch error `-status` (throw/OOM/budget).
+ */
+int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64_t *base_regs) {
+    if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
+        || vm->gc_stress != 0u
+        || vm->funcs == NULL, 0)) {
+        return 1;
+    }
+    uint32_t budget = vm->fuel_budget_left;
+    if (budget == 0u) budget = 0x0fffffffu;
+    CallFrame *prev_entry_fp = vm->entry_fp;
+    CallFrame *prev_fp = vm->fp;
+    const uint8_t *prev_cur_ip = vm->cur_ip;
+
+    while (vm->c_microtasks_len > 0u) {
+        uint8_t *cage = vm->cage_base;
+        CMicrotaskJob job = vm->c_microtasks[0];
+        uint32_t rem = vm->c_microtasks_len - 1u;
+        if (rem > 0u) {
+            memmove(&vm->c_microtasks[0], &vm->c_microtasks[1], (size_t)rem * sizeof(CMicrotaskJob));
+        }
+        vm->c_microtasks[rem].callback = ETAG_UNDEFINED;
+        vm->c_microtasks[rem].arg = ETAG_UNDEFINED;
+        vm->c_microtasks[rem].child = 0u;
+        vm->c_microtasks[rem].pad = 0u;
+        vm->c_microtasks_len = rem;
+
+        /* Case A: callback == undefined && child != 0 -> direct Promise adoption! */
+        if (job.callback == ETAG_UNDEFINED && job.child != 0u) {
+            uint64_t dummy = ETAG_UNDEFINED;
+            uint64_t arg_buf[1] = { job.arg };
+            int rk = ibex_try_bound_promise_resolve_fast(vm, cage, job.child, arg_buf, 1u, &dummy);
+            if (__builtin_expect(rk == 2, 1)) continue;
+            if (rem > 0u) {
+                memmove(&vm->c_microtasks[1], &vm->c_microtasks[0], (size_t)rem * sizeof(CMicrotaskJob));
+            }
+            vm->c_microtasks[0] = job;
+            vm->c_microtasks_len = rem + 1u;
+            vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
+            vm->fuel_budget_left = budget;
+            return 1;
+        }
+
+        /* Case B: same-module verified ClosureCell with no child Promise (99% of async/await steps)! */
+        if (__builtin_expect((job.callback & PTAG_MASK) == PTAG_OBJECT && job.child == 0u, 1)) {
+            const uint8_t *cl = cage + (uint32_t)job.callback;
+            uint64_t cw0; memcpy(&cw0, cl, 8);
+            uint32_t cmod; memcpy(&cmod, cl + 20, 4);
+            uint32_t cfid = (uint32_t)(cw0 >> 32);
+            if (__builtin_expect((uint8_t)cw0 == CELL_CLOSURE
+                && cmod == vm->cur_module_id
+                && cfid < vm->num_funcs
+                && vm->funcs[cfid].code != NULL
+                && (vm->funcs[cfid].flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {
+                FuncExecMeta *cfm = &vm->funcs[cfid];
+                uint16_t nregs = cfm->num_regs;
+                uint16_t fregs = (nregs > 1u) ? nregs : 1u;
+                base_regs[0] = job.arg;
+                if (fregs > 1u) fill_undef_regs(base_regs, 1u, fregs);
+                base_fp->saved_ip = NULL;
+                base_fp->saved_regs = NULL;
+                base_fp->saved_ics = NULL;
+                base_fp->regs = base_regs;
+                base_fp->closure = job.callback;
+                base_fp->this_val = ETAG_UNDEFINED;
+                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32);
+                memcpy(&base_fp->fn_id, &fmeta, 8);
+                base_fp->argc = 1u;
+                base_fp->mod_id = cmod;
+
+                vm->fp = base_fp;
+                vm->entry_fp = base_fp;
+                vm->cur_ip = cfm->code;
+                vm->status = DISPATCH_OK;
+                int32_t st = ibex_dispatch_enter(vm, cfm->code, base_regs, cage, cfm->ics, budget);
+                budget = vm->fuel_budget_left;
+                if (__builtin_expect(st == DISPATCH_OK, 1)) continue;
+                vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
+                vm->status = st;
+                return -st;
+            }
+        }
+
+        if (rem > 0u) {
+            memmove(&vm->c_microtasks[1], &vm->c_microtasks[0], (size_t)rem * sizeof(CMicrotaskJob));
+        }
+        vm->c_microtasks[0] = job;
+        vm->c_microtasks_len = rem + 1u;
+        vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
+        vm->fuel_budget_left = budget;
+        return 1;
+    }
+
+    vm->fp = prev_fp;
+    vm->entry_fp = prev_entry_fp;
+    vm->cur_ip = prev_cur_ip;
+    vm->fuel_budget_left = budget;
+    return 0;
+}

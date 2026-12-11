@@ -231,6 +231,8 @@ int ibex_try_await_promise_pending_fast(
         uint32_t idx = vm->c_microtasks_len;
         vm->c_microtasks[idx].callback = cb;
         vm->c_microtasks[idx].arg = args[0];
+        vm->c_microtasks[idx].child = 0u;
+        vm->c_microtasks[idx].pad = 0u;
         vm->c_microtasks_len = idx + 1u;
         *out_val = ETAG_UNDEFINED;
         return 1;
@@ -254,6 +256,8 @@ int ibex_try_await_promise_pending_fast(
         uint32_t idx = vm->c_microtasks_len;
         vm->c_microtasks[idx].callback = cb;
         vm->c_microtasks[idx].arg = res_val;
+        vm->c_microtasks[idx].child = 0u;
+        vm->c_microtasks[idx].pad = 0u;
         vm->c_microtasks_len = idx + 1u;
         *out_val = ETAG_UNDEFINED;
         return 1;
@@ -913,6 +917,20 @@ int ibex_try_bound_promise_resolve_fast(
                     return 2;
                 }
                 return 0;
+            } else if (istate == 1u) {
+                /* Already-fulfilled inner Promise: enqueue single adoption microtask [undef, res, p_off]! */
+                if (vm->c_microtasks_len >= vm->c_microtasks_cap) return 0;
+                uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x3000u;
+                memcpy(p, &new_meta, 4);
+                uint32_t ires_sv; memcpy(&ires_sv, cage + v_off + 12, 4);
+                uint32_t idx = vm->c_microtasks_len;
+                vm->c_microtasks[idx].callback = ETAG_UNDEFINED;
+                vm->c_microtasks[idx].arg = unpack_sv(cage, ires_sv);
+                vm->c_microtasks[idx].child = p_off;
+                vm->c_microtasks[idx].pad = 0u;
+                vm->c_microtasks_len = idx + 1u;
+                *out_res = ETAG_UNDEFINED;
+                return 2;
             } else {
                 return 0;
             }
@@ -929,9 +947,6 @@ int ibex_try_bound_promise_resolve_fast(
         uint32_t n_jobs = rlen / 3u;
         if (vm->c_microtasks_len + n_jobs > vm->c_microtasks_cap) return 0;
         const uint32_t *sl = (const uint32_t *)(ra + 16);
-        for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
-            if (sl[i + 2u] != SV_UNDEFINED) return 0;
-        }
         uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
         uint32_t zero = 0u;
         memcpy(p, &new_meta, 4);
@@ -940,8 +955,12 @@ int ibex_try_bound_promise_resolve_fast(
         check_write_barrier(vm, cage, p_off, res_sv);
         uint32_t idx = vm->c_microtasks_len;
         for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
+            uint32_t c_sv = sl[i + 2u];
+            uint32_t child_ptr = ((c_sv & 7u) == STAG_OBJECT) ? (c_sv & ~7u) : 0u;
             vm->c_microtasks[idx].callback = unpack_sv(cage, sl[i]);
             vm->c_microtasks[idx].arg = val;
+            vm->c_microtasks[idx].child = child_ptr;
+            vm->c_microtasks[idx].pad = 0u;
             idx++;
         }
         vm->c_microtasks_len = idx;

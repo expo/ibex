@@ -54,8 +54,100 @@ pub(crate) fn build_regexp_fast_entry_w21(
     packed_lits: &mut Vec<Arc<[u8]>>,
 ) -> RegExpFastEntry {
     let mut entry = crate::fast_paths::build_regexp_fast_entry_ext(c);
-    let ignore_case = (c.flags & 2) != 0;
-    let multiline = (c.flags & 4) != 0;
+    let ignore_case = (c.flags & crate::regexp::FLAG_I) != 0;
+    let multiline = (c.flags & crate::regexp::FLAG_M) != 0;
+    let unicode = (c.flags & crate::regexp::FLAG_U) != 0;
+    let dot_all = (c.flags & crate::regexp::FLAG_S) != 0;
+
+    // Kind 10: unanchored `.` + ASCII Class (`/.[\r\n"'(/\\]/` in PostCSS `RE_BAD_BRACKET`).
+    if entry.kind == 0
+        && !dot_all
+        && (!unicode || !ignore_case)
+        && c.ops.len() == 5
+        && matches!(c.ops[0], crate::regexp::Op::Save(0))
+        && matches!(c.ops[1], crate::regexp::Op::Dot)
+        && let crate::regexp::Op::Class(cid) = c.ops[2]
+        && matches!(c.ops[3], crate::regexp::Op::Save(1))
+        && matches!(c.ops[4], crate::regexp::Op::Match)
+    {
+        let cls = &c.classes[cid as usize];
+        if cls.unicode_props.is_empty() {
+            let mut m = [0u64; 2];
+            for b in 0..128u8 {
+                if cls.matches(b as u16, ignore_case) {
+                    m[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            let bail = u32::from(
+                cls.negated
+                    || cls.specials != 0
+                    || !cls.ranges.is_empty()
+                    || !cls.astral_ranges.is_empty(),
+            );
+            return RegExpFastEntry {
+                mask_lo: m[0],
+                mask_hi: m[1],
+                kind: 10,
+                aux: bail,
+                lit_ptr: core::ptr::null(),
+            };
+        }
+    }
+
+    // Kind 11: sticky `[WS]*[CLASS2]` (`/[\t\n\f\r ]*["']/y` in PostCSS `RE_QUOTED`).
+    // Ops: `[Save(0), Split(2, 4), Class(c1), Jump(1), Class(c2), Save(1), Match]`.
+    if entry.kind == 0
+        && (c.flags & crate::regexp::FLAG_Y) != 0
+        && (!unicode || !ignore_case)
+        && c.ops.len() == 7
+        && matches!(c.ops[0], crate::regexp::Op::Save(0))
+        && matches!(c.ops[1], crate::regexp::Op::Split(2, 4))
+        && let crate::regexp::Op::Class(c1) = c.ops[2]
+        && matches!(c.ops[3], crate::regexp::Op::Jump(1))
+        && let crate::regexp::Op::Class(c2) = c.ops[4]
+        && matches!(c.ops[5], crate::regexp::Op::Save(1))
+        && matches!(c.ops[6], crate::regexp::Op::Match)
+    {
+        let cls1 = &c.classes[c1 as usize];
+        let cls2 = &c.classes[c2 as usize];
+        if cls1.unicode_props.is_empty()
+            && cls2.unicode_props.is_empty()
+            && !cls1.negated
+            && cls1.specials == 0
+            && cls1.ranges.is_empty()
+            && cls1.astral_ranges.is_empty()
+            && !cls2.negated
+            && cls2.specials == 0
+            && cls2.ranges.is_empty()
+            && cls2.astral_ranges.is_empty()
+        {
+            let mut m1 = [0u64; 2];
+            let mut m2 = [0u64; 2];
+            for b in 0..128u8 {
+                if cls1.matches(b as u16, ignore_case) {
+                    m1[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                if cls2.matches(b as u16, ignore_case) {
+                    m2[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+            // Store `m2` (16 bytes LE) in `packed_lits` and `m1` in `(mask_lo, mask_hi)`!
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&m2[0].to_le_bytes());
+            buf[8..16].copy_from_slice(&m2[1].to_le_bytes());
+            let arc: Arc<[u8]> = Arc::from(buf.as_slice());
+            let ptr = arc.as_ptr();
+            packed_lits.push(arc);
+            return RegExpFastEntry {
+                mask_lo: m1[0],
+                mask_hi: m1[1],
+                kind: 11,
+                aux: 0,
+                lit_ptr: ptr,
+            };
+        }
+    }
+
     if !ignore_case
         && !multiline
         && let FastMatcher::AnchoredLiteralSet {

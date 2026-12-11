@@ -177,7 +177,7 @@ pub fn build_hir(
         // Track known `NativeFn` builtin IDs loaded from `GetById` or upvalues (`Math.imul`, `const pow = Math.pow`, `s.charCodeAt`).
         let mut known_native_fn: Vec<Option<u32>> = invariant_reg_native.clone();
         let mut known_str_method_obj: Vec<Option<u8>> = vec![None; nregs];
-        let mut known_str_method_pc: Vec<Option<u32>> = vec![None; nregs];
+        let mut known_str_method_deopt: Vec<Option<u32>> = vec![None; nregs];
         let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
         let mut known_closure_uv0: Vec<Option<ValId>> = vec![None; nregs];
         let mut known_ta_kind: Vec<Option<u8>> = invariant_reg_ta.clone();
@@ -211,7 +211,7 @@ pub fn build_hir(
             if let Some(dreg) = decoded_dst_reg(&di.op) {
                 known_native_fn[dreg as usize] = None;
                 known_str_method_obj[dreg as usize] = None;
-                known_str_method_pc[dreg as usize] = None;
+                known_str_method_deopt[dreg as usize] = None;
                 if !matches!(di.op, DecodedOp::Mov { .. } | DecodedOp::LoadCell { .. }) {
                     known_closure_fn[dreg as usize] = None;
                     known_closure_uv0[dreg as usize] = None;
@@ -792,6 +792,11 @@ pub fn build_hir(
                                                 | DecodedOp::LoadI32 { .. }
                                                 | DecodedOp::LoadZero(_)
                                                 | DecodedOp::LoadConstF64 { .. }
+                                                | DecodedOp::Add { .. }
+                                                | DecodedOp::AddN { .. }
+                                                | DecodedOp::AddI8N { .. }
+                                                | DecodedOp::Sub { .. }
+                                                | DecodedOp::SubN { .. }
                                         )
                                     });
                                     if !used_after && !live_out && contiguous_or_safe {
@@ -804,12 +809,12 @@ pub fn build_hir(
                                     regs[dst as usize] = entry_undef;
                                     known_native_fn[dst as usize] = Some(crate::abi::BID_STRING_CHAR_CODE_AT);
                                     known_str_method_obj[dst as usize] = Some(obj);
-                                    known_str_method_pc[dst as usize] = Some(pc);
+                                    known_str_method_deopt[dst as usize] = Some(deopt);
                                 } else {
                                     regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetById { obj: to, atom, ic, deopt });
                                     known_native_fn[dst as usize] = Some(crate::abi::BID_STRING_CHAR_CODE_AT);
                                     known_str_method_obj[dst as usize] = Some(obj);
-                                    known_str_method_pc[dst as usize] = None;
+                                    known_str_method_deopt[dst as usize] = None;
                                 }
                             }
                             _ => {
@@ -1182,11 +1187,7 @@ pub fn build_hir(
                         && known_native_fn[callee as usize] == Some(crate::abi::BID_STRING_CHAR_CODE_AT)
                         && known_str_method_obj[callee as usize] == Some(this_r)
                     {
-                        let call_deopt = if let Some(get_pc) = known_str_method_pc[callee as usize] {
-                            mk_deopt(&mut hir, &regs, get_pc)
-                        } else {
-                            deopt
-                        };
+                        let call_deopt = known_str_method_deopt[callee as usize].unwrap_or(deopt);
                         let ts = ensure_tagged(&mut hir, bb, pc, regs[this_r as usize]);
                         let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: ts, deopt: call_deopt });
                         let idx = unbox_i32(&mut hir, bb, pc, regs[a0 as usize], call_deopt);

@@ -425,6 +425,14 @@ fn is_js_invoking_native_job(vm: &Vm, cb: Value) -> bool {
     )
 }
 
+unsafe extern "C" {
+    fn ibex_try_drain_c_microtasks_fast(
+        vm: *mut crate::abi::VmState,
+        base_fp: *mut crate::abi::CallFrame,
+        base_regs: *mut u64,
+    ) -> i32;
+}
+
 /// Resumable microtask queue drainer used by `run_module_stepped` / `resume_with_fuel`.
 /// Never drops a queued job on fuel exhaustion; pauses cleanly before dequeueing or
 /// mid-execution inside a JS microtask closure.
@@ -433,6 +441,45 @@ pub(crate) fn drain_microtasks_stepped(
     allow_pause: bool,
 ) -> Result<DrainStepOutcome, VmError> {
     loop {
+        if !allow_pause
+            && vm.roots.microtasks.is_empty()
+            && vm.state.c_microtasks_len != 0
+            && vm.roots.active_frames == 0
+            && vm.state.fuel_remaining_u64 == u64::MAX
+            && !vm.heap.gc_stress
+            && vm.profiler.is_none()
+            && vm.deadline.is_none()
+            && !vm.state.funcs.is_null()
+        {
+            vm.sync_state_from_heap();
+            vm.state.vm_ptr = (vm as *mut Vm) as *mut core::ffi::c_void;
+            let base_fp = vm.roots.frames.as_mut_ptr();
+            let base_regs = vm.roots.reg_stack.as_mut_ptr() as *mut u64;
+            vm.roots.active_frames = 1;
+            let rc = unsafe { ibex_try_drain_c_microtasks_fast(&mut *vm.state, base_fp, base_regs) };
+            vm.roots.active_frames = 0;
+            vm.sync_heap_from_state();
+            if rc == 0 {
+                break;
+            }
+            if rc < 0 {
+                let st = -rc;
+                if st == crate::abi::DISPATCH_THROW {
+                    let exc = vm.state.exception;
+                    clear_throw_status(vm);
+                    vm.roots.pending_exception = exc;
+                    let msg = vm.format_thrown(exc);
+                    return Err(VmError::Thrown(msg));
+                }
+                if st == crate::abi::DISPATCH_OOM {
+                    return Err(VmError::OutOfMemory);
+                }
+                if st == crate::abi::DISPATCH_BUDGET {
+                    return Err(VmError::BudgetExceeded);
+                }
+                return Err(VmError::Internal(format!("microtask fast-drain status {st}")));
+            }
+        }
         if vm.state.c_microtasks_len != 0 { vm.flush_c_microtasks().map_err(|_| VmError::OutOfMemory)?; }
         if vm.roots.microtasks.is_empty() { break; }
         if allow_pause && vm.pause_pending {

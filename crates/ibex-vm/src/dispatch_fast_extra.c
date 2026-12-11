@@ -1175,7 +1175,32 @@ static int ibex_try_promise_resolve_fast(
     if (__builtin_expect(((uint32_t)chdr & 0xffu) != CELL_NATIVE_FN
                          || (uint32_t)(chdr >> 32) != 190u, 0)) return 0;
     uint64_t x = (slow_argc >= 1u) ? slow_args[0] : ETAG_UNDEFINED;
-    if ((x & PTAG_MASK) == PTAG_OBJECT) return 0;
+    if ((x & PTAG_MASK) == PTAG_OBJECT) {
+        uint32_t xoff = (uint32_t)x;
+        uint32_t xm; memcpy(&xm, cage + xoff, 4);
+        if ((xm & 0xffu) == CELL_PROMISE) {
+            /* ES2024 §27.2.4.7.1: if x is an unmodified intrinsic Promise and this === %Promise%,
+             * return x directly with zero allocation! */
+            uint32_t xp, xpr; memcpy(&xp, cage + xoff + 8, 4); memcpy(&xpr, cage + xoff + 20, 4);
+            if (xp == vm->promise_proto && xpr == 0u && vm->promise_clean_epoch == vm->proto_epoch) {
+                *out_res = x;
+                return 1;
+            }
+            return 0;
+        }
+        /* Plain non-thenable object (cached PIC_ABSENT sentinel in by_val_get): wrap directly! */
+        uint32_t ok_nt = 0u;
+        if ((xm & 0xffu) == CELL_OBJECT) {
+            uint32_t xsh, xpr2;
+            memcpy(&xsh, cage + xoff + 4, 4);
+            memcpy(&xpr2, cage + xoff + 12, 4);
+            if (xpr2 == vm->object_proto || xpr2 == 0u) {
+                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, xsh, 0xfffffffdu);
+                if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) ok_nt = 1u;
+            }
+        }
+        if (!ok_nt) return 0;
+    }
     uint32_t sv = 0u;
     if (__builtin_expect(!pack_sv_noalloc(x, &sv), 0)) return 0;
     if (__builtin_expect(vm->nursery_ptr + 24u > vm->nursery_end, 0)) return 0;

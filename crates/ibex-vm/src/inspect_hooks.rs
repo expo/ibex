@@ -1015,6 +1015,7 @@ impl Vm {
             if let Some(p) = job.arg.as_ptr() {
                 emit(RootCategory::Microtasks, HeapEdgeLabel::Owned(format!("c_job[{ci}].arg")), p);
             }
+            emit(RootCategory::Microtasks, HeapEdgeLabel::Owned(format!("c_job[{ci}].child")), job.child);
         }
 
         drop(emit);
