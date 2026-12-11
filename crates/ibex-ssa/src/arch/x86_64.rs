@@ -1170,7 +1170,7 @@ impl<'a> X64Emitter<'a> {
                 self.emit_set_closure_upval(*closure, *idx, *val, *deopt);
             }
             HirOp::AllocArr { cap, deopt } => {
-                self.emit_alloc_helper(dst, *cap as u32, JitHelperId::SlowNewArray, *deopt);
+                self.emit_alloc_arr(dst, *cap, *deopt);
             }
             HirOp::AllocObj { cap, deopt } => {
                 self.emit_alloc_helper(dst, *cap as u32, JitHelperId::SlowNewObject, *deopt);

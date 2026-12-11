@@ -569,12 +569,168 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
+    /// Fast inline nursery bump for `NewArray(cap)` (`L_new_array_body` in `dispatch_shared.inc.c:710`)
+    /// when `!gc_stress && cap <= 64`, falling back cleanly to `farcode` `SlowNewArray`.
+    pub(super) fn emit_alloc_arr(&mut self, dst: ValId, cap: u16, deopt: u32) {
+        let lbl_slow = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        let dlbl = if self.hir.has_exc_handlers {
+            self.alloc_throw_stub(deopt)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
+        if cap <= 64 {
+            let eff_cap = (cap as u32).max(4);
+            let da_sz = 16u32 + eff_cap * 8;
+            let total_sz = da_sz + (SIZE_ARRAY_CELL as u32);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.movzx_rm8(SCR0, R_VM, VM_OFF_GC_STRESS as i32);
+            a.test32_rr(SCR0, SCR0);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_NURSERY_PTR as i32); // da_off
+            a.lea(SCR1, SCR0, total_sz as i32); // new_ptr
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_END as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::A, lbl_slow);
+            a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR1);
+            // Write DoubleArrayCell at `cage + da_off`
+            a.lea_sib(SCR3, R_CAGE, SCR0, 1, 0);
+            a.mov_ri32(SCR1, CELL_DOUBLE_ARRAY as i32);
+            a.mov_mr32(SCR3, 0, SCR1);
+            a.mov_ri32(SCR1, eff_cap as i32);
+            a.mov_mr32(SCR3, 4, SCR1);
+            a.xor32_rr(SCR1, SCR1);
+            a.mov_mr64(SCR3, 8, SCR1); // len = 0, pad = 0
+            // Write ArrayCell at `cage + da_off + da_sz`
+            a.lea(SCR2, SCR0, da_sz as i32); // arr_off
+            a.lea_sib(SCR3, R_CAGE, SCR2, 1, 0);
+            a.mov_ri32(SCR1, CELL_ARRAY as i32); // ek=0 (PackedDouble)
+            a.mov_mr32(SCR3, 0, SCR1);
+            a.xor32_rr(SCR1, SCR1);
+            a.mov_mr32(SCR3, 4, SCR1); // len = 0
+            a.mov_rm32(SCR1, R_VM, VM_OFF_ARRAY_PROTO as i32);
+            a.mov_mr32(SCR3, 8, SCR1); // proto
+            a.mov_mr32(SCR3, 12, SCR0); // storage = da_off
+            a.xor32_rr(SCR1, SCR1);
+            a.mov_mr32(SCR3, 16, SCR1); // props = 0
+            a.mov_rm32(SCR1, R_VM, VM_OFF_EMPTY_SHAPE_ID as i32);
+            a.mov_mr32(SCR3, 20, SCR1); // shape_id
+            a.mov_ri64(SCR0, VAL_PTAG_OBJECT);
+            a.or_rr(SCR0, SCR2);
+            a.jmp(lbl_done);
+        } else {
+            X64Asm::new(&mut self.buf).jmp(lbl_slow);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_ri32(Gpr::Rsi, cap as i32);
+            a.mov_rr(Gpr::Rdi, R_VM);
+        }
+        self.emit_call_helper(JitHelperId::SlowNewArray);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(SCR0, Gpr::Rax);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
+        self.store_gp(dst, SCR0);
+    }
+
     pub(super) fn emit_array_push(&mut self, arr: ValId, val: ValId, deopt: u32) {
         let dlbl = if self.hir.has_exc_handlers {
             self.alloc_throw_stub(deopt)
         } else {
             self.alloc_deopt_stub(deopt)
         };
+        let lbl_slow = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        let lbl_sv = self.buf.new_label();
+        self.load_gp(SCR0, arr);
+        self.load_gp(SCR3, val);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            // Save `val` at `[rbp + OFF_TMP_OUT]`
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR3);
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov32_rr(SCR2, SCR0); // arr_off
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // meta
+            a.mov32_rr(SCR0, SCR1);
+            a.and32_ri(SCR0, 0xFF | C_FLAG_FROZEN);
+            a.cmp32_ri(SCR0, CELL_ARRAY as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, ARR_OFF_PROPS as i32);
+            a.test32_rr(SCR0, SCR0);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, ARR_OFF_STORAGE as i32); // st_off
+            a.test32_rr(Gpr::Rdi, Gpr::Rdi);
+            a.jcc(Cc::E, lbl_slow);
+            a.shr32_imm(SCR1, 16); // ek
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_sv);
+            // PackedDouble (`ek == 0`): fast push if `val < FIRST_TAG_BITS && len < cap`!
+            a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+            a.cmp_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_slow);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
+            a.mov_rm32_sib(SCR1, R_CAGE, Gpr::Rdi, 1, 4); // da->cap
+            a.cmp32_rr(SCR0, SCR1);
+            a.jcc(Cc::Ae, lbl_slow);
+            a.lea_sib(SCR1, R_CAGE, Gpr::Rdi, 1, DA_OFF_DATA as i32);
+            a.mov_mr64_sib(SCR1, SCR0, 8, 0, SCR3);
+            a.add_ri32(SCR0, 1);
+            a.mov_mr32_sib(R_CAGE, Gpr::Rdi, 1, DA_OFF_LEN as i32, SCR0);
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR0);
+            a.jmp(lbl_done);
+
+            // PackedValues (`ek != 0`): fast push if `len < cap && st_off in nursery && pack_sv_noalloc`!
+            a.buf.bind(lbl_sv);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
+            a.mov_rm32_sib(SCR1, R_CAGE, Gpr::Rdi, 1, 4); // sva->cap
+            a.cmp32_rr(SCR0, SCR1);
+            a.jcc(Cc::Ae, lbl_slow);
+            // Check `st_off` in nursery (skip WB on fast path!)
+            a.mov32_rr(SCR1, Gpr::Rdi);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
+            a.sub32_rr(SCR1, SCR3);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ae, lbl_slow);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2);      // arr_off
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, Gpr::Rdi); // st_off
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 24, SCR0);     // len
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);          // val
+        }
+        self.emit_pack_sv_scr0();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_slow);
+            a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);      // arr_off
+            a.mov_rm32(Gpr::Rdi, Gpr::Rbp, OFF_TMP_OUT - 16); // st_off
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 24);     // len
+            a.lea_sib(SCR1, R_CAGE, Gpr::Rdi, 1, SVA_OFF_DATA as i32);
+            a.mov_mr32_sib(SCR1, SCR3, 4, 0, SCR0);
+            a.add_ri32(SCR3, 1);
+            a.mov_mr32_sib(R_CAGE, Gpr::Rdi, 1, SVA_OFF_LEN as i32, SCR3);
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR3);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow);
         self.load_gp(SCR0, arr);
         self.load_gp(SCR2, val);
         self.emit_save_alloc_caller_gprs();
@@ -591,7 +747,10 @@ impl<'a> X64Emitter<'a> {
             let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(Gpr::Rax, Gpr::Rax);
             a.jcc(Cc::Ne, dlbl);
+            a.jmp(lbl_done);
         }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
     }
 
     pub(super) fn emit_f64_floor(&mut self, dst: ValId, v: ValId) {
