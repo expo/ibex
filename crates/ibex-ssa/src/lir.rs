@@ -33,11 +33,11 @@ pub enum Loc {
     FpStack(u16),
 }
 
-/// Number of general-purpose allocatable registers shared uniformly across x86_64 and aarch64
-/// (keeps LIR target-independent: both ISAs map `0..5` to clean scratch/callee-saved GPRs and
-/// `0..6` to clean FP registers without overlapping pinned VM/FP/Cage/Scratch registers!).
+/// Number of general-purpose allocatable registers (`5`) and FP registers (up to `14` on x86_64, `6` on aarch64).
 pub const NUM_ALLOC_GP: u8 = 5;
-pub const NUM_ALLOC_FP: u8 = 6;
+pub const NUM_ALLOC_FP_X64: u8 = 14;
+pub const NUM_ALLOC_FP_ARM64: u8 = 6;
+pub const NUM_ALLOC_FP: u8 = NUM_ALLOC_FP_X64;
 
 /// Complete register-allocated LIR metadata accompanying an `HirFunction`.
 #[derive(Clone, Debug)]
@@ -46,6 +46,8 @@ pub struct LirFunction {
     pub num_root_slots: u16,
     pub num_int_stack: u16,
     pub num_fp_stack: u16,
+    /// Bitmask of `FpReg(0..14)` actually allocated in this function (so x86_64 only saves/restores used XMMs!).
+    pub used_fp_mask: u16,
     pub block_live_in: Vec<Vec<ValId>>,
     pub block_live_out: Vec<Vec<ValId>>,
     /// True if any instruction in the function may trigger GC.
@@ -56,14 +58,21 @@ pub struct LirFunction {
 
 impl LirFunction {
     /// Returns true if any SSA value in this function is allocated to an FP hardware register.
-    /// Backends skip saving/restoring `XMM0..XMM5` (or `d8..d13`) around C helper calls when false.
     pub fn uses_fp_regs(&self) -> bool {
-        self.val_loc.iter().any(|l| matches!(l, Loc::FpReg(_)))
+        self.used_fp_mask != 0
     }
 }
 
 /// Compute exact backward liveness (`live_in` / `live_out`) and allocate `Loc` for every live `ValId`.
 pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction {
+    allocate_registers_for_target(hir, clobber_dead, NUM_ALLOC_FP_X64)
+}
+
+pub fn allocate_registers_for_target(
+    hir: &HirFunction,
+    clobber_dead: bool,
+    max_fp_regs: u8,
+) -> LirFunction {
     let nblocks = hir.blocks.len();
     let nvals = hir.val_to_inst.len();
 
@@ -379,9 +388,23 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
     let mut num_int_stack: u16 = 0;
     let mut num_fp_stack: u16 = 0;
 
-    // Sort active SSA values: prioritize loop-used values first, then by interval start.
-    // That way cold preheader/deopt-only values (like `v20`/`v22` in `mixHash`) spill to stack
-    // instead of stealing all 5 GP hardware registers from the hot inner loop body!
+    // Sort active SSA values: prioritize hot loop values (non-constant, non-dead-param) first!
+    // Giving `ConstI32` / unused loop params lower priority prevents them from stealing the 5 GP regs
+    // from loop induction counters (`i`), `data_ptr`, and `len`!
+    let mut loop_use_count = vec![0usize; nvals];
+    for (bi, b) in hir.blocks.iter().enumerate() {
+        if !in_loop_bb[bi] {
+            continue;
+        }
+        for &iid in &b.insts {
+            let inst = &hir.insts[iid.0 as usize];
+            if inst.dead {
+                continue;
+            }
+            loop_use_count[inst.val.0 as usize] += 1;
+            inst.op.for_each_use(|u| loop_use_count[u.0 as usize] += 2);
+        }
+    }
     let mut order: Vec<usize> = (0..nvals)
         .filter(|&vi| {
             let inst = hir.inst(ValId(vi as u32));
@@ -391,17 +414,33 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
                 && inst_pos[vi] > 0
         })
         .collect();
-    order.sort_by_key(|&vi| (!used_in_loop[vi], interval_start[vi], vi));
+    order.sort_by_key(|&vi| {
+        let is_const = matches!(
+            hir.inst(ValId(vi as u32)).op,
+            HirOp::ConstI32(_) | HirOp::ConstTagged(_)
+        );
+        let is_unused_param = loop_use_count[vi] == 0
+            && matches!(hir.inst(ValId(vi as u32)).op, HirOp::BlockParam { .. });
+        (
+            !used_in_loop[vi],
+            is_unused_param,
+            is_const,
+            core::cmp::Reverse(loop_use_count[vi]),
+            interval_start[vi],
+            vi,
+        )
+    });
 
     // Track occupied intervals per physical register `(start, end)` so out-of-order priority
     // allocation checks exact interval overlap instead of assuming monotonic `start`!
+    let fp_cap = (max_fp_regs as usize).min(NUM_ALLOC_FP as usize);
     let mut gp_intervals: [Vec<(usize, usize)>; NUM_ALLOC_GP as usize] =
         core::array::from_fn(|_| Vec::new());
-    let mut fp_intervals: [Vec<(usize, usize)>; NUM_ALLOC_FP as usize] =
-        core::array::from_fn(|_| Vec::new());
+    let mut fp_intervals: Vec<Vec<(usize, usize)>> = (0..fp_cap).map(|_| Vec::new()).collect();
     let mut root_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut istack_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut fstack_intervals: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut used_fp_mask: u16 = 0;
 
     let overlaps = |ivs: &[(usize, usize)], s: usize, e: usize| -> bool {
         ivs.iter().any(|&(a, b)| a <= e && s <= b)
@@ -418,6 +457,7 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
                     for (r, ivs) in fp_intervals.iter_mut().enumerate() {
                         if !overlaps(ivs, start, end) {
                             ivs.push((start, end));
+                            used_fp_mask |= 1u16 << r;
                             assigned = Some(Loc::FpReg(r as u8));
                             break;
                         }
@@ -515,6 +555,7 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
         num_root_slots,
         num_int_stack,
         num_fp_stack,
+        used_fp_mask,
         block_live_in,
         block_live_out,
         has_gc_safepoint,

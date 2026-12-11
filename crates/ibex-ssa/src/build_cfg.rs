@@ -69,7 +69,7 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::PutByIdx { .. }
             | DecodedOp::NewObjectWithBuffer { .. }
             | DecodedOp::PutOwnBySlot { .. } => pre_mem_ops += 1,
-            DecodedOp::Call { argc, .. } if argc <= 8 => pre_call_ops += 1,
+            DecodedOp::Call { argc, .. } | DecodedOp::Construct { argc, .. } if argc <= 8 => pre_call_ops += 1,
             DecodedOp::Call0 { .. }
             | DecodedOp::Call1 { .. }
             | DecodedOp::Call2 { .. }
@@ -137,7 +137,51 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         }
     }
     if has_back_branch && pre_call_ops > 0 && pre_compute_ops + pre_mem_ops < pre_call_ops * 2 {
-        return false;
+        // Still allow functions with a call-free inner loop (e.g. setup `new Uint8Array` + hot sum loop)!
+        let mut has_call_free_loop = false;
+        for (i, di) in insts.iter().enumerate() {
+            if let Some(target) = branch_target(&di.op)
+                && target <= di.pc
+            {
+                let mut loop_calls = 0usize;
+                let mut loop_work = 0usize;
+                for m in &insts[..=i] {
+                    if m.pc >= target {
+                        match m.op {
+                            DecodedOp::Call { .. }
+                            | DecodedOp::Construct { .. }
+                            | DecodedOp::Call0 { .. }
+                            | DecodedOp::Call1 { .. }
+                            | DecodedOp::Call2 { .. }
+                            | DecodedOp::Call3 { .. }
+                            | DecodedOp::CallThis0 { .. }
+                            | DecodedOp::CallThis1 { .. }
+                            | DecodedOp::CallThis2 { .. }
+                            | DecodedOp::CallProp0 { .. }
+                            | DecodedOp::CallProp1 { .. }
+                            | DecodedOp::CallProp2 { .. } => loop_calls += 1,
+                            DecodedOp::Add { .. }
+                            | DecodedOp::AddN { .. }
+                            | DecodedOp::Sub { .. }
+                            | DecodedOp::SubN { .. }
+                            | DecodedOp::Mul { .. }
+                            | DecodedOp::MulN { .. }
+                            | DecodedOp::GetByVal { .. }
+                            | DecodedOp::PutByVal { .. }
+                            | DecodedOp::IncAndJLessN { .. } => loop_work += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                if loop_calls == 0 && loop_work >= 2 {
+                    has_call_free_loop = true;
+                    break;
+                }
+            }
+        }
+        if !has_call_free_loop {
+            return false;
+        }
     }
     true
 }
@@ -467,4 +511,146 @@ pub(crate) fn decoded_reg_rw(op: &DecodedOp, nregs: usize, reads: &mut Vec<u8>, 
 
 pub(crate) fn branch_target(op: &DecodedOp) -> Option<usize> {
     op.jump_target()
+}
+
+/// Pre-scan single-def registers initialized in `bb0` (or function entry params) so every loop-body
+/// block knows which bytecode registers stably hold a same-module closure `fn_id` or a live
+/// `TypedArray` (`kind` in `{0, 5, 6, 8}`) without needing full inter-block dataflow!
+pub(crate) fn scan_bb0_invariant_hints(
+    bb_insts: &[Vec<DecodedInst>],
+    nregs: usize,
+    view: &ibex_bc::format::ModuleView<'_>,
+    snap: &crate::snapshot::FeedbackSnapshot,
+) -> (Vec<Option<u32>>, Vec<Option<u8>>) {
+    let mut inv_closure: Vec<Option<u32>> = vec![None; nregs];
+    let mut inv_ta: Vec<Option<u8>> = vec![None; nregs];
+    let mut reg_uv_src: Vec<Option<u8>> = vec![None; nregs];
+    let mut reg_is_this = vec![false; nregs];
+    let mut reg_ta_kind: Vec<Option<u8>> = vec![None; nregs];
+    let mut reg_ta_ctor_kind: Vec<Option<u8>> = vec![None; nregs];
+    for (&r, &k) in &snap.param_ta_kinds {
+        if (r as usize) < nregs {
+            reg_ta_kind[r as usize] = Some(k);
+        }
+    }
+    if let Some(bb0) = bb_insts.first() {
+        for di in bb0 {
+            match di.op {
+                DecodedOp::GetGlobalById { dst, atom, .. } => {
+                    if (dst as usize) < nregs {
+                        reg_is_this[dst as usize] = false;
+                        reg_ta_kind[dst as usize] = None;
+                        reg_ta_ctor_kind[dst as usize] = match view.string_to_rust(atom as u32).as_deref() {
+                            Some("Uint8Array") => Some(0),
+                            Some("Int32Array") => Some(5),
+                            Some("Uint32Array") => Some(6),
+                            Some("Float64Array") => Some(8),
+                            _ => None,
+                        };
+                    }
+                }
+                DecodedOp::Construct { dst, base, .. } => {
+                    if (dst as usize) < nregs && (base as usize) < nregs {
+                        reg_is_this[dst as usize] = false;
+                        reg_ta_kind[dst as usize] = reg_ta_ctor_kind[base as usize];
+                        reg_ta_ctor_kind[dst as usize] = None;
+                    }
+                }
+                DecodedOp::LoadThis(dst) => {
+                    if (dst as usize) < nregs {
+                        reg_is_this[dst as usize] = true;
+                        reg_ta_ctor_kind[dst as usize] = None;
+                    }
+                }
+                DecodedOp::GetUpval { dst, idx } => {
+                    if (dst as usize) < nregs {
+                        reg_uv_src[dst as usize] = Some(idx);
+                        if let Some(&k) = snap.upval_ta_kinds.get(&idx) {
+                            reg_ta_kind[dst as usize] = Some(k);
+                        }
+                    }
+                }
+                DecodedOp::GetUpvals { dst, start, count } => {
+                    for k in 0..count {
+                        let r = (dst + k) as usize;
+                        if r < nregs {
+                            reg_uv_src[r] = Some(start + k);
+                            if let Some(&tk) = snap.upval_ta_kinds.get(&(start + k)) {
+                                reg_ta_kind[r] = Some(tk);
+                            }
+                        }
+                    }
+                }
+                DecodedOp::LoadCell { dst, cell } => {
+                    if (dst as usize) < nregs && (cell as usize) < nregs {
+                        if let Some(ui) = reg_uv_src[cell as usize] {
+                            reg_uv_src[dst as usize] = Some(ui);
+                        }
+                        if let Some(tk) = reg_ta_kind[cell as usize] {
+                            reg_ta_kind[dst as usize] = Some(tk);
+                        }
+                    }
+                }
+                DecodedOp::GetById { dst, obj, ic, .. } => {
+                    if (dst as usize) < nregs
+                        && (obj as usize) < nregs
+                        && reg_is_this[obj as usize]
+                        && let Some(&crate::snapshot::IcHint::MonoOwnInline { slot, .. }) =
+                            snap.ic_hints.get(&ic)
+                        && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
+                    {
+                        reg_ta_kind[dst as usize] = Some(tk);
+                    }
+                }
+                DecodedOp::Mov { dst, src } => {
+                    if (dst as usize) < nregs && (src as usize) < nregs {
+                        reg_is_this[dst as usize] = reg_is_this[src as usize];
+                        if reg_uv_src[src as usize].is_some() {
+                            reg_uv_src[dst as usize] = reg_uv_src[src as usize];
+                        }
+                        if reg_ta_kind[src as usize].is_some() {
+                            reg_ta_kind[dst as usize] = reg_ta_kind[src as usize];
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(d) = decoded_dst_reg(&di.op)
+                        && (d as usize) < nregs
+                    {
+                        reg_is_this[d as usize] = false;
+                        reg_ta_kind[d as usize] = None;
+                    }
+                }
+            }
+        }
+    }
+    let mut written_outside_bb0 = vec![false; nregs];
+    let mut rtmp = Vec::new();
+    let mut wtmp = Vec::new();
+    for blk in bb_insts.iter().skip(1) {
+        for di in blk {
+            rtmp.clear();
+            wtmp.clear();
+            decoded_reg_rw(&di.op, nregs, &mut rtmp, &mut wtmp);
+            for &w in &wtmp {
+                if (w as usize) < nregs {
+                    written_outside_bb0[w as usize] = true;
+                }
+            }
+        }
+    }
+    for r in 0..nregs {
+        if written_outside_bb0[r] {
+            continue;
+        }
+        if let Some(ui) = reg_uv_src[r]
+            && let Some(&cfid) = snap.upval_closures.get(&ui)
+        {
+            inv_closure[r] = Some(cfid);
+        }
+        if let Some(tk) = reg_ta_kind[r] {
+            inv_ta[r] = Some(tk);
+        }
+    }
+    (inv_closure, inv_ta)
 }

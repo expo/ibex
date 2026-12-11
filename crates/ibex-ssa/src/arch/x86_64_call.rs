@@ -257,6 +257,11 @@ impl<'a> X64Emitter<'a> {
             a.lea(Gpr::Rdx, Gpr::Rbp, OFF_TMP_OUT);
             a.call_r(Gpr::R11);
             a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
+            // Invalidate per-frame TypedArray cache across any JS call (callee may trigger GC/detach!).
+            a.xor32_rr(Gpr::R11, Gpr::R11);
+            for k in 0..4 {
+                a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, Gpr::R11);
+            }
         }
         self.emit_restore_alloc_caller_gprs();
         {
@@ -670,9 +675,34 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::CompactGetById);
         self.emit_restore_alloc_caller_gprs();
+        let lbl_pic_miss = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.cmp32_ri(Gpr::Rax, 1);
+            a.jcc(Cc::Ne, lbl_pic_miss);
+            a.jmp(lbl_got_callee);
+        }
+        // Cold PIC miss (e.g. GC bumped `proto_epoch` or polymorphic `TypedArray.prototype.fill`!):
+        // call `ibex_slow_get_by_id(vm, recv, atom, pic)` to REFILL `pic` and CONTINUE in JIT without deopting!
+        self.buf.bind(lbl_pic_miss);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rr(Gpr::Rdi, R_VM);
+            a.mov_rm64(Gpr::Rsi, Gpr::Rbp, OFF_TMP_OUT - 8); // obj_raw
+            a.mov_ri32(Gpr::Rdx, atom as i32);               // mod_str_id
+            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(Gpr::Rcx, Gpr::Rcx, FM_OFF_ICS as i32);
+            a.add_ri32(Gpr::Rcx, (ic as i32) * (SIZE_PIC4 as i32)); // pic
+        }
+        self.emit_call_helper(JitHelperId::SlowGetById);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, Gpr::Rax);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::Ne, dlbl);
             a.jmp(lbl_got_callee);
         }
@@ -680,6 +710,84 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_got_callee);
         // Now `[rbp + OFF_TMP_OUT]` = callee, `[rbp + OFF_TMP_OUT - 8]` = receiver (`obj`)!
         self.emit_call_fast_or_slow(dst, args, dst_bc_reg, bc_pc, post_pc, deopt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_construct(
+        &mut self,
+        dst: ValId,
+        callee: ValId,
+        args: &[ValId],
+        dst_bc_reg: u8,
+        bc_pc: u32,
+        post_pc: u32,
+        deopt: u32,
+    ) {
+        let _dlbl = self.alloc_deopt_stub(deopt);
+        self.load_gp(SCR0, callee);
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+        let arg_buf_bytes = (((args.len().max(1) * 8) + 15) & !15) as i32;
+        self.emit_save_alloc_caller_gprs();
+        X64Asm::new(&mut self.buf).sub_ri32(Gpr::Rsp, arg_buf_bytes);
+        for (ai, &av) in args.iter().enumerate() {
+            self.load_gp(SCR0, av);
+            X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rsp, (ai as i32) * 8, SCR0);
+        }
+        {
+            // ibex_aot_compact_construct(vm, fp, fm, pc, post_pc, cv, args, argc, dst, out_ret)
+            // 10 args: rdi=vm, rsi=fp, rdx=fm, rcx=pc, r8=post_pc, r9=cv;
+            // stack (4 args = 32B -> 16B aligned!): [rsp+0]=args, [rsp+8]=argc, [rsp+16]=dst, [rsp+24]=out_ret
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(SCR1, Gpr::Rsp);
+            a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.push(SCR0); // out_ret
+            a.mov_ri64(SCR0, dst_bc_reg as u64);
+            a.push(SCR0); // dst
+            a.mov_ri64(SCR0, args.len() as u64);
+            a.push(SCR0); // argc
+            a.push(SCR1); // args
+            a.mov_rr(Gpr::Rdi, R_VM);
+            a.mov_rr(Gpr::Rsi, R_FP);
+            a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_ri32(Gpr::Rcx, bc_pc as i32);
+            a.mov_ri32(Gpr::R8, post_pc as i32);
+            a.mov_rm64(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT);
+        }
+        self.emit_call_helper(JitHelperId::CompactConstruct);
+        X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 32 + arg_buf_bytes);
+        self.emit_restore_alloc_caller_gprs();
+        let lbl_ok = self.buf.new_label();
+        let lbl_non_ok = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(Gpr::Rax, Gpr::Rax);
+            a.jcc(Cc::Ne, lbl_non_ok);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_non_ok);
+        let lbl_not_budget = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(Gpr::Rax, STATUS_BUDGET);
+            a.jcc(Cc::Ne, lbl_not_budget);
+        }
+        let d = self.hir.deopts[deopt as usize].clone();
+        for &(bc_reg, val_id) in &d.reg_map {
+            if bc_reg == dst_bc_reg {
+                continue;
+            }
+            self.materialize_val_to_scr0(val_id);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
+            a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
+        }
+        X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
+        self.buf.bind(lbl_not_budget);
+        self.emit_epilogue_return_eax();
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_ok);
+        X64Asm::new(&mut self.buf).mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+        self.store_gp(dst, SCR0);
     }
 
     pub(super) fn emit_tagged_strict_eq(&mut self, dst: ValId, va: ValId, vb: ValId, is_neq: bool) {

@@ -38,6 +38,14 @@ pub enum Xmm {
     Xmm5 = 5,
     Xmm6 = 6,
     Xmm7 = 7,
+    Xmm8 = 8,
+    Xmm9 = 9,
+    Xmm10 = 10,
+    Xmm11 = 11,
+    Xmm12 = 12,
+    Xmm13 = 13,
+    Xmm14 = 14,
+    Xmm15 = 15,
 }
 
 /// x86-64 condition codes (`0x0..=0xF`).
@@ -592,6 +600,13 @@ impl<'a> X64Asm<'a> {
     pub fn cvtsi2sd_r32(&mut self, dst: Xmm, src: Gpr) {
         self.buf.emit_u8(0xF2);
         self.rex(false, dst as u8, 0, src as u8);
+        self.buf.emit_bytes(&[0x0F, 0x2A]);
+        self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    pub fn cvtsi2sd_r64(&mut self, dst: Xmm, src: Gpr) {
+        self.buf.emit_u8(0xF2);
+        self.rex(true, dst as u8, 0, src as u8);
         self.buf.emit_bytes(&[0x0F, 0x2A]);
         self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
     }

@@ -144,6 +144,11 @@ impl ValueType {
     pub const fn is_known_number(self) -> bool {
         (self.tags & !TY_NUMBER & !TY_INT32) == 0 && (self.tags & TY_NUMBER) != 0
     }
+
+    #[inline]
+    pub const fn is_known_string(self) -> bool {
+        self.tags == TY_STRING
+    }
 }
 
 /// Abstract heap effect bits for sound LICM, GVN, and load/store forwarding (`LLP 0029` §4).
@@ -272,8 +277,10 @@ pub enum HirOp {
     GuardProtoEpoch { expected: u32, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_ARRAY` with `elements_kind == 0` (`PackedDouble`).
     GuardPackedDoubleArr { val: ValId, deopt: u32 },
-    /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_TYPED_ARRAY` with `kind` (`0..=8`, e.g. `Float64Array=8`, `Int32Array=5`, `Uint8Array=1`).
+    /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_TYPED_ARRAY` with `kind` (`0..=8`, e.g. `Float64Array=8`, `Int32Array=5`, `Uint8Array=0`).
     GuardTypedArray { val: ValId, kind: u8, deopt: u32 },
+    /// Resolve & cache a guarded TypedArray's raw host data pointer (`Repr::RawPtr`, valid only across GC-free regions!).
+    LoadTaDataPtr { ta: ValId, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_CLOSURE` with `fn_id` and `module_id == vm->cur_module_id`.
     GuardClosureFn { val: ValId, fn_id: u32, deopt: u32 },
     /// Guard `val` is a `PTAG_OBJECT` pointing to `CELL_NATIVE_FN` with exact `builtin_id` (`CellHeader.extra`).
@@ -317,10 +324,14 @@ pub enum HirOp {
     LoadPackedDoubleElem { arr: ValId, idx: ValId, deopt: u32 },
     /// Store `arr[idx] = val` into a guarded `PackedDouble` `CELL_ARRAY` after `GuardBounds`.
     StorePackedDoubleElem { arr: ValId, idx: ValId, val: ValId, deopt: u32 },
-    /// Read `ta[idx]` from a guarded `TypedArray` (`kind`: `5=Int32`, `8=Float64`, `1=Uint8`, `6=Uint32`) after `GuardBounds` -> unboxed `f64` (or `i32` for Int32/Uint8).
+    /// Read `ta[idx]` from a guarded `TypedArray` (`kind`: `5=Int32`, `8=Float64`, `0=Uint8`, `6=Uint32`) -> unboxed `f64`.
     LoadTypedArrayElem { ta: ValId, idx: ValId, kind: u8, deopt: u32 },
+    /// Direct raw-pointer `data_ptr[idx]` load after `LoadTaDataPtr` + `GuardBounds` -> unboxed `f64` (2 x86-64 instructions!).
+    LoadTaElemFast { data_ptr: ValId, idx: ValId, kind: u8 },
     /// Store `ta[idx] = val` into a guarded `TypedArray`.
     StoreTypedArrayElem { ta: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
+    /// Direct raw-pointer `data_ptr[idx] = val` store after `LoadTaDataPtr` + `GuardBounds`.
+    StoreTaElemFast { data_ptr: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
     /// Read closure upvalue `idx` from `fp->closure` (unpacks `SmallValue` -> tagged `Value`).
     GetUpval(u8),
     /// Read `UpvalCell::value` from cell register `cell` (unpacks `SmallValue`).
@@ -365,6 +376,15 @@ pub enum HirOp {
         obj: ValId,
         atom: u16,
         ic: u8,
+        args: Vec<ValId>,
+        dst_bc_reg: u8,
+        bc_pc: u32,
+        post_pc: u32,
+        deopt: u32,
+    },
+    /// Constructor invocation `new callee(args...)` (`Construct` opcode, via `CompactConstruct`).
+    Construct {
+        callee: ValId,
         args: Vec<ValId>,
         dst_bc_reg: u8,
         bc_pc: u32,
@@ -591,20 +611,21 @@ impl HirOp {
 
             Self::GuardObjShape { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
             Self::GuardProtoEpoch { .. } => Effect::READ_GLOBAL.union(Effect::MAY_DEOPT),
-            Self::GuardPackedDoubleArr { .. } | Self::GuardTypedArray { .. } => {
-                Effect::READ_ARR.union(Effect::MAY_DEOPT)
-            }
+            Self::GuardPackedDoubleArr { .. }
+            | Self::GuardTypedArray { .. }
+            | Self::LoadTaDataPtr { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
 
             Self::LoadObjSlot { .. } => Effect::READ_OBJ,
             Self::LoadObjOverflowSlot { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
             Self::StoreObjSlot { .. } => Effect::WRITE_OBJ.union(Effect::MAY_GC).union(Effect::MAY_DEOPT),
             Self::ArrOrTaLen(_) => Effect::READ_ARR,
+            Self::LoadTaElemFast { .. } => Effect::READ_ARR,
             Self::LoadPackedDoubleElem { .. } | Self::LoadTypedArrayElem { .. } => {
                 Effect::READ_ARR.union(Effect::MAY_DEOPT)
             }
-            Self::StorePackedDoubleElem { .. } | Self::StoreTypedArrayElem { .. } => {
-                Effect::WRITE_ARR.union(Effect::MAY_DEOPT)
-            }
+            Self::StorePackedDoubleElem { .. }
+            | Self::StoreTypedArrayElem { .. }
+            | Self::StoreTaElemFast { .. } => Effect::WRITE_ARR.union(Effect::MAY_DEOPT),
             Self::LoadCell(_) => Effect::READ_UPVAL,
             Self::StoreCell { .. } => Effect::WRITE_UPVAL.union(Effect::MAY_GC).union(Effect::MAY_DEOPT),
             Self::LoadStr(_)
@@ -625,7 +646,8 @@ impl HirOp {
             | Self::GetByVal { .. }
             | Self::PutByVal { .. }
             | Self::Call { .. }
-            | Self::CallProp { .. } => Effect::CALL_ALL,
+            | Self::CallProp { .. }
+            | Self::Construct { .. } => Effect::CALL_ALL,
             Self::FuelCheck { .. } | Self::Deopt { .. } => Effect::CONTROL.union(Effect::MAY_DEOPT),
         }
     }
@@ -662,6 +684,7 @@ impl HirOp {
             | Self::GuardObjShape { val, .. }
             | Self::GuardPackedDoubleArr { val, .. }
             | Self::GuardTypedArray { val, .. }
+            | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
             | Self::GuardNativeFn { val, .. }
             | Self::F64Neg(val)
@@ -691,6 +714,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
+            | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
@@ -701,6 +725,7 @@ impl HirOp {
 
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
+            | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);
@@ -721,6 +746,12 @@ impl HirOp {
             }
             Self::CallProp { obj, ref args, .. } => {
                 f(obj);
+                for &a in args {
+                    f(a);
+                }
+            }
+            Self::Construct { callee, ref args, .. } => {
+                f(callee);
                 for &a in args {
                     f(a);
                 }
@@ -760,6 +791,7 @@ impl HirOp {
             | Self::GuardObjShape { val, .. }
             | Self::GuardPackedDoubleArr { val, .. }
             | Self::GuardTypedArray { val, .. }
+            | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
             | Self::GuardNativeFn { val, .. }
             | Self::F64Neg(val)
@@ -789,6 +821,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
+            | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
@@ -799,6 +832,7 @@ impl HirOp {
 
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
+            | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);
@@ -819,6 +853,12 @@ impl HirOp {
             }
             Self::CallProp { obj, args, .. } => {
                 f(obj);
+                for a in args.iter_mut() {
+                    f(a);
+                }
+            }
+            Self::Construct { callee, args, .. } => {
+                f(callee);
                 for a in args.iter_mut() {
                     f(a);
                 }

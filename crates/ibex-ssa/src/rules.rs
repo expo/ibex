@@ -947,6 +947,104 @@ pub fn eliminate_dead_insts(hir: &mut HirFunction) -> bool {
     for b in &mut hir.blocks {
         b.insts.retain(|&id| !hir.insts[id.0 as usize].dead);
     }
+    // Prune dead non-entry `BlockParam`s (e.g. loop-invariant params eliminated by LICM!) when the
+    // block is NOT a `then_backedge`/`else_backedge` target (those rely on `block_param_bc_regs` for `--step-fuel`).
+    let mut is_branch_backedge_target = vec![false; hir.blocks.len()];
+    for b in &hir.blocks {
+        if let Terminator::Branch {
+            then_bb,
+            else_bb,
+            then_backedge,
+            else_backedge,
+            ..
+        } = b.term
+        {
+            if then_backedge {
+                is_branch_backedge_target[then_bb.0 as usize] = true;
+            }
+            if else_backedge {
+                is_branch_backedge_target[else_bb.0 as usize] = true;
+            }
+        }
+    }
+    for (bi, &is_br_back) in is_branch_backedge_target.iter().enumerate().skip(1) {
+        if is_br_back || hir.blocks[bi].params.is_empty() {
+            continue;
+        }
+        let mut keep = Vec::with_capacity(hir.blocks[bi].params.len());
+        let mut any_dropped = false;
+        for &pv in &hir.blocks[bi].params {
+            let k = used[pv.0 as usize];
+            keep.push(k);
+            if !k {
+                any_dropped = true;
+                let iid = hir.val_to_inst[pv.0 as usize];
+                hir.insts[iid.0 as usize].dead = true;
+            }
+        }
+        if !any_dropped {
+            continue;
+        }
+        changed = true;
+        let target_bb = BlockId(bi as u32);
+        let mut pi = 0usize;
+        hir.blocks[bi].params.retain(|_| {
+            let k = keep[pi];
+            pi += 1;
+            k
+        });
+        pi = 0;
+        hir.blocks[bi].param_types.retain(|_| {
+            let k = keep[pi];
+            pi += 1;
+            k
+        });
+        if bi < hir.block_param_bc_regs.len() {
+            pi = 0;
+            hir.block_param_bc_regs[bi].retain(|_| {
+                let k = keep[pi];
+                pi += 1;
+                k
+            });
+        }
+        for b in &mut hir.blocks {
+            match &mut b.term {
+                Terminator::Jump { target, args, .. } if *target == target_bb => {
+                    let mut idx = 0usize;
+                    args.retain(|_| {
+                        let k = keep[idx];
+                        idx += 1;
+                        k
+                    });
+                }
+                Terminator::Branch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    if *then_bb == target_bb {
+                        let mut idx = 0usize;
+                        then_args.retain(|_| {
+                            let k = keep[idx];
+                            idx += 1;
+                            k
+                        });
+                    }
+                    if *else_bb == target_bb {
+                        let mut idx = 0usize;
+                        else_args.retain(|_| {
+                            let k = keep[idx];
+                            idx += 1;
+                            k
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     changed
 }
 
@@ -958,6 +1056,8 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::GuardProtoEpoch { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }
         | HirOp::GuardTypedArray { deopt, .. }
+        | HirOp::LoadTaDataPtr { deopt, .. }
+        | HirOp::StoreTaElemFast { deopt, .. }
         | HirOp::GuardClosureFn { deopt, .. }
         | HirOp::GuardNativeFn { deopt, .. }
         | HirOp::GuardBounds { deopt, .. }
@@ -982,6 +1082,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::PutByVal { deopt, .. }
         | HirOp::Call { deopt, .. }
         | HirOp::CallProp { deopt, .. }
+        | HirOp::Construct { deopt, .. }
         | HirOp::FuelCheck { deopt, .. }
         | HirOp::Deopt { deopt } => Some(deopt),
         _ => None,

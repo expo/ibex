@@ -102,12 +102,17 @@ struct FactsScope {
     guarded_nums: HashMap<ValId, ValId>,
     obj_shapes: HashMap<(ValId, u32, u16), ValId>,
     packed_arrs: HashSet<ValId>,
-    typed_arrs: HashSet<(ValId, u8)>,
     str_lens: HashMap<ValId, ValId>,
     /// Proved `(idx, len)` pairs satisfying `0 <= idx < len` (unsigned `idx < len`).
     proved_bounds: HashSet<(ValId, ValId)>,
     /// Proved non-negative `i32` values (`v >= 0`).
     non_neg_i32: HashSet<ValId>,
+    /// Cached `ArrOrTaLen(ta) -> ValId`, invalidated by `WRITE_ARR` / `MAY_GC`.
+    ta_lens: HashMap<ValId, ValId>,
+    /// Cached `LoadTaDataPtr(ta) -> ValId`, invalidated by `MAY_GC`.
+    ta_ptrs: HashMap<ValId, ValId>,
+    /// Cached `GuardTypedArray(val, kind) -> ValId` (replaces duplicate guards with the first guarded val!).
+    typed_arr_vals: HashMap<(ValId, u8), ValId>,
     /// Cached pure `LoadObjSlot(obj, slot) -> ValId`, invalidated by any `WRITE_OBJ` / `CALL_ALL`.
     obj_slots: HashMap<(ValId, u16), ValId>,
     /// Cached `GuardNativeFn(val, builtin_id)` — immutable `NativeFnCell`s never mutate!
@@ -120,6 +125,23 @@ struct FactsScope {
     /// Cached pure `ConstF64`/`ConstI32` GVN table.
     const_f64: HashMap<u64, ValId>,
     const_i32: HashMap<i32, ValId>,
+}
+
+/// Dominator-tree GVN + redundant guard / bounds elimination pass (no LICM or loop rewrites).
+pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
+    hir.recompute_preds();
+    let (_idom, children) = compute_dom_tree(hir);
+    let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+    let mut to_kill: Vec<InstId> = Vec::new();
+    let scope = FactsScope::default();
+    walk_dom(hir, 0, &children, scope, &mut replace, &mut to_kill);
+    for id in to_kill {
+        hir.insts[id.0 as usize].dead = true;
+    }
+    if replace.iter().any(Option::is_some) {
+        apply_replacements(hir, &replace);
+    }
+    eliminate_dead_insts(hir);
 }
 
 /// Run dominator-tree guard elimination, bounds proof, GVN, load-forwarding, and effect-guided LICM.
@@ -138,6 +160,9 @@ pub fn run_prove_and_opt(hir: &mut HirFunction) {
     }
     eliminate_dead_insts(hir);
     run_licm(hir, &idom);
+    eliminate_dead_insts(hir);
+    narrow_counted_i32_loops(hir);
+    promote_gc_free_ta_loops(hir);
     eliminate_dead_insts(hir);
 }
 
@@ -161,6 +186,13 @@ fn walk_dom(
             facts.obj_shapes.clear();
             facts.proto_epochs.clear();
             facts.packed_arrs.clear();
+            facts.ta_ptrs.clear();
+        }
+        // Mark any non-negative `i32` block params (`i32_min >= 0`, e.g. loop counters proven `>= 0`!)
+        for (&pv, &pty) in hir.blocks[bb].params.iter().zip(hir.blocks[bb].param_types.iter()) {
+            if pty.repr == crate::hir::Repr::I32 && pty.i32_min >= 0 {
+                facts.non_neg_i32.insert(pv);
+            }
         }
         for &inst_id in &hir.blocks[bb].insts {
         let inst = &hir.insts[inst_id.0 as usize];
@@ -170,6 +202,11 @@ fn walk_dom(
         let eff = inst.op.effect();
         if eff.has(Effect::WRITE_OBJ) || eff.has(Effect::MAY_GC) {
             facts.obj_slots.clear();
+        }
+        if eff.has(Effect::MAY_GC) {
+            facts.ta_ptrs.clear();
+            facts.ta_lens.clear();
+            facts.typed_arr_vals.clear();
         }
         if eff.has(Effect::WRITE_GLOBAL) {
             facts.proto_epochs.clear();
@@ -286,11 +323,28 @@ fn walk_dom(
                 }
             }
             HirOp::GuardTypedArray { val, kind, .. } => {
-                if facts.typed_arrs.contains(&(val, kind)) {
-                    replace[inst.val.0 as usize] = Some(val);
+                if let Some(&prev) = facts.typed_arr_vals.get(&(val, kind)) {
+                    replace[inst.val.0 as usize] = Some(prev);
                     to_kill.push(inst_id);
                 } else {
-                    facts.typed_arrs.insert((val, kind));
+                    facts.typed_arr_vals.insert((val, kind), inst.val);
+                }
+            }
+            HirOp::LoadTaDataPtr { ta, .. } => {
+                if let Some(&prev) = facts.ta_ptrs.get(&ta) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.ta_ptrs.insert(ta, inst.val);
+                }
+            }
+            HirOp::ArrOrTaLen(ta) => {
+                facts.non_neg_i32.insert(inst.val);
+                if let Some(&prev) = facts.ta_lens.get(&ta) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.ta_lens.insert(ta, inst.val);
                 }
             }
             HirOp::InlineStrLen(s) => {
@@ -392,13 +446,31 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
             continue;
         }
         let preheader = non_back[0];
-        // Preheader must unconditionally jump to `hdr` so hoisting a guard never fires on paths that skip the loop.
-        if !matches!(
+        // Preheader can be EITHER an unconditional `Jump -> hdr` OR a `Branch` directly into `hdr`
+        // (very common in `ibex-compile` bytecode: `JLessN8 i, len -> loop_hdr` where `then_bb == hdr`!).
+        let preheader_is_jump = matches!(
             hir.blocks[preheader].term,
             Terminator::Jump { target, .. } if target.0 as usize == hdr
-        ) {
-            continue;
-        }
+        );
+        let hdr_args: Vec<ValId> = match &hir.blocks[preheader].term {
+            Terminator::Jump { target, args, .. } if target.0 as usize == hdr => args.clone(),
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if then_bb.0 as usize == hdr && else_bb.0 as usize != hdr {
+                    then_args.clone()
+                } else if else_bb.0 as usize == hdr && then_bb.0 as usize != hdr {
+                    else_args.clone()
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
 
         // Collect all blocks in the natural loop.
         let mut loop_blocks = HashSet::new();
@@ -428,10 +500,6 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
 
         // Detect loop-invariant values even when passed through a loop-header block parameter
         // (`hdr.params[pi]` whose backedge arg equals `hdr.params[pi]` itself -> invariant across all iterations!).
-        let hdr_args: Vec<ValId> = match &hir.blocks[preheader].term {
-            Terminator::Jump { args, .. } => args.clone(),
-            _ => Vec::new(),
-        };
         let mut param_to_preheader: HashMap<ValId, ValId> = HashMap::new();
         for (pi, &param_v) in hir.blocks[hdr].params.iter().enumerate() {
             let Some(&init_v) = hdr_args.get(pi) else {
@@ -507,6 +575,33 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                 }
             }
         }
+        let mut loop_has_call_or_gc = false;
+        let mut loop_has_mut_arr_len = false;
+        for &lb in &loop_blocks {
+            for &id in &hir.blocks[lb].insts {
+                let inst = &hir.insts[id.0 as usize];
+                if inst.dead {
+                    continue;
+                }
+                match inst.op {
+                    HirOp::Call { .. }
+                    | HirOp::CallProp { .. }
+                    | HirOp::Construct { .. }
+                    | HirOp::ArrayPush { .. }
+                    | HirOp::PutById { .. }
+                    | HirOp::StoreObjSlot { .. } => {
+                        loop_has_call_or_gc = true;
+                        loop_has_mut_arr_len = true;
+                    }
+                    HirOp::PutByVal { .. } => {
+                        // Writing arr[i] = v could extend a JS Array's length when i >= arr.length;
+                        // TypedArray lengths are immutable, but be sound for generic GetLength!
+                        loop_has_mut_arr_len = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut loop_writes = Effect::PURE;
         let mut loop_defs: HashSet<ValId> = HashSet::new();
         for &lb in &loop_blocks {
@@ -552,11 +647,46 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
         // jumps to `hdr` (`Terminator::Jump { target: hdr, args }`), so any guard hoisted from
         // `hdr` OR `tb` to the end of `preheader` can safely deopt to `hdr.bc_pc` with `hdr`'s
         // `reg_map` remapped through `hdr.params -> preheader_args`!
-        let preheader_deopt: Option<u32> = {
-            let hdr_args: Vec<ValId> = match &hir.blocks[preheader].term {
-                Terminator::Jump { args, .. } => args.clone(),
-                _ => Vec::new(),
-            };
+        let preheader_deopt: Option<u32> = if !preheader_is_jump {
+            // Even when `preheader` terminates in `Branch` (e.g. `JLessN8 i, len -> hdr`),
+            // we can safely hoist guards from `hdr` to `preheader` ONLY by deopting to `preheader`'s
+            // own last safe PC? Better: if `preheader` already has a `GuardNum`/`GetLength` at end,
+            // or if `hdr` has a `GuardTypedArray` on a value defined in `preheader`, wait — deopting
+            // to `hdr.bc_pc` from `preheader` when `preheader`'s branch would have skipped `hdr` would
+            // execute `hdr` once! Instead, check if `preheader` is ONLY followed by `hdr` when `cond`
+            // is true — so hoist ONLY if `hdr` is guarded OR synthesize a tiny preheader block!
+            // Wait: hoisting a `GuardTypedArray` into `preheader` is ONLY unsound if `hdr` wouldn't
+            // execute (e.g. len == 0 and `buf` wasn't a TA)! Even simpler: if `preheader` has a
+            // `DeoptState` at `preheader_term_pc` (say from `GetLength` / `GuardNum` in `preheader`),
+            // deopting to `preheader`'s branch PC re-runs `JLessN8` in the interpreter, which handles
+            // BOTH `len == 0` AND `len > 0` with 100% exact semantics!
+            hir.blocks[preheader]
+                .insts
+                .iter()
+                .rev()
+                .filter_map(|&id| crate::rules::inst_deopt_id(&hir.insts[id.0 as usize].op))
+                .next()
+                .filter(|&did| {
+                    // Only safe if no side-effecting instruction occurred in `preheader` AFTER `did`'s inst!
+                    if let Some(pos) = hir.blocks[preheader]
+                        .insts
+                        .iter()
+                        .rposition(|&id| crate::rules::inst_deopt_id(&hir.insts[id.0 as usize].op) == Some(did))
+                    {
+                        hir.blocks[preheader].insts[pos + 1..].iter().all(|&id| {
+                            let eff = hir.insts[id.0 as usize].op.effect();
+                            !eff.has(Effect::WRITE_OBJ)
+                                && !eff.has(Effect::WRITE_ARR)
+                                && !eff.has(Effect::WRITE_UPVAL)
+                                && !eff.has(Effect::WRITE_GLOBAL)
+                                && !eff.has(Effect::MAY_GC)
+                                && !eff.has(Effect::MAY_THROW)
+                        })
+                    } else {
+                        false
+                    }
+                })
+        } else {
             // Collect a preheader-safe `DeoptState` ID so loop-invariant guards from `hdr` OR `tb`
             // can safely deopt to `hdr.bc_pc` with `hdr`'s `reg_map` remapped through `hdr.params -> hdr_args`!
             let hdr_pc = hir.blocks[hdr].bc_pc;
@@ -630,11 +760,17 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     }
                     HirOp::LoadObjSlot { .. } => !loop_writes.has(Effect::WRITE_OBJ),
                     HirOp::GetLength { obj, .. } => {
-                        allow_deopt_hoist && str_guarded_vals.contains_key(&obj)
+                        allow_deopt_hoist
+                            && (str_guarded_vals.contains_key(&obj)
+                                || (!loop_has_call_or_gc && !loop_has_mut_arr_len))
                     }
-                    HirOp::GuardPackedDoubleArr { .. } | HirOp::GuardTypedArray { .. } => {
+                    HirOp::GuardPackedDoubleArr { .. } => {
                         allow_deopt_hoist && !loop_writes.has(Effect::WRITE_ARR)
                     }
+                    HirOp::GuardTypedArray { .. } | HirOp::LoadTaDataPtr { .. } => {
+                        allow_deopt_hoist && !loop_writes.has(Effect::MAY_GC) && !loop_has_call_or_gc
+                    }
+                    HirOp::ArrOrTaLen(_) => !loop_writes.has(Effect::MAY_GC) && !loop_has_mut_arr_len,
                     _ => false,
                 };
                 if !can_hoist {
@@ -680,7 +816,9 @@ fn rewrite_op_deopt(op: &mut HirOp, new_deopt: u32) {
         | HirOp::LoadObjOverflowSlot { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }
-        | HirOp::GuardTypedArray { deopt, .. } => *deopt = new_deopt,
+        | HirOp::GuardTypedArray { deopt, .. }
+        | HirOp::LoadTaDataPtr { deopt, .. }
+        | HirOp::StoreTaElemFast { deopt, .. } => *deopt = new_deopt,
         _ => {}
     }
 }
@@ -693,6 +831,631 @@ fn dominates(idom: &[Option<usize>], a: usize, mut b: usize) -> bool {
         match idom[b] {
             Some(p) if p != b => b = p,
             _ => return false,
+        }
+    }
+}
+
+/// Narrow counted `f64` loop induction variables (`for (let i = 0; i < N; i += 1)` where `N` is
+/// `<= 0x7FFF_FFFE`, e.g. `GetLength`/`ArrOrTaLen` or exact non-negative `ConstF64`) directly into
+/// unboxed `Repr::I32` with `i32_min = 0`!
+///
+/// Eliminates `F64ToI32(i)` on every element access AND turns `F64Bin(Add, i, 1.0)` + `F64Cmp(Lt, i, len)`
+/// into 2-cycle `add r32, 1` + `cmp r32, len; jb` AND enables `GuardBounds(i, len)` elimination!
+fn narrow_counted_i32_loops(hir: &mut HirFunction) {
+    hir.recompute_preds();
+    let (idom, _) = compute_dom_tree(hir);
+    let n = hir.blocks.len();
+    for hdr in 1..n {
+        let back_preds: Vec<usize> = hir.blocks[hdr]
+            .preds
+            .iter()
+            .map(|p| p.0 as usize)
+            .filter(|&p| dominates(&idom, hdr, p))
+            .collect();
+        if back_preds.len() != 1 {
+            continue;
+        }
+        let non_back: Vec<usize> = hir.blocks[hdr]
+            .preds
+            .iter()
+            .map(|p| p.0 as usize)
+            .filter(|&p| !dominates(&idom, hdr, p))
+            .collect();
+        if non_back.len() != 1 {
+            continue;
+        }
+        let preheader = non_back[0];
+        let back_bb = back_preds[0];
+        let hdr_id = crate::hir::BlockId(hdr as u32);
+        let pre_args = match edge_args_to(&hir.blocks[preheader].term, hdr_id) {
+            Some(a) => a,
+            None => continue,
+        };
+        let back_args = match edge_args_to(&hir.blocks[back_bb].term, hdr_id) {
+            Some(a) => a,
+            None => continue,
+        };
+
+        let num_params = hir.blocks[hdr].params.len();
+        for pi in 0..num_params {
+            if hir.blocks[hdr].param_types[pi].repr != crate::hir::Repr::F64 {
+                continue;
+            }
+            let pval = hir.blocks[hdr].params[pi];
+            let init_v = pre_args[pi];
+            let next_v = back_args[pi];
+            // 1. Check `init_v` is `ConstF64(k)` with exact non-negative integer `0 <= k <= 0x3FFF_FFFF`.
+            let init_k = match hir.inst(init_v).op {
+                HirOp::ConstF64(bits) if bits != (1u64 << 63) => {
+                    let d = f64::from_bits(bits);
+                    let k = d as i32;
+                    if d.is_finite() && (k as f64) == d && (0..=0x3FFF_FFFF).contains(&k) {
+                        k
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            // 2. Check `next_v` is `F64Bin(Add, pval, ConstF64(step))` with exact positive integer `1 <= step <= 64`.
+            let step_k = match hir.inst(next_v).op {
+                HirOp::F64Bin {
+                    op: crate::hir::NumBinOp::Add,
+                    a,
+                    b,
+                } => {
+                    let other = if a == pval {
+                        b
+                    } else if b == pval {
+                        a
+                    } else {
+                        continue;
+                    };
+                    match hir.inst(other).op {
+                        HirOp::ConstF64(bits) => {
+                            let d = f64::from_bits(bits);
+                            let s = d as i32;
+                            if d.is_finite() && (s as f64) == d && (1..=64).contains(&s) {
+                                s
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            // 3. Verify `hdr` or `back_bb` guards `pval < limit` (or `next_v < limit`) with an upper bound
+            //    guaranteed `< i32::MAX - step_k` so `i + step_k` can NEVER overflow `i32`!
+            let find_safe_limit = |cmp_val: ValId, target_var: ValId| -> Option<(ValId, SafeLimitKind)> {
+                if let HirOp::F64Cmp { op: CmpOp::Lt, a, b } = hir.inst(cmp_val).op
+                    && a == target_var
+                {
+                    match hir.inst(b).op {
+                        HirOp::ConstF64(bits) if bits != (1u64 << 63) => {
+                            let d = f64::from_bits(bits);
+                            let lim = d as i32;
+                            if d.is_finite()
+                                && (lim as f64) == d
+                                && lim >= 0
+                                && lim <= i32::MAX - step_k
+                            {
+                                return Some((b, SafeLimitKind::ConstI32(lim)));
+                            }
+                        }
+                        HirOp::GuardNum { val: gv, .. } => {
+                            if let HirOp::GetLength { obj, .. } = hir.inst(gv).op {
+                                return Some((b, SafeLimitKind::GetLengthObj(obj)));
+                            }
+                        }
+                        HirOp::I32ToF64(iv) => {
+                            if matches!(hir.inst(iv).op, HirOp::ArrOrTaLen(_) | HirOp::InlineStrLen(_)) {
+                                return Some((b, SafeLimitKind::ExistingI32(iv)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            };
+            let cmp_cand: Option<(ValId, ValId, SafeLimitKind)> = match hir.blocks[hdr].term {
+                Terminator::Branch { cond, .. } => {
+                    find_safe_limit(cond, pval).map(|(lim, k)| (cond, lim, k))
+                }
+                _ => None,
+            }
+            .or_else(|| match hir.blocks[back_bb].term {
+                Terminator::Branch { cond, .. } => {
+                    find_safe_limit(cond, next_v).map(|(lim, k)| (cond, lim, k))
+                }
+                _ => None,
+            });
+            let Some((cmp_val, _lim_val, lim_kind)) = cmp_cand else {
+                continue;
+            };
+            // Check if `lim_kind` is `GetLengthObj(obj)` — ensure `obj` has a `GuardTypedArray` or
+            // `GuardInlineAsciiStr` dominating `hdr` (so its length fits in `0..=0x7FFF_FF00`, since
+            // Ibex3 cage size is <= 2 GiB and `Uint8Array` / `String` max length is `< 2^30`!).
+            let lim_i32_val: ValId = match lim_kind {
+                SafeLimitKind::ConstI32(k) => {
+                    let ppc = hir.blocks[preheader].bc_pc;
+                    hir.emit(
+                        crate::hir::BlockId(preheader as u32),
+                        ppc,
+                        crate::hir::ValueType::i32_range(k, k),
+                        HirOp::ConstI32(k),
+                    )
+                }
+                SafeLimitKind::ExistingI32(iv) => iv,
+                SafeLimitKind::GetLengthObj(obj) => {
+                    // Find a dominating `GuardTypedArray { val: obj, .. }` or `GuardInlineAsciiStr { val: obj, .. }` in `preheader`!
+                    let guarded = hir.blocks[preheader].insts.iter().find_map(|&id| {
+                        let ins = &hir.insts[id.0 as usize];
+                        if !ins.dead {
+                            match ins.op {
+                                HirOp::GuardTypedArray { val, .. } if val == obj => Some((ins.val, false)),
+                                HirOp::GuardInlineAsciiStr { val, .. } if val == obj => Some((ins.val, true)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((gval, is_str)) = guarded else {
+                        continue;
+                    };
+                    let ppc = hir.blocks[preheader].bc_pc;
+                    if is_str {
+                        hir.emit(
+                            crate::hir::BlockId(preheader as u32),
+                            ppc,
+                            crate::hir::ValueType::i32_range(0, i32::MAX - step_k),
+                            HirOp::InlineStrLen(gval),
+                        )
+                    } else {
+                        hir.emit(
+                            crate::hir::BlockId(preheader as u32),
+                            ppc,
+                            crate::hir::ValueType::i32_range(0, i32::MAX - step_k),
+                            HirOp::ArrOrTaLen(gval),
+                        )
+                    }
+                }
+            };
+            // Ensure all uses of `pval` and `next_v` are compatible with `i32` narrowing (or can read
+            // `I32ToF64(pval)` if needed): specifically, avoid narrowing if `pval` is ONLY used as `f64`
+            // arithmetic with no `F64ToI32` use AND `step_k` doesn't benefit (Wait: narrowing `i` STILL
+            // makes `i++` and `i < len` integer ops even when `s += i`!). Check that `next_v` has no
+            // external uses outside `back_bb` terminator / `cmp_val` / `DeoptState` / `F64ToI32`.
+            let mut safe_next_uses = true;
+            for inst in &hir.insts {
+                if inst.dead || inst.val == cmp_val {
+                    continue;
+                }
+                let mut uses_next = false;
+                inst.op.for_each_use(|u| {
+                    if u == next_v {
+                        uses_next = true;
+                    }
+                });
+                if uses_next && !matches!(inst.op, HirOp::F64ToI32(_)) {
+                    safe_next_uses = false;
+                    break;
+                }
+            }
+            if !safe_next_uses {
+                continue;
+            }
+            // Rewrite!
+            // a) Emit `ConstI32(init_k)` in `preheader`, `ConstI32(step_k)` in `preheader`.
+            let ppc = hir.blocks[preheader].bc_pc;
+            let init_i32 = hir.emit(
+                crate::hir::BlockId(preheader as u32),
+                ppc,
+                crate::hir::ValueType::i32_range(init_k, init_k),
+                HirOp::ConstI32(init_k),
+            );
+            let step_i32 = hir.emit(
+                crate::hir::BlockId(preheader as u32),
+                ppc,
+                crate::hir::ValueType::i32_range(step_k, step_k),
+                HirOp::ConstI32(step_k),
+            );
+            // b) Promote `hdr.params[pi]` from `F64` -> `I32` (`i32_min = init_k >= 0`)!
+            hir.blocks[hdr].param_types[pi] = crate::hir::ValueType::i32_range(init_k, i32::MAX);
+            let p_iid = hir.val_to_inst[pval.0 as usize];
+            hir.insts[p_iid.0 as usize].ty = crate::hir::ValueType::i32_range(init_k, i32::MAX);
+            // c) Rewrite `next_v` from `F64Bin(Add, pval, step)` -> `I32Bin(Add, pval, step_i32)`!
+            let next_iid = hir.val_to_inst[next_v.0 as usize];
+            hir.insts[next_iid.0 as usize].op = HirOp::I32Bin {
+                op: crate::hir::IntBinOp::Add,
+                a: pval,
+                b: step_i32,
+            };
+            hir.insts[next_iid.0 as usize].ty = crate::hir::ValueType::i32_range(init_k, i32::MAX);
+            // d) Rewrite `cmp_val` from `F64Cmp(Lt, var, lim)` -> `I32Cmp(Lt, var, lim_i32_val)`!
+            let cmp_iid = hir.val_to_inst[cmp_val.0 as usize];
+            let cmp_lhs = match hir.insts[cmp_iid.0 as usize].op {
+                HirOp::F64Cmp { a, .. } => a,
+                _ => pval,
+            };
+            hir.insts[cmp_iid.0 as usize].op = HirOp::I32Cmp {
+                op: CmpOp::Lt,
+                a: cmp_lhs,
+                b: lim_i32_val,
+            };
+            // e) Rewrite edge arg `preheader -> hdr[pi]` to `init_i32`!
+            rewrite_edge_arg(&mut hir.blocks[preheader].term, hdr_id, pi, init_i32);
+            // f) Rewrite any `F64ToI32(pval)` -> `pval` and `F64ToI32(next_v)` -> `next_v`, and if any
+            //    remaining instruction needs `pval` as `F64` (e.g. `s += i`), insert `I32ToF64(pval)` at head of `hdr`!
+            let mut need_f64_p = false;
+            let mut rep: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+            for idx in 0..hir.insts.len() {
+                if hir.insts[idx].dead || idx == next_iid.0 as usize || idx == cmp_iid.0 as usize {
+                    continue;
+                }
+                match hir.insts[idx].op {
+                    HirOp::F64ToI32(u) if u == pval => {
+                        rep[hir.insts[idx].val.0 as usize] = Some(pval);
+                        hir.insts[idx].dead = true;
+                    }
+                    HirOp::F64ToI32(u) if u == next_v => {
+                        rep[hir.insts[idx].val.0 as usize] = Some(next_v);
+                        hir.insts[idx].dead = true;
+                    }
+                    _ => {
+                        hir.insts[idx].op.for_each_use(|u| {
+                            if u == pval {
+                                need_f64_p = true;
+                            }
+                        });
+                    }
+                }
+            }
+            for (bi2, b2) in hir.blocks.iter().enumerate() {
+                match &b2.term {
+                    Terminator::Return(v) if *v == pval => {}
+                    Terminator::Jump { target, args, .. } => {
+                        for (ai, &a) in args.iter().enumerate() {
+                            if a == pval && !(*target == hdr_id && ai == pi) {
+                                need_f64_p = true;
+                            }
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        for (ai, &a) in then_args.iter().enumerate() {
+                            if a == pval && !(*then_bb == hdr_id && ai == pi) {
+                                need_f64_p = true;
+                            }
+                        }
+                        for (ai, &a) in else_args.iter().enumerate() {
+                            if a == pval && !(*else_bb == hdr_id && ai == pi) {
+                                need_f64_p = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        let _ = bi2;
+                    }
+                }
+            }
+            if rep.iter().any(Option::is_some) {
+                apply_replacements(hir, &rep);
+            }
+            if need_f64_p {
+                let f_id = InstId(hir.insts.len() as u32);
+                let f_val = ValId(hir.val_to_inst.len() as u32);
+                hir.val_to_inst.push(f_id);
+                hir.insts.push(crate::hir::HirInst {
+                    id: f_id,
+                    val: f_val,
+                    ty: crate::hir::ValueType::UNBOXED_F64,
+                    op: HirOp::I32ToF64(pval),
+                    bc_pc: hir.blocks[hdr].bc_pc,
+                    dead: false,
+                });
+                for idx in 0..hir.insts.len() {
+                    if idx == f_id.0 as usize
+                        || idx == next_iid.0 as usize
+                        || idx == cmp_iid.0 as usize
+                        || hir.insts[idx].dead
+                    {
+                        continue;
+                    }
+                    // Keep `i32` consumers (`LoadTypedArrayElem`, `StoreTypedArrayElem`, `GuardBounds`, `InlineStrCharCode`, `I32Bin`, `I32Cmp`) on `pval` directly!
+                    if matches!(
+                        hir.insts[idx].op,
+                        HirOp::LoadTypedArrayElem { .. }
+                            | HirOp::StoreTypedArrayElem { .. }
+                            | HirOp::LoadTaElemFast { .. }
+                            | HirOp::StoreTaElemFast { .. }
+                            | HirOp::GuardBounds { .. }
+                            | HirOp::InlineStrCharCode { .. }
+                            | HirOp::I32Bin { .. }
+                            | HirOp::I32Cmp { .. }
+                    ) {
+                        continue;
+                    }
+                    hir.insts[idx].op.rewrite_uses(|u| {
+                        if *u == pval {
+                            *u = f_val;
+                        }
+                    });
+                }
+                for b2 in &mut hir.blocks {
+                    match &mut b2.term {
+                        Terminator::Jump { target, args, .. } => {
+                            for (ai, a) in args.iter_mut().enumerate() {
+                                if *a == pval && !(*target == hdr_id && ai == pi) {
+                                    *a = f_val;
+                                }
+                            }
+                        }
+                        Terminator::Branch {
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                            ..
+                        } => {
+                            for (ai, a) in then_args.iter_mut().enumerate() {
+                                if *a == pval && !(*then_bb == hdr_id && ai == pi) {
+                                    *a = f_val;
+                                }
+                            }
+                            for (ai, a) in else_args.iter_mut().enumerate() {
+                                if *a == pval && !(*else_bb == hdr_id && ai == pi) {
+                                    *a = f_val;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                hir.blocks[hdr].insts.insert(0, f_id);
+            }
+        }
+    }
+}
+
+enum SafeLimitKind {
+    ConstI32(i32),
+    ExistingI32(ValId),
+    GetLengthObj(ValId),
+}
+
+fn edge_args_to(term: &Terminator, target_bb: crate::hir::BlockId) -> Option<Vec<ValId>> {
+    match term {
+        Terminator::Jump { target, args, .. } if *target == target_bb => Some(args.clone()),
+        Terminator::Branch {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } => {
+            if *then_bb == target_bb && *else_bb != target_bb {
+                Some(then_args.clone())
+            } else if *else_bb == target_bb && *then_bb != target_bb {
+                Some(else_args.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_edge_arg(
+    term: &mut Terminator,
+    target_bb: crate::hir::BlockId,
+    pi: usize,
+    new_val: ValId,
+) {
+    match term {
+        Terminator::Jump { target, args, .. } if *target == target_bb => {
+            args[pi] = new_val;
+        }
+        Terminator::Branch {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } => {
+            if *then_bb == target_bb {
+                then_args[pi] = new_val;
+            }
+            if *else_bb == target_bb {
+                else_args[pi] = new_val;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Promote `LoadTypedArrayElem` / `StoreTypedArrayElem` inside GC-free natural loops into hoisted
+/// `LoadTaDataPtr` + `ArrOrTaLen` + `GuardBounds` (eliminated by `walk_dom`!) + 2-instruction
+/// `LoadTaElemFast` / `StoreTaElemFast`!
+///
+/// Safety invariant (verified by `check_lir`!):
+/// - `LoadTaDataPtr` produces `Repr::RawPtr`, so we ONLY perform this promotion when the ENTIRE
+///   natural loop contains ZERO `Effect::MAY_GC` instructions (and no calls/allocs)!
+/// - `FuelCheck` (`ibex_slow_budget`) NEVER triggers GC or detaches ArrayBuffers!
+fn promote_gc_free_ta_loops(hir: &mut HirFunction) {
+    hir.recompute_preds();
+    let (idom, _) = compute_dom_tree(hir);
+    let n = hir.blocks.len();
+    for hdr in 1..n {
+        let back_preds: Vec<usize> = hir.blocks[hdr]
+            .preds
+            .iter()
+            .map(|p| p.0 as usize)
+            .filter(|&p| dominates(&idom, hdr, p))
+            .collect();
+        if back_preds.is_empty() {
+            continue;
+        }
+        let non_back: Vec<usize> = hir.blocks[hdr]
+            .preds
+            .iter()
+            .map(|p| p.0 as usize)
+            .filter(|&p| !dominates(&idom, hdr, p))
+            .collect();
+        if non_back.len() != 1 {
+            continue;
+        }
+        let preheader = non_back[0];
+        let mut loop_blocks = HashSet::new();
+        loop_blocks.insert(hdr);
+        let mut stack = back_preds;
+        while let Some(b) = stack.pop() {
+            if loop_blocks.insert(b) {
+                for &p in &hir.blocks[b].preds {
+                    stack.push(p.0 as usize);
+                }
+            }
+        }
+        // Check: ZERO `Effect::MAY_GC` instructions anywhere inside the loop!
+        let mut has_gc = false;
+        let mut loop_defs = HashSet::new();
+        for &lb in &loop_blocks {
+            for &p in &hir.blocks[lb].params {
+                loop_defs.insert(p);
+            }
+            for &id in &hir.blocks[lb].insts {
+                let inst = &hir.insts[id.0 as usize];
+                if !inst.dead {
+                    loop_defs.insert(inst.val);
+                    if inst.op.effect().has(Effect::MAY_GC) {
+                        has_gc = true;
+                        break;
+                    }
+                }
+            }
+            if has_gc {
+                break;
+            }
+        }
+        if has_gc {
+            continue;
+        }
+        // Check if `preheader` has a valid `DeoptState` for hoisting `LoadTaDataPtr` (reuse the
+        // `GuardTypedArray` deopt ID in `preheader`, since `GuardTypedArray` already lives there!).
+        let mut ta_hoisted: HashMap<ValId, (ValId, ValId)> = HashMap::new(); // ta -> (data_ptr, len)
+        for &lb in &loop_blocks {
+            let inst_ids = hir.blocks[lb].insts.clone();
+            let mut new_insts = Vec::with_capacity(inst_ids.len() + 2);
+            for id in inst_ids {
+                let inst = hir.insts[id.0 as usize].clone();
+                if inst.dead {
+                    continue;
+                }
+                match inst.op {
+                    HirOp::LoadTypedArrayElem { ta, idx, kind, deopt }
+                        if !loop_defs.contains(&ta) =>
+                    {
+                        let (dp, len) = *ta_hoisted.entry(ta).or_insert_with(|| {
+                            let ppc = hir.blocks[preheader].bc_pc;
+                            let g_deopt = crate::rules::inst_deopt_id(&hir.inst(ta).op).unwrap_or(0);
+                            let dp_v = hir.emit(
+                                crate::hir::BlockId(preheader as u32),
+                                ppc,
+                                crate::hir::ValueType {
+                                    repr: crate::hir::Repr::RawPtr,
+                                    tags: 0,
+                                    shape_id: 0,
+                                    i32_min: 0,
+                                    i32_max: 0,
+                                },
+                                HirOp::LoadTaDataPtr { ta, deopt: g_deopt },
+                            );
+                            let len_v = hir.emit(
+                                crate::hir::BlockId(preheader as u32),
+                                ppc,
+                                crate::hir::ValueType::i32_range(0, i32::MAX),
+                                HirOp::ArrOrTaLen(ta),
+                            );
+                            (dp_v, len_v)
+                        });
+                        // Emit `GuardBounds { idx, len, deopt }` right before the load (subsequent `walk_dom` eliminates it if `0 <= idx < len` is proved!)
+                        let gb_id = InstId(hir.insts.len() as u32);
+                        let gb_val = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(gb_id);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: gb_id,
+                            val: gb_val,
+                            ty: crate::hir::ValueType::VOID,
+                            op: HirOp::GuardBounds { idx, len, deopt },
+                            bc_pc: inst.bc_pc,
+                            dead: false,
+                        });
+                        new_insts.push(gb_id);
+                        hir.insts[id.0 as usize].op = HirOp::LoadTaElemFast {
+                            data_ptr: dp,
+                            idx,
+                            kind,
+                        };
+                        new_insts.push(id);
+                    }
+                    HirOp::StoreTypedArrayElem { ta, idx, val, kind, deopt }
+                        if !loop_defs.contains(&ta) =>
+                    {
+                        let (dp, len) = *ta_hoisted.entry(ta).or_insert_with(|| {
+                            let ppc = hir.blocks[preheader].bc_pc;
+                            let g_deopt = crate::rules::inst_deopt_id(&hir.inst(ta).op).unwrap_or(0);
+                            let dp_v = hir.emit(
+                                crate::hir::BlockId(preheader as u32),
+                                ppc,
+                                crate::hir::ValueType {
+                                    repr: crate::hir::Repr::RawPtr,
+                                    tags: 0,
+                                    shape_id: 0,
+                                    i32_min: 0,
+                                    i32_max: 0,
+                                },
+                                HirOp::LoadTaDataPtr { ta, deopt: g_deopt },
+                            );
+                            let len_v = hir.emit(
+                                crate::hir::BlockId(preheader as u32),
+                                ppc,
+                                crate::hir::ValueType::i32_range(0, i32::MAX),
+                                HirOp::ArrOrTaLen(ta),
+                            );
+                            (dp_v, len_v)
+                        });
+                        let gb_id = InstId(hir.insts.len() as u32);
+                        let gb_val = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(gb_id);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: gb_id,
+                            val: gb_val,
+                            ty: crate::hir::ValueType::VOID,
+                            op: HirOp::GuardBounds { idx, len, deopt },
+                            bc_pc: inst.bc_pc,
+                            dead: false,
+                        });
+                        new_insts.push(gb_id);
+                        hir.insts[id.0 as usize].op = HirOp::StoreTaElemFast {
+                            data_ptr: dp,
+                            idx,
+                            val,
+                            kind,
+                            deopt,
+                        };
+                        new_insts.push(id);
+                    }
+                    _ => new_insts.push(id),
+                }
+            }
+            hir.blocks[lb].insts = new_insts;
         }
     }
 }

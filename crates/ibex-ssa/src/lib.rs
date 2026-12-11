@@ -30,7 +30,7 @@ use build::{BuildConfig, BuildError, build_hir};
 use check::{VerifyError, check_hir, check_lir};
 use hir::HirFunction;
 use ibex_bc::format::ModuleView;
-use lir::{LirFunction, allocate_registers};
+use lir::LirFunction;
 use snapshot::FeedbackSnapshot;
 
 #[derive(Copy, Clone, Debug)]
@@ -117,9 +117,11 @@ fn build_and_opt_lir(
         if std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
             prove::run_prove_and_opt(&mut hir);
             rules::run_rules(&mut hir);
-            // Second prove/LICM pass picks up newly-unboxed values & guards hoisted into preheaders.
+            // Second prove/LICM pass picks up newly-unboxed values, narrowed i32 loop counters & BCE!
             prove::run_prove_and_opt(&mut hir);
             rules::run_rules(&mut hir);
+            // Final dominator-tree GVN/BCE cleanup pass after `promote_gc_free_ta_loops` & `narrow_counted_i32_loops`.
+            prove::run_gvn_and_bce_only(&mut hir);
             if cfg.verify_always {
                 check_hir(&hir).map_err(CompileError::Verify)?;
             }
@@ -131,7 +133,11 @@ fn build_and_opt_lir(
             }
         }
     }
-    let lir = allocate_registers(&hir, cfg.clobber_dead);
+    let max_fp = match cfg.target {
+        TargetArch::X86_64 => lir::NUM_ALLOC_FP_X64,
+        TargetArch::Aarch64 => lir::NUM_ALLOC_FP_ARM64,
+    };
+    let lir = lir::allocate_registers_for_target(&hir, cfg.clobber_dead, max_fp);
     if cfg.verify_always {
         check_lir(&hir, &lir).map_err(CompileError::Verify)?;
     }

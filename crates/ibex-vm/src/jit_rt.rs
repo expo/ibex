@@ -106,6 +106,9 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
 ) -> i32 {
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let fn_id = unsafe { (*fp).fn_id };
+    if std::env::var_os("IBEX_JIT_TRACE_DEOPT").is_some() {
+        eprintln!("[ibex-jit] DEOPT fn#{fn_id} pc={deopt_pc}");
+    }
     let code_ptr = match vm.ensure_verified(fn_id) {
         Ok(p) => p,
         Err(_) => {

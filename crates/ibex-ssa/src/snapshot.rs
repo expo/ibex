@@ -46,6 +46,12 @@ pub struct FeedbackSnapshot {
     /// Observed same-module closure `fn_id` inside caller's upvalue `uv_idx` (direct or via `UpvalCell`).
     /// Used for guarded speculative leaf inlining (`GuardClosureFn` + entry-fuel check)!
     pub upval_closures: HashMap<u8, u32>,
+    /// Observed TypedArray `kind` (`0=Uint8`, `5=Int32`, `6=Uint32`, `8=Float64`) for entry parameter `r`,
+    /// `this` inline slot `slot`, or upvalue `uv` (`capture_live` inspects `nxt->regs`, `nxt->this_val`,
+    /// and `nxt->closure`!). Enables LICM-hoisted `GuardTypedArray` + 3-insn raw buffer loads/stores!
+    pub param_ta_kinds: HashMap<u8, u8>,
+    pub this_slot_ta_kinds: HashMap<u16, u8>,
+    pub upval_ta_kinds: HashMap<u8, u8>,
     /// True when compiled for a live realm (`shape_id` immediates valid for `shape_generation`).
     pub live_realm: bool,
 }
@@ -61,6 +67,9 @@ impl FeedbackSnapshot {
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
             upval_closures: HashMap::new(),
+            param_ta_kinds: HashMap::new(),
+            this_slot_ta_kinds: HashMap::new(),
+            upval_ta_kinds: HashMap::new(),
             live_realm: false,
         };
         for (&(fid, slot), &kind) in pgo.ic_kinds.range((fn_id, 0)..=(fn_id, u8::MAX)) {
@@ -86,6 +95,9 @@ impl FeedbackSnapshot {
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
             upval_closures: HashMap::new(),
+            param_ta_kinds: HashMap::new(),
+            this_slot_ta_kinds: HashMap::new(),
+            upval_ta_kinds: HashMap::new(),
             live_realm: true,
         };
         let Some(m) = vm.modules.get(mod_id as usize) else {
@@ -106,17 +118,69 @@ impl FeedbackSnapshot {
         // (`vm.state.fp.add(1)`) has `nxt->closure` set to the exact closure being invoked!
         if !vm.state.fp.is_null() && !vm.state.frames_end.is_null() {
             let nxt = unsafe { vm.state.fp.add(1) };
-            let cl_val = if nxt < vm.state.frames_end && unsafe { (*nxt).fn_id } == fn_id {
-                unsafe { (*nxt).closure.0 }
+            let target_fp = if nxt < vm.state.frames_end && unsafe { (*nxt).fn_id } == fn_id {
+                Some(nxt)
             } else if unsafe { (*vm.state.fp).fn_id } == fn_id {
-                unsafe { (*vm.state.fp).closure.0 }
+                Some(vm.state.fp)
             } else {
-                0
+                None
             };
+            let cl_val = target_fp.map_or(0, |f| unsafe { (*f).closure.0 });
+            let cage = vm.heap.cage_base();
+            let cl_len = vm.heap.cage_len();
+            // Helper: classify supported TypedArray kind (0=Uint8, 5=Int32, 6=Uint32, 8=Float64) from raw cage offset.
+            let classify_ta_off = |off: usize| -> Option<u8> {
+                if off != 0 && off + 24 <= cl_len {
+                    let h = unsafe { *(cage.add(off) as *const ibex_heap::CellHeader) };
+                    if h.kind() == Some(ibex_heap::CellKind::TypedArray) {
+                        let k = h.aux() as u8;
+                        if matches!(k, 0 | 5 | 6 | 8) {
+                            return Some(k);
+                        }
+                    }
+                }
+                None
+            };
+            // Inspect `target_fp->regs[0..argc]` and `target_fp->this_val` slots for TypedArray hints!
+            if let Some(tfp) = target_fp {
+                let argc = unsafe { (*tfp).argc }.min(16) as usize;
+                let fregs = unsafe { (*tfp).regs };
+                if !fregs.is_null() {
+                    for r in 0..argc {
+                        let v = unsafe { *fregs.add(r) };
+                        if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT
+                            && let Some(k) = classify_ta_off((v as u32) as usize)
+                        {
+                            snap.param_ta_kinds.insert(r as u8, k);
+                        }
+                    }
+                }
+                let tv = unsafe { (*tfp).this_val.0 };
+                if (tv & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
+                    let to = (tv as u32) as usize;
+                    if to != 0 && to + 16 <= cl_len {
+                        let th = unsafe { *(cage.add(to) as *const ibex_heap::CellHeader) };
+                        if th.kind() == Some(ibex_heap::CellKind::Object) {
+                            let icap = (th.aux() as usize).min(32);
+                            if to + 16 + icap * 4 <= cl_len {
+                                for sl in 0..icap {
+                                    let sv = unsafe {
+                                        *(cage.add(to + 16 + sl * 4) as *const ibex_value::SmallValue)
+                                    };
+                                    if sv.tag() == ibex_value::STAG_OBJECT
+                                        && let Some(p) = sv.as_ptr()
+                                        && let Some(k) = classify_ta_off(p.raw() as usize)
+                                    {
+                                        snap.this_slot_ta_kinds.insert(sl as u16, k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (cl_val & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
                 let cl_off = (cl_val as u32) as usize;
-                let cage = vm.heap.cage_base();
-                let cl_len = vm.heap.cage_len();
                 if cl_off != 0 && cl_off + 24 <= cl_len {
                     let hdr = unsafe { *(cage.add(cl_off) as *const ibex_heap::CellHeader) };
                     if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
@@ -151,6 +215,8 @@ impl FeedbackSnapshot {
                                             && tmod == mod_id
                                         {
                                             snap.upval_closures.insert(ui as u8, th.extra);
+                                        } else if let Some(k) = classify_ta_off(to) {
+                                            snap.upval_ta_kinds.insert(ui as u8, k);
                                         }
                                     }
                                 }

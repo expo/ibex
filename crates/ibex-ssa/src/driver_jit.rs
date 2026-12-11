@@ -261,6 +261,9 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
                             eprintln!("  term: {:?}", b.term);
                         }
                     }
+                    if let Ok(path) = std::env::var("IBEX_JIT_DUMP_BIN") {
+                        let _ = std::fs::write(format!("{path}_fn{fn_id}.bin"), &c.bytes);
+                    }
                     c
                 }
                 Err(_e) => {

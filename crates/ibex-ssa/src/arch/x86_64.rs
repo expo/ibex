@@ -35,24 +35,32 @@ use ibex_vm::jit_rt::JitHelperId;
 pub(super) const R_VM: Gpr = Gpr::R12;
 pub(super) const R_FP: Gpr = Gpr::R13;
 pub(super) const R_CAGE: Gpr = Gpr::R14;
-const R_ROOTS: Gpr = Gpr::R15;
+pub(super) const R_ROOTS: Gpr = Gpr::R15;
 
 pub(super) const SCR0: Gpr = Gpr::Rax;
 pub(super) const SCR1: Gpr = Gpr::R11;
 pub(super) const SCR2: Gpr = Gpr::Rdx;
 pub(super) const SCR3: Gpr = Gpr::Rsi;
 
-pub(super) const F_SCR0: Xmm = Xmm::Xmm6;
-pub(super) const F_SCR1: Xmm = Xmm::Xmm7;
+pub(super) const F_SCR0: Xmm = Xmm::Xmm14;
+pub(super) const F_SCR1: Xmm = Xmm::Xmm15;
 
-const ALLOC_GP: [Gpr; 5] = [Gpr::Rbx, Gpr::R8, Gpr::R9, Gpr::R10, Gpr::Rcx];
-const ALLOC_FP: [Xmm; 6] = [
+pub(super) const ALLOC_GP: [Gpr; 5] = [Gpr::Rbx, Gpr::R8, Gpr::R9, Gpr::R10, Gpr::Rcx];
+pub(super) const ALLOC_FP: [Xmm; 14] = [
     Xmm::Xmm0,
     Xmm::Xmm1,
     Xmm::Xmm2,
     Xmm::Xmm3,
     Xmm::Xmm4,
     Xmm::Xmm5,
+    Xmm::Xmm6,
+    Xmm::Xmm7,
+    Xmm::Xmm8,
+    Xmm::Xmm9,
+    Xmm::Xmm10,
+    Xmm::Xmm11,
+    Xmm::Xmm12,
+    Xmm::Xmm13,
 ];
 
 /// Fixed `[rbp - off]` frame slots (below the 5 pushed callee-saved regs at `[rbp-8 .. rbp-40]`!):
@@ -62,26 +70,28 @@ const ALLOC_FP: [Xmm; 6] = [
 /// - `[rbp - 72]` = scratch `out_val` / `cv`
 /// - `[rbp - 80]` = `tv` (`this_val`)
 /// - `[rbp - 88 .. -144]` = up to 8 direct-call arg slots (`a0..a7`)
-/// - `[rbp - 152 ..]` = unboxed integer/FP spill slots
-const OFF_OUT_RET: i32 = -48;
+/// - `[rbp - 152 .. -248]` = 4-entry per-frame TypedArray cache (`(ta_off:u32, kind:u32, len:u32, pad:u32, data_ptr:u64)` = 24B × 4 = 96B; invalidated after every `MAY_GC`!)
+/// - `[rbp - 256 ..]` = unboxed integer/FP spill slots
+pub(super) const OFF_OUT_RET: i32 = -48;
 const OFF_FP_REGS: i32 = -56;
 pub(super) const OFF_FM_PTR: i32 = -64;
 pub(super) const OFF_TMP_OUT: i32 = -72;
-const OFF_SPILL_BASE: i32 = -152;
+pub(super) const OFF_TA_CACHE_0: i32 = -176; // 4 slots * 24B = [-176, -200, -224, -248]; base at -248
+const OFF_SPILL_BASE: i32 = -256;
 
 pub(super) struct X64Emitter<'a> {
     pub(super) hir: &'a HirFunction,
     pub(super) lir: &'a LirFunction,
     pub(super) buf: CodeBuf,
     bb_labels: Vec<Label>,
-    deopt_stubs: Vec<(Label, u32)>,
+    pub(super) deopt_stubs: Vec<(Label, u32)>,
     pub(super) unpack_sv_stub: Option<Label>,
     pub(super) pack_sv_stub: Option<Label>,
     pub(super) get_by_val_stub: Option<Label>,
     pub(super) put_by_val_stub: Option<Label>,
     #[cfg(feature = "jit")]
     pub(super) direct_call_stub: Option<Label>,
-    frame_bytes: i32,
+    pub(super) frame_bytes: i32,
 }
 
 pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode, String> {
@@ -89,8 +99,8 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as i32) + (lir.num_fp_stack as i32);
     // On entry `rsp % 16 == 8`. `push rbp` -> 0; 5 callee-saved pushes = 40 -> `rsp % 16 == 8`.
-    // Locals start at `rbp - 48` (112 bytes fixed slots + `total_spills * 8` below the 5 pushes).
-    let raw_bytes = 112 + total_spills * 8;
+    // Locals start at `rbp - 48` (216 bytes fixed slots incl. 4-entry TA cache + `total_spills * 8`).
+    let raw_bytes = 216 + total_spills * 8;
     let aligned = (raw_bytes + 15) & !15;
     let frame_bytes = aligned + 8;
 
@@ -169,6 +179,13 @@ impl<'a> X64Emitter<'a> {
         a.add_ri32(SCR0, (fn_id as i32) * (SIZE_FUNC_EXEC_META as i32));
         a.mov_mr64(Gpr::Rbp, OFF_FM_PTR, SCR0);
 
+        // Zero the 4-entry per-frame TypedArray cache `ta_off` tags (`[-176, -200, -224, -248]`)
+        // so stale stack garbage can NEVER match a live `ta_off`!
+        a.xor32_rr(SCR1, SCR1);
+        for k in 0..4 {
+            a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
+        }
+
         // Reserve `num_root_slots` on VM-owned `jit_root_stack` (initialized to `ETAG_UNDEFINED`).
         a.mov_rm64(R_ROOTS, R_VM, VM_OFF_JIT_ROOT_SP as i32);
         if nroots > 0 {
@@ -240,7 +257,7 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
-    fn load_fp(&mut self, dst: Xmm, v: ValId) {
+    pub(super) fn load_fp(&mut self, dst: Xmm, v: ValId) {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as i32;
         let mut a = X64Asm::new(&mut self.buf);
@@ -254,7 +271,7 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
-    fn store_fp(&mut self, v: ValId, src: Xmm) {
+    pub(super) fn store_fp(&mut self, v: ValId, src: Xmm) {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as i32;
         let mut a = X64Asm::new(&mut self.buf);
@@ -354,27 +371,41 @@ impl<'a> X64Emitter<'a> {
     /// Caller sets up `rdi, rsi, rdx, rcx, r8, r9` AFTER `save_caller_gprs` (or passes args in
     /// registers before calling `emit_call_helper_raw`).
     pub(super) fn emit_save_alloc_caller_gprs(&mut self) {
+        let mask = self.lir.used_fp_mask;
         let mut a = X64Asm::new(&mut self.buf);
         a.push(Gpr::R8);
         a.push(Gpr::R9);
         a.push(Gpr::R10);
         a.push(Gpr::Rcx);
-        // Only save/restore allocatable XMM0..XMM5 when the function actually uses FP registers!
-        if self.lir.uses_fp_regs() {
-            a.sub_ri32(Gpr::Rsp, 48);
+        // Save ONLY the allocatable XMM registers actually used by this function (16B-aligned)!
+        if mask != 0 {
+            let n = mask.count_ones() as i32;
+            let bytes = ((n * 8) + 15) & !15;
+            a.sub_ri32(Gpr::Rsp, bytes);
+            let mut slot = 0i32;
             for (i, &xr) in ALLOC_FP.iter().enumerate() {
-                a.movsd_mr(Gpr::Rsp, (i as i32) * 8, xr);
+                if (mask & (1u16 << i)) != 0 {
+                    a.movsd_mr(Gpr::Rsp, slot * 8, xr);
+                    slot += 1;
+                }
             }
         }
     }
 
     pub(super) fn emit_restore_alloc_caller_gprs(&mut self) {
+        let mask = self.lir.used_fp_mask;
         let mut a = X64Asm::new(&mut self.buf);
-        if self.lir.uses_fp_regs() {
+        if mask != 0 {
+            let n = mask.count_ones() as i32;
+            let bytes = ((n * 8) + 15) & !15;
+            let mut slot = 0i32;
             for (i, &xr) in ALLOC_FP.iter().enumerate() {
-                a.movsd_rm(xr, Gpr::Rsp, (i as i32) * 8);
+                if (mask & (1u16 << i)) != 0 {
+                    a.movsd_rm(xr, Gpr::Rsp, slot * 8);
+                    slot += 1;
+                }
             }
-            a.add_ri32(Gpr::Rsp, 48);
+            a.add_ri32(Gpr::Rsp, bytes);
         }
         a.pop(Gpr::Rcx);
         a.pop(Gpr::R10);
@@ -388,6 +419,14 @@ impl<'a> X64Emitter<'a> {
         a.mov_rm64(Gpr::R11, Gpr::R11, ((id as usize) * 8) as i32);
         a.call_r(Gpr::R11);
         a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
+        // `SlowBudget` NEVER allocates, triggers GC, or detaches ArrayBuffers!
+        // Only invalidate the per-frame TypedArray cache on calls that may GC or run arbitrary JS.
+        if !matches!(id, JitHelperId::SlowBudget) {
+            a.xor32_rr(Gpr::R11, Gpr::R11);
+            for k in 0..4 {
+                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, Gpr::R11);
+            }
+        }
     }
 
     fn emit_block(&mut self, bi: usize) -> Result<(), String> {
@@ -396,9 +435,57 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl);
 
         let inst_ids = self.hir.blocks[bi].insts.clone();
+        // Check if ANY live `F64Cmp`/`I32Cmp` in this block produces this block's `Terminator::Branch`
+        // condition and is used ONLY by the terminator — if so, fuse compare+branch right at the
+        // terminator (handles `BoxF64` exit-arg emitted right after `I32Cmp` in `IncAndJLessN` loops!).
+        let fused_cmp_val: Option<ValId> = if let Terminator::Branch { cond, .. } = self.hir.blocks[bi].term {
+            inst_ids.iter().rev().find_map(|&id| {
+                let inst = &self.hir.insts[id.0 as usize];
+                if !inst.dead
+                    && inst.val == cond
+                    && matches!(inst.op, HirOp::F64Cmp { .. } | HirOp::I32Cmp { .. })
+                    && self.is_val_only_used_in_term(cond, bi)
+                {
+                    Some(cond)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        // Check if a `BoxF64` in this block is used ONLY on the non-backedge `else_args` (loop exit!)
+        // of a `then_backedge == true` Branch — sink it into `lbl_else_edge` so we NEVER box on hot loop iters!
+        let sunk_else_box: Option<(ValId, ValId)> = if let Terminator::Branch {
+            then_backedge: true,
+            else_backedge: false,
+            ref then_args,
+            ref else_args,
+            ..
+        } = self.hir.blocks[bi].term
+        {
+            else_args.iter().find_map(|&ev| {
+                let inst = self.hir.inst(ev);
+                if !inst.dead
+                    && inst_ids.contains(&inst.id)
+                    && let HirOp::BoxF64(inner) = inst.op
+                    && !then_args.contains(&ev)
+                    && self.is_val_only_used_in_term_else(ev, bi)
+                {
+                    Some((ev, inner))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         for iid in inst_ids {
             let inst = self.hir.insts[iid.0 as usize].clone();
-            if inst.dead {
+            if inst.dead
+                || fused_cmp_val == Some(inst.val)
+                || sunk_else_box.is_some_and(|(bv, _)| bv == inst.val)
+            {
                 continue;
             }
             self.emit_inst(&inst)?;
@@ -415,9 +502,10 @@ impl<'a> X64Emitter<'a> {
             }
             Terminator::Jump { target, args, .. } => {
                 self.emit_edge_moves(target.0 as usize, &args);
-                let tlbl = self.bb_labels[target.0 as usize];
-                let mut a = X64Asm::new(&mut self.buf);
-                a.jmp(tlbl);
+                if target.0 as usize != bi + 1 {
+                    let tlbl = self.bb_labels[target.0 as usize];
+                    X64Asm::new(&mut self.buf).jmp(tlbl);
+                }
             }
             Terminator::Branch {
                 cond,
@@ -428,9 +516,11 @@ impl<'a> X64Emitter<'a> {
                 then_backedge,
                 else_backedge,
             } => {
-                self.load_gp(SCR0, cond);
                 let lbl_else_edge = self.buf.new_label();
-                {
+                if fused_cmp_val == Some(cond) {
+                    self.emit_fused_branch_to_else(cond, lbl_else_edge);
+                } else {
+                    self.load_gp(SCR0, cond);
                     let mut a = X64Asm::new(&mut self.buf);
                     a.test32_rr(SCR0, SCR0);
                     a.jcc(Cc::E, lbl_else_edge);
@@ -446,6 +536,10 @@ impl<'a> X64Emitter<'a> {
                 X64Asm::new(&mut self.buf).jmp(tlbl);
 
                 self.buf.bind(lbl_else_edge);
+                if let Some((box_val, inner_f64)) = sunk_else_box {
+                    self.materialize_val_to_scr0(inner_f64);
+                    self.store_gp(box_val, SCR0);
+                }
                 if else_backedge {
                     let target_pc = self.hir.blocks[else_bb.0 as usize].bc_pc;
                     self.emit_edge_moves(else_bb.0 as usize, &else_args);
@@ -454,7 +548,9 @@ impl<'a> X64Emitter<'a> {
                     self.emit_edge_moves(else_bb.0 as usize, &else_args);
                 }
                 let elbl = self.bb_labels[else_bb.0 as usize];
-                X64Asm::new(&mut self.buf).jmp(elbl);
+                if else_bb.0 as usize != bi + 1 {
+                    X64Asm::new(&mut self.buf).jmp(elbl);
+                }
             }
             Terminator::Deopt { deopt } => {
                 let dlbl = self.alloc_deopt_stub(deopt);
@@ -802,70 +898,7 @@ impl<'a> X64Emitter<'a> {
                 self.store_gp(dst, SCR0);
             }
             HirOp::ToTruthy(val) => {
-                self.load_gp(SCR0, *val);
-                let lbl_true = self.buf.new_label();
-                let lbl_false = self.buf.new_label();
-                let lbl_done = self.buf.new_label();
-                let lbl_check_num = self.buf.new_label();
-                let lbl_check_str = self.buf.new_label();
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_ri64(SCR1, VAL_ETAG_TRUE);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::E, lbl_true);
-                a.mov_ri64(SCR1, VAL_ETAG_FALSE);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::E, lbl_false);
-                a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::E, lbl_false);
-                a.mov_ri64(SCR1, VAL_ETAG_NULL);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::E, lbl_false);
-                a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-                a.cmp_rr(SCR0, SCR1);
-                a.jcc(Cc::B, lbl_check_num);
-                // Pointer tags: OBJECT -> true, STRING -> len != 0
-                a.mov_rr(SCR2, SCR0);
-                a.mov_ri64(SCR1, VAL_PTAG_MASK);
-                a.and_rr(SCR2, SCR1);
-                a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-                a.cmp_rr(SCR2, SCR1);
-                a.jcc(Cc::E, lbl_true);
-                a.mov_ri64(SCR1, VAL_PTAG_STRING);
-                a.cmp_rr(SCR2, SCR1);
-                a.jcc(Cc::E, lbl_check_str);
-                // Symbol -> true; BigInt -> len != 0
-                a.mov_ri64(SCR1, VAL_PTAG_BIGINT);
-                a.cmp_rr(SCR2, SCR1);
-                a.jcc(Cc::Ne, lbl_true);
-                a.mov32_rr(SCR0, SCR0);
-                a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, 4);
-                a.test32_rr(SCR0, SCR0);
-                a.jcc(Cc::Ne, lbl_true);
-                a.jmp(lbl_false);
-
-                a.buf.bind(lbl_check_str);
-                a.mov32_rr(SCR0, SCR0);
-                a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, 4); // CellHeader.extra == string length
-                a.test32_rr(SCR0, SCR0);
-                a.jcc(Cc::Ne, lbl_true);
-                a.jmp(lbl_false);
-
-                a.buf.bind(lbl_check_num);
-                a.movq_xmm_gpr(F_SCR0, SCR0);
-                a.xor32_rr(SCR1, SCR1);
-                a.movq_xmm_gpr(F_SCR1, SCR1);
-                a.ucomisd(F_SCR0, F_SCR1);
-                a.jcc(Cc::P, lbl_false); // NaN -> false
-                a.jcc(Cc::E, lbl_false); // ±0.0 -> false
-
-                a.buf.bind(lbl_true);
-                a.mov_ri32(SCR0, 1);
-                a.jmp(lbl_done);
-                a.buf.bind(lbl_false);
-                a.xor32_rr(SCR0, SCR0);
-                a.buf.bind(lbl_done);
-                self.store_gp(dst, SCR0);
+                self.emit_to_truthy(dst, *val);
             }
             HirOp::GuardProtoEpoch { expected, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
@@ -875,40 +908,7 @@ impl<'a> X64Emitter<'a> {
                 a.jcc(Cc::Ne, dlbl);
             }
             HirOp::GuardInlineAsciiStr { val, deopt } => {
-                // Accepts 1-byte `CELL_STRING_INLINE`, `CELL_STRING_EXTERNAL`, AND `CELL_STRING_SLICE`
-                // (zero-copy `.slice()` substrings with 1-byte INLINE/EXTERNAL parent)!
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *val);
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rr(SCR2, SCR0);
-                    a.mov_ri64(SCR1, VAL_PTAG_MASK);
-                    a.and_rr(SCR2, SCR1);
-                    a.mov_ri64(SCR1, VAL_PTAG_STRING);
-                    a.cmp_rr(SCR2, SCR1);
-                    a.jcc(Cc::Ne, dlbl);
-                    // Load CellHeader.meta at [cage + (uint32_t)val]
-                    a.mov32_rr(SCR2, SCR0);
-                    a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
-                    a.and32_ri(SCR1, 0xFF | C_FLAG_TWO_BYTE);
-                    let lbl_ok = a.buf.new_label();
-                    a.cmp32_ri(SCR1, CELL_STRING_INLINE as i32);
-                    a.jcc(Cc::E, lbl_ok);
-                    a.cmp32_ri(SCR1, CELL_STRING_EXTERNAL as i32);
-                    a.jcc(Cc::E, lbl_ok);
-                    // Also allow 1-byte `CELL_STRING_SLICE` whose parent is `INLINE` or `EXTERNAL`!
-                    a.cmp32_ri(SCR1, CELL_STRING_SLICE as i32);
-                    a.jcc(Cc::Ne, dlbl);
-                    a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, STR_SLICE_OFF_PARENT as i32);
-                    a.mov_rm32_sib(SCR1, R_CAGE, SCR3, 1, 0);
-                    a.and32_ri(SCR1, 0xFF | C_FLAG_TWO_BYTE);
-                    a.cmp32_ri(SCR1, CELL_STRING_INLINE as i32);
-                    a.jcc(Cc::E, lbl_ok);
-                    a.cmp32_ri(SCR1, CELL_STRING_EXTERNAL as i32);
-                    a.jcc(Cc::Ne, dlbl);
-                    a.buf.bind(lbl_ok);
-                }
-                self.store_gp(dst, SCR0);
+                self.emit_guard_inline_ascii_str(dst, *val, *deopt);
             }
             HirOp::GuardObjShape {
                 val,
@@ -916,30 +916,34 @@ impl<'a> X64Emitter<'a> {
                 min_inline_cap,
                 deopt,
             } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *val);
+                self.emit_guard_obj_shape(dst, *val, *shape_id, *min_inline_cap, *deopt);
+            }
+            HirOp::GuardTypedArray { val, kind, deopt } => {
+                self.emit_guard_typed_array(dst, *val, *kind, *deopt);
+            }
+            HirOp::LoadTaDataPtr { ta, deopt } => {
+                self.emit_load_ta_data_ptr(dst, *ta, *deopt);
+            }
+            HirOp::ArrOrTaLen(ta) => {
+                self.load_gp(SCR0, *ta);
                 {
                     let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rr(SCR2, SCR0);
-                    a.mov_ri64(SCR1, VAL_PTAG_MASK);
-                    a.and_rr(SCR2, SCR1);
-                    a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_rr(SCR2, SCR1);
-                    a.jcc(Cc::Ne, dlbl);
-                    a.mov32_rr(SCR2, SCR0);
-                    a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // meta
-                    a.mov32_rr(SCR3, SCR1);
-                    a.and32_ri(SCR3, 0xFF);
-                    a.cmp32_ri(SCR3, CELL_OBJECT as i32);
-                    a.jcc(Cc::Ne, dlbl);
-                    a.shr32_imm(SCR1, 16); // inline_cap
-                    a.cmp32_ri(SCR1, *min_inline_cap as i32);
-                    a.jcc(Cc::B, dlbl);
-                    a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // shape_id
-                    a.cmp32_ri(SCR1, *shape_id as i32);
-                    a.jcc(Cc::Ne, dlbl);
+                    a.mov32_rr(SCR0, SCR0);
+                    a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, 4); // CellHeader.extra == len
                 }
                 self.store_gp(dst, SCR0);
+            }
+            HirOp::LoadTaElemFast { data_ptr, idx, kind } => {
+                self.emit_load_ta_elem_fast(dst, *data_ptr, *idx, *kind);
+            }
+            HirOp::StoreTaElemFast { data_ptr, idx, val, kind, deopt } => {
+                self.emit_store_ta_elem_fast(*data_ptr, *idx, *val, *kind, *deopt);
+            }
+            HirOp::LoadTypedArrayElem { ta, idx, kind, deopt } => {
+                self.emit_load_typed_array_elem(dst, *ta, *idx, *kind, *deopt);
+            }
+            HirOp::StoreTypedArrayElem { ta, idx, val, kind, deopt } => {
+                self.emit_store_typed_array_elem(*ta, *idx, *val, *kind, *deopt);
             }
             HirOp::GuardBounds { idx, len, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
@@ -1207,29 +1211,59 @@ impl<'a> X64Emitter<'a> {
                 self.store_gp(dst, SCR0);
             }
             HirOp::I32Bin { op, a: va, b: vb } => {
-                self.load_gp(SCR0, *va);
-                self.load_gp(SCR1, *vb);
-                match op {
-                    IntBinOp::Add => X64Asm::new(&mut self.buf).add32_rr(SCR0, SCR1),
-                    IntBinOp::Sub => X64Asm::new(&mut self.buf).sub32_rr(SCR0, SCR1),
-                    IntBinOp::Mul => X64Asm::new(&mut self.buf).imul32_rr(SCR0, SCR1),
-                    IntBinOp::BitAnd => X64Asm::new(&mut self.buf).and32_rr(SCR0, SCR1),
-                    IntBinOp::BitOr => X64Asm::new(&mut self.buf).or32_rr(SCR0, SCR1),
-                    IntBinOp::BitXor => X64Asm::new(&mut self.buf).xor32_rr(SCR0, SCR1),
-                    IntBinOp::Shl | IntBinOp::Shr | IntBinOp::UShr => {
-                        let mut a = X64Asm::new(&mut self.buf);
-                        a.push(Gpr::Rcx);
-                        a.mov32_rr(Gpr::Rcx, SCR1);
-                        match op {
-                            IntBinOp::Shl => a.shl32_cl(SCR0),
-                            IntBinOp::Shr => a.sar32_cl(SCR0),
-                            IntBinOp::UShr => a.shr32_cl(SCR0),
-                            _ => unreachable!(),
+                // Fast register-direct path for `Add`/`Sub`/`And`/`Or`/`Xor`/`Mul` with immediate RHS!
+                if let (Loc::GpReg(dr), Loc::GpReg(ar)) = (
+                    self.lir.val_loc[dst.0 as usize],
+                    self.lir.val_loc[va.0 as usize],
+                ) && let HirOp::ConstI32(imm) = self.hir.inst(*vb).op
+                    && matches!(op, IntBinOp::Add | IntBinOp::Sub | IntBinOp::BitAnd | IntBinOp::Mul)
+                {
+                    let dg = ALLOC_GP[dr as usize];
+                    let ag = ALLOC_GP[ar as usize];
+                    let mut a = X64Asm::new(&mut self.buf);
+                    match op {
+                        IntBinOp::Add => {
+                            a.lea(dg, ag, imm);
+                            a.mov32_rr(dg, dg);
                         }
-                        a.pop(Gpr::Rcx);
+                        IntBinOp::Sub => {
+                            a.lea(dg, ag, imm.wrapping_neg());
+                            a.mov32_rr(dg, dg);
+                        }
+                        IntBinOp::BitAnd => {
+                            a.mov32_rr(dg, ag);
+                            a.and32_ri(dg, imm as u32);
+                        }
+                        IntBinOp::Mul => {
+                            a.imul32_rri(dg, ag, imm as u32);
+                        }
+                        _ => unreachable!(),
                     }
+                } else {
+                    self.load_gp(SCR0, *va);
+                    self.load_gp(SCR1, *vb);
+                    match op {
+                        IntBinOp::Add => X64Asm::new(&mut self.buf).add32_rr(SCR0, SCR1),
+                        IntBinOp::Sub => X64Asm::new(&mut self.buf).sub32_rr(SCR0, SCR1),
+                        IntBinOp::Mul => X64Asm::new(&mut self.buf).imul32_rr(SCR0, SCR1),
+                        IntBinOp::BitAnd => X64Asm::new(&mut self.buf).and32_rr(SCR0, SCR1),
+                        IntBinOp::BitOr => X64Asm::new(&mut self.buf).or32_rr(SCR0, SCR1),
+                        IntBinOp::BitXor => X64Asm::new(&mut self.buf).xor32_rr(SCR0, SCR1),
+                        IntBinOp::Shl | IntBinOp::Shr | IntBinOp::UShr => {
+                            let mut a = X64Asm::new(&mut self.buf);
+                            a.push(Gpr::Rcx);
+                            a.mov32_rr(Gpr::Rcx, SCR1);
+                            match op {
+                                IntBinOp::Shl => a.shl32_cl(SCR0),
+                                IntBinOp::Shr => a.sar32_cl(SCR0),
+                                IntBinOp::UShr => a.shr32_cl(SCR0),
+                                _ => unreachable!(),
+                            }
+                            a.pop(Gpr::Rcx);
+                        }
+                    }
+                    self.store_gp(dst, SCR0);
                 }
-                self.store_gp(dst, SCR0);
             }
             HirOp::I32BitNot(v) => {
                 self.load_gp(SCR0, *v);
@@ -1323,6 +1357,16 @@ impl<'a> X64Emitter<'a> {
             } if args.len() <= 2 => {
                 self.emit_call_prop(dst, *obj, *atom, *ic, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt);
             }
+            HirOp::Construct {
+                callee,
+                args,
+                dst_bc_reg,
+                bc_pc,
+                post_pc,
+                deopt,
+            } if args.len() <= 8 => {
+                self.emit_construct(dst, *callee, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt);
+            }
             HirOp::FuelCheck { target_pc, deopt } => {
                 let lbl_refill = self.buf.new_label();
                 let lbl_cont = self.buf.new_label();
@@ -1396,88 +1440,5 @@ impl<'a> X64Emitter<'a> {
             }
         }
         Ok(())
-    }
-
-    /// Emit all cold `farcode` deopt stubs (deduplicated per `deopt_id` so multiple guards at the
-    /// same bytecode PC share ONE farcode stub instead of emitting N identical copies!).
-    fn emit_all_deopt_stubs(&mut self) {
-        self.buf.set_section(Section::Far);
-        let stubs = self.deopt_stubs.clone();
-        for (lbl, deopt_id) in stubs {
-            self.buf.bind(lbl);
-            let d = self.hir.deopts[deopt_id as usize].clone();
-            // Materialize all live bytecode registers into `fp->regs[r]` BEFORE restoring `jit_root_sp`.
-            // Note: `VirtualObj` values are materialized via `ibex_slow_new_object_buf` + `ibex_slow_put_own_slot`!
-            for &(bc_reg, val_id) in &d.reg_map {
-                let op = self.hir.inst(val_id).op.clone();
-                if let HirOp::VirtualObj { tid, slot_vals } = op {
-                    // Allocate real object on deopt via `ibex_slow_new_object_buf(vm, tid)` and replay all stored slots!
-                    self.emit_save_alloc_caller_gprs();
-                    {
-                        let mut a = X64Asm::new(&mut self.buf);
-                        a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                        a.mov_rr(Gpr::Rdi, R_VM);
-                        a.mov_ri32(Gpr::Rsi, tid as i32);
-                    }
-                    self.emit_call_helper(JitHelperId::SlowNewObjectBuf);
-                    self.emit_restore_alloc_caller_gprs();
-                    // Write `fp->regs[bc_reg] = obj` immediately so it is GC-rooted during slot replay!
-                    {
-                        let mut a = X64Asm::new(&mut self.buf);
-                        a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                        a.mov_mr64(SCR1, (bc_reg as i32) * 8, Gpr::Rax);
-                    }
-                    for (slot, sval) in slot_vals {
-                        self.materialize_val_to_scr0(sval);
-                        {
-                            let mut a = X64Asm::new(&mut self.buf);
-                            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
-                        }
-                        self.emit_save_alloc_caller_gprs();
-                        {
-                            let mut a = X64Asm::new(&mut self.buf);
-                            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                            a.mov_rr(Gpr::Rdi, R_VM);
-                            a.mov_rm64(Gpr::Rsi, R_FP, FP_OFF_REGS as i32);
-                            a.mov_rm64(Gpr::Rsi, Gpr::Rsi, (bc_reg as i32) * 8); // obj (GC-updated!)
-                            a.mov_ri32(Gpr::Rdx, slot as i32);
-                            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT);
-                        }
-                        self.emit_call_helper(JitHelperId::SlowPutOwnSlot);
-                        self.emit_restore_alloc_caller_gprs();
-                    }
-                } else {
-                    self.materialize_val_to_scr0(val_id);
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                    a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-                }
-            }
-            // Restore `jit_root_sp` BEFORE calling deopt trampoline so deopted interpreter/nested JIT
-            // starts clean with zero leaked root-stack watermark!
-            let nroots = self.lir.num_root_slots as i32;
-            {
-                let mut a = X64Asm::new(&mut self.buf);
-                if nroots > 0 {
-                    a.mov_mr64(R_VM, VM_OFF_JIT_ROOT_SP as i32, R_ROOTS);
-                }
-                a.mov_rr(Gpr::Rdi, R_VM);
-                a.mov_rr(Gpr::Rsi, R_FP);
-                a.mov_ri32(Gpr::Rdx, d.bc_pc as i32);
-                a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_OUT_RET);
-            }
-            self.emit_call_helper(JitHelperId::DeoptToInterp);
-            // `eax` holds `DISPATCH_OK | DISPATCH_THROW | DISPATCH_BUDGET | DISPATCH_OOM`!
-            let frame_bytes = self.frame_bytes;
-            let mut a = X64Asm::new(&mut self.buf);
-            a.add_ri32(Gpr::Rsp, frame_bytes);
-            a.pop(Gpr::R15);
-            a.pop(Gpr::R14);
-            a.pop(Gpr::R13);
-            a.pop(Gpr::R12);
-            a.pop(Gpr::Rbx);
-            a.pop(Gpr::Rbp);
-            a.ret();
-        }
     }
 }
