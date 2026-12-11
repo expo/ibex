@@ -1345,7 +1345,10 @@ impl<'a> Arm64Emitter<'a> {
                 a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
                 a.cbz_w(X_SCR0, dlbl);
             }
-            HirOp::ArrayPushRet { deopt, .. } | HirOp::CallBuiltinOp { deopt, .. } => {
+            HirOp::ArrayPushRet { deopt, .. }
+            | HirOp::CallBuiltinOp { deopt, .. }
+            | HirOp::DataViewGetU8 { deopt, .. }
+            | HirOp::DataViewSetU8 { deopt, .. } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 Arm64Asm::new(&mut self.buf).b(dlbl);
             }

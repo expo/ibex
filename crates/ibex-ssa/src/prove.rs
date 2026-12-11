@@ -148,9 +148,10 @@ pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
 pub fn run_prove_and_opt(hir: &mut HirFunction) {
     hir.recompute_preds();
     // Run a quick per-block `GuardObjShape` cap-hoisting pass FIRST: if a single block contains
-    // `GuardObjShape(v, sid, c1)` followed later (with no intervening `WRITE_OBJ`) by
+    // `GuardObjShape(v, sid, c1)` followed later (with no intervening shape-changing write) by
     // `GuardObjShape(v, sid, c2)` where `c2 > c1`, widen `c1 = c2` so `walk_dom` collapses ALL
-    // `this.a`, `this.b`, `this.c` shape guards in `bb0` into a SINGLE `GuardObjShape`!
+    // `this.a`, `this.b`, `this.c` shape guards into a SINGLE `GuardObjShape`!
+    // Note: `StoreObjSlot` writes an EXISTING inline slot and NEVER changes `obj->shape_id` or `inline_cap`!
     for bi in 0..hir.blocks.len() {
         let mut first_guard: HashMap<(ValId, u32), InstId> = HashMap::new();
         let inst_ids = hir.blocks[bi].insts.clone();
@@ -159,7 +160,9 @@ pub fn run_prove_and_opt(hir: &mut HirFunction) {
             if inst.dead {
                 continue;
             }
-            if inst.op.effect().has(Effect::WRITE_OBJ) {
+            if inst.op.effect().has(Effect::WRITE_OBJ)
+                && !matches!(inst.op, HirOp::StoreObjSlot { .. })
+            {
                 first_guard.clear();
             }
             if let HirOp::GuardObjShape {
@@ -237,6 +240,16 @@ fn walk_dom(
             continue;
         }
         let eff = inst.op.effect();
+        // `StoreObjSlot` writes an EXISTING inline slot (`slot`) on a shape-guarded `ObjectCell`:
+        // - It NEVER changes ANY object's `shape_id` or `inline_cap` (so `facts.obj_shapes` stays valid!).
+        // - It NEVER modifies any OTHER slot `s != slot` on any object (only invalidates `s == slot`!),
+        //   AND its slow path only boxes a double in the nursery (cannot run JS getters/setters or detach TypedArrays)!
+        if let HirOp::StoreObjSlot { obj, slot, val, .. } = inst.op {
+            facts.obj_slots.retain(|&(_, s), _| s != slot);
+            facts.obj_slots.insert((obj, slot), val);
+            facts.ta_ptrs.clear();
+            continue;
+        }
         if eff.has(Effect::WRITE_OBJ) || (eff.has(Effect::MAY_GC) && !matches!(inst.op, HirOp::LoadStr(_))) {
             facts.obj_slots.clear();
         }
@@ -662,6 +675,9 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
         // blindly even when `loop_writes` has NO `WRITE_OBJ`!
         let mut loop_has_call_or_gc = false;
         let mut loop_has_mut_arr_len = false;
+        let mut loop_changes_shape = false;
+        let mut loop_mutated_slots: HashSet<u16> = HashSet::new();
+        let mut loop_arbitrary_obj_write = false;
         for &lb in &loop_blocks {
             for &id in &hir.blocks[lb].insts {
                 let inst = &hir.insts[id.0 as usize];
@@ -675,17 +691,29 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     | HirOp::ArrayPush { .. }
                     | HirOp::ArrayPushRet { .. }
                     | HirOp::CallBuiltinOp { .. }
-                    | HirOp::PutById { .. }
-                    | HirOp::StoreObjSlot { .. } => {
+                    | HirOp::PutById { .. } => {
                         loop_has_call_or_gc = true;
                         loop_has_mut_arr_len = true;
+                        loop_changes_shape = true;
+                        loop_arbitrary_obj_write = true;
+                    }
+                    HirOp::StoreObjSlot { slot, .. } => {
+                        // `StoreObjSlot` writes ONLY `slot` and NEVER transitions any object shape or array length!
+                        loop_mutated_slots.insert(slot);
                     }
                     HirOp::PutByVal { .. } => {
                         // Writing arr[i] = v could extend a JS Array's length when i >= arr.length;
                         // TypedArray lengths are immutable, but be sound for generic GetLength!
                         loop_has_mut_arr_len = true;
+                        loop_changes_shape = true;
+                        loop_arbitrary_obj_write = true;
                     }
-                    _ => {}
+                    _ => {
+                        if inst.op.effect().has(Effect::WRITE_OBJ) {
+                            loop_changes_shape = true;
+                            loop_arbitrary_obj_write = true;
+                        }
+                    }
                 }
             }
         }
@@ -843,10 +871,15 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     HirOp::GuardInlineAsciiStr { .. }
                     | HirOp::GuardNum { .. }
                     | HirOp::GuardNativeFn { .. } => allow_deopt_hoist,
-                    HirOp::GuardObjShape { .. } | HirOp::LoadObjOverflowSlot { .. } => {
-                        allow_deopt_hoist && !loop_writes.has(Effect::WRITE_OBJ)
+                    HirOp::GuardObjShape { .. } => {
+                        allow_deopt_hoist && !loop_changes_shape
                     }
-                    HirOp::LoadObjSlot { .. } => !loop_writes.has(Effect::WRITE_OBJ),
+                    HirOp::LoadObjOverflowSlot { .. } => {
+                        allow_deopt_hoist && !loop_arbitrary_obj_write
+                    }
+                    HirOp::LoadObjSlot { slot, .. } => {
+                        !loop_arbitrary_obj_write && !loop_mutated_slots.contains(&slot)
+                    }
                     HirOp::GetLength { obj, .. } => {
                         allow_deopt_hoist
                             && (str_guarded_vals.contains_key(&obj)

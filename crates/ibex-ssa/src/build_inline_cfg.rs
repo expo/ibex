@@ -243,6 +243,18 @@ fn is_eligible_cfg_callee(
                 seen_store = true;
                 has_effect_or_branch = true;
             }
+            DecodedOp::PutById { ic, .. } => {
+                // Allow `PutById` ONLY when feedback proves `MonoOwnInline` on a known shape
+                // (emits `StoreObjSlot` after entry `GuardObjShape`!).
+                if !matches!(
+                    snap.callee_ic_hints.get(&(cfid, ic)),
+                    Some(IcHint::MonoOwnInline { .. })
+                ) {
+                    return false;
+                }
+                seen_store = true;
+                has_effect_or_branch = true;
+            }
             DecodedOp::GetById { ic, .. } => {
                 // If we already emitted a store, only allow GetById if it uses a monomorphic inline
                 // hint on `this` (hoisted/checked before stores) OR plain fallback `GetById` (never deopts!).
@@ -251,9 +263,12 @@ fn is_eligible_cfg_callee(
             DecodedOp::GetByVal { .. } | DecodedOp::GetByIdx { .. } => {
                 has_effect_or_branch = true;
             }
-            // Reject numeric-unboxing ops AFTER a side-effecting store (they could deopt to `call_pc`!).
-            DecodedOp::Add { .. }
-            | DecodedOp::AddN { .. }
+            // Reject numeric-unboxing ops AFTER a side-effecting store unless safe (`TaggedAdd` fallback
+            // handles non-deopting `Add` after a store; bitwise ops/sub/mul/div/cmp reject after store).
+            DecodedOp::Add { .. } => {
+                // Allowed after store via non-deopting `TaggedAdd` (and before store via `F64Bin`!).
+            }
+            DecodedOp::AddN { .. }
             | DecodedOp::AddI8N { .. }
             | DecodedOp::Sub { .. }
             | DecodedOp::SubN { .. }
@@ -263,6 +278,17 @@ fn is_eligible_cfg_callee(
             | DecodedOp::DivN { .. }
             | DecodedOp::Mod { .. }
             | DecodedOp::Neg { .. }
+            | DecodedOp::BitAnd { .. }
+            | DecodedOp::BitAndI8N { .. }
+            | DecodedOp::BitAndU16N { .. }
+            | DecodedOp::BitOr { .. }
+            | DecodedOp::BitXor { .. }
+            | DecodedOp::Shl { .. }
+            | DecodedOp::ShlI8 { .. }
+            | DecodedOp::Shr { .. }
+            | DecodedOp::ShrI8 { .. }
+            | DecodedOp::UShr { .. }
+            | DecodedOp::UShrI8 { .. }
             | DecodedOp::Lt { .. }
             | DecodedOp::Le { .. }
             | DecodedOp::Gt { .. }
@@ -273,6 +299,44 @@ fn is_eligible_cfg_callee(
                 if seen_store {
                     return false;
                 }
+            }
+            DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
+                if seen_store {
+                    return false;
+                }
+            }
+            DecodedOp::CallThis1 { callee, this_r, .. } if !seen_store => {
+                // Allow `this.view.getUint8(pos)` when `callee` was loaded by an earlier `GetById`
+                // with `ProtoMethod { builtin_id: BID_DATAVIEW_GET_UINT8 }`!
+                let dv_get = insts.iter().any(|prev| {
+                    matches!(prev.op, DecodedOp::GetById { dst, obj, ic, .. }
+                        if dst == callee && obj == this_r
+                        && matches!(
+                            snap.callee_ic_hints.get(&(cfid, ic)),
+                            Some(IcHint::ProtoMethod { builtin_id, .. })
+                                if *builtin_id == crate::abi::BID_DATAVIEW_GET_UINT8
+                        ))
+                });
+                if !dv_get {
+                    return false;
+                }
+                has_effect_or_branch = true;
+            }
+            DecodedOp::CallThis2 { callee, this_r, .. } if !seen_store => {
+                let dv_set = insts.iter().any(|prev| {
+                    matches!(prev.op, DecodedOp::GetById { dst, obj, ic, .. }
+                        if dst == callee && obj == this_r
+                        && matches!(
+                            snap.callee_ic_hints.get(&(cfid, ic)),
+                            Some(IcHint::ProtoMethod { builtin_id, .. })
+                                if *builtin_id == crate::abi::BID_DATAVIEW_SET_UINT8
+                        ))
+                });
+                if !dv_set {
+                    return false;
+                }
+                seen_store = true;
+                has_effect_or_branch = true;
             }
             DecodedOp::Mov { .. }
             | DecodedOp::LoadThis(_)
@@ -558,21 +622,23 @@ fn splice_cfg_callee(
                     }
                 }
             }
-            // Compute the max inline slot read on `this` inside this callee so the entry
+            // Compute the max inline slot read OR written on `this` inside this callee so the entry
             // `GuardObjShape` checks `min_inline_cap` ONCE BEFORE `ChargeCallFuel` & any store!
             let max_this_cap = bb_insts
                 .iter()
                 .flatten()
-                .filter_map(|d| {
-                    if let DecodedOp::GetById { ic, .. } = d.op
-                        && let Some(&IcHint::MonoOwnInline { shape_id, slot }) =
+                .filter_map(|d| match d.op {
+                    DecodedOp::GetById { ic, .. } | DecodedOp::PutById { ic, .. } => {
+                        if let Some(&IcHint::MonoOwnInline { shape_id, slot }) =
                             snap.callee_ic_hints.get(&(site.cfid, ic))
-                        && shape_id == recv_shape_id
-                    {
-                        Some(slot + 1)
-                    } else {
-                        None
+                            && shape_id == recv_shape_id
+                        {
+                            Some(slot + 1)
+                        } else {
+                            None
+                        }
                     }
+                    _ => None,
                 })
                 .max()
                 .unwrap_or(0);
@@ -746,16 +812,21 @@ fn splice_cfg_callee(
     // 4. Lower each callee block into SSA!
     // Track whether ANY store has occurred yet (after a store, never emit speculative `GuardObjShape`
     // that could deopt to `call_pc` — fall back to non-deopting inline-PIC `GetById` instead!).
-    let any_store_in_callee = bb_insts
-        .iter()
-        .flatten()
-        .any(|d| matches!(d.op, DecodedOp::PutByVal { .. } | DecodedOp::PutByIdx { .. }));
+    let any_store_in_callee = bb_insts.iter().flatten().any(|d| {
+        matches!(
+            d.op,
+            DecodedOp::PutByVal { .. } | DecodedOp::PutByIdx { .. } | DecodedOp::PutById { .. }
+        )
+    });
+    let mut emitted_store_so_far = false;
 
     for cbi in 0..leader_vec.len() {
         let bb = cbb_ids[cbi];
         let mut regs = cbb_entry_regs[cbi].clone();
         // Per-block map: `callee_reg -> (preguarded_ta_val, kind)` for `this.<ta_slot>` loads!
         let mut reg_ta: Vec<Option<(ValId, u8)>> = vec![None; nregs];
+        // Per-block map: `callee_reg -> (dv_obj_reg, builtin_id, proto_epoch)` for DataView method loads!
+        let mut reg_dv_method: Vec<Option<(u8, u32, u32)>> = vec![None; nregs];
         let mut terminated = false;
         let pack_callee = |hir: &mut HirFunction, cur: &[ValId], tgt: BlockId| -> Vec<ValId> {
             if tgt == cbb_ids[0] {
@@ -770,6 +841,7 @@ fn splice_cfg_callee(
                 && (dr as usize) < nregs
             {
                 reg_ta[dr as usize] = None;
+                reg_dv_method[dr as usize] = None;
             }
             match di.op {
                 DecodedOp::Ret(r) => {
@@ -820,6 +892,19 @@ fn splice_cfg_callee(
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::ConstF64(bits));
                 }
                 DecodedOp::GetById { dst, obj, atom, ic } => {
+                    if let Some(&IcHint::ProtoMethod {
+                        proto_mutation_epoch,
+                        builtin_id,
+                    }) = snap.callee_ic_hints.get(&(site.cfid, ic))
+                        && matches!(
+                            builtin_id,
+                            crate::abi::BID_DATAVIEW_GET_UINT8 | crate::abi::BID_DATAVIEW_SET_UINT8
+                        )
+                    {
+                        reg_dv_method[dst as usize] = Some((obj, builtin_id, proto_mutation_epoch));
+                        regs[dst as usize] = callee_undef;
+                        continue;
+                    }
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
                     let is_guarded_this = matches!(
                         site.kind,
@@ -877,12 +962,65 @@ fn splice_cfg_callee(
                         );
                     }
                 }
-                DecodedOp::GetByVal { dst, obj, key } => {
+                DecodedOp::PutById { obj, val, atom, ic } => {
+                    emitted_store_so_far = true;
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
-                    let tk = ensure_tagged(hir, bb, pc, regs[key as usize]);
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt });
+                    let tv = ensure_tagged(hir, bb, pc, regs[val as usize]);
+                    let is_guarded_this = matches!(
+                        site.kind,
+                        InlineCallKind::ProtoMethod { recv_shape_id, .. }
+                            if matches!(snap.callee_ic_hints.get(&(site.cfid, ic)), Some(&IcHint::MonoOwnInline { shape_id, .. }) if shape_id == recv_shape_id)
+                                && (to == recv_val || is_callee_recv_param(hir, to, recv_val))
+                    );
+                    if is_guarded_this
+                        && let Some(&IcHint::MonoOwnInline { slot, .. }) =
+                            snap.callee_ic_hints.get(&(site.cfid, ic))
+                    {
+                        hir.emit(
+                            bb,
+                            pc,
+                            ValueType::VOID,
+                            HirOp::StoreObjSlot {
+                                obj: recv_val,
+                                slot,
+                                val: tv,
+                                deopt,
+                            },
+                        );
+                    } else {
+                        let kstr = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::LoadStr(atom as u32));
+                        hir.emit(
+                            bb,
+                            pc,
+                            ValueType::VOID,
+                            HirOp::PutByVal {
+                                obj: to,
+                                key: kstr,
+                                val: tv,
+                                deopt,
+                            },
+                        );
+                    }
+                }
+                DecodedOp::GetByVal { dst, obj, key } => {
+                    if !emitted_store_so_far
+                        && let Some((gta, kind)) = reg_ta[obj as usize]
+                    {
+                        let idx = unbox_i32(hir, bb, pc, regs[key as usize], deopt);
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::UNBOXED_F64,
+                            HirOp::LoadTypedArrayElem { ta: gta, idx, kind, deopt },
+                        );
+                    } else {
+                        let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
+                        let tk = ensure_tagged(hir, bb, pc, regs[key as usize]);
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt });
+                    }
                 }
                 DecodedOp::PutByVal { obj, key, val } => {
+                    emitted_store_so_far = true;
                     let ki = key as usize;
                     let vi = val as usize;
                     if let Some((gta, kind)) = reg_ta[obj as usize]
@@ -918,14 +1056,43 @@ fn splice_cfg_callee(
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetByVal { obj: to, key: tk, deopt });
                 }
                 DecodedOp::PutByIdx { obj, val, idx } => {
+                    emitted_store_so_far = true;
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
                     let kf = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::ConstF64((idx as f64).to_bits()));
                     let tk = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(kf));
                     let tv = ensure_tagged(hir, bb, pc, regs[val as usize]);
                     hir.emit(bb, pc, ValueType::VOID, HirOp::PutByVal { obj: to, key: tk, val: tv, deopt });
                 }
-                DecodedOp::Add { dst, a, b }
-                | DecodedOp::AddN { dst, a, b }
+                DecodedOp::Add { dst, a, b } => {
+                    if emitted_store_so_far
+                        && (!hir.val_ty(regs[a as usize]).is_known_number()
+                            || !hir.val_ty(regs[b as usize]).is_known_number())
+                    {
+                        // After a store, NEVER emit deopting `GuardNum`! Use non-deopting `TaggedAdd`!
+                        let ta = ensure_tagged(hir, bb, pc, regs[a as usize]);
+                        let tb = ensure_tagged(hir, bb, pc, regs[b as usize]);
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::TaggedAdd { a: ta, b: tb, deopt },
+                        );
+                    } else {
+                        let fa = unbox_f64(hir, bb, pc, regs[a as usize], deopt);
+                        let fb = unbox_f64(hir, bb, pc, regs[b as usize], deopt);
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::UNBOXED_F64,
+                            HirOp::F64Bin {
+                                op: NumBinOp::Add,
+                                a: fa,
+                                b: fb,
+                            },
+                        );
+                    }
+                }
+                DecodedOp::AddN { dst, a, b }
                 | DecodedOp::Sub { dst, a, b }
                 | DecodedOp::SubN { dst, a, b }
                 | DecodedOp::Mul { dst, a, b }
@@ -936,13 +1103,123 @@ fn splice_cfg_callee(
                     let fa = unbox_f64(hir, bb, pc, regs[a as usize], deopt);
                     let fb = unbox_f64(hir, bb, pc, regs[b as usize], deopt);
                     let op = match di.op {
-                        DecodedOp::Add { .. } | DecodedOp::AddN { .. } => NumBinOp::Add,
+                        DecodedOp::AddN { .. } => NumBinOp::Add,
                         DecodedOp::Sub { .. } | DecodedOp::SubN { .. } => NumBinOp::Sub,
                         DecodedOp::Mul { .. } | DecodedOp::MulN { .. } => NumBinOp::Mul,
                         DecodedOp::Div { .. } | DecodedOp::DivN { .. } => NumBinOp::Div,
                         _ => NumBinOp::Mod,
                     };
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op, a: fa, b: fb });
+                }
+                DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
+                    let Some((dv_r, bid, proto_ep)) = reg_dv_method[callee as usize] else {
+                        unreachable!();
+                    };
+                    debug_assert!(dv_r == this_r && bid == crate::abi::BID_DATAVIEW_GET_UINT8);
+                    hir.emit(
+                        bb,
+                        pc,
+                        ValueType::VOID,
+                        HirOp::GuardProtoEpoch {
+                            expected: proto_ep,
+                            deopt,
+                        },
+                    );
+                    let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
+                    let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::i32_range(0, 255),
+                        HirOp::DataViewGetU8 {
+                            dv: dv_v,
+                            idx: idx_v,
+                            deopt,
+                        },
+                    );
+                }
+                DecodedOp::CallThis2 { dst, callee, this_r, a0, a1 } => {
+                    let Some((dv_r, bid, proto_ep)) = reg_dv_method[callee as usize] else {
+                        unreachable!();
+                    };
+                    debug_assert!(dv_r == this_r && bid == crate::abi::BID_DATAVIEW_SET_UINT8);
+                    emitted_store_so_far = true;
+                    hir.emit(
+                        bb,
+                        pc,
+                        ValueType::VOID,
+                        HirOp::GuardProtoEpoch {
+                            expected: proto_ep,
+                            deopt,
+                        },
+                    );
+                    let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
+                    let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
+                    let val_v = unbox_i32(hir, bb, pc, regs[a1 as usize], deopt);
+                    hir.emit(
+                        bb,
+                        pc,
+                        ValueType::VOID,
+                        HirOp::DataViewSetU8 {
+                            dv: dv_v,
+                            idx: idx_v,
+                            val: val_v,
+                            deopt,
+                        },
+                    );
+                    regs[dst as usize] = callee_undef;
+                }
+                DecodedOp::CallBuiltin { dst, bid, base, argc }
+                    if bid == crate::abi::C_BID_BIGINT_STEP && argc == 2 =>
+                {
+                    let fa = unbox_f64(hir, bb, pc, regs[base as usize], deopt);
+                    let fb = unbox_f64(hir, bb, pc, regs[(base + 1) as usize], deopt);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::UNBOXED_F64,
+                        HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb },
+                    );
+                }
+                DecodedOp::BitAnd { dst, a, b }
+                | DecodedOp::BitOr { dst, a, b }
+                | DecodedOp::BitXor { dst, a, b }
+                | DecodedOp::Shl { dst, a, b }
+                | DecodedOp::Shr { dst, a, b }
+                | DecodedOp::UShr { dst, a, b } => {
+                    let ia = unbox_i32(hir, bb, pc, regs[a as usize], deopt);
+                    let ib = unbox_i32(hir, bb, pc, regs[b as usize], deopt);
+                    let op = match di.op {
+                        DecodedOp::BitAnd { .. } => IntBinOp::BitAnd,
+                        DecodedOp::BitOr { .. } => IntBinOp::BitOr,
+                        DecodedOp::BitXor { .. } => IntBinOp::BitXor,
+                        DecodedOp::Shl { .. } => IntBinOp::Shl,
+                        DecodedOp::Shr { .. } => IntBinOp::Shr,
+                        _ => IntBinOp::UShr,
+                    };
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op, a: ia, b: ib });
+                }
+                DecodedOp::BitAndI8N { dst, src, imm } => {
+                    let ia = unbox_i32(hir, bb, pc, regs[src as usize], deopt);
+                    let im = hir.emit(bb, pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::BitAnd, a: ia, b: im });
+                }
+                DecodedOp::BitAndU16N { dst, src, imm } => {
+                    let ia = unbox_i32(hir, bb, pc, regs[src as usize], deopt);
+                    let im = hir.emit(bb, pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::BitAnd, a: ia, b: im });
+                }
+                DecodedOp::ShlI8 { dst, src, imm }
+                | DecodedOp::ShrI8 { dst, src, imm }
+                | DecodedOp::UShrI8 { dst, src, imm } => {
+                    let ia = unbox_i32(hir, bb, pc, regs[src as usize], deopt);
+                    let im = hir.emit(bb, pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                    let op = match di.op {
+                        DecodedOp::ShlI8 { .. } => IntBinOp::Shl,
+                        DecodedOp::ShrI8 { .. } => IntBinOp::Shr,
+                        _ => IntBinOp::UShr,
+                    };
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op, a: ia, b: im });
                 }
                 DecodedOp::AddI8N { dst, src, imm } => {
                     let fa = unbox_f64(hir, bb, pc, regs[src as usize], deopt);
@@ -1118,60 +1395,9 @@ fn splice_cfg_callee(
     }
 
     // 5. Rewrite every use of `site.call_val` -> `ret_param` across the entire function!
-    let old_v = site.call_val;
-    for j in 0..hir.insts.len() {
-        if !hir.insts[j].dead {
-            hir.insts[j].op.rewrite_uses(|u| {
-                if *u == old_v {
-                    *u = ret_param;
-                }
-            });
-        }
-    }
-    for b in &mut hir.blocks {
-        match &mut b.term {
-            Terminator::Return(v) => {
-                if *v == old_v {
-                    *v = ret_param;
-                }
-            }
-            Terminator::Jump { args, .. } => {
-                for a in args {
-                    if *a == old_v {
-                        *a = ret_param;
-                    }
-                }
-            }
-            Terminator::Branch {
-                cond,
-                then_args,
-                else_args,
-                ..
-            } => {
-                if *cond == old_v {
-                    *cond = ret_param;
-                }
-                for a in then_args {
-                    if *a == old_v {
-                        *a = ret_param;
-                    }
-                }
-                for a in else_args {
-                    if *a == old_v {
-                        *a = ret_param;
-                    }
-                }
-            }
-            Terminator::Deopt { .. } => {}
-        }
-    }
-    for d in &mut hir.deopts {
-        for (_, v) in &mut d.reg_map {
-            if *v == old_v {
-                *v = ret_param;
-            }
-        }
-    }
+    let mut rep: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+    rep[site.call_val.0 as usize] = Some(ret_param);
+    crate::rules::apply_replacements(hir, &rep);
     true
 }
 
@@ -1197,18 +1423,14 @@ fn is_callee_recv_param(hir: &HirFunction, v: ValId, recv_val: ValId) -> bool {
             true
         };
         match &b.term {
-            Terminator::Jump { target, args, .. } if !check(*target, args) => {
-                return false;
-            }
+            Terminator::Jump { target, args, .. } if !check(*target, args) => return false,
             Terminator::Branch {
                 then_bb,
                 then_args,
                 else_bb,
                 else_args,
                 ..
-            } if !check(*then_bb, then_args) || !check(*else_bb, else_args) => {
-                return false;
-            }
+            } if !check(*then_bb, then_args) || !check(*else_bb, else_args) => return false,
             _ => {}
         }
     }
@@ -1217,38 +1439,5 @@ fn is_callee_recv_param(hir: &HirFunction, v: ValId, recv_val: ValId) -> bool {
 
 /// Return the destination bytecode register written by an eligible CFG-inlined opcode, if any.
 fn callee_dst_reg(op: &DecodedOp) -> Option<u8> {
-    match *op {
-        DecodedOp::Mov { dst, .. }
-        | DecodedOp::LoadThis(dst)
-        | DecodedOp::LoadUndef(dst)
-        | DecodedOp::LoadNull(dst)
-        | DecodedOp::LoadTrue(dst)
-        | DecodedOp::LoadFalse(dst)
-        | DecodedOp::LoadZero(dst)
-        | DecodedOp::LoadI8 { dst, .. }
-        | DecodedOp::LoadI32 { dst, .. }
-        | DecodedOp::LoadConstF64 { dst, .. }
-        | DecodedOp::GetById { dst, .. }
-        | DecodedOp::GetByVal { dst, .. }
-        | DecodedOp::GetByIdx { dst, .. }
-        | DecodedOp::Add { dst, .. }
-        | DecodedOp::AddN { dst, .. }
-        | DecodedOp::AddI8N { dst, .. }
-        | DecodedOp::Sub { dst, .. }
-        | DecodedOp::SubN { dst, .. }
-        | DecodedOp::Mul { dst, .. }
-        | DecodedOp::MulN { dst, .. }
-        | DecodedOp::Div { dst, .. }
-        | DecodedOp::DivN { dst, .. }
-        | DecodedOp::Mod { dst, .. }
-        | DecodedOp::Neg { dst, .. }
-        | DecodedOp::Lt { dst, .. }
-        | DecodedOp::Le { dst, .. }
-        | DecodedOp::Gt { dst, .. }
-        | DecodedOp::Ge { dst, .. }
-        | DecodedOp::StrictEq { dst, .. }
-        | DecodedOp::StrictNeq { dst, .. }
-        | DecodedOp::Not { dst, .. } => Some(dst),
-        _ => None,
-    }
+    crate::build_cfg::decoded_dst_reg(op)
 }

@@ -245,6 +245,8 @@ impl<'a> X64Emitter<'a> {
                         | HirOp::LoadTypedArrayElem { .. }
                         | HirOp::StoreTypedArrayElem { .. }
                         | HirOp::StoreTaElemSilentOob { .. }
+                        | HirOp::DataViewGetU8 { .. }
+                        | HirOp::DataViewSetU8 { .. }
                         | HirOp::LoadTaDataPtr { .. }
                         | HirOp::GetByVal { .. }
                         | HirOp::PutByVal { .. }
@@ -992,6 +994,12 @@ impl<'a> X64Emitter<'a> {
             HirOp::StoreTaElemSilentOob { ta, idx, val, kind } => {
                 self.emit_store_ta_elem_silent_oob(*ta, *idx, *val, *kind);
             }
+            HirOp::DataViewGetU8 { dv, idx, deopt } => {
+                self.emit_dataview_u8(Some(dst), *dv, *idx, None, *deopt);
+            }
+            HirOp::DataViewSetU8 { dv, idx, val, deopt } => {
+                self.emit_dataview_u8(None, *dv, *idx, Some(*val), *deopt);
+            }
             HirOp::GuardBounds { idx, len, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(SCR0, *idx);
@@ -1129,20 +1137,7 @@ impl<'a> X64Emitter<'a> {
                 self.store_gp(dst, SCR0);
             }
             HirOp::LoadObjSlot { obj, slot } => {
-                self.load_gp(SCR0, *obj);
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov32_rr(SCR0, SCR0);
-                    a.mov_rm32_sib(
-                        SCR0,
-                        R_CAGE,
-                        SCR0,
-                        1,
-                        (OBJ_OFF_SLOTS + (*slot as usize) * 4) as i32,
-                    );
-                }
-                self.emit_unpack_sv_scr0();
-                self.store_gp(dst, SCR0);
+                self.emit_load_obj_slot(dst, *obj, *slot);
             }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);

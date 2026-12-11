@@ -179,6 +179,11 @@ pub const CELL_CLOSURE: u8 = CellKind::Closure as u8;
 pub const CELL_UPVAL_CELL: u8 = CellKind::UpvalCell as u8;
 pub const CELL_NATIVE_FN: u8 = CellKind::NativeFn as u8;
 pub const CELL_TYPED_ARRAY: u8 = CellKind::TypedArray as u8;
+pub const CELL_ARRAY_BUFFER: u8 = CellKind::ArrayBuffer as u8;
+pub const VM_OFF_DATAVIEW_SHAPE_ID: usize = core::mem::offset_of!(VmState, dataview_shape_id);
+pub const AB_OFF_EPT: usize = core::mem::offset_of!(ibex_heap::ArrayBufferCell, ept_handle);
+pub const BID_DATAVIEW_GET_UINT8: u32 = 425;
+pub const BID_DATAVIEW_SET_UINT8: u32 = 435;
 
 pub const VAL_FIRST_TAG_BITS: u64 = FIRST_TAG_BITS;
 pub const VAL_CANONICAL_NAN: u64 = CANONICAL_NAN_BITS;

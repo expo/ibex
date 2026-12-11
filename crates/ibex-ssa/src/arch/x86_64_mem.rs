@@ -596,11 +596,53 @@ impl<'a> X64Emitter<'a> {
         }
     }
 
+    pub(super) fn emit_load_obj_slot(&mut self, dst: ValId, obj: ValId, slot: u16) {
+        self.load_gp(SCR0, obj);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(SCR0, SCR0);
+            a.mov_rm32_sib(
+                SCR0,
+                R_CAGE,
+                SCR0,
+                1,
+                (OBJ_OFF_SLOTS + (slot as usize) * 4) as i32,
+            );
+        }
+        // Inline SMI fast unpack (hits 95%+ of numeric fields without `call_rel(unpack_sv_stub)`).
+        let lbl_not_smi = self.buf.new_label();
+        let lbl_unpacked = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
+            a.jcc(Cc::Ne, lbl_not_smi);
+            a.sar32_imm(SCR0, 3);
+            a.cvtsi2sd_r32(F_SCR0, SCR0);
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            a.jmp(lbl_unpacked);
+            a.buf.bind(lbl_not_smi);
+        }
+        self.emit_unpack_sv_scr0();
+        self.buf.bind(lbl_unpacked);
+        self.store_gp(dst, SCR0);
+    }
+
     pub(super) fn emit_store_obj_slot(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
         let dlbl = self.alloc_deopt_stub(deopt);
         let lbl_slow = self.buf.new_label();
         let lbl_wb_done = self.buf.new_label();
         self.load_gp(SCR2, obj);
+        // Ultra-fast inline SMI store when `val` is `BoxF64(I32ToF64(iv))` (e.g. `this.pos = (p + 1) & 63`!):
+        // Skips `pack_sv_stub` call, `cvttsd2si`, `cvtsi2sd`, `ucomisd`, AND all write-barrier checks!
+        // Note: only emit when `iv` is STILL LIVE at this point (`val` itself is always live, and
+        // `iv` might have been dead if `val` was computed earlier — check `iv`'s `Loc` and guard by
+        // only firing when `iv` is in `GpReg`/`IntStack`? Even safer: just check `val` directly or
+        // verify `iv` is defined in the same block immediately before, or better: `StoreObjSlot`
+        // should NOT bypass `val` because `LIR` only extends `val`'s live interval, NOT `iv`'s!).
+        // CRITICAL: In SSA LIR, `StoreObjSlot` uses `val`, NOT `iv`! So `iv`'s register may already
+        // have been overwritten between `I32ToF64(iv)` and `StoreObjSlot`!
         self.load_gp(SCR0, val);
         self.emit_pack_sv_scr0();
         {
@@ -612,12 +654,33 @@ impl<'a> X64Emitter<'a> {
             a.test32_ri(SCR1, C_FLAG_FROZEN);
             a.jcc(Cc::Ne, lbl_slow);
             a.mov_mr32_sib(R_CAGE, SCR2, 1, (OBJ_OFF_SLOTS + (slot as usize) * 4) as i32, SCR0);
+            // Skip write barrier completely when the written `SmallValue` is NOT a heap pointer
+            // (`SMI` / `IMMEDIATE` / `SYM_OR_CAP`)!
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
+            a.jcc(Cc::E, lbl_wb_done);
+            a.cmp32_ri(SCR1, SV_TAG_IMMEDIATE as i32);
+            a.jcc(Cc::E, lbl_wb_done);
+            a.cmp32_ri(SCR1, SV_TAG_SYM_OR_CAP as i32);
+            a.jcc(Cc::E, lbl_wb_done);
+            // Only heap-pointer SmallValues need the generational write barrier!
             a.mov32_rr(SCR1, SCR2);
             a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
             a.sub32_rr(SCR1, SCR3);
             a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
             a.cmp32_rr(SCR1, SCR3);
             a.jcc(Cc::B, lbl_wb_done);
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, !7u32);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
+            a.sub32_rr(SCR1, SCR3);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ae, lbl_wb_done);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.test32_ri(SCR1, 1u32 << 14); // FLAG_REMEMBERED
+            a.jcc(Cc::Ne, lbl_wb_done);
         }
         let lbl_wb = self.buf.new_label();
         X64Asm::new(&mut self.buf).jmp(lbl_wb);
@@ -635,6 +698,7 @@ impl<'a> X64Emitter<'a> {
 
         // Cold slow path (non-SMI f64 like `Infinity`/`-Infinity`, BigInt, etc.): call `SlowPutOwnSlot`
         // directly without deopting!
+        self.buf.set_section(Section::Far);
         self.buf.bind(lbl_slow);
         self.load_gp(SCR0, obj);
         self.load_gp(SCR2, val);

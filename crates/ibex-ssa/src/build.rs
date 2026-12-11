@@ -298,18 +298,29 @@ pub fn build_hir(
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let va = regs[a as usize];
                     let vb = regs[b as usize];
+                    let is_observed_num_slot = |v: ValId| -> bool {
+                        if let HirOp::LoadObjSlot { obj, slot } = hir.inst(v).op {
+                            let sid = hir.val_ty(obj).shape_id;
+                            sid != 0 && snap.num_obj_slots.contains(&(sid, slot))
+                        } else {
+                            false
+                        }
+                    };
                     if hir.val_ty(va).is_known_number() && hir.val_ty(vb).is_known_number() {
                         let fa = unbox_f64(&mut hir, bb, pc, va, deopt);
                         let fb = unbox_f64(&mut hir, bb, pc, vb, deopt);
                         let sum = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb });
                         regs[dst as usize] = sum;
-                    } else if hir.val_ty(va).is_known_number() || hir.val_ty(vb).is_known_number() {
-                        // One operand is ALREADY a known number (e.g. `sum += buf[i]` where `buf[i]` is
-                        // unboxed `LoadTypedArrayElem` -> `F64`, while `sum` is a loop-header BlockParam)!
-                        // Speculate numeric addition via `GuardNum` + `F64Bin(Add)`:
-                        //  - Unboxes `sum` directly to `F64` across the loop phi (`rules.rs::unbox_f64_block_params`)!
-                        //  - On string concat (`"str" + num`), `GuardNum` cleanly deopts to `dispatch.c`!
-                        // Only speculate when NOT concatenating with a known `LoadStr`!
+                    } else if hir.val_ty(va).is_known_number()
+                        || hir.val_ty(vb).is_known_number()
+                        || is_observed_num_slot(va)
+                        || is_observed_num_slot(vb)
+                    {
+                        // One operand is ALREADY a known number OR an object inline slot observed
+                        // holding a number at compile time (`snap.num_obj_slots`, e.g. `c.a + c.b`
+                        // or `this.pos + 1`!). Speculate numeric addition via `GuardNum` + `F64Bin(Add)`:
+                        //  - Unboxes `sum` directly to `F64` across the loop phi (`rules.rs`)!
+                        //  - Never triggers false deopts on string concat (`"str" + num` or string fields)!
                         let other_is_str = hir.val_ty(va).is_known_string() || hir.val_ty(vb).is_known_string();
                         if !other_is_str {
                             let fa = unbox_f64(&mut hir, bb, pc, va, deopt);

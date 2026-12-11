@@ -357,6 +357,12 @@ pub enum HirOp {
     StoreTypedArrayElem { ta: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx] = val` store after `LoadTaDataPtr` + `GuardBounds`.
     StoreTaElemFast { data_ptr: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
+    /// Direct unboxed `DataView.prototype.getUint8(idx)` (`dv` is `DataView`, `idx` is unboxed `i32`).
+    /// Guards `dv.shape_id == vm->dataview_shape_id`, resolves `ab` EPT buffer & bounds, returns unboxed `i32` (`0..=255`).
+    /// Zero GC, zero C FFI, zero boxing!
+    DataViewGetU8 { dv: ValId, idx: ValId, deopt: u32 },
+    /// Direct unboxed `DataView.prototype.setUint8(idx, val)` (`dv` is `DataView`, `idx` is `i32`, `val` is `i32`).
+    DataViewSetU8 { dv: ValId, idx: ValId, val: ValId, deopt: u32 },
     /// Non-deopting, GC-free TypedArray store (`ta` pre-guarded by `GuardTypedArray`, `idx` is
     /// unboxed `i32`, `val` is unboxed `f64`). If `idx` is out of bounds (`(idx as u32) >= len`),
     /// silently does nothing (exact ES TypedArray Put semantics) and NEVER deopts or triggers GC!
@@ -677,9 +683,11 @@ impl HirOp {
             Self::LoadTaElemFast { .. } => Effect::READ_ARR,
             Self::LoadPackedDoubleElem { .. }
             | Self::LoadTypedArrayElem { .. }
+            | Self::DataViewGetU8 { .. }
             | Self::SumU8RangeFast { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
             Self::StorePackedDoubleElem { .. }
             | Self::StoreTypedArrayElem { .. }
+            | Self::DataViewSetU8 { .. }
             | Self::StoreTaElemFast { .. } => Effect::WRITE_ARR.union(Effect::MAY_DEOPT),
             Self::StoreTaElemSilentOob { .. } => Effect::WRITE_ARR,
             Self::LoadCell(_) => Effect::READ_UPVAL,
@@ -796,6 +804,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
+            | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -810,6 +819,7 @@ impl HirOp {
 
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
+            | Self::DataViewSetU8 { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
@@ -925,6 +935,7 @@ impl HirOp {
             | Self::StoreObjSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
+            | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -939,6 +950,7 @@ impl HirOp {
 
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
+            | Self::DataViewSetU8 { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {

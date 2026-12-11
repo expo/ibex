@@ -22,6 +22,7 @@ pub mod lir;
 pub mod prove;
 pub(crate) mod prove_loops;
 pub mod rules;
+pub(crate) mod rules_phi;
 pub mod sink;
 pub mod snapshot;
 

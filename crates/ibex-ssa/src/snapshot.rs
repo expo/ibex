@@ -66,6 +66,10 @@ pub struct FeedbackSnapshot {
     /// Entry parameters observed to be 1-byte ASCII strings (`query` in MiniSearch `recurse`!).
     /// Enables pure `GuardInlineAsciiStr + InlineStrCharCode` specialization of `str[j]` (zero GC!).
     pub param_ascii_strs: HashSet<u8>,
+    /// Observed `(shape_id, slot)` pairs whose current runtime value in `this` or entry params
+    /// is an IEEE-754 number (`STAG_SMI | STAG_BOXED_DOUBLE`), enabling speculative numeric
+    /// `GuardNum + F64Bin(Add)` on `c.a + c.b` without falsely speculating on string fields!
+    pub num_obj_slots: HashSet<(u32, u16)>,
     /// Observed same-module `IcHint::MonoOwnInline` property slots inside the callees referenced by
     /// `upval_closures`, `param_closures`, or `ProtoJsMethod` hints (enables speculative inlining of
     /// property-reading helpers like `compareMinX`, `compareMinY`, `intersects`, `contains`, `_link`!).
@@ -91,6 +95,7 @@ impl FeedbackSnapshot {
             upval_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
             param_ascii_strs: HashSet::new(),
+            num_obj_slots: HashSet::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: false,
         };
@@ -123,6 +128,7 @@ impl FeedbackSnapshot {
             upval_ta_kinds: HashMap::new(),
             param_closures: HashMap::new(),
             param_ascii_strs: HashSet::new(),
+            num_obj_slots: HashSet::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: true,
         };
@@ -183,6 +189,19 @@ impl FeedbackSnapshot {
                                 let cmod = unsafe { *(cage.add(off + 20) as *const u32) };
                                 if h.kind() == Some(ibex_heap::CellKind::Closure) && cmod == mod_id {
                                     snap.param_closures.insert(r as u8, h.extra);
+                                } else if h.kind() == Some(ibex_heap::CellKind::Object) {
+                                    let icap = (h.aux() as usize).min(32);
+                                    let sid = h.extra;
+                                    if sid != 0 && off + 16 + icap * 4 <= cl_len {
+                                        for sl in 0..icap {
+                                            let sv = unsafe {
+                                                *(cage.add(off + 16 + sl * 4) as *const ibex_value::SmallValue)
+                                            };
+                                            if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE) {
+                                                snap.num_obj_slots.insert((sid, sl as u16));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         } else if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_STRING {
@@ -219,6 +238,10 @@ impl FeedbackSnapshot {
                                         && let Some(k) = classify_ta_off(p.raw() as usize)
                                     {
                                         snap.this_slot_ta_kinds.insert(sl as u16, k);
+                                    } else if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE)
+                                        && th.extra != 0
+                                    {
+                                        snap.num_obj_slots.insert((th.extra, sl as u16));
                                     }
                                 }
                             }

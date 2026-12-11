@@ -830,6 +830,8 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::InlineStrCharCode { .. }
                 | HirOp::LoadTypedArrayElem { .. }
                 | HirOp::StoreTypedArrayElem { .. }
+                | HirOp::DataViewGetU8 { .. }
+                | HirOp::DataViewSetU8 { .. }
                 | HirOp::StoreTaElemSilentOob { .. }
                 | HirOp::ArrayPushRet { .. } => {
                     native_ops += 1;
