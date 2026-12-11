@@ -331,14 +331,23 @@ static int ibex_try_object_assign_fast(
             memcpy(&sov_len, cage + sov + 8, 4);
             sov_s = (const uint32_t *)(cage + sov + 16);
         }
-        const ObjectAssignEntry *ae = &vm->assign_cache[((cur_dsh * 2654435761u) ^ (ssh * 40503u)) & 63u];
+        uint32_t base = (((cur_dsh * 2654435761u) ^ (ssh * 40503u)) & 63u) * 2u;
+        const ObjectAssignEntry *ae = &vm->assign_cache[base];
         if (__builtin_expect(ae->dst_shape != cur_dsh || ae->src_shape != ssh
-                             || (ae->epoch_count >> 8) != ep24, 0)) return 0;
-        uint32_t cnt = ae->epoch_count & 0xffu;
-        if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap + sov_len, 0)) return 0;
-        for (uint32_t i = 0u; i < cnt; i++) {
-            uint32_t ds = ae->dst_slots[i];
-            if (ds > max_dst_slot) max_dst_slot = ds;
+                             || (ae->epoch_count >> 8) != ep24, 0)) {
+            ae = &vm->assign_cache[base + 1u];
+            if (__builtin_expect(ae->dst_shape != cur_dsh || ae->src_shape != ssh
+                                 || (ae->epoch_count >> 8) != ep24, 0)) return 0;
+        }
+        uint32_t cnt = ae->epoch_count & 0x7fu;
+        if (__builtin_expect(cnt == 0u || cnt > 32u || cnt > sicap + sov_len, 0)) return 0;
+        if ((ae->epoch_count & 0x80u) != 0u) {
+            if (cnt - 1u > max_dst_slot) max_dst_slot = cnt - 1u;
+        } else {
+            for (uint32_t i = 0u; i < cnt; i++) {
+                uint32_t ds_i = ae->dst_slots[i];
+                if (ds_i > max_dst_slot) max_dst_slot = ds_i;
+            }
         }
         aes[n_apply] = ae;
         srcs[n_apply] = src;
@@ -359,10 +368,9 @@ static int ibex_try_object_assign_fast(
             }
             if (need_ov_len > ov_cap) {
                 if (vm->gc_stress != 0u || ov_len > ov_cap) return 0;
-                uint32_t ncap = ov_cap * 2u;
+                uint32_t ncap = ov_cap ? ov_cap * 2u : 4u;
+                while (ncap < need_ov_len && ncap < 128u) ncap *= 2u;
                 if (ncap < need_ov_len) ncap = need_ov_len;
-                if (ncap < 4u) ncap = 4u;
-                if (ncap > 128u) ncap = need_ov_len;
                 uint32_t sz = (16u + ncap * 4u + 7u) & ~7u;
                 if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
                 uint32_t noff = vm->nursery_ptr; vm->nursery_ptr = noff + sz;
@@ -391,15 +399,41 @@ static int ibex_try_object_assign_fast(
             const uint32_t *sov_s = sovs[k];
             uint32_t sicap = sicaps[k];
             uint32_t cnt = cnts[k];
-            for (uint32_t i = 0u; i < cnt; i++) {
-                uint32_t sv = (i < sicap) ? ss[i] : sov_s[i - sicap];
-                uint32_t sl = ae->dst_slots[i];
-                if (sl < dicap) {
-                    ds[sl] = sv;
-                    if (need_wb) check_write_barrier(vm, cage, dst_off, sv);
-                } else {
-                    ov_s[sl - dicap] = sv;
-                    if (need_ov_wb) check_write_barrier(vm, cage, dov, sv);
+            if ((ae->epoch_count & 0x80u) != 0u) {
+                uint32_t n_in = cnt;
+                if (sicap < n_in) n_in = sicap;
+                if (dicap < n_in) n_in = dicap;
+                if (n_in > 0u) memcpy(ds, ss, (size_t)n_in * 4u);
+                if (cnt > n_in) {
+                    if (sicap == dicap) {
+                        memcpy(ov_s, sov_s, (size_t)(cnt - dicap) * 4u);
+                    } else {
+                        for (uint32_t i = n_in; i < cnt; i++) {
+                            uint32_t sv = (i < sicap) ? ss[i] : sov_s[i - sicap];
+                            if (i < dicap) ds[i] = sv;
+                            else ov_s[i - dicap] = sv;
+                        }
+                    }
+                }
+                if (__builtin_expect(need_wb, 0)) {
+                    uint32_t in_cnt = cnt < dicap ? cnt : dicap;
+                    for (uint32_t i = 0u; i < in_cnt; i++) check_write_barrier(vm, cage, dst_off, ds[i]);
+                }
+                if (__builtin_expect(need_ov_wb, 0) && cnt > dicap) {
+                    uint32_t ov_cnt = cnt - dicap;
+                    for (uint32_t i = 0u; i < ov_cnt; i++) check_write_barrier(vm, cage, dov, ov_s[i]);
+                }
+            } else {
+                for (uint32_t i = 0u; i < cnt; i++) {
+                    uint32_t sv = (i < sicap) ? ss[i] : sov_s[i - sicap];
+                    uint32_t sl = ae->dst_slots[i];
+                    if (sl < dicap) {
+                        ds[sl] = sv;
+                        if (__builtin_expect(need_wb, 0)) check_write_barrier(vm, cage, dst_off, sv);
+                    } else {
+                        ov_s[sl - dicap] = sv;
+                        if (__builtin_expect(need_ov_wb, 0)) check_write_barrier(vm, cage, dov, sv);
+                    }
                 }
             }
         }

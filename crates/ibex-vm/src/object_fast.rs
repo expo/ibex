@@ -383,7 +383,7 @@ pub(crate) fn try_fast_parse_descriptor(
 }
 
 #[inline(always)]
-unsafe fn read_own_slot_sv(cage: *const u8, obj_ptr: HeapPtr32, icap: u32, slot: u32) -> SmallValue {
+pub(crate) unsafe fn read_own_slot_sv(cage: *const u8, obj_ptr: HeapPtr32, icap: u32, slot: u32) -> SmallValue {
     unsafe {
         let raw = cage.add(obj_ptr.raw() as usize);
         if slot < icap {
@@ -609,7 +609,7 @@ pub(crate) fn fast_object_keys_values_entries(
 mod object_fast_ops;
 pub(crate) use object_fast_ops::{
     FastOwnProp, check_proxy_get_fast, check_proxy_set_fast, fast_object_assign_object,
-    fast_own_prop_desc, try_fast_tag_arguments_obj,
+    fast_own_prop_desc, try_clone_empty_target_for_copy, try_fast_tag_arguments_obj,
 };
 pub use object_fast_ops::{
     builtin_object_keys_values_entries, js_abstract_eq, js_strict_eq, value_to_array_index,

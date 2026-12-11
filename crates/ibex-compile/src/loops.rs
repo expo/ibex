@@ -80,7 +80,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 matches!(&d.id, BindingPattern::BindingIdentifier(id) if id.symbol_id.get() == Some(symbol))
                     && d.init
                         .as_ref()
-                        .and_then(|e| opt::numeric_constant(e, self.boundary.is_some()))
+                        .and_then(|e| self.numeric_constant(e))
                         .is_some_and(Self::is_safe_int)
             }),
             Some(init) => {
@@ -89,7 +89,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
                     && self.analysis.symbol(id) == Some(symbol)
                 {
-                    opt::numeric_constant(&a.right, self.boundary.is_some())
+                    self.numeric_constant(&a.right)
                         .is_some_and(Self::is_safe_int)
                 } else {
                     false
@@ -135,14 +135,14 @@ impl<'a> Lower<'_, '_, 'a> {
             if !self.has_safe_int_init(statement, symbol) {
                 return None;
             }
-            let n = opt::numeric_constant(&test.right, self.boundary.is_some())?;
+            let n = self.numeric_constant(&test.right)?;
             if !Self::is_safe_int(n) {
                 return None;
             }
             return Some((*self.locals.get(&symbol)?, &test.right, true, Some(n + 1.0)));
         }
         let known_number = opt::is_number(&test.right, self.analysis, &self.numbers);
-        if opt::numeric_constant(&test.right, self.boundary.is_some()).is_none() {
+        if self.numeric_constant(&test.right).is_none() {
             match &test.right {
                 Expression::Identifier(limit) => {
                     let limit = self.analysis.symbol(limit)?;
@@ -303,7 +303,9 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::NumericLiteral(_) => true,
             Expression::ParenthesizedExpression(p) => self.is_unrollable_pure_expr(&p.expression),
             Expression::Identifier(id) => self.analysis.symbol(id).is_some_and(|s| {
-                (self.locals.contains_key(&s) || self.bindings.contains_key(&s))
+                (self.locals.contains_key(&s)
+                    || self.bindings.contains_key(&s)
+                    || self.analysis.const_literals.contains_key(&s))
                     && !self.analysis.is_cell(s)
             }),
             Expression::UnaryExpression(u) => {
@@ -333,7 +335,8 @@ impl<'a> Lower<'_, '_, 'a> {
     fn can_unroll_4x(&self, statement: &ForStatement<'a>, limit_expr: &Expression<'a>) -> bool {
         let bounded = match limit_expr {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => true,
-            _ => opt::numeric_constant(limit_expr, self.boundary.is_some())
+            _ => self
+                .numeric_constant(limit_expr)
                 .is_some_and(|n| n.fract() == 0.0 && (0.0..=1_000_000_000.0).contains(&n)),
         };
         if !bounded {

@@ -32,8 +32,8 @@ pub use manifest::{
 pub use opcode::Opcode;
 pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
 pub use verify::{
-    VerifyCache, VerifyError, is_allowed_call_builtin, verify_function, verify_function_cached,
-    verify_module_header,
+    UpvalDemands, VerifyCache, VerifyError, is_allowed_call_builtin, verify_function,
+    verify_function_cached, verify_function_demands_cached, verify_module_header,
 };
 
 #[cfg(test)]

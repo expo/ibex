@@ -234,7 +234,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn expr_into_inner(&mut self, expression: &Expression<'a>, dst: u8) -> Result<()> {
         let mark = self.mark();
-        if let Some(number) = opt::numeric_constant(expression, self.boundary.is_some()) {
+        if let Some(number) = self.numeric_constant(expression) {
             self.number(dst, number)?;
             return Ok(());
         }
@@ -490,7 +490,7 @@ impl<'a> Lower<'_, '_, 'a> {
         // Commutative `imm8 & expr`: pure numeric left operand has no side effects,
         // and BitAndI8N applies ToNumber (matching ToNumeric + TypeError on BigInt/Symbol).
         if op == "&"
-            && let Some(n) = opt::numeric_constant(left, self.boundary.is_some())
+            && let Some(n) = self.numeric_constant(left)
             && n.fract() == 0.0
             && (-128.0..=65535.0).contains(&n)
         {
@@ -514,7 +514,7 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.expr(left)?
         };
-        if let Some(n) = opt::numeric_constant(right, self.boundary.is_some())
+        if let Some(n) = self.numeric_constant(right)
             && n.fract() == 0.0
         {
             if op == "&" && (-128.0..=127.0).contains(&n) {
@@ -1426,7 +1426,8 @@ impl<'a> Lower<'_, '_, 'a> {
                             && !self.analysis.module_imports.contains_key(&symbol)
                             && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                             && (self.locals.contains_key(&symbol)
-                                || self.bindings.contains_key(&symbol))
+                                || self.bindings.contains_key(&symbol)
+                                || self.analysis.const_literals.contains_key(&symbol))
                     })
             }
             _ => false,

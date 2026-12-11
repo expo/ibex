@@ -355,6 +355,8 @@ pub(crate) struct Analysis<'a> {
     pub all_refs: FxHashMap<SymbolId, Vec<Span>>,
     pub tdz: FxHashSet<SymbolId>,
     pub tdz_init_done: FxHashMap<SymbolId, u32>,
+    pub(crate) const_literals: FxHashMap<SymbolId, crate::const_prop::ConstPrim<'a>>,
+    pub(crate) exported_local_syms: FxHashSet<SymbolId>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
     pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
@@ -584,6 +586,8 @@ impl<'a> Analysis<'a> {
             all_refs: FxHashMap::default(),
             tdz: FxHashSet::default(),
             tdz_init_done: FxHashMap::default(),
+            const_literals: FxHashMap::default(),
+            exported_local_syms: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
             immutable_upvalues: FxHashSet::default(),
@@ -846,6 +850,7 @@ impl<'a> Analysis<'a> {
         }
         result.compute_tdz(&nodes, root);
         result.finalize_class_field_captures(&nodes)?;
+        result.propagate_const_literals(&nodes);
         if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
@@ -1199,6 +1204,9 @@ impl<'a> Analysis<'a> {
     }
 
     pub fn is_cell(&self, symbol: SymbolId) -> bool {
+        if self.is_elided_const(symbol) {
+            return false;
+        }
         if self
             .module_exports
             .iter()

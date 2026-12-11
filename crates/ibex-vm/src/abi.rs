@@ -224,7 +224,15 @@ pub struct ForInCacheEntry {
     pub keys: [u32; 16],
 }
 
-/// 24-byte direct-mapped C cache entry for `Object.assign(dst, src)` (`LLP 0007.016` §2.3).
+/// Maximum number of source properties cached in an `ObjectAssignEntry`.
+pub const ASSIGN_CACHE_MAX_PROPS: usize = 32;
+/// Number of 2-way set-associative entries in `VmCaches::assign_cache` (64 sets x 2 ways).
+pub const ASSIGN_CACHE_LEN: usize = 128;
+/// Bit 7 of `ObjectAssignEntry::epoch_count`: identity slot mapping (`dst_slots[i] == i`).
+pub const ASSIGN_FLAG_IDENTITY: u32 = 1 << 7;
+
+/// 48-byte 2-way set-associative C cache entry for `Object.assign(dst, src)` and `CopyDataProperties`
+/// (`LLP 0007.016` §2.3, widened to 32 properties with identity block-copy flag).
 ///
 /// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — ObjectAssignEntry layout
 #[repr(C)]
@@ -233,9 +241,9 @@ pub struct ObjectAssignEntry {
     pub dst_shape: u32,
     pub src_shape: u32,
     pub out_shape: u32,
-    /// `(proto_epoch << 8) | (count & 0xff)`.
+    /// `((proto_epoch & 0x00ff_ffff) << 8) | (identity_flag_bit7) | (count & 0x7f)`.
     pub epoch_count: u32,
-    pub dst_slots: [u8; 8],
+    pub dst_slots: [u8; ASSIGN_CACHE_MAX_PROPS],
 }
 
 /// 16-entry shape-keyed zero-FFI `instanceof` cache (`LLP 0023`).
@@ -257,7 +265,7 @@ pub struct InstanceOfEntry {
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 5;
+pub const IBEX_AOT_ABI_VERSION: u32 = 7;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -279,7 +287,8 @@ pub struct FuncExecMeta {
     pub num_upvalues: u16,
     pub num_ics: u16,
     pub flags: u16,
-    pub pad0: u16,
+    /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
+    pub ctor_inline_cap: u16,
     pub pad1: u32,
 }
 
@@ -295,7 +304,7 @@ impl Default for FuncExecMeta {
             num_upvalues: 0,
             num_ics: 0,
             flags: 0,
-            pad0: 0,
+            ctor_inline_cap: 0,
             pad1: 0,
         }
     }
@@ -438,7 +447,9 @@ impl Default for CallFrame {
     }
 }
 
-/// Flat C-side `ObjectRest(407)` shape-transition cache entry (32 bytes, cleared on GC / proto_epoch).
+pub const REST_CACHE_MAX_COPY: usize = 16;
+
+/// Flat C-side `ObjectRest(407)` shape-transition cache entry (40 bytes, cleared on GC / proto_epoch).
 ///
 /// @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — ObjectRestEntry ABI
 #[repr(C)]
@@ -450,7 +461,7 @@ pub struct ObjectRestEntry {
     pub out_icap: u16,
     pub excl_cnt: u8,
     pub copy_cnt: u8,
-    pub src_slots: [u8; 8],
+    pub src_slots: [u8; REST_CACHE_MAX_COPY],
 }
 
 /// Flat C-side `SetGeneratorProto(503)` cache entry (24 bytes, cleared on GC / proto_epoch).
@@ -765,7 +776,7 @@ pub struct VmCaches {
     pub mega_put: [MegaGetEntry; 1024],
     pub regexp_ctor_cache: [RegExpCtorEntry; 256],
     pub for_in_cache: [ForInCacheEntry; 64],
-    pub assign_cache: [ObjectAssignEntry; 64],
+    pub assign_cache: [ObjectAssignEntry; ASSIGN_CACHE_LEN],
     pub rest_cache: [ObjectRestEntry; 64],
     pub gen_proto_cache: [GenProtoEntry; 64],
     pub priv_brand_cache: [PrivBrandEntry; 64],
@@ -803,8 +814,8 @@ const _: () = {
     #[cfg(target_pointer_width = "64")]
     assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
-    assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
-    assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
+    assert!(core::mem::size_of::<ObjectAssignEntry>() == 48);
+    assert!(core::mem::size_of::<ObjectRestEntry>() == 40);
     assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<InstanceOfEntry>() == 16);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);

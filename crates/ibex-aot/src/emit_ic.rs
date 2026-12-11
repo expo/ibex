@@ -7,8 +7,9 @@
 //!   (statically cleared at every label, call, construct, shape-mutating/element/cell store or
 //!   delete, jump/return/throw, and whenever the object register is written).
 //! - A `GetById` populates its slot from the header it just read, and clears it again if it takes
-//!   the slow path (which may run a getter). A `PutById` populates it only after an inline store
-//!   that keeps the shape.
+//!   the slow path (which may run a getter). A `PutById` populates it only after an inline store;
+//!   when that store adds a property it first clears every other live slot, which may alias the
+//!   object, and keeps the header with the new shape.
 //! - Every other cold path (`EmitCtx::check_slow`, `compact_put_by_id`) reachable while a slot is
 //!   live resets `_cse_hdr_{slot} = 0u`, so any getter, setter, shape transition,
 //!   `valueOf`/`toString`, Proxy trap, or moving GC immediately invalidates the cache before
@@ -28,8 +29,8 @@ const MAX_CSE_SLOTS: usize = 16;
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CseRole {
     /// First `GetById` or `PutById` on `obj` in a straight-line trace that is reused by at least
-    /// one later `GetById` or `PutById` on the same `obj`. Resets `_cse_hdr_{slot} = 0u` before
-    /// probing and populates `_cse_o_{slot}` and `_cse_hdr_{slot}` on fast shape-preserving hit.
+    /// one later `GetById` or `PutById` on the same `obj`. Resets `_cse_hdr_{slot} = 0u` first and
+    /// populates `_cse_o_{slot}` and `_cse_hdr_{slot}` as described in the module documentation.
     Producer(u8),
     /// Subsequent `GetById` or `PutById` on the same `obj` in the same straight-line trace. Skips
     /// `PTAG_OBJECT` / `CELL_OBJECT` / header loads when `_cse_hdr_{slot} != 0u`.
@@ -54,11 +55,26 @@ impl GetByIdCsePlan {
     }
 }
 
+/// Emit inline `_cse_hdr_{s} = 0u;` invalidations for every active CSE slot bit in `mask`.
+fn emit_cse_inv(out: &mut String, mask: u16, prefix: &str) {
+    let mut m = mask;
+    while m != 0 {
+        let s = m.trailing_zeros();
+        m &= m - 1;
+        let _ = write!(out, "{prefix}_cse_hdr_{s} = 0u;");
+    }
+}
+
 /// Emit thin aliases to shared module-independent IC/call/construct runtime helpers in
 /// `libibex_aot_rt.a` (`dispatch_aot_helpers.c`), keeping only the per-module leaf fast-path
 /// check inline in `{prefix}_compact_call` when `has_dispatch_leaves` is true (`LLP 0024.003` §2.1).
 /// @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT compact helpers
-pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_leaves: bool) {
+pub(crate) fn emit_cold_ic_helpers(
+    out: &mut String,
+    prefix: &str,
+    has_dispatch_leaves: bool,
+    has_dispatch_ctors: bool,
+) {
     let _ = writeln!(
         out,
         "static inline int {prefix}_try_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, uint64_t *out_val) {{ return ibex_aot_try_mega_get_key(vm, cage, o, sh, ic, (vm->cur_module_id << 16) | (uint32_t)atom_id, out_val); }}"
@@ -67,7 +83,6 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "#define {prefix}_compact_put_by_id ibex_aot_compact_put_by_id");
     let _ = writeln!(out, "#define {prefix}_compact_get_by_val ibex_aot_compact_get_by_val");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_val ibex_aot_compact_put_by_val");
-    let _ = writeln!(out, "#define {prefix}_compact_construct ibex_aot_compact_construct");
     let _ = writeln!(out, "#define {prefix}_compact_get_id_slow ibex_aot_compact_get_id_slow");
     let _ = writeln!(
         out,
@@ -117,16 +132,59 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
         let _ = writeln!(out, "#define {prefix}_compact_call ibex_aot_compact_call_noleaf");
         let _ = writeln!(out, "#define {prefix}_compact_call_reg ibex_aot_compact_call_reg_noleaf\n");
     }
+    if has_dispatch_ctors {
+        // @ref LLP 0004#settled-decisions-post-blind-panel — zero-frame fast_ctor nursery helper & wrapper
+        let _ = writeln!(
+            out,
+            "static inline int {prefix}_try_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint64_t cv, uint32_t *out_cfid, uint64_t *out_inst) {{"
+        );
+        let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;");
+        let _ = writeln!(out, "    const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
+        let _ = writeln!(out, "    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;");
+        let _ = writeln!(out, "    uint32_t ish, cpr, cmod; memcpy(&ish, cl + 12u, 4); memcpy(&cpr, cl + 16u, 4); memcpy(&cmod, cl + 20u, 4);");
+        let _ = writeln!(out, "    uint32_t cfid = (uint32_t)(cw0 >> 32);");
+        let _ = writeln!(out, "    if (__builtin_expect(ish == 0u || cpr == 0u || cmod != vm->cur_module_id || cfid >= vm->num_funcs || !{prefix}_IS_CTOR_LEAF(cfid), 0)) return 0;");
+        let _ = writeln!(out, "    const FuncExecMeta *cfm = &vm->funcs[cfid];");
+        let _ = writeln!(out, "    if (__builtin_expect(cfm->code == NULL || (cfm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) != 0u, 0)) return 0;");
+        let _ = writeln!(out, "    if (__builtin_expect(!inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, out_inst), 0)) return 0;");
+        let _ = writeln!(out, "    *out_cfid = cfid; return 1;");
+        let _ = writeln!(out, "}}\n");
+        let _ = writeln!(
+            out,
+            "static __attribute__((noinline, unused)) int32_t {prefix}_compact_construct_fast(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args, uint64_t site, uint64_t *out_ret) {{"
+        );
+        let _ = writeln!(out, "    uint8_t *cage = vm->cage_base; uint32_t argc = AOT_SITE_X(site);");
+        let _ = writeln!(out, "    if (__builtin_expect(argc <= 4u && vm->fuel_budget_left > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 1)) {{");
+        let _ = writeln!(out, "        uint32_t np0 = vm->nursery_ptr, cfid = 0u; uint64_t inst_v = 0u;");
+        let _ = writeln!(out, "        if (__builtin_expect({prefix}_try_alloc_ctor_inst(vm, cage, cv, &cfid, &inst_v), 1)) {{");
+        let _ = writeln!(out, "            uint64_t a0 = argc >= 1u ? args[0] : ETAG_UNDEFINED, a1 = argc >= 2u ? args[1] : ETAG_UNDEFINED, a2 = argc >= 3u ? args[2] : ETAG_UNDEFINED, a3 = argc >= 4u ? args[3] : ETAG_UNDEFINED;");
+        let _ = writeln!(out, "            if (__builtin_expect({prefix}_dispatch_fast_ctor(vm, cage, cfid, (uint32_t)cv, inst_v, a0, a1, a2, a3, out_ret), 1)) {{");
+        let _ = writeln!(out, "                vm->fuel_budget_left -= 1u; if (__builtin_expect((*out_ret & PTAG_MASK) != PTAG_OBJECT, 1)) *out_ret = inst_v; return DISPATCH_OK;");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "            vm->nursery_ptr = np0;");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    return ibex_aot_compact_construct(vm, fp, cv, args, site, out_ret);");
+        let _ = writeln!(out, "}}\n");
+    } else {
+        let _ = writeln!(out, "#define {prefix}_compact_construct_fast ibex_aot_compact_construct\n");
+    }
 }
 
+/// Maximum concurrent Same-Object `GetById`/`PutById` CSE slots in `compact_ics` functions.
+const MAX_COMPACT_CSE_SLOTS: usize = 4;
+
 /// Analyze `fa` for intra-basic-block Same-Object `GetById`/`PutById` Shape CSE opportunities.
+/// Reuses slots across disjoint basic blocks via linear-scan coloring so large
+/// switch-heavy functions cover every basic block with at most 4 local pointer/header pairs.
 pub(crate) fn plan_get_by_id_cse(
     fa: &FuncAnalysis,
     compact_ics: bool,
+    use_ool_helpers: bool,
     feedback: Option<&PgoFeedback>,
 ) -> GetByIdCsePlan {
     let n = fa.insts.len();
-    if compact_ics || n == 0 {
+    if use_ool_helpers || n == 0 {
         return GetByIdCsePlan::empty(n);
     }
 
@@ -166,10 +224,11 @@ pub(crate) fn plan_get_by_id_cse(
                 active.remove(&dst);
             }
             DecodedOp::PutById { obj, ic, .. } => {
-                // Fast-path `PIC_OWN_INLINE`/`PIC_OWN_OVERFLOW` PutById preserves every object's
-                // shape and cannot GC; `cold_pic_put_poly` / `check_slow` invalidate all live
-                // CSE slots via `active_slots_at[inst_idx]`. PGO `Cold`/`MonoAddInline` sites
-                // mutate shapes without going through that inline invalidation path, so clear CSE.
+                // Fast-path `PIC_OWN_INLINE`/`PIC_OWN_OVERFLOW` preserves every object's shape;
+                // `PIC_ADD_INLINE` invalidates all other active CSE slots before updating this
+                // slot's cached header to the new shape ID; `cold_pic_put_poly`/`check_slow`
+                // invalidate all live slots via `active_slots_at[inst_idx]`. PGO `Cold` /
+                // `MonoAddInline` sites bypass this path, so clear CSE.
                 let fb_breaks_cse = matches!(
                     feedback.and_then(|fb| fb.ic_kind(fa.fn_id, ic)),
                     Some(IcFeedbackKind::Cold | IcFeedbackKind::MonoAddInline)
@@ -232,26 +291,42 @@ pub(crate) fn plan_get_by_id_cse(
         }
     }
 
-    // Compact only candidates that actually have at least one consumer into slots `0..MAX_CSE_SLOTS`.
+    // Color candidates that have at least one consumer into reusable slots `0..max_slots`.
+    // Because `active` clears at every label/terminator, intervals assigned the same slot are
+    // strictly disjoint (`slot_free_at[s] < cand.prod_idx`), and each Producer resets `_cse_hdr_s = 0u`.
+    let max_slots = if compact_ics {
+        MAX_COMPACT_CSE_SLOTS
+    } else {
+        MAX_CSE_SLOTS
+    };
     let mut roles = vec![None; n];
     let mut active_slots_at = vec![0u16; n];
+    let mut slot_free_at = [0usize; MAX_CSE_SLOTS];
     let mut num_slots = 0usize;
 
     for cand in candidates {
-        if cand.consumers.is_empty() || num_slots >= MAX_CSE_SLOTS {
+        if cand.consumers.is_empty() {
             continue;
         }
-        let slot = num_slots as u8;
-        let bit = 1u16 << slot;
-        num_slots += 1;
-
-        roles[cand.prod_idx] = Some(CseRole::Producer(slot));
         let last_use = *cand.consumers.last().unwrap();
+        let slot = if let Some(s) = (0..num_slots).find(|&s| slot_free_at[s] < cand.prod_idx) {
+            s
+        } else if num_slots < max_slots {
+            let s = num_slots;
+            num_slots += 1;
+            s
+        } else {
+            continue;
+        };
+        slot_free_at[slot] = last_use;
+        let bit = 1u16 << slot;
+
+        roles[cand.prod_idx] = Some(CseRole::Producer(slot as u8));
         for &c_idx in &cand.consumers {
-            roles[c_idx] = Some(CseRole::Consumer(slot));
+            roles[c_idx] = Some(CseRole::Consumer(slot as u8));
         }
-        // Any slow path strictly after `prod_idx` and up to `last_use` (inclusive, except
-        // the last consumer itself does not need to invalidate itself for a later user)
+        // Any slow path strictly after `prod_idx` and up to `last_use` (exclusive of `last_use`,
+        // since the last consumer does not need to invalidate itself for a later user)
         // must reset `_cse_hdr_{slot} = 0u` so getters / setters / valueOf / moving GC stay 100% sound.
         for mask in active_slots_at.iter_mut().take(last_use).skip(cand.prod_idx + 1) {
             *mask |= bit;
@@ -368,25 +443,6 @@ pub(crate) fn emit_get_by_id(
     let _ = writeln!(out, " }} r{dst} = _gv; }}");
 }
 
-/// Emit the inline PIC probe for a `PutById` in scope of `_o`, `_off`, `_sh`, `_ic`, `_pic`, setting
-/// `_hit = 1` once stored. Everything it does not handle falls through to `compact_put_by_id`.
-fn emit_pic_put_probe(out: &mut String, fb_kind: Option<IcFeedbackKind>, val: u8) {
-    if matches!(fb_kind, Some(IcFeedbackKind::MonoAddInline)) {
-        let _ = writeln!(out, "          const PicEntry *_pe = &_pic->entries[0];");
-        let _ = writeln!(out, "          if (__builtin_expect(_sh != 0u && _pe->shape_id == _sh && (_pe->kind_epoch & 0xffu) == PIC_ADD_INLINE && (_pe->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu) && _pe->slot < _ic, 1)) {{");
-        let _ = writeln!(out, "              if (__builtin_expect(aot_store_slot(vm, cage, _off, 16u + _pe->slot * 4u, r{val}), 1)) {{ memcpy(_o + 4, &_pe->aux_u32, 4); _hit = 1; }}");
-        let _ = writeln!(out, "          }}");
-        return;
-    }
-    emit_pic_entry_select(out);
-    let _ = writeln!(out, "          if (__builtin_expect(_pe != NULL, 1)) {{");
-    let _ = writeln!(out, "              uint32_t _kd = _pe->kind_epoch & 0xffu, _sl = _pe->slot, _so = 0u;");
-    let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) _so = _off;");
-    let _ = writeln!(out, "              else if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ovl; memcpy(&_so, _o + 8, 4); memcpy(&_ovl, cage + _so + 8, 4); if (_sl >= _ovl) _so = 0u; }}");
-    let _ = writeln!(out, "              if (__builtin_expect(_so != 0u, 1)) _hit = aot_store_slot(vm, cage, _so, 16u + _sl * 4u, r{val});");
-    let _ = writeln!(out, "          }}");
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_put_by_id(
     out: &mut String,
@@ -401,37 +457,49 @@ pub(crate) fn emit_put_by_id(
 ) {
     let prefix = ctx.prefix;
     let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
-    let role = ctx.cse.roles[inst_idx];
+    let inv_mask = ctx.cse.active_slots_at[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0;");
     if !ctx.use_ool_helpers && fb_kind != Some(IcFeedbackKind::Cold) {
-        if let Some(CseRole::Consumer(slot)) = role {
+        let (slot, is_producer) = match ctx.cse.roles[inst_idx] {
+            Some(CseRole::Consumer(slot)) => (Some(slot), false),
+            Some(CseRole::Producer(slot)) => (Some(slot), true),
+            None => (None, false),
+        };
+        if let (Some(slot), false) = (slot, is_producer) {
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
-            let _ = writeln!(out, "          uint32_t _off = (uint32_t)r{obj}; uint8_t *_o = _cse_o_{slot}; uint32_t _sh = (uint32_t)(_cse_hdr_{slot} >> 32), _ic = ((uint32_t)_cse_hdr_{slot}) >> 16; const Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_put_probe(out, fb_kind, val);
-            let _ = writeln!(out, "      }}");
+            let _ = writeln!(out, "          uint8_t *_o = _cse_o_{slot}; uint64_t _hdr = _cse_hdr_{slot}; {{");
         } else {
-            if let Some(CseRole::Producer(slot)) = role {
+            if let Some(slot) = slot {
                 let _ = writeln!(out, "      _cse_hdr_{slot} = 0u;");
             }
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
-            let _ = writeln!(out, "          uint32_t _off = (uint32_t)r{obj}; uint8_t *_o = cage + _off; uint64_t _hdr; memcpy(&_hdr, _o, 8);");
+            let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8);");
             let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_hdr & 0xffu) == CELL_OBJECT, 1)) {{");
-            let _ = writeln!(out, "          uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16; const Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_put_probe(out, fb_kind, val);
-            if let Some(CseRole::Producer(slot)) = role {
-                let _ = writeln!(out, "          if (_hit) {{ _cse_o_{slot} = _o; _cse_hdr_{slot} = _hdr; }}");
-            }
-            let _ = writeln!(out, "      }} }}");
         }
+        let _ = writeln!(out, "          uint32_t _off = (uint32_t)r{obj}, _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16; const Pic4 *_pic = &ics[{ic}u];");
+        emit_pic_entry_select(out);
+        let _ = writeln!(out, "          if (__builtin_expect(_pe != NULL, 1)) {{");
+        let _ = writeln!(out, "              uint32_t _ke = _pe->kind_epoch, _kd = _ke & 0xffu, _sl = _pe->slot;");
+        let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) _hit = aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val});");
+        let _ = writeln!(out, "              else if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) _hit = ibex_aot_store_slot(vm, cage, _ov, 16u + _sl * 4u, r{val}); }}");
+        let _ = writeln!(out, "              else if (_kd == PIC_ADD_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _sl < _ic && ibex_aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val})) {{");
+        // The shape changed: any other live slot may alias this object, and this one keeps the new header.
+        let _ = write!(out, "                  memcpy(_o + 4, &_pe->aux_u32, 4); _hdr = (uint32_t)_hdr | ((uint64_t)_pe->aux_u32 << 32); _hit = 1;");
+        emit_cse_inv(out, inv_mask, " ");
+        if let (Some(slot), false) = (slot, is_producer) {
+            let _ = write!(out, " _cse_hdr_{slot} = _hdr;");
+        }
+        let _ = writeln!(out, "\n              }}");
+        let _ = writeln!(out, "          }}");
+        if let (Some(slot), true) = (slot, is_producer) {
+            let _ = writeln!(out, "          if (_hit) {{ _cse_o_{slot} = _o; _cse_hdr_{slot} = _hdr; }}");
+        }
+        let _ = writeln!(out, "      }} }}");
     }
     // `compact_put_by_id` can add a property and change the shape, so it ends every live CSE slot.
-    let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{ ");
-    let mut mask = ctx.cse.active_slots_at[inst_idx];
-    while mask != 0 {
-        let _ = write!(out, "_cse_hdr_{} = 0u; ", mask.trailing_zeros());
-        mask &= mask - 1;
-    }
-    let _ = write!(out, "if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
+    let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{");
+    emit_cse_inv(out, inv_mask, " ");
+    let _ = write!(out, " if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_put_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]);"), "");
     let _ = writeln!(out, " }} }} }}");
 }

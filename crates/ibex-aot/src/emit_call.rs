@@ -320,7 +320,6 @@ pub(super) fn emit_call(
     let _ = writeln!(out, " r{dst} = _cret;");
     let _ = writeln!(out, "      }} }}");
 }
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_direct_call(
     out: &mut String,
@@ -487,4 +486,261 @@ pub(super) fn emit_direct_call(
     ctx.check_slow(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
     let _ = writeln!(out, "      }} }}");
+}
+
+/// Resolve a PGO or static monomorphic constructor `fn_id` for guarded `Construct` devirtualization.
+fn resolve_ctor_hint_with_pgo(
+    ctx: &EmitCtx<'_>,
+    inst_idx: usize,
+    pc: usize,
+    len: usize,
+    mut reg: u8,
+) -> Option<u32> {
+    const CTOR_HINT_DISQUALIFY: u16 = ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR
+        | ibex_bc::FUNC_FLAG_ASYNC
+        | ibex_bc::FUNC_FLAG_GENERATOR
+        | ibex_bc::FUNC_FLAG_DERIVED_CTOR;
+    let is_valid_ctor = |id: u32| {
+        ctx.hints.compiled_fns.contains(&id)
+            && ctx
+                .view
+                .function_meta(id)
+                .is_some_and(|m| (m.flags & CTOR_HINT_DISQUALIFY) == 0)
+    };
+    if let Some(cid) = ctx
+        .feedback
+        .and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len))
+        .filter(|&cid| is_valid_ctor(cid))
+    {
+        return Some(cid);
+    }
+    let start = inst_idx.saturating_sub(6);
+    for i in (start..inst_idx).rev() {
+        let prev = &ctx.fa.insts[i];
+        match prev.op {
+            DecodedOp::GetById { dst, atom, .. } | DecodedOp::GetGlobalById { dst, atom, .. } if dst == reg => {
+                return ctx
+                    .view
+                    .string_entry(u32::from(atom))
+                    .filter(|se| !se.is_two_byte)
+                    .and_then(|se| ctx.hints.unique_ctor_by_name.get(se.raw).copied())
+                    .filter(|&id| is_valid_ctor(id));
+            }
+            DecodedOp::NewClosure { dst, fn_id, .. } | DecodedOp::NewClosure1 { dst, fn_id, .. } if dst == reg => {
+                let id = fn_id as u32;
+                return is_valid_ctor(id).then_some(id);
+            }
+            DecodedOp::GetUpval { dst, idx } if dst == reg => {
+                return ctx
+                    .hints
+                    .upval_fn_hints
+                    .get(&(ctx.fa.fn_id, idx))
+                    .copied()
+                    .filter(|&id| is_valid_ctor(id));
+            }
+            DecodedOp::LoadCell { dst, cell } if dst == reg => reg = cell,
+            DecodedOp::Mov { dst, src } if dst == reg => reg = src,
+            op => {
+                let (_, defs) = crate::analyze::op_use_def(op, ctx.fa.meta.num_regs);
+                if defs.contains(reg) {
+                    return None;
+                }
+            }
+        }
+        if ctx.fa.label_pcs.contains(&prev.pc) {
+            break;
+        }
+    }
+    None
+}
+
+/// Emit `CallProp0/1/2`: look the callee up, then call it like any other callee. Hot functions find
+/// a prototype method inline; large and PGO-cold ones always ask the runtime.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_call_prop(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    inst_idx: usize,
+    pc: usize,
+    len: usize,
+    dst: u8,
+    obj: u8,
+    atom: u16,
+    ic: u8,
+    args: &[u8],
+    live_in: RegSet,
+    live_after: RegSet,
+) {
+    let argc = args.len();
+    let atom_raw = ctx
+        .view
+        .string_entry(u32::from(atom))
+        .filter(|se| !se.is_two_byte)
+        .map(|se| se.raw);
+    let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
+        atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
+    });
+    let fb_cold = matches!(
+        ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic)),
+        Some(crate::pgo_feedback::IcFeedbackKind::Cold)
+    );
+
+    // Inline zero-IC fast path for `str.charCodeAt(i)` in AOT functions (avoids PIC + native
+    // dispatch overhead in lexers/parsers/hashers while falling back on non-inline/OOB/monkey-patched).
+    if atom_raw == Some(b"charCodeAt") && argc == 1 {
+        let a0 = args[0];
+        let _ = writeln!(out, "    {{ int _cc_hit = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_STRING) & (r{a0} < FIRST_TAG_BITS), 1)) {{");
+        let _ = writeln!(out, "          const PicEntry *_ce = &ics[{ic}u].entries[0];");
+        let _ = writeln!(out, "          if (__builtin_expect(_ce->shape_id == SYNTH_SHAPE_STRING && (_ce->kind_epoch & 0xffu) == PIC_PROTO_INLINE && (_ce->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
+        let _ = writeln!(out, "              uint32_t _csv; memcpy(&_csv, cage + _ce->aux_u32 + 16 + (size_t)_ce->slot * 4u, 4);");
+        let _ = writeln!(out, "              if (__builtin_expect((_csv & STAG_MASK) == STAG_OBJECT, 1)) {{");
+        let _ = writeln!(out, "                  uint64_t _nfh; memcpy(&_nfh, cage + (_csv & ~7u), 8);");
+        let _ = writeln!(out, "                  if (__builtin_expect(((uint32_t)_nfh & 0xffu) == CELL_NATIVE_FN && (uint32_t)(_nfh >> 32) == 73u, 1)) {{");
+        let _ = writeln!(out, "                      const uint8_t *_sc = cage + (uint32_t)r{obj}; uint64_t _shdr; memcpy(&_shdr, _sc, 8);");
+        let _ = writeln!(out, "                      if (__builtin_expect(((uint32_t)_shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {{");
+        let _ = writeln!(out, "                          uint32_t _slen = (uint32_t)(_shdr >> 32); double _di = u64_to_f64(r{a0});");
+        let _ = writeln!(out, "                          if (__builtin_expect(_di >= 0.0 && _di < (double)_slen, 1)) {{ uint32_t _ii = (uint32_t)_di; if (__builtin_expect((double)_ii == _di, 1)) {{ r{dst} = f64_to_u64((double)_sc[16 + _ii]); _cc_hit = 1; }} }}");
+        let _ = writeln!(out, "                      }}");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_cc_hit, 0)) {{");
+    }
+
+    let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
+    let get = if ctx.use_ool_helpers || fb_cold { "ibex_aot_get_callee" } else { "aot_get_callee" };
+    let _ = writeln!(out, "      if (__builtin_expect(!{get}(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv), 0)) {{");
+    let _ = write!(out, "          ");
+    ctx.spill(out, live_in, pc);
+    let _ = writeln!(out, " uint64_t _ot = _cp_ov; _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
+    let _ = write!(out, "          ");
+    ctx.check_slow(out, inst_idx, pc, live_in);
+    out.push('\n');
+    let _ = writeln!(out, "      }}");
+
+    emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
+    let _ = writeln!(out, "    }}");
+    if atom_raw == Some(b"charCodeAt") && argc == 1 {
+        let _ = writeln!(out, "      }} }}");
+    }
+}
+
+/// Emit `Construct` (`new Foo(...)`) with zero-frame speculative `fast_ctor` inlining (zero
+/// caller spills/reloads on leaf constructors), guarded direct AOT constructor calls when hinted
+/// in small functions, and `{prefix}_compact_construct_fast` fallback (which also dispatches
+/// `fast_ctor` in large/compact modules without per-callsite bloat).
+///
+/// @ref LLP 0004#settled-decisions-post-blind-panel — speculative fast_ctor & guarded direct Construct
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_construct(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    inst_idx: usize,
+    pc: usize,
+    len: usize,
+    dst: u8,
+    base: u8,
+    argc: u8,
+    live_in: RegSet,
+    live_after: RegSet,
+) {
+    let prefix = ctx.prefix;
+    let post_pc = pc + len;
+    let _ = writeln!(out, "    {{ uint64_t _cv = r{base}, _cret = ETAG_UNDEFINED;");
+    let ctor_hint = if !ctx.large_unselected && argc <= 4 {
+        resolve_ctor_hint_with_pgo(ctx, inst_idx, pc, len, base)
+    } else {
+        None
+    };
+    let inline_fast_ctor = !ctx.large_unselected
+        && !ctx.use_ool_helpers
+        && argc <= 4
+        && ctor_hint.is_some_and(|id| ctx.hints.dispatch_ctor_set.contains(&id));
+    let inline_direct_ctor = !inline_fast_ctor
+        && !ctx.large_unselected
+        && !ctx.compact_calls
+        && !ctx.use_ool_helpers
+        && argc <= 4
+        && ctor_hint.is_some();
+    let emit_fast = inline_fast_ctor || inline_direct_ctor;
+
+    if inline_fast_ctor {
+        let kid = ctor_hint.unwrap();
+        let arg = |i: u8| {
+            if i < argc {
+                format!("r{}", (base as usize) + 2 + (i as usize))
+            } else {
+                "ETAG_UNDEFINED".to_owned()
+            }
+        };
+        let (a0, a1, a2, a3) = (arg(0), arg(1), arg(2), arg(3));
+        let _ = writeln!(out, "      int _cdone = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect(budget > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 1)) {{");
+        let _ = writeln!(out, "          uint32_t _np0 = vm->nursery_ptr, _cfid = 0u; uint64_t _inst_v = 0u;");
+        let _ = writeln!(out, "          if (__builtin_expect({prefix}_try_alloc_ctor_inst(vm, cage, _cv, &_cfid, &_inst_v), 1)) {{");
+        let _ = writeln!(out, "              int _ok = (__builtin_expect(_cfid == {kid}u && vm->funcs[{kid}u].aot_fn == {prefix}_fn_{kid}, 1)) ? {prefix}_fast_ctor_{kid}(vm, cage, (uint32_t)_cv, vm->funcs[{kid}u].ics, _inst_v, {a0}, {a1}, {a2}, {a3}, &_cret) : {prefix}_dispatch_fast_ctor(vm, cage, _cfid, (uint32_t)_cv, _inst_v, {a0}, {a1}, {a2}, {a3}, &_cret);");
+        let _ = writeln!(out, "              if (__builtin_expect(_ok, 1)) {{ --budget; if (__builtin_expect((_cret & PTAG_MASK) != PTAG_OBJECT, 1)) _cret = _inst_v; _cdone = 1; }}");
+        let _ = writeln!(out, "              else {{ vm->nursery_ptr = _np0; }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_cdone, 0)) {{");
+    } else if inline_direct_ctor {
+        let kid = ctor_hint.unwrap();
+        let _ = writeln!(out, "      int _cdone = 0;");
+        let _ = writeln!(out, "      if (__builtin_expect(budget > 1u && (_cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+        let _ = writeln!(out, "          const uint8_t *_cl = cage + (uint32_t)_cv; uint64_t _cw0; memcpy(&_cw0, _cl, 8);");
+        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_cw0 == CELL_CLOSURE && (uint32_t)(_cw0 >> 32) == {kid}u, 1)) {{");
+        let _ = writeln!(out, "              uint32_t _ish, _cpr, _cmod; memcpy(&_ish, _cl + 12u, 4); memcpy(&_cpr, _cl + 16u, 4); memcpy(&_cmod, _cl + 20u, 4);");
+        let _ = writeln!(out, "              if (__builtin_expect(_ish != 0u && _cpr != 0u && _cmod == vm->cur_module_id && {kid}u < vm->num_funcs, 1)) {{");
+        let _ = writeln!(out, "                  FuncExecMeta *_cfm = &vm->funcs[{kid}u]; CallFrame *_nxt = fp + 1; uint64_t *_nr = fp->regs + fp->num_regs; uint16_t _nregs = _cfm->num_regs;");
+        let _ = writeln!(out, "                  uint16_t _fregs = {argc}u > (uint32_t)_nregs ? (uint16_t){argc}u : _nregs; uint64_t _inst_v = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "                  if (__builtin_expect(_cfm->aot_fn == {prefix}_fn_{kid} && _cfm->code != NULL && (_cfm->flags & (FUNC_FLAG_NON_CONSTRUCTOR_MASK | FUNC_FLAG_DERIVED_CTOR)) == 0u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && _nxt < vm->frames_end && (size_t)(vm->reg_stack_end - _nr) >= (size_t)_fregs && inline_alloc_ctor_inst(vm, cage, _ish, _cpr, _cfm->ctor_inline_cap, &_inst_v), 1)) {{");
+        let _ = write!(out, "                      ");
+        ctx.spill(out, live_after, pc);
+        out.push('\n');
+        for i in 0..argc {
+            let arg_r = base + 2 + i;
+            let _ = writeln!(out, "                      _nr[{i}u] = r{arg_r};");
+        }
+        let _ = writeln!(out, "                      if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
+        let _ = writeln!(out, "                      _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
+        let _ = writeln!(out, "                      _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = _inst_v;");
+        let _ = writeln!(out, "                      uint64_t _fmeta = (uint64_t){kid}u | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48) | ((uint64_t){len}u << 56);");
+        let _ = writeln!(out, "                      memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->mod_id = _cmod | 0x80000000u;");
+        let _ = writeln!(out, "                      vm->fp = _nxt; vm->fuel_budget_left = --budget; vm->aot_depth++; int32_t _cst = {prefix}_fn_{kid}(vm, _nxt, &_cret); vm->aot_depth--;");
+        let _ = writeln!(out, "                      if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
+        let _ = writeln!(out, "                      budget = vm->fuel_budget_left; vm->fp = fp;");
+        let _ = writeln!(out, "                      if (__builtin_expect(_cst != DISPATCH_OK, 0)) AOT_EXIT(_cst, {pc}u);");
+        let _ = writeln!(out, "                      if (__builtin_expect((_cret & PTAG_MASK) != PTAG_OBJECT, 1)) _cret = _nxt->this_val;");
+        let _ = write!(out, "                      ");
+        ctx.reload(out, live_after);
+        let _ = writeln!(out, " _cdone = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_cdone, 0)) {{");
+    }
+    let args = if argc == 0 {
+        "NULL".to_owned()
+    } else if argc <= 8 && !ctx.frame_backed {
+        let vals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
+        format!("(const uint64_t[]){{ {} }}", vals.join(", "))
+    } else {
+        format!("&fp->regs[{base}u + 2u]")
+    };
+    let _ = write!(out, "      ");
+    ctx.spill_regs(out, if argc <= 8 { live_after } else { live_in });
+    let site = call_site(pc, len, dst, argc as usize);
+    let _ = write!(out, " int32_t _cst = {prefix}_compact_construct_fast(vm, fp, _cv, {args}, {site}, &_cret); ");
+    ctx.check_call(out, inst_idx, pc, live_after);
+    if emit_fast {
+        let _ = writeln!(out, "\n      }}");
+    }
+    emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+    emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+    emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
+    let _ = writeln!(out, " r{dst} = _cret; }}");
 }

@@ -53,7 +53,9 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub struct ModuleCallHints<'a> {
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
+    pub dispatch_ctor_set: &'a BTreeSet<u32>,
     pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
+    pub unique_ctor_by_name: &'a BTreeMap<&'a [u8], u32>,
     pub upval_fn_hints: &'a BTreeMap<(u32, u8), u32>,
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
@@ -69,6 +71,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) hints: &'a ModuleCallHints<'a>,
     pub(crate) feedback: Option<&'a crate::pgo_feedback::PgoFeedback>,
     pub(crate) frame_backed: bool,
+    pub(crate) large_unselected: bool,
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
     pub(crate) compact_calls: bool,
@@ -336,7 +339,7 @@ pub fn emit_function(
         || call_count >= 10
         || fa.meta.code_len > 1536
         || (large_unselected && call_count >= 1);
-    let cse = plan_get_by_id_cse(fa, compact_ics, feedback);
+    let cse = plan_get_by_id_cse(fa, compact_ics, use_ool_helpers, feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
             out,
@@ -360,6 +363,7 @@ pub fn emit_function(
         hints,
         feedback,
         frame_backed,
+        large_unselected,
         use_ool_helpers,
         compact_ics,
         compact_calls,
@@ -431,10 +435,6 @@ pub fn emit_function(
         let _ = writeln!(out, "        default: SAVE_BUDGET(); return DISPATCH_THROW;");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "}}");
-    }
-
-    if fa.insts.iter().any(|i| matches!(i.op, DecodedOp::LoadCell { .. } | DecodedOp::StoreCell { .. })) {
-        let _ = writeln!(out, "L_aot_verify_err: vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR;");
     }
 
     let _ = writeln!(out, "#undef AOT_EXIT");
@@ -838,17 +838,11 @@ fn emit_inst(
             ctx.alloc(out, inst_idx, pc, live_after, dst, &format!("ibex_aot_try_new_cell(vm, cage, r{src}, &_r)"), &format!("ibex_slow_new_cell(vm, r{src})"));
         }
         DecodedOp::LoadCell { dst, cell } => {
-            let _ = writeln!(
-                out,
-                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) goto L_aot_verify_err;"
-            );
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
+            // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
+            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
         }
         DecodedOp::StoreCell { cell, val } => {
-            let _ = writeln!(
-                out,
-                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) goto L_aot_verify_err;"
-            );
             ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val);
         }
         DecodedOp::Call { dst, base, argc } => {
@@ -863,20 +857,7 @@ fn emit_inst(
             }
         }
         DecodedOp::Construct { dst, base, argc } => {
-            let args = if argc == 0 {
-                "NULL".to_owned()
-            } else if argc <= 8 && !ctx.frame_backed {
-                let vals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
-                format!("(const uint64_t[]){{ {} }}", vals.join(", "))
-            } else {
-                format!("&fp->regs[{base}u + 2u]")
-            };
-            let _ = write!(out, "    {{ uint64_t _cret = ETAG_UNDEFINED; ");
-            ctx.spill_regs(out, if argc <= 8 { live_after } else { live_in });
-            let site = call_site(pc, len, dst, argc as usize);
-            let _ = write!(out, " int32_t _cst = {}_compact_construct(vm, fp, r{base}, {args}, {site}, &_cret); ", ctx.prefix);
-            ctx.check_call(out, inst_idx, pc, live_after);
-            let _ = writeln!(out, " r{dst} = _cret; }}");
+            emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
             if bid == 550 && argc == 2 {
@@ -1030,51 +1011,13 @@ fn emit_inst(
         DecodedOp::CallProp0 { dst, obj, atom, ic }
         | DecodedOp::CallProp1 { dst, obj, atom, ic, .. }
         | DecodedOp::CallProp2 { dst, obj, atom, ic, .. } => {
-            let atom_raw = ctx.view.string_entry(u32::from(atom)).filter(|se| !se.is_two_byte).map(|se| se.raw);
-            let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
-                atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
-            });
             let mut a_buf = [0u8; 2];
             let args: &[u8] = match op {
                 DecodedOp::CallProp1 { a0, .. } => { a_buf[0] = *a0; &a_buf[..1] }
                 DecodedOp::CallProp2 { a0, a1, .. } => { a_buf = [*a0, *a1]; &a_buf }
                 _ => &[],
             };
-            // Inline zero-IC fast path for `str.charCodeAt(i)` in AOT functions (avoids PIC + native
-            // dispatch overhead in lexers/parsers/hashers while falling back on non-inline/OOB/monkey-patched).
-            if atom_raw == Some(b"charCodeAt") && args.len() == 1 {
-                let a0 = args[0];
-                let _ = writeln!(out, "    {{ int _cc_hit = 0;");
-                let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_STRING) & (r{a0} < FIRST_TAG_BITS), 1)) {{");
-                let _ = writeln!(out, "          const PicEntry *_ce = &ics[{ic}u].entries[0];");
-                let _ = writeln!(out, "          if (__builtin_expect(_ce->shape_id == SYNTH_SHAPE_STRING && (_ce->kind_epoch & 0xffu) == PIC_PROTO_INLINE && (_ce->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
-                let _ = writeln!(out, "              uint32_t _csv; memcpy(&_csv, cage + _ce->aux_u32 + 16 + (size_t)_ce->slot * 4u, 4);");
-                let _ = writeln!(out, "              if (__builtin_expect((_csv & STAG_MASK) == STAG_OBJECT, 1)) {{");
-                let _ = writeln!(out, "                  uint64_t _nfh; memcpy(&_nfh, cage + (_csv & ~7u), 8);");
-                let _ = writeln!(out, "                  if (__builtin_expect(((uint32_t)_nfh & 0xffu) == CELL_NATIVE_FN && (uint32_t)(_nfh >> 32) == 73u, 1)) {{");
-                let _ = writeln!(out, "                      const uint8_t *_sc = cage + (uint32_t)r{obj}; uint64_t _shdr; memcpy(&_shdr, _sc, 8);");
-                let _ = writeln!(out, "                      if (__builtin_expect(((uint32_t)_shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {{");
-                let _ = writeln!(out, "                          uint32_t _slen = (uint32_t)(_shdr >> 32); double _di = u64_to_f64(r{a0});");
-                let _ = writeln!(out, "                          if (__builtin_expect(_di >= 0.0 && _di < (double)_slen, 1)) {{ uint32_t _ii = (uint32_t)_di; if (__builtin_expect((double)_ii == _di, 1)) {{ r{dst} = f64_to_u64((double)_sc[16 + _ii]); _cc_hit = 1; }} }}");
-                let _ = writeln!(out, "                      }}");
-                let _ = writeln!(out, "                  }}");
-                let _ = writeln!(out, "              }}");
-                let _ = writeln!(out, "          }}");
-                let _ = writeln!(out, "      }}");
-                let _ = writeln!(out, "      if (__builtin_expect(!_cc_hit, 0)) {{");
-            }
-            let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
-            let get = if ctx.use_ool_helpers { "ibex_aot_get_callee" } else { "aot_get_callee" };
-            let _ = writeln!(out, "      if (__builtin_expect(!{get}(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv), 0)) {{");
-            let _ = write!(out, "          "); ctx.spill(out, live_in, pc);
-            let _ = writeln!(out, " uint64_t _ot = _cp_ov; _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
-            let _ = write!(out, "          "); ctx.check_slow(out, inst_idx, pc, live_in); out.push('\n');
-            let _ = writeln!(out, "      }}");
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
-            let _ = writeln!(out, "    }}");
-            if atom_raw == Some(b"charCodeAt") && args.len() == 1 {
-                let _ = writeln!(out, "      }} }}");
-            }
+            emit_call_prop(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, args, live_in, live_after);
         }
 
         DecodedOp::NewRestArray { dst, start } => {
@@ -1167,4 +1110,4 @@ fn emit_inst(
 
 #[path = "emit_call.rs"]
 mod emit_call;
-use emit_call::{emit_call, emit_direct_call, resolve_call_hint_with_pgo, resolve_pgo_call_hint};
+use emit_call::{emit_call, emit_call_prop, emit_construct, emit_direct_call, resolve_call_hint_with_pgo};

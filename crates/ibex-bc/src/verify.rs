@@ -15,10 +15,10 @@ use crate::spec::{
     DEFINE_FLAGS_END, DEFINE_KIND_MASK, ERROR_KIND_COUNT, OperandKind, TYPEOF_TAG_IS_OBJECT,
     TYPEOF_TAG_NEGATE,
 };
-pub use crate::verify_core::is_allowed_call_builtin;
+pub use crate::verify_core::{UpvalDemands, is_allowed_call_builtin};
 use crate::verify_core::{
-    CellCheckResult, JsValCheckResult, RegType, UpvalDemands, UpvalMask, check_builtin_window,
-    check_call_window, check_cell_operand_kind, check_exc_handler_bounds, check_js_val_operand_kind,
+    CellCheckResult, JsValCheckResult, RegType, UpvalMask, check_builtin_window, check_call_window,
+    check_cell_operand_kind, check_exc_handler_bounds, check_js_val_operand_kind,
     check_jump_target_in_bounds, check_num_regs_and_params, check_reg_in_bounds, check_table_range,
     is_valid_put_own_by_slot_obj, join_reg_type_core,
 };
@@ -234,9 +234,18 @@ pub fn verify_function_cached(
     func_id: u32,
     cache: &mut VerifyCache,
 ) -> Result<(), VerifyError> {
+    verify_function_demands_cached(module, func_id, cache).map(|_| ())
+}
+
+/// Like [`verify_function_cached`], also returning the verified function's converged
+/// [`UpvalDemands`] (which upvalue indices are required to hold `UpvalCell`s vs JS values).
+pub fn verify_function_demands_cached(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    cache: &mut VerifyCache,
+) -> Result<UpvalDemands, VerifyError> {
     let decoded = verify_function_structure(module, func_id)?;
-    verify_heap_operands(module, func_id, &decoded, Some(cache))?;
-    Ok(())
+    verify_heap_operands(module, func_id, &decoded, Some(cache))
 }
 
 struct DecodedFunction {

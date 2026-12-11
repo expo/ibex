@@ -33,6 +33,16 @@ pub const MAX_INLINE_FAST_LEAVES: usize = 8;
 /// helper (zero per-callsite code bloat on large multi-function bundles).
 pub const MAX_DISPATCH_FAST_LEAVES: usize = 128;
 
+/// Maximum zero-frame fast-leaf constructors routed through `{prefix}_dispatch_fast_ctor`.
+pub const MAX_DISPATCH_FAST_CTORS: usize = 64;
+
+/// Flags disqualifying a function from being constructed on the zero-frame `fast_ctor` path.
+const FAST_CTOR_DISQUALIFY_FLAGS: u16 = ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR
+    | ibex_bc::FUNC_FLAG_ASYNC
+    | ibex_bc::FUNC_FLAG_GENERATOR
+    | ibex_bc::FUNC_FLAG_DERIVED_CTOR
+    | ibex_bc::FUNC_FLAG_NEEDS_ARGC;
+
 /// Returns `true` when `op` is supported by the speculative fast-leaf emitter
 /// (forward-only jumps; `PutOwnBySlot` is validated separately against freshly allocated
 /// nursery objects so pre-existing heap state is never mutated).
@@ -242,6 +252,166 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     true
 }
 
+/// Returns `true` when `fa` is eligible for zero-frame speculative constructor emission (`fast_ctor`).
+///
+/// Exactness invariant:
+/// - Loop-free, call-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
+///   whose deterministic fuel cost is strictly `1` (the `Construct` entry itself).
+/// - Requires either `FUNC_FLAG_CLASS_CTOR` or a `LoadThis` + `PutById` pattern so plain non-ctor
+///   helper functions never inflate the per-module ctor table.
+/// - Rejects constructors with more than 12 `PutById`s onto fresh objects (the nursery `ObjectCell`
+///   has 12 inline slots; a 13th field would unconditionally bail and waste allocation + rollback).
+/// - `PutById` onto a register proven by forward-CFG intersection to hold freshly bump-allocated
+///   nursery `this` or `NewObjectWithBuffer` is rollback-safe via `vm->nursery_ptr = _np0` on
+///   `FL_BAIL()` (inline-slot `PIC_OWN_INLINE` / `PIC_ADD_INLINE` only; zero card-table writes).
+/// - Any `PutById` onto a non-fresh object is still restricted to a tail-commit point.
+///
+/// @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative zero-frame fast_ctor inlining
+pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
+    if fa.has_loops
+        || !fa.handlers.is_empty()
+        || (fa.meta.flags & FAST_CTOR_DISQUALIFY_FLAGS) != 0
+        || fa.meta.code_len > MAX_FAST_LEAF_CODE_LEN
+        || fa.insts.len() > MAX_FAST_LEAF_INSTS
+        || fa.meta.num_regs > MAX_FAST_LEAF_REGS
+        || fa.meta.num_params > 4
+    {
+        return false;
+    }
+    let has_class_ctor = (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0;
+    let mut saw_load_this = false;
+    let mut fresh_puts: usize = 0;
+    let n = fa.insts.len();
+    let mut pc_to_idx = BTreeMap::new();
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        pc_to_idx.insert(inst.pc, idx);
+    }
+    let mut mutated_before = vec![false; n];
+    let mut fresh_in: Vec<Option<u32>> = vec![None; n];
+    let mut reachable = vec![false; n];
+    if n > 0 {
+        reachable[0] = true;
+        fresh_in[0] = Some(0);
+    }
+    let jump_target = |op: &DecodedOp| -> Option<(usize, bool)> {
+        match *op {
+            DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => Some((target, true)),
+            DecodedOp::JTrue { target, .. }
+            | DecodedOp::JFalse { target, .. }
+            | DecodedOp::JNullish { target, .. }
+            | DecodedOp::JNotNullish { target, .. }
+            | DecodedOp::JTypeOf { target, .. }
+            | DecodedOp::JLess { target, .. }
+            | DecodedOp::JLessN { target, .. }
+            | DecodedOp::JLeN { target, .. }
+            | DecodedOp::JStrictEq { target, .. }
+            | DecodedOp::JStrictNeq { target, .. }
+            | DecodedOp::JStrictEqI8 { target, .. }
+            | DecodedOp::JStrictNeqI8 { target, .. } => Some((target, false)),
+            _ => None,
+        }
+    };
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        if !is_fast_leaf_op(&inst.op, inst.pc) {
+            return false;
+        }
+        if !reachable[idx] {
+            continue;
+        }
+        let cur_mut = mutated_before[idx];
+        if cur_mut && !is_infallible_post_mutation_op(&inst.op) {
+            return false;
+        }
+        let mut post_mut = cur_mut;
+        let mut fresh_mask = fresh_in[idx].unwrap_or(0);
+        match inst.op {
+            DecodedOp::LoadThis(dst) => {
+                if dst >= 24 {
+                    return false;
+                }
+                saw_load_this = true;
+                fresh_mask |= 1u32 << dst;
+            }
+            DecodedOp::NewObjectWithBuffer { dst, .. } => {
+                if dst >= 24 {
+                    return false;
+                }
+                fresh_mask |= 1u32 << dst;
+            }
+            DecodedOp::PutById { obj, val, .. } => {
+                if obj >= 24 || val >= 24 {
+                    return false;
+                }
+                if (fresh_mask & (1u32 << obj)) != 0 {
+                    fresh_puts += 1;
+                    if fresh_puts > 12 {
+                        return false;
+                    }
+                } else {
+                    post_mut = true;
+                }
+            }
+            DecodedOp::PutOwnBySlot { obj, .. } => {
+                if obj >= 24 || (fresh_mask & (1u32 << obj)) == 0 {
+                    return false;
+                }
+            }
+            DecodedOp::Mov { dst, src } => {
+                if dst >= 24 || src >= 24 {
+                    return false;
+                }
+                if (fresh_mask & (1u32 << src)) != 0 {
+                    fresh_mask |= 1u32 << dst;
+                } else {
+                    fresh_mask &= !(1u32 << dst);
+                }
+            }
+            DecodedOp::CallBuiltin { dst, base, .. } => {
+                if dst >= 24 || base as usize + 1 >= 24 {
+                    return false;
+                }
+                fresh_mask &= !(1u32 << dst);
+            }
+            DecodedOp::Ret(_) | DecodedOp::RetUndef => {}
+            _ => {
+                let (_, defs) = op_use_def(inst.op, fa.meta.num_regs);
+                for r in defs.iter() {
+                    if r >= 24 {
+                        return false;
+                    }
+                    fresh_mask &= !(1u32 << r);
+                }
+            }
+        }
+        let mut prop = |succ: usize| {
+            reachable[succ] = true;
+            fresh_in[succ] = Some(match fresh_in[succ] {
+                Some(prev) => prev & fresh_mask,
+                None => fresh_mask,
+            });
+            if post_mut {
+                mutated_before[succ] = true;
+            }
+        };
+        match inst.op {
+            DecodedOp::Ret(_) | DecodedOp::RetUndef => {}
+            _ => {
+                if let Some((target, uncond)) = jump_target(&inst.op) {
+                    if let Some(&tidx) = pc_to_idx.get(&target) {
+                        prop(tidx);
+                    }
+                    if !uncond && idx + 1 < n {
+                        prop(idx + 1);
+                    }
+                } else if idx + 1 < n {
+                    prop(idx + 1);
+                }
+            }
+        }
+    }
+    has_class_ctor || (saw_load_this && fresh_puts > 0)
+}
+
 /// Emit an inline pure fast truthiness check storing `0`/`1` into `out_var`, or
 /// immediately bailing from the fast leaf on unhandled tags (BigInt/Symbol).
 fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
@@ -276,6 +446,26 @@ pub fn emit_fast_leaf_helper(
     fa: &FuncAnalysis,
     prefix: &str,
 ) {
+    emit_fast_leaf_inner(out, view, fa, prefix, false);
+}
+
+/// Emit a zero-frame speculative constructor helper (`{prefix}_fast_ctor_{fn_id}`).
+pub fn emit_fast_ctor_helper(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+    prefix: &str,
+) {
+    emit_fast_leaf_inner(out, view, fa, prefix, true);
+}
+
+fn emit_fast_leaf_inner(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+    prefix: &str,
+    is_ctor: bool,
+) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
     let has_new_obj = fa
@@ -284,20 +474,31 @@ pub fn emit_fast_leaf_helper(
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
     let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
     let has_alloc = has_new_obj || has_put;
-    let always_inline = is_always_inline_leaf(fa);
+    let always_inline = !is_ctor && is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
     } else {
         "IBEX_AOT_LEAF_LINK __attribute__((unused))"
     };
-    let _ = writeln!(
-        out,
-        "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
-    );
-    let _ = writeln!(
-        out,
-        "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2;"
-    );
+    if is_ctor {
+        let _ = writeln!(
+            out,
+            "{fn_attr} int {prefix}_fast_ctor_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret) {{"
+        );
+        let _ = writeln!(
+            out,
+            "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2; (void)a3;"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        );
+        let _ = writeln!(
+            out,
+            "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2;"
+        );
+    }
     if has_alloc {
         let _ = writeln!(out, "    uint32_t _fl_np0 = vm->nursery_ptr;");
         let _ = writeln!(out, "#define FL_BAIL() do {{ vm->nursery_ptr = _fl_np0; return 0; }} while (0)");
@@ -309,6 +510,7 @@ pub fn emit_fast_leaf_helper(
             0 => "a0",
             1 => "a1",
             2 => "a2",
+            3 if is_ctor => "a3",
             _ => "ETAG_UNDEFINED",
         };
         let _ = writeln!(out, "    uint64_t r{r} = {init};");
@@ -396,13 +598,10 @@ pub fn emit_fast_leaf_helper(
                 }
             }
             DecodedOp::LoadCell { dst, cell } => {
+                // Pass-4 verifier + IBS0 snapshot validation guarantee `r{cell}` is a live `CELL_UPVAL_CELL`.
                 let _ = writeln!(
                     out,
-                    "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) FL_BAIL();"
-                );
-                let _ = writeln!(
-                    out,
-                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8u, 4); r{dst} = unpack_sv(cage, _sv); }}"
+                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}"
                 );
             }
 
@@ -694,7 +893,22 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      uint32_t _psh = (uint32_t)(_phdr >> 32), _pic_ic = ((uint32_t)_phdr) >> 16; const Pic4 *_ppic = &ics[{ic}u];");
                 let _ = writeln!(out, "      int _pdone = 0;");
-                let _ = writeln!(out, "      for (int _pk = 0; _pk < 4; _pk++) {{");
+                if is_ctor {
+                    let _ = writeln!(out, "      const PicEntry *_pe0 = &_ppic->entries[0];");
+                    let _ = writeln!(out, "      if (__builtin_expect(_pe0->shape_id == _psh, 1)) {{");
+                    let _ = writeln!(out, "          uint32_t _pke = _pe0->kind_epoch, _pkd = _pke & 0xffu, _psl = _pe0->slot, _psv;");
+                    let _ = writeln!(out, "          if (__builtin_expect(_pkd == PIC_ADD_INLINE && (_pke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _psl < _pic_ic, 1)) {{");
+                    let _ = writeln!(out, "              if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
+                    let _ = writeln!(out, "              uint32_t _nsh = _pe0->aux_u32; memcpy(_po + 16 + (size_t)_psl * 4u, &_psv, 4); memcpy(_po + 4, &_nsh, 4); check_write_barrier(vm, cage, _poff, _psv); _pdone = 1;");
+                    let _ = writeln!(out, "          }} else if (_pkd == PIC_OWN_INLINE && _psl < _pic_ic) {{");
+                    let _ = writeln!(out, "              if (!try_pack_sv_fast(vm, cage, r{val}, &_psv)) FL_BAIL();");
+                    let _ = writeln!(out, "              memcpy(_po + 16 + (size_t)_psl * 4u, &_psv, 4); check_write_barrier(vm, cage, _poff, _psv); _pdone = 1;");
+                    let _ = writeln!(out, "          }}");
+                    let _ = writeln!(out, "      }}");
+                    let _ = writeln!(out, "      if (__builtin_expect(!_pdone, 0)) {{ for (int _pk = 0; _pk < 4; _pk++) {{");
+                } else {
+                    let _ = writeln!(out, "      for (int _pk = 0; _pk < 4; _pk++) {{");
+                }
                 let _ = writeln!(out, "          if (_ppic->entries[_pk].shape_id == _psh) {{");
                 let _ = writeln!(out, "              uint32_t _pke = _ppic->entries[_pk].kind_epoch, _pkd = _pke & 0xffu, _psl = _ppic->entries[_pk].slot, _psv;");
                 let _ = writeln!(out, "              if (_pkd == PIC_OWN_INLINE || _pkd == PIC_OWN_OVERFLOW) {{");
@@ -716,6 +930,9 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "              break;");
                 let _ = writeln!(out, "          }}");
                 let _ = writeln!(out, "      }}");
+                if is_ctor {
+                    let _ = writeln!(out, "      }}");
+                }
                 let _ = writeln!(out, "      if (__builtin_expect(!_pdone, 0)) FL_BAIL(); }}");
                 cached_objs.clear();
             }
@@ -762,16 +979,82 @@ pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves
     let _ = writeln!(out, "        default: return 0;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
+}
+
+/// Emit the bitmask table, forward declarations, and `{prefix}_IS_CTOR_LEAF` macro for fast ctors.
+pub fn emit_fast_ctor_decls(
+    out: &mut String,
+    prefix: &str,
+    dispatch_ctors: &[u32],
+    sharded_header: bool,
+) {
+    if dispatch_ctors.is_empty() {
+        return;
+    }
+    let max_ctor = dispatch_ctors.iter().copied().max().unwrap_or(0) + 1;
+    let nwords = (max_ctor as usize).div_ceil(64);
+    if sharded_header {
+        let _ = writeln!(
+            out,
+            "extern __attribute__((visibility(\"hidden\"))) const uint64_t {prefix}_ctor_bits[{nwords}];"
+        );
+        let _ = writeln!(
+            out,
+            "extern __attribute__((visibility(\"hidden\"))) int {prefix}_dispatch_fast_ctor(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret);"
+        );
+        for &cid in dispatch_ctors {
+            let _ = writeln!(
+                out,
+                "extern __attribute__((visibility(\"hidden\"))) int {prefix}_fast_ctor_{cid}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret);"
+            );
+        }
+    } else {
+        emit_ctor_bits_def(out, prefix, dispatch_ctors, "static");
+        let _ = writeln!(
+            out,
+            "static int {prefix}_dispatch_fast_ctor(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret);"
+        );
+    }
     let _ = writeln!(
         out,
-        "IBEX_AOT_LEAF_LINK __attribute__((noinline, unused)) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        "#define {prefix}_IS_CTOR_LEAF(fid) ((fid) < {max_ctor}u && (({prefix}_ctor_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))"
     );
-    let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;");
-    let _ = writeln!(out, "    const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
-    let _ = writeln!(out, "    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;");
-    let _ = writeln!(out, "    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4); uint32_t cfid = (uint32_t)(cw0 >> 32);");
-    let _ = writeln!(out, "    if (__builtin_expect(!{prefix}_IS_LEAF(cfid) || cl_mod != vm->cur_module_id || cfid >= vm->num_funcs || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || fp + 1 >= vm->frames_end || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 24u, 0)) return 0;");
-    let _ = writeln!(out, "    return {prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, a0, a1, a2, out_ret);");
+}
+
+/// Emit the `{prefix}_ctor_bits` bitset definition.
+pub fn emit_ctor_bits_def(out: &mut String, prefix: &str, dispatch_ctors: &[u32], linkage: &str) {
+    let max_ctor = dispatch_ctors.iter().copied().max().unwrap_or(0) + 1;
+    let nwords = (max_ctor as usize).div_ceil(64);
+    let mut words = vec![0u64; nwords];
+    for &cid in dispatch_ctors {
+        words[(cid as usize) >> 6] |= 1u64 << (cid & 63);
+    }
+    let _ = write!(out, "{linkage} const uint64_t {prefix}_ctor_bits[{nwords}] = {{");
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "UINT64_C(0x{w:016x})");
+    }
+    let _ = writeln!(out, "}};");
+}
+
+/// Emit `{prefix}_dispatch_fast_ctor`, routing `cfid` to its zero-frame `{prefix}_fast_ctor_{cid}`.
+pub fn emit_fast_ctor_dispatcher(out: &mut String, prefix: &str, dispatch_ctors: &[u32]) {
+    debug_assert!(!dispatch_ctors.is_empty());
+    let _ = writeln!(
+        out,
+        "IBEX_AOT_LEAF_LINK __attribute__((noinline, unused)) int {prefix}_dispatch_fast_ctor(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret) {{"
+    );
+    let _ = writeln!(out, "    switch (cfid) {{");
+    for &cid in dispatch_ctors {
+        let _ = writeln!(
+            out,
+            "        case {cid}u: {{ FuncExecMeta *lfm = &vm->funcs[{cid}u]; return (__builtin_expect(lfm->aot_fn == {prefix}_fn_{cid}, 1)) ? {prefix}_fast_ctor_{cid}(vm, cage, cl_off, lfm->ics, tv, a0, a1, a2, a3, out_ret) : 0; }}"
+        );
+    }
+    let _ = writeln!(out, "        default: return 0;");
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -873,4 +1156,48 @@ fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
     let _ = writeln!(out, "      }} }}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::analyze_function;
+    use ibex_bc::verify_module_header;
+    use ibex_compile::{CompileOptions, compile_source};
+
+    fn is_named_fast_ctor(src: &str, name: &str) -> bool {
+        let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
+        let view = verify_module_header(&ibc).expect("verify");
+        for id in 0..view.header.num_functions {
+            let meta = view.function_meta(id).unwrap();
+            if view
+                .string_entry(meta.name_str)
+                .is_some_and(|se| !se.is_two_byte && se.raw == name.as_bytes())
+            {
+                let fa = analyze_function(&view, id).expect("analyze");
+                return is_fast_ctor_candidate(&fa);
+            }
+        }
+        panic!("function {name} not found");
+    }
+
+    #[test]
+    fn fast_ctor_candidate_accepts_small_and_rejects_overflow_or_unsafe_mutation() {
+        assert!(is_named_fast_ctor(
+            "class OkCtor { constructor(a, b, c) { this.a = a; this.b = b; this.c = c; } }",
+            "OkCtor"
+        ));
+        assert!(!is_named_fast_ctor(
+            "function TooMany(v) { this.p0=v; this.p1=v; this.p2=v; this.p3=v; this.p4=v; this.p5=v; this.p6=v; this.p7=v; this.p8=v; this.p9=v; this.p10=v; this.p11=v; this.p12=v; }",
+            "TooMany"
+        ));
+        assert!(!is_named_fast_ctor(
+            "function NonFreshThenFallible(other, x) { other.k = x; this.a = other.m; }",
+            "NonFreshThenFallible"
+        ));
+        assert!(!is_named_fast_ctor(
+            "function MergeLosesFresh(other, c) { let obj = this; if (c) { obj = other; } obj.a = 1; obj.b = 2; }",
+            "MergeLosesFresh"
+        ));
+    }
 }

@@ -8,7 +8,6 @@ use crate::{
     CompileError, Result,
     ir::Label,
     lower::{Abrupt, Control, Finally, Lower},
-    opt,
     resumable::expr_suspends,
     scope::{ModuleExport, SynthId},
 };
@@ -452,6 +451,13 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let mark = self.mark();
         for variable in &declaration.declarations {
+            if declaration.kind == VariableDeclarationKind::Const
+                && let BindingPattern::BindingIdentifier(id) = &variable.id
+                && let Some(symbol) = id.symbol_id.get()
+                && self.analysis.is_elided_const(symbol)
+            {
+                continue;
+            }
             if let Some(initializer) = &variable.init {
                 let direct_reg = if declaration.kind != VariableDeclarationKind::Var
                     && let BindingPattern::BindingIdentifier(id) = &variable.id
@@ -649,7 +655,7 @@ impl<'a> Lower<'_, '_, 'a> {
             let mut seen = std::collections::HashSet::with_capacity(statement.cases.len());
             for (case, &label) in statement.cases.iter().zip(&labels) {
                 if let Some(test) = &case.test {
-                    if let Some(n) = opt::numeric_constant(test, self.boundary.is_some())
+                    if let Some(n) = self.numeric_constant(test)
                         && n.is_finite()
                         && n.fract() == 0.0
                         && n >= (i32::MIN as f64)

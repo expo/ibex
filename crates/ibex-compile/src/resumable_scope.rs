@@ -252,6 +252,9 @@ impl<'a> Analysis<'a> {
                 .collect();
             owned_syms.sort_unstable();
             for &sym in &owned_syms {
+                if self.is_elided_const(sym) {
+                    continue;
+                }
                 if !driver_uvs.contains(&sym) {
                     driver_uvs.push(sym);
                 }

@@ -54,7 +54,8 @@ pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatc
 const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-pub const IBEX_AOT_ABI_VERSION: u32 = 5;
+/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v7)
+pub const IBEX_AOT_ABI_VERSION: u32 = 7;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -106,8 +107,11 @@ struct PreparedModule<'a> {
     inline_leaves: Vec<u32>,
     dispatch_leaves: Vec<u32>,
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
+    dispatch_ctors: Vec<u32>,
+    dispatch_ctor_set: std::collections::BTreeSet<u32>,
     compiled_fns: std::collections::BTreeSet<u32>,
     unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32>,
+    unique_ctor_by_name: std::collections::BTreeMap<&'a [u8], u32>,
     upval_fn_hints: std::collections::BTreeMap<(u32, u8), u32>,
     num_leaves: Vec<(u32, u16, Option<u64>)>,
     numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
@@ -124,6 +128,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let mut compiled = Vec::with_capacity(nf as usize);
     let mut analyses = Vec::with_capacity(nf as usize);
     let mut fast_leaves = Vec::new();
+    let mut fast_ctors = Vec::new();
     let mut num_leaves: Vec<(u32, u16, Option<u64>)> = Vec::new();
     let mut numeric_twins: Vec<Option<direct_call::NumericTwinInfo>> = Vec::with_capacity(nf as usize);
     for id in 0..nf {
@@ -157,6 +162,9 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             if !skip_cold_boilerplate && analyze::is_aot_eligible(&fa) {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
+                }
+                if fast_leaf::is_fast_ctor_candidate(&fa) {
+                    fast_ctors.push(id);
                 }
                 if loop_opt_call::is_pure_numeric_leaf(&fa) {
                     let ib = loop_opt_call::pure_numeric_leaf_int_bound(&view, &fa);
@@ -208,6 +216,22 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             .collect()
     };
     let dispatch_leaf_set: std::collections::BTreeSet<u32> = dispatch_leaves.iter().copied().collect();
+    let dispatch_ctors: Vec<u32> = if fast_ctors.len() <= fast_leaf::MAX_DISPATCH_FAST_CTORS {
+        fast_ctors
+    } else {
+        let hot_callees = active_fb.map(pgo_feedback::PgoFeedback::hot_callees);
+        let mut ranked: Vec<(std::cmp::Reverse<u64>, u32, u32)> = fast_ctors
+            .into_iter()
+            .map(|id| {
+                let fa = analyses[id as usize].as_ref().unwrap();
+                let hits = hot_callees.as_ref().and_then(|m| m.get(&id).copied()).unwrap_or(0);
+                (std::cmp::Reverse(hits), fa.meta.code_len, id)
+            })
+            .collect();
+        ranked.sort_unstable();
+        ranked.into_iter().take(fast_leaf::MAX_DISPATCH_FAST_CTORS).map(|(_, _, id)| id).collect()
+    };
+    let dispatch_ctor_set: std::collections::BTreeSet<u32> = dispatch_ctors.iter().copied().collect();
     let compiled_fns: std::collections::BTreeSet<u32> = (0..nf).filter(|&id| compiled[id as usize]).collect();
     let mut name_counts: std::collections::BTreeMap<&'a [u8], u32> = std::collections::BTreeMap::new();
     for id in 0..nf {
@@ -221,13 +245,20 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         }
     }
     let mut unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32> = std::collections::BTreeMap::new();
+    let mut unique_ctor_by_name: std::collections::BTreeMap<&'a [u8], u32> = std::collections::BTreeMap::new();
+    const NON_CTOR_MASK: u16 =
+        ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR;
     for fa in analyses.iter().flatten() {
-        if (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0
-            && let Some(se) = view.string_entry(fa.meta.name_str)
+        if let Some(se) = view.string_entry(fa.meta.name_str)
             && !se.is_two_byte
             && name_counts.get(se.raw).copied() == Some(1)
         {
-            unique_fn_by_name.insert(se.raw, fa.fn_id);
+            if (fa.meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 {
+                unique_fn_by_name.insert(se.raw, fa.fn_id);
+            }
+            if (fa.meta.flags & NON_CTOR_MASK) == 0 {
+                unique_ctor_by_name.insert(se.raw, fa.fn_id);
+            }
         }
     }
     let upval_fn_hints = infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
@@ -240,8 +271,11 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         inline_leaves,
         dispatch_leaves,
         dispatch_leaf_set,
+        dispatch_ctors,
+        dispatch_ctor_set,
         compiled_fns,
         unique_fn_by_name,
+        unique_ctor_by_name,
         upval_fn_hints,
         num_leaves,
         numeric_twins,
@@ -544,8 +578,9 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         emit_leaf_bits_def(&mut out, prefix, &prep.dispatch_leaves, "static");
         let _ = writeln!(out, "#define {prefix}_IS_LEAF(fid) ((fid) < {max_leaf}u && (({prefix}_leaf_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))");
         let _ = writeln!(out, "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
-        let _ = writeln!(out, "static int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
     }
+    let has_dispatch_ctors = !prep.dispatch_ctors.is_empty();
+    fast_leaf::emit_fast_ctor_decls(&mut out, prefix, &prep.dispatch_ctors, false);
     if prep.numeric_twins.iter().any(|t| t.is_some()) {
         direct_call::emit_numeric_twin_ctx_typedef(&mut out, prefix);
     }
@@ -553,7 +588,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         direct_call::emit_numeric_twin_decl(&mut out, twin, prefix);
     }
     out.push('\n');
-    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves);
+    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut out, &prep.view, fa, prefix);
@@ -575,12 +610,22 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     if has_dispatch_leaves {
         fast_leaf::emit_fast_leaf_dispatcher(&mut out, prefix, &prep.dispatch_leaves);
     }
+    for &cid in &prep.dispatch_ctors {
+        if let Some(fa) = prep.analyses[cid as usize].as_ref() {
+            fast_leaf::emit_fast_ctor_helper(&mut out, &prep.view, fa, prefix);
+        }
+    }
+    if has_dispatch_ctors {
+        fast_leaf::emit_fast_ctor_dispatcher(&mut out, prefix, &prep.dispatch_ctors);
+    }
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
+        dispatch_ctor_set: &prep.dispatch_ctor_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        unique_ctor_by_name: &prep.unique_ctor_by_name,
         upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
@@ -832,7 +877,7 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     // Apple clang outlines repeated machine code on arm64 even at -O2, which puts extra calls on
     // hot paths: V8-v7 Crypto and EarleyBoyer lose about 25%.
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    if !opts.optimize_size {
+    if !opts.optimize_size && opts.cc.as_deref().is_none_or(|cc| cc.contains("clang")) {
         cmd.arg("-mno-outline");
     }
     if let Some(ref cpu) = opts.target_cpu {
@@ -934,17 +979,18 @@ fn compile_aot_sharded(
         let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) const uint64_t {prefix}_leaf_bits[{nwords}];");
         let _ = writeln!(hdr, "#define {prefix}_IS_LEAF(fid) ((fid) < {max_leaf}u && (({prefix}_leaf_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))");
         let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
-        let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
         for &lid in &prep.dispatch_leaves {
             if !inline_set.contains(&lid) {
                 let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_fast_leaf_{lid}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
             }
         }
     }
+    let has_dispatch_ctors = !prep.dispatch_ctors.is_empty();
+    fast_leaf::emit_fast_ctor_decls(&mut hdr, prefix, &prep.dispatch_ctors, true);
     if prep.numeric_twins.iter().any(|t| t.is_some()) {
         direct_call::emit_numeric_twin_ctx_typedef(&mut hdr, prefix);
     }
-    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves);
+    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut hdr, &prep.view, fa, prefix);
@@ -975,6 +1021,15 @@ fn compile_aot_sharded(
             }
         }
         fast_leaf::emit_fast_leaf_dispatcher(&mut entry_c, prefix, &prep.dispatch_leaves);
+    }
+    if has_dispatch_ctors {
+        fast_leaf::emit_ctor_bits_def(&mut entry_c, prefix, &prep.dispatch_ctors, "IBEX_AOT_LEAF_LINK");
+        for &cid in &prep.dispatch_ctors {
+            if let Some(fa) = prep.analyses[cid as usize].as_ref() {
+                fast_leaf::emit_fast_ctor_helper(&mut entry_c, &prep.view, fa, prefix);
+            }
+        }
+        fast_leaf::emit_fast_ctor_dispatcher(&mut entry_c, prefix, &prep.dispatch_ctors);
     }
     emit_module_footer(&mut entry_c, ibc_bytes, prep, emit_opts);
     let mut shard_files: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1008,7 +1063,9 @@ fn compile_aot_sharded(
     let call_hints = emit::ModuleCallHints {
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
+        dispatch_ctor_set: &prep.dispatch_ctor_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        unique_ctor_by_name: &prep.unique_ctor_by_name,
         upval_fn_hints: &prep.upval_fn_hints,
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,

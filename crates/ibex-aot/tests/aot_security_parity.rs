@@ -125,7 +125,11 @@ console.log([
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(
         c_src.contains("FLAG_FROZEN") && c_src.contains("PTAG_CELL"),
-        "expected FLAG_FROZEN and PTAG_CELL defense-in-depth guards in emitted AOT C"
+        "expected FLAG_FROZEN guard and PTAG_CELL allocation in emitted AOT C"
+    );
+    assert!(
+        !c_src.contains("return DISPATCH_VERIFY_ERR"),
+        "verified LoadCell/StoreCell fast paths should not emit redundant per-access DISPATCH_VERIFY_ERR returns"
     );
     let interp_out = run_interpreted(&ibc);
     assert_eq!(
@@ -216,4 +220,107 @@ fn aot_backward_exception_handler_charges_fuel_and_terminates() {
         stderr.contains("fuel") || stderr.contains("budget") || stderr.contains("Budget"),
         "expected budget exhaustion error from AOT binary, got stderr: {stderr}"
     );
+}
+
+#[test]
+fn aot_rejects_forged_cell_bytecode_and_passes_ubsan_gc_stress_cell_writes() {
+    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+
+    // 1. Forged .ibc with non-cell LoadCell / StoreCell MUST be rejected by emit_c_module.
+    for is_store in [false, true] {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let mut em = Emitter::new();
+        em.emit_u8_i8(Opcode::LoadI8, 0, 8);
+        if is_store {
+            em.emit_u8_u8(Opcode::StoreCell, 0, 0);
+            em.emit0(Opcode::RetUndef);
+        } else {
+            em.emit_u8_u8(Opcode::LoadCell, 1, 0);
+            em.emit_u8(Opcode::Ret, 1);
+        }
+        let fid = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let ibc = mb.finish();
+        assert!(
+            ibex_aot::emit_c_module(&ibc).is_err(),
+            "ibex-aot must reject forged non-cell LoadCell/StoreCell before C emission"
+        );
+    }
+
+    // 2. Heavy LoadCell/StoreCell across nursery & old-gen cells (SMIs, BoxedDoubles, objects,
+    //    strings) in a >96-function module (`use_ool_helpers = true`) under UBSan + both normal
+    //    GC and `IBEX_GC_STRESS=1` MUST exercise the inline write-barrier prefilter and match
+    //    the interpreter exactly.
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("cell_ubsan_gc");
+    let mut src = String::from(
+        "let counter = 0;\nlet acc = 0.5;\nlet lastObj = { v: 0 };\nlet lastStr = \"init\";\n",
+    );
+    for i in 0..100 {
+        src.push_str(&format!("function pad{i}(x) {{ return x + {i}; }}\n"));
+    }
+    src.push_str(
+        r#"
+function step(i) {
+  counter = counter + 1;
+  acc = acc + 0.25 + (i & 3) * 0.125;
+  if ((i & 7) === 0) {
+    lastObj = { v: counter, s: lastStr, p: pad0(i) + pad1(i) };
+    lastStr = "k" + counter;
+  } else if ((i & 7) === 3) {
+    lastObj = { v: counter + 10, s: lastStr, p: pad2(i) };
+    lastStr = "m" + counter;
+  }
+  return counter + acc + lastObj.v;
+}
+
+let total = 0;
+for (let i = 0; i < 600; i++) {
+  total += step(i);
+}
+console.log(counter + ":" + acc + ":" + lastObj.v + ":" + lastStr + ":" + Math.round(total));
+"#,
+    );
+    let ibc = compile_source(&src, &CompileOptions::default()).unwrap();
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("ibex_aot_store_slot(vm, cage, (uint32_t)r"), "expected StoreCell to use the shared slot store");
+    assert!(
+        !c_src.contains("_ool_store_cell"),
+        "removed _ool_store_cell helper should not appear in emitted AOT C"
+    );
+    let interp_out = run_interpreted(&ibc);
+    let bin = dir.path().join("cell_ubsan_gc_bin");
+    ibex_aot::compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for gc_stress in [false, true] {
+        let mut cmd = Command::new(&bin);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "AOT UBSan (gc_stress={gc_stress}) cell binary failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
 }
