@@ -77,6 +77,12 @@ IBEX_ALWAYS_INLINE int aot_get_callee(
     return ibex_aot_get_callee(vm, cage, ov, atom_id, pic, out_val);
 }
 
+/* ibex_aot_ool_truthy with booleans (ETAG_FALSE/ETAG_TRUE) inline. */
+IBEX_ALWAYS_INLINE uint32_t aot_truthy_fast(VmState *vm, const uint8_t *cage, uint64_t v) {
+    if (__builtin_expect((v & ~UINT64_C(1)) == ETAG_BOOL, 1)) return (uint32_t)(v & 1u);
+    return ibex_aot_ool_truthy(vm, cage, v);
+}
+
 /* The headers above inline these for the interpreter, where each has a handful of users. */
 #define unpack_sv aot_unpack_sv
 #define inline_str_strict_eq ibex_aot_str_eq

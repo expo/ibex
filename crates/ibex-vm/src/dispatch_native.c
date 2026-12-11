@@ -134,6 +134,22 @@ int ibex_try_call_native_fast(
     } else if (bid == BID_MATH_CEIL && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0])));
         return 1;
+    } else if (bid == BID_MATH_TRUNC && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(trunc(u64_to_f64(slow_args[0])));
+        return 1;
+    } else if (bid == BID_MATH_SIGN && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
+        double x = u64_to_f64(slow_args[0]);
+        *out_res = f64_to_u64((x != x || x == 0.0) ? x : (x > 0.0 ? 1.0 : -1.0));
+        return 1;
+    } else if (bid == BID_MATH_ATAN2 && slow_argc >= 2u
+        && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(atan2(u64_to_f64(slow_args[0]), u64_to_f64(slow_args[1])));
+        return 1;
+    } else if (bid == BID_MATH_HYPOT && slow_argc == 2u
+        && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
+        double x = u64_to_f64(slow_args[0]), y = u64_to_f64(slow_args[1]);
+        *out_res = f64_to_u64((isinf(x) || isinf(y)) ? INFINITY : hypot(x, y));
+        return 1;
     } else if (bid == BID_MATH_ROUND && slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
         double x = u64_to_f64(slow_args[0]), r;
         if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) r = x;
@@ -1392,6 +1408,20 @@ int ibex_try_call_native_or_cap_fast(
     }
     if (nbid == BID_MATH_CEIL && argc >= 1u && args[0] < FIRST_TAG_BITS) {
         *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == BID_MATH_TRUNC && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        *out_res = f64_to_u64(trunc(u64_to_f64(args[0])));
+        return 1;
+    }
+    if (nbid == BID_MATH_IMUL && argc >= 2u && args[0] < FIRST_TAG_BITS && args[1] < FIRST_TAG_BITS) {
+        int32_t ia = js_to_i32(u64_to_f64(args[0])), ib = js_to_i32(u64_to_f64(args[1]));
+        *out_res = f64_to_u64((double)(int32_t)((uint32_t)ia * (uint32_t)ib));
+        return 1;
+    }
+    if (nbid == BID_MATH_CLZ32 && argc >= 1u && args[0] < FIRST_TAG_BITS) {
+        uint32_t u = (uint32_t)js_to_i32(u64_to_f64(args[0]));
+        *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
         return 1;
     }
     if ((nbid == BID_STRING_INDEX_OF || nbid == BID_STRING_INCLUDES) && argc == 1u) {
