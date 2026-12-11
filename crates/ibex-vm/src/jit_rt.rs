@@ -369,6 +369,12 @@ unsafe extern "C" {
         out_val: *mut u64,
     ) -> i32;
     fn ibex_jit_iter_close(vm: *mut VmState, iter_v: u64, flags: u32) -> i32;
+    fn ibex_jit_instanceof(vm: *mut VmState, lhs: u64, rhs: u64) -> u32;
+    fn ibex_jit_in(vm: *mut VmState, key: u64, obj: u64) -> u32;
+    fn ibex_jit_strict_eq(vm: *mut VmState, a: u64, b: u64) -> u32;
+    fn ibex_jit_get_length(vm: *mut VmState, ov: u64) -> u64;
+    fn ibex_jit_array_push(vm: *mut VmState, arr_v: u64, val_v: u64) -> i32;
+    fn ibex_jit_call_builtin(vm: *mut VmState, bid: u32, args: *const u64, argc: u32) -> u64;
 }
 
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
@@ -390,17 +396,17 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(slow::ibex_slow_num_unop as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_to_number as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_to_bool as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_strict_eq as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_strict_eq as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_abstract_eq as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_lt as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_le as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_gt as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_ge as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_typeof as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_instanceof as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_in as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_instanceof as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_in as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_load_str as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_get_length as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_get_length as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_get_by_id as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_get_global_by_id as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_put_by_id as *const core::ffi::c_void),
@@ -410,14 +416,14 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(slow::ibex_slow_new_object_buf as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_new_array as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_new_array_buf as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_array_push as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_array_push as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_new_closure as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_new_closure1 as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_new_cell as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_store_cell as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_call_native as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_construct as *const core::ffi::c_void),
-        SyncPtr(slow::ibex_slow_call_builtin as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_call_builtin as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_verify_fn as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_get_by_id as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_put_by_id as *const core::ffi::c_void),

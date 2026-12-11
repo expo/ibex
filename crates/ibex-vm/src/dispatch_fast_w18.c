@@ -353,18 +353,18 @@ int ibex_try_coll_grow_and_insert_fast(
     uint32_t clive, ent_off;
     memcpy(&clive, col + OFF_HDR_EXTRA, 4);
     memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
-    if (ent_off == 0u || clive >= 255u) return 0;
+    if (ent_off == 0u || clive >= 1023u) return 0;
     uint8_t *ent = cage + ent_off;
     uint32_t ecap, elen;
     memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
     uint32_t stride = is_map ? 2u : 1u;
-    if (elen > ecap || elen > 510u) return 0;
+    if (elen > ecap || elen > 2046u) return 0;
     const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
-    uint32_t live_idx[256], live_hash[256], live_cnt = 0u;
+    uint32_t live_idx[1024], live_hash[1024], live_cnt = 0u;
     for (uint32_t i = 0u; i + stride <= elen; i += stride) {
         uint32_t sv = eslots[i];
         if (sv == SV_EMPTY) continue;
-        if (live_cnt >= 255u) return 0;
+        if (live_cnt >= 1023u) return 0;
         uint32_t h;
         if (!coll_hash_sv_1b_or_num(vm, cage, sv, &h)) return 0;
         live_idx[live_cnt] = i;
@@ -383,12 +383,12 @@ int ibex_try_coll_grow_and_insert_fast(
     if (need_grow_ent) {
         new_ecap = (ecap < 8u) ? 16u : (ecap * 2u);
         while (new_ecap < elen + stride) new_ecap <<= 1;
-        if (new_ecap > 512u) return 0;
+        if (new_ecap > 2048u) return 0;
     }
     uint32_t new_live = clive + 1u;
     uint32_t hcap = 8u;
     while (new_live * 4u >= hcap * 3u) hcap <<= 1;
-    if (hcap > 512u) return 0;
+    if (hcap > 2048u) return 0;
     uint32_t ent_sz = need_grow_ent ? ((16u + new_ecap * 4u + 7u) & ~7u) : 0u;
     uint32_t ht_sz = (16u + hcap * 4u + 7u) & ~7u;
     uint32_t tot_sz = ent_sz + ht_sz;

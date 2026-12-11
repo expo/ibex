@@ -268,7 +268,7 @@ typedef struct {
 
 typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;
 typedef struct { uint64_t callback, arg; uint32_t child, pad; } CMicrotaskJob;
-typedef struct { uint32_t rhs_props_shape, proto_epoch; uint16_t proto_slot, flags; uint32_t pad; } InstanceOfEntry;
+typedef struct { uint32_t rhs_props_shape, proto_epoch; uint16_t proto_slot, flags; uint32_t rhs_proto; } InstanceOfEntry;
 
 struct VmState {
     void *vm_ptr;

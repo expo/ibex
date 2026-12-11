@@ -13,14 +13,8 @@
 
 #define COLL_BUCKET_TOMB (((uint32_t)(-1) << 3) | 4u)
 
-static inline uint32_t mix32_coll(uint32_t x) {
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
+static inline uint32_t mix32_coll(uint32_t x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+extern int ibex_try_coll_obj_grow_and_insert_fast(VmState *vm, uint8_t *cage, uint32_t col_off, uint32_t is_map, uint32_t is_weak, uint32_t ksv, uint32_t val_sv);
 
 /* @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — PTAG_OBJECT Map/Set/WeakMap C fast paths */
 int ibex_try_call_coll_obj_fast(
@@ -179,6 +173,7 @@ int ibex_try_call_coll_obj_fast(
                     *out_res = slow_this;
                     return 1;
                 }
+                if (ibex_try_coll_obj_grow_and_insert_fast(vm, cage, col_off, is_map, is_weak, ksv, val_sv)) { *out_res = slow_this; return 1; }
             }
         } else if (elen <= 32u) {
             for (uint32_t i = 0u; i + stride <= elen; i += stride) {
@@ -208,6 +203,7 @@ int ibex_try_call_coll_obj_fast(
                 *out_res = slow_this;
                 return 1;
             }
+            if (ibex_try_coll_obj_grow_and_insert_fast(vm, cage, col_off, is_map, is_weak, ksv, val_sv)) { *out_res = slow_this; return 1; }
         }
         return 0;
     }

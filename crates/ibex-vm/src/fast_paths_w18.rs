@@ -452,6 +452,13 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
             }
         }
     }
+    if (dirty & 2048) != 0 {
+        for e in vm.caches.instanceof_cache.iter_mut() {
+            if e.rhs_props_shape != 0 && is_n(e.rhs_proto) {
+                *e = crate::abi::InstanceOfEntry::default();
+            }
+        }
+    }
     if vm.state.args_cache_epoch != 0 {
         let iter_n = ibex_value::SmallValue(vm.state.args_iter_sv)
             .as_ptr()
@@ -500,12 +507,52 @@ pub(crate) fn record_instanceof_cache(
         },
         _ => return,
     };
-    if rproto != vm.roots.intrinsics.function_proto || rprops.is_null() {
+    let fp = vm.roots.intrinsics.function_proto;
+    if fp.is_null() || rproto.is_null() || rprops.is_null() {
         return;
     }
-    let fp = vm.roots.intrinsics.function_proto;
-    if fp.is_null() {
-        return;
+    // Walk `rproto` up to `Function.prototype` (1..=4 hops, covering `Uint8Array -> %TypedArray%`,
+    // `RangeError -> Error`, and ES6 `class Sub extends Base`), ensuring no intermediate object
+    // shadows `[Symbol.hasInstance]`.
+    if rproto != fp {
+        let mut cur = rproto;
+        let mut reached_fp = false;
+        for _ in 0..4 {
+            if cur == fp {
+                reached_fp = true;
+                break;
+            }
+            if cur.is_null() {
+                break;
+            }
+            let craw = vm.heap.ptr_to_raw(cur);
+            let chdr = unsafe { *(craw as *const CellHeader) };
+            let (cprops, cnext) = match chdr.kind() {
+                Some(CellKind::Object) => unsafe {
+                    let o = &*(craw as *const ibex_heap::ObjectCell);
+                    (cur, o.proto)
+                },
+                Some(CellKind::Closure) => unsafe {
+                    let c = &*(craw as *const ibex_heap::ClosureCell);
+                    (c.props, c.proto)
+                },
+                Some(CellKind::NativeFn) => unsafe {
+                    let n = &*(craw as *const ibex_heap::NativeFnCell);
+                    (n.props, n.proto)
+                },
+                _ => break,
+            };
+            if !cprops.is_null() {
+                let csh = unsafe { (*(vm.heap.ptr_to_raw(cprops) as *const CellHeader)).extra };
+                if vm.shapes.lookup(csh, a_has_inst).is_some() {
+                    return;
+                }
+            }
+            cur = cnext;
+        }
+        if !reached_fp {
+            return;
+        }
     }
     let fphdr = unsafe { *(vm.heap.ptr_to_raw(fp) as *const CellHeader) };
     if fphdr.kind() != Some(CellKind::Object) {
@@ -534,8 +581,7 @@ pub(crate) fn record_instanceof_cache(
     let Some(pdesc) = vm.shapes.lookup(psh, vm.wk.prototype) else {
         return;
     };
-    let icap = phdr.aux() as usize;
-    if (pdesc.attrs & crate::shape::PROP_ACCESSOR) != 0 || (pdesc.slot as usize) >= icap {
+    if (pdesc.attrs & crate::shape::PROP_ACCESSOR) != 0 || pdesc.slot > u16::MAX as u32 {
         return;
     }
     let idx = (psh.wrapping_mul(2654435761) as usize) & (crate::abi::INSTANCEOF_CACHE_LEN - 1);
@@ -544,7 +590,7 @@ pub(crate) fn record_instanceof_cache(
         proto_epoch: vm.shapes.proto_epoch,
         proto_slot: pdesc.slot as u16,
         flags: 1,
-        pad: 0,
+        rhs_proto: rproto.raw(),
     };
     vm.caches_dirty |= 2048;
 }
@@ -791,6 +837,100 @@ mod wave18_tests {
             let g = Value::from_object(vm.roots.intrinsics.global_obj);
             let a_val = crate::object::get_prop_by_atom(&mut vm, g, a);
             assert_eq!(vm.format_value(a_val), "22", "gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
+    fn wave25b_instanceof_subclass_overflow_coll_grow_and_jit_helpers() {
+        let src = r#"
+            // 1. instanceof on Date, Uint8Array, ArrayBuffer, RangeError, ES6 class Sub extends Base,
+            //    overflow .prototype slot (> inline cap), custom [Symbol.hasInstance], and non-object LHS
+            class Base { constructor(v) { this.v = v; } }
+            class Mid extends Base {}
+            class Sub extends Mid {}
+            class CustomHi {
+                static [Symbol.hasInstance](x) { return typeof x === "number" && x > 10; }
+            }
+            function BigCtor() { this.ok = 1; }
+            for (let i = 0; i < 24; i++) BigCtor["p" + i] = i;
+            function OvProto() { this.k = 2; }
+            for (let i = 0; i < 20; i++) OvProto["x" + i] = i;
+            const d = new Date(0);
+            const u8 = new Uint8Array(4);
+            const ab = new ArrayBuffer(8);
+            const re = new RangeError("oob");
+            const sub = new Sub(7);
+            const bc = new BigCtor();
+            const ov = new OvProto();
+            let instOk = 0;
+            for (let i = 0; i < 6; i++) {
+                if (d instanceof Date && !(d instanceof RegExp)) instOk++;
+                if (u8 instanceof Uint8Array && !(u8 instanceof Int32Array)) instOk++;
+                if (ab instanceof ArrayBuffer && !(ab instanceof Uint8Array)) instOk++;
+                if (re instanceof RangeError && re instanceof Error) instOk++;
+                if (sub instanceof Sub && sub instanceof Mid && sub instanceof Base && sub instanceof Object) instOk++;
+                if (bc instanceof BigCtor && ov instanceof OvProto) instOk++;
+                if ((42 instanceof CustomHi) && !(5 instanceof CustomHi)) instOk++;
+                if (!(null instanceof Date) && !(123 instanceof Sub) && !("x" instanceof Base)) instOk++;
+            }
+
+            // 2. Object-keyed Map / Set / WeakMap growth past linear(<=3) -> hashed(8 -> 16 -> 64 -> 128)
+            const objMap = new Map();
+            const objSet = new Set();
+            const wm = new WeakMap();
+            const keys = [];
+            for (let i = 0; i < 96; i++) {
+                const k = { id: i };
+                keys.push(k);
+                objMap.set(k, i * 2 + 0.5);
+                objSet.add(k);
+                wm.set(k, i + 10);
+            }
+            // Trigger nursery churn to exercise obj_hash_epoch + minor-GC rehash
+            for (let i = 0; i < 200; i++) ({ a: i, b: "s" + i });
+            let objCollSum = 0;
+            for (let i = 0; i < keys.length; i++) {
+                if (objSet.has(keys[i])) objCollSum += objMap.get(keys[i]) + wm.get(keys[i]);
+            }
+
+            // 3. String/number Map growth past 256 -> 320 entries (widened 1024 C cap)
+            const bigMap = new Map();
+            for (let i = 0; i < 320; i++) bigMap.set("key_" + i, i);
+            let bigSum = 0;
+            for (let i = 0; i < 320; i++) bigSum += bigMap.get("key_" + i);
+
+            // 4. Helper paths hot in JIT: in, === on strings, arguments.length, Array.push growth, spread Map/Set/Array
+            function hotHelper(a, b) {
+                let s = arguments.length;
+                const obj = { alpha: 1, beta: 2 };
+                if ("alpha" in obj && !("gamma" in obj)) s += 10;
+                const arr = [1, 2, 3];
+                if (1 in arr && !(9 in arr)) s += 20;
+                const s1 = "hello_" + a;
+                const s2 = "hello_" + b;
+                if (s1 === s2) s += 30;
+                const grown = [];
+                for (let i = 0; i < 12; i++) grown.push(i);
+                const spreadArr = [...grown];
+                const m2 = new Map([["a", 1], ["b", 2]]);
+                const spreadMap = [...m2];
+                const nonExt = Object.preventExtensions([1, 2]);
+                let nonExtThrew = false;
+                try { nonExt.push(3); } catch (e) { nonExtThrew = e instanceof TypeError; }
+                return s + spreadArr.length + spreadMap.length + (nonExtThrew ? 100 : 0);
+            }
+            let jitSum = 0;
+            for (let i = 0; i < 8; i++) jitSum += hotHelper("w25", "w25");
+
+            globalThis.__out = JSON.stringify({
+                instOk, objMapSize: objMap.size, objSetSize: objSet.size,
+                objCollSum, bigMapSize: bigMap.size, bigSum, jitSum
+            });
+        "#;
+        let expected = r#"{"instOk":48,"objMapSize":96,"objSetSize":96,"objCollSum":14688,"bigMapSize":320,"bigSum":51040,"jitSum":1408}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave25b gc_stress={gc_stress}");
         }
     }
 }

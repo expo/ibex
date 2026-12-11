@@ -1234,15 +1234,15 @@ int ibex_rt_instanceof_fast(
     uint32_t rproto, rprops;
     memcpy(&rproto, ro + 8, 4);
     memcpy(&rprops, ro + 16, 4);
-    if (rproto != vm->function_proto || rprops == 0u) return 0;
+    if (rproto == 0u || rprops == 0u) return 0;
     const uint8_t *po = cage + rprops;
     uint64_t ph0; memcpy(&ph0, po, 8);
     uint32_t pmeta = (uint32_t)ph0, psh = (uint32_t)(ph0 >> 32);
     if ((pmeta & 0xffu) != CELL_OBJECT || psh == 0u) return 0;
-    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 15u];
+    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 63u];
     if (__builtin_expect(
             e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch
-                || (uint32_t)e->proto_slot >= (pmeta >> 16),
+                || e->rhs_proto != rproto,
             0)) {
         return 0;
     }
@@ -1251,7 +1251,17 @@ int ibex_rt_instanceof_fast(
         *out_res = 0u;
         return 1;
     }
-    uint32_t psv; memcpy(&psv, po + 16 + (size_t)e->proto_slot * 4u, 4);
+    uint32_t psl = (uint32_t)e->proto_slot, picap = pmeta >> 16, psv;
+    if (__builtin_expect(psl < picap, 1)) {
+        memcpy(&psv, po + 16 + (size_t)psl * 4u, 4);
+    } else {
+        uint32_t ov_off; memcpy(&ov_off, po + 8, 4);
+        if (ov_off == 0u) return 0;
+        uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+        uint32_t oidx = psl - picap;
+        if (oidx >= ov_len) return 0;
+        memcpy(&psv, cage + ov_off + 16 + (size_t)oidx * 4u, 4);
+    }
     if (__builtin_expect((psv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
     uint32_t target_proto = psv & ~7u;
     const uint8_t *lo = cage + (uint32_t)lhs;
@@ -1259,6 +1269,10 @@ int ibex_rt_instanceof_fast(
     uint32_t lk = lmeta & 0xffu, cur;
     if (lk == CELL_OBJECT) {
         memcpy(&cur, lo + 12, 4);
+    } else if (lk == CELL_TYPED_ARRAY) {
+        memcpy(&cur, lo + OFF_TA_PROTO, 4);
+    } else if (lk == CELL_ARRAY_BUFFER) {
+        memcpy(&cur, lo + OFF_AB_PROTO, 4);
     } else if (lk == CELL_ARRAY || lk == CELL_PROMISE || lk == CELL_MAP || lk == CELL_SET
                || lk == CELL_WEAKMAP || lk == CELL_REGEXP || lk == CELL_CLOSURE
                || lk == CELL_NATIVE_FN) {

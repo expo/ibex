@@ -239,8 +239,8 @@ pub struct ObjectAssignEntry {
     pub dst_slots: [u8; 24],
 }
 
-/// 16-entry shape-keyed zero-FFI `instanceof` cache (`LLP 0023`).
-pub const INSTANCEOF_CACHE_LEN: usize = 16;
+/// 64-entry shape-keyed zero-FFI `instanceof` cache (`LLP 0023`).
+pub const INSTANCEOF_CACHE_LEN: usize = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -249,7 +249,8 @@ pub struct InstanceOfEntry {
     pub proto_epoch: u32,
     pub proto_slot: u16,
     pub flags: u16,
-    pub pad: u32,
+    /// Expected `rhs.proto` (e.g. `Function.prototype`, `%TypedArray%`, `Error`, or base class ctor).
+    pub rhs_proto: u32,
 }
 
 /// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
