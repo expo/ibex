@@ -89,7 +89,23 @@ fn emit_elf64(
         fn_offsets.push((cc.fn_id, off, cc.bytes.len()));
     }
 
-    // Align and emit `main` trampoline in `.text` calling `ibex_aot_main`.
+    // Align and embed shared x86-64 VM stub blob ONCE in `.text` (`LLP 0030.001` §2.3) so Arm A
+    // `.o` binaries use the exact same `VmState::jit_stubs` table as Arm B runtime W^X JIT!
+    let mut stub_offsets: Vec<usize> = Vec::new();
+    let mut stub_blob_off = 0usize;
+    let mut stub_blob_len = 0usize;
+    if arch == TargetArch::X86_64 {
+        let blob = crate::arch::x86_64_vm_stubs::build_x86_64_shared_stubs();
+        while (text.len() & 15) != 0 {
+            text.push(0x90);
+        }
+        stub_blob_off = text.len();
+        stub_blob_len = blob.bytes.len();
+        text.extend_from_slice(&blob.bytes);
+        stub_offsets.extend(blob.offsets.iter().map(|&o| stub_blob_off + o));
+    }
+
+    // Align and emit `main` trampoline in `.text` calling `ibex_aot_main` (or `ibex_aot_main_ssa` on x86_64).
     while (text.len() & 15) != 0 {
         text.push(if arch == TargetArch::X86_64 { 0x90 } else { 0x00 });
     }
@@ -104,8 +120,9 @@ fn emit_elf64(
     //   4: GLOBAL ibex_ssa_ibc (in .rodata, off=0)
     //   5: GLOBAL ibex_ssa_fns (in .data.rel.ro, off=0)
     //   6: GLOBAL main (in .text, off=main_off)
-    //   7: GLOBAL UND ibex_aot_main
-    //   8..: GLOBAL ibex_ssa_fn_<id>
+    //   7: GLOBAL UND ibex_aot_main (or ibex_aot_main_ssa on x86_64)
+    //   8: GLOBAL ibex_ssa_stubs (in .data.rel.ro, off=num_funcs*8, size=stub_offsets.len()*8)
+    //   9..: GLOBAL ibex_ssa_fn_<id>
     const SYM_TEXT: u32 = 1;
     const SYM_RODATA: u32 = 2;
     const SYM_DATAREL: u32 = 3;
@@ -113,11 +130,17 @@ fn emit_elf64(
     const SYM_FNS: u32 = 5;
     const SYM_MAIN: u32 = 6;
     const SYM_AOT_MAIN: u32 = 7;
+    const SYM_STUBS: u32 = 8;
 
     match arch {
         TargetArch::X86_64 => {
-            // sub rsp, 8 (align stack to 16B before call)
-            text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
+            // `sub rsp, 24` keeps stack 16B-aligned after `call` (8 + 24 = 32B) and gives `[rsp+0]` for 7th arg!
+            text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x18]);
+            // lea rax, [rip + ibex_ssa_stubs]; mov [rsp + 0], rax (7th arg = stubs_ptr!)
+            text.extend_from_slice(&[0x48, 0x8D, 0x05]);
+            text_relas.push((text.len() as u64, SYM_STUBS, 2 /* R_X86_64_PC32 */, -4));
+            text.extend_from_slice(&0i32.to_le_bytes());
+            text.extend_from_slice(&[0x48, 0x89, 0x04, 0x24]);
             // lea rdi, [rip + disp32]  -> R_X86_64_PC32(SYM_IBC, -4)
             text.extend_from_slice(&[0x48, 0x8D, 0x3D]);
             text_relas.push((text.len() as u64, SYM_IBC, 2 /* R_X86_64_PC32 */, -4));
@@ -138,12 +161,12 @@ fn emit_elf64(
             // movabs r9, num_funcs
             text.extend_from_slice(&[0x49, 0xB9]);
             text.extend_from_slice(&(num_funcs as u64).to_le_bytes());
-            // call ibex_aot_main -> R_X86_64_PLT32(SYM_AOT_MAIN, -4)
+            // call ibex_aot_main_ssa -> R_X86_64_PLT32(SYM_AOT_MAIN, -4)
             text.push(0xE8);
             text_relas.push((text.len() as u64, SYM_AOT_MAIN, 4 /* R_X86_64_PLT32 */, -4));
             text.extend_from_slice(&0i32.to_le_bytes());
-            // add rsp, 8; ret
-            text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0xC3]);
+            // add rsp, 24; ret
+            text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x18, 0xC3]);
         }
         TargetArch::Aarch64 => {
             // stp x29, x30, [sp, #-16]!; mov x29, sp
@@ -177,17 +200,27 @@ fn emit_elf64(
     }
     let main_size = text.len() - main_off;
 
-    // Build `.data.rel.ro` (`[Option<IbexAotFn>; num_funcs]`) + relocations.
-    let data_rel_ro = vec![0u8; num_funcs * 8];
+    // Build `.data.rel.ro` (`[Option<IbexAotFn>; num_funcs]` followed by `[ptr; stub_offsets.len()]`) + relocations.
+    let stubs_table_off = (num_funcs * 8) as u64;
+    let data_rel_ro = vec![0u8; (num_funcs + stub_offsets.len()) * 8];
     let mut data_relas: Vec<(u64, u32, u32, i64)> = Vec::new();
     let abs64_rtype = match arch {
         TargetArch::X86_64 => 1u32,   // R_X86_64_64
         TargetArch::Aarch64 => 257u32, // R_AARCH64_ABS64
     };
     for (idx, &(fn_id, _, _)) in fn_offsets.iter().enumerate() {
-        let sym_idx = 8 + (idx as u32);
+        let sym_idx = 9 + (idx as u32);
         data_relas.push(((fn_id as u64) * 8, sym_idx, abs64_rtype, 0));
     }
+    for (i, &stub_text_off) in stub_offsets.iter().enumerate() {
+        data_relas.push((
+            stubs_table_off + (i as u64) * 8,
+            SYM_TEXT,
+            abs64_rtype,
+            stub_text_off as i64,
+        ));
+    }
+    let _ = (stub_blob_off, stub_blob_len);
 
     // Build `.strtab` and `.symtab`.
     let mut strtab = vec![0u8];
@@ -200,7 +233,12 @@ fn emit_elf64(
     let s_ibc = add_str("ibex_ssa_ibc");
     let s_fns = add_str("ibex_ssa_fns");
     let s_main = add_str("main");
-    let s_aot_main = add_str("ibex_aot_main");
+    let s_aot_main = add_str(if arch == TargetArch::X86_64 {
+        "ibex_aot_main_ssa"
+    } else {
+        "ibex_aot_main"
+    });
+    let s_stubs = add_str("ibex_ssa_stubs");
     let fn_str_offs: Vec<u32> = fn_offsets
         .iter()
         .map(|&(fid, _, _)| add_str(&format!("ibex_ssa_fn_{fid}")))
@@ -224,12 +262,21 @@ fn emit_elf64(
     // 4: GLOBAL ibex_ssa_ibc
     push_sym(&mut symtab, s_ibc, 0x11 /* GLOBAL|OBJECT */, 3, 0, ibc_bytes.len() as u64);
     // 5: GLOBAL ibex_ssa_fns
-    push_sym(&mut symtab, s_fns, 0x11, 4, 0, data_rel_ro.len() as u64);
+    push_sym(&mut symtab, s_fns, 0x11, 4, 0, (num_funcs * 8) as u64);
     // 6: GLOBAL main
     push_sym(&mut symtab, s_main, 0x12 /* GLOBAL|FUNC */, 1, main_off as u64, main_size as u64);
-    // 7: GLOBAL UND ibex_aot_main
+    // 7: GLOBAL UND ibex_aot_main(_ssa)
     push_sym(&mut symtab, s_aot_main, 0x10 /* GLOBAL|NOTYPE */, 0, 0, 0);
-    // 8..: GLOBAL ibex_ssa_fn_<id>
+    // 8: GLOBAL ibex_ssa_stubs
+    push_sym(
+        &mut symtab,
+        s_stubs,
+        0x11,
+        4,
+        stubs_table_off,
+        (stub_offsets.len() * 8) as u64,
+    );
+    // 9..: GLOBAL ibex_ssa_fn_<id>
     for (idx, &(_, off, sz)) in fn_offsets.iter().enumerate() {
         push_sym(&mut symtab, fn_str_offs[idx], 0x12, 1, off as u64, sz as u64);
     }

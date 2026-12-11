@@ -724,6 +724,8 @@ pub struct VmState {
     pub jit_root_end: *mut u64,
     /// Position-independent runtime helper pointer table (`JitHelperId`, `LLP 0029` §4).
     pub jit_helpers: *const *const core::ffi::c_void,
+    /// Position-independent shared VM stub table (`JitStubId`, `LLP 0030.001` §2.3).
+    pub jit_stubs: *const *const core::ffi::c_void,
     /// Opt-in runtime JIT active-module dispatch table & hotness counters (`0 B` when `jit` disabled).
     #[cfg(feature = "jit")]
     pub jit_fns: *mut Option<IbexAotFn>,

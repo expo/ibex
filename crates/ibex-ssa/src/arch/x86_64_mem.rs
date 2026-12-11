@@ -726,19 +726,11 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_get_by_val(&mut self, dst: ValId, obj: ValId, key: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let stub = match self.get_by_val_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.get_by_val_stub = Some(l);
-                l
-            }
-        };
         self.load_gp(SCR0, obj);
         self.load_gp(SCR1, key);
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetByVal, Gpr::Rdi);
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.call_rel(stub);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
         }
@@ -789,20 +781,12 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_put_by_val(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let stub = match self.put_by_val_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.put_by_val_stub = Some(l);
-                l
-            }
-        };
         self.load_gp(SCR0, obj);
         self.load_gp(SCR1, key);
         self.load_gp(SCR3, val);
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::PutByVal, Gpr::Rdi);
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.call_rel(stub);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
         }
@@ -922,14 +906,6 @@ impl<'a> X64Emitter<'a> {
     ) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let stub = match self.get_by_id_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.get_by_id_stub = Some(l);
-                l
-            }
-        };
         if let Some(ov) = obj {
             self.load_gp(SCR0, ov);
         } else {
@@ -938,16 +914,84 @@ impl<'a> X64Emitter<'a> {
             a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
             a.or_rr(SCR0, SCR1);
         }
+        // Inline 1st-entry `Pic4` hit-path (`LLP 0030.002` §2.3) for `C_PIC_OWN_INLINE` on `CELL_OBJECT`
+        // with mandatory `slot < inline_cap` check & exact `STAG_{OBJECT=0,STRING=1,SMI=4}` inline unpack!
+        let lbl_stub = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_stub);
+            a.mov32_rr(SCR2, SCR0); // obj_off
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // obj_meta
+            a.mov32_rr(SCR3, SCR1);
+            a.and32_ri(SCR3, 0xFF);
+            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_stub);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rdi, FM_OFF_ICS as i32);
+            let pic_off = (ic as i32) * (SIZE_PIC4 as i32);
+            a.mov_rm32(SCR3, Gpr::Rdi, pic_off + (PIC_OFF_SHAPE_ID as i32));
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // obj_shape
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ne, lbl_stub);
+            a.mov_rm32(SCR3, Gpr::Rdi, pic_off + (PIC_OFF_KIND_EPOCH as i32));
+            a.and32_ri(SCR3, 0xFF);
+            a.cmp32_ri(SCR3, C_PIC_OWN_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_stub);
+            a.mov_rm32(SCR3, Gpr::Rdi, pic_off + (PIC_OFF_SLOT as i32)); // slot
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.shr32_imm(SCR1, 16); // inline_cap
+            a.cmp32_rr(SCR3, SCR1); // MANDATORY `slot < inline_cap` check!
+            a.jcc(Cc::Ae, lbl_stub);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_rm32_sib(SCR2, SCR2, SCR3, 4, 0); // sv (preserve `SCR0 = obj` until tag matches!)
+            a.cmp32_ri(SCR2, SV_EMPTY_BITS as i32);
+            a.jcc(Cc::E, lbl_stub);
+            a.mov32_rr(SCR1, SCR2);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            let lbl_not_obj = a.buf.new_label();
+            a.test32_rr(SCR1, SCR1); // STAG_OBJECT == 0
+            a.jcc(Cc::Ne, lbl_not_obj);
+            a.mov32_rr(SCR0, SCR2);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.or_rr(SCR0, SCR1);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_not_obj);
+            let lbl_not_smi = a.buf.new_label();
+            a.cmp32_ri(SCR1, SV_TAG_SMI as i32); // STAG_SMI == 4
+            a.jcc(Cc::Ne, lbl_not_smi);
+            a.sar32_imm(SCR2, 3);
+            a.cvtsi2sd_r32(F_SCR0, SCR2);
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_not_smi);
+            a.cmp32_ri(SCR1, SV_TAG_STRING as i32); // STAG_STRING == 1
+            a.jcc(Cc::Ne, lbl_stub);
+            a.mov32_rr(SCR0, SCR2);
+            a.and32_ri(SCR0, !7u32);
+            a.mov_ri64(SCR1, VAL_PTAG_STRING);
+            a.or_rr(SCR0, SCR1);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_stub);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_ri32(SCR2, (ic as i32) * (SIZE_PIC4 as i32));
-            a.call_rel(stub);
+            a.mov_ri32(Gpr::Rdi, atom as i32);
+        }
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetById, SCR1);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::E, lbl_slow);
+            a.jcc(Cc::Ne, lbl_done);
         }
 
         // Cold slow path in `farcode`: reload `ov` and invoke `CompactGetById`
-        self.buf.set_section(Section::Far);
         self.buf.bind(lbl_slow);
         if let Some(ov) = obj {
             self.load_gp(SCR0, ov);
@@ -1071,20 +1115,15 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_put_by_id(&mut self, obj: ValId, val: ValId, atom: u16, ic: u8, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let stub = match self.put_by_id_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.put_by_id_stub = Some(l);
-                l
-            }
-        };
         self.load_gp(SCR0, obj);
         self.load_gp(SCR3, val);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_ri32(SCR2, (ic as i32) * (SIZE_PIC4 as i32));
-            a.call_rel(stub);
+        }
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::PutById, SCR1);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
         }
@@ -1264,14 +1303,6 @@ impl<'a> X64Emitter<'a> {
         let dlbl = self.alloc_deopt_stub(deopt);
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let stub = match self.store_cell_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.store_cell_stub = Some(l);
-                l
-            }
-        };
         if let crate::lir::Loc::RematUpval(uv_idx) = self.lir.val_loc[cell.0 as usize] {
             self.load_gp(SCR0, val);
             let mut a = X64Asm::new(&mut self.buf);
@@ -1300,9 +1331,9 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::Ne, lbl_slow);
             a.mov32_rr(SCR2, SCR2);
         }
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::StoreCell, SCR1);
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.call_rel(stub);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
         }

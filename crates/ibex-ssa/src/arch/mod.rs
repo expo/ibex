@@ -11,6 +11,7 @@ pub mod x86_64_enc;
 pub mod x86_64_exits;
 pub mod x86_64_mem;
 pub mod x86_64_stubs;
+pub mod x86_64_vm_stubs;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TargetArch {
@@ -169,7 +170,18 @@ impl CodeBuf {
 
     /// Concatenate `hot` (padded to 16-byte alignment) + `far` and patch every branch fixup.
     /// Returns `(merged_bytes, hot_len)` or an error if any label is unbound or out of branch range.
-    pub fn finish(mut self) -> Result<(Vec<u8>, usize), String> {
+    pub fn finish(self) -> Result<(Vec<u8>, usize), String> {
+        let (out, hot_len, _) = self.finish_inner(&[])?;
+        Ok((out, hot_len))
+    }
+
+    /// Same as `finish()`, also returning the final byte offsets of the requested `exported` labels.
+    pub fn finish_with_labels(self, exported: &[Label]) -> Result<(Vec<u8>, Vec<usize>), String> {
+        let (out, _, offs) = self.finish_inner(exported)?;
+        Ok((out, offs))
+    }
+
+    fn finish_inner(mut self, exported: &[Label]) -> Result<(Vec<u8>, usize, Vec<usize>), String> {
         // Pad hot section to 16-byte alignment with NOP / 0x00.
         while (self.hot.len() & 15) != 0 {
             self.hot.push(0x90);
@@ -220,6 +232,13 @@ impl CodeBuf {
                 }
             }
         }
-        Ok((out, hot_len))
+        let mut offs = Vec::with_capacity(exported.len());
+        for &l in exported {
+            let Some((sec, off)) = self.labels[l.0 as usize] else {
+                return Err(format!("unbound exported label {:?}", l));
+            };
+            offs.push(resolve_pos(sec, off));
+        }
+        Ok((out, hot_len, offs))
     }
 }

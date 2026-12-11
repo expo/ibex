@@ -65,6 +65,15 @@ pub const VM_OFF_PROTO_MUTATION_EPOCH: usize =
 pub const VM_OFF_JIT_ROOT_SP: usize = core::mem::offset_of!(VmState, jit_root_sp);
 pub const VM_OFF_JIT_ROOT_END: usize = core::mem::offset_of!(VmState, jit_root_end);
 pub const VM_OFF_JIT_HELPERS: usize = core::mem::offset_of!(VmState, jit_helpers);
+pub const VM_OFF_JIT_STUBS: usize = core::mem::offset_of!(VmState, jit_stubs);
+pub const VM_OFF_MEGA_GET: usize = core::mem::offset_of!(VmState, mega_get);
+pub const VM_OFF_MEGA_PUT: usize = core::mem::offset_of!(VmState, mega_put);
+pub const SIZE_MEGA_GET_ENTRY: usize = core::mem::size_of::<ibex_vm::abi::MegaGetEntry>();
+pub const MG_OFF_SHAPE_ID: usize = core::mem::offset_of!(ibex_vm::abi::MegaGetEntry, shape_id);
+pub const MG_OFF_MOD_KEY: usize = core::mem::offset_of!(ibex_vm::abi::MegaGetEntry, mod_key);
+pub const MG_OFF_AUX_U32: usize = core::mem::offset_of!(ibex_vm::abi::MegaGetEntry, aux_u32);
+pub const MG_OFF_SLOT: usize = core::mem::offset_of!(ibex_vm::abi::MegaGetEntry, slot);
+pub const MG_OFF_KIND_EPOCH: usize = core::mem::offset_of!(ibex_vm::abi::MegaGetEntry, kind_epoch);
 
 #[cfg(feature = "jit")]
 pub const VM_OFF_JIT_FNS: usize = core::mem::offset_of!(VmState, jit_fns);

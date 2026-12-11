@@ -91,7 +91,6 @@ impl<'a> X64Emitter<'a> {
         let lbl_miss = self.buf.new_label();
         let lbl_ret_ok = self.buf.new_label();
         let lbl_check_native = self.buf.new_label();
-        let unpack_lbl = self.unpack_sv_stub.unwrap();
         {
             let mut a = X64Asm::new(&mut self.buf);
             // Pack `(post_pc << 32) | (dst_bc_reg << 16) | argc` into `SCR0` and `push SCR0` (1 push -> 16B aligned!!).
@@ -207,20 +206,32 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::B, lbl_copy_loop);
             a.buf.bind(lbl_copy_done);
 
-            // Fill `nr[argc .. fregs]` with `ETAG_UNDEFINED`
+            // Fill `nr[argc .. fregs]` with `ETAG_UNDEFINED` using 128-bit `movdqu` pairs + exact
+            // 8-byte odd-tail store (`LLP 0030.002` §2.2.2, Astra Pass 2 #2 — zero uninitialized slots!).
             a.mov_rm64(SCR2, Gpr::Rsp, 0); // SCR2 = nxt
             a.mov_rm32(Gpr::Rdi, SCR2, FP_OFF_NUM_REGS as i32); // Gpr::Rdi = fregs
             a.mov_ri64(SCR3, VAL_ETAG_UNDEFINED);
             let lbl_fill_done = a.buf.new_label();
-            let lbl_fill_loop = a.buf.new_label();
+            let lbl_fill_16 = a.buf.new_label();
+            let lbl_fill_tail = a.buf.new_label();
             a.cmp32_rr(Gpr::Rdi, SCR0);
             a.jcc(Cc::Be, lbl_fill_done);
-            a.buf.bind(lbl_fill_loop);
+            a.movq_xmm_gpr(F_SCR0, SCR3);
+            a.punpcklqdq(F_SCR0, F_SCR0); // F_SCR0 = [ETAG_UNDEFINED, ETAG_UNDEFINED]
+            a.buf.bind(lbl_fill_16);
+            a.lea(SCR2, SCR0, 2); // argc + 2 (uses SCR2 as scratch; reloaded right below)
+            a.cmp32_rr(Gpr::Rdi, SCR2);
+            a.jcc(Cc::B, lbl_fill_tail);
+            a.sub_ri32(Gpr::Rdi, 2);
+            a.movdqu_mr_sib(SCR1, Gpr::Rdi, 8, 0, F_SCR0);
+            a.cmp32_rr(Gpr::Rdi, SCR0);
+            a.jcc(Cc::A, lbl_fill_16);
+            a.jmp(lbl_fill_done);
+            a.buf.bind(lbl_fill_tail);
             a.sub_ri32(Gpr::Rdi, 1);
             a.mov_mr64_sib(SCR1, Gpr::Rdi, 8, 0, SCR3);
-            a.cmp32_rr(Gpr::Rdi, SCR0);
-            a.jcc(Cc::A, lbl_fill_loop);
             a.buf.bind(lbl_fill_done);
+            a.mov_rm64(SCR2, Gpr::Rsp, 0); // reload nxt (`SCR2`)!
 
             // Populate `nxt` (`SCR2`):
             a.mov_rm64(Gpr::Rdi, Gpr::Rbp, OFF_FM_PTR);
@@ -418,7 +429,9 @@ impl<'a> X64Emitter<'a> {
             a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR0);
             a.lea_sib(SCR2, R_CAGE, SCR3, 1, SVA_OFF_DATA as i32);
             a.mov_rm32_sib(SCR0, SCR2, SCR0, 4, 0);
-            a.call_rel(unpack_lbl);
+            a.mov_rm64(SCR1, R_VM, VM_OFF_JIT_STUBS as i32);
+            a.mov_rm64(SCR1, SCR1, ((ibex_vm::jit_rt::JitStubId::UnpackSv as usize) * 8) as i32);
+            a.call_r(SCR1);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
             a.xor32_rr(Gpr::Rax, Gpr::Rax);
             a.add_ri32(Gpr::Rsp, 8);
@@ -703,20 +716,16 @@ impl<'a> X64Emitter<'a> {
     ) {
         let lbl_get_slow = self.buf.new_label();
         let lbl_got_callee = self.buf.new_label();
-        let gi_stub = match self.get_by_id_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.get_by_id_stub = Some(l);
-                l
-            }
-        };
         self.load_gp(SCR0, obj);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0); // receiver = obj
             a.mov_ri32(SCR2, (ic as i32) * (SIZE_PIC4 as i32));
-            a.call_rel(gi_stub);
+            a.mov_ri32(Gpr::Rdi, atom as i32);
+        }
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::GetById, SCR1);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_get_slow);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0); // callee
@@ -1054,142 +1063,18 @@ impl<'a> X64Emitter<'a> {
             self.store_gp(dst, SCR0);
             return;
         }
-        // General polymorphic `TaggedStrictEq` / `TaggedStrictNeq`: call shared per-function
-        // `strict_eq_stub` (`5`-byte `call_rel`, shrinking every site from ~260 B to ~18 B!).
-        let stub = match self.strict_eq_stub {
-            Some(l) => l,
-            None => {
-                let l = self.buf.new_label();
-                self.strict_eq_stub = Some(l);
-                l
-            }
-        };
+        // General polymorphic `TaggedStrictEq` / `TaggedStrictNeq`: call VM-wide `JitStubId::StrictEq`!
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
+        self.emit_call_vm_stub(ibex_vm::jit_rt::JitStubId::StrictEq, Gpr::Rdi);
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.call_rel(stub);
             if is_neq {
                 a.mov_ri32(SCR1, 1);
                 a.xor32_rr(SCR0, SCR1);
             }
         }
         self.store_gp(dst, SCR0);
-    }
-
-    /// Shared per-function `TaggedStrictEq` subroutine (`Section::Hot`).
-    /// Inputs: `SCR0 = va`, `SCR1 = vb`. Output: `SCR0 = 0` or `1` (exact JS `===`).
-    pub(super) fn emit_strict_eq_shared_stub(&mut self, lbl_stub: super::Label) {
-        self.buf.set_section(Section::Hot);
-        self.buf.bind(lbl_stub);
-        let lbl_num = self.buf.new_label();
-        let lbl_slow_str = self.buf.new_label();
-        let lbl_slow = self.buf.new_label();
-        let lbl_true = self.buf.new_label();
-        let lbl_false = self.buf.new_label();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_ri64(SCR2, VAL_FIRST_TAG_BITS);
-            a.cmp_rr(SCR0, SCR2);
-            let lbl_not_both_num = a.buf.new_label();
-            a.jcc(Cc::Ae, lbl_not_both_num);
-            a.cmp_rr(SCR1, SCR2);
-            a.jcc(Cc::B, lbl_num);
-            a.buf.bind(lbl_not_both_num);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::E, lbl_true);
-            a.mov_rr(SCR2, SCR0);
-            a.mov_ri64(SCR3, VAL_PTAG_MASK);
-            a.and_rr(SCR2, SCR3);
-            a.mov_rr(Gpr::Rdi, SCR1);
-            a.and_rr(Gpr::Rdi, SCR3);
-            a.cmp_rr(SCR2, Gpr::Rdi);
-            a.jcc(Cc::Ne, lbl_false);
-            a.mov_ri64(SCR3, VAL_PTAG_STRING);
-            a.cmp_rr(SCR2, SCR3);
-            let lbl_check_bigint = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_check_bigint);
-            // Fast inline 1-byte `CELL_STRING_INLINE` equality:
-            a.mov32_rr(SCR2, SCR0); // off_a
-            a.mov32_rr(SCR3, SCR1); // off_b
-            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 4); // len_a
-            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 4); // len_b
-            a.cmp32_rr(Gpr::Rdi, SCR0);
-            a.jcc(Cc::Ne, lbl_false);
-            a.test32_rr(Gpr::Rdi, Gpr::Rdi);
-            a.jcc(Cc::E, lbl_true);
-            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 0);
-            a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
-            a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_slow_str);
-            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 0);
-            a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
-            a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_slow_str);
-            a.lea_sib(SCR2, R_CAGE, SCR2, 1, STR_INLINE_OFF_DATA as i32);
-            a.lea_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32);
-            let lbl_str_byte_loop = a.buf.new_label();
-            a.xor32_rr(SCR0, SCR0);
-            a.buf.bind(lbl_str_byte_loop);
-            a.movzx_rm8_sib(SCR1, SCR2, SCR0, 1, 0);
-            a.buf.emit_bytes(&[0x44, 0x38, 0x1C, 0x06]); // cmp [rsi + rax], r11b
-            a.jcc(Cc::Ne, lbl_false);
-            a.add_ri32(SCR0, 1);
-            a.cmp32_rr(SCR0, Gpr::Rdi);
-            a.jcc(Cc::B, lbl_str_byte_loop);
-            a.jmp(lbl_true);
-
-            a.buf.bind(lbl_check_bigint);
-            a.mov_ri64(SCR3, VAL_PTAG_BIGINT);
-            a.cmp_rr(SCR2, SCR3);
-            a.jcc(Cc::E, lbl_slow);
-            a.jmp(lbl_false);
-
-            a.buf.bind(lbl_num);
-            a.movq_xmm_gpr(F_SCR0, SCR0);
-            a.movq_xmm_gpr(F_SCR1, SCR1);
-            a.ucomisd(F_SCR0, F_SCR1);
-            a.jcc(Cc::P, lbl_false);
-            a.jcc(Cc::E, lbl_true);
-            a.jmp(lbl_false);
-
-            a.buf.bind(lbl_true);
-            a.mov_ri32(SCR0, 1);
-            a.ret();
-            a.buf.bind(lbl_false);
-            a.xor32_rr(SCR0, SCR0);
-            a.ret();
-        }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_slow_str);
-        {
-            // Restore tagged `va` (`SCR0 = VAL_PTAG_STRING | SCR2`) before falling into `SlowStrictEq`!
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_ri64(SCR0, VAL_PTAG_STRING);
-            a.or_rr(SCR0, SCR2);
-        }
-        self.buf.bind(lbl_slow);
-        {
-            // Inside `call_rel(stub)`, `rsp` is 8-byte shifted (`rsp % 16 == 8`) -> `sub rsp, 8` restores 16B alignment!
-            let mut a = X64Asm::new(&mut self.buf);
-            a.sub_ri32(Gpr::Rsp, 8);
-        }
-        self.emit_save_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(Gpr::Rdx, SCR1);
-            a.mov_rr(Gpr::Rsi, SCR0);
-            a.mov_rr(Gpr::Rdi, R_VM);
-        }
-        self.emit_call_helper(JitHelperId::SlowStrictEq);
-        self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.add_ri32(Gpr::Rsp, 8);
-            a.test32_rr(Gpr::Rax, Gpr::Rax);
-            a.setcc(Cc::Ne, SCR0);
-            a.ret();
-        }
     }
 
     pub(super) fn emit_tagged_is_typeof(&mut self, dst: ValId, val: ValId, tag: u8) {

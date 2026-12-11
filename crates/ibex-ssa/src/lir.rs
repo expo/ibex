@@ -274,6 +274,19 @@ pub fn allocate_registers_for_target(
                         | HirOp::TaggedToNum { .. }
                 );
             if may_helper {
+                // Any value LIVE-IN to this instruction's own inputs, its `deopt` state, OR live across
+                // it may be reloaded AFTER a retryable fast-path helper (e.g. `GetByVal` calls
+                // `CompactGetByVal`, then reloads `obj`/`key` for `SlowGetByVal`, or a failing slow
+                // helper jumps to `Throw`/`CalleeBudgetPause` reading `deopt.reg_map`!). Mark ALL three
+                // in `crosses_helper` so `call_live_gp_mask`/`call_live_fp_mask` NEVER clobber them!
+                inst.op.for_each_use(|u| {
+                    crosses_helper[u.0 as usize] = true;
+                });
+                if let Some(did) = inst_deopt_id(&inst.op) {
+                    for &(_, v) in &hir.deopts[did as usize].reg_map {
+                        crosses_helper[v.0 as usize] = true;
+                    }
+                }
                 for (w, &bits) in live_cur.iter().enumerate() {
                     let mut m = bits;
                     while m != 0 {

@@ -613,6 +613,30 @@ impl<'a> X64Asm<'a> {
         self.emit_modrm_disp(src as u8, base, disp);
     }
 
+    /// `punpcklqdq dst, src` (splats low 64-bit lane into both 64-bit lanes of a 128-bit XMM reg).
+    pub fn punpcklqdq(&mut self, dst: Xmm, src: Xmm) {
+        self.buf.emit_u8(0x66);
+        self.rex(false, dst as u8, 0, src as u8);
+        self.buf.emit_bytes(&[0x0F, 0x6C]);
+        self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    /// `movdqu [base + disp], src` (128-bit unaligned store for fast `ETAG_UNDEFINED` register fills).
+    pub fn movdqu_mr(&mut self, base: Gpr, disp: i32, src: Xmm) {
+        self.buf.emit_u8(0xF3);
+        self.rex(false, src as u8, 0, base as u8);
+        self.buf.emit_bytes(&[0x0F, 0x7F]);
+        self.emit_modrm_disp(src as u8, base, disp);
+    }
+
+    /// `movdqu [base + idx*scale + disp], src` (128-bit unaligned SIB store).
+    pub fn movdqu_mr_sib(&mut self, base: Gpr, idx: Gpr, scale: u8, disp: i32, src: Xmm) {
+        self.buf.emit_u8(0xF3);
+        self.rex(false, src as u8, idx as u8, base as u8);
+        self.buf.emit_bytes(&[0x0F, 0x7F]);
+        self.emit_modrm_sib(src as u8, base, idx, scale, disp);
+    }
+
     pub fn addsd(&mut self, dst: Xmm, src: Xmm) {
         self.sse2_f64_rr(0x58, dst, src);
     }

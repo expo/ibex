@@ -373,6 +373,7 @@ struct VmState {
     uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch, match_props_shape, obj_hash_epoch;
     uint64_t *jit_root_sp, *jit_root_end;
     const void *const *jit_helpers;
+    const void *const *jit_stubs;
 #ifdef IBEX_JIT
     IbexAotFn *jit_fns;
     uint16_t *jit_hotness;

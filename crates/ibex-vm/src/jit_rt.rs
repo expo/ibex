@@ -21,6 +21,24 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0030.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 58;
 
+/// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
+/// (`LLP 0030.001` §2.3, unified across Arm A `.o` and Arm B runtime W^X JIT).
+pub const JIT_STUB_COUNT: usize = 8;
+
+/// Fixed indices into `VmState::jit_stubs` (`*const *const core::ffi::c_void`).
+#[repr(usize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum JitStubId {
+    UnpackSv = 0,
+    PackSv = 1,
+    StrictEq = 2,
+    StoreCell = 3,
+    GetById = 4,
+    PutById = 5,
+    GetByVal = 6,
+    PutByVal = 7,
+}
+
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
 /// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
 #[repr(usize)]

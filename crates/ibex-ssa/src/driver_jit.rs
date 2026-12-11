@@ -147,10 +147,32 @@ pub struct JitEngine {
     live_slabs: Vec<ExecSlab>,
     #[cfg(unix)]
     retired_slabs: Vec<ExecSlab>,
+    /// Permanent RX slab owning VM-wide shared runtime stubs (`LLP 0030.001` §2.3, never retired
+    /// on shape-generation resets so `VmState::jit_stubs` stays valid for the lifetime of `Vm`).
+    #[cfg(unix)]
+    _stub_slab: Option<ExecSlab>,
+    stub_table: Box<[*const core::ffi::c_void; ibex_vm::jit_rt::JIT_STUB_COUNT]>,
 }
 
 impl JitEngine {
     pub fn new(config: CompileConfig) -> Self {
+        let mut stub_table = Box::new([core::ptr::null(); ibex_vm::jit_rt::JIT_STUB_COUNT]);
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        let stub_slab = {
+            let blob = crate::arch::x86_64_vm_stubs::build_x86_64_shared_stubs();
+            let mut slab = ExecSlab::alloc_empty(blob.bytes.len()).ok();
+            if let Some(ref mut s) = slab
+                && let Some(base_fn) = s.try_publish_pages(&blob.bytes)
+            {
+                let base = base_fn as usize;
+                for (i, &off) in blob.offsets.iter().enumerate() {
+                    stub_table[i] = (base + off) as *const core::ffi::c_void;
+                }
+            }
+            slab
+        };
+        #[cfg(all(unix, not(target_arch = "x86_64")))]
+        let stub_slab: Option<ExecSlab> = None;
         Self {
             config,
             code_budget: DEFAULT_JIT_CODE_BUDGET,
@@ -162,7 +184,14 @@ impl JitEngine {
             live_slabs: Vec::new(),
             #[cfg(unix)]
             retired_slabs: Vec::new(),
+            #[cfg(unix)]
+            _stub_slab: stub_slab,
+            stub_table,
         }
+    }
+
+    pub fn stub_table_ptr(&self) -> *const *const core::ffi::c_void {
+        self.stub_table.as_ptr()
     }
 
     /// Retire all live slabs (used when `ShapeTable::shape_generation` changes across template resets);
@@ -210,6 +239,7 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
     ibex_vm::jit_rt::ensure_jit_root_stack(vm);
     let mut engine = JitEngine::new(config);
     engine.shape_generation = vm.shapes.shape_generation;
+    vm.state.jit_stubs = engine.stub_table_ptr();
     vm.jit_engine_state = Some(Box::new(engine));
 
     vm.jit_hotness_threshold = hotness_threshold.max(1);
