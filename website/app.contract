@@ -538,14 +538,8 @@ component App:
           link(href="https://github.com/expo/ibex/blob/main/LICENSE", color="inherit", text-decoration="none"):
             text("MIT license")
           text("·")
-          link(href="https://github.com/expo/ibex/blob/main/AGENTS.md", color="inherit", text-decoration="underline"):
-            text("AGENTS.md")
-          text("·")
-          link(href="https://github.com/expo/ibex/tree/main/rules", color="inherit", text-decoration="underline"):
-            text("RULES.md")
-          text("·")
           link(href="https://github.com/expo/ibex/blob/main/llp/0000-ibex3.explainer.md", color="inherit", text-decoration="underline"):
-            text("llp/0000-ibex3.explainer.md")
+            text("Explainer for Agents")
 
       // Footer pillar illustration
       view(
