@@ -1,0 +1,7 @@
+routes nav:
+  home "/" render=build
+
+component App:
+  view:
+    column min-height="100vh" justify-content="center" align-items="center":
+      h1 "Hello Ibex"

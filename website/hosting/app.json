@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "name": "Ibex",
+    "slug": "ibex",
+    "owner": "expo",
+    "extra": {
+      "eas": {
+        "projectId": "fa027f87-16e1-4bbe-b3c5-0070854eb654"
+      }
+    }
+  }
+}
