@@ -357,7 +357,7 @@ console.log(out.join(","));
 "#;
     let c_src = verify_aot_parity("unified_cse", src, 19);
     // Verify PutById actually acts as a CSE consumer with zero-slot compact fallback (no direct Rust slow drop)
-    assert!(c_src.contains("_hit = ibex_aot_compact_put_by_id("));
+    assert!(c_src.contains("!ibex_aot_compact_put_by_id("));
     assert!(c_src.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
 
     // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback (breaks CSE cleanly).
@@ -698,7 +698,7 @@ console.log(acc);
     ] {
         let full_c = emit_c_module_with_options(&ibc, &opts).expect("full emit");
         let full_body = extract_fn_body(&full_c, hot_fid);
-        assert!(full_body.contains("#define try_pack_sv_fast"));
+        assert!(full_body.contains("#define inline_truthy"));
         assert!(!full_body.contains("_cse_hdr_0"));
         assert!(full_body.contains("_compact_call_reg("));
     }
@@ -724,7 +724,7 @@ console.log(acc);
     };
     let sel_c = emit_c_module_with_options(&ibc, &sel_opts).expect("selective emit");
     let sel_body = extract_fn_body(&sel_c, hot_fid);
-    assert!(!sel_body.contains("#define try_pack_sv_fast"));
+    assert!(!sel_body.contains("#define inline_truthy"));
     assert!(sel_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(sel_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
     assert!(!sel_body.contains("_compact_call_reg("));
@@ -751,13 +751,13 @@ console.log(acc);
     };
     let pgo_c = emit_c_module_with_options(&ibc, &pgo_opts).expect("pgo emit");
     let pgo_hot_body = extract_fn_body(&pgo_c, hot_fid);
-    assert!(!pgo_hot_body.contains("#define try_pack_sv_fast"));
+    assert!(!pgo_hot_body.contains("#define inline_truthy"));
     assert!(pgo_hot_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(pgo_hot_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
     assert!(!pgo_hot_body.contains("_compact_call_reg("));
 
     let pgo_cold_body = extract_fn_body(&pgo_c, cold_fid);
-    assert!(pgo_cold_body.contains("#define try_pack_sv_fast"));
+    assert!(pgo_cold_body.contains("#define inline_truthy"));
     assert!(!pgo_cold_body.contains("_cse_hdr_0"));
     assert!(pgo_cold_body.contains("_compact_call_reg("));
 
@@ -776,7 +776,7 @@ console.log(acc);
     )
     .expect("mismatched pgo emit");
     let bad_pgo_body = extract_fn_body(&bad_pgo_c, hot_fid);
-    assert!(bad_pgo_body.contains("#define try_pack_sv_fast"));
+    assert!(bad_pgo_body.contains("#define inline_truthy"));
     assert!(!bad_pgo_body.contains("_cse_hdr_0"));
 
     // Runtime parity + UBSan + GC-stress on both sharded selective and PGO binaries.
@@ -799,4 +799,95 @@ console.log(acc);
         assert_eq!(run_aot_bin(&bin, false, None).0, exp);
         assert_eq!(run_aot_bin(&bin, true, None).0, exp);
     }
+}
+
+/// `let w0 = 0; ...` plus a sum keeping all of them alive: more than 48 registers, so `frame_backed`.
+fn wide_locals() -> (String, String) {
+    let decls = (0..52).map(|i| format!("let w{i} = {i};")).collect::<String>();
+    let sum = (0..52).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" + ");
+    (decls, sum)
+}
+
+#[test]
+fn aot_shared_exits_keep_throw_pc_stack_fuel_and_gc() {
+    // Every slow path leaves through one per-function exit that looks up the handler by `throw_pc`,
+    // so each site throws inside its own `try` and the full stack is compared. The same body runs
+    // frame-backed and with registers in C locals.
+    let (decls, sum) = wide_locals();
+    let body = r#"
+  const log = [];
+  let boxed = 0.5;
+  const bump = (d) => { boxed += d; return boxed; };
+  const run = (f) => { try { log.push(f()); } catch (e) { log.push(e.stack); } };
+  for (let i = 0; i < 6; i++) {
+    try { log.push(boom(i)); } catch (e) { log.push("call", e.stack); }
+    try { log.push(new Ctor(3 - i).v); } catch (e) { log.push("new", e.stack); }
+    try { log.push(list[i].p.q); } catch (e) { log.push("null", e.stack); }
+    try { log.push(list[i](i)); } catch (e) { log.push("uncallable", e.stack); }
+    try { log.push(Math.max(i, 2), Math.abs(-i), "ab".charAt(i), [3, 1, 2].sort().join("")); } catch (e) { log.push("native", e.stack); }
+    try { log.push(JSON.parse(i === 4 ? "{" : "1")); } catch (e) { log.push("host", e.name); }
+    boxed *= 1.25;
+    log.push(bump(0.1), { k: i, d: boxed }.d, [i, boxed, "s"].length);
+    run(() => boom(i + boxed));
+    for (let j = 0; j < 20; j++) list[j & 7] = { p: j % 3 ? { q: j / 3 } : null };
+  }
+"#;
+    let src = format!(
+        r#"
+"use strict";
+function boom(x) {{ if (x === 3 || x > 5) throw new RangeError("boom " + x); return x; }}
+function Ctor(v) {{ if (v < 0) throw new TypeError("ctor " + v); this.v = v; }}
+const mk = () => [{{ p: null }}, {{ p: {{ q: 7 }} }}, null, boom, undefined, boom];
+function wide(list) {{ {decls} {body} return log.join("\n") + ({sum}); }}
+function narrow(list) {{ {body} return log.join("\n"); }}
+console.log(wide(mk()));
+console.log(narrow(mk()));
+"#
+    );
+    verify_aot_parity("shared_exits", &src, 13);
+
+    // Accessors that throw after their site is cached. The expected output is spelled out because
+    // the interpreter currently misses the enclosing handler here.
+    let src = format!(
+        r#"
+const traps = {{ get g() {{ throw new Error("get"); }}, set s(v) {{ throw new Error("set" + v); }} }};
+function wide(o) {{
+  {decls}
+  let out = "";
+  for (let i = 0; i < 3; i++) {{
+    try {{ o.g; }} catch (e) {{ out += e.message; }}
+    try {{ o.s = i; }} catch (e) {{ out += e.message; }}
+  }}
+  return out + ({sum});
+}}
+console.log(wide(traps));
+"#
+    );
+    let dir = TempDir::new("cached_accessor_throw");
+    let bin = dir.path().join("bin");
+    let opts = CompileAotOptions { rt_lib_path: Some(ensure_aot_rt_lib()), ubsan: true, ..CompileAotOptions::default() };
+    compile_aot_binary_with_emit(&compile_js(&src), &bin, &opts, &EmitOptions::default()).expect("AOT compile failed");
+    for gc_stress in [false, true] {
+        assert_eq!(run_aot_bin(&bin, gc_stress, None).0, "getset0getset1getset21326");
+    }
+}
+
+#[test]
+fn aot_machine_code_per_site_stays_small() {
+    // L1-I and L2 misses, not instruction counts, limit large functions on CPUs without an L3, so
+    // the code each call, property read, upvalue read and store adds is bounded here. Before these
+    // were shared helper calls this statement took about 5 KB instead of about 1.1 KB (arm64).
+    let text = |sites: usize| -> u64 {
+        let (decls, sum) = wide_locals();
+        let stmts = "s = o.m(s) + o.p + up; o.q = s; up = s;\n".repeat(sites);
+        let ibc = compile_js(&format!(
+            "let up = 1; up++; globalThis.f = function (o, s) {{ {decls} {stmts} return s + up + {sum}; }};"
+        ));
+        let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
+        ibex_aot::measure_aot_object_text(&ibc, &opts, &EmitOptions::default())
+            .expect("measure .text")
+            .total_text_bytes
+    };
+    let per_stmt = (text(30) - text(10)) / 20;
+    assert!(per_stmt < 2000, "{per_stmt} bytes of machine code per statement");
 }

@@ -58,7 +58,7 @@ pub(crate) fn measure_aot_object_text_and_bytes(
 
 fn aot_object_cache_flags(opts: &CompileAotOptions) -> Vec<String> {
     let mut flags = vec![
-        "aot-obj-v1".to_owned(),
+        "aot-obj-v2".to_owned(),
         "-std=gnu11".to_owned(),
         if opts.ubsan {
             "-O0"
