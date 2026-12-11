@@ -1396,8 +1396,20 @@ impl<'a> Analysis<'a> {
                     while cur != owner {
                         let before_or_hoisted = match self.functions[cur as usize] {
                             Unit::Function(f) => {
-                                f.r#type == FunctionType::FunctionDeclaration
-                                    || f.span.start < init_done_pos
+                                if f.r#type == FunctionType::FunctionDeclaration {
+                                    // A hoisted FunctionDeclaration can only observe `symbol` before
+                                    // `init_done_pos` if the function itself is referenced before
+                                    // `init_done_pos` (or if its name is unnamed / exported / unreachable to prove)!
+                                    if let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get()) {
+                                        self.all_refs
+                                            .get(&fn_sym)
+                                            .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    f.span.start < init_done_pos
+                                }
                             }
                             Unit::Arrow(f) => f.span.start < init_done_pos,
                             _ => true,

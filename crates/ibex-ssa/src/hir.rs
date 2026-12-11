@@ -353,6 +353,12 @@ pub enum HirOp {
     AllocArrBuf { tid: u16, deopt: u32 },
     /// Push `val` onto `arr`.
     ArrayPush { arr: ValId, val: ValId, deopt: u32 },
+    /// Allocate a closure `fn_id` with `num_upvals` uninitialized upvalue slots (`NewClosure`).
+    AllocClosure { fn_id: u16, num_upvals: u8, deopt: u32 },
+    /// Allocate a 1-upvalue closure `fn_id` with initial upvalue `uv0` (`NewClosure1`).
+    AllocClosure1 { fn_id: u16, uv0: ValId, deopt: u32 },
+    /// Initialize closure upvalue `idx` on `closure` (`SetClosureUpval`).
+    SetClosureUpval { closure: ValId, idx: u8, val: ValId, deopt: u32 },
 
     // --- Generic PIC / Helper Operations (via `vm->jit_helpers`) ---
     GetLength { obj: ValId, deopt: u32 },
@@ -393,6 +399,8 @@ pub enum HirOp {
     },
 
     // --- Fuel & Control ---
+    /// Exact call-entry fuel decrement for inlined prototype methods (`budget <= 1` deopts cleanly).
+    ChargeCallFuel { deopt: u32 },
     /// Exact interpreter fuel decrement & refill check on backedge / inlined leaf entry.
     FuelCheck { target_pc: u32, deopt: u32 },
     /// Unconditional deopt to interpreter at `deopt` (used for unsupported cold opcodes or cold branches).
@@ -632,8 +640,13 @@ impl HirOp {
             | Self::AllocObjBuf { .. }
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
-            | Self::AllocArrBuf { .. } => {
+            | Self::AllocArrBuf { .. }
+            | Self::AllocClosure { .. }
+            | Self::AllocClosure1 { .. } => {
                 Effect::MAY_GC.union(Effect::MAY_DEOPT)
+            }
+            Self::SetClosureUpval { .. } => {
+                Effect::WRITE_UPVAL.union(Effect::MAY_GC).union(Effect::MAY_DEOPT)
             }
             Self::ArrayPush { .. } => {
                 Effect::WRITE_ARR.union(Effect::MAY_GC).union(Effect::MAY_THROW).union(Effect::MAY_DEOPT)
@@ -648,7 +661,9 @@ impl HirOp {
             | Self::Call { .. }
             | Self::CallProp { .. }
             | Self::Construct { .. } => Effect::CALL_ALL,
-            Self::FuelCheck { .. } | Self::Deopt { .. } => Effect::CONTROL.union(Effect::MAY_DEOPT),
+            Self::ChargeCallFuel { .. } | Self::FuelCheck { .. } | Self::Deopt { .. } => {
+                Effect::CONTROL.union(Effect::MAY_DEOPT)
+            }
         }
     }
 
@@ -670,7 +685,9 @@ impl HirOp {
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
             | Self::AllocArrBuf { .. }
+            | Self::AllocClosure { .. }
             | Self::GetGlobalById { .. }
+            | Self::ChargeCallFuel { .. }
             | Self::FuelCheck { .. }
             | Self::Deopt { .. } => {}
 
@@ -700,7 +717,8 @@ impl HirOp {
             | Self::ArrOrTaLen(val)
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
-            | Self::GetById { obj: val, .. } => f(val),
+            | Self::GetById { obj: val, .. }
+            | Self::AllocClosure1 { uv0: val, .. } => f(val),
 
             Self::GuardBounds { idx: a, len: b, .. }
             | Self::F64Bin { a, b, .. }
@@ -717,6 +735,7 @@ impl HirOp {
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
+            | Self::SetClosureUpval { closure: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
             | Self::GetByVal { obj: a, key: b, .. } => {
                 f(a);
@@ -777,7 +796,9 @@ impl HirOp {
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
             | Self::AllocArrBuf { .. }
+            | Self::AllocClosure { .. }
             | Self::GetGlobalById { .. }
+            | Self::ChargeCallFuel { .. }
             | Self::FuelCheck { .. }
             | Self::Deopt { .. } => {}
 
@@ -807,7 +828,8 @@ impl HirOp {
             | Self::ArrOrTaLen(val)
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
-            | Self::GetById { obj: val, .. } => f(val),
+            | Self::GetById { obj: val, .. }
+            | Self::AllocClosure1 { uv0: val, .. } => f(val),
 
             Self::GuardBounds { idx: a, len: b, .. }
             | Self::F64Bin { a, b, .. }
@@ -824,6 +846,7 @@ impl HirOp {
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
+            | Self::SetClosureUpval { closure: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
             | Self::GetByVal { obj: a, key: b, .. } => {
                 f(a);

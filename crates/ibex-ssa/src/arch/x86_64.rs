@@ -964,6 +964,14 @@ impl<'a> X64Emitter<'a> {
             HirOp::GuardClosureFn { val, fn_id, deopt } => {
                 self.emit_guard_closure_fn(*val, *fn_id, *deopt);
             }
+            HirOp::ChargeCallFuel { deopt } => {
+                let dlbl = self.alloc_deopt_stub(*deopt);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                a.cmp32_ri(SCR1, 1);
+                a.jcc(Cc::Be, dlbl);
+                a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+            }
             HirOp::Call {
                 callee,
                 this_val,
@@ -1079,7 +1087,16 @@ impl<'a> X64Emitter<'a> {
                 self.emit_alloc_obj_buf(dst, *tid, *deopt);
             }
             HirOp::AllocArrBuf { tid, deopt } => {
-                self.emit_alloc_helper(dst, *tid as u32, JitHelperId::SlowNewArrayBuf, *deopt);
+                self.emit_alloc_arr_buf(dst, *tid, *deopt);
+            }
+            HirOp::AllocClosure { fn_id, num_upvals, deopt } => {
+                self.emit_alloc_closure(dst, *fn_id, *num_upvals, *deopt);
+            }
+            HirOp::AllocClosure1 { fn_id, uv0, deopt } => {
+                self.emit_alloc_closure1(dst, *fn_id, *uv0, *deopt);
+            }
+            HirOp::SetClosureUpval { closure, idx, val, deopt } => {
+                self.emit_set_closure_upval(*closure, *idx, *val, *deopt);
             }
             HirOp::AllocArr { cap, deopt } => {
                 self.emit_alloc_helper(dst, *cap as u32, JitHelperId::SlowNewArray, *deopt);

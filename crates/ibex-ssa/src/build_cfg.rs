@@ -68,6 +68,10 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::GetByIdx { .. }
             | DecodedOp::PutByIdx { .. }
             | DecodedOp::NewObjectWithBuffer { .. }
+            | DecodedOp::NewArrayWithBuffer { .. }
+            | DecodedOp::NewClosure { .. }
+            | DecodedOp::NewClosure1 { .. }
+            | DecodedOp::SetClosureUpval { .. }
             | DecodedOp::PutOwnBySlot { .. } => pre_mem_ops += 1,
             DecodedOp::Call { argc, .. } | DecodedOp::Construct { argc, .. } if argc <= 8 => pre_call_ops += 1,
             DecodedOp::Call0 { .. }
@@ -119,7 +123,6 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::StoreCell { .. }
             | DecodedOp::NewObject { .. }
             | DecodedOp::RequireObject { .. }
-            | DecodedOp::NewArrayWithBuffer { .. }
             | DecodedOp::NewArray { .. }
             | DecodedOp::ArrayPush { .. }
             | DecodedOp::Ret(_)
@@ -653,4 +656,142 @@ pub(crate) fn scan_bb0_invariant_hints(
         }
     }
     (inv_closure, inv_ta)
+}
+
+/// Post-lowering HIR profitability gate (`LLP 0029` §3.5):
+/// Keep `dispatch.c` for call-heavy dynamic glue where C computed-goto beats JIT->C helper bounce,
+/// while ALWAYS compiling genuine numeric/bitwise/string/TypedArray/inlined-method loops!
+pub(crate) fn is_hir_worth_compiling(
+    hir: &crate::hir::HirFunction,
+    code_len: u32,
+    nregs: usize,
+) -> bool {
+    use crate::hir::{BlockId, HirOp, Terminator};
+    if matches!(hir.blocks[0].term, Terminator::Deopt { .. })
+        && hir.blocks[0].insts.len() <= nregs + 2
+    {
+        return false;
+    }
+    let has_native_loop = hir.blocks.iter().any(|b| match b.term {
+        Terminator::Jump { is_backedge, .. } => is_backedge,
+        Terminator::Branch {
+            then_backedge,
+            else_backedge,
+            ..
+        } => then_backedge || else_backedge,
+        _ => false,
+    });
+    if !has_native_loop && hir.has_cold_deopt {
+        return false;
+    }
+    let mut loop_block_set = vec![false; hir.blocks.len()];
+    for (bi, b) in hir.blocks.iter().enumerate() {
+        let mut mark_target = |t: BlockId| {
+            let ti = t.0 as usize;
+            if ti <= bi {
+                for slot in loop_block_set.iter_mut().take(bi + 1).skip(ti) {
+                    *slot = true;
+                }
+            }
+        };
+        match b.term {
+            Terminator::Jump {
+                target,
+                is_backedge: true,
+                ..
+            } => mark_target(target),
+            Terminator::Branch {
+                then_bb,
+                else_bb,
+                then_backedge,
+                else_backedge,
+                ..
+            } => {
+                if then_backedge {
+                    mark_target(then_bb);
+                }
+                if else_backedge {
+                    mark_target(else_bb);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut native_ops = 0usize;
+    let mut pure_compute_ops = 0usize;
+    let mut helper_ops = 0usize;
+    let mut call_ops = 0usize;
+    let mut loop_native_ops = 0usize;
+    let mut loop_call_ops = 0usize;
+    for (bi, b) in hir.blocks.iter().enumerate() {
+        let in_loop = loop_block_set[bi];
+        for &iid in &b.insts {
+            let inst = &hir.insts[iid.0 as usize];
+            if inst.dead {
+                continue;
+            }
+            match inst.op {
+                HirOp::F64Bin { .. }
+                | HirOp::F64Neg(_)
+                | HirOp::F64Abs(_)
+                | HirOp::F64Sqrt(_)
+                | HirOp::F64Cmp { .. }
+                | HirOp::I32Bin { .. }
+                | HirOp::I32BitNot(_)
+                | HirOp::I32Cmp { .. }
+                | HirOp::InlineStrCharCode { .. }
+                | HirOp::LoadTypedArrayElem { .. }
+                | HirOp::StoreTypedArrayElem { .. } => {
+                    native_ops += 1;
+                    pure_compute_ops += 1;
+                    if in_loop {
+                        loop_native_ops += 1;
+                    }
+                }
+                HirOp::LoadObjSlot { .. }
+                | HirOp::StoreObjSlot { .. }
+                | HirOp::AllocObjBuf { .. }
+                | HirOp::AllocArrBuf { .. }
+                | HirOp::AllocClosure { .. }
+                | HirOp::AllocClosure1 { .. }
+                | HirOp::SetClosureUpval { .. }
+                | HirOp::GetByVal { .. }
+                | HirOp::PutByVal { .. } => {
+                    native_ops += 1;
+                    if in_loop {
+                        loop_native_ops += 1;
+                    }
+                }
+                HirOp::Call { .. } | HirOp::CallProp { .. } | HirOp::Construct { .. } => {
+                    helper_ops += 1;
+                    call_ops += 1;
+                    if in_loop {
+                        loop_call_ops += 1;
+                    }
+                }
+                HirOp::GetById { .. }
+                | HirOp::PutById { .. }
+                | HirOp::GetGlobalById { .. }
+                | HirOp::AllocObj { .. }
+                | HirOp::AllocArr { .. }
+                | HirOp::ArrayPush { .. }
+                | HirOp::StoreCell { .. } => helper_ops += 1,
+                _ => {}
+            }
+        }
+    }
+    let has_pure_hot_loop = has_native_loop && loop_call_ops == 0 && loop_native_ops >= 3;
+    if !has_pure_hot_loop {
+        if (helper_ops > 0 && helper_ops * 2 > native_ops) || (code_len > 2048 && helper_ops >= 8) {
+            return false;
+        }
+        if call_ops > 0 && pure_compute_ops < call_ops * 3 {
+            return false;
+        }
+        if !has_native_loop && (native_ops < 4 || call_ops > 0) {
+            return false;
+        }
+    }
+    true
 }

@@ -57,10 +57,10 @@ impl<'a> X64Emitter<'a> {
     ) {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, val);
+        let lbl_ok = self.buf.new_label();
+        let lbl_fn_props = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            let lbl_ok = a.buf.new_label();
-            let lbl_fn_props = a.buf.new_label();
             a.mov_rr(SCR2, SCR0);
             a.mov_ri64(SCR1, VAL_PTAG_MASK);
             a.and_rr(SCR2, SCR1);
@@ -78,20 +78,19 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::B, dlbl);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4);
             a.cmp32_ri(SCR1, shape_id as i32);
-            a.jcc(Cc::E, lbl_ok);
-            a.jmp(dlbl);
-
-            // Also support `CELL_NATIVE_FN` / `CELL_CLOSURE` whose `props` backing ObjectCell matches `shape_id`
-            // (e.g. `Array.isArray`, `Object.keys`, `String.fromCharCode` — returns `PTAG_OBJECT | fn_props` so
-            // `LoadObjSlot(guarded, slot)` reads straight out of `fn_props->slots[slot]` with ZERO deopts!).
-            a.buf.bind(lbl_fn_props);
+            a.jcc(Cc::Ne, dlbl);
+        }
+        // Cold `fn_props` check (`Array.isArray`, `Object.keys`, etc.) in `farcode` — zero L1i bloat on hot path!
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_fn_props);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
             a.cmp32_ri(SCR3, CELL_NATIVE_FN as i32);
             let lbl_chk_cl = a.buf.new_label();
             a.jcc(Cc::E, lbl_chk_cl);
             a.cmp32_ri(SCR3, CELL_CLOSURE as i32);
             a.jcc(Cc::Ne, dlbl);
             a.buf.bind(lbl_chk_cl);
-            // Both `NativeFnCell` and `ClosureCell` store `props: HeapPtr32` at offset 16!
             a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, 16);
             a.test32_rr(SCR2, SCR2);
             a.jcc(Cc::E, dlbl);
@@ -104,8 +103,10 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::Ne, dlbl);
             a.mov_ri64(SCR0, VAL_PTAG_OBJECT);
             a.or_rr(SCR0, SCR2);
-            a.buf.bind(lbl_ok);
+            a.jmp(lbl_ok);
         }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_ok);
         self.store_gp(dst, SCR0);
     }
 

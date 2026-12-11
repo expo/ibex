@@ -23,6 +23,12 @@ pub enum IcHint {
     StringMethod { proto_mutation_epoch: u32 },
     /// Monomorphic global/proto property (e.g. `Math.imul` / `Math.floor`).
     ProtoMethod { proto_mutation_epoch: u32, builtin_id: u32 },
+    /// Monomorphic same-module JS closure on an object's prototype (`C.prototype.m()`).
+    ProtoJsMethod {
+        recv_shape_id: u32,
+        proto_mutation_epoch: u32,
+        fn_id: u32,
+    },
     /// Monomorphic own-slot NativeFn property (inline or overflow on `Math`, e.g. `Math.imul`, `Math.floor`, `Math.abs`, `Math.sqrt`!).
     OwnNativeFn {
         shape_id: u32,
@@ -361,17 +367,37 @@ fn classify_live_pic(
                 });
             }
         }
-        // Check if holder[slot] is an unmodified NativeFn (e.g. Math.imul / Math.floor / Math.sqrt).
+        // Check if holder[slot] is an unmodified NativeFn (e.g. Math.imul) OR a same-module JS Closure (`C.prototype.m`)!
         let holder_off = e0.aux_u32;
         if holder_off != 0 && (holder_off as usize) + 16 < vm.heap.cage_len() {
             let cage = vm.heap.cage_base();
             let h_hdr = unsafe { *(cage.add(holder_off as usize) as *const ibex_heap::CellHeader) };
-            if h_hdr.kind() == Some(ibex_heap::CellKind::Object) && e0.slot < h_hdr.aux() as u32 {
-                let sv = unsafe {
-                    *(cage.add(holder_off as usize + 16 + (e0.slot as usize) * 4)
-                        as *const ibex_value::SmallValue)
+            if h_hdr.kind() == Some(ibex_heap::CellKind::Object) {
+                let sv_opt = if kind == PIC_PROTO_INLINE && e0.slot < h_hdr.aux() as u32 {
+                    Some(unsafe {
+                        *(cage.add(holder_off as usize + 16 + (e0.slot as usize) * 4)
+                            as *const ibex_value::SmallValue)
+                    })
+                } else if kind == PIC_PROTO_OVERFLOW {
+                    let ov_off = unsafe { *(cage.add(holder_off as usize + 8) as *const u32) };
+                    if ov_off != 0 {
+                        let ov_len = unsafe { *(cage.add(ov_off as usize + 8) as *const u32) };
+                        if e0.slot < ov_len {
+                            Some(unsafe {
+                                *(cage.add(ov_off as usize + 16 + (e0.slot as usize) * 4)
+                                    as *const ibex_value::SmallValue)
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
-                if let Some(nf_ptr) = sv.as_ptr()
+                if let Some(sv) = sv_opt
+                    && let Some(nf_ptr) = sv.as_ptr()
                     && sv.tag() == ibex_value::STAG_OBJECT
                 {
                     let n_hdr = unsafe {
@@ -382,6 +408,24 @@ fn classify_live_pic(
                             proto_mutation_epoch: proto_mut_epoch,
                             builtin_id: n_hdr.extra,
                         });
+                    }
+                    if n_hdr.kind() == Some(ibex_heap::CellKind::Closure)
+                        && e0.shape_id != 0
+                        && e0.shape_id < 0x4000_0000
+                        && vm.shapes.is_valid_id(e0.shape_id)
+                        && !vm.shapes.is_dict(e0.shape_id)
+                    {
+                        let cl_mod = unsafe {
+                            (*(cage.add(nf_ptr.raw() as usize) as *const ibex_heap::ClosureCell))
+                                .module_id
+                        };
+                        if cl_mod == vm.state.cur_module_id {
+                            return Some(IcHint::ProtoJsMethod {
+                                recv_shape_id: e0.shape_id,
+                                proto_mutation_epoch: proto_mut_epoch,
+                                fn_id: n_hdr.extra,
+                            });
+                        }
                     }
                 }
             }

@@ -818,7 +818,48 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::Ne, lbl_false);
             a.mov_ri64(SCR3, VAL_PTAG_STRING);
             a.cmp_rr(SCR2, SCR3);
-            a.jcc(Cc::E, lbl_slow);
+            let lbl_check_bigint = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_check_bigint);
+            // Fast inline 1-byte `CELL_STRING_INLINE` equality (`len` mismatch OR `<= 8`-byte payload compare -> ZERO C FFI!!):
+            // Handles 99% of AST node-type/token/tag string switches (`cur.type === "num"`, `p.type === "text_delta"`, etc.)!
+            a.mov32_rr(SCR2, SCR0); // off_a
+            a.mov32_rr(SCR3, SCR1); // off_b
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 4); // len_a
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 4);     // len_b
+            a.cmp32_rr(Gpr::Rdi, SCR0);
+            a.jcc(Cc::Ne, lbl_false); // different lengths -> strictly NOT equal (even across inline/slice/ext/2-byte!)
+            a.test32_rr(Gpr::Rdi, Gpr::Rdi);
+            a.jcc(Cc::E, lbl_true);   // both length 0 -> strictly equal!
+            // Both same non-zero length: check both are 1-byte `CELL_STRING_INLINE` (`(meta & 0x20FF) == CELL_STRING_INLINE`)!
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 0);
+            a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
+            a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 0);
+            a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
+            a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            // Both 1-byte `CELL_STRING_INLINE` of equal length `Gpr::Rdi`! Compare inline bytes (`SCR0 = 0..len`)!
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, STR_INLINE_OFF_DATA as i32);
+            a.lea_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32);
+            let lbl_str_byte_loop = a.buf.new_label();
+            a.xor32_rr(SCR0, SCR0);
+            a.buf.bind(lbl_str_byte_loop);
+            a.movzx_rm8_sib(SCR1, SCR2, SCR0, 1, 0);
+            // `cmp r11b, [rsi + rax]`? Use `movzx` into temp? Wait: we only have `SCR0, SCR1, SCR2, SCR3, Rdi`!
+            // Better: `cmp` first 4/8 bytes or load `b` byte into `SCR1` via shift/xor? Wait: compare 4 bytes if len >= 4, or
+            // even cleaner: load `b` byte into `Rbp` scratch? NO — use `cmp` directly against memory: `3A /r` or save `len` on stack?
+            // Wait: `cmp [rsi + rax], r11b` is 4 bytes: `44 38 1C 06` (`REX.R=1, 0x38, ModRM=00 011 100 (0x1C), SIB=00 000 110 (0x06)`)!!
+            // Let's verify: `0x38 /r` is `CMP r/m8, r8`. With `REX = 0x44` (`R=1`), `reg = 8 + 3 = 11` (`r11b`), `r/m = SIB([rsi + rax*1])`!
+            // ZERO extra registers needed!
+            a.buf.emit_bytes(&[0x44, 0x38, 0x1C, 0x06]); // cmp [rsi + rax], r11b
+            a.jcc(Cc::Ne, lbl_false);
+            a.add_ri32(SCR0, 1);
+            a.cmp32_rr(SCR0, Gpr::Rdi);
+            a.jcc(Cc::B, lbl_str_byte_loop);
+            a.jmp(lbl_true);
+
+            a.buf.bind(lbl_check_bigint);
             a.mov_ri64(SCR3, VAL_PTAG_BIGINT);
             a.cmp_rr(SCR2, SCR3);
             a.jcc(Cc::E, lbl_slow);
@@ -980,25 +1021,118 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_slow);
-        // Fast C string concat `ibex_try_add_str_fast(vm, cage, a, b, &out_val)` before `ibex_slow_add`!
+        // Fast inline nursery bump for 2 short 1-byte `CELL_STRING_INLINE` strings (`len_a + len_b <= 32`)!
+        // Saves full caller-save register spills + C FFI call on hot string concat (`m-alloc-concat`, `j4-schema`).
+        let lbl_try_c_str = self.buf.new_label();
         let lbl_really_slow = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0);  // save a
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 16, SCR1); // save b
-            // Only invoke `ibex_try_add_str_fast` when at least one operand is `PTAG_STRING`!
+            // Check BOTH operands are `PTAG_STRING` & `!gc_stress`
             a.mov_ri64(SCR3, VAL_PTAG_MASK);
             a.mov_rr(SCR2, SCR0);
             a.and_rr(SCR2, SCR3);
             a.mov_ri64(Gpr::Rdi, VAL_PTAG_STRING);
             a.cmp_rr(SCR2, Gpr::Rdi);
-            let lbl_try_str = a.buf.new_label();
-            a.jcc(Cc::E, lbl_try_str);
+            let lbl_check_b_str = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_check_b_str);
+            a.mov_rr(SCR2, SCR1);
+            a.and_rr(SCR2, SCR3);
+            a.cmp_rr(SCR2, Gpr::Rdi);
+            a.jcc(Cc::Ne, lbl_try_c_str); // a is string, b is non-string -> C `try_add_str_fast`
+            // Both `a` and `b` are `PTAG_STRING`! Check `!gc_stress`, both `CELL_STRING_INLINE` 1-byte (`meta & 0x20FF == CELL_STRING_INLINE`)!
+            a.movzx_rm8(SCR2, R_VM, VM_OFF_GC_STRESS as i32);
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::Ne, lbl_try_c_str);
+            a.mov32_rr(SCR2, SCR0); // a_off
+            a.mov32_rr(SCR3, SCR1); // b_off
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 0);
+            a.and32_ri(Gpr::Rdi, 0x00FF | C_FLAG_TWO_BYTE);
+            a.cmp32_ri(Gpr::Rdi, CELL_STRING_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_try_c_str);
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR3, 1, 0);
+            a.and32_ri(Gpr::Rdi, 0x00FF | C_FLAG_TWO_BYTE);
+            a.cmp32_ri(Gpr::Rdi, CELL_STRING_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_try_c_str);
+            // Load `la`, `lb`; fast-return non-empty operand if either is empty; inline bump if `la + lb <= 32`!
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // la
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR3, 1, 4); // lb
+            a.test32_rr(SCR0, SCR0);
+            let lbl_nonempty_a = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_nonempty_a);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_nonempty_a);
+            a.test32_rr(SCR1, SCR1);
+            let lbl_nonempty_b = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_nonempty_b);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_nonempty_b);
+            a.lea_sib(Gpr::Rdi, SCR0, SCR1, 1, 0); // total = la + lb
+            a.cmp32_ri(Gpr::Rdi, 32);
+            a.jcc(Cc::A, lbl_try_c_str);
+            // sz = (16 + total + 7) & !7
+            a.lea(SCR0, Gpr::Rdi, 23);
+            a.and32_ri(SCR0, !7u32);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_NURSERY_PTR as i32); // dst_off
+            a.add32_rr(SCR0, SCR1); // new_ptr
+            a.mov_rm32(SCR2, R_VM, VM_OFF_NURSERY_END as i32);
+            a.cmp32_rr(SCR0, SCR2);
+            a.jcc(Cc::A, lbl_try_c_str);
+            a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR0);
+            // Write StringInlineCell header at `cage + dst_off`:
+            // `[0..4]=CELL_STRING_INLINE`, `[4..8]=total`, `[8..12]=0 (hash)`, `[12..16]=total (byte_len)`
+            a.lea_sib(SCR2, R_CAGE, SCR1, 1, 0); // dst_ptr = cage + dst_off
+            a.mov_ri32(SCR0, CELL_STRING_INLINE as i32);
+            a.mov_mr32(SCR2, 0, SCR0);
+            a.mov_mr32(SCR2, 4, Gpr::Rdi);
+            a.xor32_rr(SCR0, SCR0);
+            a.mov_mr32(SCR2, 8, SCR0);
+            a.mov_mr32(SCR2, 12, Gpr::Rdi);
+            // Save `dst_off` at `[rbp + OFF_TMP_OUT]`
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT, SCR1);
+            // Copy `a` bytes (`0..la`) from `cage + a_off + 16` -> `dst_ptr + 16`
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 8); // a_off
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR3, 1, 4); // la
+            a.lea_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32); // src_a
+            a.lea(SCR2, SCR2, STR_INLINE_OFF_DATA as i32); // dst_data
+            // Byte copy loop for `a` (`SCR0 = 0..la`)
+            let lbl_cpa = a.buf.new_label();
+            a.xor32_rr(SCR0, SCR0);
+            a.buf.bind(lbl_cpa);
+            a.movzx_rm8_sib(SCR1, SCR3, SCR0, 1, 0);
+            // `mov [rdx + rax], r11b` (`44 88 1c 02`)
+            a.buf.emit_bytes(&[0x44, 0x88, 0x1C, 0x02]);
+            a.add_ri32(SCR0, 1);
+            a.cmp32_rr(SCR0, Gpr::Rdi);
+            a.jcc(Cc::B, lbl_cpa);
+            // Advance `dst_data += la`, copy `b` bytes (`0..lb`)
+            a.add_rr(SCR2, Gpr::Rdi);
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16); // b_off
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR3, 1, 4); // lb
+            a.lea_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32);
+            let lbl_cpb = a.buf.new_label();
+            a.xor32_rr(SCR0, SCR0);
+            a.buf.bind(lbl_cpb);
+            a.movzx_rm8_sib(SCR1, SCR3, SCR0, 1, 0);
+            a.buf.emit_bytes(&[0x44, 0x88, 0x1C, 0x02]);
+            a.add_ri32(SCR0, 1);
+            a.cmp32_rr(SCR0, Gpr::Rdi);
+            a.jcc(Cc::B, lbl_cpb);
+            // Return `PTAG_STRING | dst_off`!
+            a.mov_rm32(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.mov_ri64(SCR1, VAL_PTAG_STRING);
+            a.or_rr(SCR0, SCR1);
+            a.jmp(lbl_done);
+
+            a.buf.bind(lbl_check_b_str);
             a.mov_rr(SCR2, SCR1);
             a.and_rr(SCR2, SCR3);
             a.cmp_rr(SCR2, Gpr::Rdi);
             a.jcc(Cc::Ne, lbl_really_slow);
-            a.buf.bind(lbl_try_str);
+            a.buf.bind(lbl_try_c_str);
         }
         self.emit_save_alloc_caller_gprs();
         {

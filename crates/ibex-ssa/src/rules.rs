@@ -1073,6 +1073,9 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::AllocObj { deopt, .. }
         | HirOp::AllocArr { deopt, .. }
         | HirOp::AllocArrBuf { deopt, .. }
+        | HirOp::AllocClosure { deopt, .. }
+        | HirOp::AllocClosure1 { deopt, .. }
+        | HirOp::SetClosureUpval { deopt, .. }
         | HirOp::ArrayPush { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GetById { deopt, .. }
@@ -1083,6 +1086,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::Call { deopt, .. }
         | HirOp::CallProp { deopt, .. }
         | HirOp::Construct { deopt, .. }
+        | HirOp::ChargeCallFuel { deopt }
         | HirOp::FuelCheck { deopt, .. }
         | HirOp::Deopt { deopt } => Some(deopt),
         _ => None,

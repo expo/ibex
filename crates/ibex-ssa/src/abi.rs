@@ -17,8 +17,8 @@ use ibex_value::value_core::{
     STAG_IMMEDIATE, STAG_MASK, STAG_OBJECT, STAG_SMI, STAG_STRING, STAG_SYM_OR_CAP,
 };
 use ibex_vm::abi::{
-    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, FuncExecMeta,
-    ObjTmplEntry, Pic4, PicEntry, VmState,
+    ArrTmplEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW,
+    FuncExecMeta, ObjTmplEntry, Pic4, PicEntry, VmState,
 };
 
 pub const VM_OFF_CAGE_BASE: usize = core::mem::offset_of!(VmState, cage_base);
@@ -33,6 +33,7 @@ pub const VM_OFF_FUNCS: usize = core::mem::offset_of!(VmState, funcs);
 pub const VM_OFF_NUM_FUNCS: usize = core::mem::offset_of!(VmState, num_funcs);
 pub const VM_OFF_PROTO_EPOCH: usize = core::mem::offset_of!(VmState, proto_epoch);
 pub const VM_OFF_OBJ_TMPLS: usize = core::mem::offset_of!(VmState, obj_tmpls);
+pub const VM_OFF_ARR_TMPLS: usize = core::mem::offset_of!(VmState, arr_tmpls);
 pub const VM_OFF_EMPTY_SHAPE_ID: usize = core::mem::offset_of!(VmState, empty_shape_id);
 pub const VM_OFF_GLOBAL_OBJ: usize = core::mem::offset_of!(VmState, global_obj);
 pub const VM_OFF_OBJECT_PROTO: usize = core::mem::offset_of!(VmState, object_proto);
@@ -126,6 +127,15 @@ pub const SIZE_EPT_ENTRY: usize = core::mem::size_of::<EptEntry>();
 pub const OBJ_OFF_OVERFLOW: usize = core::mem::offset_of!(ObjectCell, overflow);
 pub const OBJ_OFF_PROTO: usize = core::mem::offset_of!(ObjectCell, proto);
 pub const OBJ_OFF_SLOTS: usize = core::mem::size_of::<ObjectCell>();
+
+pub const SIZE_ARRAY_CELL: usize = core::mem::size_of::<ArrayCell>();
+pub const SIZE_ARR_TMPL: usize = core::mem::size_of::<ArrTmplEntry>();
+pub const ATMPL_OFF_DOUBLES: usize = core::mem::offset_of!(ArrTmplEntry, doubles);
+pub const ATMPL_OFF_ELEM_COUNT: usize = core::mem::offset_of!(ArrTmplEntry, elem_count);
+pub const ATMPL_OFF_CAP: usize = core::mem::offset_of!(ArrTmplEntry, cap);
+pub const ATMPL_OFF_DA_BYTES: usize = core::mem::offset_of!(ArrTmplEntry, da_bytes);
+pub const ATMPL_OFF_READY: usize = core::mem::offset_of!(ArrTmplEntry, ready);
+pub const SV_UNDEFINED_BITS: u32 = (1u32 << 3) | STAG_IMMEDIATE;
 
 pub const ARR_OFF_PROTO: usize = core::mem::offset_of!(ArrayCell, proto);
 pub const ARR_OFF_STORAGE: usize = core::mem::offset_of!(ArrayCell, storage);

@@ -200,10 +200,10 @@ fn walk_dom(
             continue;
         }
         let eff = inst.op.effect();
-        if eff.has(Effect::WRITE_OBJ) || eff.has(Effect::MAY_GC) {
+        if eff.has(Effect::WRITE_OBJ) || (eff.has(Effect::MAY_GC) && !matches!(inst.op, HirOp::LoadStr(_))) {
             facts.obj_slots.clear();
         }
-        if eff.has(Effect::MAY_GC) {
+        if eff.has(Effect::MAY_GC) && !matches!(inst.op, HirOp::LoadStr(_)) {
             facts.ta_ptrs.clear();
             facts.ta_lens.clear();
             facts.typed_arr_vals.clear();
@@ -749,6 +749,7 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     | HirOp::LoadThis
                     | HirOp::GetUpval(_)
                     | HirOp::InlineStrLen(_) => true,
+                    HirOp::LoadStr(_) => allow_deopt_hoist,
                     HirOp::GuardProtoEpoch { .. } => {
                         allow_deopt_hoist && !loop_writes.has(Effect::WRITE_GLOBAL)
                     }

@@ -15,24 +15,27 @@ use crate::hir::{BlockId, CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, V
 use ibex_bc::decode::{DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 
-/// Try to speculatively inline a small single-block pure same-module leaf function `callee_fn_id`
-/// into `hir` at `(bb, call_pc)` with arguments `arg_vals`.
+/// Try to speculatively inline a small single-block pure same-module JS prototype method
+/// (`C.prototype.m(...)`, observed via `IcHint::ProtoJsMethod`)!
 ///
-/// Returns `Some(ret_val)` on success (having emitted `GuardClosureFn` + the callee's SSA ops),
-/// or `None` without mutating `hir` if `callee_fn_id` is not an eligible pure straight-line leaf!
+/// Emits `GuardProtoEpoch` + `GuardObjShape(recv, recv_shape_id, 0)` + exact call-entry fuel check
+/// (`GuardCallFuel` via a tiny `GuardClosureFn`-equivalent or fuel check!) and lowers the pure body.
+/// Wait: we can guard `recv_shape_id` + `proto_mutation_epoch` (BOTH LICM-hoistable out of loops!)
+/// AND charge `-1` call-entry fuel via `HirOp::GuardCallFuel { deopt }` (or simply decrement fuel)!
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_inline_pure_leaf(
+pub(crate) fn try_inline_proto_pure_leaf(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
     bb: BlockId,
     call_pc: u32,
-    callee_val: ValId,
+    recv_val: ValId,
+    recv_shape_id: u32,
+    proto_mutation_epoch: u32,
     callee_fn_id: u32,
     arg_vals: &[ValId],
     deopt: u32,
 ) -> Option<ValId> {
     let meta = view.function_meta(callee_fn_id)?;
-    // Must be a small, non-ctor, exception-free, single-block leaf (`<= 256` bytes, `<= 32` regs).
     if meta.exc_count > 0
         || meta.code_len == 0
         || meta.code_len > 256
@@ -46,13 +49,50 @@ pub(crate) fn try_inline_pure_leaf(
     if insts.is_empty() || insts.len() > 80 {
         return None;
     }
-    // Pre-validate that EVERY instruction is a pure straight-line numeric/boolean/const/mov op
-    // ending with a single `Ret(r)` or `RetUndef` (zero branches, zero calls, zero heap/upval writes!).
+    if !is_pure_leaf_body(&insts) {
+        return None;
+    }
+    // Emit LICM-hoistable guards FIRST (zero side effects if they deopt!).
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType::VOID,
+        HirOp::GuardProtoEpoch {
+            expected: proto_mutation_epoch,
+            deopt,
+        },
+    );
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType {
+            shape_id: recv_shape_id,
+            ..ValueType::TAGGED_OBJECT
+        },
+        HirOp::GuardObjShape {
+            val: recv_val,
+            shape_id: recv_shape_id,
+            min_inline_cap: 0,
+            deopt,
+        },
+    );
+    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, deopt);
+    // Charge exact `-1` call-entry fuel AFTER all pure guards (deopts cleanly to `call_pc` if fuel <= 1!).
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType::VOID,
+        HirOp::ChargeCallFuel { deopt },
+    );
+    Some(ret_val)
+}
+
+fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst]) -> bool {
     let last_idx = insts.len() - 1;
     for (i, di) in insts.iter().enumerate() {
         if i == last_idx {
             if !matches!(di.op, DecodedOp::Ret(_) | DecodedOp::RetUndef) {
-                return None;
+                return false;
             }
             continue;
         }
@@ -99,37 +139,71 @@ pub(crate) fn try_inline_pure_leaf(
                 | DecodedOp::Not { .. }
         );
         if !ok {
-            return None;
+            return false;
         }
     }
+    true
+}
 
-    // Emit `GuardClosureFn` (checks `CELL_CLOSURE`, `module_id`, `fn_id`, and charges exact entry fuel!).
-    // CRITICAL: Since all operations below are pure numeric/boolean ops (no side effects), any
-    // `GuardNum` inside the inlined body CAN safely deopt to `deopt` (the caller's call PC!)
-    // ONLY IF `GuardClosureFn` has NOT yet mutated `fuel_budget_left`, OR if we guard all numeric
-    // inputs BEFORE `GuardClosureFn`!
-    // Wait: if we unbox all argument values? Even simpler: emit all `GuardNum`s on args?
-    // Wait: an argument might not be used as a number, OR all ops use `GuardNum` with `deopt`.
-    // If `GuardClosureFn` decrements fuel and THEN a `GuardNum` deopts to `call_pc`, the interpreter
-    // would re-execute the call and charge fuel a SECOND time (off-by-1 fuel on deopt!).
-    // Fix: emit `GuardClosureFn` AFTER we verify all numeric args — OR only inline when we pre-guard
-    // every arg that is read by a numeric op BEFORE `GuardClosureFn`!
-    // Let's collect which parameter indices `0..arg_vals.len()` are ever read as numbers: in pure
-    // numeric leaves like `inCircle`, ALL 8 args are read by `Sub`/`Mul`/`Add` unconditionally!
-    // Even cleaner: emit the entire pure computation FIRST (using `deopt`, zero side effects, zero
-    // fuel mutation!) and emit `GuardClosureFn` LAST right before returning the result?
-    // NO! If `callee` is NOT `callee_fn_id` and args are strings, running `GuardNum` before
-    // `GuardClosureFn` just deopts to `call_pc` too — which is STILL 100% semantically identical!
-    // Wait: what if `callee` IS `callee_fn_id` and args are numbers (100% of hot calls)? Both pass,
-    // `GuardClosureFn` decrements fuel by 1, and returns the exact result!
-    // What if `fuel_budget_left == 1`? `GuardClosureFn` deopts to `call_pc` BEFORE decrementing fuel,
-    // and ZERO side effects occurred during the pure computation!
-    // THAT'S A BEAUTIFUL INVARIANT: because every inlined op is 100% pure (zero heap/mem/fuel writes!),
-    // placing `GuardClosureFn` AFTER the pure body means:
-    //  - Wrong callee -> `GuardClosureFn` (or earlier `GuardNum`) deopts cleanly to `call_pc` with ZERO fuel spent!
-    //  - Non-numeric arg -> `GuardNum` deopts cleanly to `call_pc` with ZERO fuel spent!
-    //  - Fuel == 1 -> `GuardClosureFn` deopts cleanly to `call_pc` with ZERO fuel spent!
-    //  - Hot path -> 100% exact result + 100% exact `-1` fuel charged!
+/// Try to speculatively inline a small single-block pure same-module leaf function `callee_fn_id`
+/// into `hir` at `(bb, call_pc)` with arguments `arg_vals`.
+///
+/// Returns `Some(ret_val)` on success (having emitted `GuardClosureFn` + the callee's SSA ops),
+/// or `None` without mutating `hir` if `callee_fn_id` is not an eligible pure straight-line leaf!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_inline_pure_leaf(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    bb: BlockId,
+    call_pc: u32,
+    callee_val: ValId,
+    callee_fn_id: u32,
+    arg_vals: &[ValId],
+    deopt: u32,
+) -> Option<ValId> {
+    let meta = view.function_meta(callee_fn_id)?;
+    // Must be a small, non-ctor, exception-free, single-block leaf (`<= 256` bytes, `<= 32` regs).
+    if meta.exc_count > 0
+        || meta.code_len == 0
+        || meta.code_len > 256
+        || meta.num_regs > 32
+        || (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
+    {
+        return None;
+    }
+    let code = view.function_code(&meta)?;
+    let insts = decode_all(code).ok()?;
+    if insts.is_empty() || insts.len() > 80 {
+        return None;
+    }
+    if !is_pure_leaf_body(&insts) {
+        return None;
+    }
+    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, deopt);
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType::VOID,
+        HirOp::GuardClosureFn {
+            val: callee_val,
+            fn_id: callee_fn_id,
+            deopt,
+        },
+    );
+    Some(ret_val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_pure_leaf_body(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    bb: BlockId,
+    call_pc: u32,
+    meta: &ibex_bc::format::FunctionMeta,
+    insts: &[ibex_bc::decode::DecodedInst],
+    arg_vals: &[ValId],
+    deopt: u32,
+) -> ValId {
 
     let nregs = meta.num_regs as usize;
     let undef = hir.emit(bb, call_pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
@@ -178,7 +252,7 @@ pub(crate) fn try_inline_pure_leaf(
     };
 
     let mut ret_val = undef;
-    for di in &insts {
+    for di in insts {
         match di.op {
             DecodedOp::Ret(r) => {
                 ret_val = cregs[r as usize];
@@ -329,17 +403,5 @@ pub(crate) fn try_inline_pure_leaf(
         }
     }
 
-    // Emit `GuardClosureFn` AFTER the pure body so any guard/fuel deopt has ZERO observable side
-    // effects and leaves `vm->fuel_budget_left` untouched for exact `--step-fuel` parity!
-    hir.emit(
-        bb,
-        call_pc,
-        ValueType::VOID,
-        HirOp::GuardClosureFn {
-            val: callee_val,
-            fn_id: callee_fn_id,
-            deopt,
-        },
-    );
-    Some(ret_val)
+    ret_val
 }
