@@ -214,10 +214,13 @@ pub const BID_MATH_ABS: u32 = 90;
 pub const BID_MATH_FLOOR: u32 = 91;
 pub const BID_MATH_CEIL: u32 = 92;
 pub const BID_MATH_TRUNC: u32 = 94;
+pub const BID_MATH_MIN: u32 = 95;
+pub const BID_MATH_MAX: u32 = 96;
 pub const BID_MATH_SQRT: u32 = 97;
 pub const BID_MATH_POW: u32 = 98;
 pub const BID_MATH_IMUL: u32 = 103;
 pub const BID_MATH_CLZ32: u32 = 104;
+pub const C_BID_IS_FAST_ARRAY: u16 = 408;
 
 /// Poison bit pattern written into dead `jit_root_stack` slots when `clobber_dead` is enabled
 /// (valid non-pointer `ETAG_EMPTY` sentinel so GC ignores it while accidental reads fail loudly).

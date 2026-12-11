@@ -8,14 +8,17 @@
 //! identically in `dispatch.c` via `ibex_jit_deopt_to_interp`.
 
 use crate::abi::{
-    BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_IMUL, BID_MATH_SQRT,
+    BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT,
     VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
+};
+use crate::build_calls::{
+    ensure_tagged, lower_call_prop2, try_lower_known_math_call, unbox_f64, unbox_i32,
 };
 use crate::build_cfg::{
     branch_target, compute_bc_block_live_in, decoded_dst_reg, quick_profitability_precheck,
 };
 use crate::hir::{
-    BlockId, CmpOp, DeoptState, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId,
+    BlockId, CmpOp, DeoptState, HirFunction, HirOp, IntBinOp, NumBinOp, Terminator, ValId,
     ValueType,
 };
 use crate::snapshot::{FeedbackSnapshot, IcHint};
@@ -72,10 +75,11 @@ pub fn build_hir(
             code_len: meta.code_len as usize,
         });
     }
-    if meta.exc_count > 0 {
-        // Functions with try/catch handlers are deferred to interpreter for now (zero-risk parity).
-        return Err(BuildError::HasExceptionHandlers);
-    }
+    let handlers = if meta.exc_count > 0 {
+        view.function_handlers(fn_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let code = view
         .function_code(&meta)
         .ok_or_else(|| BuildError::Decode("invalid code slice".into()))?;
@@ -84,9 +88,14 @@ pub fn build_hir(
         return Err(BuildError::NotWorthCompiling);
     }
 
-    // 1. Discover basic-block leader PCs.
+    // 1. Discover basic-block leader PCs (including exception handler entry PCs for liveness!).
     let mut leaders = BTreeSet::new();
     leaders.insert(0usize);
+    for h in &handlers {
+        if (h.handler_pc as usize) < code.len() {
+            leaders.insert(h.handler_pc as usize);
+        }
+    }
     for di in &insts {
         let next_pc = di.pc + di.len;
         if let Some(target) = branch_target(&di.op) {
@@ -106,7 +115,7 @@ pub fn build_hir(
     // 2. Partition decoded instructions into basic blocks and map leader PC -> BlockId.
     let nregs = meta.num_regs as usize;
     let mut hir = HirFunction::new(fn_id, meta.num_regs, meta.num_ics);
-    let _ = &tag_all;
+    hir.has_exc_handlers = !handlers.is_empty();
     let mut pc_to_bb: BTreeMap<usize, BlockId> = BTreeMap::new();
     let leader_vec: Vec<usize> = leaders.iter().copied().collect();
     for &lpc in &leader_vec {
@@ -127,7 +136,7 @@ pub fn build_hir(
     // 2b. Compute bytecode register liveness per basic block (via `ibex_bc::spec`) so non-entry
     //     blocks only get SSA block parameters for registers that are ACTUALLY live-in (and `DeoptState`
     //     only snapshots live bytecode registers!). Eliminates 60–80% of wasted phi moves & root spills.
-    let bc_live_in = compute_bc_block_live_in(&bb_insts, &pc_to_bb, nregs);
+    let bc_live_in = compute_bc_block_live_in(&bb_insts, &pc_to_bb, nregs, &handlers);
     let mut bb_param_regs: Vec<Vec<u8>> = Vec::with_capacity(leader_vec.len());
     let mut bb_entry_regs: Vec<Vec<ValId>> = Vec::with_capacity(leader_vec.len());
 
@@ -170,6 +179,7 @@ pub fn build_hir(
         let mut known_str_method_obj: Vec<Option<u8>> = vec![None; nregs];
         let mut known_str_method_pc: Vec<Option<u32>> = vec![None; nregs];
         let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
+        let mut known_closure_uv0: Vec<Option<ValId>> = vec![None; nregs];
         let mut known_ta_kind: Vec<Option<u8>> = invariant_reg_ta.clone();
         let mut terminated = false;
 
@@ -204,6 +214,7 @@ pub fn build_hir(
                 known_str_method_pc[dreg as usize] = None;
                 if !matches!(di.op, DecodedOp::Mov { .. } | DecodedOp::LoadCell { .. }) {
                     known_closure_fn[dreg as usize] = None;
+                    known_closure_uv0[dreg as usize] = None;
                     known_ta_kind[dreg as usize] = None;
                 }
             }
@@ -225,6 +236,7 @@ pub fn build_hir(
                     regs[dst as usize] = regs[src as usize];
                     known_native_fn[dst as usize] = known_native_fn[src as usize];
                     known_closure_fn[dst as usize] = known_closure_fn[src as usize];
+                    known_closure_uv0[dst as usize] = known_closure_uv0[src as usize];
                     known_ta_kind[dst as usize] = known_ta_kind[src as usize];
                 }
                 DecodedOp::LoadUndef(dst) => {
@@ -981,7 +993,8 @@ pub fn build_hir(
                 }
                 DecodedOp::NewClosure1 { dst, fn_id: cfid, uv } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
-                    let tv = ensure_tagged(&mut hir, bb, pc, regs[uv as usize]);
+                    let raw_uv = regs[uv as usize];
+                    let tv = ensure_tagged(&mut hir, bb, pc, raw_uv);
                     regs[dst as usize] = hir.emit(
                         bb,
                         pc,
@@ -989,6 +1002,7 @@ pub fn build_hir(
                         HirOp::AllocClosure1 { fn_id: cfid, uv0: tv, deopt },
                     );
                     known_closure_fn[dst as usize] = Some(cfid as u32);
+                    known_closure_uv0[dst as usize] = Some(raw_uv);
                 }
                 DecodedOp::SetClosureUpval { cl, idx, val } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -1034,10 +1048,16 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &raw_args, deopt,
+                            &mut hir, view, bb, pc, tc, cfid, &raw_args, known_closure_uv0[base as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
+                    } else if cfg.specialize_math
+                        && let Some(res) = try_lower_known_math_call(
+                            &mut hir, bb, pc, tc, known_native_fn[base as usize], &raw_args, deopt,
+                        )
+                    {
+                        regs[dst as usize] = res;
                     } else {
                         let tt = ensure_tagged(&mut hir, bb, pc, regs[(base + 1) as usize]);
                         let cargs: Vec<ValId> = raw_args
@@ -1058,10 +1078,17 @@ pub fn build_hir(
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
                             &mut hir, view, bb, pc, tc, cfid,
-                            &[regs[a0 as usize], regs[a1 as usize], regs[a2 as usize]], deopt,
+                            &[regs[a0 as usize], regs[a1 as usize], regs[a2 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
+                    } else if cfg.specialize_math
+                        && let Some(res) = try_lower_known_math_call(
+                            &mut hir, bb, pc, tc, known_native_fn[callee as usize],
+                            &[regs[a0 as usize], regs[a1 as usize], regs[a2 as usize]], deopt,
+                        )
+                    {
+                        regs[dst as usize] = res;
                     } else {
                         let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
                         let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
@@ -1080,7 +1107,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &[], deopt,
+                            &mut hir, view, bb, pc, tc, cfid, &[], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
@@ -1099,7 +1126,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &[regs[a0 as usize]], deopt,
+                            &mut hir, view, bb, pc, tc, cfid, &[regs[a0 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
@@ -1114,29 +1141,23 @@ pub fn build_hir(
                 DecodedOp::Call2 { dst, callee, a0, a1 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    // Speculative `Math.pow(x, 2) -> x * x` (huge win on Voronoi `_step` Euclidean distance!).
-                    let is_const_two = matches!(
-                        hir.inst(regs[a1 as usize]).op,
-                        HirOp::ConstF64(b) if f64::from_bits(b) == 2.0
-                    );
                     let hint_fn = known_closure_fn[callee as usize]
                         .or_else(|| snap.mono_callees.get(&post_pc).copied());
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
                             &mut hir, view, bb, pc, tc, cfid,
-                            &[regs[a0 as usize], regs[a1 as usize]], deopt,
+                            &[regs[a0 as usize], regs[a1 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
                     } else if cfg.specialize_math
-                        && is_const_two
-                        && known_native_fn[callee as usize] == Some(crate::abi::BID_MATH_POW)
+                        && let Some(res) = try_lower_known_math_call(
+                            &mut hir, bb, pc, tc, known_native_fn[callee as usize],
+                            &[regs[a0 as usize], regs[a1 as usize]], deopt,
+                        )
                     {
-                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: crate::abi::BID_MATH_POW, deopt });
-                        let sq = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Mul, a: fa, b: fa });
-                        regs[dst as usize] = sq;
+                        regs[dst as usize] = res;
                     } else {
                         let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
                         let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
@@ -1196,12 +1217,13 @@ pub fn build_hir(
                 DecodedOp::CallThis2 { dst, callee, this_r, a0, a1 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    if cfg.specialize_math && known_native_fn[callee as usize] == Some(BID_MATH_IMUL) {
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: BID_MATH_IMUL, deopt });
-                        let ia = unbox_i32(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let ib = unbox_i32(&mut hir, bb, pc, regs[a1 as usize], deopt);
-                        let prod = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::Mul, a: ia, b: ib });
-                        regs[dst as usize] = prod;
+                    if cfg.specialize_math
+                        && let Some(res) = try_lower_known_math_call(
+                            &mut hir, bb, pc, tc, known_native_fn[callee as usize],
+                            &[regs[a0 as usize], regs[a1 as usize]], deopt,
+                        )
+                    {
+                        regs[dst as usize] = res;
                     } else {
                         let tt = ensure_tagged(&mut hir, bb, pc, regs[this_r as usize]);
                         let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
@@ -1289,63 +1311,10 @@ pub fn build_hir(
                 }
                 DecodedOp::CallProp2 { dst, obj, a0, a1, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
-                    let prop_name = view.string_to_rust(atom as u32);
-                    let is_imul_live = matches!(
-                        snap.ic_hints.get(&ic),
-                        Some(&IcHint::ProtoMethod { builtin_id: BID_MATH_IMUL, .. })
-                            | Some(&IcHint::OwnNativeFn { builtin_id: BID_MATH_IMUL, .. })
+                    regs[dst as usize] = lower_call_prop2(
+                        &mut hir, view, snap, cfg.specialize_math, bb, pc, post_pc, dst,
+                        regs[obj as usize], regs[a0 as usize], regs[a1 as usize], atom, ic, deopt,
                     );
-                    if cfg.specialize_math && is_imul_live && prop_name.as_deref() == Some("imul") {
-                        match snap.ic_hints.get(&ic) {
-                            Some(&IcHint::ProtoMethod { proto_mutation_epoch, .. }) => {
-                                hir.emit(bb, pc, ValueType::VOID, HirOp::GuardProtoEpoch { expected: proto_mutation_epoch, deopt });
-                            }
-                            Some(&IcHint::OwnNativeFn { shape_id, slot, is_overflow, .. }) => {
-                                let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                                let g = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT }, HirOp::GuardObjShape {
-                                    val: to, shape_id, min_inline_cap: if is_overflow { 0 } else { slot + 1 }, deopt,
-                                });
-                                let nf = if is_overflow {
-                                    hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjOverflowSlot { obj: g, ov_slot: slot, deopt })
-                                } else {
-                                    hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: g, slot })
-                                };
-                                hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: nf, builtin_id: BID_MATH_IMUL, deopt });
-                            }
-                            _ => {}
-                        }
-                        let ia = unbox_i32(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let ib = unbox_i32(&mut hir, bb, pc, regs[a1 as usize], deopt);
-                        let prod = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::Mul, a: ia, b: ib });
-                        regs[dst as usize] = prod;
-                    } else if let Some(&IcHint::ProtoJsMethod {
-                        recv_shape_id,
-                        proto_mutation_epoch,
-                        fn_id: callee_fn,
-                    }) = snap.ic_hints.get(&ic)
-                        && let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize])
-                        && let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
-                            &mut hir,
-                            view,
-                            bb,
-                            pc,
-                            to,
-                            recv_shape_id,
-                            proto_mutation_epoch,
-                            callee_fn,
-                            &[regs[a0 as usize], regs[a1 as usize]],
-                            deopt,
-                        )
-                    {
-                        regs[dst as usize] = inlined;
-                    } else {
-                        let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                        let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
-                        let va1 = ensure_tagged(&mut hir, bb, pc, regs[a1 as usize]);
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::CallProp {
-                            obj: to, atom, ic, args: vec![va0, va1], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                        });
-                    }
                 }
                 DecodedOp::CallProp0 { dst, obj, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -1375,6 +1344,60 @@ pub fn build_hir(
                         });
                     }
                 }
+                DecodedOp::IterOpen { dst, src } => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let ts = ensure_tagged(&mut hir, bb, pc, regs[src as usize]);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::ANY_TAGGED,
+                        HirOp::IterOpen { src: ts, deopt },
+                    );
+                }
+                DecodedOp::IterNext { dst, iter, next, target } => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let ti = ensure_tagged(&mut hir, bb, pc, regs[iter as usize]);
+                    let tn = ensure_tagged(&mut hir, bb, pc, regs[next as usize]);
+                    let step = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::ANY_TAGGED,
+                        HirOp::IterNext { iter: ti, next: tn, deopt },
+                    );
+                    let emp = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::ANY_TAGGED,
+                        HirOp::ConstTagged(crate::abi::VAL_ETAG_EMPTY),
+                    );
+                    let is_done = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::UNBOXED_BOOL,
+                        HirOp::TaggedStrictEq { a: step, b: emp },
+                    );
+                    let done_bb = pc_to_bb[&target];
+                    let cont_bb = pc_to_bb[&(di.pc + di.len)];
+                    let done_args = pack_edge_args(&mut hir, &regs, done_bb);
+                    regs[dst as usize] = step;
+                    let cont_args = pack_edge_args(&mut hir, &regs, cont_bb);
+                    hir.blocks[bi].term = Terminator::Branch {
+                        cond: is_done,
+                        then_bb: done_bb,
+                        then_args: done_args,
+                        else_bb: cont_bb,
+                        else_args: cont_args,
+                        then_backedge: target <= di.pc,
+                        else_backedge: false,
+                    };
+                    terminated = true;
+                    break;
+                }
+                DecodedOp::IterClose { iter, flags } => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let ti = ensure_tagged(&mut hir, bb, pc, regs[iter as usize]);
+                    hir.emit(bb, pc, ValueType::VOID, HirOp::IterClose { iter: ti, flags, deopt });
+                }
                 DecodedOp::CallBuiltin { dst, bid, base, argc }
                     if bid == crate::abi::C_BID_BIGINT_STEP && argc == 2 =>
                 {
@@ -1388,6 +1411,13 @@ pub fn build_hir(
                         ValueType::UNBOXED_F64,
                         HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb },
                     );
+                }
+                DecodedOp::CallBuiltin { dst, bid, base, argc }
+                    if bid == crate::abi::C_BID_IS_FAST_ARRAY && argc == 1 =>
+                {
+                    let tv = ensure_tagged(&mut hir, bb, pc, regs[base as usize]);
+                    let b = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, HirOp::IsFastArray { val: tv });
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(b));
                 }
                 _ => {
                     // Clean cold deopt fallback for unsupported opcodes (preserves 100% semantics!).
@@ -1430,43 +1460,4 @@ pub fn build_hir(
 
     hir.recompute_preds();
     Ok(hir)
-}
-
-fn ensure_tagged(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId) -> ValId {
-    match hir.val_ty(v).repr {
-        Repr::Tagged => v,
-        Repr::F64 => hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(v)),
-        Repr::I32 => {
-            let f = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v));
-            hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(f))
-        }
-        Repr::Bool => hir.emit(bb, pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(v)),
-        Repr::RawPtr | Repr::Void => v,
-    }
-}
-
-fn unbox_f64(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId, deopt: u32) -> ValId {
-    match hir.val_ty(v).repr {
-        Repr::F64 => v,
-        Repr::I32 => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v)),
-        _ => {
-            let tv = ensure_tagged(hir, bb, pc, v);
-            hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::GuardNum { val: tv, deopt })
-        }
-    }
-}
-
-fn unbox_i32(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId, deopt: u32) -> ValId {
-    match hir.val_ty(v).repr {
-        Repr::I32 => v,
-        Repr::F64 => hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(v)),
-        _ => {
-            let f = unbox_f64(hir, bb, pc, v, deopt);
-            hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(f))
-        }
-    }
-}
-
-fn tag_all(hir: &mut HirFunction, bb: BlockId, pc: u32, regs: &[ValId]) -> Vec<ValId> {
-    regs.iter().map(|&v| ensure_tagged(hir, bb, pc, v)).collect()
 }

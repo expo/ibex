@@ -15,6 +15,146 @@ use crate::hir::{BlockId, CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, V
 use ibex_bc::decode::{DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 
+/// Post-SSA leaf inliner: runs AFTER `simplify_trivial_block_params` so cross-block values like
+/// `AllocClosure1` in `bb2` used by `Call` in `bb3` (e.g. `const c = () => i & 1; if (c !== last) s += c()`)
+/// are directly visible as SSA definitions!
+///
+/// Replaces `HirOp::Call { callee, args, deopt, .. }` in place when `callee` is a known
+/// `AllocClosure1 { fn_id, uv0, .. }` (or `AllocClosure`) whose body is a small pure leaf!
+pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleView<'_>) -> usize {
+    let mut inlined = 0usize;
+    let nb = hir.blocks.len();
+    for bi in 0..nb {
+        let bb = BlockId(bi as u32);
+        let old_insts = hir.blocks[bi].insts.clone();
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        let mut changed = false;
+        for &iid in &old_insts {
+            let inst = hir.insts[iid.0 as usize].clone();
+            if inst.dead {
+                new_insts.push(iid);
+                continue;
+            }
+            if let HirOp::Call {
+                callee,
+                ref args,
+                deopt,
+                bc_pc,
+                ..
+            } = inst.op
+            {
+                let (callee_fn, known_uv0) = match hir.inst(callee).op {
+                    HirOp::AllocClosure1 { fn_id, uv0, .. } => (Some(fn_id as u32), Some(uv0)),
+                    HirOp::AllocClosure { fn_id, num_upvals: 0, .. } => (Some(fn_id as u32), None),
+                    _ => (None, None),
+                };
+                if let Some(cfid) = callee_fn
+                    && cfid != hir.fn_id
+                    && let Some(meta) = view.function_meta(cfid)
+                    && meta.exc_count == 0
+                    && meta.code_len > 0
+                    && meta.code_len <= 256
+                    && meta.num_regs <= 32
+                    && (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0
+                    && let Some(code) = view.function_code(&meta)
+                    && let Ok(cinsts) = decode_all(code)
+                    && !cinsts.is_empty()
+                    && cinsts.len() <= 80
+                    && is_pure_leaf_body(&cinsts, known_uv0.is_some())
+                {
+                    // Emit into `hir.blocks[bi].insts` temporarily and splice into `new_insts`!
+                    let start_len = hir.insts.len();
+                    let saved_len = hir.blocks[bi].insts.len();
+                    let ret_val = lower_pure_leaf_body(
+                        hir, view, bb, bc_pc, &meta, &cinsts, args, known_uv0, deopt,
+                    );
+                    // Charge exact `-1` call-entry fuel (callee identity is statically proven by `AllocClosure*`!).
+                    hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
+                    // Tag result if original `Call` result was Tagged (so existing uses keep matching Repr).
+                    let ret_tagged = match hir.val_ty(ret_val).repr {
+                        Repr::Tagged => ret_val,
+                        Repr::F64 => hir.emit(bb, bc_pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(ret_val)),
+                        Repr::I32 => {
+                            let f = hir.emit(bb, bc_pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(ret_val));
+                            hir.emit(bb, bc_pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(f))
+                        }
+                        Repr::Bool => hir.emit(bb, bc_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(ret_val)),
+                        _ => ret_val,
+                    };
+                    // Collect all newly emitted InstIds (appended to `hir.blocks[bi].insts[saved_len..]`)
+                    let emitted: Vec<crate::hir::InstId> = hir.blocks[bi].insts.drain(saved_len..).collect();
+                    let _ = start_len;
+                    new_insts.extend_from_slice(&emitted);
+                    // Mark old `Call` dead and rewrite every use of `inst.val` -> `ret_tagged`!
+                    hir.insts[iid.0 as usize].dead = true;
+                    let old_v = inst.val;
+                    for j in 0..hir.insts.len() {
+                        if !hir.insts[j].dead {
+                            hir.insts[j].op.rewrite_uses(|u| {
+                                if *u == old_v {
+                                    *u = ret_tagged;
+                                }
+                            });
+                        }
+                    }
+                    for b in &mut hir.blocks {
+                        match &mut b.term {
+                            crate::hir::Terminator::Return(v) => {
+                                if *v == old_v {
+                                    *v = ret_tagged;
+                                }
+                            }
+                            crate::hir::Terminator::Jump { args, .. } => {
+                                for a in args {
+                                    if *a == old_v {
+                                        *a = ret_tagged;
+                                    }
+                                }
+                            }
+                            crate::hir::Terminator::Branch {
+                                cond,
+                                then_args,
+                                else_args,
+                                ..
+                            } => {
+                                if *cond == old_v {
+                                    *cond = ret_tagged;
+                                }
+                                for a in then_args {
+                                    if *a == old_v {
+                                        *a = ret_tagged;
+                                    }
+                                }
+                                for a in else_args {
+                                    if *a == old_v {
+                                        *a = ret_tagged;
+                                    }
+                                }
+                            }
+                            crate::hir::Terminator::Deopt { .. } => {}
+                        }
+                    }
+                    for d in &mut hir.deopts {
+                        for (_, v) in &mut d.reg_map {
+                            if *v == old_v {
+                                *v = ret_tagged;
+                            }
+                        }
+                    }
+                    changed = true;
+                    inlined += 1;
+                    continue;
+                }
+            }
+            new_insts.push(iid);
+        }
+        if changed {
+            hir.blocks[bi].insts = new_insts;
+        }
+    }
+    inlined
+}
+
 /// Try to speculatively inline a small single-block pure same-module JS prototype method
 /// (`C.prototype.m(...)`, observed via `IcHint::ProtoJsMethod`)!
 ///
@@ -49,7 +189,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
     if insts.is_empty() || insts.len() > 80 {
         return None;
     }
-    if !is_pure_leaf_body(&insts) {
+    if !is_pure_leaf_body(&insts, false) {
         return None;
     }
     // Emit LICM-hoistable guards FIRST (zero side effects if they deopt!).
@@ -76,7 +216,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
             deopt,
         },
     );
-    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, deopt);
+    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, None, deopt);
     // Charge exact `-1` call-entry fuel AFTER all pure guards (deopts cleanly to `call_pc` if fuel <= 1!).
     hir.emit(
         bb,
@@ -87,7 +227,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
     Some(ret_val)
 }
 
-fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst]) -> bool {
+fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst], allow_uv0: bool) -> bool {
     let last_idx = insts.len() - 1;
     for (i, di) in insts.iter().enumerate() {
         if i == last_idx {
@@ -137,7 +277,7 @@ fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst]) -> bool {
                 | DecodedOp::StrictEq { .. }
                 | DecodedOp::StrictNeq { .. }
                 | DecodedOp::Not { .. }
-        );
+        ) || (allow_uv0 && matches!(di.op, DecodedOp::GetUpval { idx: 0, .. }));
         if !ok {
             return false;
         }
@@ -159,6 +299,7 @@ pub(crate) fn try_inline_pure_leaf(
     callee_val: ValId,
     callee_fn_id: u32,
     arg_vals: &[ValId],
+    known_uv0: Option<ValId>,
     deopt: u32,
 ) -> Option<ValId> {
     let meta = view.function_meta(callee_fn_id)?;
@@ -176,10 +317,17 @@ pub(crate) fn try_inline_pure_leaf(
     if insts.is_empty() || insts.len() > 80 {
         return None;
     }
-    if !is_pure_leaf_body(&insts) {
+    let mut known_uv0 = known_uv0;
+    if known_uv0.is_none()
+        && let HirOp::AllocClosure1 { fn_id: afid, uv0, .. } = hir.inst(callee_val).op
+        && afid as u32 == callee_fn_id
+    {
+        known_uv0 = Some(uv0);
+    }
+    if !is_pure_leaf_body(&insts, known_uv0.is_some()) {
         return None;
     }
-    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, deopt);
+    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, known_uv0, deopt);
     hir.emit(
         bb,
         call_pc,
@@ -202,6 +350,7 @@ fn lower_pure_leaf_body(
     meta: &ibex_bc::format::FunctionMeta,
     insts: &[ibex_bc::decode::DecodedInst],
     arg_vals: &[ValId],
+    known_uv0: Option<ValId>,
     deopt: u32,
 ) -> ValId {
 
@@ -261,6 +410,9 @@ fn lower_pure_leaf_body(
                 ret_val = undef;
             }
             DecodedOp::Mov { dst, src } => cregs[dst as usize] = cregs[src as usize],
+            DecodedOp::GetUpval { dst, idx: 0 } => {
+                cregs[dst as usize] = known_uv0.unwrap_or(undef);
+            }
             DecodedOp::LoadUndef(d) => cregs[d as usize] = undef,
             DecodedOp::LoadNull(d) => {
                 cregs[d as usize] = hir.emit(bb, call_pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_NULL));

@@ -1196,6 +1196,10 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::TaggedAdd { deopt, .. }
         | HirOp::TaggedInstanceOf { deopt, .. }
         | HirOp::TaggedIn { deopt, .. }
+        | HirOp::TaggedToNum { deopt, .. }
+        | HirOp::IterOpen { deopt, .. }
+        | HirOp::IterNext { deopt, .. }
+        | HirOp::IterClose { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
         | HirOp::StoreObjSlot { deopt, .. }
         | HirOp::LoadPackedDoubleElem { deopt, .. }

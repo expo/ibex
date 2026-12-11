@@ -19,7 +19,7 @@ use ibex_value::Value;
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4).
-pub const JIT_HELPER_COUNT: usize = 50;
+pub const JIT_HELPER_COUNT: usize = 54;
 
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
 /// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
@@ -76,6 +76,10 @@ pub enum JitHelperId {
     TryCallNativeFast = 47,
     SlowPutOwnSlot = 48,
     TryAddStrFast = 49,
+    ThrowToInterp = 50,
+    JitIterOpen = 51,
+    JitIterNext = 52,
+    JitIterClose = 53,
 }
 
 /// Optional runtime JIT compiler callback registered by `crates/ibex-ssa` when `--features jit` is enabled.
@@ -127,6 +131,55 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     vm.state.status = DISPATCH_OK;
     let cage_ptr = vm.state.cage_base;
     let status = unsafe { vm.enter_c_dispatch(deopt_ip, regs_ptr, cage_ptr, ics_ptr, budget) };
+    vm.state.entry_fp = prev_entry_fp;
+    if status == DISPATCH_OK && !out_ret.is_null() {
+        unsafe { *out_ret = vm.state.return_val.raw() };
+    }
+    status
+}
+
+/// Exception-handler trampoline for JIT-compiled frames with `exc_count > 0` (`try/catch`, `for..of` finally).
+///
+/// Called ONLY when an exception (`vm->status == DISPATCH_THROW`) was raised inside a compiled
+/// frame AFTER all live bytecode registers at `throw_pc` were materialized into `fp->regs`.
+/// Looks up an enclosing handler for `(fp->fn_id, throw_pc)`:
+/// - If NO handler covers `throw_pc`: leaves `vm->status == DISPATCH_THROW` and returns `DISPATCH_THROW`
+///   so the caller unwinds normally.
+/// - If a handler covers `throw_pc`: stores `vm->exception` into `fp->regs[h.exc_reg]`, resets
+///   `vm->status = DISPATCH_OK`, and resumes `fp` in `dispatch.c` at `h.handler_pc`!
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jit_throw_to_interp(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    throw_pc: u32,
+    out_ret: *mut u64,
+) -> i32 {
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    let fn_id = unsafe { (*fp).fn_id };
+    let Some(h) = vm.lookup_exception_handler(fn_id, throw_pc) else {
+        return DISPATCH_THROW;
+    };
+    let code_ptr = match vm.ensure_verified(fn_id) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            return DISPATCH_VERIFY_ERR;
+        }
+    };
+    let exc_val = vm.state.exception;
+    let regs_ptr = unsafe { (*fp).regs };
+    unsafe { *regs_ptr.add(h.exc_reg as usize) = exc_val.raw() };
+    let ics_ptr = unsafe { (*vm.state.funcs.add(fn_id as usize)).ics };
+    let budget = vm.state.fuel_budget_left;
+    let prev_entry_fp = vm.state.entry_fp;
+    let handler_ip = unsafe { code_ptr.add(h.handler_pc as usize) };
+    vm.state.entry_fp = fp;
+    vm.state.fp = fp;
+    vm.state.cur_ip = handler_ip;
+    vm.state.status = DISPATCH_OK;
+    let cage_ptr = vm.state.cage_base;
+    let status = unsafe { vm.enter_c_dispatch(handler_ip, regs_ptr, cage_ptr, ics_ptr, budget) };
     vm.state.entry_fp = prev_entry_fp;
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
@@ -258,6 +311,14 @@ unsafe extern "C" {
         b: u64,
         out_val: *mut u64,
     ) -> i32;
+    fn ibex_jit_iter_open(vm: *mut VmState, src: u64, out_iter: *mut u64) -> i32;
+    fn ibex_jit_iter_next(
+        vm: *mut VmState,
+        iter_v: u64,
+        next_v: u64,
+        out_val: *mut u64,
+    ) -> i32;
+    fn ibex_jit_iter_close(vm: *mut VmState, iter_v: u64, flags: u32) -> i32;
 }
 
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
@@ -318,6 +379,10 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
         SyncPtr(slow::ibex_slow_put_own_slot as *const core::ffi::c_void),
         SyncPtr(ibex_try_add_str_fast as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_throw_to_interp as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_iter_open as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_iter_next as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_iter_close as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

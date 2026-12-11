@@ -221,8 +221,7 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();
             let meta = view.function_meta(fn_id)?;
-            if meta.exc_count > 0
-                || meta.code_len == 0
+            if meta.code_len == 0
                 || meta.code_len as usize > crate::build::MAX_SSA_CODE_BYTES
             {
                 return None;

@@ -85,6 +85,7 @@ pub(super) struct X64Emitter<'a> {
     pub(super) buf: CodeBuf,
     bb_labels: Vec<Label>,
     pub(super) deopt_stubs: Vec<(Label, u32)>,
+    pub(super) throw_stubs: Vec<(Label, u32)>,
     pub(super) unpack_sv_stub: Option<Label>,
     pub(super) pack_sv_stub: Option<Label>,
     pub(super) get_by_val_stub: Option<Label>,
@@ -110,6 +111,7 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
         buf,
         bb_labels,
         deopt_stubs: Vec::new(),
+        throw_stubs: Vec::new(),
         unpack_sv_stub: None,
         pack_sv_stub: None,
         get_by_val_stub: None,
@@ -144,6 +146,55 @@ impl<'a> X64Emitter<'a> {
         let lbl = self.buf.new_label();
         self.deopt_stubs.push((lbl, deopt_id));
         lbl
+    }
+
+    pub(super) fn alloc_throw_stub(&mut self, deopt_id: u32) -> Label {
+        if let Some(&(lbl, _)) = self.throw_stubs.iter().find(|&&(_, id)| id == deopt_id) {
+            return lbl;
+        }
+        let lbl = self.buf.new_label();
+        self.throw_stubs.push((lbl, deopt_id));
+        lbl
+    }
+
+    /// Emit non-zero `vm->status` exit after a C/Rust slow helper:
+    /// if `has_exc_handlers` and `status == STATUS_THROW`, jump to the throw-handoff stub
+    /// (which materializes live bytecode regs and runs `ibex_jit_throw_to_interp`); otherwise
+    /// return `status` directly to caller (or jump to `dlbl` on budget/other status).
+    pub(super) fn emit_check_vm_status_after_helper(&mut self, deopt: u32, lbl_cont: Option<Label>) {
+        let lbl_err = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_err);
+            if let Some(c) = lbl_cont {
+                a.jmp(c);
+            }
+        }
+        let lbl_after = if lbl_cont.is_none() {
+            Some(self.buf.new_label())
+        } else {
+            None
+        };
+        if let Some(af) = lbl_after {
+            X64Asm::new(&mut self.buf).jmp(af);
+        }
+        self.buf.bind(lbl_err);
+        if self.hir.has_exc_handlers {
+            let tlbl = self.alloc_throw_stub(deopt);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(SCR1, STATUS_THROW);
+            a.jcc(Cc::E, tlbl);
+        }
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(Gpr::Rax, SCR1);
+        }
+        self.emit_epilogue_return_eax();
+        if let Some(af) = lbl_after {
+            self.buf.bind(af);
+        }
     }
 
     fn emit_prologue(&mut self) {
@@ -1111,24 +1162,7 @@ impl<'a> X64Emitter<'a> {
                 self.emit_store_cell(*cell, *val, *deopt);
             }
             HirOp::ArrayPush { arr, val, deopt } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *arr);
-                self.load_gp(SCR2, *val);
-                self.emit_save_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                    a.mov_rr(Gpr::Rdx, SCR2);
-                    a.mov_rr(Gpr::Rsi, SCR0);
-                    a.mov_rr(Gpr::Rdi, R_VM);
-                }
-                self.emit_call_helper(JitHelperId::SlowArrayPush);
-                self.emit_restore_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.test32_rr(Gpr::Rax, Gpr::Rax);
-                    a.jcc(Cc::Ne, dlbl);
-                }
+                self.emit_array_push(*arr, *val, *deopt);
             }
             HirOp::StoreObjSlot { obj, slot, val, deopt } => {
                 self.emit_store_obj_slot(*obj, *slot, *val, *deopt);
@@ -1162,73 +1196,16 @@ impl<'a> X64Emitter<'a> {
                 self.store_fp(dst, F_SCR0);
             }
             HirOp::F64Floor(v) => {
-                // Delegate to `TryCallNativeFast(BID_MATH_FLOOR)` to preserve exact `-0.0`/NaN/large-float ES2024 rules.
-                self.load_fp(F_SCR0, *v);
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.movq_gpr_xmm(SCR0, F_SCR0);
-                    a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
-                }
-                self.emit_save_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
-                    a.push(SCR0); // alignment pad (16B)
-                    a.push(SCR0); // 7th arg (`out_res`) at [rsp]
-                    a.mov_rr(Gpr::Rdi, R_VM);
-                    a.mov_rr(Gpr::Rsi, R_CAGE);
-                    a.mov_ri32(Gpr::Rdx, BID_MATH_FLOOR as i32);
-                    a.mov_ri64(Gpr::Rcx, VAL_ETAG_UNDEFINED);
-                    a.lea(Gpr::R8, Gpr::Rbp, OFF_TMP_OUT);
-                    a.mov_ri32(Gpr::R9, 1);
-                }
-                self.emit_call_helper(JitHelperId::TryCallNativeFast);
-                X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 16);
-                self.emit_restore_alloc_caller_gprs();
-                X64Asm::new(&mut self.buf).movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT);
-                self.store_fp(dst, F_SCR0);
+                self.emit_f64_floor(dst, *v);
+            }
+            HirOp::F64Min { a: va, b: vb } => {
+                self.emit_f64_min_max(dst, *va, *vb, false);
+            }
+            HirOp::F64Max { a: va, b: vb } => {
+                self.emit_f64_min_max(dst, *va, *vb, true);
             }
             HirOp::F64Cmp { op, a: va, b: vb } => {
-                self.load_fp(F_SCR0, *va);
-                self.load_fp(F_SCR1, *vb);
-                let mut a = X64Asm::new(&mut self.buf);
-                match op {
-                    CmpOp::Lt => {
-                        // b > a => CF=0 && ZF=0 (Cc::A) after ucomisd(b, a); NaN sets CF=1,PF=1,ZF=1 -> false!
-                        a.ucomisd(F_SCR1, F_SCR0);
-                        a.setcc(Cc::A, SCR0);
-                    }
-                    CmpOp::Le => {
-                        // b >= a => CF=0 (Cc::Ae) after ucomisd(b, a); NaN sets CF=1 -> false!
-                        a.ucomisd(F_SCR1, F_SCR0);
-                        a.setcc(Cc::Ae, SCR0);
-                    }
-                    CmpOp::Gt => {
-                        a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc(Cc::A, SCR0);
-                    }
-                    CmpOp::Ge => {
-                        a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc(Cc::Ae, SCR0);
-                    }
-                    CmpOp::Eq => {
-                        // a == b: ZF=1 && PF=0 — NOTE: read BOTH flags BEFORE `and32_ri` clobbers PF/ZF!
-                        a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc_raw(Cc::E, SCR0);
-                        a.setcc_raw(Cc::Np, SCR1);
-                        a.and32_rr(SCR0, SCR1);
-                        a.and32_ri(SCR0, 1);
-                    }
-                    CmpOp::Neq => {
-                        // a != b: ZF=0 || PF=1 — NOTE: read BOTH flags BEFORE `and32_ri` clobbers PF/ZF!
-                        a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc_raw(Cc::Ne, SCR0);
-                        a.setcc_raw(Cc::P, SCR1);
-                        a.or32_rr(SCR0, SCR1);
-                        a.and32_ri(SCR0, 1);
-                    }
-                }
-                self.store_gp(dst, SCR0);
+                self.emit_f64_cmp(dst, *op, *va, *vb);
             }
             HirOp::I32Bin { op, a: va, b: vb } => {
                 // Fast register-direct path for `Add`/`Sub`/`And`/`Or`/`Xor`/`Mul` with immediate RHS!
@@ -1330,6 +1307,21 @@ impl<'a> X64Emitter<'a> {
             }
             HirOp::TaggedIn { key, obj, deopt } => {
                 self.emit_tagged_bin_bool_helper(dst, *key, *obj, JitHelperId::SlowIn, *deopt);
+            }
+            HirOp::TaggedToNum { val, deopt } => {
+                self.emit_tagged_to_num(dst, *val, *deopt);
+            }
+            HirOp::IterOpen { src, deopt } => {
+                self.emit_iter_open(dst, *src, *deopt);
+            }
+            HirOp::IterNext { iter, next, deopt } => {
+                self.emit_iter_next(dst, *iter, *next, *deopt);
+            }
+            HirOp::IterClose { iter, flags, deopt } => {
+                self.emit_iter_close(*iter, *flags, *deopt);
+            }
+            HirOp::IsFastArray { val } => {
+                self.emit_is_fast_array(dst, *val);
             }
             HirOp::TaggedAdd { a: va, b: vb, deopt } => {
                 self.emit_tagged_add(dst, *va, *vb, *deopt);

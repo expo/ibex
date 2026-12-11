@@ -1041,3 +1041,36 @@ int32_t ibex_aot_compact_construct(
     *out_ret = ibex_slow_construct(vm, cv, args, argc);
     return vm->status;
 }
+
+/*
+ * Fast-path + slow-path wrappers for `OP_ITER_OPEN` / `OP_ITER_NEXT` / `OP_ITER_CLOSE`
+ * called from `crates/ibex-ssa` JIT code (`for..of` loops).
+ */
+int32_t ibex_jit_iter_open(VmState *vm, uint64_t src, uint64_t *out_iter) {
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, src, out_iter), 1)) {
+        return DISPATCH_OK;
+    }
+    *out_iter = ibex_slow_iter_open(vm, src);
+    return vm->status;
+}
+
+/* Returns: 0 = stepped (*out_val written), 1 = exhausted, <0 = error (status in vm->status). */
+int32_t ibex_jit_iter_next(VmState *vm, uint64_t iter_v, uint64_t next_v, uint64_t *out_val) {
+    uint8_t *cage = vm->cage_base;
+    int fk = ibex_try_iter_next_raw(vm, cage, iter_v, next_v, out_val);
+    if (__builtin_expect(fk == 1, 1)) return 0;
+    if (fk == 2) return 1;
+    uint32_t done = ibex_slow_iter_next(vm, iter_v, next_v, out_val);
+    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return -1;
+    return done ? 1 : 0;
+}
+
+int32_t ibex_jit_iter_close(VmState *vm, uint64_t iter_v, uint32_t flags) {
+    const uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, iter_v), 1)) {
+        return DISPATCH_OK;
+    }
+    ibex_slow_iter_close(vm, iter_v, flags);
+    return vm->status;
+}

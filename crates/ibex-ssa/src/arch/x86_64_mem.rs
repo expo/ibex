@@ -650,7 +650,7 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_get_by_val(&mut self, dst: ValId, obj: ValId, key: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         let stub = match self.get_by_val_stub {
             Some(l) => l,
             None => {
@@ -704,14 +704,8 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowGetByVal);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(SCR0, Gpr::Rax);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
@@ -720,7 +714,7 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_put_by_val(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         let stub = match self.put_by_val_stub {
             Some(l) => l,
             None => {
@@ -776,12 +770,7 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowPutByVal);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.test32_rr(Gpr::Rax, Gpr::Rax);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
     }
@@ -790,7 +779,7 @@ impl<'a> X64Emitter<'a> {
         let lbl_arr = self.buf.new_label();
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, obj);
         {
             let mut a = X64Asm::new(&mut self.buf);
@@ -839,13 +828,7 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowGetLength);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
@@ -855,7 +838,7 @@ impl<'a> X64Emitter<'a> {
     /// Probes entries `0..=3` for `CELL_OBJECT` + `PIC_OWN_INLINE` inline (zero C call, zero
     /// caller-save push/pop!), falling back to `farcode` `CompactGetById` on miss/overflow/proto!
     pub(super) fn emit_get_by_id(&mut self, dst: ValId, obj: Option<ValId>, atom: u16, ic: u8, deopt: u32) {
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         if let Some(ov) = obj {
@@ -1086,14 +1069,8 @@ impl<'a> X64Emitter<'a> {
             JitHelperId::SlowGetGlobalById
         });
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(SCR0, Gpr::Rax);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
@@ -1102,7 +1079,7 @@ impl<'a> X64Emitter<'a> {
     /// Inline fast polymorphic `Pic4` probe for `PutById` (`CELL_OBJECT`, not frozen, `PIC_OWN_INLINE`,
     /// inline `pack_sv_noalloc` + write barrier check!), falling back to `farcode` `CompactPutById`!
     pub(super) fn emit_put_by_id(&mut self, obj: ValId, val: ValId, atom: u16, ic: u8, deopt: u32) {
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         self.load_gp(SCR0, obj);
@@ -1228,13 +1205,7 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowPutById);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
     }

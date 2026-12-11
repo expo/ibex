@@ -63,6 +63,10 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
                 pre_compute_ops += 1;
             }
+            DecodedOp::CallBuiltin { bid, argc: 1, .. } if bid == crate::abi::C_BID_IS_FAST_ARRAY => {}
+            DecodedOp::IterOpen { .. } | DecodedOp::IterNext { .. } | DecodedOp::IterClose { .. } => {
+                pre_mem_ops += 1;
+            }
             DecodedOp::GetByVal { .. }
             | DecodedOp::PutByVal { .. }
             | DecodedOp::GetByIdx { .. }
@@ -205,6 +209,7 @@ pub(crate) fn compute_bc_block_live_in(
     bb_insts: &[Vec<DecodedInst>],
     pc_to_bb: &BTreeMap<usize, BlockId>,
     nregs: usize,
+    handlers: &[ibex_bc::format::ExceptionHandler],
 ) -> Vec<Vec<bool>> {
     let nb = bb_insts.len();
     let mut use_b = vec![vec![false; nregs]; nb];
@@ -224,6 +229,25 @@ pub(crate) fn compute_bc_block_live_in(
             for r in writes {
                 if (r as usize) < nregs {
                     def_b[bi][r as usize] = true;
+                }
+            }
+        }
+        // Any block overlapping a try range `[start_pc, end_pc)` has a synthetic CFG edge to its
+        // handler block so bytecode liveness keeps every catch/finally register (e.g. `for..of`
+        // `iter`/`done` regs) alive inside `DeoptState`!
+        if !handlers.is_empty()
+            && let (Some(first), Some(last)) = (bb_insts[bi].first(), bb_insts[bi].last())
+        {
+            let b_start = first.pc as u32;
+            let b_end = (last.pc + last.len) as u32;
+            for h in handlers {
+                if b_start < h.try_end && b_end > h.try_start
+                    && let Some(&hbb) = pc_to_bb.get(&(h.handler_pc as usize))
+                {
+                    let hi = hbb.0 as usize;
+                    if !succs[bi].contains(&hi) {
+                        succs[bi].push(hi);
+                    }
                 }
             }
         }
@@ -743,6 +767,8 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::F64Neg(_)
                 | HirOp::F64Abs(_)
                 | HirOp::F64Sqrt(_)
+                | HirOp::F64Min { .. }
+                | HirOp::F64Max { .. }
                 | HirOp::F64Cmp { .. }
                 | HirOp::I32Bin { .. }
                 | HirOp::I32BitNot(_)

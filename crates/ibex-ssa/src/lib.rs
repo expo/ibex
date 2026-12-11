@@ -11,6 +11,7 @@
 pub mod abi;
 pub mod arch;
 pub mod build;
+pub(crate) mod build_calls;
 pub(crate) mod build_cfg;
 pub(crate) mod build_inline;
 pub mod check;
@@ -111,6 +112,9 @@ fn build_and_opt_lir(
     let opt_on = cfg.optimize && std::env::var("IBEX_SSA_NO_OPT").as_deref() != Ok("1");
     if opt_on {
         rules::run_rules(&mut hir);
+        if build_inline::run_post_ssa_leaf_inlining(&mut hir, view) > 0 {
+            rules::run_rules(&mut hir);
+        }
         if cfg.verify_always {
             check_hir(&hir).map_err(CompileError::Verify)?;
         }

@@ -1,0 +1,326 @@
+//! Split call / Math specialization / builtin lowering helpers for `build.rs`
+//! (`build_calls.rs`), keeping `build.rs` comfortably under the 1,500-line structural cap
+//! (`rules/RULES.md`).
+
+use crate::abi::{BID_MATH_IMUL, BID_MATH_MAX, BID_MATH_MIN, BID_MATH_POW};
+use crate::hir::{BlockId, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, ValId, ValueType};
+use crate::snapshot::{FeedbackSnapshot, IcHint};
+use ibex_bc::format::ModuleView;
+
+pub(crate) fn ensure_tagged(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId) -> ValId {
+    match hir.val_ty(v).repr {
+        Repr::Tagged => v,
+        Repr::F64 => hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(v)),
+        Repr::I32 => {
+            let f = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v));
+            hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(f))
+        }
+        Repr::Bool => hir.emit(bb, pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(v)),
+        Repr::RawPtr | Repr::Void => v,
+    }
+}
+
+pub(crate) fn unbox_f64(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    v: ValId,
+    deopt: u32,
+) -> ValId {
+    match hir.val_ty(v).repr {
+        Repr::F64 => v,
+        Repr::I32 | Repr::Bool => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v)),
+        _ => {
+            if let HirOp::BoxBool(b) = hir.inst(v).op {
+                return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(b));
+            }
+            let tv = ensure_tagged(hir, bb, pc, v);
+            hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::GuardNum { val: tv, deopt })
+        }
+    }
+}
+
+pub(crate) fn unbox_i32(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    v: ValId,
+    deopt: u32,
+) -> ValId {
+    match hir.val_ty(v).repr {
+        Repr::I32 => v,
+        Repr::F64 => hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(v)),
+        _ => {
+            let f = unbox_f64(hir, bb, pc, v, deopt);
+            hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(f))
+        }
+    }
+}
+
+/// Emit `GuardProtoEpoch` or `GuardObjShape + LoadObjSlot + GuardNativeFn` for an IC hint
+/// pointing to a known `Math.*` native function.
+pub(crate) fn emit_math_ic_guard(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    obj_val: ValId,
+    hint: &IcHint,
+    expected_bid: u32,
+    deopt: u32,
+) -> bool {
+    match *hint {
+        IcHint::ProtoMethod {
+            proto_mutation_epoch,
+            builtin_id,
+        } if builtin_id == expected_bid => {
+            hir.emit(
+                bb,
+                pc,
+                ValueType::VOID,
+                HirOp::GuardProtoEpoch {
+                    expected: proto_mutation_epoch,
+                    deopt,
+                },
+            );
+            true
+        }
+        IcHint::OwnNativeFn {
+            shape_id,
+            slot,
+            is_overflow,
+            builtin_id,
+        } if builtin_id == expected_bid => {
+            let to = ensure_tagged(hir, bb, pc, obj_val);
+            let g = hir.emit(
+                bb,
+                pc,
+                ValueType {
+                    shape_id,
+                    ..ValueType::TAGGED_OBJECT
+                },
+                HirOp::GuardObjShape {
+                    val: to,
+                    shape_id,
+                    min_inline_cap: if is_overflow { 0 } else { slot + 1 },
+                    deopt,
+                },
+            );
+            let nf = if is_overflow {
+                hir.emit(
+                    bb,
+                    pc,
+                    ValueType::ANY_TAGGED,
+                    HirOp::LoadObjOverflowSlot {
+                        obj: g,
+                        ov_slot: slot,
+                        deopt,
+                    },
+                )
+            } else {
+                hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: g, slot })
+            };
+            hir.emit(
+                bb,
+                pc,
+                ValueType::VOID,
+                HirOp::GuardNativeFn {
+                    val: nf,
+                    builtin_id,
+                    deopt,
+                },
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Specialize `Call` (`Math.min(a,b,c)` / `Math.max(a,b,c)` / `Math.pow(x, 2)`) when
+/// `known_native_fn[callee]` matches a pure scalar math builtin!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_lower_known_math_call(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    tc: ValId,
+    known_bid: Option<u32>,
+    raw_args: &[ValId],
+    deopt: u32,
+) -> Option<ValId> {
+    let bid = known_bid?;
+    match bid {
+        BID_MATH_MIN | BID_MATH_MAX if (2..=3).contains(&raw_args.len()) => {
+            hir.emit(
+                bb,
+                pc,
+                ValueType::VOID,
+                HirOp::GuardNativeFn {
+                    val: tc,
+                    builtin_id: bid,
+                    deopt,
+                },
+            );
+            let mut acc = unbox_f64(hir, bb, pc, raw_args[0], deopt);
+            for &arg in &raw_args[1..] {
+                let fb = unbox_f64(hir, bb, pc, arg, deopt);
+                let op = if bid == BID_MATH_MIN {
+                    HirOp::F64Min { a: acc, b: fb }
+                } else {
+                    HirOp::F64Max { a: acc, b: fb }
+                };
+                acc = hir.emit(bb, pc, ValueType::UNBOXED_F64, op);
+            }
+            Some(acc)
+        }
+        BID_MATH_IMUL if raw_args.len() == 2 => {
+            hir.emit(
+                bb,
+                pc,
+                ValueType::VOID,
+                HirOp::GuardNativeFn {
+                    val: tc,
+                    builtin_id: bid,
+                    deopt,
+                },
+            );
+            let ia = unbox_i32(hir, bb, pc, raw_args[0], deopt);
+            let ib = unbox_i32(hir, bb, pc, raw_args[1], deopt);
+            Some(hir.emit(
+                bb,
+                pc,
+                ValueType::UNBOXED_I32,
+                HirOp::I32Bin {
+                    op: IntBinOp::Mul,
+                    a: ia,
+                    b: ib,
+                },
+            ))
+        }
+        BID_MATH_POW if raw_args.len() == 2 => {
+            let is_const_two = matches!(
+                hir.inst(raw_args[1]).op,
+                HirOp::ConstF64(b) if f64::from_bits(b) == 2.0
+            );
+            if !is_const_two {
+                return None;
+            }
+            let fa = unbox_f64(hir, bb, pc, raw_args[0], deopt);
+            hir.emit(
+                bb,
+                pc,
+                ValueType::VOID,
+                HirOp::GuardNativeFn {
+                    val: tc,
+                    builtin_id: BID_MATH_POW,
+                    deopt,
+                },
+            );
+            Some(hir.emit(
+                bb,
+                pc,
+                ValueType::UNBOXED_F64,
+                HirOp::F64Bin {
+                    op: NumBinOp::Mul,
+                    a: fa,
+                    b: fa,
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Lower `CallProp2` (`obj.atom(a0, a1)`) with `Math.imul`/`Math.min`/`Math.max` + proto leaf inlining.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_call_prop2(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    snap: &FeedbackSnapshot,
+    specialize_math: bool,
+    bb: BlockId,
+    pc: u32,
+    post_pc: u32,
+    dst: u8,
+    obj_val: ValId,
+    a0_val: ValId,
+    a1_val: ValId,
+    atom: u16,
+    ic: u8,
+    deopt: u32,
+) -> ValId {
+    let prop_name = view.string_to_rust(atom as u32);
+    if specialize_math
+        && let Some(hint) = snap.ic_hints.get(&ic)
+    {
+        if prop_name.as_deref() == Some("imul")
+            && emit_math_ic_guard(hir, bb, pc, obj_val, hint, BID_MATH_IMUL, deopt)
+        {
+            let ia = unbox_i32(hir, bb, pc, a0_val, deopt);
+            let ib = unbox_i32(hir, bb, pc, a1_val, deopt);
+            return hir.emit(
+                bb,
+                pc,
+                ValueType::UNBOXED_I32,
+                HirOp::I32Bin {
+                    op: IntBinOp::Mul,
+                    a: ia,
+                    b: ib,
+                },
+            );
+        }
+        if prop_name.as_deref() == Some("min")
+            && emit_math_ic_guard(hir, bb, pc, obj_val, hint, BID_MATH_MIN, deopt)
+        {
+            let fa = unbox_f64(hir, bb, pc, a0_val, deopt);
+            let fb = unbox_f64(hir, bb, pc, a1_val, deopt);
+            return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Min { a: fa, b: fb });
+        }
+        if prop_name.as_deref() == Some("max")
+            && emit_math_ic_guard(hir, bb, pc, obj_val, hint, BID_MATH_MAX, deopt)
+        {
+            let fa = unbox_f64(hir, bb, pc, a0_val, deopt);
+            let fb = unbox_f64(hir, bb, pc, a1_val, deopt);
+            return hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Max { a: fa, b: fb });
+        }
+    }
+    if let Some(&IcHint::ProtoJsMethod {
+        recv_shape_id,
+        proto_mutation_epoch,
+        fn_id: callee_fn,
+    }) = snap.ic_hints.get(&ic)
+    {
+        let to = ensure_tagged(hir, bb, pc, obj_val);
+        if let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
+            hir,
+            view,
+            bb,
+            pc,
+            to,
+            recv_shape_id,
+            proto_mutation_epoch,
+            callee_fn,
+            &[a0_val, a1_val],
+            deopt,
+        ) {
+            return inlined;
+        }
+    }
+    let to = ensure_tagged(hir, bb, pc, obj_val);
+    let va0 = ensure_tagged(hir, bb, pc, a0_val);
+    let va1 = ensure_tagged(hir, bb, pc, a1_val);
+    hir.emit(
+        bb,
+        pc,
+        ValueType::ANY_TAGGED,
+        HirOp::CallProp {
+            obj: to,
+            atom,
+            ic,
+            args: vec![va0, va1],
+            dst_bc_reg: dst,
+            bc_pc: pc,
+            post_pc,
+            deopt,
+        },
+    )
+}

@@ -294,6 +294,10 @@ pub enum HirOp {
     F64Sqrt(ValId),
     F64Abs(ValId),
     F64Floor(ValId),
+    /// Exact `Math.min(a, b)` on two unboxed `f64`s (NaN / `-0.0` aware).
+    F64Min { a: ValId, b: ValId },
+    /// Exact `Math.max(a, b)` on two unboxed `f64`s (NaN / `-0.0` aware).
+    F64Max { a: ValId, b: ValId },
     F64Cmp { op: CmpOp, a: ValId, b: ValId },
     I32Bin { op: IntBinOp, a: ValId, b: ValId },
     I32BitNot(ValId),
@@ -310,6 +314,17 @@ pub enum HirOp {
     TaggedInstanceOf { lhs: ValId, rhs: ValId, deopt: u32 },
     /// `key in obj` -> unboxed `bool` (`SlowIn` helper).
     TaggedIn { key: ValId, obj: ValId, deopt: u32 },
+    /// Unary `ToNumber` on tagged value -> unboxed `f64` (fast inline for numbers & booleans, else deopt).
+    TaggedToNum { val: ValId, deopt: u32 },
+    /// `OP_ITER_OPEN`: open iterator on `src` via `ibex_jit_iter_open` (returns tagged iterator object).
+    IterOpen { src: ValId, deopt: u32 },
+    /// `OP_ITER_NEXT`: advance iterator `(iter, next)` via `ibex_jit_iter_next`.
+    /// Returns tagged element value (or `ETAG_EMPTY` sentinel when iterator is exhausted!).
+    IterNext { iter: ValId, next: ValId, deopt: u32 },
+    /// `OP_ITER_CLOSE`: close iterator via `ibex_jit_iter_close`.
+    IterClose { iter: ValId, flags: u8, deopt: u32 },
+    /// `BID_IS_FAST_ARRAY` (408): returns unboxed `bool` (`1` iff `val` is a fast plain `ArrayCell` with `props == 0`).
+    IsFastArray { val: ValId },
 
     // --- Specialized Memory / Object / Array / String Operations ---
     /// Read length of a guarded `CELL_STRING_INLINE` (unboxed `i32`).
@@ -474,6 +489,10 @@ pub struct HirFunction {
     pub has_cold_deopt: bool,
     /// Count of unsupported opcodes declined to `Deopt` (for diagnostics).
     pub declined_ops: Vec<Opcode>,
+    /// True if this `.ibc` function has `meta.exc_count > 0` (`try/catch` or `for..of` finally).
+    /// When true, every throwing call/helper hands off to `ibex_jit_throw_to_interp` after
+    /// materializing live bytecode registers so enclosing handlers execute identically in `dispatch.c`!
+    pub has_exc_handlers: bool,
     /// Bytecode register index corresponding to each block parameter `blocks[bi].params[pi]`.
     pub block_param_bc_regs: Vec<Vec<u8>>,
 }
@@ -490,6 +509,7 @@ impl HirFunction {
             deopts: Vec::new(),
             has_cold_deopt: false,
             declined_ops: Vec::new(),
+            has_exc_handlers: false,
             block_param_bc_regs: Vec::new(),
         }
     }
@@ -604,6 +624,8 @@ impl HirOp {
             | Self::F64Sqrt(_)
             | Self::F64Abs(_)
             | Self::F64Floor(_)
+            | Self::F64Min { .. }
+            | Self::F64Max { .. }
             | Self::F64Cmp { .. }
             | Self::I32Bin { .. }
             | Self::I32BitNot(_)
@@ -612,6 +634,7 @@ impl HirOp {
             | Self::TaggedStrictNeq { .. }
             | Self::TaggedTypeOf(_)
             | Self::TaggedIsTypeOf { .. }
+            | Self::IsFastArray { .. }
             | Self::ToTruthy(_)
             | Self::InlineStrLen(_)
             | Self::InlineStrCharCode { .. }
@@ -619,6 +642,7 @@ impl HirOp {
             | Self::VirtualObj { .. } => Effect::PURE,
 
             Self::GuardNum { .. }
+            | Self::TaggedToNum { .. }
             | Self::GuardInlineAsciiStr { .. }
             | Self::GuardClosureFn { .. }
             | Self::GuardNativeFn { .. }
@@ -661,6 +685,9 @@ impl HirOp {
             Self::TaggedAdd { .. }
             | Self::TaggedInstanceOf { .. }
             | Self::TaggedIn { .. }
+            | Self::IterOpen { .. }
+            | Self::IterNext { .. }
+            | Self::IterClose { .. }
             | Self::GetLength { .. }
             | Self::GetById { .. }
             | Self::PutById { .. }
@@ -701,6 +728,10 @@ impl HirOp {
             | Self::Deopt { .. } => {}
 
             Self::GuardNum { val, .. }
+            | Self::TaggedToNum { val, .. }
+            | Self::IterOpen { src: val, .. }
+            | Self::IterClose { iter: val, .. }
+            | Self::IsFastArray { val }
             | Self::BoxF64(val)
             | Self::F64ToI32(val)
             | Self::I32ToF64(val)
@@ -731,12 +762,15 @@ impl HirOp {
 
             Self::GuardBounds { idx: a, len: b, .. }
             | Self::F64Bin { a, b, .. }
+            | Self::F64Min { a, b }
+            | Self::F64Max { a, b }
             | Self::F64Cmp { a, b, .. }
             | Self::I32Bin { a, b, .. }
             | Self::I32Cmp { a, b, .. }
             | Self::TaggedAdd { a, b, .. }
             | Self::TaggedInstanceOf { lhs: a, rhs: b, .. }
             | Self::TaggedIn { key: a, obj: b, .. }
+            | Self::IterNext { iter: a, next: b, .. }
             | Self::TaggedStrictEq { a, b }
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }
@@ -815,6 +849,10 @@ impl HirOp {
             | Self::Deopt { .. } => {}
 
             Self::GuardNum { val, .. }
+            | Self::TaggedToNum { val, .. }
+            | Self::IterOpen { src: val, .. }
+            | Self::IterClose { iter: val, .. }
+            | Self::IsFastArray { val }
             | Self::BoxF64(val)
             | Self::F64ToI32(val)
             | Self::I32ToF64(val)
@@ -845,12 +883,15 @@ impl HirOp {
 
             Self::GuardBounds { idx: a, len: b, .. }
             | Self::F64Bin { a, b, .. }
+            | Self::F64Min { a, b }
+            | Self::F64Max { a, b }
             | Self::F64Cmp { a, b, .. }
             | Self::I32Bin { a, b, .. }
             | Self::I32Cmp { a, b, .. }
             | Self::TaggedAdd { a, b, .. }
             | Self::TaggedInstanceOf { lhs: a, rhs: b, .. }
             | Self::TaggedIn { key: a, obj: b, .. }
+            | Self::IterNext { iter: a, next: b, .. }
             | Self::TaggedStrictEq { a, b }
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }

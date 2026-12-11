@@ -461,6 +461,12 @@ impl<'a> X64Emitter<'a> {
         }
         X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
         self.buf.bind(lbl_not_budget);
+        if self.hir.has_exc_handlers {
+            let tlbl = self.alloc_throw_stub(deopt);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(Gpr::Rax, STATUS_THROW);
+            a.jcc(Cc::E, tlbl);
+        }
         self.emit_epilogue_return_eax();
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_ok);
@@ -503,7 +509,7 @@ impl<'a> X64Emitter<'a> {
         post_pc: u32,
         deopt: u32,
     ) {
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         let lbl_get_slow = self.buf.new_label();
         let lbl_got_callee = self.buf.new_label();
         self.load_gp(SCR0, obj);
@@ -698,14 +704,8 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowGetById);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, Gpr::Rax);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_got_callee);
-        }
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, Gpr::Rax);
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_got_callee));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_got_callee);
         // Now `[rbp + OFF_TMP_OUT]` = callee, `[rbp + OFF_TMP_OUT - 8]` = receiver (`obj`)!
@@ -783,6 +783,12 @@ impl<'a> X64Emitter<'a> {
         }
         X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
         self.buf.bind(lbl_not_budget);
+        if self.hir.has_exc_handlers {
+            let tlbl = self.alloc_throw_stub(deopt);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(Gpr::Rax, STATUS_THROW);
+            a.jcc(Cc::E, tlbl);
+        }
         self.emit_epilogue_return_eax();
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_ok);
@@ -1000,7 +1006,7 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_tagged_add(&mut self, dst: ValId, va: ValId, vb: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let dlbl = self.alloc_deopt_stub(deopt);
+        let _dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
         {
@@ -1163,13 +1169,7 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_call_helper(JitHelperId::SlowAdd);
         self.emit_restore_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.jmp(lbl_done);
-        }
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
