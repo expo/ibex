@@ -391,18 +391,24 @@ pub fn allocate_registers_for_target(
     // Sort active SSA values: prioritize hot loop values (non-constant, non-dead-param) first!
     // Giving `ConstI32` / unused loop params lower priority prevents them from stealing the 5 GP regs
     // from loop induction counters (`i`), `data_ptr`, and `len`!
+    // Also count TOTAL uses (`total_use_count`) across all blocks (including straight-line hot helpers
+    // like `inCircle` and `_addTriangle`) so short-lived hot values get `FpReg(0..14)` before
+    // long-lived single-use constants or dead-except-deopt values!
     let mut loop_use_count = vec![0usize; nvals];
+    let mut total_use_count = vec![0usize; nvals];
     for (bi, b) in hir.blocks.iter().enumerate() {
-        if !in_loop_bb[bi] {
-            continue;
-        }
+        let in_l = in_loop_bb[bi];
         for &iid in &b.insts {
             let inst = &hir.insts[iid.0 as usize];
             if inst.dead {
                 continue;
             }
-            loop_use_count[inst.val.0 as usize] += 1;
-            inst.op.for_each_use(|u| loop_use_count[u.0 as usize] += 2);
+            total_use_count[inst.val.0 as usize] += 1;
+            inst.op.for_each_use(|u| total_use_count[u.0 as usize] += 2);
+            if in_l {
+                loop_use_count[inst.val.0 as usize] += 1;
+                inst.op.for_each_use(|u| loop_use_count[u.0 as usize] += 2);
+            }
         }
     }
     let mut order: Vec<usize> = (0..nvals)
@@ -415,17 +421,23 @@ pub fn allocate_registers_for_target(
         })
         .collect();
     order.sort_by_key(|&vi| {
-        let is_const = matches!(
-            hir.inst(ValId(vi as u32)).op,
-            HirOp::ConstI32(_) | HirOp::ConstTagged(_)
-        );
-        let is_unused_param = loop_use_count[vi] == 0
-            && matches!(hir.inst(ValId(vi as u32)).op, HirOp::BlockParam { .. });
+        let op = &hir.inst(ValId(vi as u32)).op;
+        let is_const = matches!(op, HirOp::ConstI32(_) | HirOp::ConstTagged(_));
+        let is_unused_param =
+            loop_use_count[vi] == 0 && matches!(op, HirOp::BlockParam { .. });
+        let span = interval_end[vi].saturating_sub(interval_start[vi]);
+        // Deprioritize long-lived low-use values (`span > 60 && uses <= 3`, e.g. `ConstF64(0.0)`
+        // spanning 200 insts for 1 comparison) so tight inner-block compute trees (`inCircle`!)
+        // stay 100% in `xmm0..xmm13`!
+        let long_cold = span > 60 && total_use_count[vi] <= 3;
         (
             !used_in_loop[vi],
             is_unused_param,
             is_const,
+            long_cold,
             core::cmp::Reverse(loop_use_count[vi]),
+            core::cmp::Reverse(total_use_count[vi]),
+            span,
             interval_start[vi],
             vi,
         )
@@ -504,29 +516,20 @@ pub fn allocate_registers_for_target(
                     }
                 }
                 val_loc[vi] = assigned.unwrap_or_else(|| {
-                    if inst.ty.may_be_gc_ptr() {
-                        for (s, ivs) in root_intervals.iter_mut().enumerate() {
-                            if !overlaps(ivs, start, end) {
-                                ivs.push((start, end));
-                                return Loc::RootSlot(s as u16);
-                            }
+                    // Only values that ACTUALLY cross a `MAY_GC` safepoint need a GC-traced `RootSlot`
+                    // (which is already handled by the `crosses_gc[vi]` arm above)! Non-GC-crossing
+                    // `Tagged` values that overflow the 5 GP regs can safely spill to `IntStack`
+                    // (zero prologue root-stack initialization overhead & zero GC root scanning!).
+                    for (s, ivs) in istack_intervals.iter_mut().enumerate() {
+                        if !overlaps(ivs, start, end) {
+                            ivs.push((start, end));
+                            return Loc::IntStack(s as u16);
                         }
-                        let s = num_root_slots;
-                        num_root_slots += 1;
-                        root_intervals.push(vec![(start, end)]);
-                        Loc::RootSlot(s)
-                    } else {
-                        for (s, ivs) in istack_intervals.iter_mut().enumerate() {
-                            if !overlaps(ivs, start, end) {
-                                ivs.push((start, end));
-                                return Loc::IntStack(s as u16);
-                            }
-                        }
-                        let s = num_int_stack;
-                        num_int_stack += 1;
-                        istack_intervals.push(vec![(start, end)]);
-                        Loc::IntStack(s)
                     }
+                    let s = num_int_stack;
+                    num_int_stack += 1;
+                    istack_intervals.push(vec![(start, end)]);
+                    Loc::IntStack(s)
                 });
             }
             Repr::Void => {}

@@ -230,11 +230,26 @@ impl<'a> X64Emitter<'a> {
         a.add_ri32(SCR0, (fn_id as i32) * (SIZE_FUNC_EXEC_META as i32));
         a.mov_mr64(Gpr::Rbp, OFF_FM_PTR, SCR0);
 
-        // Zero the 4-entry per-frame TypedArray cache `ta_off` tags (`[-176, -200, -224, -248]`)
-        // so stale stack garbage can NEVER match a live `ta_off`!
-        a.xor32_rr(SCR1, SCR1);
-        for k in 0..4 {
-            a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
+        // Zero the 4-entry per-frame TypedArray cache ONLY when this function actually uses the
+        // TA cache (`GuardTypedArray`, `LoadTypedArrayElem`, `StoreTypedArrayElem`, `LoadTaDataPtr`,
+        // `GetByVal`, `PutByVal`) — saves 5 instructions on every pure-compute/property leaf call!
+        let uses_ta_cache = self.hir.insts.iter().any(|ins| {
+            !ins.dead
+                && matches!(
+                    ins.op,
+                    HirOp::GuardTypedArray { .. }
+                        | HirOp::LoadTypedArrayElem { .. }
+                        | HirOp::StoreTypedArrayElem { .. }
+                        | HirOp::LoadTaDataPtr { .. }
+                        | HirOp::GetByVal { .. }
+                        | HirOp::PutByVal { .. }
+                )
+        });
+        if uses_ta_cache {
+            a.xor32_rr(SCR1, SCR1);
+            for k in 0..4 {
+                a.mov_mr32(Gpr::Rbp, OFF_TA_CACHE_0 - k * 24, SCR1);
+            }
         }
 
         // Reserve `num_root_slots` on VM-owned `jit_root_stack` (initialized to `ETAG_UNDEFINED`).
@@ -830,30 +845,51 @@ impl<'a> X64Emitter<'a> {
                     }
                 } else {
                     self.load_fp(F_SCR0, *va);
-                    self.load_fp(F_SCR1, *vb);
-                    match op {
-                        NumBinOp::Add => X64Asm::new(&mut self.buf).addsd(F_SCR0, F_SCR1),
-                        NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, F_SCR1),
-                        NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, F_SCR1),
-                        NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, F_SCR1),
-                        NumBinOp::Mod => self.emit_f64_mod(*va, *vb),
+                    if !matches!(op, NumBinOp::Mod)
+                        && let Loc::FpReg(br) = b_loc
+                    {
+                        let bx = ALLOC_FP[br as usize];
+                        match op {
+                            NumBinOp::Add => X64Asm::new(&mut self.buf).addsd(F_SCR0, bx),
+                            NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, bx),
+                            NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, bx),
+                            NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, bx),
+                            NumBinOp::Mod => unreachable!(),
+                        }
+                    } else {
+                        self.load_fp(F_SCR1, *vb);
+                        match op {
+                            NumBinOp::Add => X64Asm::new(&mut self.buf).addsd(F_SCR0, F_SCR1),
+                            NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, F_SCR1),
+                            NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, F_SCR1),
+                            NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, F_SCR1),
+                            NumBinOp::Mod => self.emit_f64_mod(*va, *vb),
+                        }
                     }
                     self.store_fp(dst, F_SCR0);
                 }
             }
             HirOp::BoxF64(val) => {
-                self.load_fp(F_SCR0, *val);
-                let ok = self.buf.new_label();
+                // Skip runtime NaN canonicalization when `val` is a compile-time non-NaN `ConstF64`!
+                if let HirOp::ConstF64(bits) = self.hir.inst(*val).op
+                    && bits < VAL_FIRST_TAG_BITS
                 {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.movq_gpr_xmm(SCR0, F_SCR0);
-                    a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-                    a.cmp_rr(SCR0, SCR1);
-                    a.jcc(Cc::B, ok);
-                    a.mov_ri64(SCR0, VAL_CANONICAL_NAN);
-                    a.buf.bind(ok);
+                    X64Asm::new(&mut self.buf).mov_ri64(SCR0, bits);
+                    self.store_gp(dst, SCR0);
+                } else {
+                    self.load_fp(F_SCR0, *val);
+                    let ok = self.buf.new_label();
+                    {
+                        let mut a = X64Asm::new(&mut self.buf);
+                        a.movq_gpr_xmm(SCR0, F_SCR0);
+                        a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+                        a.cmp_rr(SCR0, SCR1);
+                        a.jcc(Cc::B, ok);
+                        a.mov_ri64(SCR0, VAL_CANONICAL_NAN);
+                        a.buf.bind(ok);
+                    }
+                    self.store_gp(dst, SCR0);
                 }
-                self.store_gp(dst, SCR0);
             }
             HirOp::F64ToI32(val) => {
                 self.load_fp(F_SCR0, *val);

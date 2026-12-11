@@ -8,7 +8,7 @@ use super::x86_64::{
 };
 use crate::abi::*;
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
-use crate::hir::ValId;
+use crate::hir::{HirOp, ValId};
 use ibex_vm::jit_rt::JitHelperId;
 
 impl<'a> X64Emitter<'a> {
@@ -109,18 +109,15 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_stub);
         let lbl_miss = self.buf.new_label();
         let lbl_ret_ok = self.buf.new_label();
+        let lbl_check_native = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            // Push `SCR0` (`argc | dst<<16`) and `SCR2` (`post_pc`) onto stack temporarily?
-            // Note: on entry to `call_rel`, `rsp % 16 == 8`! Pushing 2 GPRs keeps `rsp % 16 == 8`,
-            // Wait — we need `rsp % 16 == 0` right before `call jf`! Pushing 1 GPR (or packing both
-            // into ONE 64-bit register/push!) makes `rsp % 16 == 0`!
             // Pack `(post_pc << 32) | (dst_bc_reg << 16) | argc` into `SCR0` and `push SCR0` (1 push -> 16B aligned!!).
             a.shl_imm(SCR2, 32);
             a.or_rr(SCR0, SCR2);
             a.push(SCR0); // [rsp + 0] = argc(0..15) | dst(16..23) | post_pc(32..63); `rsp % 16 == 0`!
 
-            // 1. Check `cv` is `PTAG_OBJECT` & `CELL_CLOSURE` & same module
+            // 1. Check `cv` is `PTAG_OBJECT` & (`CELL_CLOSURE` same-module OR `CELL_NATIVE_FN` fast C path!)
             a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
             a.mov_rr(SCR2, SCR0);
             a.mov_ri64(SCR1, VAL_PTAG_MASK);
@@ -131,7 +128,7 @@ impl<'a> X64Emitter<'a> {
             a.mov32_rr(SCR2, SCR0); // cl_off
             a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
             a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
-            a.jcc(Cc::Ne, lbl_miss);
+            a.jcc(Cc::Ne, lbl_check_native);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
             a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
             a.cmp32_rr(SCR1, SCR3);
@@ -293,6 +290,63 @@ impl<'a> X64Emitter<'a> {
             a.buf.bind(lbl_ret_ok);
             a.add_ri32(Gpr::Rsp, 8); // drop saved meta word
             a.mov_ri32(SCR1, 1);     // hit!
+            a.ret();
+
+            // Fast zero-safepoint `CELL_NATIVE_FN` branch (`argc <= 3`, e.g. `Map.prototype.{get,set,has,keys}`,
+            // `Array.prototype.push/slice`, `String.prototype.slice/indexOf/startsWith`, `Set.prototype.has`):
+            // calls `ibex_try_call_native_fast` directly without entering `CompactCall*Noleaf`!
+            a.buf.bind(lbl_check_native);
+            a.cmp32_ri(SCR1, CELL_NATIVE_FN as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.movzx_rm16(SCR3, Gpr::Rsp, 0); // argc
+            a.cmp32_ri(SCR3, 3);
+            a.jcc(Cc::A, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // nbid = CellHeader.extra
+            a.cmp32_ri(SCR1, 200); // BID_INVOKE_HOST_CAP (200) & BID_INVOKE_EXTERNAL_NATIVE (201) -> slow
+            a.jcc(Cc::E, lbl_miss);
+            a.cmp32_ri(SCR1, 201);
+            a.jcc(Cc::E, lbl_miss);
+        }
+        self.emit_save_alloc_caller_gprs();
+        {
+            // Assemble ascending `args_buf[0..3]` on stack (`sub rsp, 32` keeps 16B alignment!),
+            // save `nbid` (`SCR1`) and `argc` (`SCR3`) into callee-arg regs!
+            // `ibex_try_call_native_fast(vm[rdi], cage[rsi], bid[rdx], tv[rcx], args[r8], argc[r9], out_res[rsp+0])`
+            // Wait: 7th arg `out_res` is on the stack (`[rsp + 0]`), and we must keep `rsp % 16 == 0`!
+            // Allocate 48B (`sub rsp, 48`, 48 % 16 == 0):
+            //   `[rsp + 0]` = 7th arg `out_res = &rbp[OFF_TMP_OUT]`
+            //   `[rsp + 16]` = `args[0]`, `[rsp + 24]` = `args[1]`, `[rsp + 32]` = `args[2]`!
+            // Note: `SCR1 = nbid`, `SCR3 = argc` are still live across `emit_save_alloc_caller_gprs`
+            // (which only pushes `r8, r9, r10, rcx` and XMMs; does NOT touch `r11`, `rsi`, `rax`, `rdx`, `rdi`)!
+            let mut a = X64Asm::new(&mut self.buf);
+            a.sub_ri32(Gpr::Rsp, 48);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.mov_mr64(Gpr::Rsp, 16, SCR0);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 24);
+            a.mov_mr64(Gpr::Rsp, 24, SCR0);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 32);
+            a.mov_mr64(Gpr::Rsp, 32, SCR0);
+            a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.mov_mr64(Gpr::Rsp, 0, SCR0); // 7th arg: out_res
+            a.mov32_rr(Gpr::R9, SCR3);     // 6th arg: argc
+            a.lea(Gpr::R8, Gpr::Rsp, 16);  // 5th arg: args
+            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT - 8); // 4th arg: tv
+            a.mov32_rr(Gpr::Rdx, SCR1);    // 3rd arg: bid
+            a.mov_rr(Gpr::Rsi, R_CAGE);    // 2nd arg: cage
+            a.mov_rr(Gpr::Rdi, R_VM);      // 1st arg: vm
+            a.mov_rm64(Gpr::R11, R_VM, VM_OFF_JIT_HELPERS as i32);
+            a.mov_rm64(Gpr::R11, Gpr::R11, ((JitHelperId::TryCallNativeFast as usize) * 8) as i32);
+            a.call_r(Gpr::R11);
+            a.add_ri32(Gpr::Rsp, 48);
+        }
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(Gpr::Rax, Gpr::Rax);
+            a.jcc(Cc::E, lbl_miss);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax); // STATUS_OK
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1); // hit!
             a.ret();
 
             a.buf.bind(lbl_miss);
@@ -832,6 +886,72 @@ impl<'a> X64Emitter<'a> {
     }
 
     pub(super) fn emit_tagged_strict_eq(&mut self, dst: ValId, va: ValId, vb: ValId, is_neq: bool) {
+        // Ultra-fast specialization when either operand is a compile-time immediate constant
+        // (`undefined`, `null`, `true`, `false` — i.e. `ConstTagged(bits)` where `bits >= VAL_FIRST_TAG_BITS`
+        // and tag is NOT String/BigInt): strict equality is a SINGLE 64-bit integer compare (`cmp + setcc`,
+        // shrinking `RequireObject` / `x === null` / `x === undefined` from 260 bytes -> 18 bytes!).
+        let imm_const = match (&self.hir.inst(va).op, &self.hir.inst(vb).op) {
+            (_, &HirOp::ConstTagged(bits))
+                if bits >= VAL_FIRST_TAG_BITS
+                    && (bits & VAL_PTAG_MASK) != VAL_PTAG_STRING
+                    && (bits & VAL_PTAG_MASK) != VAL_PTAG_BIGINT =>
+            {
+                Some((va, bits))
+            }
+            (&HirOp::ConstTagged(bits), _)
+                if bits >= VAL_FIRST_TAG_BITS
+                    && (bits & VAL_PTAG_MASK) != VAL_PTAG_STRING
+                    && (bits & VAL_PTAG_MASK) != VAL_PTAG_BIGINT =>
+            {
+                Some((vb, bits))
+            }
+            _ => None,
+        };
+        if let Some((other, bits)) = imm_const {
+            self.load_gp(SCR0, other);
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_ri64(SCR1, bits);
+                a.cmp_rr(SCR0, SCR1);
+                a.setcc(if is_neq { Cc::Ne } else { Cc::E }, SCR0);
+            }
+            self.store_gp(dst, SCR0);
+            return;
+        }
+        // Fast specialization when either operand is a non-zero finite number constant (`BoxF64(ConstF64(bits))`
+        // where `d != 0.0 && !d.is_nan()`, e.g. `b !== -1` in Delaunator `_link`!):
+        // Two IEEE-754 doubles are `===` to a finite non-zero double `bits` IFF their raw 64-bit bits are IDENTICAL!
+        // (No `-0.0 === +0.0` edge case, no NaN edge case, and non-numbers have `>= VAL_FIRST_TAG_BITS` != `bits`!)
+        let nz_f64_const = |v: ValId| -> Option<u64> {
+            let bits = match self.hir.inst(v).op {
+                HirOp::BoxF64(inner) => match self.hir.inst(inner).op {
+                    HirOp::ConstF64(b) => b,
+                    _ => return None,
+                },
+                HirOp::ConstTagged(b) if b < VAL_FIRST_TAG_BITS => b,
+                _ => return None,
+            };
+            let d = f64::from_bits(bits);
+            if d.is_finite() && d != 0.0 {
+                Some(bits)
+            } else {
+                None
+            }
+        };
+        if let Some((other, bits)) = nz_f64_const(vb)
+            .map(|b| (va, b))
+            .or_else(|| nz_f64_const(va).map(|b| (vb, b)))
+        {
+            self.load_gp(SCR0, other);
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_ri64(SCR1, bits);
+                a.cmp_rr(SCR0, SCR1);
+                a.setcc(if is_neq { Cc::Ne } else { Cc::E }, SCR0);
+            }
+            self.store_gp(dst, SCR0);
+            return;
+        }
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
         let lbl_num = self.buf.new_label();

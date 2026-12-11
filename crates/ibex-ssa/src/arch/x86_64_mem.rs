@@ -123,6 +123,7 @@ impl<'a> X64Emitter<'a> {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, val);
         let lbl_done = self.buf.new_label();
+        let lbl_verify = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             // 1. Check `PTAG_OBJECT` & `CELL_TYPED_ARRAY` & `aux == kind`
@@ -140,15 +141,19 @@ impl<'a> X64Emitter<'a> {
             a.lea_sib(SCR1, SCR1, SCR1, 2, 0);
             a.shl32_imm(SCR1, 3);
             a.lea_sib(Gpr::Rdi, Gpr::Rbp, SCR1, 1, OFF_TA_CACHE_0 - 72);
-            let lbl_verify = a.buf.new_label();
             a.mov_rm32(SCR3, Gpr::Rdi, 0);
             a.cmp32_rr(SCR3, SCR2);
             a.jcc(Cc::Ne, lbl_verify);
             a.mov_rm32(SCR3, Gpr::Rdi, 4);
             a.cmp32_ri(SCR3, kind as i32);
-            a.jcc(Cc::E, lbl_done);
-
-            // Cold verify + populate per-frame TA cache (`Gpr::Rdi` = cache slot, `SCR2` = ta_off)!
+            a.jcc(Cc::Ne, lbl_verify);
+            a.jmp(lbl_done);
+        }
+        // Cold verify + populate per-frame TA cache in `farcode` (shrinks hot code by ~170 B per GuardTypedArray!!):
+        self.buf.set_section(Section::Far);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            // (`Gpr::Rdi` = cache slot, `SCR2` = ta_off)
             a.buf.bind(lbl_verify);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
             a.mov32_rr(SCR3, SCR1);
@@ -205,8 +210,10 @@ impl<'a> X64Emitter<'a> {
             // Re-tag `SCR0 = PTAG_OBJECT | ta_off`
             a.mov_ri64(SCR0, VAL_PTAG_OBJECT);
             a.or_rr(SCR0, SCR2);
-            a.buf.bind(lbl_done);
+            a.jmp(lbl_done);
         }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
     }
 

@@ -147,6 +147,43 @@ pub fn run_gvn_and_bce_only(hir: &mut HirFunction) {
 /// Run dominator-tree guard elimination, bounds proof, GVN, load-forwarding, and effect-guided LICM.
 pub fn run_prove_and_opt(hir: &mut HirFunction) {
     hir.recompute_preds();
+    // Run a quick per-block `GuardObjShape` cap-hoisting pass FIRST: if a single block contains
+    // `GuardObjShape(v, sid, c1)` followed later (with no intervening `WRITE_OBJ`) by
+    // `GuardObjShape(v, sid, c2)` where `c2 > c1`, widen `c1 = c2` so `walk_dom` collapses ALL
+    // `this.a`, `this.b`, `this.c` shape guards in `bb0` into a SINGLE `GuardObjShape`!
+    for bi in 0..hir.blocks.len() {
+        let mut first_guard: HashMap<(ValId, u32), InstId> = HashMap::new();
+        let inst_ids = hir.blocks[bi].insts.clone();
+        for iid in inst_ids {
+            let inst = &hir.insts[iid.0 as usize];
+            if inst.dead {
+                continue;
+            }
+            if inst.op.effect().has(Effect::WRITE_OBJ) {
+                first_guard.clear();
+            }
+            if let HirOp::GuardObjShape {
+                val,
+                shape_id,
+                min_inline_cap,
+                ..
+            } = inst.op
+            {
+                if let Some(&first_id) = first_guard.get(&(val, shape_id)) {
+                    if let HirOp::GuardObjShape {
+                        min_inline_cap: ref mut cap0,
+                        ..
+                    } = hir.insts[first_id.0 as usize].op
+                        && min_inline_cap > *cap0
+                    {
+                        *cap0 = min_inline_cap;
+                    }
+                } else {
+                    first_guard.insert((val, shape_id), iid);
+                }
+            }
+        }
+    }
     let (idom, children) = compute_dom_tree(hir);
     let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
     let mut to_kill: Vec<InstId> = Vec::new();

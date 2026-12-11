@@ -297,7 +297,25 @@ fn is_eligible_cfg_callee(
             _ => return false,
         }
     }
-    has_effect_or_branch
+    if !has_effect_or_branch {
+        return false;
+    }
+    // Reject callees whose `GetById`s have NO monomorphic inline hints and NO stores (e.g. polymorphic
+    // `intersects` where `a`/`b` have 2 different shapes — inlining would turn `GetById` into `LoadStr + GetByVal`
+    // hash lookups instead of `Pic4` inline cache hits!).
+    if !seen_store {
+        for di in &insts {
+            if let DecodedOp::GetById { ic, .. } = di.op
+                && !matches!(
+                    snap.callee_ic_hints.get(&(cfid, ic)),
+                    Some(IcHint::MonoOwnInline { .. })
+                )
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn splice_cfg_callee(
