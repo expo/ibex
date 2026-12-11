@@ -534,6 +534,12 @@ impl TypedSlab {
                 limit: max_bytes,
             });
         }
+        #[cfg(feature = "laser-seam")]
+        if let Ok(limit_u32) = u32::try_from(max_bytes)
+            && crate::laser_ibsl::validate_ibsl_v1(raw, limit_u32).is_err()
+        {
+            return Err(SlabError::InvalidSlab("laser IBSL v1 validation failed"));
+        }
         if raw.len() < SLAB_HEADER_BYTES {
             return Err(SlabError::InvalidSlab("buffer shorter than 64-byte header"));
         }

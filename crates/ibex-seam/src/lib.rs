@@ -15,6 +15,16 @@ pub mod embed;
 pub mod ffi;
 pub mod frame_buffer;
 pub mod handle;
+#[cfg(feature = "laser-seam")]
+#[allow(dead_code, unused_imports)]
+pub mod laser_ascii {
+    include!("laser/ascii_simd.rs");
+}
+#[cfg(feature = "laser-seam")]
+#[allow(dead_code, unused_imports)]
+pub mod laser_ibsl {
+    include!("laser/ibsl_v1.rs");
+}
 #[cfg(feature = "serde")]
 pub mod serde_bridge;
 #[cfg(feature = "serde")]
@@ -189,25 +199,33 @@ fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> 
 /// NEON on aarch64, portable SWAR fallback) so Contract -> JS string checks stay inlined.
 #[inline]
 pub fn is_ascii_simd(bytes: &[u8]) -> bool {
-    let len = bytes.len();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(feature = "laser-seam")]
     {
-        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { is_ascii_avx2(bytes) };
-        }
-        if len >= 16 {
-            return unsafe { is_ascii_sse2(bytes) };
-        }
+        laser_ascii::is_ascii_simd(bytes).unwrap_or(false)
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(not(feature = "laser-seam"))]
     {
-        if len >= 16 {
-            return unsafe { is_ascii_neon(bytes) };
+        let len = bytes.len();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+                return unsafe { is_ascii_avx2(bytes) };
+            }
+            if len >= 16 {
+                return unsafe { is_ascii_sse2(bytes) };
+            }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if len >= 16 {
+                return unsafe { is_ascii_neon(bytes) };
+            }
+        }
+        is_ascii_swar(bytes)
     }
-    is_ascii_swar(bytes)
 }
 
+#[cfg_attr(feature = "laser-seam", allow(dead_code))]
 #[inline]
 fn is_ascii_swar(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -242,6 +260,7 @@ fn is_ascii_swar(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "laser-seam", allow(dead_code))]
 #[inline]
 unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
@@ -267,6 +286,7 @@ unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(feature = "laser-seam", allow(dead_code))]
 #[target_feature(enable = "avx2")]
 unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
@@ -292,6 +312,7 @@ unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[cfg_attr(feature = "laser-seam", allow(dead_code))]
 #[inline]
 unsafe fn is_ascii_neon(bytes: &[u8]) -> bool {
     use core::arch::aarch64::*;
