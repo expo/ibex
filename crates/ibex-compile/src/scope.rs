@@ -357,6 +357,7 @@ pub(crate) struct Analysis<'a> {
     pub tdz_init_done: FxHashMap<SymbolId, u32>,
     pub(crate) const_literals: FxHashMap<SymbolId, crate::const_prop::ConstPrim<'a>>,
     pub(crate) exported_local_syms: FxHashSet<SymbolId>,
+    pub(crate) deferred_fn_decls: FxHashSet<u16>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
     pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
@@ -588,6 +589,7 @@ impl<'a> Analysis<'a> {
             tdz_init_done: FxHashMap::default(),
             const_literals: FxHashMap::default(),
             exported_local_syms: FxHashSet::default(),
+            deferred_fn_decls: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
             immutable_upvalues: FxHashSet::default(),
@@ -1293,7 +1295,7 @@ impl<'a> Analysis<'a> {
                 BindingPattern::AssignmentPattern(a) => collect_pat_syms(&a.left, out),
             }
         }
-        let mut decl_info = HashMap::<SymbolId, (u32, bool)>::new();
+        let mut decl_info = HashMap::<SymbolId, (u32, bool, bool)>::new();
         let mut syms = Vec::new();
         for node in nodes.iter() {
             match node.kind() {
@@ -1306,37 +1308,40 @@ impl<'a> Analysis<'a> {
                         continue;
                     }
                     let grandparent = nodes.parent_kind(parent.id());
-                    let (init_done_pos, in_switch) = match grandparent {
-                        AstKind::ForInStatement(fi) => (fi.right.span().end, false),
-                        AstKind::ForOfStatement(fo) => (fo.right.span().end, false),
-                        AstKind::SwitchCase(_) => (d.span.end, true),
-                        _ => (d.span.end, false),
+                    let (init_done_pos, in_switch, in_fn_body) = match grandparent {
+                        AstKind::ForInStatement(fi) => (fi.right.span().end, false, false),
+                        AstKind::ForOfStatement(fo) => (fo.right.span().end, false, false),
+                        AstKind::SwitchCase(_) => (d.span.end, true, false),
+                        AstKind::FunctionBody(_) => (d.span.end, false, true),
+                        _ => (d.span.end, false, false),
                     };
                     syms.clear();
                     collect_pat_syms(&d.id, &mut syms);
                     for &symbol in &syms {
-                        decl_info.insert(symbol, (init_done_pos, in_switch));
+                        decl_info.insert(symbol, (init_done_pos, in_switch, in_fn_body));
                     }
                 }
                 AstKind::Class(c) => {
                     if let Some(symbol) = c.id.as_ref().and_then(|id| id.symbol_id.get()) {
-                        let in_switch =
-                            matches!(nodes.parent_kind(node.id()), AstKind::SwitchCase(_));
-                        decl_info.insert(symbol, (c.span.end, in_switch));
+                        let parent_kind = nodes.parent_kind(node.id());
+                        let in_switch = matches!(parent_kind, AstKind::SwitchCase(_));
+                        let in_fn_body = matches!(parent_kind, AstKind::FunctionBody(_));
+                        decl_info.insert(symbol, (c.span.end, in_switch, in_fn_body));
                     }
                 }
                 AstKind::FormalParameter(p) => {
                     syms.clear();
                     collect_pat_syms(&p.pattern, &mut syms);
                     for &symbol in &syms {
-                        decl_info.insert(symbol, (p.span.end, false));
+                        decl_info.insert(symbol, (p.span.end, false, true));
                     }
                 }
                 _ => {}
             }
         }
         let mut root_promotions = Vec::new();
-        for (symbol, (init_done_pos, in_switch)) in decl_info {
+        let mut tdz_visited = Vec::new();
+        for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
             let scope = self.scoping.symbol_scope_id(symbol);
             if scope == root {
                 let mut needs = self.module_exports.iter().any(|(e, _)| {
@@ -1396,6 +1401,19 @@ impl<'a> Analysis<'a> {
                 let r_fn = self.owner(r.scope_id());
                 if r_fn == owner {
                     if r_span.start < init_done_pos {
+                        needs = true;
+                        break;
+                    }
+                } else if in_fn_body {
+                    tdz_visited.clear();
+                    if crate::spill::fn_reachable_before(
+                        self,
+                        nodes,
+                        owner,
+                        r_fn,
+                        init_done_pos,
+                        &mut tdz_visited,
+                    ) {
                         needs = true;
                         break;
                     }

@@ -312,15 +312,62 @@ impl<'a> Analysis<'a> {
             );
         }
 
-        if candidates.is_empty() {
-            return;
-        }
-
         // Precompute parent units and hoisted FunctionDeclaration earliest-reach positions
-        // once per module in O((V + E) log V) so every candidate check is O(refs).
+        // once per module in O((V + E) log V) so both deferred closure hoisting and const
+        // propagation reuse the exact same reachability graph.
         let parent_fn = field_idx.build_parent_map(self);
         let earliest_reach =
             self.compute_hoisted_earliest_reach(nodes, &declarations, &field_idx, &parent_fn);
+
+        // Defer hoisting of FunctionDeclarations that are direct statements of a non-resumable
+        // FunctionBody/Program when they are unmutated, non-exported, untainted, and never
+        // reachable before their textual declaration. This lets unmutated `const`/`let` bindings
+        // declared above them be captured by value instead of heap-allocated UpvalCells.
+        for node in nodes.iter() {
+            let AstKind::Function(func) = node.kind() else {
+                continue;
+            };
+            if func.r#type != FunctionType::FunctionDeclaration || func.body.is_none() {
+                continue;
+            }
+            if !matches!(
+                nodes.parent_kind(node.id()),
+                AstKind::FunctionBody(_) | AstKind::Program(_)
+            ) {
+                continue;
+            }
+            let Some(scope_id) = func.scope_id.get() else {
+                continue;
+            };
+            let Some(&fid) = self.function_ids.get(&scope_id) else {
+                continue;
+            };
+            let Some(owner_fn) = parent_fn[fid as usize] else {
+                continue;
+            };
+            if self.resumable.contains_key(&owner_fn) {
+                continue;
+            }
+            let Some(fn_sym) = func.id.as_ref().and_then(|id| id.symbol_id.get()) else {
+                continue;
+            };
+            let fn_decl_scope = self.scoping.symbol_scope_id(fn_sym);
+            if tainted_scopes.contains(&fn_decl_scope)
+                || !self.owners.contains_key(&fn_sym)
+                || self.exported_local_syms.contains(&fn_sym)
+                || declarations.get(&fn_sym) != Some(&1)
+                || !self.writes.get(&fn_sym).is_none_or(Vec::is_empty)
+            {
+                continue;
+            }
+            if earliest_reach[fid as usize] >= func.span.start {
+                self.deferred_fn_decls.insert(fid);
+            }
+        }
+
+        if candidates.is_empty() {
+            return;
+        }
 
         // Filter candidates by structural TDZ safety (independent of initializer value).
         let tdz_safe_candidates: Vec<ConstCandidate<'a>> = candidates
