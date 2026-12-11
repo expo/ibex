@@ -172,7 +172,7 @@ typedef struct { uint64_t mask_lo, mask_hi; uint32_t kind, aux; const uint8_t *l
 typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; } RegExpCtorEntry;
 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
-typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[8]; } ObjectAssignEntry;
+typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[24]; } ObjectAssignEntry;
 typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[8]; } ObjectRestEntry;
 typedef struct { uint32_t props_shape, old_iter_shape, proto_slot, target_proto, new_iter_shape, proto_epoch; } GenProtoEntry;
 
@@ -388,7 +388,7 @@ _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
-_Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
+_Static_assert(sizeof(ObjectAssignEntry) == 40, "ObjectAssignEntry size mismatch");
 _Static_assert(sizeof(ObjectRestEntry) == 32, "ObjectRestEntry size mismatch");
 _Static_assert(sizeof(GenProtoEntry) == 24, "GenProtoEntry size mismatch");
 _Static_assert(sizeof(InstanceOfEntry) == 16, "InstanceOfEntry size mismatch");

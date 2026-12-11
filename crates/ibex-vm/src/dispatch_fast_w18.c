@@ -1144,6 +1144,7 @@ int ibex_try_array_hof_fast(
             *out_res = args[1];
             return 1;
         }
+        if (nbid == BID_ARRAY_FIND_INDEX) { *out_res = f64_to_u64(-1.0); return 1; }
         if (nbid == BID_ARRAY_FOR_EACH || nbid == BID_ARRAY_FIND) { *out_res = ETAG_UNDEFINED; return 1; }
         if (nbid == BID_ARRAY_SOME) { *out_res = ETAG_FALSE; return 1; }
         if (nbid == BID_ARRAY_EVERY) { *out_res = ETAG_TRUE; return 1; }
@@ -1270,7 +1271,7 @@ int ibex_try_array_hof_fast(
         }
         if (__builtin_expect(!got_fast, 0)) {
             uint64_t idx_v = f64_to_u64((double)i);
-            if (nbid == BID_ARRAY_FIND) {
+            if (nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_INDEX) {
                 vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
                 elem = ibex_slow_get_by_val(vm, hregs[0], idx_v);
                 budget = vm->fuel_budget_left;
@@ -1404,6 +1405,8 @@ int ibex_try_array_hof_fast(
             if (!inline_truthy(vm, cage, cb_res)) { final_res = ETAG_FALSE; have_early = 1; break; }
         } else if (nbid == BID_ARRAY_FIND) {
             if (inline_truthy(vm, cage, cb_res)) { final_res = hregs[4]; have_early = 1; break; }
+        } else if (nbid == BID_ARRAY_FIND_INDEX) {
+            if (inline_truthy(vm, cage, cb_res)) { final_res = f64_to_u64((double)i); have_early = 1; break; }
         }
     }
 
@@ -1426,6 +1429,8 @@ int ibex_try_array_hof_fast(
         *out_res = ETAG_FALSE;
     } else if (nbid == BID_ARRAY_EVERY) {
         *out_res = ETAG_TRUE;
+    } else if (nbid == BID_ARRAY_FIND_INDEX) {
+        *out_res = f64_to_u64(-1.0);
     } else {
         *out_res = ETAG_UNDEFINED;
     }

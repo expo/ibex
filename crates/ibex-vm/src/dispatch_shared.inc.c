@@ -933,6 +933,19 @@ L_iter_next_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
         NEXT_AT(ip + sh_rel);
     }
+    int ck = ibex_try_iter_next_closure_fast(vm, cage, fp, sh_next, iter_v, next_v, &budget, &step_v);
+    cage = vm->cage_base;
+    if (ck == 1) {
+        regs[dst] = step_v;
+        NEXT_AT(sh_next);
+    } else if (ck == 2) {
+        int32_t r = (*ip == OP_ITER_NEXT8) ? (int8_t)ip[4] : rd_i16(ip + 4);
+        if (r <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + r); }
+        NEXT_AT(ip + r);
+    } else if (ck == 3) {
+        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+        return vm->status;
+    }
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint32_t done = ibex_slow_iter_next(vm, iter_v, next_v, &step_v);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

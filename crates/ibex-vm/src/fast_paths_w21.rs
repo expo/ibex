@@ -826,4 +826,93 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "wave22 gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave23a_assign24_proxy_apply_gen_iter_next_symbol_for_object_create_flat_find_index_trim_end() {
+        let src = r#"
+            // 1. CopyDataProperties / Object.assign > 8 properties (up to 24 props)
+            const big = {
+                p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5,
+                p6: 6, p7: 7, p8: 8, p9: 9, p10: 10, p11: 11, p12: 12
+            };
+            let assignSum = 0;
+            for (let i = 0; i < 6; i++) {
+                const c = { ...big, p12: i, extra: i + 1 };
+                assignSum += c.p0 + c.p8 + c.p12 + c.extra;
+            }
+
+            // 2. Proxy [[Call]] apply trap C fast path + revocation + non-closure trap fallback
+            const base = (a, b) => a * 10 + b;
+            let trapHits = 0;
+            const px = new Proxy(base, {
+                apply(target, thisArg, argList) {
+                    trapHits++;
+                    return Reflect.apply(target, thisArg, argList) + 1;
+                }
+            });
+            let pxSum = 0;
+            for (let i = 0; i < 8; i++) pxSum += px(i, 2);
+            const rev = Proxy.revocable(base, { apply: (t, th, al) => t(...al) });
+            const revOk = rev.proxy(3, 4);
+            rev.revoke();
+            let revThrew = false;
+            try { rev.proxy(3, 4); } catch (e) { revThrew = e instanceof TypeError; }
+
+            // 3. Generator & custom JS closure OP_ITER_NEXT C trampoline + throw + non-object result
+            function* gen3(n) {
+                for (let i = 0; i < n; i++) yield i * 2;
+            }
+            let genSum = 0;
+            for (let r = 0; r < 5; r++) {
+                for (const v of gen3(6)) genSum += v;
+            }
+            const customIter = {
+                [Symbol.iterator]() {
+                    let i = 0;
+                    return { next() { return i < 3 ? { done: false, value: 10 + i++ } : { done: true }; } };
+                }
+            };
+            let custSum = 0;
+            for (const v of customIter) custSum += v;
+            let badIterThrew = false;
+            try {
+                for (const v of { [Symbol.iterator]() { return { next() { return 42; } }; } }) {}
+            } catch (e) { badIterThrew = e instanceof TypeError; }
+
+            // 4. Symbol.for(str) cache + Object.create(protoObj) cache + mutation invalidation
+            const s1 = Symbol.for("w23_key");
+            let sSame = true;
+            for (let i = 0; i < 6; i++) if (Symbol.for("w23_key") !== s1) sSame = false;
+            const proto = { tag: 77 };
+            let ocSum = 0;
+            for (let i = 0; i < 6; i++) {
+                const o = Object.create(proto);
+                o.x = i;
+                ocSum += o.tag + o.x;
+            }
+            proto.tag = 100;
+            const ocAfter = Object.create(proto).tag;
+
+            // 5. Array.prototype.flat(1), findIndex, push(), String.prototype.trimEnd, IterRest
+            const fl = [[1, 2], 3, [4.5, 5.5], []].flat();
+            const fi1 = [10, 20, 30, 40].findIndex((x) => x > 25);
+            const fi2 = [10, 20].findIndex((x) => x > 99);
+            const te = ["hello   \t\n", "plain", "   "].map((s) => s.trimEnd());
+            const pa = [1, 2];
+            const p0 = pa.push();
+            const [rh, ...rt] = [7, 8, 9];
+
+            globalThis.__out = JSON.stringify({
+                assignSum, trapHits, pxSum, revOk, revThrew,
+                genSum, custSum, badIterThrew,
+                sSame, ocSum, ocAfter,
+                fl, fi1, fi2, te, p0, rh, rt
+            });
+        "#;
+        let expected = r#"{"assignSum":84,"trapHits":8,"pxSum":304,"revOk":34,"revThrew":true,"genSum":150,"custSum":33,"badIterThrew":true,"sSame":true,"ocSum":477,"ocAfter":100,"fl":[1,2,3,4.5,5.5],"fi1":2,"fi2":-1,"te":["hello","plain",""],"p0":2,"rh":7,"rt":[8,9]}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave23a gc_stress={gc_stress}");
+        }
+    }
 }

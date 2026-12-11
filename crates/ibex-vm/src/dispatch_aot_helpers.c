@@ -1055,12 +1055,22 @@ int32_t ibex_jit_iter_open(VmState *vm, uint64_t src, uint64_t *out_iter) {
     return vm->status;
 }
 
+extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
+
 /* Returns: 0 = stepped (*out_val written), 1 = exhausted, <0 = error (status in vm->status). */
 int32_t ibex_jit_iter_next(VmState *vm, uint64_t iter_v, uint64_t next_v, uint64_t *out_val) {
     uint8_t *cage = vm->cage_base;
     int fk = ibex_try_iter_next_raw(vm, cage, iter_v, next_v, out_val);
     if (__builtin_expect(fk == 1, 1)) return 0;
     if (fk == 2) return 1;
+    if (vm->fp != NULL) {
+        uint32_t budget = vm->fuel_budget_left;
+        int ck = ibex_try_iter_next_closure_fast(vm, cage, vm->fp, vm->cur_ip, iter_v, next_v, &budget, out_val);
+        vm->fuel_budget_left = budget;
+        if (ck == 1) return 0;
+        if (ck == 2) return 1;
+        if (ck == 3) return -1;
+    }
     uint32_t done = ibex_slow_iter_next(vm, iter_v, next_v, out_val);
     if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return -1;
     return done ? 1 : 0;

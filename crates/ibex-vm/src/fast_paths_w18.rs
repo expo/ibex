@@ -371,6 +371,12 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
             if e.shape_id == 0 {
                 continue;
             }
+            if e.shape_id == 0xFFFF_FFF9 || e.shape_id == 0xFFFF_FFFA {
+                if is_n(e.key_str) {
+                    *e = crate::abi::ByValEntry::default();
+                }
+                continue;
+            }
             let key_n = e.key_str < 0x8000_0000 && is_n(e.key_str);
             let bk = e.slot_kind >> 24;
             let holder_n = (bk == crate::abi::PIC_PROTO_INLINE || bk == crate::abi::PIC_PROTO_OVERFLOW)

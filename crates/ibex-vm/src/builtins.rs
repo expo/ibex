@@ -1051,7 +1051,7 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         if !has_boxed_prim {
             let total_keys = n_str.saturating_add(n_sym);
             let prop_count = scope.vm_ref().shapes.get(src_sh).prop_count as usize;
-            let assign_pre = if total_keys == prop_count && total_keys > 0 && total_keys <= 8 {
+            let assign_pre = if total_keys == prop_count && total_keys > 0 && total_keys <= 24 {
                 let tgt_v = scope.get(h_tgt);
                 let src_p = scope.get_ptr(h_src);
                 crate::pic_cache::assign_cache_precheck(scope.vm(), tgt_v, src_p, src_sh, true)

@@ -335,7 +335,7 @@ static int ibex_try_object_assign_fast(
         if (__builtin_expect(ae->dst_shape != cur_dsh || ae->src_shape != ssh
                              || (ae->epoch_count >> 8) != ep24, 0)) return 0;
         uint32_t cnt = ae->epoch_count & 0xffu;
-        if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap + sov_len, 0)) return 0;
+        if (__builtin_expect(cnt == 0u || cnt > 24u || cnt > sicap + sov_len, 0)) return 0;
         for (uint32_t i = 0u; i < cnt; i++) {
             uint32_t ds = ae->dst_slots[i];
             if (ds > max_dst_slot) max_dst_slot = ds;
@@ -993,7 +993,7 @@ static int ibex_try_array_push_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
-    if (__builtin_expect(slow_argc == 0u || slow_argc > 16u
+    if (__builtin_expect(slow_argc > 16u
                          || (slow_this & PTAG_MASK) != PTAG_OBJECT
                          || vm->array_push_clean_epoch != vm->proto_epoch, 0)) return 0;
     uint32_t arr_off = (uint32_t)slow_this;
@@ -1005,6 +1005,7 @@ static int ibex_try_array_push_fast(
     if (__builtin_expect((ameta & 0xffu) != CELL_ARRAY
                          || (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u
                          || aproto != vm->array_proto, 0)) return 0;
+    if (slow_argc == 0u) { *out_res = f64_to_u64((double)alen); return 1; }
     uint16_t ek = (uint16_t)(ameta >> 16);
     if (ek > 2u) return 0;
     if (st_off == 0u) {

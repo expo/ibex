@@ -17,6 +17,7 @@ extern int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 );
+extern uint32_t ibex_slow_iter_extract_result(VmState *vm, uint64_t res, uint64_t *out) IBEX_COLD;
 
 /*
  * Pure-C `new Promise(executor)` trampoline for JS closure executors in the active module.
@@ -588,7 +589,7 @@ int ibex_try_iter_rest_fast(
     uint32_t st_off, props;
     memcpy(&st_off, src + 12, 4); memcpy(&props, src + 16, 4);
     uint32_t ek = smeta >> 16;
-    if ((smeta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || props != 0u || ek > 1u) return 0;
+    if ((smeta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || props != 0u || ek > 2u) return 0;
     uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
     uint32_t rem = (idx < slen) ? (slen - idx) : 0u;
     if (rem > 128u) return 0;
@@ -803,6 +804,459 @@ int ibex_try_coll_clear_fast(
     memcpy(col + OFF_COLL_HT, &zero, 4);
     memcpy(col + OFF_COLL_PAD, &zero, 4);
     *out_res = ETAG_UNDEFINED;
+    return 1;
+}
+
+/*
+ * Pure-C fast paths for `String.prototype.trimEnd` (294) and `Array.prototype.flat` (274, depth == 1).
+ */
+int ibex_try_str_trim_end_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((slow_this & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *sc = cage + (uint32_t)slow_this;
+    uint32_t sm; memcpy(&sm, sc, 4);
+    if ((sm & FLAG_TWO_BYTE) != 0u) return 0;
+    const uint8_t *sd; uint32_t sl, sb;
+    if (!str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb)) return 0;
+    if (vm->fuel_remaining_u64 != UINT64_MAX && sl > 256u) return 0;
+    uint32_t end = sl;
+    while (end > 0u) {
+        uint8_t c = sd[end - 1u];
+        if (c == ' ' || (c >= 0x09u && c <= 0x0du)) { end--; continue; }
+        if (c >= 128u) return 0;
+        break;
+    }
+    if (end == sl) { *out_res = slow_this; return 1; }
+    if (end == 0u) {
+        if (vm->empty_str == 0u) return 0;
+        *out_res = PTAG_STRING | (uint64_t)vm->empty_str;
+        return 1;
+    }
+    if (end == 1u && sd[0] < 128u && vm->ascii_chars[sd[0]] != 0u) {
+        *out_res = PTAG_STRING | (uint64_t)vm->ascii_chars[sd[0]];
+        return 1;
+    }
+    if (vm->gc_stress != 0u || end > 512u) return 0;
+    uint32_t sz = (16u + end + 7u) & ~7u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
+    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t w0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)end << 32);
+    uint64_t w1 = (uint64_t)end << 32;
+    memcpy(dst, &w0, 8); memcpy(dst + 8, &w1, 8);
+    memset(dst + 16, 0, sz - 16u);
+    memcpy(dst + 16, sd, end);
+    *out_res = PTAG_STRING | (uint64_t)off;
+    return 1;
+}
+
+int ibex_try_array_flat1_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+        || vm->fuel_remaining_u64 != UINT64_MAX
+        || (slow_this & PTAG_MASK) != PTAG_OBJECT
+        || vm->array_push_clean_epoch != vm->proto_epoch
+        || vm->array_ctor_slot >= 256u, 0)) return 0;
+    if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
+        if (slow_args[0] >= FIRST_TAG_BITS) return 0;
+        double d = u64_to_f64(slow_args[0]);
+        if (d != 1.0) return 0;
+    }
+    const uint8_t *ap_cell = cage + vm->array_proto;
+    uint32_t ap_meta; memcpy(&ap_meta, ap_cell, 4);
+    uint64_t live_ctor_v;
+    if (__builtin_expect(!inline_read_own_slot(cage, ap_cell, ap_meta >> 16, vm->array_ctor_slot, &live_ctor_v)
+        || live_ctor_v != (PTAG_OBJECT | (uint64_t)vm->array_ctor), 0)) return 0;
+
+    const uint8_t *arr = cage + (uint32_t)slow_this;
+    uint64_t ahdr; memcpy(&ahdr, arr, 8);
+    uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+    uint32_t aproto, st_off, aprops;
+    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+    if (__builtin_expect((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
+        || aprops != 0u || aproto != vm->array_proto || alen > 256u, 0)) return 0;
+    uint32_t ek = ameta >> 16;
+    if (ek != 1u && !(ek == 0u && alen == 0u)) return 0;
+
+    uint32_t out_svs[256];
+    uint32_t out_len = 0u;
+    if (alen > 0u) {
+        if (st_off == 0u) return 0;
+        const uint8_t *st = cage + st_off;
+        uint32_t st_len; memcpy(&st_len, st + 8, 4);
+        if (alen > st_len) return 0;
+        const uint32_t *slots = (const uint32_t *)(st + 16);
+        for (uint32_t i = 0u; i < alen; i++) {
+            uint32_t sv = slots[i];
+            if (sv == SV_EMPTY) return 0;
+            if ((sv & STAG_MASK) == STAG_OBJECT) {
+                const uint8_t *el = cage + (sv & ~7u);
+                uint64_t ehdr; memcpy(&ehdr, el, 8);
+                uint32_t emeta = (uint32_t)ehdr, ekind = emeta & 0xffu;
+                if (ekind == CELL_PROXY) return 0;
+                if (ekind == CELL_ARRAY) {
+                    uint32_t elen = (uint32_t)(ehdr >> 32);
+                    uint32_t eproto, est_off, eprops;
+                    memcpy(&eproto, el + 8, 4); memcpy(&est_off, el + 12, 4); memcpy(&eprops, el + 16, 4);
+                    uint32_t eek = emeta >> 16;
+                    if ((emeta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u || eprops != 0u || eproto != vm->array_proto || eek > 1u) return 0;
+                    if (elen == 0u) continue;
+                    if (out_len + elen > 256u || est_off == 0u) return 0;
+                    const uint8_t *est = cage + est_off;
+                    uint32_t est_len; memcpy(&est_len, est + 8, 4);
+                    if (elen > est_len) return 0;
+                    if (eek == 1u) {
+                        const uint32_t *esl = (const uint32_t *)(est + 16);
+                        for (uint32_t j = 0u; j < elen; j++) {
+                            if (esl[j] == SV_EMPTY) return 0;
+                            out_svs[out_len++] = esl[j];
+                        }
+                    } else {
+                        const double *ed = (const double *)(est + 16);
+                        for (uint32_t j = 0u; j < elen; j++) {
+                            uint32_t psv;
+                            if (!try_pack_sv_fast(vm, cage, f64_to_u64(ed[j]), &psv)) return 0;
+                            out_svs[out_len++] = psv;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if (out_len >= 256u) return 0;
+            out_svs[out_len++] = sv;
+        }
+    }
+    uint32_t cap = (out_len < 4u) ? 4u : out_len;
+    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sva_sz + 24u) return 0;
+    uint32_t sva_off = vm->nursery_ptr, arr_off = sva_off + sva_sz;
+    vm->nursery_ptr = arr_off + 24u;
+    uint8_t *sva = cage + sva_off, *ar = cage + arr_off;
+    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)out_len;
+    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
+    if (out_len > 0u) memcpy(sva + 16, out_svs, (size_t)out_len * 4u);
+    uint32_t emp = SV_EMPTY;
+    for (uint32_t i = out_len; i < cap; i++) memcpy(sva + 16 + (size_t)i * 4u, &emp, 4);
+    uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)out_len << 32);
+    uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
+    uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
+    memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
+    *out_res = PTAG_OBJECT | (uint64_t)arr_off;
+    return 1;
+}
+
+/*
+ * Pure-C fast paths for `Symbol.for(str)` (241) and 1-arg `Object.create(protoObj)` (15),
+ * backed by synthetic sentinel keys in `vm->by_val_get` (`0xFFFF_FFF9` / `0xFFFF_FFFA`).
+ */
+int ibex_try_symbol_for_fast(
+    const VmState *vm,
+    uint8_t *cage,
+    const uint64_t *slow_args,
+    uint32_t slow_argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(slow_argc < 1u || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, 0xfffffff9u, (uint32_t)slow_args[0]);
+    if (__builtin_expect(be != NULL && be->slot_kind != 0u, 1)) {
+        *out_res = ETAG_SYMBOL | (uint64_t)be->slot_kind;
+        return 1;
+    }
+    return 0;
+}
+
+int ibex_try_object_create_proto_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t proto_v,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+        || (proto_v & PTAG_MASK) != PTAG_OBJECT
+        || vm->nursery_end < vm->nursery_ptr
+        || vm->nursery_end - vm->nursery_ptr < 32u, 0)) return 0;
+    uint32_t proto_off = (uint32_t)proto_v;
+    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, 0xfffffffau, proto_off);
+    if (__builtin_expect(be == NULL || be->slot_kind == 0u || be->new_shape_id != vm->proto_epoch, 0)) return 0;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 32u) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 32u;
+    uint8_t *p = cage + off;
+    uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)be->slot_kind << 32);
+    uint64_t w1 = ((uint64_t)proto_off) << 32;
+    uint64_t w2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    memcpy(p, &w0, 8);
+    memcpy(p + 8, &w1, 8);
+    memcpy(p + 16, &w2, 8);
+    memcpy(p + 24, &w2, 8);
+    *out_res = PTAG_OBJECT | (uint64_t)off;
+    return 1;
+}
+
+/*
+ * Pure-C `OP_ITER_NEXT` trampoline for JS closure `.next()` iterators (e.g. generator `*#e()`).
+ * Avoids Rust FFI + `call_value` re-entry on every `for (let x of gen())` step when `.next` is a
+ * verified same-module `CELL_CLOSURE` returning a standard 2-slot `{ value, done }` object.
+ * Returns: 0 = fallback to `ibex_slow_iter_next`, 1 = stepped (*out_val written), 2 = exhausted, 3 = threw/OOM/budget.
+ */
+int ibex_try_iter_next_closure_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    uint64_t iter_v,
+    uint64_t next_v,
+    uint32_t *io_budget,
+    uint64_t *out_val
+) {
+    if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
+        || vm->gc_stress != 0u
+        || vm->iter_result_shape == 0u
+        || (iter_v & PTAG_MASK) != PTAG_OBJECT
+        || (next_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *cl = cage + (uint32_t)next_v;
+    uint64_t cw0; memcpy(&cw0, cl, 8);
+    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;
+    uint32_t cl_mod; memcpy(&cl_mod, cl + OFF_CL_MOD_ID, 4);
+    uint32_t cfid = (uint32_t)(cw0 >> 32);
+    if (__builtin_expect(cl_mod != vm->cur_module_id || cfid >= vm->num_funcs, 0)) return 0;
+    FuncExecMeta *cfm = &vm->funcs[cfid];
+    if (__builtin_expect(cfm->code == NULL
+        || (cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
+        || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
+
+    uint16_t cnregs = cfm->num_regs;
+    CallFrame *cfp = fp + 1;
+    uint64_t *cregs = fp->regs + fp->num_regs;
+    if (__builtin_expect(cfp >= vm->frames_end
+        || (size_t)(vm->reg_stack_end - cregs) < (size_t)cnregs, 0)) return 0;
+
+    if (cnregs > 0u) fill_undef_regs(cregs, 0u, cnregs);
+    cfp->saved_ip = NULL;
+    cfp->saved_regs = NULL;
+    cfp->saved_ics = NULL;
+    cfp->regs = cregs;
+    cfp->closure = next_v;
+    cfp->this_val = iter_v;
+    uint64_t cfmeta = (uint64_t)cfid | ((uint64_t)cnregs << 32);
+    memcpy(&cfp->fn_id, &cfmeta, 8);
+    cfp->argc = 0u;
+    cfp->mod_id = cl_mod;
+
+    CallFrame *prev_entry_fp = vm->entry_fp;
+    const uint8_t *prev_cur_ip = vm->cur_ip;
+    uint32_t budget = *io_budget;
+
+    vm->fp = cfp;
+    vm->entry_fp = cfp;
+    vm->cur_ip = cfm->code;
+    vm->status = DISPATCH_OK;
+    uint64_t res = ETAG_UNDEFINED;
+    int32_t st;
+    if (cfm->aot_fn != NULL) {
+        vm->aot_depth++;
+        vm->fuel_budget_left = budget;
+        st = cfm->aot_fn(vm, cfp, &res);
+        vm->aot_depth--;
+        budget = vm->fuel_budget_left;
+#ifdef IBEX_JIT
+    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+        IbexAotFn jf = vm->jit_fns[cfid];
+        if (jf == NULL && vm->jit_hotness != NULL) {
+            uint16_t hc = vm->jit_hotness[cfid];
+            if (hc != 0xffffu && --vm->jit_hotness[cfid] == 0u) {
+                vm->fp = fp;
+                vm->cur_ip = ret_ip;
+                vm->fuel_budget_left = budget;
+                jf = ibex_slow_jit_compile(vm, cfid);
+                cage = vm->cage_base;
+                budget = vm->fuel_budget_left;
+                vm->fp = cfp;
+            }
+        }
+        if (jf != NULL) {
+            vm->jit_depth++;
+            vm->fuel_budget_left = budget;
+            st = jf(vm, cfp, &res);
+            vm->jit_depth--;
+            budget = vm->fuel_budget_left;
+        } else {
+            st = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
+            res = vm->return_val;
+            budget = vm->fuel_budget_left;
+        }
+#endif
+    } else {
+        st = ibex_dispatch_enter(vm, cfm->code, cregs, cage, cfm->ics, budget);
+        res = vm->return_val;
+        budget = vm->fuel_budget_left;
+    }
+    vm->entry_fp = prev_entry_fp;
+    vm->fp = fp;
+    vm->cur_ip = prev_cur_ip;
+    *io_budget = budget;
+    if (__builtin_expect(st != DISPATCH_OK, 0)) {
+        vm->status = st;
+        return 3;
+    }
+    cage = vm->cage_base;
+    if (__builtin_expect((res & PTAG_MASK) == PTAG_OBJECT, 1)) {
+        const uint8_t *ro = cage + (uint32_t)res;
+        uint64_t rhdr; memcpy(&rhdr, ro, 8);
+        if (__builtin_expect(((uint32_t)rhdr & 0xffu) == CELL_OBJECT
+            && (uint32_t)(rhdr >> 32) == vm->iter_result_shape
+            && ((uint32_t)rhdr >> 16) >= 2u, 1)) {
+            uint32_t val_sv, done_sv;
+            memcpy(&val_sv, ro + 16, 4);
+            memcpy(&done_sv, ro + 20, 4);
+            if (__builtin_expect(done_sv == SV_TRUE, 0)) {
+                return 2;
+            }
+            if (__builtin_expect(done_sv == SV_FALSE, 1)) {
+                *out_val = (val_sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, val_sv);
+                return 1;
+            }
+            uint64_t dv = (done_sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, done_sv);
+            if (inline_truthy(vm, cage, dv)) return 2;
+            *out_val = (val_sv == SV_EMPTY) ? ETAG_UNDEFINED : unpack_sv(cage, val_sv);
+            return 1;
+        }
+    }
+    /* Non-standard result object: extract done/value via Rust without re-calling next()! */
+    vm->fp = fp;
+    vm->cur_ip = ret_ip;
+    vm->fuel_budget_left = budget;
+    uint32_t done = ibex_slow_iter_extract_result(vm, res, out_val);
+    *io_budget = vm->fuel_budget_left;
+    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return 3;
+    return done ? 2 : 1;
+}
+
+/*
+ * Pure-C `CELL_PROXY` `[[Call]]` (`apply` trap) frame pusher (`L_call_native_slow` & AOT).
+ * Handles callable Proxies whose handler shape has a cached own data `"apply"` closure slot
+ * in `vm->by_val_get` under raw sentinel `0xFFFF_FFFB`.
+ * Allocates the `argumentsList` PackedValues `ArrayCell` directly in the nursery (0 Rust FFI!).
+ * Returns 1 if a frame was pushed to `*out_nxt`/`*out_code`, 0 to bail to `ibex_slow_call_native`.
+ */
+int ibex_try_push_proxy_apply_frame(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    uint64_t *regs,
+    Pic4 *ics,
+    const uint8_t *ret_ip,
+    uint8_t dst,
+    uint64_t proxy_v,
+    uint64_t this_v,
+    const uint64_t *call_args,
+    uint32_t call_argc,
+    CallFrame **out_nxt,
+    const uint8_t **out_code
+) {
+    if (__builtin_expect(vm->gc_stress != 0u || call_argc > 16u, 0)) return 0;
+    const uint8_t *px = cage + (uint32_t)proxy_v;
+    uint64_t phdr; memcpy(&phdr, px, 8);
+    uint32_t pmeta = (uint32_t)phdr, revoked = (uint32_t)(phdr >> 32);
+    if (__builtin_expect((pmeta >> 16) == 0u || revoked != 0u, 0)) return 0;
+    uint32_t target, handler;
+    memcpy(&target, px + 8, 4);
+    memcpy(&handler, px + 12, 4);
+    if (__builtin_expect(target == 0u || handler == 0u, 0)) return 0;
+
+    const uint8_t *ho = cage + handler;
+    uint64_t hhdr; memcpy(&hhdr, ho, 8);
+    if (__builtin_expect(((uint32_t)hhdr & 0xffu) != CELL_OBJECT, 0)) return 0;
+    uint32_t hsh = (uint32_t)(hhdr >> 32);
+    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, hsh, 0xfffffffbu);
+    if (__builtin_expect(be == NULL, 0)) return 0;
+    uint32_t sl = be->slot_kind;
+    uint32_t icap = (uint32_t)hhdr >> 16;
+    uint32_t tsv;
+    if (sl < icap) {
+        memcpy(&tsv, ho + 16 + (size_t)sl * 4u, 4);
+    } else {
+        uint32_t ov_off; memcpy(&ov_off, ho + 8, 4);
+        if (__builtin_expect(ov_off == 0u, 0)) return 0;
+        uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+        uint32_t oidx = sl - icap;
+        if (__builtin_expect(oidx >= ov_len, 0)) return 0;
+        memcpy(&tsv, cage + ov_off + 16 + (size_t)oidx * 4u, 4);
+    }
+    if (__builtin_expect((tsv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
+    uint32_t trap_off = tsv & ~7u;
+    const uint8_t *cl = cage + trap_off;
+    uint64_t cl_hdr; memcpy(&cl_hdr, cl, 8);
+    if (__builtin_expect((uint8_t)cl_hdr != CELL_CLOSURE, 0)) return 0;
+    uint32_t cl_mod; memcpy(&cl_mod, cl + OFF_CL_MOD_ID, 4);
+    if (__builtin_expect(cl_mod != vm->cur_module_id, 0)) return 0;
+    uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
+    if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
+    FuncExecMeta *fm = &vm->funcs[fn_id];
+    if (__builtin_expect((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL, 0)) return 0;
+
+    CallFrame *nxt = fp + 1;
+    uint64_t *new_regs = regs + fp->num_regs;
+    uint16_t nregs = fm->num_regs;
+    uint16_t fregs = (nregs < 3u) ? 3u : nregs;
+    if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
+
+    /* Pack argumentsList into a nursery PackedValues ArrayCell (zero GC safepoint). */
+    uint32_t cap = (call_argc < 2u) ? 2u : call_argc;
+    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
+    uint32_t svs[16];
+    uint32_t saved_nptr = vm->nursery_ptr;
+    for (uint32_t i = 0u; i < call_argc; i++) {
+        if (!try_pack_sv_fast(vm, cage, call_args[i], &svs[i])) {
+            vm->nursery_ptr = saved_nptr;
+            return 0;
+        }
+    }
+    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sva_sz + 24u, 0)) {
+        vm->nursery_ptr = saved_nptr;
+        return 0;
+    }
+    uint32_t sva_off = vm->nursery_ptr;
+    uint32_t arr_off = sva_off + sva_sz;
+    vm->nursery_ptr = arr_off + 24u;
+    uint8_t *sva = cage + sva_off, *ar = cage + arr_off;
+    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)call_argc;
+    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
+    if (call_argc > 0u) memcpy(sva + 16, svs, (size_t)call_argc * 4u);
+    uint32_t emp = SV_EMPTY;
+    for (uint32_t i = call_argc; i < cap; i++) memcpy(sva + 16 + (size_t)i * 4u, &emp, 4);
+    uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)call_argc << 32);
+    uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
+    uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
+    memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
+
+    new_regs[0] = PTAG_OBJECT | (uint64_t)target;
+    new_regs[1] = this_v;
+    new_regs[2] = PTAG_OBJECT | (uint64_t)arr_off;
+    if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
+
+    nxt->saved_ip = ret_ip;
+    nxt->saved_regs = regs;
+    nxt->saved_ics = ics;
+    nxt->regs = new_regs;
+    nxt->closure = PTAG_OBJECT | (uint64_t)trap_off;
+    nxt->this_val = PTAG_OBJECT | (uint64_t)handler;
+    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+    memcpy(&nxt->fn_id, &fmeta, 8);
+    nxt->argc = 3u;
+    nxt->mod_id = cl_mod;
+    *out_nxt = nxt;
+    *out_code = fm->code;
     return 1;
 }
 

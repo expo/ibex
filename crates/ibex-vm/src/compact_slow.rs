@@ -329,6 +329,56 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
     done
 }
 
+/// Extract `{ done, value }` from an already-computed iterator `.next()` result object
+/// (used by C `ibex_try_iter_next_closure_fast` when a JS closure iterator returns a non-standard shape).
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_iter_extract_result(
+    state: *mut VmState,
+    res_raw: u64,
+    out: *mut u64,
+) -> u32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let res = Value(res_raw);
+    if !res.is_object() {
+        let err = vm.make_type_error("Iterator result is not an object");
+        set_throw(vm, err);
+        unsafe { *out = Value::UNDEFINED.raw() };
+        return 0;
+    }
+    let mut scope = vm.root_scope();
+    let h_res = scope.root(res);
+    let a_done = scope.vm_ref().wk.done;
+    let done_v = match crate::object::get_prop_result(scope.vm(), res, a_done, None) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            unsafe { *out = Value::UNDEFINED.raw() };
+            return 0;
+        }
+    };
+    if unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+        unsafe { *out = Value::UNDEFINED.raw() };
+        return 1;
+    }
+    let a_val = scope.vm_ref().wk.value;
+    let live = scope.get(h_res);
+    match crate::object::get_prop_result(scope.vm(), live, a_val, None) {
+        Ok(v) => {
+            unsafe { *out = v.raw() };
+            0
+        }
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            unsafe { *out = Value::UNDEFINED.raw() };
+            0
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64, flags: u32) {

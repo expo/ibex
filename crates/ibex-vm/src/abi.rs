@@ -224,7 +224,7 @@ pub struct ForInCacheEntry {
     pub keys: [u32; 16],
 }
 
-/// 24-byte direct-mapped C cache entry for `Object.assign(dst, src)` (`LLP 0007.016` §2.3).
+/// 40-byte direct-mapped C cache entry for `Object.assign(dst, src)` / `CopyDataProperties` (up to 24 props).
 ///
 /// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — ObjectAssignEntry layout
 #[repr(C)]
@@ -235,7 +235,7 @@ pub struct ObjectAssignEntry {
     pub out_shape: u32,
     /// `(proto_epoch << 8) | (count & 0xff)`.
     pub epoch_count: u32,
-    pub dst_slots: [u8; 8],
+    pub dst_slots: [u8; 24],
 }
 
 /// 16-entry shape-keyed zero-FFI `instanceof` cache (`LLP 0023`).
@@ -824,7 +824,7 @@ const _: () = {
     #[cfg(target_pointer_width = "64")]
     assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
-    assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
+    assert!(core::mem::size_of::<ObjectAssignEntry>() == 40);
     assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
     assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<InstanceOfEntry>() == 16);

@@ -341,9 +341,9 @@ pub(crate) fn record_object_assign_cache(
     src_shape: u32,
     out_shape: u32,
     count: u32,
-    dst_slots: [u8; 8],
+    dst_slots: [u8; 24],
 ) {
-    if count == 0 || count > 8 {
+    if count == 0 || count > 24 {
         return;
     }
     let idx = ((dst_shape.wrapping_mul(2654435761) ^ src_shape.wrapping_mul(40503)) & 63) as usize;
@@ -367,7 +367,7 @@ pub(crate) fn assign_cache_precheck(
     clone_eligible: bool,
 ) -> Option<(u32, u32, usize)> {
     let prop_count = vm.shapes.get(src_sh).prop_count as usize;
-    if !clone_eligible || prop_count == 0 || prop_count > 8 || !tgt_val.is_object() {
+    if !clone_eligible || prop_count == 0 || prop_count > 24 || !tgt_val.is_object() {
         return None;
     }
     let tgt_ptr = tgt_val.as_ptr().unwrap();
@@ -411,7 +411,7 @@ pub(crate) fn assign_cache_postrecord(
     if vm.shapes.is_dict(out_sh) || vm.shapes.has_accessor(out_sh) {
         return;
     }
-    let mut dst_slots = [0u8; 8];
+    let mut dst_slots = [0u8; 24];
     let mut mapped = 0usize;
     for k in 0..(n_str + n_sym) {
         let (atom, slot) = {

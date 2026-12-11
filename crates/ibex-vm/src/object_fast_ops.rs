@@ -279,9 +279,12 @@ pub(crate) fn fast_object_assign_object(
                         vm.heap.write_barrier_sv(ov_ptr, sv);
                     }
                 }
-                if prop_count <= 8 {
+                if prop_count <= 24 {
+                    const ID_SLOTS: [u8; 24] = [
+                        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                    ];
                     crate::pic_cache::record_object_assign_cache(
-                        vm, vm.state.empty_shape_id, src_sh, target_sh, prop_count as u32, [0, 1, 2, 3, 4, 5, 6, 7],
+                        vm, vm.state.empty_shape_id, src_sh, target_sh, prop_count as u32, ID_SLOTS,
                     );
                 }
                 return Ok(true);

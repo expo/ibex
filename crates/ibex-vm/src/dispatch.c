@@ -1152,18 +1152,9 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
     } while (0)
 
-extern int ibex_try_array_hof_fast(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    const uint8_t *ret_ip,
-    uint32_t nbid,
-    uint64_t arr_v,
-    const uint64_t *args,
-    uint32_t argc,
-    uint32_t *io_budget,
-    uint64_t *out_res
-);
+extern int ibex_try_array_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
+extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
+extern int ibex_try_push_proxy_apply_frame(VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code);
 
 int32_t ibex_dispatch_enter(
     VmState *vm,
@@ -1369,6 +1360,7 @@ L_call_native_slow: {
                         slow_aot_fn = ffm->aot_fn; slow_aot_nxt = fnxt; slow_aot_code = fcode;
                         goto L_call_aot_slow;
                     }
+                    IBEX_JIT_MAYBE_CALL(fnxt->fn_id, fnxt, fcode)
                     fp = fnxt; regs = fnxt->regs; ics = ffm->ics;
                     if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(fcode); }
                     NEXT_AT(fcode);
@@ -1392,6 +1384,7 @@ L_call_native_slow: {
                         slow_aot_fn = bfm->aot_fn; slow_aot_nxt = bnxt; slow_aot_code = bcode;
                         goto L_call_aot_slow;
                     }
+                    IBEX_JIT_MAYBE_CALL(bnxt->fn_id, bnxt, bcode)
                     fp = bnxt; regs = bnxt->regs; ics = bfm->ics;
                     if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(bcode); }
                     NEXT_AT(bcode);
@@ -1399,7 +1392,7 @@ L_call_native_slow: {
                     regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect(nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND, 0)) {
+            } else if (__builtin_expect((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX, 0)) {
                 uint64_t hres = ETAG_UNDEFINED;
                 int hk = ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &budget, &hres);
                 cage = vm->cage_base;
@@ -1446,6 +1439,19 @@ L_call_native_slow: {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
+            }
+        } else if (((uint32_t)nhdr & 0xffu) == CELL_PROXY) {
+            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL;
+            if (ibex_try_push_proxy_apply_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_callee, slow_this, slow_args, slow_argc, &pnxt, &pcode)) {
+                FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
+                if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
+                    slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
+                    goto L_call_aot_slow;
+                }
+                IBEX_JIT_MAYBE_CALL(pnxt->fn_id, pnxt, pcode)
+                fp = pnxt; regs = pnxt->regs; ics = pfm->ics;
+                if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(pcode); }
+                NEXT_AT(pcode);
             }
         }
     }

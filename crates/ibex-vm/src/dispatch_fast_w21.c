@@ -35,6 +35,12 @@ extern int ibex_try_bound_fn_fast(
     const uint64_t *call_args, uint32_t call_argc,
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 );
+extern int ibex_try_push_proxy_apply_frame(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v,
+    const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code
+);
 extern void ibex_slow_throw_proxy_set_falsy(VmState *vm) IBEX_COLD;
 extern int32_t ibex_slow_check_proxy_set_invariants(VmState *vm, uint64_t target, uint64_t key, uint64_t val) IBEX_COLD;
 extern double ibex_slow_to_number_raw(VmState *vm, uint64_t val_raw) IBEX_COLD;
@@ -820,6 +826,25 @@ uint64_t ibex_aot_call_native_or_hof(
                         vm->aot_depth++;
                         cst = ffm->aot_fn(vm, fnxt, &fres);
                         vm->aot_depth--;
+#ifdef IBEX_JIT
+                    } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                        IbexAotFn jf = vm->jit_fns[fnxt->fn_id];
+                        if (jf == NULL && vm->jit_hotness != NULL) {
+                            uint16_t hc = vm->jit_hotness[fnxt->fn_id];
+                            if (hc != 0xffffu && --vm->jit_hotness[fnxt->fn_id] == 0u) {
+                                vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                                jf = ibex_slow_jit_compile(vm, fnxt->fn_id);
+                                vm->fp = fnxt;
+                            }
+                        }
+                        if (jf != NULL) {
+                            vm->jit_depth++;
+                            cst = jf(vm, fnxt, &fres);
+                            vm->jit_depth--;
+                        } else {
+                            cst = ibex_aot_dispatch_interpreted(vm, fnxt, fnxt->fn_id, &fres);
+                        }
+#endif
                     } else {
                         cst = ibex_aot_dispatch_interpreted(vm, fnxt, fnxt->fn_id, &fres);
                     }
@@ -832,7 +857,7 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)
@@ -841,6 +866,56 @@ uint64_t ibex_aot_call_native_or_hof(
                 vm->fuel_budget_left = budget;
                 if (k == 1) return out_res;
                 if (k == 2) return ETAG_UNDEFINED;
+            }
+        } else if (((uint32_t)nhdr & 0xffu) == CELL_PROXY && vm->fuel_remaining_u64 == UINT64_MAX) {
+            CallFrame *caller_fp = vm->fp;
+            const uint8_t *ret_ip = vm->cur_ip;
+            CallFrame *pnxt = NULL; const uint8_t *pcode = NULL; uint64_t pres = ETAG_UNDEFINED;
+            if (ibex_try_push_proxy_apply_frame(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, callee, this_val, args, argc, &pnxt, &pcode)) {
+                FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
+                uint32_t budget = vm->fuel_budget_left;
+                if (__builtin_expect(--budget == 0u, 0)) {
+                    vm->fp = pnxt; vm->cur_ip = pcode;
+                    budget = ibex_slow_budget(vm);
+                    if (__builtin_expect(budget == 0u, 0)) {
+                        vm->fp = caller_fp; vm->fuel_budget_left = 0u;
+                        return ETAG_UNDEFINED;
+                    }
+                }
+                vm->fp = pnxt; vm->fuel_budget_left = budget;
+                int32_t cst;
+                if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
+                    vm->aot_depth++;
+                    cst = pfm->aot_fn(vm, pnxt, &pres);
+                    vm->aot_depth--;
+#ifdef IBEX_JIT
+                } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                    IbexAotFn jf = vm->jit_fns[pnxt->fn_id];
+                    if (jf == NULL && vm->jit_hotness != NULL) {
+                        uint16_t hc = vm->jit_hotness[pnxt->fn_id];
+                        if (hc != 0xffffu && --vm->jit_hotness[pnxt->fn_id] == 0u) {
+                            vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                            jf = ibex_slow_jit_compile(vm, pnxt->fn_id);
+                            vm->fp = pnxt;
+                        }
+                    }
+                    if (jf != NULL) {
+                        vm->jit_depth++;
+                        cst = jf(vm, pnxt, &pres);
+                        vm->jit_depth--;
+                    } else {
+                        cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
+                    }
+#endif
+                } else {
+                    cst = ibex_aot_dispatch_interpreted(vm, pnxt, pnxt->fn_id, &pres);
+                }
+                vm->fp = caller_fp; vm->cur_ip = ret_ip;
+                if (__builtin_expect(cst != DISPATCH_OK, 0)) {
+                    vm->status = cst;
+                    return ETAG_UNDEFINED;
+                }
+                return pres;
             }
         }
     }
@@ -886,7 +961,7 @@ int ibex_try_iter_next_raw(
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
         uint32_t st_off, props; memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
-        if ((ameta & 0xffu) != CELL_ARRAY || props != 0u || (ameta >> 16) > 1u) return 0;
+        if ((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || props != 0u || (ameta >> 16) > 2u) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
         if (idx >= alen) {
             isl[2] = (256u << 3) | STAG_SMI; isl[0] = SV_UNDEFINED;
