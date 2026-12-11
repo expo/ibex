@@ -347,13 +347,12 @@ pub(crate) fn emit_num_binop(
         );
         return;
     }
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        double _da = u64_to_f64(r{a}), _db = u64_to_f64(r{b}); r{dst} = f64_to_u64({fast_expr});");
-    let _ = writeln!(out, "    }} else {{ double _da, _db;");
+    let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{a}), _db = u64_to_f64(r{b}); int _num = (r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS);");
     // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — fast primitive bool/null/undefined ToNumber in AOT
-    let _ = writeln!(out, "        if (__builtin_expect(inline_prim_to_f64(r{a}, &_da) && inline_prim_to_f64(r{b}, &_db), 1)) {{ r{dst} = f64_to_u64({fast_expr}); }}");
-    let _ = write!(out, "        else {{ uint64_t _ua = r{a}, _ub = r{b}; ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_num_binop(vm, {op_id}u, _ua, _ub);"), &format!("r{dst} = _r;"));
+    let _ = writeln!(out, "      if (__builtin_expect(!_num, 0)) {{ double _pa, _pb; _num = ibex_aot_prims_to_f64(r{a}, r{b}, &_pa, &_pb); _da = _pa; _db = _pb; }}");
+    let _ = writeln!(out, "      if (__builtin_expect(_num, 1)) {{ r{dst} = f64_to_u64({fast_expr}); }}");
+    let _ = write!(out, "      else {{ ");
+    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_num_binop(vm, {op_id}u, r{a}, r{b});"), &format!("r{dst} = _r;"));
     let _ = writeln!(out, " }} }}");
 }
 
@@ -374,13 +373,10 @@ pub(crate) fn emit_add_op(
     }
     let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
     let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
-    let _ = writeln!(out, "    }} else {{ double _da, _db; uint64_t _cat;");
     // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — fast primitive bool/null/undefined Add in AOT
-    let _ = writeln!(out, "        if (inline_prim_to_f64(r{a}, &_da) && inline_prim_to_f64(r{b}, &_db)) {{ r{dst} = f64_to_u64(_da + _db); }}");
-    let _ = writeln!(out, "        else if (inline_short_ascii_concat(vm, cage, r{a}, r{b}, &_cat)) {{ r{dst} = _cat; }}");
-    let _ = write!(out, "        else {{ ");
-    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_add(vm, r{a}, r{b});"), &format!("r{dst} = _r;"));
-    let _ = writeln!(out, " }} }}");
+    let _ = write!(out, "    }} else {{ uint64_t _r; if (__builtin_expect(!ibex_aot_try_add(vm, cage, r{a}, r{b}, &_r), 0)) {{ ");
+    ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_r = ibex_slow_add(vm, r{a}, r{b});"), "");
+    let _ = writeln!(out, " }} r{dst} = _r; }}");
 }
 
 #[allow(clippy::too_many_arguments)]

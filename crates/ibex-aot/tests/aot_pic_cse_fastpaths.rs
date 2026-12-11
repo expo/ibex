@@ -380,10 +380,10 @@ console.log(out.join(","));
 "#;
     let c_src = verify_aot_parity("unified_cse", src, 19);
     // Verify PutById actually acts as a CSE consumer with zero-slot compact fallback (no direct Rust slow drop)
-    assert!(c_src.contains("_hit = ibex_aot_compact_put_by_id("));
+    assert!(c_src.contains("!ibex_aot_compact_put_by_id("));
     assert!(c_src.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
 
-    // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback (breaks CSE cleanly).
+    // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback.
     let pgo_src = r#"
 "use strict";
 function addMidBlock(a, b) {
@@ -700,7 +700,7 @@ console.log(acc);
     ] {
         let full_c = emit_c_module_with_options(&ibc, &opts).expect("full emit");
         let full_body = extract_fn_body(&full_c, hot_fid);
-        assert!(full_body.contains("#define try_pack_sv_fast"));
+        assert!(full_body.contains("#define inline_truthy"));
         assert!(!full_body.contains("_cse_hdr_0"));
         assert!(full_body.contains("_compact_call_reg("));
     }
@@ -726,7 +726,7 @@ console.log(acc);
     };
     let sel_c = emit_c_module_with_options(&ibc, &sel_opts).expect("selective emit");
     let sel_body = extract_fn_body(&sel_c, hot_fid);
-    assert!(!sel_body.contains("#define try_pack_sv_fast"));
+    assert!(!sel_body.contains("#define inline_truthy"));
     assert!(sel_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(sel_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
     assert!(!sel_body.contains("_compact_call_reg("));
@@ -753,13 +753,13 @@ console.log(acc);
     };
     let pgo_c = emit_c_module_with_options(&ibc, &pgo_opts).expect("pgo emit");
     let pgo_hot_body = extract_fn_body(&pgo_c, hot_fid);
-    assert!(!pgo_hot_body.contains("#define try_pack_sv_fast"));
+    assert!(!pgo_hot_body.contains("#define inline_truthy"));
     assert!(pgo_hot_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(pgo_hot_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
     assert!(!pgo_hot_body.contains("_compact_call_reg("));
 
     let pgo_cold_body = extract_fn_body(&pgo_c, cold_fid);
-    assert!(pgo_cold_body.contains("#define try_pack_sv_fast"));
+    assert!(pgo_cold_body.contains("#define inline_truthy"));
     assert!(!pgo_cold_body.contains("_cse_hdr_0"));
     assert!(pgo_cold_body.contains("_compact_call_reg("));
 
@@ -778,7 +778,7 @@ console.log(acc);
     )
     .expect("mismatched pgo emit");
     let bad_pgo_body = extract_fn_body(&bad_pgo_c, hot_fid);
-    assert!(bad_pgo_body.contains("#define try_pack_sv_fast"));
+    assert!(bad_pgo_body.contains("#define inline_truthy"));
     assert!(!bad_pgo_body.contains("_cse_hdr_0"));
 
     // Runtime parity + UBSan + GC-stress on both sharded selective and PGO binaries.
@@ -808,9 +808,10 @@ fn aot_frame_backed_put_pic_and_cse_invalidation() {
     // Build a frame_backed (>48 regs) multi-branch switch function covering inline PutById
     // (PIC_OWN_INLINE, PIC_ADD_INLINE, PIC_OWN_OVERFLOW), aliased shape-transition CSE
     // invalidation, and setter / Proxy slow-path CSE invalidation.
+    for nlocals in [52, 2] {
     let mut locals = String::new();
     let mut sum_terms = String::new();
-    for i in 0..52 {
+    for i in 0..nlocals {
         locals.push_str(&format!("  let v{i} = (k + {i}) | 0;\n"));
         if i > 0 {
             sum_terms.push_str(" + ");
@@ -893,26 +894,15 @@ acc += bigFrameBacked({{ a: 1 }}, {{ a: 1 }}, {{}}, 9);
 print(acc + ":" + upv);
 "#
     );
-    let c_src = verify_aot_parity("frame_backed_put_cse", &src, 29);
-    let ibc = compile_js(&src);
-    let big_fid = find_fn_id(&ibc, "bigFrameBacked");
-    let big_body = extract_fn_body(&c_src, big_fid);
-    assert!(
-        big_body.contains("_cse_hdr_0")
-            && big_body.contains("_ool_try_pack_sv_fast")
-            && big_body.contains("_ool_wb_fast"),
-        "expected frame_backed CSE and fast OOL helpers in bigFrameBacked"
-    );
-    assert!(
-        big_body.contains("PIC_OWN_INLINE")
-            && big_body.contains("PIC_ADD_INLINE")
-            && big_body.contains("PIC_OWN_OVERFLOW"),
-        "expected inline PutById PIC kinds in bigFrameBacked"
-    );
-    assert!(
-        !big_body.contains("_ool_store_cell("),
-        "expected inline StoreCell in frame_backed bigFrameBacked"
-    );
+    let c_src = verify_aot_parity(&format!("put_cse_{nlocals}"), &src, 29);
+    let body = extract_fn_body(&c_src, find_fn_id(&compile_js(&src), "bigFrameBacked"));
+    if nlocals == 2 {
+        assert!(body.contains("_cse_hdr_0") && body.contains("PIC_ADD_INLINE") && body.contains("PIC_OWN_OVERFLOW"));
+    } else {
+        // Large functions leave property stores to the runtime (LLP 0024.003 section 5).
+        assert!(body.contains("ibex_aot_compact_put_by_id(") && !body.contains("PIC_ADD_INLINE"));
+    }
+    }
 }
 
 #[test]
@@ -1000,10 +990,7 @@ print(out.join(","));
 "#
     );
     let c_src = verify_aot_parity("callprop_mono_pic_edges", &src, 31);
-    assert!(
-        c_src.contains("_pic_call_prop_mono("),
-        "expected monomorphic 1-way inline CallProp PIC in frame_backed function"
-    );
+    assert!(c_src.contains("!aot_get_callee("), "expected an inline prototype method lookup");
 }
 
 #[test]
@@ -1216,4 +1203,136 @@ print(out.join(","));
     assert_eq!(s_out, s_exp);
     assert_eq!(s_aot_fuel, s_fuel);
     assert_eq!(run_aot_bin(&s_bin, true, None).0, s_exp);
+}
+
+/// `let w0 = 0; ...` plus a sum keeping all of them alive: more than 48 registers, so `frame_backed`.
+fn wide_locals() -> (String, String) {
+    let decls = (0..52).map(|i| format!("let w{i} = {i};")).collect::<String>();
+    let sum = (0..52).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" + ");
+    (decls, sum)
+}
+
+#[test]
+fn aot_shared_exits_keep_throw_pc_stack_fuel_and_gc() {
+    // Every slow path leaves through one per-function exit that looks up the handler by `throw_pc`,
+    // so each site throws inside its own `try` and the full stack is compared. The same body runs
+    // frame-backed and with registers in C locals.
+    let (decls, sum) = wide_locals();
+    let body = r#"
+  const log = [];
+  let boxed = 0.5;
+  const bump = (d) => { boxed += d; return boxed; };
+  const run = (f) => { try { log.push(f()); } catch (e) { log.push(e.stack); } };
+  for (let i = 0; i < 6; i++) {
+    try { log.push(boom(i)); } catch (e) { log.push("call", e.stack); }
+    try { log.push(new Ctor(3 - i).v); } catch (e) { log.push("new", e.stack); }
+    try { log.push(list[i].p.q); } catch (e) { log.push("null", e.stack); }
+    try { log.push(list[i](i)); } catch (e) { log.push("uncallable", e.stack); }
+    try { log.push(Math.max(i, 2), Math.abs(-i), "ab".charAt(i), [3, 1, 2].sort().join("")); } catch (e) { log.push("native", e.stack); }
+    try { log.push(JSON.parse(i === 4 ? "{" : "1")); } catch (e) { log.push("host", e.name); }
+    boxed *= 1.25;
+    log.push(bump(0.1), { k: i, d: boxed }.d, [i, boxed, "s"].length);
+    run(() => boom(i + boxed));
+    for (let j = 0; j < 20; j++) list[j & 7] = { p: j % 3 ? { q: j / 3 } : null };
+  }
+"#;
+    let src = format!(
+        r#"
+"use strict";
+function boom(x) {{ if (x === 3 || x > 5) throw new RangeError("boom " + x); return x; }}
+function Ctor(v) {{ if (v < 0) throw new TypeError("ctor " + v); this.v = v; }}
+const mk = () => [{{ p: null }}, {{ p: {{ q: 7 }} }}, null, boom, undefined, boom];
+function wide(list) {{ {decls} {body} return log.join("\n") + ({sum}); }}
+function narrow(list) {{ {body} return log.join("\n"); }}
+console.log(wide(mk()));
+console.log(narrow(mk()));
+"#
+    );
+    verify_aot_parity("shared_exits", &src, 13);
+
+    // Accessors that throw after their site is cached. The expected output is spelled out because
+    // the interpreter currently misses the enclosing handler here.
+    let src = format!(
+        r#"
+const traps = {{ get g() {{ throw new Error("get"); }}, set s(v) {{ throw new Error("set" + v); }} }};
+function wide(o) {{
+  {decls}
+  let out = "";
+  for (let i = 0; i < 3; i++) {{
+    try {{ o.g; }} catch (e) {{ out += e.message; }}
+    try {{ o.s = i; }} catch (e) {{ out += e.message; }}
+  }}
+  return out + ({sum});
+}}
+console.log(wide(traps));
+"#
+    );
+    let dir = TempDir::new("cached_accessor_throw");
+    let bin = dir.path().join("bin");
+    let opts = CompileAotOptions { rt_lib_path: Some(ensure_aot_rt_lib()), ubsan: true, ..CompileAotOptions::default() };
+    compile_aot_binary_with_emit(&compile_js(&src), &bin, &opts, &EmitOptions::default()).expect("AOT compile failed");
+    for gc_stress in [false, true] {
+        assert_eq!(run_aot_bin(&bin, gc_stress, None).0, "getset0getset1getset21326");
+    }
+}
+
+#[test]
+fn aot_machine_code_per_site_stays_small() {
+    // L1-I and L2 misses, not instruction counts, limit large functions on CPUs without an L3, so
+    // the code each call, property read, upvalue read and store adds is bounded here. Before these
+    // were shared helper calls this statement took about 5 KB instead of about 1.1 KB (arm64).
+    let text = |sites: usize| -> u64 {
+        let (decls, sum) = wide_locals();
+        let stmts = "s = o.m(s) + o.p + up; o.q = s; up = s;\n".repeat(sites);
+        let ibc = compile_js(&format!(
+            "let up = 1; up++; globalThis.f = function (o, s) {{ {decls} {stmts} return s + up + {sum}; }};"
+        ));
+        let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
+        ibex_aot::measure_aot_object_text(&ibc, &opts, &EmitOptions::default())
+            .expect("measure .text")
+            .total_text_bytes
+    };
+    let per_stmt = (text(30) - text(10)) / 20;
+    assert!(per_stmt < 2000, "{per_stmt} bytes of machine code per statement");
+}
+
+#[test]
+fn aot_outlined_helpers_match_interpreter() {
+    let (decls, sum) = wide_locals();
+    let body = r#"
+  let text = "";
+  const put = (...vals) => { for (const v of vals) text += v + "|"; };
+  for (let i = 0; i < 40; i++) {
+    // A getter that reshapes its receiver between two reads of the same object.
+    const o = { x: i, get g() { delete this.x; this.pad = 1; this.x = i * 2; return 1; } };
+    put(o.g + o.x, o.x + o.g + o.x);
+    // Closures that capture several doubles by value, created while the nursery fills up.
+    const a = i / 3, b = i / 7, c = i + 0.5, d = "s" + i;
+    fns[i & 7] = () => a + b + c + d;
+    put(fns[i & 7](), fns[(i * 3) & 7]());
+    // Non-number operands.
+    put(true + i, null - i, undefined * 2, i + null, i % 3 === 0 ? -true : i / true, i + "x", "y" + i + null);
+    // `.length` of everything that is not an array or string.
+    put(new Float64Array(i & 3).length, { length: i, q: 1 }.length, { q: 1 }.length, fns.length, f9.length);
+    put(new Nine(i, 1, 2, 3, 4, 5, 6, 7, 8).total, pt.add(i) + pt.add(1.5), pt.name, typeof pt.add, i in fns);
+    const arr = [];
+    arr.push({ i }); arr.push(i); arr.push(i / 3); arr[1] = null; arr[3] = i;
+    put(JSON.stringify(arr), arr[0].i === i, arr[2] === i / 3, "s" + i === d, d === "s" + (i + 1));
+  }
+"#;
+    let src = format!(
+        r#"
+"use strict";
+function f9(a, b, c) {{ return a; }}
+class Nine {{ constructor(a, b, c, d, e, f, g, h, i) {{ this.total = a + b + c + d + e + f + g + h + i; }} }}
+class Pt {{ constructor(n) {{ this.n = n; }} add(k) {{ return this.n + k; }} get name() {{ return "pt" + this.n; }} }}
+const fns = [f9, f9, f9, f9, f9, f9, f9, f9];
+const pt = new Pt(2.25);
+function wide(fns) {{ {decls} {body} return text + ({sum}); }}
+function narrow(fns) {{ {body} return text; }}
+console.log(wide(fns));
+console.log(narrow(fns));
+"#
+    );
+    verify_aot_parity("outlined_helpers", &src, 17);
 }

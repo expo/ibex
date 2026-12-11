@@ -51,10 +51,11 @@ pub const DISPATCH_CELL_LAYOUT_H: &str = include_str!("../../ibex-vm/src/dispatc
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
 /// Embedded inline fast-path helpers (`CapFastEntry` + `DataView`) shared verbatim with `ibex-vm`.
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
+const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v6)
-pub const IBEX_AOT_ABI_VERSION: u32 = 6;
+/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v7)
+pub const IBEX_AOT_ABI_VERSION: u32 = 7;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -430,19 +431,16 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
         out.push('\n');
         out.push_str(DISPATCH_FAST_INLINE_H);
         out.push('\n');
+        out.push_str(DISPATCH_AOT_INLINE_H);
+        out.push('\n');
     } else {
-        out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n\n");
+        out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
     // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
-    let _ = writeln!(out, "#define {prefix}_ool_try_pack_sv ibex_aot_ool_try_pack_sv");
     let _ = writeln!(out, "#define {prefix}_ool_truthy ibex_aot_ool_truthy");
-    let _ = writeln!(out, "#define {prefix}_ool_wb ibex_aot_ool_wb");
-    let _ = writeln!(out, "#define {prefix}_ool_set_cl_upval ibex_aot_ool_set_cl_upval");
-    let _ = writeln!(out, "static inline void {prefix}_ool_wb_fast(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {{ if (__builtin_expect((off - vm->nursery_start) >= vm->nursery_size, 0)) ibex_aot_ool_wb(vm, cage, off, sv); }}");
-    let _ = writeln!(out, "static inline int {prefix}_ool_try_pack_sv_fast(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv) {{ if (__builtin_expect(pack_sv_noalloc(v, out_sv), 1)) return 1; return ibex_aot_ool_try_pack_sv(vm, cage, v, out_sv); }}\n");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
 }
 
@@ -580,7 +578,6 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         emit_leaf_bits_def(&mut out, prefix, &prep.dispatch_leaves, "static");
         let _ = writeln!(out, "#define {prefix}_IS_LEAF(fid) ((fid) < {max_leaf}u && (({prefix}_leaf_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))");
         let _ = writeln!(out, "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
-        let _ = writeln!(out, "static int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
     }
     let has_dispatch_ctors = !prep.dispatch_ctors.is_empty();
     fast_leaf::emit_fast_ctor_decls(&mut out, prefix, &prep.dispatch_ctors, false);
@@ -877,6 +874,12 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
         cmd.arg("-fsanitize=undefined")
             .arg("-fsanitize-trap=undefined");
     }
+    // Apple clang outlines repeated machine code on arm64 even at -O2, which puts extra calls on
+    // hot paths: V8-v7 Crypto and EarleyBoyer lose about 25%.
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    if !opts.optimize_size && opts.cc.as_deref().is_none_or(|cc| !cc.contains("gcc")) {
+        cmd.arg("-mno-outline");
+    }
     if let Some(ref cpu) = opts.target_cpu {
         #[cfg(target_arch = "aarch64")]
         cmd.arg(format!("-mcpu={cpu}"));
@@ -976,7 +979,6 @@ fn compile_aot_sharded(
         let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) const uint64_t {prefix}_leaf_bits[{nwords}];");
         let _ = writeln!(hdr, "#define {prefix}_IS_LEAF(fid) ((fid) < {max_leaf}u && (({prefix}_leaf_bits[(fid) >> 6] >> ((fid) & 63u)) & UINT64_C(1)))");
         let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
-        let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
         for &lid in &prep.dispatch_leaves {
             if !inline_set.contains(&lid) {
                 let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int {prefix}_fast_leaf_{lid}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
@@ -1478,11 +1480,11 @@ mod aot_inline_and_selective_tests {
         let full_body = extract_fn(&full_c);
         let sel_body = extract_fn(&sel_c);
         assert!(
-            full_body.contains("#define try_pack_sv_fast") && !full_body.contains("_cse_hdr_0"),
+            full_body.contains("#define inline_truthy") && !full_body.contains("_cse_hdr_0"),
             "full-module AOT should still use compact_ics/OOL on unselected fns when num_functions > 96 and code_len > 128"
         );
         assert!(
-            !sel_body.contains("#define try_pack_sv_fast") && sel_body.contains("_cse_hdr_0"),
+            !sel_body.contains("#define inline_truthy") && sel_body.contains("_cse_hdr_0"),
             "selective AOT must NOT force compact_ics/OOL on selected loopless hot fns"
         );
     }

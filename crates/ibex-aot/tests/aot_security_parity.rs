@@ -293,10 +293,7 @@ console.log(counter + ":" + acc + ":" + lastObj.v + ":" + lastStr + ":" + Math.r
     );
     let ibc = compile_source(&src, &CompileOptions::default()).unwrap();
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert!(
-        c_src.contains("_ool_wb(vm, cage, _off, _sv)"),
-        "expected large-module StoreCell to emit inline write-barrier prefilter calling _ool_wb"
-    );
+    assert!(c_src.contains("ibex_aot_store_slot(vm, cage, (uint32_t)r"), "expected StoreCell to use the shared slot store");
     assert!(
         !c_src.contains("_ool_store_cell"),
         "removed _ool_store_cell helper should not appear in emitted AOT C"
