@@ -257,7 +257,7 @@ pub struct InstanceOfEntry {
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 4;
+pub const IBEX_AOT_ABI_VERSION: u32 = 5;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;

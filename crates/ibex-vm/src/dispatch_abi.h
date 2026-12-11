@@ -131,7 +131,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 4u
+#define IBEX_AOT_ABI_VERSION 5u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -439,7 +439,7 @@ extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, u
 extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
 extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
-extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint32_t argc, uint8_t dst, uint64_t *out_ret);
+extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t call_meta, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t ov, uint16_t atom, Pic4 *pic, uint8_t dst, int gk, uint64_t *io_cr);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
@@ -1448,6 +1448,28 @@ IBEX_ALWAYS_INLINE int inline_try_object_is(uint64_t a0, uint64_t a1, uint64_t *
         return 1;
     }
     return 0;
+}
+
+/* Single-source nursery 64B ObjectCell allocation for Construct fast paths (checks all 4 ctor_proto_shapes). */
+IBEX_ALWAYS_INLINE int inline_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint32_t ish, uint32_t cpr, uint64_t *out_inst) {
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr + 64u > vm->nursery_end, 0)) return 0;
+    const uint8_t *pr = cage + cpr; uint64_t phdr; memcpy(&phdr, pr, 8);
+    uint32_t pm = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32), psl = 0xffffffffu;
+    if (psh != 0u) {
+        if (vm->ctor_proto_shapes[0] == psh) psl = vm->ctor_proto_slots[0];
+        else if (vm->ctor_proto_shapes[1] == psh) psl = vm->ctor_proto_slots[1];
+        else if (vm->ctor_proto_shapes[2] == psh) psl = vm->ctor_proto_slots[2];
+        else if (vm->ctor_proto_shapes[3] == psh) psl = vm->ctor_proto_slots[3];
+    }
+    if (__builtin_expect(psl >= (pm >> 16), 0)) return 0;
+    uint32_t psv; memcpy(&psv, pr + 16u + (size_t)psl * 4u, 4); uint64_t pv = unpack_sv(cage, psv);
+    if (__builtin_expect((pv & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)pv] != CELL_OBJECT, 0)) return 0;
+    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 64u; uint8_t *inst = cage + off;
+    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (12u << 16)) | ((uint64_t)ish << 32), iw1 = ((uint64_t)(uint32_t)pv) << 32, emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    memcpy(inst, &iw0, 8); memcpy(inst + 8u, &iw1, 8); memcpy(inst + 16u, &emp2, 8); memcpy(inst + 24u, &emp2, 8);
+    memcpy(inst + 32u, &emp2, 8); memcpy(inst + 40u, &emp2, 8); memcpy(inst + 48u, &emp2, 8); memcpy(inst + 56u, &emp2, 8);
+    *out_inst = PTAG_OBJECT | (uint64_t)off;
+    return 1;
 }
 
 #endif

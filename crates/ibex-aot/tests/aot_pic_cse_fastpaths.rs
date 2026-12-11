@@ -124,6 +124,29 @@ fn run_aot_bin(bin: &Path, gc_stress: bool, step_fuel: Option<u64>) -> (String, 
     (String::from_utf8_lossy(&out.stdout).trim().to_owned(), fuel)
 }
 
+fn find_fn_id(ibc: &[u8], name: &str) -> u32 {
+    let view = ibex_bc::verify_module_header(ibc).expect("valid ibc");
+    (0..view.header.num_functions)
+        .find(|&id| {
+            view.function_meta(id)
+                .and_then(|m| view.string_entry(m.name_str))
+                .is_some_and(|se| !se.is_two_byte && se.raw == name.as_bytes())
+        })
+        .unwrap_or_else(|| panic!("missing named fn {name}"))
+}
+
+fn extract_fn_body(c_src: &str, fid: u32) -> String {
+    let marker = format!("ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+    let start = c_src.find(&marker).expect("missing emitted fn body");
+    let rest = &c_src[start..];
+    let body = &rest[marker.len()..];
+    let end = body
+        .find("\nIBEX_AOT_FN_LINK ")
+        .or_else(|| body.find("\nstatic const IbexAotFn "))
+        .map_or(rest.len(), |i| marker.len() + i);
+    rest[..end].to_owned()
+}
+
 fn verify_aot_parity(tag: &str, src: &str, step_slice: u64) -> String {
     let ibc = compile_js(src);
     let (exp, exp_fuel) = run_interpreted(&ibc, false);
@@ -662,31 +685,10 @@ console.log(acc);
     let view = ibex_bc::verify_module_header(&ibc).expect("valid ibc");
     let nf = view.header.num_functions as usize;
     assert!(nf > 130, "expected > 130 functions, got {nf}");
-    let find_fn = |name: &[u8]| -> u32 {
-        (0..nf as u32)
-            .find(|&id| {
-                view.function_meta(id)
-                    .and_then(|m| view.string_entry(m.name_str))
-                    .is_some_and(|se| se.raw == name)
-            })
-            .expect("missing named fn")
-    };
-    let hot_fid = find_fn(b"hotUpdate");
-    let cold_fid = find_fn(b"coldUpdate");
+    let hot_fid = find_fn_id(&ibc, "hotUpdate");
+    let cold_fid = find_fn_id(&ibc, "coldUpdate");
     assert!(view.function_meta(hot_fid).unwrap().code_len > 128);
     assert!(view.function_meta(cold_fid).unwrap().code_len > 128);
-
-    let extract_fn_body = |c_src: &str, fid: u32| -> String {
-        let marker = format!("ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
-        let start = c_src.find(&marker).expect("missing emitted fn body");
-        let rest = &c_src[start..];
-        let body = &rest[marker.len()..];
-        let end = body
-            .find("\nIBEX_AOT_FN_LINK ")
-            .or_else(|| body.find("\nstatic const IbexAotFn "))
-            .map_or(rest.len(), |i| marker.len() + i);
-        rest[..end].to_owned()
-    };
 
     // 1. Full-module (unselected, no PGO) and all-true mask (`--aot-text-report` shape): compact/OOL.
     for opts in [
@@ -799,4 +801,419 @@ console.log(acc);
         assert_eq!(run_aot_bin(&bin, false, None).0, exp);
         assert_eq!(run_aot_bin(&bin, true, None).0, exp);
     }
+}
+
+#[test]
+fn aot_frame_backed_put_pic_and_cse_invalidation() {
+    // Build a frame_backed (>48 regs) multi-branch switch function covering inline PutById
+    // (PIC_OWN_INLINE, PIC_ADD_INLINE, PIC_OWN_OVERFLOW), aliased shape-transition CSE
+    // invalidation, and setter / Proxy slow-path CSE invalidation.
+    let mut locals = String::new();
+    let mut sum_terms = String::new();
+    for i in 0..52 {
+        locals.push_str(&format!("  let v{i} = (k + {i}) | 0;\n"));
+        if i > 0 {
+            sum_terms.push_str(" + ");
+        }
+        sum_terms.push_str(&format!("v{i}"));
+    }
+    let src = format!(
+        r#"
+let upv = 0;
+function makeOverflow(seed) {{
+  let o = {{}};
+  for (let i = 0; i < 15; i++) o['p' + i] = seed + i;
+  return o;
+}}
+function bigFrameBacked(o, alias, other, k) {{
+{locals}
+  let r = 0;
+  switch (k) {{
+    case 0: {{
+      // Same-object PutById + GetById CSE on inline slots + aliased PIC_ADD_INLINE transition.
+      let before = o.a + alias.a;
+      o.a = before + 1.5;
+      o.extra = k + 7;
+      r = alias.a + alias.extra + o.a;
+      upv = r;
+      break;
+    }}
+    case 1: {{
+      // Overflow (>12 properties) inline PutById + CSE.
+      let x = o.p13 + o.p14;
+      o.p13 = x + 1;
+      o.p14 = o.p13 + 2;
+      r = o.p13 + o.p14;
+      break;
+    }}
+    case 2: {{
+      // Setter / Proxy slow-path on `other` mutates `o`'s shape mid-block; CSE on `o` MUST invalidate.
+      let s0 = o.a;
+      other.trap = k;
+      r = s0 + o.a + (o.injected || 0);
+      break;
+    }}
+    default:
+      r = ({sum_terms}) % 97;
+      break;
+  }}
+  return r;
+}}
+let acc = 0;
+// Warm PICs on case 0 (including PIC_ADD_INLINE on fresh objects) and case 1 (PIC_OWN_OVERFLOW).
+for (let i = 0; i < 6; i++) {{
+  let a = {{ a: i + 1 }};
+  acc += bigFrameBacked(a, a, {{}}, 0);
+  let ov = makeOverflow(i);
+  acc += bigFrameBacked(ov, ov, {{}}, 1);
+}}
+// Case 2 with accessor setter mutating `target` shape (deleting/re-adding properties).
+let target = {{ a: 10, b: 20 }};
+let setterHost = {{
+  set trap(v) {{
+    delete target.a;
+    target.injected = v * 100;
+    target.a = 33;
+  }}
+}};
+acc += bigFrameBacked(target, target, setterHost, 2);
+// Case 2 with Proxy `set` trap mutating `target2` shape.
+let target2 = {{ a: 5, b: 6 }};
+let proxyHost = new Proxy({{}}, {{
+  set(t, p, val) {{
+    delete target2.a;
+    target2.injected = 777;
+    target2.a = 11;
+    t[p] = val;
+    return true;
+  }}
+}});
+acc += bigFrameBacked(target2, target2, proxyHost, 2);
+acc += bigFrameBacked({{ a: 1 }}, {{ a: 1 }}, {{}}, 9);
+print(acc + ":" + upv);
+"#
+    );
+    let c_src = verify_aot_parity("frame_backed_put_cse", &src, 29);
+    let ibc = compile_js(&src);
+    let big_fid = find_fn_id(&ibc, "bigFrameBacked");
+    let big_body = extract_fn_body(&c_src, big_fid);
+    assert!(
+        big_body.contains("_cse_hdr_0")
+            && big_body.contains("_ool_try_pack_sv_fast")
+            && big_body.contains("_ool_wb_fast"),
+        "expected frame_backed CSE and fast OOL helpers in bigFrameBacked"
+    );
+    assert!(
+        big_body.contains("PIC_OWN_INLINE")
+            && big_body.contains("PIC_ADD_INLINE")
+            && big_body.contains("PIC_OWN_OVERFLOW"),
+        "expected inline PutById PIC kinds in bigFrameBacked"
+    );
+    assert!(
+        !big_body.contains("_ool_store_cell("),
+        "expected inline StoreCell in frame_backed bigFrameBacked"
+    );
+}
+
+#[test]
+fn aot_callprop_mono_pic_getters_proxy_and_proto_epoch() {
+    let mut locals = String::new();
+    for i in 0..50 {
+        locals.push_str(&format!("  let v{i} = i + {i};\n"));
+    }
+    let src = format!(
+        r#"
+class BigProto {{
+  constructor(v) {{ this.v = v; }}
+  m0(x) {{ return this.v + x; }}
+  m1(x) {{ return this.v + x + 1; }}
+  m2(x) {{ return this.v + x + 2; }}
+  m3(x) {{ return this.v + x + 3; }}
+  m4(x) {{ return this.v + x + 4; }}
+  m5(x) {{ return this.v + x + 5; }}
+  m6(x) {{ return this.v + x + 6; }}
+  m7(x) {{ return this.v + x + 7; }}
+  m8(x) {{ return this.v + x + 8; }}
+  m9(x) {{ return this.v + x + 9; }}
+  m10(x) {{ return this.v + x + 10; }}
+  m11(x) {{ return this.v + x + 11; }}
+  m12(x) {{ return this.v + x + 12; }}
+  m13(x, y) {{ return this.v + x * 10 + y; }}
+}}
+function invokeFrameBacked(obj, arr, str, i) {{
+{locals}
+  let s = obj.m0(1) + obj.m13(2, 3);
+  s += arr.indexOf(2) + str.charCodeAt(1) + str.indexOf("b");
+  return s + (v0 - v0);
+}}
+function invokeSmall(obj, a, b) {{
+  return obj.m0(a) + obj.m13(a, b);
+}}
+let inst = new BigProto(10);
+let arr = [1, 2, 3];
+let out = [];
+for (let i = 0; i < 4; i++) {{
+  out.push(invokeFrameBacked(inst, arr, "abc", i));
+  out.push(invokeSmall(inst, i, i + 1));
+}}
+// Prototype mutation -> bumps proto_epoch and must invalidate cached CallProp PICs.
+BigProto.prototype.m0 = function(x) {{ return this.v * 100 + x; }};
+BigProto.prototype.m13 = function(x, y) {{ return this.v * 1000 + x + y; }};
+out.push(invokeFrameBacked(inst, arr, "abc", 1));
+out.push(invokeSmall(inst, 2, 3));
+
+// Own shadowing method + getter returning callable + Proxy get trap returning callable.
+let ownShadow = new BigProto(5);
+ownShadow.m0 = function(x) {{ return this.v + x + 500; }};
+out.push(invokeSmall(ownShadow, 1, 2));
+
+let getterCalls = 0;
+let getterObj = {{
+  v: 7,
+  get m0() {{ getterCalls++; return function(x) {{ return this.v + x + 200; }}; }},
+  get m13() {{ getterCalls++; return function(x, y) {{ return this.v + x + y + 300; }}; }},
+}};
+out.push(invokeSmall(getterObj, 3, 4));
+out.push(getterCalls);
+
+let proxyTraps = 0;
+let proxyObj = new Proxy({{ v: 9 }}, {{
+  get(t, p) {{
+    proxyTraps++;
+    if (p === "m0") return function(x) {{ return t.v + x + 400; }};
+    if (p === "m13") return function(x, y) {{ return t.v + x + y + 600; }};
+    return t[p];
+  }}
+}});
+out.push(invokeSmall(proxyObj, 1, 2));
+out.push(proxyTraps);
+
+// Non-callable property must throw TypeError.
+let badErr = "none";
+try {{
+  invokeSmall({{ m0: 42, m13() {{ return 0; }} }}, 1, 2);
+}} catch (e) {{
+  badErr = e.name;
+}}
+out.push(badErr);
+print(out.join(","));
+"#
+    );
+    let c_src = verify_aot_parity("callprop_mono_pic_edges", &src, 31);
+    assert!(
+        c_src.contains("_pic_call_prop_mono("),
+        "expected monomorphic 1-way inline CallProp PIC in frame_backed function"
+    );
+}
+
+#[test]
+fn aot_construct_fast_ctor_edge_cases_gc_and_errors() {
+    let src = r#"
+class Vec3 {
+  constructor(x, y, z) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
+}
+function Pair(a, b, flag) {
+  this.a = a;
+  if (flag) {
+    this.b = b + 0.5;
+  } else {
+    this.b = b;
+  }
+}
+function ExplicitRet(v) {
+  this.v = v;
+  if (v > 10) return { custom: v * 2 };
+  if (v < 0) return 999;
+}
+function GcAllocCtor(tag) {
+  this.tag = tag;
+  // Trigger allocations inside constructor so moving GC forwards `this` and live caller regs.
+  let junk = [];
+  for (let i = 0; i < 64; i++) {
+    junk.push({ n: i, s: "s" + i });
+  }
+  this.len = junk.length;
+}
+
+let out = [];
+// 1. Warm & run fast_ctor (class + function + boxed doubles + branches).
+let sum = 0;
+for (let i = 0; i < 20; i++) {
+  let v = new Vec3(i, i + 0.25, i + 0.5);
+  let p = new Pair(i, i * 2, (i & 1) === 0);
+  sum += v.x + v.y + v.z + p.a + p.b;
+}
+out.push(sum);
+
+// 2. Prototype setter added mid-loop -> bumps proto_epoch -> fast_ctor MUST bail cleanly with zero double effects.
+let setterHits = 0;
+Object.defineProperty(Vec3.prototype, "y", {
+  set(val) { setterHits++; this._y = val * 10; },
+  get() { return this._y; },
+  configurable: true,
+});
+let vs = new Vec3(1, 2, 3);
+out.push(vs.x + ":" + vs.y + ":" + vs.z + ":" + setterHits);
+
+// 3. Explicit object vs primitive return from constructor.
+let e1 = new ExplicitRet(20);
+let e2 = new ExplicitRet(-1);
+let e3 = new ExplicitRet(3);
+out.push(e1.custom + ":" + e2.v + ":" + e3.v);
+
+// 4. Prototype replaced with custom object and with primitive (null -> Object.prototype).
+let customProto = { tag: "custom" };
+Pair.prototype = customProto;
+let pCustom = new Pair(1, 2, false);
+out.push(pCustom.tag + ":" + (Object.getPrototypeOf(pCustom) === customProto));
+Pair.prototype = null;
+let pNull = new Pair(3, 4, true);
+out.push(String(Object.getPrototypeOf(pNull) === Object.prototype) + ":" + pNull.b);
+
+// 5. GC during constructor body preserves live caller values and forwards `this`.
+let liveA = { keep: 42 };
+let liveB = "alive";
+let g = new GcAllocCtor(77);
+out.push(g.tag + ":" + g.len + ":" + liveA.keep + ":" + liveB);
+
+// 6. Class called without `new` + non-constructor TypeErrors (arrow, async, method, primitive).
+for (const fn of [
+  () => Vec3(1, 2, 3),
+  () => { const arrow = () => {}; return new arrow(); },
+  () => { const af = async function() {}; return new af(); },
+  () => { const m = { f() {} }.f; return new m(); },
+  () => { const n = 42; return new n(); },
+]) {
+  let err = "ok";
+  try { fn(); } catch (e) { err = e.name; }
+  out.push(err);
+}
+
+// 7. Construct Proxy with trap.
+let P = new Proxy(Pair, {
+  construct(target, args) {
+    return { proxied: args[0] + args[1] };
+  }
+});
+let px = new P(10, 25);
+out.push(px.proxied);
+
+print(out.join("|"));
+"#;
+    let c_src = verify_aot_parity("construct_fast_ctor_edges", src, 37);
+    assert!(
+        c_src.contains("_fast_ctor_") && c_src.contains("_try_alloc_ctor_inst") && c_src.contains("_compact_construct_fast"),
+        "expected fast_ctor helpers and compact_construct_fast wrapper in emitted C"
+    );
+
+    // Derived class constructor + bad primitive return TypeError (excluded from fast_ctor / inline direct ctor).
+    let derived_src = r#"
+class Base { constructor(x) { this.x = x; } }
+class Derived extends Base {
+  constructor(x, bad) {
+    super(x);
+    this.y = x + 1;
+    if (bad) return 123;
+  }
+}
+let d = new Derived(5, false);
+let err = "ok";
+try { new Derived(5, true); } catch (e) { err = e.name; }
+print(d.x + ":" + d.y + ":" + err);
+"#;
+    let d_ibc = compile_js(derived_src);
+    let (d_exp, _) = run_interpreted(&d_ibc, false);
+    let d_dir = TempDir::new("construct_derived_edges");
+    let d_bin = d_dir.path().join("bin_ub");
+    compile_aot_binary_with_emit(
+        &d_ibc,
+        &d_bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..CompileAotOptions::default()
+        },
+        &EmitOptions::default(),
+    )
+    .expect("derived AOT UBSan compile failed");
+    assert_eq!(run_aot_bin(&d_bin, false, None).0, d_exp);
+    assert_eq!(run_aot_bin(&d_bin, true, None).0, d_exp);
+    assert_eq!(run_aot_bin(&d_bin, false, Some(13)).0, d_exp);
+}
+
+#[test]
+fn aot_inline_direct_ctor_and_sharded_fast_ctor() {
+    // 1. Non-leaf constructor (contains a loop -> excluded from fast_ctor) called from a small
+    //    caller must emit the `inline_direct_ctor` path (`inline_alloc_ctor_inst` + direct `_fn_`)
+    //    and preserve throw, explicit object/primitive return, and prototype swap semantics.
+    let direct_src = r#"
+function LoopCtor(n, mode) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += i;
+  this.sum = s;
+  if (mode === 1) throw new Error("ctor_boom");
+  if (mode === 2) return { custom: s + 1 };
+  if (mode === 3) return 77;
+}
+function makeLoop(n, mode) {
+  return new LoopCtor(n, mode);
+}
+let out = [];
+for (let i = 0; i < 4; i++) out.push(makeLoop(5, 0).sum);
+out.push(makeLoop(5, 2).custom);
+out.push(makeLoop(5, 3).sum);
+let err = "none";
+try { makeLoop(5, 1); } catch (e) { err = e.message; }
+out.push(err);
+let altProto = { tag: "alt" };
+LoopCtor.prototype = altProto;
+let swapped = makeLoop(4, 0);
+out.push(swapped.tag + ":" + swapped.sum);
+print(out.join(","));
+"#;
+    let direct_c = verify_aot_parity("inline_direct_ctor", direct_src, 23);
+    let direct_ibc = compile_js(direct_src);
+    let make_fid = find_fn_id(&direct_ibc, "makeLoop");
+    let ctor_fid = find_fn_id(&direct_ibc, "LoopCtor");
+    let make_body = extract_fn_body(&direct_c, make_fid);
+    assert!(
+        make_body.contains("inline_alloc_ctor_inst(") && make_body.contains(&format!("_fn_{ctor_fid}(")),
+        "expected inline_direct_ctor path in makeLoop"
+    );
+
+    // 2. Sharded AOT build (>64 functions) with cross-TU fast_ctor helpers and dispatcher.
+    let mut sharded_src = String::from("class Pt { constructor(x, y) { this.x = x; this.y = y; } }\n");
+    for i in 0..72 {
+        sharded_src.push_str(&format!(
+            "function mk_{i}(v) {{ let p = new Pt(v, v + {i}); return p.x + p.y; }}\n"
+        ));
+    }
+    sharded_src.push_str("let total = 0;\n");
+    for i in 0..72 {
+        sharded_src.push_str(&format!("total += mk_{i}({i});\n"));
+    }
+    sharded_src.push_str("print(total);\n");
+    let s_ibc = compile_js(&sharded_src);
+    let (s_exp, s_fuel) = run_interpreted(&s_ibc, false);
+    let s_dir = TempDir::new("sharded_fast_ctor");
+    let s_bin = s_dir.path().join("bin_sharded");
+    compile_aot_binary_with_emit(
+        &s_ibc,
+        &s_bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..CompileAotOptions::default()
+        },
+        &EmitOptions::default(),
+    )
+    .expect("sharded fast_ctor UBSan compile failed");
+    let (s_out, s_aot_fuel) = run_aot_bin(&s_bin, false, None);
+    assert_eq!(s_out, s_exp);
+    assert_eq!(s_aot_fuel, s_fuel);
+    assert_eq!(run_aot_bin(&s_bin, true, None).0, s_exp);
 }
