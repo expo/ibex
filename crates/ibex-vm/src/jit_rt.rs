@@ -18,8 +18,8 @@ use ibex_value::Value;
 /// Dedicated GC-traced temporary root stack length for SSA/JIT compiled frames (`8,192` slots = 64 KiB, demand-zeroed).
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
-/// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4).
-pub const JIT_HELPER_COUNT: usize = 54;
+/// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0030.000`–`.002`).
+pub const JIT_HELPER_COUNT: usize = 57;
 
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
 /// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
@@ -80,6 +80,9 @@ pub enum JitHelperId {
     JitIterOpen = 51,
     JitIterNext = 52,
     JitIterClose = 53,
+    SlowDefineOwn = 54,
+    CompactGetIdSlow = 55,
+    EnterInterpPrepared = 56,
 }
 
 /// Optional runtime JIT compiler callback registered by `crates/ibex-ssa` when `--features jit` is enabled.
@@ -110,7 +113,8 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
 ) -> i32 {
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let fn_id = unsafe { (*fp).fn_id };
-    if std::env::var_os("IBEX_JIT_TRACE_DEOPT").is_some() {
+    static TRACE_DEOPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_DEOPT.get_or_init(|| std::env::var_os("IBEX_JIT_TRACE_DEOPT").is_some()) {
         eprintln!("[ibex-jit] DEOPT fn#{fn_id} pc={deopt_pc}");
     }
     let code_ptr = match vm.ensure_verified(fn_id) {
@@ -135,21 +139,24 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
-    // Hot-deopt adaptive recompile / eviction:
-    // If a JIT function keeps deopting at runtime (e.g. a monomorphic shape guard became
-    // polymorphic like RBush `intersects` seeing both leaf bbox & tree node, or React `fn#398`
-    // seeing a second element shape), evict the stale JIT entry after 4 deopts and allow
-    // 1 fast adaptive recompile (after 8 calls to warm polymorphic Pic4s); if it still
-    // deopts 4x after recompile, permanently fall back to `dispatch.c`!
+    // Hot-deopt adaptive recompile / eviction (`LLP 0030.000` §2.3):
+    // Evict stale JIT code after 8 speculation deopts (NEVER on fuel/budget pause or throw!),
+    // recording the deopting `bc_pc` so recompile de-speculates specifically that site!
     #[cfg(feature = "jit")]
-    {
+    if status != DISPATCH_BUDGET && status != DISPATCH_THROW && status != DISPATCH_OOM {
         let mod_id = vm.active_module;
         let ptrs = if let Some(m) = vm.modules.get_mut(mod_id as usize)
             && (fn_id as usize) < m.jit_fns.len()
             && m.jit_fns[fn_id as usize].is_some()
         {
+            if let Some(pcs) = m.jit_despec_pcs.get_mut(fn_id as usize)
+                && pcs.len() < 8
+                && !pcs.contains(&deopt_pc)
+            {
+                pcs.push(deopt_pc);
+            }
             let hc = m.jit_hotness[fn_id as usize];
-            if hc > 0xFFFB {
+            if hc > 0xFFF7 {
                 m.jit_hotness[fn_id as usize] = hc - 1;
                 None
             } else {
@@ -375,6 +382,26 @@ unsafe extern "C" {
     fn ibex_jit_get_length(vm: *mut VmState, ov: u64) -> u64;
     fn ibex_jit_array_push(vm: *mut VmState, arr_v: u64, val_v: u64) -> i32;
     fn ibex_jit_call_builtin(vm: *mut VmState, bid: u32, args: *const u64, argc: u32) -> u64;
+    fn ibex_jit_define_own(vm: *mut VmState, obj: u64, key: u64, val: u64, flags: u32);
+    fn ibex_aot_compact_get_id_slow(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        pc: u32,
+        post_pc: u32,
+        ov: u64,
+        atom: u16,
+        pic: *mut crate::abi::Pic4,
+        dst: u8,
+        gk: i32,
+        io_cr: *mut u64,
+    ) -> i32;
+    fn ibex_aot_enter_interp_prepared(
+        vm: *mut VmState,
+        nxt: *mut CallFrame,
+        cfm: *mut crate::abi::FuncExecMeta,
+        out_ret: *mut u64,
+    ) -> i32;
 }
 
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
@@ -439,6 +466,9 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_jit_iter_open as *const core::ffi::c_void),
         SyncPtr(ibex_jit_iter_next as *const core::ffi::c_void),
         SyncPtr(ibex_jit_iter_close as *const core::ffi::c_void),
+        SyncPtr(ibex_jit_define_own as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_get_id_slow as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_enter_interp_prepared as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

@@ -43,6 +43,7 @@ pub(crate) fn run_post_ssa_cfg_inlining(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
     snap: &FeedbackSnapshot,
+    despec_pcs: &[u32],
 ) -> usize {
     // Only inline when caller has no exception handlers (keeps throw-to-interp PC mapping 1:1!)
     // and isn't already huge.
@@ -55,7 +56,7 @@ pub(crate) fn run_post_ssa_cfg_inlining(
         let mut found_site: Option<(usize, InlineSite)> = None;
         for (pos, &iid) in hir.blocks[bi].insts.iter().enumerate() {
             let inst = &hir.insts[iid.0 as usize];
-            if inst.dead {
+            if inst.dead || despec_pcs.contains(&inst.bc_pc) {
                 continue;
             }
             match &inst.op {

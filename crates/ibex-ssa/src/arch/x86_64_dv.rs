@@ -1265,4 +1265,182 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
     }
+
+    /// Emit non-zero `vm->status` exit after a C/Rust slow helper (`LLP 0030.000` §2.2):
+    /// distinguishes local `STATUS_BUDGET` (`vm->fp == R_FP`) vs callee `STATUS_BUDGET` (`vm->fp != R_FP`).
+    pub(super) fn emit_check_vm_status_after_helper_ex(
+        &mut self,
+        deopt: u32,
+        skip_dst: Option<u8>,
+        bc_pc: Option<u32>,
+        lbl_cont: Option<super::Label>,
+    ) {
+        let lbl_err = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_err);
+            if let Some(c) = lbl_cont {
+                a.jmp(c);
+            }
+        }
+        let lbl_after = if lbl_cont.is_none() {
+            Some(self.buf.new_label())
+        } else {
+            None
+        };
+        if let Some(af) = lbl_after {
+            X64Asm::new(&mut self.buf).jmp(af);
+        }
+        self.buf.bind(lbl_err);
+        if let Some(resume_pc) = bc_pc {
+            let lbl_not_budget = self.buf.new_label();
+            let lbl_callee_paused = self.buf.new_label();
+            let lbl_budget_done = self.buf.new_label();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.cmp32_ri(SCR1, STATUS_BUDGET);
+                a.jcc(Cc::Ne, lbl_not_budget);
+                a.mov_rm64(SCR2, R_VM, VM_OFF_FP as i32);
+                a.cmp_rr(SCR2, R_FP);
+                a.jcc(Cc::Ne, lbl_callee_paused);
+            }
+            let d = self.hir.deopts[deopt as usize].clone();
+            for &(bc_reg, val_id) in &d.reg_map {
+                self.materialize_val_to_scr0(val_id);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
+                a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
+            }
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rm64(SCR0, R_FP, FP_OFF_REGS as i32);
+                a.mov_mr64(R_VM, VM_OFF_PAUSED_REGS as i32, SCR0);
+                a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
+                a.mov_rm64(SCR1, SCR0, FM_OFF_ICS as i32);
+                a.mov_mr64(R_VM, VM_OFF_PAUSED_ICS as i32, SCR1);
+                a.mov_rm64(SCR0, SCR0, FM_OFF_CODE as i32);
+                a.add_ri32(SCR0, resume_pc as i32);
+                a.mov_mr64(R_VM, VM_OFF_CUR_IP as i32, SCR0);
+                a.xor32_rr(SCR0, SCR0);
+                a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
+                a.jmp(lbl_budget_done);
+            }
+            self.buf.bind(lbl_callee_paused);
+            for &(bc_reg, val_id) in &d.reg_map {
+                if Some(bc_reg) == skip_dst {
+                    continue;
+                }
+                self.materialize_val_to_scr0(val_id);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
+                a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
+            }
+            self.buf.bind(lbl_budget_done);
+            X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
+            self.emit_epilogue_return_eax();
+            self.buf.bind(lbl_not_budget);
+        }
+        if self.hir.has_exc_handlers {
+            let tlbl = self.alloc_throw_stub(deopt);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(SCR1, STATUS_THROW);
+            a.jcc(Cc::E, tlbl);
+        }
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(Gpr::Rax, SCR1);
+        }
+        self.emit_epilogue_return_eax();
+        if let Some(af) = lbl_after {
+            self.buf.bind(af);
+        }
+    }
+
+    /// 16-byte nursery bump fast path for `OP_NEW_CELL` (`LLP 0030.000` §2.2.3),
+    /// mirroring `dispatch_call.inc.c:110-132` with `SlowNewCell` fallback on `gc_stress`/full/non-inline SV.
+    pub(super) fn emit_alloc_cell(&mut self, dst: ValId, val: ValId, deopt: u32) {
+        let lbl_slow = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        self.load_gp(SCR0, val);
+        self.emit_pack_sv_scr0();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_slow);
+            a.movzx_rm8(SCR1, R_VM, VM_OFF_GC_STRESS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32(SCR2, R_VM, VM_OFF_NURSERY_PTR as i32);
+            a.lea(SCR3, SCR2, 16);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_NURSERY_END as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::A, lbl_slow);
+            a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR3);
+            a.lea_sib(SCR3, R_CAGE, SCR2, 1, 0);
+            a.mov_ri32(SCR1, CELL_UPVAL_CELL as i32);
+            a.mov_mr32(SCR3, 0, SCR1);
+            a.xor32_rr(SCR1, SCR1);
+            a.mov_mr32(SCR3, 4, SCR1);
+            a.mov_mr32(SCR3, UPVAL_OFF_VALUE as i32, SCR0);
+            a.mov_mr32(SCR3, (UPVAL_OFF_VALUE + 4) as i32, SCR1);
+            a.mov_ri64(SCR0, VAL_PTAG_CELL);
+            a.or_rr(SCR0, SCR2);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow);
+        self.load_gp(SCR0, val);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rr(Gpr::Rsi, SCR0);
+            a.mov_rr(Gpr::Rdi, R_VM);
+        }
+        self.emit_call_helper(JitHelperId::SlowNewCell);
+        self.emit_restore_alloc_caller_gprs();
+        X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
+        self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
+        self.store_gp(dst, SCR0);
+    }
+
+    /// Lower `OP_DEFINE_OWN` via pure-C `ibex_jit_define_own` (`ibex_try_create_data_prop_fast` +
+    /// `ibex_slow_define_own`, `LLP 0030.000` §2.2.2).
+    pub(super) fn emit_define_own(
+        &mut self,
+        obj: ValId,
+        key: ValId,
+        val: ValId,
+        flags: u8,
+        bc_pc: u32,
+        deopt: u32,
+    ) {
+        self.load_gp(SCR0, obj);
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+        self.load_gp(SCR0, key);
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0);
+        self.load_gp(SCR0, val);
+        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 16, SCR0);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(SCR0, SCR0, FM_OFF_CODE as i32);
+            a.add_ri32(SCR0, bc_pc as i32);
+            a.mov_mr64(R_VM, VM_OFF_CUR_IP as i32, SCR0);
+            a.mov_rr(Gpr::Rdi, R_VM);
+            a.mov_rm64(Gpr::Rsi, Gpr::Rbp, OFF_TMP_OUT);
+            a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.mov_ri32(Gpr::R8, flags as i32);
+        }
+        self.emit_call_helper(JitHelperId::SlowDefineOwn);
+        self.emit_restore_alloc_caller_gprs();
+        self.emit_check_vm_status_after_helper_ex(deopt, None, Some(bc_pc), None);
+    }
 }

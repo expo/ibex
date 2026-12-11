@@ -421,8 +421,9 @@ impl RootVisitor for VmRoots {
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
         }
-        // 14. Dedicated SSA/JIT GC-traced temporary root stack & prototype handles (`LLP 0029` §3.1/§3.4).
-        for slot in self.jit_root_stack.iter_mut() {
+        // 14. Dedicated SSA/JIT GC-traced temporary root stack & prototype handles (`LLP 0029` §3.1/§3.4, `LLP 0030.000` §2.4).
+        let jit_limit = self.jit_root_active_len.min(self.jit_root_stack.len());
+        for slot in &mut self.jit_root_stack[..jit_limit] {
             v.visit_value(slot);
         }
         for p in &mut self.jit_handles {

@@ -462,7 +462,7 @@ impl<'a> X64Emitter<'a> {
         post_pc: u32,
         deopt: u32,
     ) {
-        let _dlbl = self.alloc_deopt_stub(deopt);
+        // `emit_call_fast_or_slow`: dead `_dlbl` deleted (`LLP 0030.001` §2.1).
         if args.len() <= 8 {
             for (i, &av) in args.iter().enumerate() {
                 self.load_gp(SCR0, av);
@@ -679,7 +679,6 @@ impl<'a> X64Emitter<'a> {
         post_pc: u32,
         deopt: u32,
     ) {
-        let _dlbl = self.alloc_deopt_stub(deopt);
         let lbl_get_slow = self.buf.new_label();
         let lbl_got_callee = self.buf.new_label();
         let gi_stub = match self.get_by_id_stub {
@@ -723,24 +722,46 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::Ne, lbl_pic_miss);
             a.jmp(lbl_got_callee);
         }
-        // Cold PIC miss (e.g. GC bumped `proto_epoch` or polymorphic `TypedArray.prototype.fill`!):
-        // call `ibex_slow_get_by_id(vm, recv, atom, pic)` to REFILL `pic` and CONTINUE in JIT without deopting!
         self.buf.bind(lbl_pic_miss);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, Gpr::Rax); // save gk (`2` = getter, `0` = miss)
+        }
         self.emit_save_alloc_caller_gprs();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.sub_ri32(Gpr::Rsp, 48); // 16B aligned
+            a.mov_ri32(SCR0, atom as i32);
+            a.mov_mr64(Gpr::Rsp, 0, SCR0);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(SCR0, SCR0, FM_OFF_ICS as i32);
+            a.add_ri32(SCR0, (ic as i32) * (SIZE_PIC4 as i32));
+            a.mov_mr64(Gpr::Rsp, 8, SCR0);
+            a.mov_ri32(SCR0, dst_bc_reg as i32);
+            a.mov_mr64(Gpr::Rsp, 16, SCR0);
+            a.mov_rm32(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.mov_mr64(Gpr::Rsp, 24, SCR0);
+            a.lea(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.mov_mr64(Gpr::Rsp, 32, SCR0);
             a.mov_rr(Gpr::Rdi, R_VM);
-            a.mov_rm64(Gpr::Rsi, Gpr::Rbp, OFF_TMP_OUT - 8); // obj_raw
-            a.mov_ri32(Gpr::Rdx, atom as i32);               // mod_str_id
-            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(Gpr::Rcx, Gpr::Rcx, FM_OFF_ICS as i32);
-            a.add_ri32(Gpr::Rcx, (ic as i32) * (SIZE_PIC4 as i32)); // pic
+            a.mov_rr(Gpr::Rsi, R_FP);
+            a.mov_rm64(Gpr::Rdx, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_ri32(Gpr::Rcx, bc_pc as i32);
+            a.mov_ri32(Gpr::R8, post_pc as i32);
+            a.mov_rm64(Gpr::R9, Gpr::Rbp, OFF_TMP_OUT - 8);
         }
-        self.emit_call_helper(JitHelperId::SlowGetById);
+        self.emit_call_helper(JitHelperId::CompactGetIdSlow);
+        X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 48);
         self.emit_restore_alloc_caller_gprs();
-        X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, Gpr::Rax);
-        self.emit_check_vm_status_after_helper(deopt, Some(lbl_got_callee));
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(Gpr::Rax, Gpr::Rax);
+            let lbl_ok = a.buf.new_label();
+            a.jcc(Cc::E, lbl_ok);
+            a.mov_mr32(R_VM, VM_OFF_STATUS as i32, Gpr::Rax);
+            a.buf.bind(lbl_ok);
+        }
+        self.emit_check_vm_status_after_helper_ex(deopt, Some(dst_bc_reg), Some(bc_pc), Some(lbl_got_callee));
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_got_callee);
         // Now `[rbp + OFF_TMP_OUT]` = callee, `[rbp + OFF_TMP_OUT - 8]` = receiver (`obj`)!
@@ -758,7 +779,6 @@ impl<'a> X64Emitter<'a> {
         post_pc: u32,
         deopt: u32,
     ) {
-        let _dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, callee);
         X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
         let arg_buf_bytes = (((args.len().max(1) * 8) + 15) & !15) as i32;
@@ -1262,7 +1282,6 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_tagged_add(&mut self, dst: ValId, va: ValId, vb: ValId, deopt: u32) {
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        let _dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
         {

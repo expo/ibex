@@ -38,7 +38,7 @@ use ibex_bc::format::ModuleView;
 use lir::LirFunction;
 use snapshot::FeedbackSnapshot;
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct CompileConfig {
     pub target: TargetArch,
     pub build: BuildConfig,
@@ -94,7 +94,7 @@ pub fn compile_function_host_detailed(
     snap: &FeedbackSnapshot,
     cfg: CompileConfig,
 ) -> Result<(HirFunction, LirFunction, CompiledCode), CompileError> {
-    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, cfg)?;
+    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, &cfg)?;
     #[cfg(target_arch = "x86_64")]
     let code = arch::x86_64::emit_x86_64(&hir, &lir).map_err(CompileError::Codegen)?;
     #[cfg(target_arch = "aarch64")]
@@ -107,9 +107,9 @@ fn build_and_opt_lir(
     view: &ModuleView<'_>,
     fn_id: u32,
     snap: &FeedbackSnapshot,
-    cfg: CompileConfig,
+    cfg: &CompileConfig,
 ) -> Result<(HirFunction, LirFunction), CompileError> {
-    let mut hir = build_hir(view, fn_id, snap, cfg.build).map_err(CompileError::Build)?;
+    let mut hir = build_hir(view, fn_id, snap, &cfg.build).map_err(CompileError::Build)?;
     if cfg.verify_always {
         check_hir(&hir).map_err(CompileError::Verify)?;
     }
@@ -117,7 +117,7 @@ fn build_and_opt_lir(
     if opt_on {
         rules::run_rules(&mut hir);
         let inl1 = build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap);
-        let inl2 = build_inline_cfg::run_post_ssa_cfg_inlining(&mut hir, view, snap);
+        let inl2 = build_inline_cfg::run_post_ssa_cfg_inlining(&mut hir, view, snap, &cfg.build.despec_pcs);
         if inl1 + inl2 > 0 {
             rules::run_rules(&mut hir);
         }
@@ -132,24 +132,34 @@ fn build_and_opt_lir(
     {
         return Err(CompileError::Build(BuildError::NotWorthCompiling));
     }
+    // Adaptive pass schedule (`LLP 0030.001` §2.1): loop-free functions skip `prove x2`/LICM/sink!
+    let has_loop = hir.blocks.iter().any(|b| match b.term {
+        hir::Terminator::Jump { is_backedge, .. } => is_backedge,
+        hir::Terminator::Branch { then_backedge, else_backedge, .. } => {
+            then_backedge || else_backedge
+        }
+        _ => false,
+    });
     if opt_on {
         if cfg.verify_always {
             check_hir(&hir).map_err(CompileError::Verify)?;
         }
-        if std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
+        if has_loop && std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
+            let live_insts = hir.insts.iter().filter(|i| !i.dead).count();
             prove::run_prove_and_opt(&mut hir);
             rules::run_rules(&mut hir);
-            // Second prove/LICM pass picks up newly-unboxed values, narrowed i32 loop counters & BCE!
-            prove::run_prove_and_opt(&mut hir);
-            rules::run_rules(&mut hir);
-            // Final dominator-tree GVN/BCE cleanup pass after `promote_gc_free_ta_loops` & `narrow_counted_i32_loops`.
-            prove::run_gvn_and_bce_only(&mut hir);
-            sink::vectorize_u8_sum_loops(&mut hir);
+            // Only run the second prove+LICM pass on compact/numeric loops (skip on huge 800+ inst dispatchers!).
+            if live_insts <= 800 {
+                prove::run_prove_and_opt(&mut hir);
+                rules::run_rules(&mut hir);
+                prove::run_gvn_and_bce_only(&mut hir);
+                sink::vectorize_u8_sum_loops(&mut hir);
+            }
             if cfg.verify_always {
                 check_hir(&hir).map_err(CompileError::Verify)?;
             }
         }
-        if cfg.alloc_sinking && std::env::var("IBEX_SSA_NO_SINK").as_deref() != Ok("1") {
+        if has_loop && cfg.alloc_sinking && std::env::var("IBEX_SSA_NO_SINK").as_deref() != Ok("1") {
             let sunk = sink::run_allocation_sinking(&mut hir);
             if sunk > 0 && cfg.verify_always {
                 check_hir(&hir).map_err(CompileError::Verify)?;
@@ -175,7 +185,7 @@ pub fn compile_function_detailed(
     snap: &FeedbackSnapshot,
     cfg: CompileConfig,
 ) -> Result<(HirFunction, LirFunction, CompiledCode), CompileError> {
-    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, cfg)?;
+    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, &cfg)?;
     let code = match cfg.target {
         TargetArch::X86_64 => arch::x86_64::emit_x86_64(&hir, &lir),
         TargetArch::Aarch64 => arch::aarch64::emit_aarch64(&hir, &lir, cfg.aarch64_jscvt),

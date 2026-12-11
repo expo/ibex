@@ -80,7 +80,13 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             DecodedOp::NewClosure { .. }
             | DecodedOp::NewClosure1 { .. }
             | DecodedOp::SetClosureUpval { .. } => pre_helper_ops += 1,
-            DecodedOp::Call { argc, .. } | DecodedOp::Construct { argc, .. } if argc <= 8 => pre_call_ops += 1,
+            DecodedOp::NewCell { .. } | DecodedOp::DefineOwn { .. } => pre_helper_ops += 1,
+            DecodedOp::CallBuiltin { bid, argc, .. }
+                if argc <= 8 && crate::abi::is_frame_independent_jit_builtin(bid) =>
+            {
+                pre_helper_ops += 1;
+            }
+            DecodedOp::Call { argc, .. } | DecodedOp::Construct { argc, .. } if argc <= 64 => pre_call_ops += 1,
             DecodedOp::Call0 { .. }
             | DecodedOp::Call1 { .. }
             | DecodedOp::Call2 { .. }
@@ -157,8 +163,7 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             }
         }
         let small_leaf = pre_unsupported_ops == 0
-            && (pre_compute_ops >= 2 || pre_ta_or_idx_ops >= 2)
-            && ((pre_call_ops == 0 && (pre_compute_ops + pre_ta_or_idx_ops >= 2))
+            && ((pre_call_ops == 0 && (pre_compute_ops >= 2 || pre_ta_or_idx_ops >= 2 || (insts.len() <= 24 && pre_compute_ops >= 1)))
                 || (insts.len() <= 64
                     && pre_call_ops <= 3
                     && pre_compute_ops + pre_ta_or_idx_ops >= pre_call_ops * 2

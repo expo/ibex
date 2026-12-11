@@ -285,6 +285,8 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::ArrayPush { deopt, .. }
         | HirOp::ArrayPushRet { deopt, .. }
         | HirOp::CallBuiltinOp { deopt, .. }
+        | HirOp::AllocCell { deopt, .. }
+        | HirOp::DefineOwn { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GetById { deopt, .. }
         | HirOp::PutById { deopt, .. }

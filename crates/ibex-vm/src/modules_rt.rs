@@ -198,6 +198,10 @@ pub struct LoadedModule {
     /// Per-function deopt eviction count (caps adaptive recompilation to 1 retry per function).
     #[cfg(feature = "jit")]
     pub jit_evictions: Box<[u8]>,
+    /// Per-function deopting bytecode PCs recorded before eviction so recompile de-speculates
+    /// specifically those sites (`LLP 0030.000` §2.3).
+    #[cfg(feature = "jit")]
+    pub jit_despec_pcs: Box<[Vec<u32>]>,
 }
 
 impl LoadedModule {
@@ -428,6 +432,8 @@ impl Vm {
             jit_hotness: vec![self.jit_hotness_threshold.max(1); nf].into_boxed_slice(),
             #[cfg(feature = "jit")]
             jit_evictions: vec![0u8; nf].into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
         });
         self.activate_module(mod_id);
         Ok(mod_id)

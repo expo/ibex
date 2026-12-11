@@ -1080,7 +1080,7 @@ uint64_t ibex_jit_call_builtin(VmState *vm, uint32_t bid, const uint64_t *args, 
                 uint32_t budget = vm->fuel_budget_left;
                 int ak = ibex_try_array_append_iterable_w24(vm, cage, vm->fp, vm->cur_ip, args[0], args[1], &budget);
                 vm->fuel_budget_left = budget;
-                if (ak == 1) return ETAG_UNDEFINED;
+                if (ak == 1 || ak == 2) return ETAG_UNDEFINED;
             }
         }
     } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST
@@ -1312,6 +1312,16 @@ int ibex_call_dataview_fast_ool(
     uint64_t *out_res
 ) {
     return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+}
+
+/* Pure-C wrapper for `OP_DEFINE_OWN` called from `crates/ibex-ssa` (`LLP 0030.000` §2.2). */
+void ibex_jit_define_own(VmState *vm, uint64_t obj, uint64_t key, uint64_t val, uint32_t flags) {
+    uint8_t *cage = vm->cage_base;
+    if (__builtin_expect(flags == 0x1cu
+        && ibex_try_create_data_prop_fast(vm, cage, obj, key, val), 1)) {
+        return;
+    }
+    ibex_slow_define_own(vm, obj, key, val, flags);
 }
 
 int ibex_call_cap_fast_ool(

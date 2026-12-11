@@ -1189,3 +1189,137 @@ fn jit_x86_64_waves18_19_overflow_dataview_poly2_remat_instanceof_and_spread() {
         assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "waves18-19 case '{name}' stepped fuel mismatch");
     }
 }
+
+/// LLP 0030.000 verification tests:
+/// - `NewCell` nursery bump + `DefineOwn` + generic `CallBuiltin` (`CopyDataProperties`, `RegExpLitTest`, `ObjectRest` 6-arg)
+/// - `Call` with `argc = 9` (`> 8` variable stack arg buffer)
+/// - `CompactGetById` return code `2` (prototype getter invocation) under `--step-fuel 7` & `gc_stress=true`
+/// - Per-PC de-speculation recompile (`despec_pcs`) on polymorphic `GetById` + string indexing `str[pos]` (inline + slice + OOB)
+/// - Active-prefix `jit_root_stack` GC scan (`VmRoots::jit_root_active_len`) under `gc_stress=true`
+#[cfg(feature = "jit")]
+#[test]
+fn jit_x86_64_llp0030_000_no_cliff_lowering_getters_despec_and_step_fuel() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "new_cell_define_own_copy_data_props_regexp_lit_and_argc9",
+            r#"
+            "use strict";
+            function sum9(a, b, c, d, e, f, g, h, i) {
+                return a + b + c + d + e + f + g + h + i;
+            }
+            function work(base, tag, n) {
+                let acc = 0;
+                function bump(k) { acc = (acc + k) | 0; }
+                for (let i = 0; i < n; i++) {
+                    bump(i & 7);
+                    const merged = { ...base, extra: i, tag };
+                    const { a: _a, b: _b, c: _c, d: _d, ...rest } = merged;
+                    const reOk = /^[a-z]+$/.test(tag) ? 1 : 0;
+                    const s9 = sum9(1, 2, 3, 4, 5, 6, 7, 8, i & 3);
+                    for (let j = 0; j < 4; j++) {
+                        acc = (acc + ((i * 3 + j) ^ (s9 & 31))) | 0;
+                    }
+                    acc = (acc + merged.extra + (rest.extra | 0) + reOk) | 0;
+                }
+                return acc;
+            }
+            const base = { a: 1, b: 2, c: 3, d: 4, e: 5 };
+            let out = 0;
+            for (let r = 0; r < 14; r++) {
+                out = (out + work(base, (r & 1) ? "alpha" : "123", 6)) | 0;
+            }
+            out;
+            "#,
+        ),
+        (
+            "getter_rc2_polymorphic_despec_and_string_indexing",
+            r#"
+            "use strict";
+            class Bag {
+                constructor(n) { this._n = n; }
+                get size() {
+                    let s = this._n;
+                    for (let i = 0; i < 3; i++) s += i;
+                    return s;
+                }
+            }
+            function scan(objs, strs, bag) {
+                let acc = 0;
+                for (let i = 0; i < objs.length; i++) {
+                    const o = objs[i];
+                    const s = strs[i];
+                    const c0 = s[0];
+                    const oob = s[99];
+                    acc = (acc + o.val + bag.size + (c0 ? c0.charCodeAt(0) : 0) + (oob === undefined ? 1 : 0)) | 0;
+                }
+                return acc;
+            }
+            const bag = new Bag(5);
+            const objs = [
+                { val: 1, a: 0 },
+                { b: 0, val: 2 },
+                { c: 0, d: 0, val: 3 },
+                { e: 0, f: 0, g: 0, val: 4 },
+                { h: 0, i: 0, j: 0, k: 0, val: 5 },
+            ];
+            const big = "abcdefghijklmnopqrstuvwxyz0123456789";
+            const strs = ["abc", big.slice(4, 18), "z", big.slice(10, 25), "xy"];
+            let tot = 0;
+            for (let k = 0; k < 24; k++) tot = (tot + scan(objs, strs, bag)) | 0;
+            tot;
+            "#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let (interp_out, interp_fuel) = run_interp(src, None, false);
+        let (jit_out, jit_fuel, compiled) = run_jit(src, 3, false, true);
+        assert!(compiled >= 1, "llp0030.000 case '{name}' expected >=1 compiled fn");
+        assert_eq!(jit_out, interp_out, "llp0030.000 case '{name}' output mismatch");
+        assert_eq!(jit_fuel, interp_fuel, "llp0030.000 case '{name}' fuel_spent mismatch");
+
+        let (interp_gc_out, interp_gc_fuel) = run_interp(src, None, true);
+        let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, 3, true, true);
+        assert_eq!(interp_gc_out, interp_out);
+        assert_eq!(jit_gc_out, interp_out, "llp0030.000 case '{name}' GC_STRESS mismatch");
+        assert_eq!(jit_gc_fuel, interp_gc_fuel, "llp0030.000 case '{name}' GC_STRESS fuel mismatch");
+
+        let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut ivm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 7,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut iout = ivm.run_module_stepped(ibc.clone()).unwrap();
+        while matches!(iout, RunOutcome::OutOfFuel) {
+            iout = ivm.resume_with_fuel(7).unwrap();
+        }
+        let RunOutcome::Completed(ires) = iout else { unreachable!() };
+        assert_eq!(ivm.format_value(ires), interp_out);
+        let interp_stepped_fuel = ivm.fuel_spent();
+
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 7,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            3,
+        );
+        let mut out = vm.run_module_stepped(ibc).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(7).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else { unreachable!() };
+        assert_eq!(vm.format_value(res), interp_out, "llp0030.000 case '{name}' stepped output mismatch");
+        assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "llp0030.000 case '{name}' stepped fuel mismatch");
+    }
+}

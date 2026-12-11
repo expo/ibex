@@ -260,6 +260,33 @@ pub const BID_MATH_IMUL: u32 = 103;
 pub const BID_MATH_CLZ32: u32 = 104;
 pub const C_BID_IS_FAST_ARRAY: u16 = 408;
 pub const C_BID_ARRAY_APPEND_ITERABLE: u16 = 411;
+
+/// Frame-independent `OP_CALL_BUILTIN` IDs safe to lower directly via `ibex_jit_call_builtin`
+/// without reading `fp->regs` directly (`LLP 0030.000` §2.2.1; excludes `CallSuper*`, `CallArgc`,
+/// `GetNewTarget`, `SetGeneratorProto`).
+#[inline]
+pub const fn is_frame_independent_jit_builtin(bid: u16) -> bool {
+    matches!(
+        bid,
+        14  // ObjectAssign
+        | 16  // ObjectFreeze
+        | 170 // RegExpCtor
+        | 250 // ReflectGet
+        | 261 // ObjectSetProto
+        | 407 // ObjectRest
+        | 408 // IsFastArray
+        | 410 // RegExpLitTest
+        | 411 // ArrayAppendIterable
+        | 502 // TagArgumentsObj
+        | 549 // ToPropertyKey
+        | 563 // SetFunctionName
+        | 565 // CacheTemplateObject
+        | 568 // ForInKeys
+        | 571 // CreateDataProperty
+        | 574 // CopyDataProperties
+        | 575 // IterRest
+    )
+}
 pub const BID_ARRAY_IS_ARRAY: u32 = 31;
 pub const BID_ARRAY_PUSH: u32 = 33;
 pub const BID_ARRAY_POP: u32 = 34;

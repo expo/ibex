@@ -1348,6 +1348,8 @@ impl<'a> Arm64Emitter<'a> {
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }
+            | HirOp::AllocCell { deopt, .. }
+            | HirOp::DefineOwn { deopt, .. }
             | HirOp::StoreObjOverflowSlot { deopt, .. }
             | HirOp::LoadObjSlotPoly2 { deopt, .. }
             | HirOp::LoadProtoMethodUpval { deopt, .. }

@@ -426,9 +426,26 @@ pub enum HirOp {
     /// guards `proto_mutation_epoch == expected` & `array_push_clean_epoch == proto_epoch`,
     /// pushes inline (`PackedDouble`/`PackedValues` nursery fast-path), and returns new `length`!
     ArrayPushRet { arr: ValId, val: ValId, proto_epoch: u32, deopt: u32 },
-    /// Generic `OP_CALL_BUILTIN` for small VM builtins (`argc <= 4`, e.g. `BID_ARRAY_APPEND_ITERABLE=411`,
-    /// `BID_COPY_DATA_PROPERTIES=574`) via `SlowCallBuiltin` (prevents cold-deopt exit in `utf8DecodeJs`!).
-    CallBuiltinOp { bid: u16, args: Vec<ValId>, deopt: u32 },
+    /// Generic `OP_CALL_BUILTIN` for frame-independent VM builtins (`argc <= 8`) via
+    /// `SlowCallBuiltin` (`ibex_jit_call_builtin`, `LLP 0030.000` §2.2.1).
+    CallBuiltinOp {
+        bid: u16,
+        args: Vec<ValId>,
+        dst_bc_reg: u8,
+        bc_pc: u32,
+        deopt: u32,
+    },
+    /// Allocate a mutable `UpvalCell` initialized with `val` (`NewCell`, `LLP 0030.000` §2.2.3).
+    AllocCell { val: ValId, deopt: u32 },
+    /// Define own property on `obj` (`OP_DEFINE_OWN`, `LLP 0030.000` §2.2.2).
+    DefineOwn {
+        obj: ValId,
+        key: ValId,
+        val: ValId,
+        flags: u8,
+        bc_pc: u32,
+        deopt: u32,
+    },
     /// Allocate a closure `fn_id` with `num_upvals` uninitialized upvalue slots (`NewClosure`).
     AllocClosure { fn_id: u16, num_upvals: u8, deopt: u32 },
     /// Allocate a 1-upvalue closure `fn_id` with initial upvalue `uv0` (`NewClosure1`).
@@ -438,7 +455,15 @@ pub enum HirOp {
 
     // --- Generic PIC / Helper Operations (via `vm->jit_helpers`) ---
     GetLength { obj: ValId, deopt: u32 },
-    GetById { obj: ValId, atom: u16, ic: u8, deopt: u32 },
+    GetById {
+        obj: ValId,
+        atom: u16,
+        ic: u8,
+        dst_bc_reg: u8,
+        bc_pc: u32,
+        post_pc: u32,
+        deopt: u32,
+    },
     PutById { obj: ValId, val: ValId, atom: u16, ic: u8, deopt: u32 },
     GetGlobalById { atom: u16, ic: u8, deopt: u32 },
     GetByVal { obj: ValId, key: ValId, deopt: u32 },
@@ -740,7 +765,8 @@ impl HirOp {
             | Self::AllocArr { .. }
             | Self::AllocArrBuf { .. }
             | Self::AllocClosure { .. }
-            | Self::AllocClosure1 { .. } => {
+            | Self::AllocClosure1 { .. }
+            | Self::AllocCell { .. } => {
                 Effect::MAY_GC.union(Effect::MAY_DEOPT)
             }
             Self::SetClosureUpval { .. } => {
@@ -749,7 +775,7 @@ impl HirOp {
             Self::ArrayPush { .. } | Self::ArrayPushRet { .. } => {
                 Effect::WRITE_ARR.union(Effect::MAY_GC).union(Effect::MAY_THROW).union(Effect::MAY_DEOPT)
             }
-            Self::CallBuiltinOp { .. } => Effect::CALL_ALL,
+            Self::CallBuiltinOp { .. } | Self::DefineOwn { .. } => Effect::CALL_ALL,
             Self::TaggedAdd { .. }
             | Self::TaggedInstanceOf { .. }
             | Self::TaggedIn { .. }
@@ -829,6 +855,7 @@ impl HirOp {
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
             | Self::GetById { obj: val, .. }
+            | Self::AllocCell { val, .. }
             | Self::AllocClosure1 { uv0: val, .. } => f(val),
 
             Self::GuardBounds { idx: a, len: b, .. }
@@ -870,7 +897,8 @@ impl HirOp {
             | Self::DataViewSetU16Be { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
-            | Self::PutByVal { obj: a, key: b, val: c, .. } => {
+            | Self::PutByVal { obj: a, key: b, val: c, .. }
+            | Self::DefineOwn { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);
                 f(c);
@@ -966,6 +994,7 @@ impl HirOp {
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
             | Self::GetById { obj: val, .. }
+            | Self::AllocCell { val, .. }
             | Self::AllocClosure1 { uv0: val, .. } => f(val),
 
             Self::GuardBounds { idx: a, len: b, .. }
@@ -1007,7 +1036,8 @@ impl HirOp {
             | Self::DataViewSetU16Be { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
-            | Self::PutByVal { obj: a, key: b, val: c, .. } => {
+            | Self::PutByVal { obj: a, key: b, val: c, .. }
+            | Self::DefineOwn { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);
                 f(c);

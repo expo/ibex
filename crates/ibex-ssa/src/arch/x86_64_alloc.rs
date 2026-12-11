@@ -4,8 +4,8 @@
 
 use super::Section;
 use super::x86_64::{
-    F_SCR0, F_SCR1, OFF_TA_CACHE_0, OFF_TMP_OUT, R_CAGE, R_FP, R_VM, SCR0, SCR1, SCR2, SCR3,
-    X64Emitter,
+    F_SCR0, F_SCR1, OFF_FM_PTR, OFF_TA_CACHE_0, OFF_TMP_OUT, R_CAGE, R_FP, R_VM, SCR0, SCR1, SCR2,
+    SCR3, X64Emitter,
 };
 use crate::abi::*;
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
@@ -1195,9 +1195,11 @@ impl<'a> X64Emitter<'a> {
         dst: ValId,
         bid: u16,
         args: &[ValId],
+        dst_bc_reg: u8,
+        bc_pc: u32,
         deopt: u32,
     ) {
-        let _dlbl = self.alloc_deopt_stub(deopt);
+        let arg_buf_bytes = (((args.len().max(1) * 8) + 15) & !15) as i32;
         if bid == C_BID_ARRAY_APPEND_ITERABLE && args.len() == 2 {
             let lbl_slow = self.buf.new_label();
             let lbl_done = self.buf.new_label();
@@ -1332,22 +1334,26 @@ impl<'a> X64Emitter<'a> {
             self.emit_save_alloc_caller_gprs();
             {
                 let mut a = X64Asm::new(&mut self.buf);
-                a.sub_ri32(Gpr::Rsp, 32);
+                a.sub_ri32(Gpr::Rsp, arg_buf_bytes);
                 for i in 0..args.len() {
                     a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8);
                     a.mov_mr64(Gpr::Rsp, (i as i32) * 8, SCR0);
                 }
                 a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+                a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
+                a.mov_rm64(SCR0, SCR0, FM_OFF_CODE as i32);
+                a.add_ri32(SCR0, bc_pc as i32);
+                a.mov_mr64(R_VM, VM_OFF_CUR_IP as i32, SCR0);
                 a.mov_rr(Gpr::Rdi, R_VM);
                 a.mov_ri32(Gpr::Rsi, bid as i32);
                 a.mov_rr(Gpr::Rdx, Gpr::Rsp);
                 a.mov_ri32(Gpr::Rcx, args.len() as i32);
             }
             self.emit_call_helper(JitHelperId::SlowCallBuiltin);
-            X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 32);
+            X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, arg_buf_bytes);
             self.emit_restore_alloc_caller_gprs();
             X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
-            self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
+            self.emit_check_vm_status_after_helper_ex(deopt, Some(dst_bc_reg), Some(bc_pc), Some(lbl_done));
             self.buf.set_section(Section::Hot);
             self.buf.bind(lbl_done);
             self.store_gp(dst, SCR0);
@@ -1359,24 +1365,28 @@ impl<'a> X64Emitter<'a> {
         }
         self.emit_save_alloc_caller_gprs();
         {
-            // Assemble ascending `args_buf[0..argc]` on 16B-aligned stack (`sub rsp, 32`).
+            // Assemble ascending `args_buf[0..argc]` on 16B-aligned stack (`arg_buf_bytes`, supports `argc <= 8`!).
             let mut a = X64Asm::new(&mut self.buf);
-            a.sub_ri32(Gpr::Rsp, 32);
+            a.sub_ri32(Gpr::Rsp, arg_buf_bytes);
             for i in 0..args.len() {
                 a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8);
                 a.mov_mr64(Gpr::Rsp, (i as i32) * 8, SCR0);
             }
             a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(SCR0, SCR0, FM_OFF_CODE as i32);
+            a.add_ri32(SCR0, bc_pc as i32);
+            a.mov_mr64(R_VM, VM_OFF_CUR_IP as i32, SCR0);
             a.mov_rr(Gpr::Rdi, R_VM);
             a.mov_ri32(Gpr::Rsi, bid as i32);
             a.mov_rr(Gpr::Rdx, Gpr::Rsp);
             a.mov_ri32(Gpr::Rcx, args.len() as i32);
         }
         self.emit_call_helper(JitHelperId::SlowCallBuiltin);
-        X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 32);
+        X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, arg_buf_bytes);
         self.emit_restore_alloc_caller_gprs();
         X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
-        self.emit_check_vm_status_after_helper(deopt, None);
+        self.emit_check_vm_status_after_helper_ex(deopt, Some(dst_bc_reg), Some(bc_pc), None);
         self.store_gp(dst, SCR0);
     }
 }

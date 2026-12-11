@@ -151,6 +151,9 @@ pub struct VmRoots {
     pub(crate) live_object_shapes_committed: bool,
     /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
     pub jit_root_stack: Box<[Value]>,
+    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
+    /// (`LLP 0030.000` §2.4).
+    pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
 }
@@ -475,6 +478,7 @@ impl Vm {
                 live_object_shapes: Vec::new(),
                 live_object_shapes_committed: false,
                 jit_root_stack: Box::default(),
+                jit_root_active_len: 0,
                 jit_handles: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
@@ -783,6 +787,17 @@ impl Vm {
                 self.roots.active_frames = (depth + 1).min(self.roots.frames.len());
             }
         }
+        // @ref LLP 0030.000#24-active-prefix-jit_root_stack-gc-scan-cratesibex-vmsrcvm_configrs425-vmrs776 — sync live jit_root_stack watermark
+        self.roots.jit_root_active_len = if !self.state.jit_root_sp.is_null()
+            && !self.roots.jit_root_stack.is_empty()
+        {
+            let base = self.roots.jit_root_stack.as_ptr() as usize;
+            let sp = self.state.jit_root_sp as usize;
+            sp.saturating_sub(base) / core::mem::size_of::<Value>()
+        } else {
+            0
+        }
+        .min(self.roots.jit_root_stack.len());
     }
 
     /// Update only `proto_epoch` and invalidate `ByVal` caches without touching `nursery_ptr`

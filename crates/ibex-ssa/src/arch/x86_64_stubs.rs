@@ -1023,89 +1023,29 @@ impl<'a> X64Emitter<'a> {
     }
 
     pub(super) fn is_val_only_used_in_term_else(&self, val: ValId, bi: usize) -> bool {
-        for inst in &self.hir.insts {
-            if inst.dead {
-                continue;
-            }
-            let mut found = false;
-            inst.op.for_each_use(|u| {
-                if u == val {
-                    found = true;
-                }
-            });
-            if found {
-                return false;
-            }
+        let vi = val.0 as usize;
+        if self.val_inst_deopt_uses[vi] != 0 || self.val_term_uses[vi] == 0 {
+            return false;
         }
-        for d in &self.hir.deopts {
-            if d.reg_map.iter().any(|&(_, v)| v == val) {
-                return false;
-            }
+        if let Terminator::Branch { cond, then_args, else_args, .. } = &self.hir.blocks[bi].term {
+            let local_else = else_args.iter().filter(|&&v| v == val).count() as u32;
+            let local_other = u32::from(*cond == val)
+                + then_args.iter().filter(|&&v| v == val).count() as u32;
+            return local_other == 0 && local_else == self.val_term_uses[vi];
         }
-        for (i, b) in self.hir.blocks.iter().enumerate() {
-            match &b.term {
-                Terminator::Return(v) if *v == val => return false,
-                Terminator::Jump { args, .. } if args.contains(&val) => return false,
-                Terminator::Branch {
-                    cond,
-                    then_args,
-                    else_args,
-                    ..
-                } => {
-                    if *cond == val || then_args.contains(&val) {
-                        return false;
-                    }
-                    if i != bi && else_args.contains(&val) {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
+        false
     }
 
     pub(super) fn is_val_only_used_in_term(&self, val: ValId, bi: usize) -> bool {
-        for inst in &self.hir.insts {
-            if inst.dead {
-                continue;
-            }
-            let mut found = false;
-            inst.op.for_each_use(|u| {
-                if u == val {
-                    found = true;
-                }
-            });
-            if found {
-                return false;
-            }
+        let vi = val.0 as usize;
+        if self.val_inst_deopt_uses[vi] != 0 || self.val_term_uses[vi] != 1 {
+            return false;
         }
-        for d in &self.hir.deopts {
-            if d.reg_map.iter().any(|&(_, v)| v == val) {
-                return false;
-            }
-        }
-        for (i, b) in self.hir.blocks.iter().enumerate() {
-            match &b.term {
-                Terminator::Return(v) if *v == val => return false,
-                Terminator::Jump { args, .. } if args.contains(&val) => return false,
-                Terminator::Branch {
-                    cond,
-                    then_args,
-                    else_args,
-                    ..
-                } => {
-                    if then_args.contains(&val) || else_args.contains(&val) {
-                        return false;
-                    }
-                    if i != bi && *cond == val {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
+        matches!(
+            &self.hir.blocks[bi].term,
+            Terminator::Branch { cond, then_args, else_args, .. }
+                if *cond == val && !then_args.contains(&val) && !else_args.contains(&val)
+        )
     }
 
     pub(super) fn emit_fused_branch_to_else(&mut self, cmp_val: ValId, lbl_else: Label) {

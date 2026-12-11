@@ -85,7 +85,11 @@ pub(super) struct X64Emitter<'a> {
     pub(super) buf: CodeBuf,
     bb_labels: Vec<Label>,
     pub(super) deopt_stubs: Vec<(Label, u32)>,
+    pub(super) deopt_label_map: Vec<Option<Label>>,
     pub(super) throw_stubs: Vec<(Label, u32)>,
+    pub(super) throw_label_map: Vec<Option<Label>>,
+    pub(super) val_inst_deopt_uses: Vec<u32>,
+    pub(super) val_term_uses: Vec<u32>,
     pub(super) unpack_sv_stub: Option<Label>,
     pub(super) pack_sv_stub: Option<Label>,
     pub(super) get_by_val_stub: Option<Label>,
@@ -128,13 +132,47 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
                     | HirOp::PutByVal { .. }
             )
     });
+    let nvals = hir.val_to_inst.len();
+    let mut val_inst_deopt_uses = vec![0u32; nvals];
+    let mut val_term_uses = vec![0u32; nvals];
+    for inst in &hir.insts {
+        if !inst.dead {
+            inst.op.for_each_use(|u| val_inst_deopt_uses[u.0 as usize] += 1);
+        }
+    }
+    for d in &hir.deopts {
+        for &(_, v) in &d.reg_map {
+            val_inst_deopt_uses[v.0 as usize] += 1;
+        }
+    }
+    for b in &hir.blocks {
+        match &b.term {
+            Terminator::Return(v) => val_term_uses[v.0 as usize] += 1,
+            Terminator::Jump { args, .. } => {
+                for &a in args {
+                    val_term_uses[a.0 as usize] += 1;
+                }
+            }
+            Terminator::Branch { cond, then_args, else_args, .. } => {
+                val_term_uses[cond.0 as usize] += 1;
+                for &a in then_args.iter().chain(else_args.iter()) {
+                    val_term_uses[a.0 as usize] += 1;
+                }
+            }
+            Terminator::Deopt { .. } => {}
+        }
+    }
     let mut em = X64Emitter {
         hir,
         lir,
         buf,
         bb_labels,
         deopt_stubs: Vec::new(),
+        deopt_label_map: vec![None; hir.deopts.len()],
         throw_stubs: Vec::new(),
+        throw_label_map: vec![None; hir.deopts.len()],
+        val_inst_deopt_uses,
+        val_term_uses,
         unpack_sv_stub: None,
         pack_sv_stub: None,
         get_by_val_stub: None,
@@ -168,61 +206,29 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
 
 impl<'a> X64Emitter<'a> {
     pub(super) fn alloc_deopt_stub(&mut self, deopt_id: u32) -> Label {
-        if let Some(&(lbl, _)) = self.deopt_stubs.iter().find(|&&(_, id)| id == deopt_id) {
+        let idx = deopt_id as usize;
+        if let Some(lbl) = self.deopt_label_map[idx] {
             return lbl;
         }
         let lbl = self.buf.new_label();
+        self.deopt_label_map[idx] = Some(lbl);
         self.deopt_stubs.push((lbl, deopt_id));
         lbl
     }
 
     pub(super) fn alloc_throw_stub(&mut self, deopt_id: u32) -> Label {
-        if let Some(&(lbl, _)) = self.throw_stubs.iter().find(|&&(_, id)| id == deopt_id) {
+        let idx = deopt_id as usize;
+        if let Some(lbl) = self.throw_label_map[idx] {
             return lbl;
         }
         let lbl = self.buf.new_label();
+        self.throw_label_map[idx] = Some(lbl);
         self.throw_stubs.push((lbl, deopt_id));
         lbl
     }
 
-    /// Emit non-zero `vm->status` exit after a C/Rust slow helper:
-    /// if `has_exc_handlers` and `status == STATUS_THROW`, jump to the throw-handoff stub
-    /// (which materializes live bytecode regs and runs `ibex_jit_throw_to_interp`); otherwise
-    /// return `status` directly to caller (or jump to `dlbl` on budget/other status).
     pub(super) fn emit_check_vm_status_after_helper(&mut self, deopt: u32, lbl_cont: Option<Label>) {
-        let lbl_err = self.buf.new_label();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, lbl_err);
-            if let Some(c) = lbl_cont {
-                a.jmp(c);
-            }
-        }
-        let lbl_after = if lbl_cont.is_none() {
-            Some(self.buf.new_label())
-        } else {
-            None
-        };
-        if let Some(af) = lbl_after {
-            X64Asm::new(&mut self.buf).jmp(af);
-        }
-        self.buf.bind(lbl_err);
-        if self.hir.has_exc_handlers {
-            let tlbl = self.alloc_throw_stub(deopt);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.cmp32_ri(SCR1, STATUS_THROW);
-            a.jcc(Cc::E, tlbl);
-        }
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov32_rr(Gpr::Rax, SCR1);
-        }
-        self.emit_epilogue_return_eax();
-        if let Some(af) = lbl_after {
-            self.buf.bind(af);
-        }
+        self.emit_check_vm_status_after_helper_ex(deopt, None, None, lbl_cont);
     }
 
     fn emit_prologue(&mut self) {
@@ -1093,7 +1099,7 @@ impl<'a> X64Emitter<'a> {
                 bc_pc,
                 post_pc,
                 deopt,
-            } if args.len() <= 8 => {
+            } if args.len() <= 64 => {
                 self.emit_call(dst, *callee, *this_val, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt);
             }
             HirOp::InlineStrLen(s) => {
@@ -1188,8 +1194,14 @@ impl<'a> X64Emitter<'a> {
             HirOp::ArrayPushRet { arr, val, proto_epoch, deopt } => {
                 self.emit_array_push_ret(dst, *arr, *val, *proto_epoch, *deopt);
             }
-            HirOp::CallBuiltinOp { bid, args, deopt } => {
-                self.emit_call_builtin_op(dst, *bid, args, *deopt);
+            HirOp::CallBuiltinOp { bid, args, dst_bc_reg, bc_pc, deopt } => {
+                self.emit_call_builtin_op(dst, *bid, args, *dst_bc_reg, *bc_pc, *deopt);
+            }
+            HirOp::AllocCell { val, deopt } => {
+                self.emit_alloc_cell(dst, *val, *deopt);
+            }
+            HirOp::DefineOwn { obj, key, val, flags, bc_pc, deopt } => {
+                self.emit_define_own(*obj, *key, *val, *flags, *bc_pc, *deopt);
             }
             HirOp::StoreObjSlot { obj, slot, val, deopt } => {
                 self.emit_store_obj_slot(*obj, *slot, *val, *deopt);
@@ -1375,14 +1387,14 @@ impl<'a> X64Emitter<'a> {
             HirOp::GetLength { obj, deopt } => {
                 self.emit_get_length(dst, *obj, *deopt);
             }
-            HirOp::GetById { obj, atom, ic, deopt } => {
-                self.emit_get_by_id(dst, Some(*obj), *atom, *ic, *deopt);
+            HirOp::GetById { obj, atom, ic, dst_bc_reg, bc_pc, post_pc, deopt } => {
+                self.emit_get_by_id(dst, Some(*obj), *atom, *ic, Some((*dst_bc_reg, *bc_pc, *post_pc)), *deopt);
             }
             HirOp::PutById { obj, val, atom, ic, deopt } => {
                 self.emit_put_by_id(*obj, *val, *atom, *ic, *deopt);
             }
             HirOp::GetGlobalById { atom, ic, deopt } => {
-                self.emit_get_by_id(dst, None, *atom, *ic, *deopt);
+                self.emit_get_by_id(dst, None, *atom, *ic, None, *deopt);
             }
             HirOp::GetByVal { obj, key, deopt } => {
                 self.emit_get_by_val(dst, *obj, *key, *deopt);
@@ -1409,7 +1421,7 @@ impl<'a> X64Emitter<'a> {
                 bc_pc,
                 post_pc,
                 deopt,
-            } if args.len() <= 8 => {
+            } if args.len() <= 64 => {
                 self.emit_construct(dst, *callee, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt);
             }
             HirOp::FuelCheck { target_pc, deopt } => {

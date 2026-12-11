@@ -230,6 +230,7 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
     let env_trace = std::env::var_os("IBEX_JIT_TRACE").is_some();
+    let env_stats = std::env::var_os("IBEX_JIT_STATS").is_some();
     let env_dump_hir = std::env::var_os("IBEX_JIT_DUMP_HIR").is_some();
     let env_dump_bin: Option<String> = std::env::var("IBEX_JIT_DUMP_BIN").ok();
 
@@ -266,16 +267,33 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
             .jit_engine_state
             .as_ref()
             .and_then(|s| s.downcast_ref::<JitEngine>())
-            .map(|e| e.config)
+            .map(|e| e.config.clone())
             .unwrap_or_default();
+        if let Some(m) = vm.modules.get(mod_id as usize)
+            && let Some(pcs) = m.jit_despec_pcs.get(fn_id as usize)
+            && !pcs.is_empty()
+        {
+            compile_cfg.build.despec_pcs = pcs.clone();
+        }
         if env_only_fn.is_some() {
             compile_cfg.build.skip_profitability = true;
         }
+        let t_comp0 = if env_stats { Some(std::time::Instant::now()) } else { None };
         let compiled = {
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();
             match crate::compile_function_host_detailed(&view, fn_id, &snap, compile_cfg) {
                 Ok((hir, lir, c)) => {
+                    if let Some(t0) = t_comp0 {
+                        eprintln!(
+                            "[ibex-jit-stats] compiled mod={mod_id} fn#{fn_id} us={} hot={}B far={}B roots={} despec={:?}",
+                            t0.elapsed().as_micros(),
+                            c.hot_len,
+                            c.farcode_len(),
+                            lir.num_root_slots,
+                            m.jit_despec_pcs.get(fn_id as usize).map(|v| v.as_slice()).unwrap_or(&[])
+                        );
+                    }
                     if env_trace {
                         eprintln!("[ibex-jit] compiled mod={mod_id} fn#{fn_id} ({}B hot, {}B far)", c.hot_len, c.farcode_len());
                     }

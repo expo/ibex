@@ -379,6 +379,8 @@ impl Vm {
                     jit_hotness: vec![16u16; nf].into_boxed_slice(),
                     #[cfg(feature = "jit")]
                     jit_evictions: vec![0u8; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_despec_pcs: vec![Vec::new(); nf].into_boxed_slice(),
                 });
             }
         }
@@ -567,10 +569,12 @@ impl Vm {
                 live_object_shapes,
                 live_object_shapes_committed,
                 jit_root_stack,
+                jit_root_active_len,
                 jit_handles,
             } = roots;
 
             *active_frames = 0;
+            *jit_root_active_len = 0;
             jit_root_stack.fill(Value::UNDEFINED);
             jit_handles.clear();
             handles.clear();

@@ -93,13 +93,20 @@ pub fn run_allocation_sinking(hir: &mut HirFunction) -> usize {
         }
     }
 
-    // Also forbid sinking across any non-inlined call (cannot materialize during callee execution).
-    // If a candidate appears in a `DeoptState` attached to a `Call`/`CallProp`, treat as escaped.
+    // Also forbid sinking across any non-inlined call or pausable helper (`LLP 0030.000` §2.2).
+    // If a candidate appears in a `DeoptState` attached to a `Call`/`CallProp`/`Construct`/`CallBuiltinOp`/`GetById`/`PutById`/`DefineOwn`, treat as escaped.
     for inst in &hir.insts {
         if inst.dead {
             continue;
         }
-        if let HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } = inst.op {
+        if let HirOp::Call { deopt, .. }
+            | HirOp::CallProp { deopt, .. }
+            | HirOp::Construct { deopt, .. }
+            | HirOp::CallBuiltinOp { deopt, .. }
+            | HirOp::GetById { deopt, .. }
+            | HirOp::PutById { deopt, .. }
+            | HirOp::DefineOwn { deopt, .. } = inst.op
+        {
             for &(_, v) in &hir.deopts[deopt as usize].reg_map {
                 if candidates.contains_key(&v) {
                     escaped.insert(v);
