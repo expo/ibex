@@ -1196,7 +1196,7 @@ static int ibex_try_promise_resolve_fast(
             memcpy(&xsh, cage + xoff + 4, 4);
             memcpy(&xpr2, cage + xoff + 12, 4);
             if (xpr2 == vm->object_proto || xpr2 == 0u) {
-                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, xsh, 0xfffffffdu);
+                const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, xsh, 0xfffffffdu);
                 if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) ok_nt = 1u;
             }
         }
@@ -1337,7 +1337,7 @@ int ibex_try_get_by_val_int_fast(
         const uint8_t *po = cage + props;
         uint64_t phdr; memcpy(&phdr, po, 8);
         uint32_t pmeta = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32);
-        const ByValEntry *be = by_val_lookup_raw_2way(vm->by_val_get, psh, raw_key);
+        const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, psh, raw_key);
         if (be != NULL && (be->slot_kind >> 24) == PIC_OWN_INLINE) {
             return inline_read_own_slot(cage, po, pmeta >> 16, be->slot_kind & 0x00ffffffu, out_val);
         }
@@ -1345,7 +1345,7 @@ int ibex_try_get_by_val_int_fast(
     }
     if (kind == CELL_OBJECT) {
         uint32_t sh = (uint32_t)(hdr >> 32);
-        const ByValEntry *be = by_val_lookup_raw_2way(vm->by_val_get, sh, raw_key);
+        const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, sh, raw_key);
         if (be != NULL) {
             return inline_by_val_get_read(cage, obj, meta >> 16, be, out_val);
         }

@@ -633,3 +633,70 @@ fn bottom_up_leaf_inlining_and_dead_literal_scalar_replacement() {
     );
     assert_eq!(count(&code(&esc, "benchMain"), Opcode::NewObjectWithBuffer), 1);
 }
+
+#[test]
+fn wave25_raw_arguments_and_lean_generator_outer_factory() {
+    let has_tag_args = |fn_code: &[u8]| -> bool {
+        let mut pc = 0;
+        while pc < fn_code.len() {
+            let op = Opcode::from_u8(fn_code[pc]).unwrap();
+            if op == Opcode::CallBuiltin
+                && u16::from_le_bytes([fn_code[pc + 2], fn_code[pc + 3]]) == 502
+            {
+                return true;
+            }
+            pc += op.byte_len();
+        }
+        false
+    };
+
+    // 1. Read-only numeric arguments[i] / arguments[i + 2] / arguments.length omits TagArgumentsObj(502).
+    let raw_src = "\
+function sumRest(a, b) {
+  let n = arguments.length - 2;
+  let s = 0;
+  for (let i = 0; i < n; i++) s += arguments[i + 2];
+  for (let j = 0; j < arguments.length; j++) s += arguments[j];
+  return s + arguments[0];
+}
+function escapedArgs() { return arguments; }
+function mutatedArgs() { arguments[0] = 9; return arguments[0]; }
+function dynamicKeyArgs(k) { return arguments[k]; }
+function stringConcatKey(k) { return arguments[k + 1]; }
+function methodCallArgs() { return arguments[0](); }
+";
+    let raw_bytes = compile(raw_src);
+    assert!(!has_tag_args(&code(&raw_bytes, "sumRest")), "read-only numeric arguments must skip TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "escapedArgs")), "escaped arguments must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "mutatedArgs")), "mutated arguments must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "dynamicKeyArgs")), "non-numeric key must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "stringConcatKey")), "unproven-numeric `+ 1` key must keep TagArgumentsObj(502)");
+    assert!(has_tag_args(&code(&raw_bytes, "methodCallArgs")), "arguments[0]() receiver call must keep TagArgumentsObj(502)");
+    assert_number(
+        "function f(a, b) { let n = arguments.length - 2, s = 0; for (let i = 0; i < n; i++) s += arguments[i + 2]; return s + arguments[0]; } return f(10, 20, 3, 4, 5);",
+        22.0,
+    );
+    // Soundness check: `k + 1` where `k` is a string (`"0"` -> `"01"`) must not hit Array.prototype methods via raw array.
+    assert_number(
+        "function g(k) { return typeof arguments[k]; } return g('map') === 'undefined' ? 1 : 0;",
+        1.0,
+    );
+
+    // 2. Generator outer factory: `cond || (yield x)` / conditional / sequence wrappers need no spill array,
+    //    and `%GeneratorPrototype%` inherits `[Symbol.iterator]` so outer emits no PutByVal.
+    let gen_src = "\
+function* leanGen(cond, a, b) {
+  cond || (yield a);
+  cond ? (yield b) : (yield a + b);
+  return 7;
+}
+";
+    let gen_bytes = compile(gen_src);
+    let gen_outer = code(&gen_bytes, "leanGen");
+    assert_eq!(count(&gen_outer, Opcode::NewArray), 0, "lean generator outer must not allocate dead spill array");
+    assert_eq!(count(&gen_outer, Opcode::PutByVal), 0, "lean generator outer inherits Symbol.iterator from %GeneratorPrototype%");
+    assert_number(
+        "function* g(c, a, b) { c || (yield a); c ? (yield b) : (yield a + b); } let s = 0; for (const v of g(false, 3, 4)) s += v; return s;",
+        10.0,
+    );
+}

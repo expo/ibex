@@ -986,7 +986,7 @@ int ibex_try_object_create_proto_fast(
         || vm->nursery_end < vm->nursery_ptr
         || vm->nursery_end - vm->nursery_ptr < 32u, 0)) return 0;
     uint32_t proto_off = (uint32_t)proto_v;
-    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, 0xfffffffau, proto_off);
+    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, 0xfffffffau, proto_off);
     if (__builtin_expect(be == NULL || be->slot_kind == 0u || be->new_shape_id != vm->proto_epoch, 0)) return 0;
     if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 32u) return 0;
     uint32_t off = vm->nursery_ptr;
@@ -1178,7 +1178,7 @@ int ibex_try_push_proxy_apply_frame(
     uint64_t hhdr; memcpy(&hhdr, ho, 8);
     if (__builtin_expect(((uint32_t)hhdr & 0xffu) != CELL_OBJECT, 0)) return 0;
     uint32_t hsh = (uint32_t)(hhdr >> 32);
-    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, hsh, 0xfffffffbu);
+    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, hsh, 0xfffffffbu);
     if (__builtin_expect(be == NULL, 0)) return 0;
     uint32_t sl = be->slot_kind;
     uint32_t icap = (uint32_t)hhdr >> 16;

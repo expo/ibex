@@ -216,11 +216,10 @@ pub(crate) fn invalidate_dict_by_val_absent(vm: &mut Vm, shape_id: u32, atom: u3
     if bytes.len() <= 64 && bytes.is_ascii() {
         let kh = crate::string::fnv1a_bytes(bytes);
         let base = (((shape_id.wrapping_mul(2654435761)) ^ (kh.wrapping_mul(40503))) & 4094) as usize;
-        if vm.caches.by_val_get[base].shape_id == shape_id {
-            vm.caches.by_val_get[base] = crate::abi::ByValEntry::default();
-        }
-        if vm.caches.by_val_get[base + 1].shape_id == shape_id {
-            vm.caches.by_val_get[base + 1] = crate::abi::ByValEntry::default();
+        for i in [base, base + 1, 4096 + base, 4096 + base + 1] {
+            if vm.caches.by_val_get[i].shape_id == shape_id {
+                vm.caches.by_val_get[i] = crate::abi::ByValEntry::default();
+            }
         }
     }
 }

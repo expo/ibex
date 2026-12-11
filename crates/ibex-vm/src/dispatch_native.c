@@ -1276,11 +1276,8 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 } else if (k == CELL_OBJECT && vm->obj_to_str[7] != 0u) {
                     uint32_t osh, opr; memcpy(&osh, o + 4, 4); memcpy(&opr, o + 12, 4);
                     if (opr == vm->object_proto || opr == 0u) {
-                        uint32_t kt = 0xfffffffeu;
-                        uint32_t b2 = ((osh * 2654435761u) ^ (((kt >> 3) ^ kt) * 40503u)) & 4094u;
-                        const ByValEntry *be = &vm->by_val_get[b2];
-                        if ((be->shape_id == osh && be->key_str == kt && (be->slot_kind >> 24) == PIC_ABSENT)
-                            || (be[1].shape_id == osh && be[1].key_str == kt && (be[1].slot_kind >> 24) == PIC_ABSENT)) {
+                        const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, osh, 0xfffffffeu);
+                        if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) {
                             *out_res = PTAG_STRING | (uint64_t)vm->obj_to_str[7];
                             return 1;
                         }

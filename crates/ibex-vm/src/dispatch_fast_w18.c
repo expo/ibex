@@ -191,7 +191,7 @@ static inline int is_cached_non_thenable_obj_c(
     if ((uint8_t)vhdr != CELL_OBJECT) return 0;
     uint32_t vproto; memcpy(&vproto, vo + 12, 4);
     if (vproto != vm->object_proto && vproto != 0u) return 0;
-    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, (uint32_t)(vhdr >> 32), 0xfffffffdu);
+    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, (uint32_t)(vhdr >> 32), 0xfffffffdu);
     return be != NULL && (be->slot_kind >> 24) == PIC_ABSENT;
 }
 

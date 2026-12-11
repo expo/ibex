@@ -321,42 +321,73 @@ pub(crate) fn cache_self_iterator_shape(vm: &mut Vm, sp: ibex_value::HeapPtr32) 
         return;
     }
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-    let Some(desc) = vm.shapes.lookup(sh, a_iter) else {
-        return;
-    };
-    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot > 0x00ff_ffff {
-        return;
+    if let Some(desc) = vm.shapes.lookup(sh, a_iter) {
+        if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot > 0x00ff_ffff {
+            return;
+        }
+        let fn_v = crate::object::read_own_slot(vm, sp, desc.slot);
+        if !fn_v.is_object() {
+            return;
+        }
+        let cl_p = fn_v.as_ptr().unwrap();
+        let (is_cl, cl_fn_id, cl_mod) = unsafe {
+            let cl = &*(vm.heap.ptr_to_raw(cl_p) as *const ibex_heap::ClosureCell);
+            (cl.header.kind() == Some(ibex_heap::CellKind::Closure), cl.header.extra, cl.module_id)
+        };
+        if !is_cl || cl_fn_id > 0xffff || cl_mod > 0xffff {
+            return;
+        }
+        let is_load_this_ret = vm
+            .modules
+            .get(cl_mod as usize)
+            .and_then(|m| {
+                let fm = m.func_metas.get(cl_fn_id as usize)?;
+                m.view().function_code(fm)
+            })
+            .is_some_and(|code| {
+                code.len() == 4
+                    && code[0] == ibex_bc::Opcode::LoadThis as u8
+                    && code[2] == ibex_bc::Opcode::Ret as u8
+                    && code[1] == code[3]
+            });
+        if !is_load_this_ret {
+            return;
+        }
+        let tag = (cl_mod << 16) | cl_fn_id;
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, desc.slot, tag);
+    } else {
+        // Inherited `[Symbol.iterator]` (ES2024 `%GeneratorPrototype% -> %IteratorPrototype%`):
+        // verify clean prototype chain resolving to intrinsic `BuiltinId::ReturnThis`!
+        let mut cur = unsafe { (*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::ObjectCell)).proto };
+        let mut found_return_this = false;
+        for _ in 0..8 {
+            if cur.is_null() {
+                break;
+            }
+            let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const ibex_heap::CellHeader) };
+            if chdr.kind() != Some(ibex_heap::CellKind::Object) {
+                break;
+            }
+            if let Some(d) = vm.shapes.lookup(chdr.extra, a_iter) {
+                if (d.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+                    let mv = crate::object::read_own_slot(vm, cur, d.slot);
+                    found_return_this = is_intrinsic_native(vm, mv, BuiltinId::ReturnThis);
+                }
+                break;
+            }
+            cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
+        }
+        if !found_return_this {
+            return;
+        }
+        // Key on the exact instance prototype pointer in `new_shape_id` so a different
+        // prototype sharing the same shape (`{next, return, throw}`) never hits the fast path!
+        let proto_off = unsafe { (*(vm.heap.ptr_to_raw(sp) as *const ibex_heap::ObjectCell)).proto };
+        if proto_off.is_null() {
+            return;
+        }
+        crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, u32::MAX, proto_off.raw());
     }
-    let fn_v = crate::object::read_own_slot(vm, sp, desc.slot);
-    if !fn_v.is_object() {
-        return;
-    }
-    let cl_p = fn_v.as_ptr().unwrap();
-    let (is_cl, cl_fn_id, cl_mod) = unsafe {
-        let cl = &*(vm.heap.ptr_to_raw(cl_p) as *const ibex_heap::ClosureCell);
-        (cl.header.kind() == Some(ibex_heap::CellKind::Closure), cl.header.extra, cl.module_id)
-    };
-    if !is_cl || cl_fn_id > 0xffff || cl_mod > 0xffff {
-        return;
-    }
-    let is_load_this_ret = vm
-        .modules
-        .get(cl_mod as usize)
-        .and_then(|m| {
-            let fm = m.func_metas.get(cl_fn_id as usize)?;
-            m.view().function_code(fm)
-        })
-        .is_some_and(|code| {
-            code.len() == 4
-                && code[0] == ibex_bc::Opcode::LoadThis as u8
-                && code[2] == ibex_bc::Opcode::Ret as u8
-                && code[1] == code[3]
-        });
-    if !is_load_this_ret {
-        return;
-    }
-    let tag = (cl_mod << 16) | cl_fn_id;
-    crate::pic_cache::record_by_val_get_raw(vm, sh, 0xFFFF_FFF8, desc.slot, tag);
     let a_next = vm.wk.next;
     if let Some(nd) = vm.shapes.lookup(sh, a_next)
         && (nd.attrs & crate::shape::PROP_ACCESSOR) == 0

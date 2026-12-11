@@ -867,7 +867,7 @@ int ibex_try_iter_close_closure_fast(
     uint64_t ihdr; memcpy(&ihdr, it, 8);
     if (__builtin_expect(((uint32_t)ihdr & 0xffu) != CELL_OBJECT, 0)) return 0;
     uint32_t sh = (uint32_t)(ihdr >> 32);
-    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, sh, 0xfffffff7u);
+    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, sh, 0xfffffff7u);
     if (__builtin_expect(be == NULL, 0)) return 0;
     uint64_t ret_v;
     if (!inline_read_own_slot(cage, it, (uint32_t)ihdr >> 16, be->slot_kind, &ret_v)) return 0;
@@ -1020,7 +1020,7 @@ int ibex_try_array_append_iterable_w24(
             uint64_t phdr; memcpy(&phdr, po, 8);
             uint32_t pproto; memcpy(&pproto, po + 12, 4);
             if (((uint32_t)phdr & 0xffu) == CELL_OBJECT && pproto == vm->map_proto) {
-                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
+                const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
                 if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) proto_ok = 1;
             }
         }
@@ -1090,16 +1090,21 @@ int ibex_try_array_append_iterable_w24(
     /* Case 2: generator / self-iterator (`[...this.#e()]`). */
     if (skind != CELL_OBJECT || vm->iter_result_shape == 0u) return 0;
     uint32_t sh = (uint32_t)(shdr >> 32);
-    const ByValEntry *be_it = inline_by_val_lookup_raw_2way(vm->by_val_get, sh, 0xfffffff8u);
-    const ByValEntry *be_nx = inline_by_val_lookup_raw_2way(vm->by_val_get, sh, 0xfffffff6u);
+    const ByValEntry *be_it = inline_by_val_get_raw_4way(vm->by_val_get, sh, 0xfffffff8u);
+    const ByValEntry *be_nx = inline_by_val_get_raw_4way(vm->by_val_get, sh, 0xfffffff6u);
     if (__builtin_expect(be_it == NULL || be_nx == NULL, 0)) return 0;
     uint32_t sicap = (uint32_t)shdr >> 16;
-    uint64_t it_fn_v, nx_fn_v;
-    if (!inline_read_own_slot(cage, src, sicap, be_it->slot_kind, &it_fn_v)
-        || !inline_read_own_slot(cage, src, sicap, be_nx->slot_kind, &nx_fn_v)
-        || (it_fn_v & PTAG_MASK) != PTAG_OBJECT
+    uint64_t nx_fn_v;
+    if (!inline_read_own_slot(cage, src, sicap, be_nx->slot_kind, &nx_fn_v)
         || (nx_fn_v & PTAG_MASK) != PTAG_OBJECT) return 0;
-    {
+    if (be_it->slot_kind == 0xffffffffu) {
+        uint32_t sproto;
+        memcpy(&sproto, src + 12, 4);
+        if (__builtin_expect(sproto != be_it->new_shape_id || sproto == 0u, 0)) return 0;
+    } else {
+        uint64_t it_fn_v;
+        if (!inline_read_own_slot(cage, src, sicap, be_it->slot_kind, &it_fn_v)
+            || (it_fn_v & PTAG_MASK) != PTAG_OBJECT) return 0;
         const uint8_t *icl = cage + (uint32_t)it_fn_v;
         uint64_t icw0; memcpy(&icw0, icl, 8);
         uint32_t icmod; memcpy(&icmod, icl + OFF_CL_MOD_ID, 4);

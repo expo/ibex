@@ -1091,9 +1091,18 @@ int ibex_try_iter_open_fast(
             }
             return 0;
         }
-        /* Case A2: generator / custom iterator with cached own `iter_self` (`LoadThis r0; Ret r0`). */
-        const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, sh, 0xfffffff8u);
+        /* Case A2: generator / custom iterator with inherited `ReturnThis` (`slot_kind == ~0u`) or cached own `iter_self`. */
+        const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, sh, 0xfffffff8u);
         if (__builtin_expect(be != NULL, 1)) {
+            if (be->slot_kind == 0xffffffffu) {
+                uint32_t oproto;
+                memcpy(&oproto, obj + 12, 4);
+                if (__builtin_expect(oproto == be->new_shape_id && oproto != 0u, 1)) {
+                    *out_iter = src;
+                    return 1;
+                }
+                return 0;
+            }
             uint64_t fn_v;
             if (inline_read_own_slot(cage, obj, (uint32_t)hdr >> 16, be->slot_kind, &fn_v)
                 && (fn_v & PTAG_MASK) == PTAG_OBJECT) {
@@ -1129,7 +1138,7 @@ int ibex_try_iter_open_fast(
                 uint64_t phdr; memcpy(&phdr, po, 8);
                 uint32_t pproto; memcpy(&pproto, po + 12, 4);
                 if (((uint32_t)phdr & 0xffu) == CELL_OBJECT && pproto == vm->map_proto) {
-                    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
+                    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, (uint32_t)(phdr >> 32), 0xfffffffcu);
                     if (be != NULL && (be->slot_kind >> 24) == PIC_ABSENT) proto_ok = 1;
                 }
             }

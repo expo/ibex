@@ -503,7 +503,7 @@ int ibex_aot_compact_get_by_val(
                     }
                 }
                 if (k == CELL_OBJECT && idx < 0x7fff0000u) {
-                    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
+                    const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, len, 0x80000000u | idx);
                     if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val);
                 }
                 if (k == CELL_ARRAY && (m & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && (m >> 16) <= 2u

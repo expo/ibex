@@ -785,7 +785,7 @@ impl Drop for StateBox {
 /// @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed VmCaches slab
 #[repr(C)]
 pub struct VmCaches {
-    pub by_val_get: [ByValEntry; 4096],
+    pub by_val_get: [ByValEntry; 8192],
     pub by_val_put: [ByValEntry; 4096],
     pub mega_get: [MegaGetEntry; 4096],
     pub mega_put: [MegaGetEntry; 1024],

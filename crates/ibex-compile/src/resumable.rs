@@ -402,18 +402,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::NewClosure1, &[thr_fn, a, b, driver]);
                 self.emit(Opcode::PutOwnBySlot, &[iter, 2, thr_fn]);
 
-                // iter[Symbol.iterator] = iter_self
-                let sym = self.alloc()?;
-                self.get_global(sym, "Symbol")?;
-                let sym_iter = self.alloc()?;
-                self.get_id(sym_iter, sym, "iterator")?;
-                let iter_self = self.alloc()?;
-                let [a, b] =
-                    (self.fn_base + self.analysis.gen_helpers.unwrap().iter_self).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[iter_self, a, b, 0]);
-                self.emit(Opcode::PutByVal, &[iter, sym_iter, iter_self]);
-
-                // Set generator instance prototype from `callee.prototype` (fallback %GeneratorPrototype%)
+                // Set generator instance prototype from `callee.prototype` (fallback %GeneratorPrototype%,
+                // which inherits `[Symbol.iterator]() { return this; }` from %IteratorPrototype% per ES2024 §27.5.1).
                 let tmp_gp = self.alloc()?;
                 self.call_builtin(tmp_gp, 503, &[iter])?;
 

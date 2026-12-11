@@ -1379,4 +1379,77 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "wave25a gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave25b_by_val_get_4way_split_bank_and_gen_proto_iterator_inheritance() {
+        let src = r#"
+            // 1. 4-way split-bank by_val_get: exercise many (shape, key) pairs to hit ways 2..3,
+            //    verify own/proto/absent + dict invalidation across all ways.
+            const tables = [];
+            for (let t = 0; t < 8; t++) {
+                const obj = {};
+                obj["base_" + t] = t;
+                for (let k = 0; k < 24; k++) obj["k_" + k] = (t + 1) * 100 + k;
+                tables.push(obj);
+            }
+            const keys = [];
+            for (let k = 0; k < 24; k++) keys.push("k_" + k);
+            keys.push("missing_key");
+            let bvSum = 0;
+            for (let r = 0; r < 6; r++) {
+                for (let t = 0; t < tables.length; t++) {
+                    const o = tables[t];
+                    for (let k = 0; k < keys.length; k++) {
+                        const v = o[keys[k]];
+                        if (v !== undefined) bvSum += v;
+                    }
+                }
+            }
+            // Dict transition + delete invalidates cached by_val_get entry
+            const d = { a: 10, b: 20, c: 30 };
+            const dPre = d["a"] + d["a"];
+            delete d.a;
+            const dPost = d["a"] === undefined;
+
+            // 2. ES2024 %GeneratorPrototype% -> %IteratorPrototype% inheritance & lean generator outer
+            function* genA(x) {
+                x || (yield 11);
+                yield x + 22;
+            }
+            const g1 = genA(0);
+            const gProto = Object.getPrototypeOf(Object.getPrototypeOf(g1));
+            const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+            const protoChainOk = Object.getPrototypeOf(gProto) === iterProto;
+            const ownSymIter = Object.prototype.hasOwnProperty.call(g1, Symbol.iterator);
+            const symIterSame = g1[Symbol.iterator] === iterProto[Symbol.iterator];
+            const symIterSelf = g1[Symbol.iterator]() === g1;
+            let genForOfSum = 0;
+            for (let r = 0; r < 6; r++) {
+                for (const v of genA(r === 0 ? 0 : 1)) genForOfSum += v;
+            }
+            const genSpread = [...genA(0)].join(",");
+
+            // 3. Raw read-only arguments vs escaped/tagged arguments
+            function rawSum(a, b) {
+                let s = a + b;
+                for (let i = 2; i < arguments.length; i++) s += arguments[i];
+                return s;
+            }
+            function taggedArgs(a) { return arguments; }
+            let rawArgSum = 0;
+            for (let r = 0; r < 6; r++) rawArgSum += rawSum(1, 2, 3, 4, 5, r);
+            const taggedCheck = Object.prototype.toString.call(taggedArgs(1)) === "[object Arguments]";
+
+            globalThis.__out = JSON.stringify({
+                bvSum, dPre, dPost,
+                protoChainOk, ownSymIter, symIterSame, symIterSelf,
+                genForOfSum, genSpread, rawArgSum, taggedCheck
+            });
+        "#;
+        let expected = r#"{"bvSum":531648,"dPre":20,"dPost":true,"protoChainOk":true,"ownSymIter":false,"symIterSame":true,"symIterSelf":true,"genForOfSum":148,"genSpread":"11,22","rawArgSum":105,"taggedCheck":true}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave25b gc_stress={gc_stress}");
+        }
+    }
 }

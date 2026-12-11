@@ -105,7 +105,7 @@
                 }
             }
             if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
-                const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
+                const ByValEntry *be = inline_by_val_get_raw_4way(vm->by_val_get, len, 0x80000000u | idx);
                 if (be != NULL) {
                     uint64_t val;
                     if (inline_by_val_get_read(cage, obj, meta >> 16, be, &val)) {

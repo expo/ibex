@@ -758,6 +758,12 @@ static inline const ByValEntry *inline_by_val_lookup_2way(
     if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) return be;
     be++;
     if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 0)) return be;
+    if (table == vm->by_val_get) {
+        be = &table[4096u + base];
+        if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 0)) return be;
+        be++;
+        if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 0)) return be;
+    }
     return NULL;
 }
 
@@ -799,6 +805,23 @@ static inline const ByValEntry *inline_by_val_lookup_raw_2way(
     uint32_t base = ((sh * 2654435761u) ^ (((key_raw >> 3) ^ key_raw) * 40503u)) & 4094u;
     const ByValEntry *be = &table[base];
     if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 1)) return be;
+    be++;
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 0)) return be;
+    return NULL;
+}
+
+static inline const ByValEntry *inline_by_val_get_raw_4way(
+    const ByValEntry *table,
+    uint32_t sh,
+    uint32_t key_raw
+) {
+    uint32_t base = ((sh * 2654435761u) ^ (((key_raw >> 3) ^ key_raw) * 40503u)) & 4094u;
+    const ByValEntry *be = &table[base];
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 1)) return be;
+    be++;
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 0)) return be;
+    be = &table[4096u + base];
+    if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 0)) return be;
     be++;
     if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 0)) return be;
     return NULL;

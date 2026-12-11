@@ -195,6 +195,29 @@ pub(crate) fn tenured_by_val_key(vm: &Vm, key_ptr: HeapPtr32, atom: u32) -> Heap
     key_ptr
 }
 
+/// Split-bank 4-way LRU-ish insert into `vm.caches.by_val_get` (`[base..base+2]` + `[4096+base..4096+base+2]`).
+/// Keeping ways 0..1 at `[0..4096)` preserves 100% ABI compatibility with 2-way JIT probes.
+#[inline]
+fn insert_by_val_get_4way(
+    table: &mut [crate::abi::ByValEntry; 8192],
+    base: usize,
+    entry: crate::abi::ByValEntry,
+) {
+    let idx = [base, base + 1, 4096 + base, 4096 + base + 1];
+    for &i in &idx {
+        let e = table[i];
+        if e.shape_id == 0 || (e.shape_id == entry.shape_id && e.key_str == entry.key_str) {
+            table[i] = entry;
+            return;
+        }
+    }
+    // Shift MRU down: way0 -> way1 -> way2 -> way3 (evicting way3), new entry into way0 (JIT-visible!).
+    table[idx[3]] = table[idx[2]];
+    table[idx[2]] = table[idx[1]];
+    table[idx[1]] = table[idx[0]];
+    table[idx[0]] = entry;
+}
+
 #[inline]
 pub(crate) fn record_by_val_get(
     vm: &mut Vm,
@@ -205,14 +228,14 @@ pub(crate) fn record_by_val_get(
 ) {
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 1;
-    insert_by_val_2way(
+    insert_by_val_get_4way(
         &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
     );
 }
 
-/// Insert into 512x2-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
+/// Insert into split-bank 4-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
 #[inline]
 pub(crate) fn record_by_val_get_raw(
     vm: &mut Vm,
@@ -225,7 +248,7 @@ pub(crate) fn record_by_val_get_raw(
         ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
         & 4094) as usize;
     vm.caches_dirty |= 1;
-    insert_by_val_2way(
+    insert_by_val_get_4way(
         &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id },
