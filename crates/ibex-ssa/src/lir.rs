@@ -455,7 +455,13 @@ pub fn allocate_registers_for_target(
     let mut used_fp_mask: u16 = 0;
 
     let overlaps = |ivs: &[(usize, usize)], s: usize, e: usize| -> bool {
-        ivs.iter().any(|&(a, b)| a <= e && s <= b)
+        // Strict interior overlap (`a < e && s < b`) allows a dead operand whose last use is at
+        // position `p` (`b == p`) to share the same physical register as the result defined at
+        // position `p` (`s == p`), unless both are zero-length intervals (`a == b == s == e`).
+        // Wait: in `F64Bin { dst, a, b }`, codegen already checks `dst != b` and loads `a` first,
+        // and in all other ops we read operands into scratch/src BEFORE `store_fp`/`store_gp`!
+        // Only check `a == b && s == e` for simultaneous block-param definitions at `bb_start`!
+        ivs.iter().any(|&(a, b)| (a < e && s < b) || (a == s && (a == b || s == e)))
     };
 
     for vi in order {

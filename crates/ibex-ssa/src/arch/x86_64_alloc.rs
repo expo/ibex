@@ -4,7 +4,8 @@
 
 use super::Section;
 use super::x86_64::{
-    F_SCR0, F_SCR1, OFF_TMP_OUT, R_CAGE, R_FP, R_VM, SCR0, SCR1, SCR2, SCR3, X64Emitter,
+    F_SCR0, F_SCR1, OFF_TA_CACHE_0, OFF_TMP_OUT, R_CAGE, R_FP, R_VM, SCR0, SCR1, SCR2, SCR3,
+    X64Emitter,
 };
 use crate::abi::*;
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
@@ -928,5 +929,111 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_mod_done);
+    }
+
+    /// Non-deopting, GC-free TypedArray store (`StoreTaElemSilentOob`):
+    /// `ta` was pre-guarded by `GuardTypedArray(kind)` (and no `MAY_GC` occurred since, or EPT is
+    /// re-validated in `farcode` if cache missed), `idx` is unboxed `i32`, `val` is unboxed `f64`.
+    /// If `(idx as u32) >= len` (OOB) OR buffer detached, silently skips the store (exact ES
+    /// TypedArray `IntegerIndexedElementSet` semantics — NEVER deopts and NEVER triggers GC!).
+    pub(super) fn emit_store_ta_elem_silent_oob(
+        &mut self,
+        ta: ValId,
+        idx: ValId,
+        val: ValId,
+        kind: u8,
+    ) {
+        self.load_fp(F_SCR0, val);
+        self.load_gp(SCR0, ta);
+        self.load_gp(SCR3, idx);
+        let lbl_cache_miss = self.buf.new_label();
+        let lbl_do_store = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(SCR2, SCR0); // ta_off
+            a.mov32_rr(SCR3, SCR3); // zero-extend u32 idx
+            a.mov32_rr(SCR1, SCR2);
+            a.shr32_imm(SCR1, 5);
+            a.and32_ri(SCR1, 3);
+            a.lea_sib(SCR1, SCR1, SCR1, 2, 0);
+            a.shl32_imm(SCR1, 3);
+            a.lea_sib(Gpr::Rdi, Gpr::Rbp, SCR1, 1, OFF_TA_CACHE_0 - 72);
+            a.mov_rm32(SCR0, Gpr::Rdi, 0);
+            a.cmp32_rr(SCR0, SCR2);
+            a.jcc(Cc::Ne, lbl_cache_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, 8);
+            a.cmp32_rr(SCR3, SCR0);
+            a.jcc(Cc::Ae, lbl_done); // OOB -> silent no-op (exact ES spec!)
+            a.mov_rm64(SCR2, Gpr::Rdi, 16);
+            a.buf.bind(lbl_do_store);
+            match kind {
+                8 => {
+                    a.movq_gpr_xmm(SCR0, F_SCR0);
+                    a.mov_mr64_sib(SCR2, SCR3, 8, 0, SCR0);
+                }
+                5 | 6 => {
+                    a.cvttsd2si_r64(SCR0, F_SCR0);
+                    a.mov_ri64(SCR1, i64::MIN as u64);
+                    a.cmp_rr(SCR0, SCR1);
+                    let lbl_ok = a.buf.new_label();
+                    a.jcc(Cc::Ne, lbl_ok);
+                    a.xor32_rr(SCR0, SCR0);
+                    a.buf.bind(lbl_ok);
+                    a.mov_mr32_sib(SCR2, SCR3, 4, 0, SCR0);
+                }
+                0 => {
+                    a.cvttsd2si_r64(SCR0, F_SCR0);
+                    a.mov_ri64(SCR1, i64::MIN as u64);
+                    a.cmp_rr(SCR0, SCR1);
+                    let lbl_ok = a.buf.new_label();
+                    a.jcc(Cc::Ne, lbl_ok);
+                    a.xor32_rr(SCR0, SCR0);
+                    a.buf.bind(lbl_ok);
+                    a.buf.emit_bytes(&[0x88, 0x04, 0x32]); // mov [rdx + rsi], al
+                }
+                _ => {}
+            }
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_cache_miss);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
+            a.cmp32_rr(SCR3, SCR0);
+            a.jcc(Cc::Ae, lbl_done);
+            a.mov_mr32(Gpr::Rdi, 8, SCR0);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, TA_OFF_EPT as i32);
+            a.test32_ri(SCR0, ibex_heap::ept_core::EPT_ARENA_BIT);
+            a.jcc(Cc::Ne, lbl_done);
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, ibex_heap::ept_core::EPT_INDEX_MASK);
+            a.shl32_imm(SCR1, 4);
+            a.mov_rm64(SCR0, R_VM, VM_OFF_EPT_ENTRIES as i32);
+            a.add_rr(SCR0, SCR1);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, TA_OFF_EPT as i32);
+            a.shr32_imm(SCR1, ibex_heap::ept_core::EPT_GEN_SHIFT as u8);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_done);
+            a.shl32_imm(SCR1, 16);
+            a.or32_ri(SCR1, ibex_heap::ept_core::EPT_KIND_BUFFER);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR3);
+            a.mov_rm32(SCR3, SCR0, 12);
+            a.and32_ri(SCR3, 0x00FF_00FF);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ne, lbl_done);
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, TA_OFF_BYTE_OFFSET as i32);
+            a.mov_rm64(SCR1, SCR0, 0);
+            a.add_rr(SCR1, SCR3);
+            a.mov_mr32(Gpr::Rdi, 0, SCR2);
+            a.mov_ri32(SCR0, kind as i32);
+            a.mov_mr32(Gpr::Rdi, 4, SCR0);
+            a.mov_mr64(Gpr::Rdi, 16, SCR1);
+            a.mov_rr(SCR2, SCR1);
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.jmp(lbl_do_store);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
     }
 }

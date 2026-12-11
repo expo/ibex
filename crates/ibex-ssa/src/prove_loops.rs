@@ -437,6 +437,7 @@ pub(crate) fn narrow_counted_i32_loops(hir: &mut HirFunction) {
                         hir.insts[idx].op,
                         HirOp::LoadTypedArrayElem { .. }
                             | HirOp::StoreTypedArrayElem { .. }
+                            | HirOp::StoreTaElemSilentOob { .. }
                             | HirOp::LoadTaElemFast { .. }
                             | HirOp::StoreTaElemFast { .. }
                             | HirOp::GuardBounds { .. }

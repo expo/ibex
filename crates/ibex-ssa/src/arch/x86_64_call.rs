@@ -802,6 +802,81 @@ impl<'a> X64Emitter<'a> {
             self.store_gp(dst, SCR0);
             return;
         }
+        // Fast specialization when either operand is a known 1-char ASCII `AsciiCodeToStr`
+        // (e.g. MiniSearch `key[i] !== query[j]` inside the DP inner loop!).
+        // Check: `a === b` directly handles identical interned `ascii_chars` pointers in 2 insns;
+        // if unequal, check if `other` is ALSO `PTAG_STRING` of `len == 1` — if not, false;
+        // if both are 1-byte `CELL_STRING_INLINE` of `len == 1`, compare the single byte at `+16`
+        // (ZERO byte loop, ZERO `VAL_FIRST_TAG_BITS` / `BigInt` / `F_SCR` checks in hot code!).
+        let ascii_pair = match (&self.hir.inst(va).op, &self.hir.inst(vb).op) {
+            (_, &HirOp::AsciiCodeToStr { .. }) => Some((vb, va)),
+            (&HirOp::AsciiCodeToStr { .. }, _) => Some((va, vb)),
+            _ => None,
+        };
+        if let Some((ascii_v, other_v)) = ascii_pair {
+            self.load_gp(SCR0, ascii_v);
+            self.load_gp(SCR1, other_v);
+            let lbl_check_str = self.buf.new_label();
+            let lbl_true = self.buf.new_label();
+            let lbl_false = self.buf.new_label();
+            let lbl_done = self.buf.new_label();
+            let lbl_slow = self.buf.new_label();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                // Pointer equality fast hit (`vm->ascii_chars[c] == vm->ascii_chars[c]` -> 100% hit for equal chars!)
+                a.cmp_rr(SCR0, SCR1);
+                a.jcc(Cc::E, lbl_true);
+                // Check `other_v` is `PTAG_STRING` with `len == 1` (if not, definitely `!=`!)
+                a.mov_rr(SCR2, SCR1);
+                a.mov_ri64(SCR3, VAL_PTAG_MASK);
+                a.and_rr(SCR2, SCR3);
+                a.mov_ri64(SCR3, VAL_PTAG_STRING);
+                a.cmp_rr(SCR2, SCR3);
+                a.jcc(Cc::Ne, lbl_false);
+                a.mov32_rr(SCR3, SCR1); // other_off
+                a.mov_rm32_sib(SCR2, R_CAGE, SCR3, 1, 4); // other_len
+                a.cmp32_ri(SCR2, 1);
+                a.jcc(Cc::Ne, lbl_false);
+                // Check `other_v` is 1-byte `CELL_STRING_INLINE` and compare single byte at `+16`!
+                a.mov_rm32_sib(SCR2, R_CAGE, SCR3, 1, 0);
+                a.and32_ri(SCR2, 0x00FF | C_FLAG_TWO_BYTE);
+                a.cmp32_ri(SCR2, CELL_STRING_INLINE as i32);
+                a.jcc(Cc::Ne, lbl_check_str);
+                a.mov32_rr(SCR2, SCR0); // ascii_off (always 1-byte CELL_STRING_INLINE!)
+                a.movzx_rm8_sib(SCR2, R_CAGE, SCR2, 1, STR_INLINE_OFF_DATA as i32);
+                a.movzx_rm8_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32);
+                a.cmp32_rr(SCR2, SCR3);
+                a.jcc(Cc::E, lbl_true);
+                a.jmp(lbl_false);
+            }
+            self.buf.set_section(Section::Far);
+            self.buf.bind(lbl_check_str);
+            self.buf.bind(lbl_slow);
+            self.emit_save_alloc_caller_gprs();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rr(Gpr::Rdx, SCR1);
+                a.mov_rr(Gpr::Rsi, SCR0);
+                a.mov_rr(Gpr::Rdi, R_VM);
+            }
+            self.emit_call_helper(JitHelperId::SlowStrictEq);
+            self.emit_restore_alloc_caller_gprs();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.test32_rr(Gpr::Rax, Gpr::Rax);
+                a.jcc(Cc::Ne, lbl_true);
+                a.jmp(lbl_false);
+            }
+            self.buf.set_section(Section::Hot);
+            self.buf.bind(lbl_true);
+            X64Asm::new(&mut self.buf).mov_ri32(SCR0, i32::from(!is_neq));
+            X64Asm::new(&mut self.buf).jmp(lbl_done);
+            self.buf.bind(lbl_false);
+            X64Asm::new(&mut self.buf).mov_ri32(SCR0, i32::from(is_neq));
+            self.buf.bind(lbl_done);
+            self.store_gp(dst, SCR0);
+            return;
+        }
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
         let lbl_num = self.buf.new_label();

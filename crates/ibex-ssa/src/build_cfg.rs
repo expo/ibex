@@ -819,7 +819,8 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::I32Cmp { .. }
                 | HirOp::InlineStrCharCode { .. }
                 | HirOp::LoadTypedArrayElem { .. }
-                | HirOp::StoreTypedArrayElem { .. } => {
+                | HirOp::StoreTypedArrayElem { .. }
+                | HirOp::StoreTaElemSilentOob { .. } => {
                     native_ops += 1;
                     pure_compute_ops += 1;
                     if in_loop {

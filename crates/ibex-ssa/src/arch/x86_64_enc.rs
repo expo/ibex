@@ -582,12 +582,31 @@ impl<'a> X64Asm<'a> {
     pub fn sqrtsd(&mut self, dst: Xmm, src: Xmm) {
         self.sse2_f64_rr(0x51, dst, src);
     }
+    pub fn addsd_rm(&mut self, dst: Xmm, base: Gpr, disp: i32) {
+        self.sse2_f64_rm(0x58, dst, base, disp);
+    }
+    pub fn subsd_rm(&mut self, dst: Xmm, base: Gpr, disp: i32) {
+        self.sse2_f64_rm(0x5C, dst, base, disp);
+    }
+    pub fn mulsd_rm(&mut self, dst: Xmm, base: Gpr, disp: i32) {
+        self.sse2_f64_rm(0x59, dst, base, disp);
+    }
+    pub fn divsd_rm(&mut self, dst: Xmm, base: Gpr, disp: i32) {
+        self.sse2_f64_rm(0x5E, dst, base, disp);
+    }
 
     fn sse2_f64_rr(&mut self, op: u8, dst: Xmm, src: Xmm) {
         self.buf.emit_u8(0xF2);
         self.rex(false, dst as u8, 0, src as u8);
         self.buf.emit_bytes(&[0x0F, op]);
         self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+    }
+
+    fn sse2_f64_rm(&mut self, op: u8, dst: Xmm, base: Gpr, disp: i32) {
+        self.buf.emit_u8(0xF2);
+        self.rex(false, dst as u8, 0, base as u8);
+        self.buf.emit_bytes(&[0x0F, op]);
+        self.emit_modrm_disp(dst as u8, base, disp);
     }
 
     pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {

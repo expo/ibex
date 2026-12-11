@@ -244,6 +244,7 @@ impl<'a> X64Emitter<'a> {
                     HirOp::GuardTypedArray { .. }
                         | HirOp::LoadTypedArrayElem { .. }
                         | HirOp::StoreTypedArrayElem { .. }
+                        | HirOp::StoreTaElemSilentOob { .. }
                         | HirOp::LoadTaDataPtr { .. }
                         | HirOp::GetByVal { .. }
                         | HirOp::PutByVal { .. }
@@ -827,50 +828,59 @@ impl<'a> X64Emitter<'a> {
             }
             HirOp::F64Bin { op, a: va, b: vb } => {
                 let dst_loc = self.lir.val_loc[dst.0 as usize];
-                let a_loc = self.lir.val_loc[va.0 as usize];
                 let b_loc = self.lir.val_loc[vb.0 as usize];
-                if !matches!(op, NumBinOp::Mod)
-                    && let Loc::FpReg(dr) = dst_loc
-                    && let Loc::FpReg(ar) = a_loc
-                    && let Loc::FpReg(br) = b_loc
-                    && dr != br
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    let dx = ALLOC_FP[dr as usize];
-                    let ax = ALLOC_FP[ar as usize];
-                    let bx = ALLOC_FP[br as usize];
-                    a.movsd_rr(dx, ax);
-                    match op {
-                        NumBinOp::Add => a.addsd(dx, bx),
-                        NumBinOp::Sub => a.subsd(dx, bx),
-                        NumBinOp::Mul => a.mulsd(dx, bx),
-                        NumBinOp::Div => a.divsd(dx, bx),
-                        NumBinOp::Mod => unreachable!(),
-                    }
-                } else {
+                let nis = self.lir.num_int_stack as i32;
+                if matches!(op, NumBinOp::Mod) {
                     self.load_fp(F_SCR0, *va);
-                    if !matches!(op, NumBinOp::Mod)
-                        && let Loc::FpReg(br) = b_loc
-                    {
-                        let bx = ALLOC_FP[br as usize];
-                        match op {
-                            NumBinOp::Add => X64Asm::new(&mut self.buf).addsd(F_SCR0, bx),
-                            NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, bx),
-                            NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, bx),
-                            NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, bx),
-                            NumBinOp::Mod => unreachable!(),
+                    self.load_fp(F_SCR1, *vb);
+                    self.emit_f64_mod(*va, *vb);
+                    self.store_fp(dst, F_SCR0);
+                } else {
+                    // Pick target XMM directly if `dst` is `FpReg(dr)` and `dr` won't clobber `b`!
+                    let dst_xmm = match dst_loc {
+                        Loc::FpReg(dr) if b_loc != Loc::FpReg(dr) => Some(ALLOC_FP[dr as usize]),
+                        _ => None,
+                    };
+                    let tx = dst_xmm.unwrap_or(F_SCR0);
+                    self.load_fp(tx, *va);
+                    match b_loc {
+                        Loc::FpReg(br) => {
+                            let bx = ALLOC_FP[br as usize];
+                            let mut a = X64Asm::new(&mut self.buf);
+                            match op {
+                                NumBinOp::Add => a.addsd(tx, bx),
+                                NumBinOp::Sub => a.subsd(tx, bx),
+                                NumBinOp::Mul => a.mulsd(tx, bx),
+                                NumBinOp::Div => a.divsd(tx, bx),
+                                NumBinOp::Mod => unreachable!(),
+                            }
                         }
-                    } else {
-                        self.load_fp(F_SCR1, *vb);
-                        match op {
-                            NumBinOp::Add => X64Asm::new(&mut self.buf).addsd(F_SCR0, F_SCR1),
-                            NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, F_SCR1),
-                            NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, F_SCR1),
-                            NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, F_SCR1),
-                            NumBinOp::Mod => self.emit_f64_mod(*va, *vb),
+                        Loc::FpStack(bs) => {
+                            let disp = OFF_SPILL_BASE - (nis + bs as i32) * 8;
+                            let mut a = X64Asm::new(&mut self.buf);
+                            match op {
+                                NumBinOp::Add => a.addsd_rm(tx, Gpr::Rbp, disp),
+                                NumBinOp::Sub => a.subsd_rm(tx, Gpr::Rbp, disp),
+                                NumBinOp::Mul => a.mulsd_rm(tx, Gpr::Rbp, disp),
+                                NumBinOp::Div => a.divsd_rm(tx, Gpr::Rbp, disp),
+                                NumBinOp::Mod => unreachable!(),
+                            }
+                        }
+                        _ => {
+                            self.load_fp(F_SCR1, *vb);
+                            let mut a = X64Asm::new(&mut self.buf);
+                            match op {
+                                NumBinOp::Add => a.addsd(tx, F_SCR1),
+                                NumBinOp::Sub => a.subsd(tx, F_SCR1),
+                                NumBinOp::Mul => a.mulsd(tx, F_SCR1),
+                                NumBinOp::Div => a.divsd(tx, F_SCR1),
+                                NumBinOp::Mod => unreachable!(),
+                            }
                         }
                     }
-                    self.store_fp(dst, F_SCR0);
+                    if dst_xmm.is_none() {
+                        self.store_fp(dst, F_SCR0);
+                    }
                 }
             }
             HirOp::BoxF64(val) => {
@@ -978,6 +988,9 @@ impl<'a> X64Emitter<'a> {
             }
             HirOp::StoreTypedArrayElem { ta, idx, val, kind, deopt } => {
                 self.emit_store_typed_array_elem(*ta, *idx, *val, *kind, *deopt);
+            }
+            HirOp::StoreTaElemSilentOob { ta, idx, val, kind } => {
+                self.emit_store_ta_elem_silent_oob(*ta, *idx, *val, *kind);
             }
             HirOp::GuardBounds { idx, len, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);

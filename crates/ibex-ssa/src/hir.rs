@@ -357,6 +357,11 @@ pub enum HirOp {
     StoreTypedArrayElem { ta: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx] = val` store after `LoadTaDataPtr` + `GuardBounds`.
     StoreTaElemFast { data_ptr: ValId, idx: ValId, val: ValId, kind: u8, deopt: u32 },
+    /// Non-deopting, GC-free TypedArray store (`ta` pre-guarded by `GuardTypedArray`, `idx` is
+    /// unboxed `i32`, `val` is unboxed `f64`). If `idx` is out of bounds (`(idx as u32) >= len`),
+    /// silently does nothing (exact ES TypedArray Put semantics) and NEVER deopts or triggers GC!
+    /// Safe to emit after prior side-effects inside speculatively inlined callees (e.g. `_link`!).
+    StoreTaElemSilentOob { ta: ValId, idx: ValId, val: ValId, kind: u8 },
     /// Read closure upvalue `idx` from `fp->closure` (unpacks `SmallValue` -> tagged `Value`).
     GetUpval(u8),
     /// Read `UpvalCell::value` from cell register `cell` (unpacks `SmallValue`).
@@ -669,6 +674,7 @@ impl HirOp {
             Self::StorePackedDoubleElem { .. }
             | Self::StoreTypedArrayElem { .. }
             | Self::StoreTaElemFast { .. } => Effect::WRITE_ARR.union(Effect::MAY_DEOPT),
+            Self::StoreTaElemSilentOob { .. } => Effect::WRITE_ARR,
             Self::LoadCell(_) => Effect::READ_UPVAL,
             Self::StoreCell { .. } => Effect::WRITE_UPVAL.union(Effect::MAY_GC).union(Effect::MAY_DEOPT),
             Self::LoadStr(_)
@@ -796,6 +802,7 @@ impl HirOp {
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
+            | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);
@@ -918,6 +925,7 @@ impl HirOp {
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
+            | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
                 f(a);
                 f(b);

@@ -535,8 +535,44 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
             }
         }
 
+        // Check if `hdr` has a single unconditionally-entered loop body block `tb` (`preds == [hdr]`)
+        // whose params mirror `hdr.params` (e.g. `while (pos < len)` where `bb14` branches backward to
+        // `bb1` with `then_args = [bb14.p0, bb14.p1, ...]`, and `bb2` jumps back to `bb14` passing
+        // `[bb1.p0, bb1.p1, ...]`). Build the paired `(hdr_param -> tb_param)` map so `param_to_preheader`
+        // recognizes 2-block invariant cycles `hdr.p -> tb.p -> hdr.p` as strictly loop-invariant!
+        let single_body_tb: Option<(usize, Vec<ValId>)> = if let Terminator::Branch {
+            then_bb,
+            ref then_args,
+            else_bb,
+            ref else_args,
+            ..
+        } = hir.blocks[hdr].term
+        {
+            if loop_blocks.contains(&(then_bb.0 as usize))
+                && !loop_blocks.contains(&(else_bb.0 as usize))
+                && hir.blocks[then_bb.0 as usize].preds.len() == 1
+            {
+                Some((then_bb.0 as usize, then_args.clone()))
+            } else if loop_blocks.contains(&(else_bb.0 as usize))
+                && !loop_blocks.contains(&(then_bb.0 as usize))
+                && hir.blocks[else_bb.0 as usize].preds.len() == 1
+            {
+                Some((else_bb.0 as usize, else_args.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut hdr_param_tb_alias: HashMap<ValId, ValId> = HashMap::new();
+        if let Some((tb, ref tb_args)) = single_body_tb {
+            for (&tb_p, &tb_a) in hir.blocks[tb].params.iter().zip(tb_args.iter()) {
+                hdr_param_tb_alias.insert(tb_a, tb_p);
+            }
+        }
+
         // Detect loop-invariant values even when passed through a loop-header block parameter
-        // (`hdr.params[pi]` whose backedge arg equals `hdr.params[pi]` itself -> invariant across all iterations!).
+        // (`hdr.params[pi]` whose backedge arg equals `hdr.params[pi]` or its single-body mirror `tb.p`!).
         let mut param_to_preheader: HashMap<ValId, ValId> = HashMap::new();
         for (pi, &param_v) in hir.blocks[hdr].params.iter().enumerate() {
             let Some(&init_v) = hdr_args.get(pi) else {
@@ -545,8 +581,9 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
             if init_loop_defs.contains(&init_v) {
                 continue;
             }
-            // Check every backedge into `hdr`: if it passes `param_v` unchanged (or `init_v`),
-            // then `param_v` is strictly loop-invariant and equal to `init_v`!
+            let tb_alias = hdr_param_tb_alias.get(&param_v).copied();
+            // Check every backedge into `hdr`: if it passes `param_v` unchanged (or `init_v`, or `tb_alias`),
+            // then `param_v` (and `tb_alias`) is strictly loop-invariant and equal to `init_v`!
             let mut unchanged = true;
             for &pred_id in &hir.blocks[hdr].preds {
                 let p = pred_id.0 as usize;
@@ -554,7 +591,9 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     continue;
                 }
                 let check_args = |args: &[ValId]| -> bool {
-                    args.get(pi).copied().is_some_and(|a| a == param_v || a == init_v)
+                    args.get(pi)
+                        .copied()
+                        .is_some_and(|a| a == param_v || a == init_v || tb_alias == Some(a))
                 };
                 match &hir.blocks[p].term {
                     Terminator::Jump { target, args, .. } if target.0 as usize == hdr => {
@@ -581,9 +620,12 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
             }
             if unchanged {
                 param_to_preheader.insert(param_v, init_v);
+                if let Some(tbp) = tb_alias {
+                    param_to_preheader.insert(tbp, init_v);
+                }
             }
         }
-        // Rewrite invariant loop-header block params directly to their preheader `init_v` across the loop!
+        // Rewrite invariant loop-header & single-body block params directly to their preheader `init_v`!
         if !param_to_preheader.is_empty() {
             let mut rep: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
             for (&p, &init_v) in &param_to_preheader {
