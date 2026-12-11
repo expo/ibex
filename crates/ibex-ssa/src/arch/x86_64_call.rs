@@ -586,173 +586,23 @@ impl<'a> X64Emitter<'a> {
         let _dlbl = self.alloc_deopt_stub(deopt);
         let lbl_get_slow = self.buf.new_label();
         let lbl_got_callee = self.buf.new_label();
+        let gi_stub = match self.get_by_id_stub {
+            Some(l) => l,
+            None => {
+                let l = self.buf.new_label();
+                self.get_by_id_stub = Some(l);
+                l
+            }
+        };
         self.load_gp(SCR0, obj);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0); // receiver = obj
-            // Inline fast polymorphic Pic4 probe covering:
-            //  - `CELL_OBJECT` (`PIC_OWN_INLINE`, `PIC_PROTO_INLINE`, `PIC_PROTO_OVERFLOW`)
-            //  - `PTAG_STRING` (`SYNTH_SHAPE_STRING` -> `String.prototype.slice/indexOf/startsWith`!)
-            //  - `CELL_ARRAY` (`SYNTH_SHAPE_ARRAY` -> `Array.prototype.push`!)
-            //  - `CELL_SET` (`SYNTH_SHAPE_SET` -> `Set.prototype.has`!)
-            let lbl_check_str = a.buf.new_label();
-            let lbl_check_arr = a.buf.new_label();
-            let lbl_check_set = a.buf.new_label();
-            let lbl_synth_probe = a.buf.new_label();
-            let lbl_proto = a.buf.new_label();
-            let lbl_proto_ov = a.buf.new_label();
-            let lbl_unpack = a.buf.new_label();
-            a.mov_rr(SCR2, SCR0);
-            a.mov_ri64(SCR1, VAL_PTAG_MASK);
-            a.and_rr(SCR2, SCR1);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.cmp_rr(SCR2, SCR1);
-            a.jcc(Cc::Ne, lbl_check_str);
-            a.mov32_rr(SCR2, SCR0); // obj_off
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // meta
-            a.mov32_rr(SCR3, SCR1);
-            a.and32_ri(SCR3, 0xFF);
-            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
-            a.jcc(Cc::Ne, lbl_check_arr);
-            a.shr32_imm(SCR1, 16); // inline_cap
-            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4); // shape_id
-            a.mov_rm64(Gpr::Rdi, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(Gpr::Rdi, Gpr::Rdi, FM_OFF_ICS as i32);
-            a.add_ri32(Gpr::Rdi, (ic as i32) * (SIZE_PIC4 as i32));
-            let lbl_hit = a.buf.new_label();
-            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
-            a.cmp32_rr(SCR0, SCR3);
-            a.jcc(Cc::E, lbl_hit);
-            for k in 1..4 {
-                let off = (k * SIZE_PIC_ENTRY) as i32;
-                a.mov_rm32(SCR0, Gpr::Rdi, off + PIC_OFF_SHAPE_ID as i32);
-                a.cmp32_rr(SCR0, SCR3);
-                let lbl_next = a.buf.new_label();
-                a.jcc(Cc::Ne, lbl_next);
-                a.add_ri32(Gpr::Rdi, off);
-                a.jmp(lbl_hit);
-                a.buf.bind(lbl_next);
-            }
-            a.jmp(lbl_get_slow);
-
-            // `PTAG_STRING` -> `SYNTH_SHAPE_STRING`
-            a.buf.bind(lbl_check_str);
-            a.mov_ri64(SCR1, VAL_PTAG_STRING);
-            a.cmp_rr(SCR2, SCR1);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_ri32(SCR3, C_SYNTH_SHAPE_STRING as i32);
-            a.jmp(lbl_synth_probe);
-
-            // `CELL_ARRAY` (`proto == array_proto && props == 0`) -> `SYNTH_SHAPE_ARRAY`
-            a.buf.bind(lbl_check_arr);
-            a.cmp32_ri(SCR3, CELL_ARRAY as i32);
-            a.jcc(Cc::Ne, lbl_check_set);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROPS as i32);
+            a.mov_ri32(SCR2, (ic as i32) * (SIZE_PIC4 as i32));
+            a.call_rel(gi_stub);
             a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROTO as i32);
-            a.mov_rm32(SCR0, R_VM, VM_OFF_ARRAY_PROTO as i32);
-            a.cmp32_rr(SCR1, SCR0);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_ri32(SCR3, C_SYNTH_SHAPE_ARRAY as i32);
-            a.jmp(lbl_synth_probe);
-
-            // `CELL_SET` (`proto == set_proto && props == 0`) -> `SYNTH_SHAPE_SET`
-            let lbl_check_map = a.buf.new_label();
-            a.buf.bind(lbl_check_set);
-            a.cmp32_ri(SCR3, CELL_SET as i32);
-            a.jcc(Cc::Ne, lbl_check_map);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
-            a.mov_rm32(SCR0, R_VM, VM_OFF_SET_PROTO as i32);
-            a.cmp32_rr(SCR1, SCR0);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_ri32(SCR3, C_SYNTH_SHAPE_SET as i32);
-            a.jmp(lbl_synth_probe);
-
-            // `CELL_MAP` (`proto == map_proto && props == 0`) -> `SYNTH_SHAPE_MAP` (`node.keys()`, `node.get()`, `results.set()`)
-            a.buf.bind(lbl_check_map);
-            a.cmp32_ri(SCR3, CELL_MAP as i32);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
-            a.test32_rr(SCR1, SCR1);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
-            a.mov_rm32(SCR0, R_VM, VM_OFF_MAP_PROTO as i32);
-            a.cmp32_rr(SCR1, SCR0);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_ri32(SCR3, C_SYNTH_SHAPE_MAP as i32);
-
-            // Probe entry 0 of `ics[ic]` for synthetic shape `SCR3` (string/array/set proto method!)
-            a.buf.bind(lbl_synth_probe);
-            a.mov_rm64(Gpr::Rdi, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(Gpr::Rdi, Gpr::Rdi, FM_OFF_ICS as i32);
-            a.add_ri32(Gpr::Rdi, (ic as i32) * (SIZE_PIC4 as i32));
-            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
-            a.cmp32_rr(SCR0, SCR3);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
-            a.mov32_rr(SCR3, SCR0);
-            a.and32_ri(SCR3, 0xFF);
-            a.jmp(lbl_proto);
-
-            a.buf.bind(lbl_hit);
-            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
-            a.mov32_rr(SCR3, SCR0);
-            a.and32_ri(SCR3, 0xFF);
-            a.cmp32_ri(SCR3, C_PIC_OWN_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_proto);
-            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
-            a.cmp32_rr(SCR3, SCR1);
-            a.jcc(Cc::Ae, lbl_get_slow);
-            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
-            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
-            a.cmp32_ri(SCR0, SV_EMPTY_BITS as i32);
             a.jcc(Cc::E, lbl_get_slow);
-            a.jmp(lbl_unpack);
-
-            // `PIC_PROTO_INLINE` or `PIC_PROTO_OVERFLOW` (String/Array/Set/class prototype methods!)
-            a.buf.bind(lbl_proto);
-            a.cmp32_ri(SCR3, C_PIC_PROTO_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_proto_ov);
-            a.shr32_imm(SCR0, 8);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
-            a.and32_ri(SCR3, 0x00FF_FFFF);
-            a.cmp32_rr(SCR0, SCR3);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32(SCR2, Gpr::Rdi, PIC_OFF_AUX_U32 as i32);
-            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
-            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
-            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
-            a.jmp(lbl_unpack);
-
-            a.buf.bind(lbl_proto_ov);
-            a.cmp32_ri(SCR3, C_PIC_PROTO_OVERFLOW as i32);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.shr32_imm(SCR0, 8);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
-            a.and32_ri(SCR3, 0x00FF_FFFF);
-            a.cmp32_rr(SCR0, SCR3);
-            a.jcc(Cc::Ne, lbl_get_slow);
-            a.mov_rm32(SCR2, Gpr::Rdi, PIC_OFF_AUX_U32 as i32); // holder_off
-            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32); // ov_off
-            a.test32_rr(SCR2, SCR2);
-            a.jcc(Cc::E, lbl_get_slow);
-            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
-            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, SVA_OFF_LEN as i32);
-            a.cmp32_rr(SCR3, SCR1);
-            a.jcc(Cc::Ae, lbl_get_slow);
-            a.lea_sib(SCR2, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
-            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
-            a.buf.bind(lbl_unpack);
-        }
-        self.emit_unpack_sv_scr0();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
-            a.jmp(lbl_got_callee);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0); // callee
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_get_slow);
