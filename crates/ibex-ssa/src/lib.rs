@@ -19,6 +19,7 @@ pub mod driver_obj;
 pub mod hir;
 pub mod lir;
 pub mod prove;
+pub(crate) mod prove_loops;
 pub mod rules;
 pub mod sink;
 pub mod snapshot;

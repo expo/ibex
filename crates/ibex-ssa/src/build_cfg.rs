@@ -773,7 +773,9 @@ pub(crate) fn is_hir_worth_compiling(
     let mut helper_ops = 0usize;
     let mut call_ops = 0usize;
     let mut loop_native_ops = 0usize;
+    let mut loop_pure_compute_ops = 0usize;
     let mut loop_call_ops = 0usize;
+    let mut loop_helper_ops = 0usize;
     for (bi, b) in hir.blocks.iter().enumerate() {
         let in_loop = loop_block_set[bi];
         for &iid in &b.insts {
@@ -799,6 +801,7 @@ pub(crate) fn is_hir_worth_compiling(
                     pure_compute_ops += 1;
                     if in_loop {
                         loop_native_ops += 1;
+                        loop_pure_compute_ops += 1;
                     }
                 }
                 HirOp::LoadObjSlot { .. }
@@ -820,6 +823,7 @@ pub(crate) fn is_hir_worth_compiling(
                     call_ops += 1;
                     if in_loop {
                         loop_call_ops += 1;
+                        loop_helper_ops += 1;
                     }
                 }
                 HirOp::GetById { .. }
@@ -828,12 +832,23 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::AllocObj { .. }
                 | HirOp::AllocArr { .. }
                 | HirOp::ArrayPush { .. }
-                | HirOp::StoreCell { .. } => helper_ops += 1,
+                | HirOp::IterOpen { .. }
+                | HirOp::IterNext { .. }
+                | HirOp::IterClose { .. }
+                | HirOp::StoreCell { .. } => {
+                    helper_ops += 1;
+                    if in_loop {
+                        loop_helper_ops += 1;
+                    }
+                }
                 _ => {}
             }
         }
     }
-    let has_pure_hot_loop = has_native_loop && loop_call_ops == 0 && loop_native_ops >= 3;
+    let has_pure_hot_loop = has_native_loop
+        && loop_call_ops == 0
+        && loop_native_ops >= 3
+        && (loop_pure_compute_ops >= 3 || (loop_pure_compute_ops >= 1 && loop_helper_ops * 2 <= loop_native_ops));
     if !has_pure_hot_loop {
         if (helper_ops > 0 && helper_ops * 2 > native_ops) || (code_len > 2048 && helper_ops >= 8) {
             return false;
@@ -841,9 +856,21 @@ pub(crate) fn is_hir_worth_compiling(
         if call_ops > 0 && pure_compute_ops < call_ops * 3 {
             return false;
         }
-        if !has_native_loop && (native_ops < 4 || call_ops > 0) {
+        if !has_native_loop && (native_ops < 4 || call_ops > 0 || pure_compute_ops < 2) {
             return false;
         }
+    }
+    // Reject large call-heavy switch/dispatchers (e.g. Prettier `fn#2029` 194 blocks / 10 calls /
+    // 8 math ops, `fn#2203` 16 calls / 5 math ops) where compile time + I-cache pressure exceeds
+    // runtime win, while keeping genuine compute/TA/string loops (`MiniSearch recurse`, `Delaunay`)!
+    if call_ops > 0 && pure_compute_ops < call_ops * 2 && loop_pure_compute_ops < 8 {
+        return false;
+    }
+    if hir.blocks.len() > 64 && pure_compute_ops < 20 {
+        return false;
+    }
+    if code_len > 1536 && pure_compute_ops < 12 {
+        return false;
     }
     true
 }
