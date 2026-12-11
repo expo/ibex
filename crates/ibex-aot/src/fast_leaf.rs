@@ -396,13 +396,10 @@ pub fn emit_fast_leaf_helper(
                 }
             }
             DecodedOp::LoadCell { dst, cell } => {
+                // Pass-4 verifier + IBS0 snapshot validation guarantee `r{cell}` is a live `CELL_UPVAL_CELL`.
                 let _ = writeln!(
                     out,
-                    "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) FL_BAIL();"
-                );
-                let _ = writeln!(
-                    out,
-                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8u, 4); r{dst} = unpack_sv(cage, _sv); }}"
+                    "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}"
                 );
             }
 

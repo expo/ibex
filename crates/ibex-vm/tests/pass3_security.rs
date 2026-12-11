@@ -528,3 +528,124 @@ fn host_env_timer_resolution_us_quantizes_perf_now_and_date_now() {
     // Silence unused import warnings on CellHeader in case feature flags shift.
     let _ = core::mem::size_of::<CellHeader>();
 }
+
+#[test]
+fn ibs0_snapshot_validator_enforces_closure_upval_cell_and_value_demands() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile_source(
+        r#"
+        let mutVar = 41;
+        const immVal = 99;
+        globalThis.plainObj = { k: 1 };
+        globalThis.cellFn = function() { mutVar = mutVar + 1; return mutVar; };
+        globalThis.valFn = function() { return immVal; };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+
+    let base_snap = save_snapshot(&mut vm).unwrap();
+    let layout = locate_ibs0_heap_sections(&base_snap);
+
+    // Baseline untampered snapshot restores cleanly and executes both closures.
+    {
+        let mut restored = Vm::from_snapshot(&base_snap, DEFAULT_MAX_HEAP_BYTES).unwrap();
+        let cell_fn = restored.get_global("cellFn");
+        let val_fn = restored.get_global("valFn");
+        assert_eq!(
+            restored.call_value(cell_fn, Value::UNDEFINED, &[]).unwrap().as_f64(),
+            Some(42.0)
+        );
+        assert_eq!(
+            restored.call_value(val_fn, Value::UNDEFINED, &[]).unwrap().as_f64(),
+            Some(99.0)
+        );
+    }
+
+    let cell_fn_ptr = vm.get_global("cellFn").as_ptr().unwrap();
+    let val_fn_ptr = vm.get_global("valFn").as_ptr().unwrap();
+    let plain_obj_ptr = vm.get_global("plainObj").as_ptr().unwrap();
+    let cell_fn_off = cell_snap_offset(&layout, cell_fn_ptr);
+    let val_fn_off = cell_snap_offset(&layout, val_fn_ptr);
+    let cell_uv0_bytes: [u8; 4] = base_snap[cell_fn_off + 24..cell_fn_off + 28]
+        .try_into()
+        .unwrap();
+    let cell_uv0 = SmallValue(u32::from_le_bytes(cell_uv0_bytes));
+    assert_eq!(
+        cell_uv0.tag(),
+        ibex_value::STAG_CELL,
+        "expected cellFn upval[0] to be STAG_CELL"
+    );
+
+    // 1. Tampering cell-demanded upvalue[0] to UNDEFINED, SMI, or STAG_OBJECT MUST fail verification.
+    let bad_cell_replacements = [
+        ("UNDEFINED", SmallValue::UNDEFINED.0),
+        ("SMI", SmallValue::try_pack_inline(Value::from_f64(42.0)).unwrap().0),
+        ("OBJECT", SmallValue::from_object(plain_obj_ptr).0),
+    ];
+    for (label, raw_sv) in bad_cell_replacements {
+        let mut bad = base_snap.clone();
+        bad[cell_fn_off + 24..cell_fn_off + 28].copy_from_slice(&raw_sv.to_le_bytes());
+        resign_ibs0(&mut bad);
+        let err = Vm::from_snapshot(&bad, DEFAULT_MAX_HEAP_BYTES)
+            .err()
+            .unwrap_or_else(|| panic!("expected Verify error for cellFn upval[0]={label}"));
+        assert!(
+            matches!(err, VmError::Verify(_)),
+            "expected VmError::Verify for cellFn upval[0]={label}, got {err:?}"
+        );
+    }
+
+    // 2. Tampering value-demanded upvalue[0] to a live STAG_CELL MUST fail verification (blocks cell escape).
+    {
+        let mut bad = base_snap.clone();
+        bad[val_fn_off + 24..val_fn_off + 28].copy_from_slice(&cell_uv0_bytes);
+        resign_ibs0(&mut bad);
+        let err = Vm::from_snapshot(&bad, DEFAULT_MAX_HEAP_BYTES)
+            .err()
+            .expect("expected Verify error for STAG_CELL in value-demanded upval[0]");
+        assert!(
+            matches!(err, VmError::Verify(_)),
+            "expected VmError::Verify for STAG_CELL in valFn upval[0], got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn vm_rejects_adversarial_non_cell_load_store_bytecode_before_dispatch() {
+    // Raw forged .ibc attempting LoadCell on a non-cell integer register MUST fail verification.
+    for is_store in [false, true] {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let mut em = Emitter::new();
+        em.emit_u8_i8(Opcode::LoadI8, 0, 16);
+        if is_store {
+            em.emit_u8_u8(Opcode::StoreCell, 0, 0);
+            em.emit0(Opcode::RetUndef);
+        } else {
+            em.emit_u8_u8(Opcode::LoadCell, 1, 0);
+            em.emit_u8(Opcode::Ret, 1);
+        }
+        let fid = mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let ibc = mb.finish();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let err = vm
+            .run_module(ibc)
+            .expect_err("forged non-cell LoadCell/StoreCell must be rejected");
+        assert!(
+            matches!(err, VmError::Verify(_)),
+            "expected VmError::Verify, got {err:?}"
+        );
+    }
+}

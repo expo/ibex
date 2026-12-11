@@ -427,7 +427,6 @@ extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint
 extern int ibex_aot_ool_try_pack_sv(VmState *vm, uint8_t *cage, uint64_t v, uint32_t *out_sv);
 extern uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
 extern void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv);
-extern void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv);
 extern void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv);
 extern int ibex_aot_try_mega_get_key(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint32_t mkey, uint64_t *out_val);
 extern int ibex_aot_cold_pic_get_extra(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, const Pic4 *pic, uint64_t *out_val);

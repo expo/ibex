@@ -85,16 +85,17 @@ pub(super) fn verify_heap_operands(
     func_id: u32,
     decoded: &DecodedFunction,
     mut cache: Option<&mut VerifyCache>,
-) -> Result<(), VerifyError> {
+) -> Result<UpvalDemands, VerifyError> {
     if !decoded.needs_type_analysis {
         if decoded.num_upvalues > 0
             && let Some(c) = cache.as_deref_mut()
         {
             c.set(func_id, UpvalDemands::default());
         }
-        return Ok(());
+        return Ok(UpvalDemands::default());
     }
     let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
+    let mut newly_converged: Vec<(u32, UpvalDemands)> = Vec::new();
     let mut scratch = AnalyzeScratch::default();
     if !decoded.closure_targets.is_empty() {
         // Discover reachable uncached closure targets that declare upvalues and compute their
@@ -187,23 +188,25 @@ pub(super) fn verify_heap_operands(
                     }
                 }
             }
-            if !reaches_root
-                && let Some(c) = cache.as_deref_mut()
-            {
+            if cache.is_some() {
+                newly_converged.reserve(target_decoded.len());
                 for &tid in target_decoded.keys() {
-                    c.set(tid, child_demands.get(&tid).copied().unwrap_or_default());
+                    newly_converged.push((tid, child_demands.get(&tid).copied().unwrap_or_default()));
                 }
             }
         }
     }
 
     let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, &mut scratch)?;
-    if decoded.num_upvalues > 0
-        && let Some(c) = cache
-    {
-        c.set(func_id, my_demands);
+    if let Some(c) = cache {
+        for (tid, d) in newly_converged {
+            c.set(tid, d);
+        }
+        if decoded.num_upvalues > 0 {
+            c.set(func_id, my_demands);
+        }
     }
-    Ok(())
+    Ok(my_demands)
 }
 
 #[derive(Default)]

@@ -22,12 +22,6 @@ void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv) {
     check_write_barrier(vm, cage, off, sv);
 }
 
-void ibex_aot_ool_store_cell(VmState *vm, uint8_t *cage, uint64_t cell, uint32_t sv) {
-    uint32_t off = (uint32_t)cell;
-    memcpy(cage + off + OFF_UPVAL_VALUE, &sv, 4);
-    check_write_barrier(vm, cage, off, sv);
-}
-
 void ibex_aot_ool_set_cl_upval(VmState *vm, uint8_t *cage, uint64_t cl, uint32_t idx, uint32_t sv) {
     uint32_t off = (uint32_t)cl;
     memcpy(cage + off + OFF_CL_UPVALS + (size_t)idx * 4u, &sv, 4);

@@ -943,3 +943,13 @@ L_throw_error_body: {
     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
     return vm->status;
 }
+
+L_store_cell_slow: {
+    uint8_t cell_r = ip[1];
+    uint32_t sv = pack_sv(vm, fp, &cage, regs[ip[2]]);
+    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
+    uint32_t cell_off = (uint32_t)regs[cell_r];
+    memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);
+    check_write_barrier(vm, cage, cell_off, sv);
+    NEXT_AT(ip + OP_LEN_STORE_CELL);
+}

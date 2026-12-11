@@ -13,7 +13,7 @@ use crate::collections::SymbolTable;
 use crate::shape::{PropDesc, SHAPE_FLAG_DICT, Shape, ShapeTable};
 use crate::string::{AtomTable, heap_string_to_rust};
 use crate::vm::{BoundCallback, Intrinsics, IterKind, Vm, VmConfig, VmError};
-use ibex_bc::verify_module_header;
+use ibex_bc::{UpvalDemands, VerifyCache, verify_function_demands_cached, verify_module_header};
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
