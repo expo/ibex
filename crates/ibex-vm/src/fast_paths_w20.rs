@@ -605,4 +605,107 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "w25d gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave25e_tail_native_router_starts_ends_with2_push_props_and_spread_throw() {
+        let src = r#"
+            // 1. 2-arg String.prototype.startsWith / endsWith edge cases (including NaN, neg, OOB, undef)
+            const s = "abcdef";
+            const sw = [
+                s.startsWith("abc"),
+                s.startsWith("cd", 2),
+                s.startsWith("cd", 3),
+                s.startsWith("ab", -5),
+                s.startsWith("ab", NaN),
+                s.startsWith("ab", undefined),
+                s.startsWith("", 99),
+                s.endsWith("ef"),
+                s.endsWith("cd", 4),
+                s.endsWith("cd", 3),
+                s.endsWith("", 0),
+                s.endsWith("ab", 2),
+                s.endsWith("a", -1),
+                s.endsWith("a", NaN),
+                s.endsWith("ef", undefined),
+                s.endsWith("ef", 99),
+            ].map((b) => (b ? 1 : 0)).join("");
+
+            // 2. Object.prototype.hasOwnProperty / Object.hasOwn on ordinary, empty, array, proto
+            const proto = { inherited: 1 };
+            const obj = Object.create(proto);
+            obj.own = 42;
+            const empty = {};
+            const arr = [10, , 30];
+            const ho = [
+                Object.prototype.hasOwnProperty.call(obj, "own"),
+                Object.prototype.hasOwnProperty.call(obj, "inherited"),
+                Object.prototype.hasOwnProperty.call(obj, "missing"),
+                Object.hasOwn(obj, "own"),
+                Object.hasOwn(empty, "x"),
+                Object.hasOwn(arr, "0"),
+                Object.hasOwn(arr, "1"),
+                Object.hasOwn(arr, "2"),
+                Object.hasOwn(arr, "length"),
+            ].map((b) => (b ? 1 : 0)).join("");
+
+            // 3. Array.prototype.push on non-extensible / array with own props MUST NOT bypass check
+            const aNE = [1, 2];
+            aNE.extra = 9;
+            Object.preventExtensions(aNE);
+            let neThrew = 0;
+            try { aNE.push(3); } catch (_) { neThrew++; }
+            try { aNE.push(3, 4); } catch (_) { neThrew++; }
+
+            // 4. Map.get/has + Set.has (string & numeric & NaN & object keys) through 6-arg tail router
+            const mStr = new Map([["a", 1], ["b", 2], ["c", 3], ["d", 4], ["e", 5]]);
+            const mNum = new Map([[1, 10], [2, 20], [NaN, 30], [0, 40]]);
+            const ok = { k: 1 };
+            const mObj = new Map([[ok, 77]]);
+            const st = new Set(["x", "y", "z", "w", "v"]);
+            let coll = 0;
+            for (let i = 0; i < 20; i++) {
+                coll += mStr.get("d") + (mStr.has("z") ? 100 : 0);
+                coll += mNum.get(2) + mNum.get(NaN) + mNum.get(-0);
+                coll += mObj.get(ok);
+                coll += st.has("w") ? 1 : 0;
+                coll += st.has("nope") ? 100 : 0;
+            }
+
+            // 5. Throwing / exhausted spread `[...gen]` and `[...map]` (no double-execution on throw!)
+            let sideEffects = 0;
+            function* throwingGen() {
+                sideEffects++;
+                yield 1;
+                throw new Error("boom");
+            }
+            let caught = 0;
+            function runSpread(it) {
+                try {
+                    return [...it];
+                } catch (e) {
+                    caught++;
+                    return e.message;
+                }
+            }
+            let lastMsg = "";
+            for (let i = 0; i < 10; i++) {
+                lastMsg = runSpread(throwingGen());
+            }
+            // Also verify `[...map]` on a hot function with normal completion
+            function spreadMap(mp) { return [...mp]; }
+            let mapSpreadLen = 0;
+            for (let i = 0; i < 10; i++) {
+                mapSpreadLen += spreadMap(mStr).length;
+            }
+
+            globalThis.__out = JSON.stringify({
+                sw, ho, neThrew, neLen: aNE.length, coll, sideEffects, caught, lastMsg, mapSpreadLen,
+            });
+        "#;
+        let expected = r#"{"sw":"1101111110110011","ho":"100101011","neThrew":2,"neLen":2,"coll":3440,"sideEffects":10,"caught":10,"lastMsg":"boom","mapSpreadLen":50}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w25e gc_stress={gc_stress}");
+        }
+    }
 }

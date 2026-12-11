@@ -16,9 +16,14 @@ extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
 extern int ibex_try_array_from_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
-extern int ibex_try_coll_lookup_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_coll_lookup_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
+extern int ibex_try_has_own_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
+extern int ibex_try_str_starts_ends_with_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
 extern int ibex_try_coll_iter_create_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, uint64_t *out_res);
 extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_array_push_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern int ibex_try_array_slice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
@@ -56,7 +61,23 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     switch (bid) {
     case BID_MAP_GET: case BID_MAP_HAS: case BID_SET_HAS:
-        return ibex_try_coll_lookup_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+        if (__builtin_expect(slow_argc <= 0xffffu, 1))
+            return ibex_try_coll_lookup_fast(vm, cage, slow_this, slow_args, (bid << 16) | slow_argc, out_res);
+        return 0;
+    case BID_OBJECT_PROTO_HAS_OWN: case BID_OBJECT_HAS_OWN:
+        if (__builtin_expect(slow_argc <= 0xffffu, 1))
+            return ibex_try_has_own_fast(vm, cage, slow_this, slow_args, (bid << 16) | slow_argc, out_res);
+        return 0;
+    case BID_STRING_STARTS_WITH: case BID_STRING_ENDS_WITH:
+        if (__builtin_expect(slow_argc <= 0xffffu, 1))
+            return ibex_try_str_starts_ends_with_fast(vm, cage, slow_this, slow_args, (bid << 16) | slow_argc, out_res);
+        return 0;
+    case BID_ARRAY_PUSH:
+        return ibex_try_array_push_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    case BID_ARRAY_SLICE:
+        return ibex_try_array_slice_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    case BID_OBJECT_ASSIGN:
+        return ibex_try_object_assign_fast(vm, cage, slow_args, slow_argc, out_res);
     case BID_MAP_SET: case BID_MAP_DELETE:
     case BID_SET_ADD: case BID_SET_DELETE:
     case BID_MAP_CTOR: case BID_SET_CTOR: case BID_WEAKMAP_CTOR:
@@ -67,7 +88,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
         return ibex_try_coll_iter_create_fast(vm, cage, bid, slow_this, out_res);
     case BID_STRING_AT:
         return ibex_try_string_at_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
-    case BID_OBJECT_ASSIGN: case BID_ARRAY_PUSH: case BID_ARRAY_SLICE: case BID_ARRAY_FILL:
+    case BID_ARRAY_FILL:
     case BID_ARRAY_SHIFT: case BID_STRING_FROM_CHAR_CODE: case BID_FUNCTION_APPLY:
     case BID_PROMISE_RESOLVE: case BID_REFLECT_GET: case BID_DECODE_URI_COMPONENT:
     case BID_WEAKMAP_GET: case BID_WEAKMAP_SET: case BID_WEAKMAP_HAS:
@@ -380,22 +401,6 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                     }
                 }
             }
-        }
-    } break; case BID_STRING_STARTS_WITH: case BID_STRING_ENDS_WITH: if (slow_argc == 1u
-        && (slow_this & PTAG_MASK) == PTAG_STRING
-        && (slow_args[0] & PTAG_MASK) == PTAG_STRING) {
-        /* String.prototype.startsWith(66) / endsWith(67) inline C fast path for 1-byte strings */
-        const uint8_t *sa = cage + (uint32_t)slow_this;
-        const uint8_t *sb = cage + (uint32_t)slow_args[0];
-        uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
-        const uint8_t *da, *db; uint32_t la, lb, ba, bb;
-        if (((ma | mb) & FLAG_TWO_BYTE) == 0u
-            && str_raw_view(vm, cage, sa, ma, &da, &la, &ba) && str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)
-            && lb <= 4096u) {
-            uint32_t ok = (lb <= la)
-                && (lb == 0u || memcmp((bid == BID_STRING_STARTS_WITH) ? da : (da + (la - lb)), db, lb) == 0);
-            *out_res = ETAG_BOOL | (uint64_t)ok;
-            return 1;
         }
     } break; case BID_STRING_INCLUDES: case BID_STRING_INDEX_OF: if (slow_argc == 1u && ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1; if ((slow_argc == 1u || slow_argc == 2u)
         && (slow_this & PTAG_MASK) == PTAG_STRING
@@ -1291,49 +1296,6 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                             return 1;
                         }
                     }
-                }
-            }
-        }
-    } break; case BID_OBJECT_PROTO_HAS_OWN: case BID_OBJECT_HAS_OWN: if ((bid == BID_OBJECT_PROTO_HAS_OWN && slow_argc >= 1u) || (bid == BID_OBJECT_HAS_OWN && slow_argc >= 2u)) {
-        /* Object.prototype.hasOwnProperty / Object.hasOwn fast hit via by_val_get cache */
-        uint64_t ov = (bid == BID_OBJECT_PROTO_HAS_OWN) ? slow_this : slow_args[0];
-        uint64_t kv = (bid == BID_OBJECT_PROTO_HAS_OWN) ? slow_args[0] : slow_args[1];
-        if ((ov & PTAG_MASK) == PTAG_OBJECT && (kv & PTAG_MASK) == PTAG_STRING) {
-            const uint8_t *o = cage + (uint32_t)ov;
-            uint64_t ohdr; memcpy(&ohdr, o, 8);
-            if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
-                uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
-                if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
-                const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
-                if (be != NULL) {
-                    uint32_t bk = be->slot_kind >> 24;
-                    if (bk == PIC_OWN_INLINE || bk == PIC_OWN_GETTER) {
-                        *out_res = ETAG_TRUE;
-                        return 1;
-                    } else if ((bk == PIC_ABSENT && be->new_shape_id == 0u)
-                        || bk == PIC_PROTO_INLINE || bk == PIC_PROTO_OVERFLOW || bk == PIC_PROTO_GETTER) {
-                        *out_res = ETAG_FALSE;
-                        return 1;
-                    }
-                }
-            } else if (((uint32_t)ohdr & 0xffu) == CELL_ARRAY && (((uint32_t)ohdr) & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u) {
-                uint32_t idx;
-                if (parse_ascii_arr_idx(vm, cage, kv, &idx)) {
-                    uint32_t alen = (uint32_t)(ohdr >> 32);
-                    if (idx >= alen) { *out_res = ETAG_FALSE; return 1; }
-                    uint32_t st_off; memcpy(&st_off, o + 12, 4);
-                    if (st_off == 0u) { *out_res = ETAG_FALSE; return 1; }
-                    uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
-                    if (idx >= st_len) { *out_res = ETAG_FALSE; return 1; }
-                    if ((((uint32_t)ohdr) >> 16) == 0u) { *out_res = ETAG_TRUE; return 1; }
-                    uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
-                    *out_res = (sv != SV_EMPTY) ? ETAG_TRUE : ETAG_FALSE;
-                    return 1;
-                }
-                const uint8_t *sc = cage + (uint32_t)kv; uint32_t sm; memcpy(&sm, sc, 4);
-                const uint8_t *sd; uint32_t sl, sb;
-                if ((sm & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb) && sl == 6u && memcmp(sd, "length", 6) == 0) {
-                    *out_res = ETAG_TRUE; return 1;
                 }
             }
         }

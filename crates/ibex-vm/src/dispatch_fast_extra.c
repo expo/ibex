@@ -280,7 +280,7 @@ static inline uint32_t clamp_slice_rel(double d, uint32_t len) {
 
 /* @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — C Object.assign fast path */
 /* @ref LLP 0007.019#23-overflow-capable-objectassign14-pic_cachers-object_fastrs-dispatch_fast_extrac — multi-arg + overflow-capable C Object.assign fast path */
-static int ibex_try_object_assign_fast(
+int ibex_try_object_assign_fast(
     VmState *vm,
     uint8_t *cage,
     const uint64_t *slow_args,
@@ -455,7 +455,7 @@ static int ibex_try_array_shift_fast(
 }
 
 /* @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — C Array.prototype.slice fast path */
-static int ibex_try_array_slice_fast(
+int ibex_try_array_slice_fast(
     VmState *vm,
     uint8_t *cage,
     uint64_t slow_this,
@@ -981,7 +981,7 @@ int ibex_try_call_builtin_extra2(
 }
 
 /* @ref LLP 0007.017#24-spread-push-arrayappenditerable411--functionapply--arraypush-multi-arg-arraypush33--dense-arrayfill48-dispatch_fast_extrac-dispatch_callincc-dispatch_nativec-arrayrs-iter_opsrs-fast_pathsrs — C Array.prototype.push(x1..x16) with PackedDouble/PackedValues/HoleyValues + nursery growth */
-static int ibex_try_array_push_fast(
+int ibex_try_array_push_fast(
     VmState *vm,
     uint8_t *cage,
     uint64_t slow_this,
@@ -996,11 +996,11 @@ static int ibex_try_array_push_fast(
     uint8_t *arr = cage + arr_off;
     uint64_t ahdr; memcpy(&ahdr, arr, 8);
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-    uint32_t aproto, st_off;
-    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4);
+    uint32_t aproto, st_off, aprops;
+    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
     if (__builtin_expect((ameta & 0xffu) != CELL_ARRAY
                          || (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u
-                         || aproto != vm->array_proto, 0)) return 0;
+                         || aproto != vm->array_proto || aprops != 0u, 0)) return 0;
     if (slow_argc == 0u) { *out_res = f64_to_u64((double)alen); return 1; }
     uint16_t ek = (uint16_t)(ameta >> 16);
     if (ek > 2u) return 0;

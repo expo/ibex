@@ -333,18 +333,19 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
     return 1;
 }
 
-/* Lean fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)` split out of
- * `ibex_try_call_coll_fast` so hot lookups run with a tiny stack frame and direct string/number
- * dispatch without spilling for `Map.set`/`Set.add`/`Map.delete`/`IteratorNext`! */
+/* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
+ * Passing `(bid << 16) | slow_argc` packs 7 logical args into 6 register args so
+ * `ibex_try_call_native_fast` emits a zero-frame tail-call `jmp` (zero stack arg)! */
 int ibex_try_coll_lookup_fast(
     VmState *vm,
     uint8_t *cage,
-    uint32_t bid,
     uint64_t slow_this,
     const uint64_t *slow_args,
-    uint32_t slow_argc,
+    uint32_t bid_argc,
     uint64_t *out_res
 ) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
     if (__builtin_expect(slow_argc == 0u || (slow_this & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     uint64_t kv = slow_args[0];
     if (__builtin_expect((kv & PTAG_MASK) == PTAG_OBJECT, 0)) {
@@ -378,7 +379,7 @@ int ibex_try_coll_lookup_fast(
         if (__builtin_expect((kmeta & FLAG_TWO_BYTE) != 0u || !str_raw_view(vm, cage, ks, kmeta, &kd, &klen, &kb) || klen > 1024u, 0)) return 0;
         if (ht_off != 0u) {
             uint32_t khash; memcpy(&khash, ks + OFF_STR_INLINE_HASH, 4);
-            if (khash == 0u) {
+            if (__builtin_expect(khash == 0u, 0)) {
                 uint32_t h = 0x811c9dc5u;
                 for (uint32_t _i = 0u; _i < klen; _i++) { h ^= (uint32_t)kd[_i]; h *= 0x01000193u; }
                 khash = h;
@@ -494,3 +495,119 @@ int ibex_try_coll_lookup_fast(
     }
     return 0;
 }
+
+/* Lean 6-arg tail-callable fast path for `Object.prototype.hasOwnProperty(20)` / `Object.hasOwn(19)`. */
+int ibex_try_has_own_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
+    uint64_t ov, kv;
+    if (bid == BID_OBJECT_PROTO_HAS_OWN) {
+        if (__builtin_expect(slow_argc == 0u, 0)) return 0;
+        ov = slow_this; kv = slow_args[0];
+    } else {
+        if (__builtin_expect(slow_argc < 2u, 0)) return 0;
+        ov = slow_args[0]; kv = slow_args[1];
+    }
+    if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT || (kv & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *o = cage + (uint32_t)ov;
+    uint64_t ohdr; memcpy(&ohdr, o, 8);
+    uint32_t okind = (uint32_t)ohdr & 0xffu;
+    if (__builtin_expect(okind == CELL_OBJECT, 1)) {
+        uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
+        if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
+        const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
+        if (__builtin_expect(be != NULL, 1)) {
+            uint32_t bk = be->slot_kind >> 24;
+            if (bk == PIC_OWN_INLINE || bk == PIC_OWN_GETTER) {
+                *out_res = ETAG_TRUE;
+                return 1;
+            }
+            if ((bk == PIC_ABSENT && be->new_shape_id == 0u)
+                || bk == PIC_PROTO_INLINE || bk == PIC_PROTO_OVERFLOW || bk == PIC_PROTO_GETTER) {
+                *out_res = ETAG_FALSE;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (okind == CELL_ARRAY && (((uint32_t)ohdr) & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u) {
+        uint32_t idx;
+        if (parse_ascii_arr_idx(vm, cage, kv, &idx)) {
+            uint32_t alen = (uint32_t)(ohdr >> 32);
+            if (idx >= alen) { *out_res = ETAG_FALSE; return 1; }
+            uint32_t st_off; memcpy(&st_off, o + 12, 4);
+            if (st_off == 0u) { *out_res = ETAG_FALSE; return 1; }
+            uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
+            if (idx >= st_len) { *out_res = ETAG_FALSE; return 1; }
+            if ((((uint32_t)ohdr) >> 16) == 0u) { *out_res = ETAG_TRUE; return 1; }
+            uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
+            *out_res = (sv != SV_EMPTY) ? ETAG_TRUE : ETAG_FALSE;
+            return 1;
+        }
+        const uint8_t *sc = cage + (uint32_t)kv; uint32_t sm; memcpy(&sm, sc, 4);
+        const uint8_t *sd; uint32_t sl, sb;
+        if ((sm & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb) && sl == 6u && memcmp(sd, "length", 6) == 0) {
+            *out_res = ETAG_TRUE; return 1;
+        }
+    }
+    return 0;
+}
+
+/* Lean 6-arg tail-callable fast path for `String.prototype.startsWith(66)` / `endsWith(67)`
+ * supporting both 1-arg and 2-arg `pos`/`endPos` (eliminates Prettier's 64 `startsWith(t, e)` slow calls!). */
+int ibex_try_str_starts_ends_with_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t slow_this,
+    const uint64_t *slow_args,
+    uint32_t bid_argc,
+    uint64_t *out_res
+) {
+    uint32_t bid = bid_argc >> 16;
+    uint32_t slow_argc = bid_argc & 0xffffu;
+    if (__builtin_expect((slow_argc != 1u && slow_argc != 2u)
+        || (slow_this & PTAG_MASK) != PTAG_STRING
+        || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *sa = cage + (uint32_t)slow_this;
+    const uint8_t *sb = cage + (uint32_t)slow_args[0];
+    uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
+    const uint8_t *da, *db; uint32_t la, lb, ba, bb;
+    if (__builtin_expect(((ma | mb) & FLAG_TWO_BYTE) != 0u
+        || !str_raw_view(vm, cage, sa, ma, &da, &la, &ba)
+        || !str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)
+        || lb > 4096u, 0)) return 0;
+    if (bid == BID_STRING_STARTS_WITH) {
+        uint32_t pos = 0u;
+        if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+            if (__builtin_expect(slow_args[1] >= FIRST_TAG_BITS, 0)) return 0;
+            double d = u64_to_f64(slow_args[1]);
+            if (d != d || d <= 0.0) pos = 0u;
+            else if (d >= (double)la) pos = la;
+            else if (d <= 2147483647.0) pos = (uint32_t)(int32_t)d;
+            else return 0;
+        }
+        uint32_t ok = (lb <= la - pos) && (lb == 0u || memcmp(da + pos, db, lb) == 0);
+        *out_res = ETAG_BOOL | (uint64_t)ok;
+        return 1;
+    }
+    uint32_t end = la;
+    if (slow_argc == 2u && slow_args[1] != ETAG_UNDEFINED) {
+        if (__builtin_expect(slow_args[1] >= FIRST_TAG_BITS, 0)) return 0;
+        double d = u64_to_f64(slow_args[1]);
+        if (d != d || d <= 0.0) end = 0u;
+        else if (d >= (double)la) end = la;
+        else if (d <= 2147483647.0) end = (uint32_t)(int32_t)d;
+        else return 0;
+    }
+    uint32_t ok = (lb <= end) && (lb == 0u || memcmp(da + (end - lb), db, lb) == 0);
+    *out_res = ETAG_BOOL | (uint64_t)ok;
+    return 1;
+}
+
