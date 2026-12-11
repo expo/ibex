@@ -950,3 +950,38 @@ function benchMain() {
 "#;
     assert_eq!(run_script(src).unwrap(), "ok");
 }
+
+#[test]
+fn deferred_fn_decl_by_value_and_bitop_immediates() {
+    // Unreachable hoisted FunctionDeclarations in a factory function defer NewClosure so
+    // unmutated consts declared above them are captured by value (0 LoadCell instructions).
+    let factory_src = r#"
+function makeAdder(scale) {
+  const A = scale(10);
+  const B = scale(20);
+  function add(x) {
+    let v = x | 0;
+    v >>>= 1;
+    return ((v + A) ^ 0) + (0 | B);
+  }
+  return add;
+}
+function benchMain() { return makeAdder((n) => n * 3)(15); }
+"#;
+    let bytes = compile_and_verify(factory_src);
+    let ops = fn_opcodes(&bytes, "add");
+    assert!(
+        !ops.contains(&Opcode::LoadCell),
+        "factory consts captured by unreachable hoisted fn should be by-value (got {ops:?})"
+    );
+    assert!(
+        ops.contains(&Opcode::ShlI8) && ops.contains(&Opcode::UShrI8),
+        "x | 0, x ^ 0, 0 | x and v >>>= 1 should lower to ShlI8 / UShrI8 (got {ops:?})"
+    );
+    assert!(
+        !ops.contains(&Opcode::BitOr) && !ops.contains(&Opcode::BitXor) && !ops.contains(&Opcode::UShr),
+        "zero-immediate bitops and constant compound shift should not emit reg-reg ops (got {ops:?})"
+    );
+    // (15 >>> 1) + 30 + 60 = 7 + 90 = 97
+    assert_eq!(run_script(factory_src).unwrap(), "97");
+}
