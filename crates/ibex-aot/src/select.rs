@@ -297,6 +297,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::MulN { .. }
                     | DecodedOp::DivN { .. }
                     | DecodedOp::AddI8N { .. }
+                    | DecodedOp::IncDec { .. }
                     | DecodedOp::BitAndI8N { .. }
                     | DecodedOp::BitAndU16N { .. }
                     | DecodedOp::ShlI8 { .. }

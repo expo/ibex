@@ -447,6 +447,7 @@ extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_unop(VmState *vm, uint32_t op, uint64_t a) IBEX_COLD;
 extern double ibex_slow_to_number(VmState *vm, uint64_t v) IBEX_COLD;
+extern uint64_t ibex_slow_inc_dec(VmState *vm, uint64_t src, int32_t delta) IBEX_COLD;
 extern uint32_t ibex_slow_to_bool(VmState *vm, uint64_t v) IBEX_COLD;
 extern uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint32_t ibex_slow_abstract_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
@@ -611,7 +612,10 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     if (tag == STAG_BOXED_DOUBLE) {
         uint64_t u;
         memcpy(&u, cage + (sv & ~7u) + 8, 8);
-        if (__builtin_expect(u >= FIRST_TAG_BITS, 0)) u = CANONICAL_NAN_BITS;
+        /* Integer-ALU exact NaN check: any NaN (positive/negative, any payload) has abs_bits > +Inf. */
+        if (__builtin_expect((u << 1) > UINT64_C(0xffe0000000000000), 0)) {
+            u = CANONICAL_NAN_BITS;
+        }
         return u;
     }
     switch (tag) {

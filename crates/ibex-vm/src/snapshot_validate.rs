@@ -470,7 +470,8 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 BoxedDouble".into()));
                     }
                     let bits = rd_i64_le(buf, off + 8) as u64;
-                    if bits >= FIRST_TAG_BITS {
+                    let d = f64::from_bits(bits);
+                    if bits >= FIRST_TAG_BITS || (d.is_nan() && bits != ibex_value::CANONICAL_NAN_BITS) {
                         return Err(VmError::Verify(
                             "IBS0 BoxedDouble carries non-canonical NaN tag bits".into(),
                         ));

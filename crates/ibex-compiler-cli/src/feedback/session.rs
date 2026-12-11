@@ -411,6 +411,9 @@ fn local_git_changed_file_count(project_dir: &Path, base_head: Option<&str>) -> 
     files.len()
 }
 
+/// Failure count, first epoch, last epoch, error codes, first event id.
+type FailureStreak = (usize, u64, u64, BTreeSet<String>, String);
+
 pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEvaluation {
     let dir = session_dir(project_dir, &meta.session_id);
     let cli_lines = read_jsonl::<CliTelemetryLine>(&dir.join("telemetry.jsonl"));
@@ -424,8 +427,7 @@ pub fn evaluate_session_audit(project_dir: &Path, meta: &SessionMeta) -> AuditEv
     let mut telemetry_events = Vec::new();
     let mut cli_failures = 0usize;
     let mut uncoded_cli_failures = 0usize;
-    let mut open_streak: BTreeMap<(String, Option<String>), (usize, u64, u64, BTreeSet<String>, String)> =
-        BTreeMap::new();
+    let mut open_streak: BTreeMap<(String, Option<String>), FailureStreak> = BTreeMap::new();
 
     for line in &cli_lines {
         let key = (line.verb.clone(), line.target.clone());
