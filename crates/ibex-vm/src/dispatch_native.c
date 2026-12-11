@@ -15,6 +15,7 @@ extern int ibex_try_regexp_w23_fast(VmState *vm, uint8_t *cage, const RegExpFast
 extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *re, uint32_t str_off, const uint8_t *sdata, uint32_t slen, uint32_t rli, uint64_t *out_res);
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
+extern int ibex_try_array_from_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
@@ -72,6 +73,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     case BID_ARRAY_UNSHIFT: return ibex_try_array_unshift_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_ARRAY_SPLICE: return ibex_try_array_splice_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_ARRAY_FLAT: return ibex_try_array_flat1_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
+    case BID_ARRAY_FROM: return ibex_try_array_from_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_STRING_TRIM_END: return ibex_try_str_trim_end_fast(vm, cage, slow_this, out_res);
     case BID_SYMBOL_FOR: return ibex_try_symbol_for_fast(vm, cage, slow_args, slow_argc, out_res);
     case BID_MAP_CLEAR: case BID_SET_CLEAR: return ibex_try_coll_clear_fast(vm, cage, bid, slow_this, out_res);

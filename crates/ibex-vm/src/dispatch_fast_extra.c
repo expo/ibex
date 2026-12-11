@@ -114,8 +114,8 @@ int ibex_try_call_coll_obj_fast(
         uint32_t is_weak = (bid == BID_WEAKMAP_SET);
         uint32_t exp_kind = is_weak ? CELL_WEAKMAP : (is_map ? CELL_MAP : CELL_SET);
         if (__builtin_expect(ck != exp_kind || (cmeta >> 16) != 0u, 0)) return 0;
-        uint32_t val_sv = SV_UNDEFINED;
-        if (is_map && !pack_sv_noalloc(slow_argc >= 2u ? slow_args[1] : ETAG_UNDEFINED, &val_sv)) return 0;
+        uint32_t saved_nptr = vm->nursery_ptr, val_sv = SV_UNDEFINED;
+        if (is_map && !try_pack_sv_fast(vm, cage, slow_argc >= 2u ? slow_args[1] : ETAG_UNDEFINED, &val_sv)) { vm->nursery_ptr = saved_nptr; return 0; }
         uint32_t ent_off, ht_off, cpad;
         memcpy(&ent_off, col + 12, 4);
         memcpy(&ht_off, col + 24, 4);

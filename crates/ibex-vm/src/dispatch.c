@@ -370,37 +370,6 @@ static __attribute__((noinline)) int ibex_try_push_getter_frame(
     return 1;
 }
 
-static __attribute__((noinline)) int ibex_try_put_arr_len(
-    uint8_t *cage, uint8_t *obj, uint64_t ohdr, const PicEntry *e, uint64_t vv
-) {
-    uint32_t meta = (uint32_t)ohdr;
-    if ((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u || (meta >> 16) > 1u || vv >= FIRST_TAG_BITS) return 0;
-    uint32_t aprops; memcpy(&aprops, obj + 16, 4);
-    if (aprops != 0u || e->shape_id != SYNTH_SHAPE_ARRAY || (e->kind_epoch & 0xffu) != PIC_ARRAY_LEN_PUT) return 0;
-    double nd = u64_to_f64(vv);
-    uint32_t cur_len = (uint32_t)(ohdr >> 32);
-    if (!(nd >= 0.0 && nd <= (double)cur_len) || (double)(uint32_t)nd != nd) return 0;
-    uint32_t nlen = (uint32_t)nd;
-    uint32_t st_off; memcpy(&st_off, obj + 12, 4);
-    if (st_off != 0u) {
-        uint8_t *st = cage + st_off;
-        uint32_t st_cap, st_len; memcpy(&st_cap, st + 4, 4); memcpy(&st_len, st + 8, 4);
-        if (st_len > st_cap) return 0;
-        if (nlen < st_len) {
-            if ((meta >> 16) != 0u) {
-                if (st_len - nlen > 64u) return 0;
-                uint32_t emp = SV_EMPTY;
-                for (uint32_t _i = nlen; _i < st_len; _i++) {
-                    memcpy(st + 16 + (size_t)_i * 4u, &emp, 4);
-                }
-            }
-            memcpy(st + 8, &nlen, 4);
-        }
-    }
-    memcpy(obj + 4, &nlen, 4);
-    return 1;
-}
-
 static __attribute__((noinline)) int ibex_try_array_push_empty_sv(
     VmState *vm, uint8_t *cage, uint32_t arr_off, uint8_t *ar, uint32_t meta, uint64_t vv
 ) {
@@ -1235,6 +1204,7 @@ L_call_getter_slow: {
             slow_aot_fn = gfm->aot_fn; slow_aot_nxt = gnxt; slow_aot_code = gcode;
             goto L_call_aot_slow;
         }
+        IBEX_JIT_MAYBE_CALL(gnxt->fn_id, gnxt, gcode)
         fp = gnxt; regs = gnxt->regs; ics = gfm->ics;
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(gcode); }
         NEXT_AT(gcode);
@@ -1264,6 +1234,7 @@ L_call_setter_slow: {
             slow_aot_fn = sfm->aot_fn; slow_aot_nxt = snxt; slow_aot_code = scode;
             goto L_call_aot_slow;
         }
+        IBEX_JIT_MAYBE_CALL(snxt->fn_id, snxt, scode)
         fp = snxt; regs = snxt->regs; ics = sfm->ics;
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
         NEXT_AT(scode);
@@ -1287,6 +1258,7 @@ L_call_proxy_get_slow: {
             slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
             goto L_call_aot_slow;
         }
+        IBEX_JIT_MAYBE_CALL(pnxt->fn_id, pnxt, pcode)
         fp = pnxt; regs = pnxt->regs; ics = pfm->ics;
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(pcode); }
         NEXT_AT(pcode);
@@ -1386,11 +1358,13 @@ L_call_native_slow: {
                     regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
                 }
-            } else if (__builtin_expect((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH, 0)) {
+            } else if (__builtin_expect((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST || nbid == BID_ARRAY_FLAT_MAP || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH, 0)) {
                 uint64_t hres = ETAG_UNDEFINED;
                 uint32_t _tb = budget; int hk = (nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
                     ? ibex_try_coll_foreach_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &hres)
-                    : ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &hres); budget = _tb;
+                    : ((nbid == BID_ARRAY_FLAT_MAP)
+                        ? ibex_try_array_flat_map_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_args, slow_argc, &_tb, &hres)
+                        : ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &hres)); budget = _tb;
                 cage = vm->cage_base;
                 if (hk == 1) {
                     regs[slow_dst] = hres;

@@ -441,6 +441,78 @@ pub unsafe extern "C" fn ibex_slow_iter_extract_result(
     }
 }
 
+/// ES2024 `Array.prototype.flatMap` Proxy element helper called from `ibex_try_array_flat_map_fast`.
+/// Returns 0 on success, 1 on throw/OOM.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_flat_map_push_proxy(
+    state: *mut VmState,
+    out_arr_raw: u64,
+    proxy_raw: u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let out_arr = Value(out_arr_raw);
+    let proxy = Value(proxy_raw);
+    let mut scope = vm.root_scope();
+    let h_out = scope.root(out_arr);
+    let h_px = scope.root(proxy);
+    let is_arr = match crate::es2024_wave2::is_array_es2024(scope.vm(), proxy) {
+        Ok(b) => b,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            return 1;
+        }
+    };
+    let px_live = scope.get(h_px);
+    if !is_arr {
+        let out_ptr = scope.get_ptr(h_out);
+        if crate::array::array_push(scope.vm(), out_ptr, px_live).is_err() {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return 1;
+        }
+        return 0;
+    }
+    let len = match crate::array_generic::to_length(scope.vm(), px_live) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(scope);
+            set_throw(vm, e);
+            return 1;
+        }
+    };
+    for j in 0..len {
+        let px_c = scope.get(h_px);
+        let has = match crate::array_generic::elem_has(scope.vm(), px_c, j) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(scope);
+                set_throw(vm, e);
+                return 1;
+            }
+        };
+        if !has {
+            continue;
+        }
+        let px_c = scope.get(h_px);
+        let elem = match crate::array_generic::elem_get(scope.vm(), px_c, j) {
+            Ok(v) => v,
+            Err(e) => {
+                drop(scope);
+                set_throw(vm, e);
+                return 1;
+            }
+        };
+        let out_ptr = scope.get_ptr(h_out);
+        if crate::array::array_push(scope.vm(), out_ptr, elem).is_err() {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return 1;
+        }
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_slow_iter_close(state: *mut VmState, iter_raw: u64, flags: u32) {

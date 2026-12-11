@@ -541,7 +541,15 @@ int ibex_try_array_sort_fast(
 
     uint32_t cmp_off = (uint32_t)cmp_v;
     uint64_t cl_hdr; memcpy(&cl_hdr, cage + cmp_off, 8);
-    if (__builtin_expect((uint8_t)cl_hdr != CELL_CLOSURE, 0)) return 0;
+    uint8_t ckind = (uint8_t)cl_hdr;
+    if (alen <= 1u) {
+        if (ckind == CELL_CLOSURE || ckind == CELL_NATIVE_FN) {
+            *out_res = arr_v;
+            return 1;
+        }
+        return 0;
+    }
+    if (__builtin_expect(ckind != CELL_CLOSURE, 0)) return 0;
     uint32_t cl_mod; memcpy(&cl_mod, cage + cmp_off + 20, 4);
     if (__builtin_expect(cl_mod != vm->cur_module_id, 0)) return 0;
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
@@ -550,15 +558,15 @@ int ibex_try_array_sort_fast(
     if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL
         || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
-    if (alen <= 1u) {
-        *out_res = arr_v;
-        return 1;
-    }
-
     uint32_t st_off; memcpy(&st_off, ao + 12, 4);
     if (__builtin_expect(st_off == 0u, 0)) return 0;
     uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
     if (__builtin_expect(alen > st_len, 0)) return 0;
+
+    /* Zero-bytecode specialized C sort for `(a, b) => a - b` and `(a, b) => a.p - b.p`. */
+    if (ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
+        return 1;
+    }
 
     /* Pre-scan for holes or `undefined` (ES2024 sorts undefineds to end without calling cmp). */
     if (ek == 0u) {
@@ -862,14 +870,16 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_ARRAY_FIND_LAST || nbid == BID_ARRAY_FLAT_MAP || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)
                     ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
                     : ((nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
                         ? ibex_try_coll_foreach_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)
-                        : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res));
+                        : ((nbid == BID_ARRAY_FLAT_MAP)
+                            ? ibex_try_array_flat_map_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
+                            : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)));
                 vm->fuel_budget_left = budget;
                 if (k == 1) return out_res;
                 if (k == 2) return ETAG_UNDEFINED;

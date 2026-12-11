@@ -109,6 +109,7 @@
 #define PIC_ADD_OVERFLOW    17u
 #define PIC_OWN_SETTER      18u
 #define PIC_PROTO_SETTER    19u
+#define PIC_ARRAY_ADD_PROP  20u
 #define CALL_FRAME_SUPER_FLAG 0x40000000u
 #define SYNTH_SHAPE_STRING  0xffffff01u
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
@@ -510,14 +511,7 @@ extern int32_t ibex_jit_deopt_to_interp(VmState *vm, CallFrame *fp, uint32_t deo
 #ifdef IBEX_JIT
 extern IbexAotFn ibex_slow_jit_compile(VmState *vm, uint32_t fn_id) IBEX_COLD;
 #endif
-extern int32_t ibex_aot_main(
-    const uint8_t *ibc_ptr,
-    size_t ibc_len,
-    uint64_t expected_hash,
-    uint32_t abi_version,
-    const IbexAotFn *fns_ptr,
-    size_t num_fns
-);
+extern int32_t ibex_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const IbexAotFn *fns_ptr, size_t num_fns);
 
 IBEX_ALWAYS_INLINE uint16_t rd_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 IBEX_ALWAYS_INLINE int16_t rd_i16(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }

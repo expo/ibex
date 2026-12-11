@@ -1221,12 +1221,10 @@ extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64
 extern int ibex_try_await_promise_pending_fast(VmState *vm, uint8_t *cage, const uint64_t *args, uint32_t argc, uint64_t *out_val) IBEX_COLD;
 extern int ibex_try_coll_grow_and_insert_fast(VmState *vm, uint8_t *cage, uint32_t col_off, uint32_t is_map, uint32_t key_sv, uint32_t val_sv, uint32_t khash) IBEX_COLD;
 extern int ibex_try_new_set_from_array_fast(VmState *vm, uint8_t *cage, uint64_t arg0, uint64_t *out_res) IBEX_COLD;
-extern int ibex_try_new_map_from_array_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint64_t arg0,
-    uint64_t *out_res
-) IBEX_COLD;
+extern int ibex_try_new_map_from_array_fast(VmState *vm, uint8_t *cage, uint64_t arg0, uint64_t *out_res) IBEX_COLD;
+extern int ibex_try_array_sort_specialized_fast(const VmState *vm, uint8_t *cage, const FuncExecMeta *cfm, uint32_t ek, uint32_t alen, uint32_t st_off, uint64_t arr_v, uint64_t *out_res);
+extern int ibex_try_array_flat_map_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res) IBEX_COLD;
+extern int ibex_try_put_arr_len_or_prop(VmState *vm, uint8_t *cage, uint32_t obj_off, uint8_t *obj, uint64_t ohdr, const PicEntry *e, uint64_t vv) IBEX_COLD;
 extern int ibex_try_ta_fill_byte_fast(
     const VmState *vm,
     const uint8_t *cage,

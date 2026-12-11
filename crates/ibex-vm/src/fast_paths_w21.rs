@@ -1282,4 +1282,101 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "wave24 gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave25a_specialized_sort_array_from_flat_map_array_add_prop_and_float_map_set() {
+        let src = r#"
+            // 1. Specialized zero-bytecode PackedDouble sort (a-b, b-a, stability, len<=1 unverified cmp)
+            const cmpAsc = (a, b) => a - b;
+            const cmpDesc = (a, b) => b - a;
+            const single = [42].sort((x, y) => x - y);
+            const nums = [30, 5, -2.5, 100, 0, 5, 12.25];
+            nums.sort(cmpAsc);
+            const numsDesc = [30, 5, -2.5, 100, 0, 5, 12.25];
+            numsDesc.sort(cmpDesc);
+            // NaN fallback must still match ES2024 without crashing
+            const withNan = [3, NaN, 1, 2];
+            withNan.sort(cmpAsc);
+
+            // 2. Specialized zero-bytecode object-prop sort: a.p - b.p, b.p - a.p, destructured ({score:a},{score:b})=>b-a (stable!)
+            const byScore = ({ score: a }, { score: b }) => b - a;
+            const byX = (a, b) => a.x - b.x;
+            // Warm IC once, then run multiple times to hit specialized C sort
+            let scoreOrder = "";
+            for (let r = 0; r < 4; r++) {
+                const items = [
+                    { id: "a", score: 1.5, x: 10 },
+                    { id: "b", score: 3.25, x: 2 },
+                    { id: "c", score: 1.5, x: 7 },
+                    { id: "d", score: 0.75, x: 2 },
+                    { id: "e", score: 3.25, x: 1 },
+                ];
+                items.sort(byScore);
+                if (r === 3) scoreOrder = items.map((it) => it.id).join("");
+            }
+            let xOrder = "";
+            for (let r = 0; r < 4; r++) {
+                const pts = [{ id: 1, x: 9 }, { id: 2, x: 3 }, { id: 3, x: 3 }, { id: 4, x: 1 }];
+                pts.sort(byX);
+                if (r === 3) xOrder = pts.map((p) => p.id).join("");
+            }
+
+            // 3. Pure-C Array.from(Set / Map / Map.keys / Map.values / dense Array / exhausted iter)
+            const m = new Map([["k1", 10], ["k2", 20], ["k3", 30]]);
+            const s = new Set(["x", "y", "z"]);
+            const fromSet = Array.from(s);
+            const fromMapKeys = Array.from(m.keys());
+            const fromMapVals = Array.from(m.values());
+            const fromMap = Array.from(m);
+            const fromArr = Array.from([1.5, 2.5, 3.5]);
+            const it = m.keys();
+            const firstDrain = Array.from(it);
+            const secondDrain = Array.from(it);
+
+            // 4. Pure-C Array.prototype.flatMap (dense arrays, scalars, empty, Proxy array, + chained .filter())
+            const fm1 = [1, 2, 3].flatMap((x) => [x, x * 10]);
+            const fm2 = ["a", "", "b"].flatMap((x) => (x ? [x, x.toUpperCase()] : [])).filter((x) => x.length > 0);
+            const fm3 = [].flatMap((x) => [x]);
+            const pxArr = new Proxy([8, 9], {});
+            const fmProxy = [1].flatMap(() => pxArr);
+
+            // 5. PIC_ARRAY_ADD_PROP on clean ArrayCell (`.startIndex` pattern) + read back + freeze guard
+            let idxSum = 0;
+            for (let i = 0; i < 8; i++) {
+                const matches = ["a", "b"];
+                matches.startIndex = i * 3 + 1;
+                idxSum += matches.startIndex + matches.length;
+            }
+            let frozeThrew = false;
+            try {
+                const fa = Object.freeze([1]);
+                fa.startIndex = 5;
+            } catch (e) {
+                frozeThrew = e instanceof TypeError;
+            }
+
+            // 6. Map.set with boxed-double float values (string, int, and object keys)
+            const fmMap = new Map();
+            const oKey = { tag: 1 };
+            for (let i = 0; i < 6; i++) {
+                fmMap.set("k" + i, i + 0.125);
+                fmMap.set(i, i + 0.375);
+            }
+            fmMap.set(oKey, 9.625);
+            const floatMapSum = fmMap.get("k5") + fmMap.get(5) + fmMap.get(oKey);
+
+            globalThis.__out = JSON.stringify({
+                single, nums, numsDesc, nanOk: withNan.filter((v) => isNaN(v)).length === 1 && withNan.length === 4,
+                scoreOrder, xOrder,
+                fromSet, fromMapKeys, fromMapVals, fromMap, fromArr, firstDrain, secondDrain,
+                fm1, fm2, fm3, fmProxy,
+                idxSum, frozeThrew, floatMapSum
+            });
+        "#;
+        let expected = r#"{"single":[42],"nums":[-2.5,0,5,5,12.25,30,100],"numsDesc":[100,30,12.25,5,5,0,-2.5],"nanOk":true,"scoreOrder":"beacd","xOrder":"4231","fromSet":["x","y","z"],"fromMapKeys":["k1","k2","k3"],"fromMapVals":[10,20,30],"fromMap":[["k1",10],["k2",20],["k3",30]],"fromArr":[1.5,2.5,3.5],"firstDrain":["k1","k2","k3"],"secondDrain":[],"fm1":[1,10,2,20,3,30],"fm2":["a","A","b","B"],"fm3":[],"fmProxy":[8,9],"idxSum":108,"frozeThrew":true,"floatMapSum":20.125}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "wave25a gc_stress={gc_stress}");
+        }
+    }
 }

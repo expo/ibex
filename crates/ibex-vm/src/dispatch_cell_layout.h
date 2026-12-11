@@ -188,6 +188,7 @@
 #define BID_OBJECT_PROTO_TO_STRING  21u
 #define BID_ARRAY_CTOR              30u
 #define BID_ARRAY_IS_ARRAY          31u
+#define BID_ARRAY_FROM              32u
 #define BID_ARRAY_PUSH              33u
 #define BID_ARRAY_POP               34u
 #define BID_ARRAY_SLICE             35u
@@ -285,6 +286,7 @@
 #define BID_ARRAY_UNSHIFT           272u
 #define BID_ARRAY_SPLICE            273u
 #define BID_ARRAY_FLAT              274u
+#define BID_ARRAY_FLAT_MAP          275u
 #define BID_ARRAY_FIND_INDEX        276u
 #define BID_ARRAY_FIND_LAST         277u
 #define BID_ARRAY_AT                279u

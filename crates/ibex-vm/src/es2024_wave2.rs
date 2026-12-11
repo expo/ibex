@@ -507,11 +507,12 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
         if length > u32::MAX as u64 {
             return Err(scope.vm().make_range_error("Invalid array length"));
         }
-        let arr = crate::array::alloc_array(
-            scope.vm(),
-            (length as usize).min(64),
-            ibex_heap::ElementsKind::HoleyValues,
-        )
+        let ek = if length == 0 {
+            ibex_heap::ElementsKind::PackedValues
+        } else {
+            ibex_heap::ElementsKind::HoleyValues
+        };
+        let arr = crate::array::alloc_array(scope.vm(), (length as usize).min(64), ek)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         crate::array::array_set_length(scope.vm(), arr, length as u32)
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -767,10 +768,13 @@ pub(crate) fn builtin_array_from_es2024(
     if has_map && !crate::proxy::is_callable(vm, map_fn) {
         return Err(vm.make_type_error("Array.from mapFn is not a function"));
     }
-    if !has_map
-        && let Some(res) = crate::array::try_array_from_collection_iter(vm, this_val, items)
-    {
-        return res;
+    if !has_map {
+        if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+            crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+        if let Some(res) = crate::array::try_array_from_collection_iter(vm, this_val, items) {
+            return res;
+        }
     }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(this_val);

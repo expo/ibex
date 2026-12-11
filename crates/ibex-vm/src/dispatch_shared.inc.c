@@ -522,7 +522,7 @@ L_put_by_id_body: {
                 }
             }
         } else if ((meta & 0xffu) == CELL_ARRAY) {
-            if (ibex_try_put_arr_len(cage, obj, ohdr, ics[sh_u8].entries, vv)) {
+            if (ibex_try_put_arr_len_or_prop(vm, cage, obj_off, obj, ohdr, ics[sh_u8].entries, vv)) {
                 NEXT_AT(ip + OP_LENGTHS[*ip]);
             }
         } else if ((meta & 0xffu) == CELL_REGEXP && (meta & FLAG_FROZEN) == 0u) {

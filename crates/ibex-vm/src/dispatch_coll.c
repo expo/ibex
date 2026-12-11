@@ -180,11 +180,13 @@ int ibex_try_call_coll_fast(
             uint32_t ent_off, ht_off, cpad;
             memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4); memcpy(&ht_off, col + OFF_COLL_HT, 4); memcpy(&cpad, col + OFF_COLL_PAD, 4);
             if (cpad != 0u && cpad != vm->obj_hash_epoch) return 0;
+            uint32_t saved_nptr = vm->nursery_ptr;
             uint32_t key_sv, val_sv = SV_UNDEFINED;
             uint64_t kv = slow_args[0];
             if (kv < FIRST_TAG_BITS && u64_to_f64(kv) == 0.0) kv = 0ull; /* SameValueZero: -0 -> +0 */
-            int ok_sv = pack_sv_noalloc(kv, &key_sv)
-                && (!is_map || pack_sv_noalloc(slow_argc >= 2u ? slow_args[1] : ETAG_UNDEFINED, &val_sv));
+            int ok_sv = try_pack_sv_fast(vm, cage, kv, &key_sv)
+                && (!is_map || try_pack_sv_fast(vm, cage, slow_argc >= 2u ? slow_args[1] : ETAG_UNDEFINED, &val_sv));
+            if (!ok_sv) vm->nursery_ptr = saved_nptr;
             if (ent_off != 0u && ok_sv) {
                 uint8_t *ent = cage + ent_off;
                 uint32_t ecap, elen; memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);

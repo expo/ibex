@@ -27,6 +27,7 @@ pub const PIC_ARRAY_LEN_PUT: u32 = 16;
 pub const PIC_ADD_OVERFLOW: u32 = 17;
 pub const PIC_OWN_SETTER: u32 = 18;
 pub const PIC_PROTO_SETTER: u32 = 19;
+pub const PIC_ARRAY_ADD_PROP: u32 = 20;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;

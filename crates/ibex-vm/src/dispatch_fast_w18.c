@@ -1123,30 +1123,23 @@ int ibex_try_array_hof_fast(
     memcpy(&ast_off, a0 + 12, 4);
     memcpy(&aprops, a0 + 16, 4);
     if (__builtin_expect((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
-        || ek > 1u || aprops != 0u || aproto != vm->array_proto || len > 256u, 0)) return 0;
+        || ek > 1u || aprops != 0u || aproto != vm->array_proto || len > 1024u, 0)) return 0;
 
     uint64_t cb_v = args[0];
     if (__builtin_expect((cb_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     const uint8_t *cl = cage + (uint32_t)cb_v;
     uint64_t cw0; memcpy(&cw0, cl, 8);
-    if (__builtin_expect((uint8_t)cw0 != CELL_CLOSURE, 0)) return 0;
-    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4);
-    uint32_t cfid = (uint32_t)(cw0 >> 32);
-    if (__builtin_expect(cl_mod != vm->cur_module_id || cfid >= vm->num_funcs, 0)) return 0;
-    FuncExecMeta *cfm = &vm->funcs[cfid];
-    if (__builtin_expect(cfm->code == NULL
-        || (cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
-        || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
-
-    /* Empty-array zero-callback fast paths (after validating callable!). */
+    uint8_t ckind = (uint8_t)cw0;
+    /* Empty-array zero-callback fast paths BEFORE requiring verified cfm->code! */
     if (len == 0u) {
+        if (ckind != CELL_CLOSURE && ckind != CELL_NATIVE_FN) return 0;
         if (nbid == BID_ARRAY_REDUCE) {
             if (argc < 2u) return 0; /* throws TypeError in Rust */
             *out_res = args[1];
             return 1;
         }
         if (nbid == BID_ARRAY_FIND_INDEX) { *out_res = f64_to_u64(-1.0); return 1; }
-        if (nbid == BID_ARRAY_FOR_EACH || nbid == BID_ARRAY_FIND) { *out_res = ETAG_UNDEFINED; return 1; }
+        if (nbid == BID_ARRAY_FOR_EACH || nbid == BID_ARRAY_FIND || nbid == BID_ARRAY_FIND_LAST) { *out_res = ETAG_UNDEFINED; return 1; }
         if (nbid == BID_ARRAY_SOME) { *out_res = ETAG_FALSE; return 1; }
         if (nbid == BID_ARRAY_EVERY) { *out_res = ETAG_TRUE; return 1; }
         /* map / filter -> empty array */
@@ -1164,6 +1157,14 @@ int ibex_try_array_hof_fast(
         *out_res = PTAG_OBJECT | (uint64_t)off;
         return 1;
     }
+    if (__builtin_expect(ckind != CELL_CLOSURE, 0)) return 0;
+    uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4);
+    uint32_t cfid = (uint32_t)(cw0 >> 32);
+    if (__builtin_expect(cl_mod != vm->cur_module_id || cfid >= vm->num_funcs, 0)) return 0;
+    FuncExecMeta *cfm = &vm->funcs[cfid];
+    if (__builtin_expect(cfm->code == NULL
+        || (cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u
+        || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     uint32_t start_i = 0u;
     uint64_t init_out_acc = ETAG_UNDEFINED;
