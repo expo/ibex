@@ -100,13 +100,14 @@ if [[ "$HAS_A2" -eq 1 ]]; then
   python3 - "$A2_JSON" <<'PY'
 import json, sys
 a2 = json.loads(sys.argv[1])
-assert a2["lean_approved"] >= 249 and a2["lean_total"] >= 252, f"A2 Lean coverage regressed: {a2}"
+assert a2["lean_approved"] >= 251 and a2["lean_total"] >= 252, f"A2 Lean coverage regressed: {a2}"
 print(f"[sync-laser] A2 Lean coverage verified: {a2['lean_approved']}/{a2['lean_total']}")
 PY
   for cf in "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_cfg.c"; do
     grep -q '^#include "laser_rt.h"$' "$cf" || { echo "error: missing #include \"laser_rt.h\" in $cf" >&2; exit 1; }
     ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
   done
+  cmp -s "$A1_DIR/laser_rt.h" "$A2_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A2" >&2; exit 1; }
 fi
 
 # 4. Optionally build A3 (`ibex-vm`) if present on this branch.
@@ -118,16 +119,22 @@ if [[ "$HAS_A3" -eq 1 ]]; then
   python3 - "$A3_JSON" <<'PY'
 import json, sys
 a3 = json.loads(sys.argv[1])
-assert a3["lean_approved"] == a3["lean_total"] and a3["lean_total"] >= 6, f"A3 Lean coverage regressed: {a3}"
+assert a3["lean_approved"] == a3["lean_total"] and a3["lean_total"] >= 8, f"A3 Lean coverage regressed: {a3}"
 print(f"[sync-laser] A3 Lean coverage verified: {a3['lean_approved']}/{a3['lean_total']}")
 PY
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   diff -ru "$IBEX_ROOT/crates/ibex-seam/src/laser" "$A1_DIR"
-  [[ "$HAS_A2" -eq 1 ]] && diff -ru "$IBEX_ROOT/crates/ibex-bc/src/laser" "$A2_DIR"
+  if [[ "$HAS_A2" -eq 1 ]]; then
+    diff -ru "$IBEX_ROOT/crates/ibex-bc/src/laser" "$A2_DIR"
+    cmp -s "$IBEX_ROOT/crates/ibex-seam/src/laser/laser_rt.h" "$IBEX_ROOT/crates/ibex-bc/src/laser/laser_rt.h" || {
+      echo "error: ibex-seam/src/laser/laser_rt.h and ibex-bc/src/laser/laser_rt.h drifted!" >&2
+      exit 1
+    }
+  fi
   [[ "$HAS_A3" -eq 1 ]] && diff -u "$IBEX_ROOT/crates/ibex-vm/src/laser/dispatch_arith_laser.h" "$A3_DIR/dispatch_arith_laser.h"
-  echo "[sync-laser] --check-only PASSED (100% byte-identical)"
+  echo "[sync-laser] --check-only PASSED (100% byte-identical + laser_rt.h parity verified)"
   exit 0
 fi
 

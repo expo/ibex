@@ -471,5 +471,188 @@ mod tests {
         let v_cell = verify_module_header(&cell_escape_bytes).unwrap();
         assert!(verify_function(&v_cell, 0).is_err());
         assert!(laser_verify::verify_module_full(&cell_escape_bytes).is_err());
+
+        // 7. Expanded Step 7.2 parity harness across adversarial verify_tests / pass12 fixtures:
+        //    - LoadCell on non-cell register -> both Rust & Laser reject!
+        let make_1fn = |num_regs: u16, num_upvals: u16, code: Vec<u8>| -> Vec<u8> {
+            let mut mb = ModuleBuilder::new();
+            let s = mb.intern_string("m");
+            mb.add_function(FuncBuild {
+                name_str: s,
+                num_regs,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues: num_upvals,
+                flags: 0,
+                code,
+                handlers: vec![],
+            });
+            mb.set_entry(0);
+            mb.finish()
+        };
+        let mut e_lc = Emitter::new();
+        e_lc.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        e_lc.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        e_lc.emit_u8(Opcode::Ret, 1);
+        let b_lc = make_1fn(2, 0, e_lc.finish());
+        assert!(verify_function(&verify_module_header(&b_lc).unwrap(), 0).is_err());
+        assert!(laser_verify::verify_module_full(&b_lc).is_err());
+
+        //    - StoreCell on non-cell register -> both reject!
+        let mut e_sc = Emitter::new();
+        e_sc.emit_u8_i8(Opcode::LoadI8, 0, 7);
+        e_sc.emit_u8_u8(Opcode::StoreCell, 0, 0);
+        e_sc.emit_u8(Opcode::Ret, 0);
+        let b_sc = make_1fn(2, 0, e_sc.finish());
+        assert!(verify_function(&verify_module_header(&b_sc).unwrap(), 0).is_err());
+        assert!(laser_verify::verify_module_full(&b_sc).is_err());
+
+        //    - Entry function with num_upvalues > 0 -> both reject!
+        let mut e_eu = Emitter::new();
+        e_eu.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        e_eu.emit_u8(Opcode::Ret, 0);
+        let b_eu = make_1fn(1, 1, e_eu.finish());
+        assert!(verify_function(&verify_module_header(&b_eu).unwrap(), 0).is_err());
+        assert!(laser_verify::verify_module_full(&b_eu).is_err());
+
+        //    - SetClosureUpval on non-closure register -> both reject!
+        let mut e_cl = Emitter::new();
+        e_cl.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e_cl.emit_u8_u8_u8(Opcode::SetClosureUpval, 0, 0, 0);
+        e_cl.emit_u8(Opcode::Ret, 0);
+        let b_cl = make_1fn(2, 0, e_cl.finish());
+        assert!(verify_function(&verify_module_header(&b_cl).unwrap(), 0).is_err());
+        assert!(laser_verify::verify_module_full(&b_cl).is_err());
+
+        //    - PutOwnBySlot on non-object register -> both reject!
+        let mut e_po = Emitter::new();
+        e_po.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e_po.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 0);
+        e_po.emit_u8(Opcode::Ret, 0);
+        let b_po = make_1fn(2, 0, e_po.finish());
+        assert!(verify_function(&verify_module_header(&b_po).unwrap(), 0).is_err());
+        assert!(laser_verify::verify_module_full(&b_po).is_err());
+
+        //    - num_upvalues = 256 (> 255) -> both reject!
+        let mut e_u256 = Emitter::new();
+        e_u256.emit0(Opcode::RetUndef);
+        let mut mb_u256 = ModuleBuilder::new();
+        let sm = mb_u256.intern_string("main");
+        let sc = mb_u256.intern_string("child");
+        mb_u256.add_function(FuncBuild {
+            name_str: sm,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        mb_u256.add_function(FuncBuild {
+            name_str: sc,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 256,
+            flags: 0,
+            code: e_u256.finish(),
+            handlers: vec![],
+        });
+        mb_u256.set_entry(0);
+        let b_u256 = mb_u256.finish();
+        assert!(verify_function(&verify_module_header(&b_u256).unwrap(), 1).is_err());
+        assert!(laser_verify::verify_module_full(&b_u256).is_err());
+
+        //    - Closure upvalue cell-type violation: `inner` reads upval 0 via `LoadCell` while
+        //      `outer` supplies a non-cell into `SetClosureUpval` -> BOTH Rust and Laser A2 reject!
+        //      (Laser A2 conservatively rejects `LoadCell` on `GetUpval` until inter-procedural
+        //      `UpvalDemands` is modeled — meaning A2 is fail-closed on uninitialized/non-cell
+        //      upvalues, whereas valid cell-capturing closures remain an explicit A2 adoption gap!)
+        let mut mb_gap = ModuleBuilder::new();
+        let si = mb_gap.intern_string("inner");
+        let so = mb_gap.intern_string("outer");
+        let mut ei = Emitter::new();
+        ei.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        ei.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        ei.emit_u8(Opcode::Ret, 1);
+        let inner_id = mb_gap.add_function(FuncBuild {
+            name_str: si,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ei.finish(),
+            handlers: vec![],
+        });
+        let mut eo = Emitter::new();
+        eo.emit_u8_i8(Opcode::LoadI8, 0, 99);
+        eo.emit_u8_u16_u8(Opcode::NewClosure, 1, inner_id, 1);
+        eo.emit_u8_u8_u8(Opcode::SetClosureUpval, 1, 0, 0);
+        eo.emit_u8(Opcode::Ret, 1);
+        let outer_id = mb_gap.add_function(FuncBuild {
+            name_str: so,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: eo.finish(),
+            handlers: vec![],
+        });
+        mb_gap.set_entry(outer_id as u32);
+        let b_gap = mb_gap.finish();
+        assert_eq!(
+            verify_function(&verify_module_header(&b_gap).unwrap(), outer_id as u32)
+                .unwrap_err()
+                .kind,
+            "inst.cell_type"
+        );
+        assert!(laser_verify::verify_module_full(&b_gap).is_err());
+
+        //    - Valid cell-capturing closure (Rust accepts via `UpvalDemands` fixpoint; Laser A2
+        //      currently rejects conservatively because `ibc_cfg.lsr` is intra-procedural — explicit
+        //      documented gap keeping A2 opt-in until cross-function `UpvalDemands` is ported!):
+        let mut mb_ok_cl = ModuleBuilder::new();
+        let si2 = mb_ok_cl.intern_string("inner");
+        let so2 = mb_ok_cl.intern_string("outer");
+        let mut ei2 = Emitter::new();
+        ei2.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        ei2.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        ei2.emit_u8(Opcode::Ret, 1);
+        let inner2 = mb_ok_cl.add_function(FuncBuild {
+            name_str: si2,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ei2.finish(),
+            handlers: vec![],
+        });
+        let mut eo2 = Emitter::new();
+        eo2.emit_u8_i8(Opcode::LoadI8, 0, 99);
+        eo2.emit_u8_u8(Opcode::NewCell, 1, 0);
+        eo2.emit_u8_u16_u8(Opcode::NewClosure, 2, inner2, 1);
+        eo2.emit_u8_u8_u8(Opcode::SetClosureUpval, 2, 0, 1);
+        eo2.emit_u8(Opcode::Ret, 2);
+        let outer2 = mb_ok_cl.add_function(FuncBuild {
+            name_str: so2,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: eo2.finish(),
+            handlers: vec![],
+        });
+        mb_ok_cl.set_entry(outer2 as u32);
+        let b_ok_cl = mb_ok_cl.finish();
+        let v_ok_cl = verify_module_header(&b_ok_cl).unwrap();
+        assert!(verify_function(&v_ok_cl, inner2 as u32).is_ok());
+        assert!(verify_function(&v_ok_cl, outer2 as u32).is_ok());
+        // Conservative fail-closed rejection in intra-procedural A2 (documented adoption gap):
+        assert!(laser_verify::verify_module_full(&b_ok_cl).is_err());
     }
 }
