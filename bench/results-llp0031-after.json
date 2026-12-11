@@ -1,6 +1,6 @@
 {
   "meta": {
-    "date": "2026-12-11T04:06:49.808Z",
+    "date": "2026-12-11T05:02:08.027Z",
     "samples": 5,
     "engines": [
       "ibex",
@@ -13,149 +13,149 @@
     "r1_r2": {
       "ibex": {
         "parityHash": "113000:175000:350000:83500:9437484",
-        "peakRssMiB": 19.05,
-        "text_c1_ms": 152.89,
-        "text_c1_rps": 6541,
-        "json_c1_ms": 170.59,
-        "json_c1_rps": 5862,
-        "json_c8_ms": 106.78,
-        "json_c8_rps": 18730,
-        "mcp_c1_ms": 80.2,
-        "mcp_c1_rps": 6234,
-        "sse3m_ms": 20.29
+        "peakRssMiB": 19.1,
+        "text_c1_ms": 149.39,
+        "text_c1_rps": 6694,
+        "json_c1_ms": 154.49,
+        "json_c1_rps": 6473,
+        "json_c8_ms": 97.43,
+        "json_c8_rps": 20527,
+        "mcp_c1_ms": 76.01,
+        "mcp_c1_rps": 6578,
+        "sse3m_ms": 19.89
       },
       "bun": {
         "parityHash": "113000:175000:350000:83500:9437484",
-        "peakRssMiB": 56.84,
-        "text_c1_ms": 81.04,
-        "text_c1_rps": 12339,
-        "json_c1_ms": 84.26,
-        "json_c1_rps": 11868,
-        "json_c8_ms": 96.39,
-        "json_c8_rps": 20748,
-        "mcp_c1_ms": 47.52,
-        "mcp_c1_rps": 10521,
-        "sse3m_ms": 31.43
+        "peakRssMiB": 57.16,
+        "text_c1_ms": 78.83,
+        "text_c1_rps": 12685,
+        "json_c1_ms": 83.06,
+        "json_c1_rps": 12040,
+        "json_c8_ms": 96.05,
+        "json_c8_rps": 20822,
+        "mcp_c1_ms": 47.63,
+        "mcp_c1_rps": 10497,
+        "sse3m_ms": 21.84
       },
       "node": {
         "parityHash": "113000:175000:350000:83500:9437484",
-        "peakRssMiB": 72.24,
-        "text_c1_ms": 81.54,
-        "text_c1_rps": 12264,
-        "json_c1_ms": 91.59,
-        "json_c1_rps": 10918,
-        "json_c8_ms": 97.28,
-        "json_c8_rps": 20560,
-        "mcp_c1_ms": 50.04,
-        "mcp_c1_rps": 9991,
-        "sse3m_ms": 10.15
+        "peakRssMiB": 72.05,
+        "text_c1_ms": 77.7,
+        "text_c1_rps": 12870,
+        "json_c1_ms": 82.64,
+        "json_c1_rps": 12100,
+        "json_c8_ms": 93.69,
+        "json_c8_rps": 21346,
+        "mcp_c1_ms": 49.25,
+        "mcp_c1_rps": 10151,
+        "sse3m_ms": 7.58
       }
     },
     "r3": {
       "ibex": {
         "parityHash": "51364300:100197788",
-        "insert10kMs": 19.62,
-        "all100x1kMs": 40.46,
-        "get20kMs": 33.9,
-        "peakRssMiB": 18.47
+        "insert10kMs": 17.35,
+        "all100x1kMs": 39.57,
+        "get20kMs": 33.07,
+        "peakRssMiB": 18.73
       },
       "bun": {
         "parityHash": "51364300:100197788",
-        "insert10kMs": 11.3,
-        "all100x1kMs": 47.2,
-        "get20kMs": 21.18,
-        "peakRssMiB": 70.5
+        "insert10kMs": 11.4,
+        "all100x1kMs": 47.71,
+        "get20kMs": 21.14,
+        "peakRssMiB": 70.63
       },
       "node": {
         "parityHash": "51364300:100197788",
-        "insert10kMs": 15.6,
-        "all100x1kMs": 120.02,
-        "get20kMs": 51.39,
-        "peakRssMiB": 70.35
+        "insert10kMs": 15.66,
+        "all100x1kMs": 107.17,
+        "get20kMs": 51.58,
+        "peakRssMiB": 66.85
       }
     },
     "r4": {
       "ibex": {
         "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
-        "hexMs": 10.48,
-        "base64Ms": 11.12,
-        "searchMs": 4.24,
+        "hexMs": 3.54,
+        "base64Ms": 2.16,
+        "searchMs": 4.33,
         "shaSingleMs": 10.3,
-        "shaChunkedMs": 10.39,
-        "tseMs": 0.9,
-        "zlibMs": 8.89,
-        "peakRssMiB": 17.05
+        "shaChunkedMs": 10.38,
+        "tseMs": 0.92,
+        "zlibMs": 8.8,
+        "peakRssMiB": 16.91
       },
       "bun": {
         "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
         "hexMs": 5.99,
         "base64Ms": 3.18,
-        "searchMs": 2.72,
+        "searchMs": 2.73,
         "shaSingleMs": 10.42,
-        "shaChunkedMs": 10.28,
+        "shaChunkedMs": 10.29,
         "tseMs": 0.52,
-        "zlibMs": 5.43,
+        "zlibMs": 5.3,
         "peakRssMiB": 72.75
       },
       "node": {
         "parityHash": "2631800:2631800:65001000:b7f7ba5ce5463b3c:b7f7ba5ce5463b3c:500:2621670",
-        "hexMs": 8.93,
-        "base64Ms": 1.67,
-        "searchMs": 2.88,
-        "shaSingleMs": 10.78,
-        "shaChunkedMs": 10.28,
-        "tseMs": 17.98,
-        "zlibMs": 11.07,
-        "peakRssMiB": 64.82
+        "hexMs": 8.91,
+        "base64Ms": 1.71,
+        "searchMs": 2.89,
+        "shaSingleMs": 10.79,
+        "shaChunkedMs": 10.27,
+        "tseMs": 17.79,
+        "zlibMs": 11.27,
+        "peakRssMiB": 65.04
       }
     },
     "r5": {
       "ibex": {
         "parityHash": "141890:83886085:10000",
-        "read1kMs": 7.91,
-        "write16mMs": 133.53,
-        "read16mMs": 53.57,
-        "readdirMs": 13.93,
-        "peakRssMiB": 75.94
+        "read1kMs": 7.9,
+        "write16mMs": 20.58,
+        "read16mMs": 51.24,
+        "readdirMs": 10.98,
+        "peakRssMiB": 76.07
       },
       "bun": {
         "parityHash": "141890:83886085:10000",
-        "read1kMs": 5.38,
-        "write16mMs": 21.1,
-        "read16mMs": 40.4,
-        "readdirMs": 7.8,
-        "peakRssMiB": 123.5
+        "read1kMs": 5.36,
+        "write16mMs": 20.5,
+        "read16mMs": 37.56,
+        "readdirMs": 7.93,
+        "peakRssMiB": 123.63
       },
       "node": {
         "parityHash": "141890:83886085:10000",
-        "read1kMs": 9.48,
-        "write16mMs": 134.56,
-        "read16mMs": 50.16,
-        "readdirMs": 39.11,
-        "peakRssMiB": 122.65
+        "read1kMs": 9.9,
+        "write16mMs": 129.15,
+        "read16mMs": 48.87,
+        "readdirMs": 38.33,
+        "peakRssMiB": 122.72
       }
     },
     "r6": {
       "ibex": {
         "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
-        "cssMs": 17.05,
-        "xmlMs": 12.07,
-        "logMs": 14.08,
-        "peakRssMiB": 17.09
+        "cssMs": 18.59,
+        "xmlMs": 12.6,
+        "logMs": 15.23,
+        "peakRssMiB": 17.23
       },
       "bun": {
         "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
         "cssMs": 4.65,
-        "xmlMs": 5.71,
-        "logMs": 3.76,
-        "peakRssMiB": 52.13
+        "xmlMs": 5.67,
+        "logMs": 3.66,
+        "peakRssMiB": 52.25
       },
       "node": {
         "parityHash": "246620:309360:390400:a|undefined|a;ab|a|b;axb|x",
-        "cssMs": 6.6,
-        "xmlMs": 4.26,
-        "logMs": 3.94,
-        "peakRssMiB": 58.17
+        "cssMs": 6.88,
+        "xmlMs": 4.43,
+        "logMs": 3.79,
+        "peakRssMiB": 58.01
       }
     }
   }

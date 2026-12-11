@@ -29,18 +29,24 @@ const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const B64_STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-#[inline(always)]
-fn hex_nibble(b: u8) -> i8 {
-    match b {
-        b'0'..=b'9' => (b - b'0') as i8,
-        b'a'..=b'f' => (b - b'a' + 10) as i8,
-        b'A'..=b'F' => (b - b'A' + 10) as i8,
-        _ => -1,
+const HEX_DEC_LUT: [i8; 256] = {
+    let mut lut = [-1i8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        lut[b'0' as usize + i] = i as i8;
+        i += 1;
     }
-}
+    let mut a = 0usize;
+    while a < 6 {
+        lut[b'a' as usize + a] = (10 + a) as i8;
+        lut[b'A' as usize + a] = (10 + a) as i8;
+        a += 1;
+    }
+    lut
+};
 
-const B64_DEC_LUT: [i8; 128] = {
-    let mut lut = [-1i8; 128];
+const B64_DEC_LUT: [i8; 256] = {
+    let mut lut = [-1i8; 256];
     let mut i = 0usize;
     while i < 26 {
         lut[b'A' as usize + i] = i as i8;
@@ -59,27 +65,191 @@ const B64_DEC_LUT: [i8; 128] = {
     lut
 };
 
+#[inline(always)]
+fn hex_nibble(b: u8) -> i8 {
+    HEX_DEC_LUT[b as usize]
+}
+
 fn encode_hex_bytes(src: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; src.len() * 2];
-    for (i, &b) in src.iter().enumerate() {
-        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
-        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    let out_len = src.len() * 2;
+    let mut out = Vec::with_capacity(out_len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(out_len);
+    }
+    let dst = out.as_mut_ptr();
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 runtime-verified above; `out` has `src.len() * 2` writable bytes.
+        i = unsafe { encode_hex_avx2(src, dst) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if src.len() - i >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above; `out` has `src.len() * 2` writable bytes.
+        i += unsafe { encode_hex_ssse3(&src[i..], dst.add(i * 2)) };
+    }
+    while i < src.len() {
+        let b = src[i];
+        unsafe {
+            *dst.add(i * 2) = HEX_LOWER[(b >> 4) as usize];
+            *dst.add(i * 2 + 1) = HEX_LOWER[(b & 0x0f) as usize];
+        }
+        i += 1;
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_hex_avx2(src: &[u8], dst: *mut u8) -> usize {
+    use std::arch::x86_64::*;
+    let lut128 = unsafe { _mm_loadu_si128(HEX_LOWER.as_ptr() as *const __m128i) };
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let mask_lo = _mm256_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let len = src.len();
+    while i + 32 <= len {
+        let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
+        let hi_nib = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_lo);
+        let lo_nib = _mm256_and_si256(v, mask_lo);
+        let hi_asc = _mm256_shuffle_epi8(lut, hi_nib);
+        let lo_asc = _mm256_shuffle_epi8(lut, lo_nib);
+        let u_lo = _mm256_unpacklo_epi8(hi_asc, lo_asc);
+        let u_hi = _mm256_unpackhi_epi8(hi_asc, lo_asc);
+        // Reorder 128-bit lanes: [u_lo.lo, u_hi.lo] = bytes 0..15, [u_lo.hi, u_hi.hi] = bytes 16..31.
+        let out0 = _mm256_permute2x128_si256(u_lo, u_hi, 0x20);
+        let out1 = _mm256_permute2x128_si256(u_lo, u_hi, 0x31);
+        unsafe {
+            _mm256_storeu_si256(dst.add(i * 2) as *mut __m256i, out0);
+            _mm256_storeu_si256(dst.add(i * 2 + 32) as *mut __m256i, out1);
+        }
+        i += 32;
+    }
+    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn encode_hex_ssse3(src: &[u8], dst: *mut u8) -> usize {
+    use std::arch::x86_64::*;
+    let lut = unsafe { _mm_loadu_si128(HEX_LOWER.as_ptr() as *const __m128i) };
+    let mask_lo = _mm_set1_epi8(0x0f);
+    let mut i = 0usize;
+    let len = src.len();
+    while i + 16 <= len {
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        let hi_nib = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+        let lo_nib = _mm_and_si128(v, mask_lo);
+        let hi_asc = _mm_shuffle_epi8(lut, hi_nib);
+        let lo_asc = _mm_shuffle_epi8(lut, lo_nib);
+        let out_lo = _mm_unpacklo_epi8(hi_asc, lo_asc);
+        let out_hi = _mm_unpackhi_epi8(hi_asc, lo_asc);
+        unsafe {
+            _mm_storeu_si128(dst.add(i * 2) as *mut __m128i, out_lo);
+            _mm_storeu_si128(dst.add(i * 2 + 16) as *mut __m128i, out_hi);
+        }
+        i += 16;
+    }
+    i
 }
 
 fn decode_hex_bytes(src: &[u8]) -> Vec<u8> {
     let pairs = src.len() >> 1;
     let mut out = Vec::with_capacity(pairs);
-    for i in 0..pairs {
-        let hi = hex_nibble(src[i * 2]);
-        let lo = hex_nibble(src[i * 2 + 1]);
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if pairs >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            out.set_len(pairs);
+            i = decode_hex_ssse3(src, pairs, out.as_mut_ptr());
+            out.set_len(i);
+        }
+    }
+    // Fast 8-pair unrolled LUT decode fallback / tail.
+    while i + 8 <= pairs {
+        let p = &src[i * 2..i * 2 + 16];
+        let mut h = [0i8; 8];
+        let mut l = [0i8; 8];
+        let mut bad = 0i8;
+        for k in 0..8 {
+            h[k] = HEX_DEC_LUT[p[k * 2] as usize];
+            l[k] = HEX_DEC_LUT[p[k * 2 + 1] as usize];
+            bad |= h[k] | l[k];
+        }
+        if bad < 0 {
+            break;
+        }
+        let mut block = [0u8; 8];
+        for k in 0..8 {
+            block[k] = ((h[k] as u8) << 4) | (l[k] as u8);
+        }
+        out.extend_from_slice(&block);
+        i += 8;
+    }
+    while i < pairs {
+        let hi = HEX_DEC_LUT[src[i * 2] as usize];
+        let lo = HEX_DEC_LUT[src[i * 2 + 1] as usize];
         if hi < 0 || lo < 0 {
             break;
         }
         out.push(((hi as u8) << 4) | (lo as u8));
+        i += 1;
     }
     out
+}
+
+/// SSSE3 32-hex-char -> 16-byte decoder; bails cleanly to scalar tail on any invalid hex char.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn decode_hex_ssse3(src: &[u8], pairs: usize, dst: *mut u8) -> usize {
+    use std::arch::x86_64::*;
+    let zero_off = _mm_set1_epi8(b'0' as i8);
+    let nine_plus_1 = _mm_set1_epi8(10);
+    let lc_mask = _mm_set1_epi8(0x20);
+    let a_off = _mm_set1_epi8(b'a' as i8);
+    let six = _mm_set1_epi8(6);
+    let ten = _mm_set1_epi8(10);
+    let mul_pack = _mm_set1_epi16(0x0110);
+    let pack_shuf = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    let mut i = 0usize;
+    while i + 16 <= pairs {
+        let v0 = unsafe { _mm_loadu_si128(src.as_ptr().add(i * 2) as *const __m128i) };
+        let v1 = unsafe { _mm_loadu_si128(src.as_ptr().add(i * 2 + 16) as *const __m128i) };
+        // Decode 16 chars -> 16 nibbles + validity check for each vector:
+        let mut nibs = [_mm_setzero_si128(); 2];
+        for (idx, v) in [v0, v1].iter().enumerate() {
+            // Check high bit clear (ASCII < 128)
+            let d = _mm_sub_epi8(*v, zero_off);
+            let is_dig = _mm_and_si128(
+                _mm_cmpgt_epi8(nine_plus_1, d),
+                _mm_cmpgt_epi8(d, _mm_set1_epi8(-1)),
+            );
+            let lc = _mm_or_si128(*v, lc_mask);
+            let a = _mm_sub_epi8(lc, a_off);
+            let is_hex = _mm_and_si128(
+                _mm_cmpgt_epi8(six, a),
+                _mm_cmpgt_epi8(a, _mm_set1_epi8(-1)),
+            );
+            let valid = _mm_or_si128(is_dig, is_hex);
+            if _mm_movemask_epi8(valid) != 0xffff {
+                return i;
+            }
+            let a_val = _mm_add_epi8(a, ten);
+            let nib = _mm_or_si128(_mm_and_si128(is_dig, d), _mm_and_si128(is_hex, a_val));
+            // Combine pairs: byte0 * 16 + byte1 via maddubs_epi16(nib, 0x0110)
+            let paired = _mm_maddubs_epi16(nib, mul_pack);
+            nibs[idx] = _mm_shuffle_epi8(paired, pack_shuf);
+        }
+        let combined = _mm_unpacklo_epi64(nibs[0], nibs[1]);
+        unsafe {
+            _mm_storeu_si128(dst.add(i) as *mut __m128i, combined);
+        }
+        i += 16;
+    }
+    i
 }
 
 fn encode_b64_bytes(src: &[u8], url_safe: bool) -> Vec<u8> {
@@ -92,45 +262,135 @@ fn encode_b64_bytes(src: &[u8], url_safe: bool) -> Vec<u8> {
         src.len().div_ceil(3) * 4
     };
     let mut out = Vec::with_capacity(out_len);
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        out.set_len(out_len);
+    }
+    let dst = out.as_mut_ptr();
     let mut i = 0usize;
+    let mut o = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above; `out` has `out_len` writable bytes.
+        let (si, so) = unsafe { encode_b64_ssse3(src, dst, url_safe) };
+        i = si;
+        o = so;
+    }
     while i + 3 <= src.len() {
         let n = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8) | (src[i + 2] as u32);
-        out.push(table[((n >> 18) & 63) as usize]);
-        out.push(table[((n >> 12) & 63) as usize]);
-        out.push(table[((n >> 6) & 63) as usize]);
-        out.push(table[(n & 63) as usize]);
+        unsafe {
+            *dst.add(o) = table[((n >> 18) & 63) as usize];
+            *dst.add(o + 1) = table[((n >> 12) & 63) as usize];
+            *dst.add(o + 2) = table[((n >> 6) & 63) as usize];
+            *dst.add(o + 3) = table[(n & 63) as usize];
+        }
         i += 3;
+        o += 4;
     }
     if rem == 1 {
         let n = (src[i] as u32) << 16;
-        out.push(table[((n >> 18) & 63) as usize]);
-        out.push(table[((n >> 12) & 63) as usize]);
-        if !url_safe {
-            out.push(b'=');
-            out.push(b'=');
+        unsafe {
+            *dst.add(o) = table[((n >> 18) & 63) as usize];
+            *dst.add(o + 1) = table[((n >> 12) & 63) as usize];
+            if !url_safe {
+                *dst.add(o + 2) = b'=';
+                *dst.add(o + 3) = b'=';
+            }
         }
     } else if rem == 2 {
         let n = ((src[i] as u32) << 16) | ((src[i + 1] as u32) << 8);
-        out.push(table[((n >> 18) & 63) as usize]);
-        out.push(table[((n >> 12) & 63) as usize]);
-        out.push(table[((n >> 6) & 63) as usize]);
-        if !url_safe {
-            out.push(b'=');
+        unsafe {
+            *dst.add(o) = table[((n >> 18) & 63) as usize];
+            *dst.add(o + 1) = table[((n >> 12) & 63) as usize];
+            *dst.add(o + 2) = table[((n >> 6) & 63) as usize];
+            if !url_safe {
+                *dst.add(o + 3) = b'=';
+            }
         }
     }
     out
 }
 
+/// Wojciech Muła / Daniel Lemire SSSE3 12-byte -> 16-char Base64 encoder.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn encode_b64_ssse3(src: &[u8], dst: *mut u8, url_safe: bool) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    // Shuffle 12 input bytes into 4 x 32-bit lanes matching `[b1, b0, b2, b1]` per 3-byte group.
+    let shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+    let mask0 = _mm_set1_epi32(0x0fc0_fc00u32 as i32);
+    let mul0 = _mm_set1_epi32(0x0400_0040u32 as i32);
+    let mask1 = _mm_set1_epi32(0x003f_03f0u32 as i32);
+    let mul1 = _mm_set1_epi32(0x0100_0010u32 as i32);
+    let sub51 = _mm_set1_epi8(51);
+    let cmp26 = _mm_set1_epi8(26);
+    let v13 = _mm_set1_epi8(13);
+    // Reduced index: 26..51 -> 0 (+71), 52..61 -> 1..10 (-4), 62 -> 11 (-19/-17),
+    // 63 -> 12 (-16/+32), 0..25 -> 13 (+65).
+    let off_lut = if url_safe {
+        _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0)
+    } else {
+        _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0)
+    };
+    let mut i = 0usize;
+    let mut o = 0usize;
+    // Need 16 readable bytes at `src.as_ptr().add(i)` for unaligned 128-bit load.
+    while i + 16 <= src.len() {
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        let s = _mm_shuffle_epi8(v, shuf);
+        let t0 = _mm_and_si128(s, mask0);
+        let t1 = _mm_mulhi_epu16(t0, mul0);
+        let t2 = _mm_and_si128(s, mask1);
+        let t3 = _mm_mullo_epi16(t2, mul1);
+        let idx = _mm_or_si128(t1, t3);
+
+        let r0 = _mm_subs_epu8(idx, sub51);
+        let less26 = _mm_cmpgt_epi8(cmp26, idx);
+        let lut_idx = _mm_add_epi8(r0, _mm_and_si128(less26, v13));
+        let ascii = _mm_add_epi8(idx, _mm_shuffle_epi8(off_lut, lut_idx));
+        unsafe {
+            _mm_storeu_si128(dst.add(o) as *mut __m128i, ascii);
+        }
+        i += 12;
+        o += 16;
+    }
+    (i, o)
+}
+
 fn decode_b64_bytes(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity((src.len() * 3) / 4);
-    let mut buf: u32 = 0;
-    let mut count: u32 = 0;
-    for &c in src {
-        if c == b'=' {
+    let cap = (src.len() * 3) / 4 + 4;
+    let mut out = Vec::with_capacity(cap);
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 20 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above; `out` has `(src.len() * 3) / 4 + 4` writable bytes
+        // so the 16-byte store per 12 decoded bytes stays strictly within capacity.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            out.set_len(cap);
+            let (si, so) = decode_b64_ssse3(src, out.as_mut_ptr());
+            out.set_len(so);
+            i = si;
+        }
+    }
+    // Fast 4-char quad loop: skips per-byte branch when all 4 chars are valid Base64 (99.9% of inputs).
+    while i + 4 <= src.len() {
+        let c0 = B64_DEC_LUT[src[i] as usize];
+        let c1 = B64_DEC_LUT[src[i + 1] as usize];
+        let c2 = B64_DEC_LUT[src[i + 2] as usize];
+        let c3 = B64_DEC_LUT[src[i + 3] as usize];
+        if (c0 | c1 | c2 | c3) < 0 {
             break;
         }
-        if c >= 128 {
-            continue;
+        let n = ((c0 as u32) << 18) | ((c1 as u32) << 12) | ((c2 as u32) << 6) | (c3 as u32);
+        out.extend_from_slice(&[((n >> 16) & 0xff) as u8, ((n >> 8) & 0xff) as u8, (n & 0xff) as u8]);
+        i += 4;
+    }
+    let mut buf: u32 = 0;
+    let mut count: u32 = 0;
+    for &c in &src[i..] {
+        if c == b'=' {
+            break;
         }
         let v = B64_DEC_LUT[c as usize];
         if v < 0 {
@@ -139,9 +399,11 @@ fn decode_b64_bytes(src: &[u8]) -> Vec<u8> {
         buf = (buf << 6) | (v as u32);
         count += 1;
         if count == 4 {
-            out.push(((buf >> 16) & 0xff) as u8);
-            out.push(((buf >> 8) & 0xff) as u8);
-            out.push((buf & 0xff) as u8);
+            out.extend_from_slice(&[
+                ((buf >> 16) & 0xff) as u8,
+                ((buf >> 8) & 0xff) as u8,
+                (buf & 0xff) as u8,
+            ]);
             buf = 0;
             count = 0;
         }
@@ -155,16 +417,129 @@ fn decode_b64_bytes(src: &[u8]) -> Vec<u8> {
     out
 }
 
-fn byte_length_b64(src: &[u8]) -> usize {
-    let mut valid = 0usize;
-    for &c in src {
-        if c == b'=' {
+/// SSSE3 16-char -> 12-byte Base64 decoder (handles both standard `+`/`/` and URL-safe `-`/`_`);
+/// falls back cleanly to scalar loop on `=` padding, whitespace, or non-Base64 chars.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn decode_b64_ssse3(src: &[u8], dst: *mut u8) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let upper_a = _mm_set1_epi8(b'A' as i8);
+    let lower_a = _mm_set1_epi8(b'a' as i8);
+    let digit_0 = _mm_set1_epi8(b'0' as i8);
+    let v26 = _mm_set1_epi8(26);
+    let v10 = _mm_set1_epi8(10);
+    let neg1 = _mm_set1_epi8(-1);
+    let v26_off = _mm_set1_epi8(26);
+    let v52_off = _mm_set1_epi8(52);
+    let ch_plus = _mm_set1_epi8(b'+' as i8);
+    let ch_dash = _mm_set1_epi8(b'-' as i8);
+    let ch_slash = _mm_set1_epi8(b'/' as i8);
+    let ch_under = _mm_set1_epi8(b'_' as i8);
+    let v62 = _mm_set1_epi8(62);
+    let v63 = _mm_set1_epi8(63);
+    let mul1 = _mm_set1_epi32(0x0140_0140u32 as i32);
+    let mul2 = _mm_set1_epi32(0x0001_1000u32 as i32);
+    let pack_shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+
+    let mut i = 0usize;
+    let mut o = 0usize;
+    // Stop 4 bytes early so the 16-byte output store never exceeds `cap`.
+    while i + 20 <= src.len() {
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        let du = _mm_sub_epi8(v, upper_a);
+        let is_u = _mm_and_si128(_mm_cmpgt_epi8(v26, du), _mm_cmpgt_epi8(du, neg1));
+
+        let dl = _mm_sub_epi8(v, lower_a);
+        let is_l = _mm_and_si128(_mm_cmpgt_epi8(v26, dl), _mm_cmpgt_epi8(dl, neg1));
+
+        let dd = _mm_sub_epi8(v, digit_0);
+        let is_d = _mm_and_si128(_mm_cmpgt_epi8(v10, dd), _mm_cmpgt_epi8(dd, neg1));
+
+        let is_62 = _mm_or_si128(_mm_cmpeq_epi8(v, ch_plus), _mm_cmpeq_epi8(v, ch_dash));
+        let is_63 = _mm_or_si128(_mm_cmpeq_epi8(v, ch_slash), _mm_cmpeq_epi8(v, ch_under));
+
+        let valid = _mm_or_si128(
+            _mm_or_si128(is_u, is_l),
+            _mm_or_si128(is_d, _mm_or_si128(is_62, is_63)),
+        );
+        if _mm_movemask_epi8(valid) != 0xffff {
             break;
         }
-        if c < 128 && B64_DEC_LUT[c as usize] >= 0 {
-            valid += 1;
+        let sextet = _mm_or_si128(
+            _mm_or_si128(
+                _mm_and_si128(is_u, du),
+                _mm_and_si128(is_l, _mm_add_epi8(dl, v26_off)),
+            ),
+            _mm_or_si128(
+                _mm_and_si128(is_d, _mm_add_epi8(dd, v52_off)),
+                _mm_or_si128(_mm_and_si128(is_62, v62), _mm_and_si128(is_63, v63)),
+            ),
+        );
+        // Pack 4 x 6-bit sextets -> 3 bytes per 32-bit lane (Muła/Lemire pack).
+        let merge_ab_cd = _mm_maddubs_epi16(sextet, mul1);
+        let merged = _mm_madd_epi16(merge_ab_cd, mul2);
+        let packed = _mm_shuffle_epi8(merged, pack_shuf);
+        unsafe {
+            _mm_storeu_si128(dst.add(o) as *mut __m128i, packed);
+        }
+        i += 16;
+        o += 12;
+    }
+    (i, o)
+}
+
+fn byte_length_b64(src: &[u8]) -> usize {
+    // Fast path for clean canonical Base64 strings (no whitespace/invalid chars inside):
+    let mut len = src.len();
+    while len > 0 && src[len - 1] == b'=' {
+        len -= 1;
+    }
+    let mut i = 0usize;
+    let mut clean = true;
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above.
+        i = unsafe { count_valid_b64_ssse3(src, len) };
+        if i + 16 <= len {
+            clean = false;
         }
     }
+    if clean {
+        while i + 4 <= len {
+            let bad = B64_DEC_LUT[src[i] as usize]
+                | B64_DEC_LUT[src[i + 1] as usize]
+                | B64_DEC_LUT[src[i + 2] as usize]
+                | B64_DEC_LUT[src[i + 3] as usize];
+            if bad < 0 {
+                clean = false;
+                break;
+            }
+            i += 4;
+        }
+    }
+    if clean {
+        while i < len {
+            if B64_DEC_LUT[src[i] as usize] < 0 {
+                clean = false;
+                break;
+            }
+            i += 1;
+        }
+    }
+    let valid = if clean {
+        len
+    } else {
+        let mut cnt = 0usize;
+        for &c in src {
+            if c == b'=' {
+                break;
+            }
+            if B64_DEC_LUT[c as usize] >= 0 {
+                cnt += 1;
+            }
+        }
+        cnt
+    };
     (valid / 4) * 3
         + match valid % 4 {
             2 => 1,
@@ -173,17 +548,89 @@ fn byte_length_b64(src: &[u8]) -> usize {
         }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn count_valid_b64_ssse3(src: &[u8], len: usize) -> usize {
+    use std::arch::x86_64::*;
+    let upper_a = _mm_set1_epi8(b'A' as i8);
+    let lower_a = _mm_set1_epi8(b'a' as i8);
+    let digit_0 = _mm_set1_epi8(b'0' as i8);
+    let v26 = _mm_set1_epi8(26);
+    let v10 = _mm_set1_epi8(10);
+    let neg1 = _mm_set1_epi8(-1);
+    let ch_plus = _mm_set1_epi8(b'+' as i8);
+    let ch_dash = _mm_set1_epi8(b'-' as i8);
+    let ch_slash = _mm_set1_epi8(b'/' as i8);
+    let ch_under = _mm_set1_epi8(b'_' as i8);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+        let du = _mm_sub_epi8(v, upper_a);
+        let is_u = _mm_and_si128(_mm_cmpgt_epi8(v26, du), _mm_cmpgt_epi8(du, neg1));
+        let dl = _mm_sub_epi8(v, lower_a);
+        let is_l = _mm_and_si128(_mm_cmpgt_epi8(v26, dl), _mm_cmpgt_epi8(dl, neg1));
+        let dd = _mm_sub_epi8(v, digit_0);
+        let is_d = _mm_and_si128(_mm_cmpgt_epi8(v10, dd), _mm_cmpgt_epi8(dd, neg1));
+        let is_62 = _mm_or_si128(_mm_cmpeq_epi8(v, ch_plus), _mm_cmpeq_epi8(v, ch_dash));
+        let is_63 = _mm_or_si128(_mm_cmpeq_epi8(v, ch_slash), _mm_cmpeq_epi8(v, ch_under));
+        let valid = _mm_or_si128(
+            _mm_or_si128(is_u, is_l),
+            _mm_or_si128(is_d, _mm_or_si128(is_62, is_63)),
+        );
+        if _mm_movemask_epi8(valid) != 0xffff {
+            return i;
+        }
+        i += 16;
+    }
+    i
+}
+
 fn byte_length_hex(src: &[u8]) -> usize {
     let pairs = src.len() >> 1;
-    for i in 0..pairs {
+    let mut i = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if pairs >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 runtime-verified above.
+        i = unsafe { count_valid_hex_pairs_ssse3(src, pairs) };
+    }
+    while i < pairs {
         if hex_nibble(src[i * 2]) < 0 || hex_nibble(src[i * 2 + 1]) < 0 {
             return i;
         }
+        i += 1;
     }
     pairs
 }
 
-/// Fast byte-subslice search using `memchr` on the first + last byte before full comparison.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn count_valid_hex_pairs_ssse3(src: &[u8], pairs: usize) -> usize {
+    use std::arch::x86_64::*;
+    let zero_off = _mm_set1_epi8(b'0' as i8);
+    let nine_plus_1 = _mm_set1_epi8(10);
+    let lc_mask = _mm_set1_epi8(0x20);
+    let a_off = _mm_set1_epi8(b'a' as i8);
+    let six = _mm_set1_epi8(6);
+    let neg1 = _mm_set1_epi8(-1);
+    let mut i = 0usize;
+    while i + 16 <= pairs {
+        for half in 0..2 {
+            let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i * 2 + half * 16) as *const __m128i) };
+            let d = _mm_sub_epi8(v, zero_off);
+            let is_dig = _mm_and_si128(_mm_cmpgt_epi8(nine_plus_1, d), _mm_cmpgt_epi8(d, neg1));
+            let a = _mm_sub_epi8(_mm_or_si128(v, lc_mask), a_off);
+            let is_hex = _mm_and_si128(_mm_cmpgt_epi8(six, a), _mm_cmpgt_epi8(a, neg1));
+            if _mm_movemask_epi8(_mm_or_si128(is_dig, is_hex)) != 0xffff {
+                return i;
+            }
+        }
+        i += 16;
+    }
+    i
+}
+
+/// Fast byte-subslice search using `libc::memchr` (SIMD AVX2/SSE2) for both 1-byte and
+/// multi-byte needles, verifying last byte before middle slice comparison.
 fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> isize {
     if needle.is_empty() {
         return start.min(hay.len()) as isize;
@@ -194,9 +641,17 @@ fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> isize {
     let first = needle[0];
     let nlen = needle.len();
     if nlen == 1 {
-        return match hay[start..].iter().position(|&b| b == first) {
-            Some(rel) => (start + rel) as isize,
-            None => -1,
+        let p = unsafe {
+            libc::memchr(
+                hay.as_ptr().add(start) as *const libc::c_void,
+                first as libc::c_int,
+                hay.len() - start,
+            )
+        };
+        return if p.is_null() {
+            -1
+        } else {
+            ((p as usize) - (hay.as_ptr() as usize)) as isize
         };
     }
     let last = needle[nlen - 1];
@@ -204,7 +659,6 @@ fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> isize {
     let limit = hay.len() - nlen;
     let mut pos = start;
     while pos <= limit {
-        // Fast vectorized-friendly scan for first byte via libc::memchr on slices >= 16 bytes
         let rem = limit - pos + 1;
         let hit = if rem >= 16 {
             let p = unsafe {
@@ -353,7 +807,28 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let a = args.first().copied().unwrap_or(Value::UNDEFINED);
             let b = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let fast = match (try_borrow_raw_bytes(vm, a), try_borrow_raw_bytes(vm, b)) {
-                (Ok(Some(sa)), Ok(Some(sb))) => Some(Ok(sa.cmp(sb))),
+                (Ok(Some(sa)), Ok(Some(sb))) => {
+                    let min_len = sa.len().min(sb.len());
+                    let c = if min_len > 0 {
+                        unsafe {
+                            libc::memcmp(
+                                sa.as_ptr() as *const libc::c_void,
+                                sb.as_ptr() as *const libc::c_void,
+                                min_len,
+                            )
+                        }
+                    } else {
+                        0
+                    };
+                    let ord = if c < 0 {
+                        std::cmp::Ordering::Less
+                    } else if c > 0 {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        sa.len().cmp(&sb.len())
+                    };
+                    Some(Ok(ord))
+                }
                 (Err(e), _) | (_, Err(e)) => Some(Err(e)),
                 _ => None,
             };

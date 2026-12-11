@@ -192,7 +192,7 @@ export function init(bridge) {
   }
 
   class EventTarget {
-    #listeners = new Map();
+    #listeners = null;
 
     static {
       targetDispatchTrusted = (target, ev) => {
@@ -207,7 +207,7 @@ export function init(bridge) {
         throw new TypeErrorCtor("Failed to execute 'addEventListener' on 'EventTarget': 2 arguments required.");
       }
       // Brand check via private field read.
-      const map = this.#listeners;
+      let map = this.#listeners;
       if (objectIsFrozen(this)) {
         throw new TypeErrorCtor("Cannot addEventListener on a frozen EventTarget");
       }
@@ -220,6 +220,10 @@ export function init(bridge) {
       if (opts.signal !== undefined) {
         signalCheckBrand(opts.signal);
         if (signalIsAborted(opts.signal)) return;
+      }
+      if (map === null) {
+        map = new Map();
+        this.#listeners = map;
       }
       let list = map.get(typeStr);
       if (list === undefined) {
@@ -263,7 +267,7 @@ export function init(bridge) {
       if (objectIsFrozen(this)) {
         throw new TypeErrorCtor("Cannot removeEventListener on a frozen EventTarget");
       }
-      if (callback === null || callback === undefined) return;
+      if (callback === null || callback === undefined || map === null) return;
       const typeStr = String(type);
       const capture = parseCaptureOption(options);
       const list = map.get(typeStr);
@@ -290,7 +294,7 @@ export function init(bridge) {
       eventStartDispatch(event, this, trusted);
       try {
         const typeStr = eventGetType(event);
-        const list = map.get(typeStr);
+        const list = map !== null ? map.get(typeStr) : undefined;
         if (list !== undefined && list.length > 0) {
           // Snapshot current listeners so add/remove during dispatch follows DOM §2.9.
           const snapshot = list.slice();
@@ -353,8 +357,8 @@ export function init(bridge) {
     #reason = undefined;
     #onabort = null;
     #onabortWrapper = null;
-    #dependents = [];
-    #internalHooks = [];
+    #dependents = null;
+    #internalHooks = null;
 
     static {
       signalCheckBrand = (sig) => {
@@ -364,9 +368,11 @@ export function init(bridge) {
       };
       signalIsAborted = (sig) => sig.#aborted;
       signalAddInternalHook = (sig, fn) => {
+        if (sig.#internalHooks === null) sig.#internalHooks = [];
         sig.#internalHooks.push(fn);
       };
       signalRemoveInternalHook = (sig, fn) => {
+        if (sig.#internalHooks === null) return;
         const idx = sig.#internalHooks.indexOf(fn);
         if (idx >= 0) sig.#internalHooks.splice(idx, 1);
       };
@@ -388,10 +394,12 @@ export function init(bridge) {
           bridge.stampSignal(cur, cur.#id, true);
           affected.push(cur);
           const deps = cur.#dependents;
-          cur.#dependents = [];
-          for (let i = 0; i < deps.length; i++) {
-            const dep = deps[i].deref();
-            if (dep !== undefined && !dep.#aborted) stack.push(dep);
+          cur.#dependents = null;
+          if (deps !== null) {
+            for (let i = 0; i < deps.length; i++) {
+              const dep = deps[i].deref();
+              if (dep !== undefined && !dep.#aborted) stack.push(dep);
+            }
           }
         }
         // 1. Fire per-VM Rust host cancellation hooks & EventTarget signal removals.
@@ -399,9 +407,11 @@ export function init(bridge) {
           const s = affected[i];
           bridge.fireAbortHooks(s.#id);
           const hooks = s.#internalHooks;
-          s.#internalHooks = [];
-          for (let j = 0; j < hooks.length; j++) {
-            try { hooks[j](); } catch (_err) {}
+          s.#internalHooks = null;
+          if (hooks !== null) {
+            for (let j = 0; j < hooks.length; j++) {
+              try { hooks[j](); } catch (_err) {}
+            }
           }
         }
         // 2. Dispatch trusted `Event("abort")` to JS listeners on each affected signal.
@@ -489,7 +499,11 @@ export function init(bridge) {
       }
       const out = createAbortSignal(false, undefined);
       for (let i = 0; i < list.length; i++) {
-        const deps = list[i].#dependents;
+        let deps = list[i].#dependents;
+        if (deps === null) {
+          deps = [];
+          list[i].#dependents = deps;
+        }
         // Prune dead WeakRefs opportunistically so long-lived controllers never leak.
         if (deps.length >= 16) {
           let w = 0;

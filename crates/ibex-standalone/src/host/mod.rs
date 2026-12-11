@@ -810,6 +810,7 @@ fn install_cli_host_inner(
         ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
         ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
         ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
+        ("sqlitePrepare", sqlite_ops::OP_SQLITE_PREPARE),
         ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
         ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
         ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),

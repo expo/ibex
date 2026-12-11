@@ -33,6 +33,48 @@ export function init(bridge, streamsInternal) {
     return null;
   }
 
+  // Fast ASCII header-name validator & OWS trimmer (`LLP 0031` Wave 2) avoiding Rust FFI on
+  // common valid HTTP header names/values (falls back to `bridge` on non-ASCII / invalid bytes).
+  function validateHeaderNameFast(s) {
+    const len = s.length;
+    if (len === 0) return bridge.validateHeaderName(s);
+    let needsLower = false;
+    for (let i = 0; i < len; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 97 && c <= 122) continue;       // a-z
+      if (c === 45) continue;                  // -
+      if (c >= 48 && c <= 57) continue;        // 0-9
+      if (c >= 65 && c <= 90) { needsLower = true; continue; } // A-Z
+      if (c === 95 || c === 46) continue;      // _ .
+      return bridge.validateHeaderName(s);
+    }
+    return needsLower ? s.toLowerCase() : s;
+  }
+
+  function normalizeHeaderValueFast(s) {
+    const len = s.length;
+    if (len === 0) return "";
+    let start = 0;
+    let end = len;
+    while (start < end) {
+      const c = s.charCodeAt(start);
+      if (c === 32 || c === 9 || c === 13 || c === 10) start++;
+      else break;
+    }
+    while (end > start) {
+      const c = s.charCodeAt(end - 1);
+      if (c === 32 || c === 9 || c === 13 || c === 10) end--;
+      else break;
+    }
+    for (let i = start; i < end; i++) {
+      const c = s.charCodeAt(i);
+      if (c === 0 || c === 10 || c === 13 || c > 255) {
+        return bridge.normalizeHeaderValue(s);
+      }
+    }
+    return start === 0 && end === len ? s : s.slice(start, end);
+  }
+
   class Headers {
     #entries = [];
     #guard = "none";
@@ -131,8 +173,8 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 2) {
         throw new TypeError("Failed to execute 'append' on 'Headers': 2 arguments required.");
       }
-      const key = bridge.validateHeaderName(String(name));
-      const val = bridge.normalizeHeaderValue(String(value));
+      const key = validateHeaderNameFast(String(name));
+      const val = normalizeHeaderValueFast(String(value));
       this.#checkMutable();
       this.#entries.push([key, val]);
     }
@@ -141,7 +183,7 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'delete' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = validateHeaderNameFast(String(name));
       this.#checkMutable();
       const kept = [];
       for (let i = 0; i < this.#entries.length; i++) {
@@ -154,7 +196,7 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'get' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = validateHeaderNameFast(String(name));
       let out = null;
       for (let i = 0; i < this.#entries.length; i++) {
         if (this.#entries[i][0] === key) {
@@ -178,7 +220,7 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to execute 'has' on 'Headers': 1 argument required.");
       }
-      const key = bridge.validateHeaderName(String(name));
+      const key = validateHeaderNameFast(String(name));
       for (let i = 0; i < this.#entries.length; i++) {
         if (this.#entries[i][0] === key) return true;
       }
@@ -189,8 +231,8 @@ export function init(bridge, streamsInternal) {
       if (__ibex_argc() < 2) {
         throw new TypeError("Failed to execute 'set' on 'Headers': 2 arguments required.");
       }
-      const key = bridge.validateHeaderName(String(name));
-      const val = bridge.normalizeHeaderValue(String(value));
+      const key = validateHeaderNameFast(String(name));
+      const val = normalizeHeaderValueFast(String(value));
       this.#checkMutable();
       let replaced = false;
       const next = [];

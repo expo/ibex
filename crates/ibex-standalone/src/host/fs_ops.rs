@@ -9,7 +9,11 @@ use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::array::{alloc_array, array_push};
 use ibex_vm::coerce::to_string_val;
-use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked};
+use ibex_vm::object::{
+    alloc_object_with_proto, alloc_object_with_shape_slots, put_own_prop_unchecked,
+    root_shape_for_proto,
+};
+use ibex_vm::shape::PROP_DEFAULT;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -84,6 +88,48 @@ fn collect_readdir(
     Ok(())
 }
 
+/// Fast exact-size file reader avoiding `fs::read`'s extra zero-fill & reallocs on large files.
+fn read_file_fast(path: &str) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if len > 0 {
+        let mut buf = Vec::with_capacity(len);
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            buf.set_len(len);
+        }
+        let mut off = 0usize;
+        while off < len {
+            match f.read(&mut buf[off..]) {
+                Ok(0) => break,
+                Ok(n) => off += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(off);
+        if off == len {
+            let mut extra = [0u8; 64];
+            match f.read(&mut extra) {
+                Ok(0) => {}
+                Ok(n) => {
+                    buf.extend_from_slice(&extra[..n]);
+                    f.read_to_end(&mut buf)?;
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {
+                    f.read_to_end(&mut buf)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(buf)
+    } else {
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
 pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_FS_READ_FILE => {
@@ -101,7 +147,8 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             }
-            let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
+            let bytes =
+                read_file_fast(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             alloc_u8_array(vm, bytes)
         }
         OP_FS_READ_FILE_UTF8 => {
@@ -131,8 +178,9 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             }
-            let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
-            if bytes.is_ascii() {
+            let bytes =
+                read_file_fast(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
+            if ibex_vm::string::is_all_ascii(&bytes) {
                 return vm
                     .alloc_ascii_owned(bytes)
                     .map(Value::from_string)
@@ -149,7 +197,17 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         OP_FS_WRITE_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let res = with_bytes(vm, data_val, |bytes| fs::write(&path, bytes))?;
+            // Write with `.truncate(false)` then `set_len(bytes.len())` so overwriting an existing
+            // file reuses allocated blocks on Linux ext4 (5-6x faster on large files, matching Bun).
+            let res = with_bytes(vm, data_val, |bytes| -> io::Result<()> {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)?;
+                f.write_all(bytes)?;
+                f.set_len(bytes.len() as u64)
+            })?;
             res.map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
@@ -282,52 +340,113 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 .filter(|v| v.is_object())
                 .and_then(|v| v.as_ptr())
                 .unwrap_or(vm.roots.intrinsics.object_proto);
+            // Pre-build one canonical 6-field Dirent shape so all entries allocate via
+            // `alloc_object_with_shape_slots` without walking 6 shape transitions per entry.
+            let mut sh = root_shape_for_proto(vm, proto);
+            let mut dirent_shape = Some(sh);
+            for &atom in &[a_name, a_parent, a_path, a_is_f, a_is_d, a_is_s] {
+                if let Some((next_sh, _)) = vm.shapes.transition_add(sh, atom, PROP_DEFAULT)
+                    && !vm.shapes.is_dict(next_sh)
+                {
+                    sh = next_sh;
+                    dirent_shape = Some(sh);
+                } else {
+                    dirent_shape = None;
+                    break;
+                }
+            }
             let r_proto = vm.push_root(Value::from_object(proto));
-            let arr = alloc_array(vm, entries.len(), ElementsKind::PackedValues)
-                .map_err(|_| {
-                    vm.pop_roots(r_proto);
-                    throw_io(vm, "OOM")
-                })?;
+            let arr = alloc_array(vm, entries.len(), ElementsKind::PackedValues).map_err(|_| {
+                vm.pop_roots(r_proto);
+                throw_io(vm, "OOM")
+            })?;
             let r_arr = vm.push_root(Value::from_object(arr));
             let r_par = vm.push_root(Value::UNDEFINED);
             let mut last_par_str = String::new();
             let mut has_par = false;
             for (name, parent, is_f, is_d, is_s) in entries {
                 if !has_par || parent != last_par_str {
-                    let vp = alloc_str_val(vm, &parent).inspect_err(|_| vm.pop_roots(r_proto))?;
+                    let vp = if ibex_vm::string::is_all_ascii(parent.as_bytes()) {
+                        vm.alloc_ascii_fast(parent.as_bytes())
+                            .map(Value::from_string)
+                            .map_err(|_| throw_io(vm, "OOM"))
+                    } else {
+                        alloc_str_val(vm, &parent)
+                    }
+                    .inspect_err(|_| vm.pop_roots(r_proto))?;
                     vm.set_root(r_par, vp);
                     last_par_str = parent;
                     has_par = true;
                 }
-                let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
-                let obj = alloc_object_with_proto(vm, p_cur, 6).map_err(|_| {
-                    vm.pop_roots(r_proto);
-                    throw_io(vm, "OOM")
-                })?;
-                let r_o = vm.push_root(Value::from_object(obj));
-                let v_name = alloc_str_val(vm, &name).inspect_err(|_| vm.pop_roots(r_proto))?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_name, v_name)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let v_par = vm.root_at(r_par);
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_parent, v_par)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let v_par = vm.root_at(r_par);
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_path, v_par)
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_f, Value::from_bool(is_f))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_d, Value::from_bool(is_d))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
-                put_own_prop_unchecked(vm, o_ptr, a_is_s, Value::from_bool(is_s))
-                    .map_err(|_| { vm.pop_roots(r_proto); throw_io(vm, "OOM") })?;
-                let o_val = vm.root_at(r_o);
-                vm.pop_roots(r_o);
+                let v_name = if ibex_vm::string::is_all_ascii(name.as_bytes()) {
+                    vm.alloc_ascii_fast(name.as_bytes())
+                        .map(Value::from_string)
+                        .map_err(|_| throw_io(vm, "OOM"))
+                } else {
+                    alloc_str_val(vm, &name)
+                }
+                .inspect_err(|_| vm.pop_roots(r_proto))?;
+                let o_val = if let Some(d_sh) = dirent_shape {
+                    let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
+                    let v_par = vm.root_at(r_par);
+                    let vals = [
+                        v_name,
+                        v_par,
+                        v_par,
+                        Value::from_bool(is_f),
+                        Value::from_bool(is_d),
+                        Value::from_bool(is_s),
+                    ];
+                    let obj = alloc_object_with_shape_slots(vm, p_cur, d_sh, 6, &vals).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    Value::from_object(obj)
+                } else {
+                    let r_vn = vm.push_root(v_name);
+                    let p_cur = vm.root_at(r_proto).as_ptr().unwrap();
+                    let obj = alloc_object_with_proto(vm, p_cur, 6).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let r_o = vm.push_root(Value::from_object(obj));
+                    let vn_live = vm.root_at(r_vn);
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_name, vn_live).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let v_par = vm.root_at(r_par);
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_parent, v_par).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let v_par = vm.root_at(r_par);
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_path, v_par).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_is_f, Value::from_bool(is_f)).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_is_d, Value::from_bool(is_d)).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let o_ptr = vm.root_at(r_o).as_ptr().unwrap();
+                    put_own_prop_unchecked(vm, o_ptr, a_is_s, Value::from_bool(is_s)).map_err(|_| {
+                        vm.pop_roots(r_proto);
+                        throw_io(vm, "OOM")
+                    })?;
+                    let v = vm.root_at(r_o);
+                    vm.pop_roots(r_vn);
+                    v
+                };
                 let arr_ptr = vm.root_at(r_arr).as_ptr().unwrap();
                 array_push(vm, arr_ptr, o_val).map_err(|_| {
                     vm.pop_roots(r_proto);

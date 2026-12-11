@@ -15,7 +15,7 @@ use ibex_vm::object::{
     alloc_object_with_proto, alloc_object_with_shape_slots, put_own_prop_unchecked,
 };
 use ibex_vm::shape::PROP_DEFAULT;
-use rusqlite::{Connection, OpenFlags, types::Value as SqlValue, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
@@ -25,9 +25,9 @@ pub const OP_SQLITE_EXEC: u16 = 72;
 pub const OP_SQLITE_RUN: u16 = 73;
 pub const OP_SQLITE_GET: u16 = 74;
 pub const OP_SQLITE_ALL: u16 = 75;
+pub const OP_SQLITE_PREPARE: u16 = 76;
 
 const MAX_INLINE_ROW_COLS: usize = 32;
-const MAX_CACHED_ROW_SHAPES_PER_CONN: usize = 128;
 
 struct CachedRowLayout {
     col_names: Vec<String>,
@@ -41,7 +41,11 @@ struct CachedRowLayout {
 
 struct ConnState {
     conn: Connection,
-    row_layouts: HashMap<String, CachedRowLayout>,
+    /// Maps integer `stmt_id` -> `(sql, optional CachedRowLayout)` so repeated `stmt.run/get/all`
+    /// calls pass a small integer handle instead of converting JS SQL strings on every call!
+    stmts: Vec<(String, Option<CachedRowLayout>)>,
+    /// Cached `{ changes, lastInsertRowid }` shape `(vm_addr, shape_id)`.
+    run_res_shape: (usize, u32),
 }
 
 thread_local! {
@@ -60,6 +64,7 @@ pub fn dispatch_sqlite(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         OP_SQLITE_OPEN => op_open(vm, args),
         OP_SQLITE_CLOSE => op_close(vm, args),
         OP_SQLITE_EXEC => op_exec(vm, args),
+        OP_SQLITE_PREPARE => op_prepare(vm, args),
         OP_SQLITE_RUN => op_run(vm, args),
         OP_SQLITE_GET => op_query(vm, args, true),
         OP_SQLITE_ALL => op_query(vm, args, false),
@@ -76,12 +81,22 @@ fn conn_id_arg(vm: &mut Vm, args: &[Value]) -> Result<u32, Value> {
     Ok(n as u32)
 }
 
-fn js_to_sql_value(vm: &mut Vm, val: Value) -> Result<SqlValue, Value> {
+#[inline]
+fn bind_js_value_direct(
+    vm: &mut Vm,
+    stmt: &mut rusqlite::Statement<'_>,
+    idx: usize,
+    val: Value,
+) -> Result<(), Value> {
     if val.is_null() || val.is_undefined() {
-        return Ok(SqlValue::Null);
+        return stmt
+            .raw_bind_parameter(idx, rusqlite::types::Null)
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
     }
     if let Some(b) = val.as_bool() {
-        return Ok(SqlValue::Integer(if b { 1 } else { 0 }));
+        return stmt
+            .raw_bind_parameter(idx, if b { 1i64 } else { 0i64 })
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
     }
     if let Some(f) = val.as_f64() {
         if f.is_finite()
@@ -89,23 +104,155 @@ fn js_to_sql_value(vm: &mut Vm, val: Value) -> Result<SqlValue, Value> {
             && f >= (i64::MIN as f64)
             && f <= (i64::MAX as f64)
         {
-            return Ok(SqlValue::Integer(f as i64));
+            return stmt
+                .raw_bind_parameter(idx, f as i64)
+                .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
         }
-        return Ok(SqlValue::Real(f));
+        return stmt
+            .raw_bind_parameter(idx, f)
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
     }
     if val.is_string() {
-        return Ok(SqlValue::Text(to_string_val(vm, val)?));
+        if let Some(ptr) = val.as_ptr() {
+            let (bytes, is_two_byte, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, ptr) };
+            if !is_two_byte && ibex_vm::string::is_all_ascii(bytes) {
+                // SAFETY: all bytes < 0x80 -> valid UTF-8; rusqlite binds with SQLITE_TRANSIENT.
+                let s = unsafe { core::str::from_utf8_unchecked(bytes) };
+                return stmt
+                    .raw_bind_parameter(idx, s)
+                    .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
+            }
+        }
+        let s = to_string_val(vm, val)?;
+        return stmt
+            .raw_bind_parameter(idx, s.as_str())
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
     }
     if val.is_object()
         && let Some(ptr) = val.as_ptr()
     {
         let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
         if matches!(kind, Some(CellKind::TypedArray | CellKind::ArrayBuffer)) {
-            let bytes = with_bytes(vm, val, |b| b.to_vec())?;
-            return Ok(SqlValue::Blob(bytes));
+            let res = with_bytes(vm, val, |b| stmt.raw_bind_parameter(idx, b))?;
+            return res.map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")));
         }
     }
-    Ok(SqlValue::Text(to_string_val(vm, val)?))
+    let s = to_string_val(vm, val)?;
+    stmt.raw_bind_parameter(idx, s.as_str())
+        .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))
+}
+
+/// Bind positional or named parameters directly from JS `args` onto `stmt` with zero
+/// intermediate `Vec<SqlValue>` / `String` / `Vec<u8>` allocations (`LLP 0031` Wave 2).
+fn bind_args_direct(
+    vm: &mut Vm,
+    stmt: &mut rusqlite::Statement<'_>,
+    args: &[Value],
+) -> Result<(), Value> {
+    const MAX_SQLITE_PARAMS: usize = 32_766;
+    let mode_val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+    let mode = if let Some(n) = mode_val.as_f64() {
+        n as i32
+    } else if mode_val == Value::TRUE {
+        4
+    } else {
+        3
+    };
+    match mode {
+        0 => Ok(()),
+        1 => {
+            let v0 = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+            bind_js_value_direct(vm, stmt, 1, v0)
+        }
+        2 => {
+            // Mode 2: 2..=N direct positional arguments in `args[3..]` (zero JS array alloc!).
+            let pcount = args.len().saturating_sub(3);
+            let mut scope = vm.root_scope();
+            let h_args = scope.root_slice(&args[3..3 + pcount]);
+            for i in 0..pcount {
+                let v = scope.slice_get(h_args, i);
+                bind_js_value_direct(scope.vm(), stmt, i + 1, v)?;
+            }
+            Ok(())
+        }
+        4 => {
+            let keys_val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+            let vals_val = args.get(4).copied().unwrap_or(Value::UNDEFINED);
+            let Some(vals_ptr) = vals_val.as_ptr().filter(|_| vals_val.is_object()) else {
+                return Ok(());
+            };
+            let len = array_len(vm, vals_ptr);
+            if len > MAX_SQLITE_PARAMS {
+                return Err(throw_io(vm, "ERR_SQLITE_ERROR: parameter count exceeds SQLite limit (32766)"));
+            }
+            let mut scope = vm.root_scope();
+            let h_vals = scope.root(vals_val);
+            let h_keys = scope.root(keys_val);
+            for i in 0..len {
+                let k_val = scope.get(h_keys);
+                let k_ptr = k_val
+                    .as_ptr()
+                    .filter(|_| k_val.is_object())
+                    .ok_or_else(|| throw_io(scope.vm(), "ERR_SQLITE_ERROR: missing named parameter keys"))?;
+                let v_ptr = scope.get_ptr(h_vals);
+                let kv = array_get(scope.vm_ref(), k_ptr, i);
+                let vv = array_get(scope.vm_ref(), v_ptr, i);
+                let h_vv = scope.root(vv);
+                let name = to_string_val(scope.vm(), kv)?;
+                let param_idx = if name.starts_with(':') || name.starts_with('@') || name.starts_with('$') {
+                    stmt.parameter_index(&name)
+                } else {
+                    let mut found = Ok(None);
+                    for prefix in [':', '@', '$'] {
+                        let candidate = format!("{prefix}{name}");
+                        match stmt.parameter_index(&candidate) {
+                            Ok(Some(idx)) => {
+                                found = Ok(Some(idx));
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                found = Err(e);
+                                break;
+                            }
+                        }
+                    }
+                    found
+                }
+                .map_err(|e| throw_io(scope.vm(), &format!("ERR_SQLITE_ERROR: {e}")))?;
+                if let Some(pidx) = param_idx {
+                    let vv_live = scope.get(h_vv);
+                    bind_js_value_direct(scope.vm(), stmt, pidx, vv_live)?;
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let vals_val = args.get(4).copied().unwrap_or(Value::UNDEFINED);
+            if vals_val.is_undefined() || vals_val.is_null() {
+                return Ok(());
+            }
+            let Some(vals_ptr) = vals_val.as_ptr().filter(|_| vals_val.is_object()) else {
+                return Ok(());
+            };
+            let vals_kind = unsafe { (*(vm.heap.ptr_to_raw(vals_ptr) as *const CellHeader)).kind() };
+            if vals_kind != Some(CellKind::Array) {
+                return Err(throw_io(vm, "ERR_SQLITE_ERROR: parameters must be an Array"));
+            }
+            let len = array_len(vm, vals_ptr);
+            if len > MAX_SQLITE_PARAMS {
+                return Err(throw_io(vm, "ERR_SQLITE_ERROR: parameter count exceeds SQLite limit (32766)"));
+            }
+            let mut scope = vm.root_scope();
+            let h_vals = scope.root(vals_val);
+            for i in 0..len {
+                let v_ptr = scope.get_ptr(h_vals);
+                let vv = array_get(scope.vm_ref(), v_ptr, i);
+                bind_js_value_direct(scope.vm(), stmt, i + 1, vv)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[inline]
@@ -132,106 +279,6 @@ fn value_ref_to_js(vm: &mut Vm, val: ValueRef<'_>) -> Result<Value, Value> {
         }
         ValueRef::Blob(bytes) => alloc_u8_array(vm, bytes.to_vec()),
     }
-}
-
-enum BoundParams {
-    Positional(Vec<SqlValue>),
-    Named(Vec<(String, SqlValue)>),
-}
-
-fn extract_params(vm: &mut Vm, args: &[Value]) -> Result<BoundParams, Value> {
-    const MAX_SQLITE_PARAMS: usize = 32_766;
-    let is_named = args.get(2).copied().unwrap_or(Value::FALSE) == Value::TRUE;
-    let keys_val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
-    let vals_val = args.get(4).copied().unwrap_or(Value::UNDEFINED);
-
-    if vals_val.is_undefined() || vals_val.is_null() {
-        return Ok(BoundParams::Positional(Vec::new()));
-    }
-    let vals_ptr = match vals_val.as_ptr().filter(|_| vals_val.is_object()) {
-        Some(p) => p,
-        None => return Ok(BoundParams::Positional(Vec::new())),
-    };
-    let vals_kind = unsafe { (*(vm.heap.ptr_to_raw(vals_ptr) as *const CellHeader)).kind() };
-    if vals_kind != Some(CellKind::Array) {
-        return Err(throw_io(vm, "ERR_SQLITE_ERROR: parameters must be an Array"));
-    }
-    let len = array_len(vm, vals_ptr);
-    if len == 0 {
-        return Ok(BoundParams::Positional(Vec::new()));
-    }
-    if len > MAX_SQLITE_PARAMS {
-        return Err(throw_io(
-            vm,
-            "ERR_SQLITE_ERROR: parameter count exceeds SQLite limit (32766)",
-        ));
-    }
-    let mut scope = vm.root_scope();
-    let h_vals = scope.root(vals_val);
-    let h_keys = scope.root(keys_val);
-
-    if is_named {
-        let mut pairs = Vec::with_capacity(len);
-        for i in 0..len {
-            let k_val = scope.get(h_keys);
-            let k_ptr = k_val
-                .as_ptr()
-                .filter(|_| k_val.is_object())
-                .ok_or_else(|| throw_io(scope.vm(), "ERR_SQLITE_ERROR: missing named parameter keys"))?;
-            let v_ptr = scope.get_ptr(h_vals);
-            let kv = array_get(scope.vm_ref(), k_ptr, i);
-            let vv = array_get(scope.vm_ref(), v_ptr, i);
-            let h_vv = scope.root(vv);
-            let k = to_string_val(scope.vm(), kv)?;
-            let vv_live = scope.get(h_vv);
-            let sv = js_to_sql_value(scope.vm(), vv_live)?;
-            pairs.push((k, sv));
-        }
-        Ok(BoundParams::Named(pairs))
-    } else {
-        let mut items = Vec::with_capacity(len);
-        for i in 0..len {
-            let v_ptr = scope.get_ptr(h_vals);
-            let vv = array_get(scope.vm_ref(), v_ptr, i);
-            items.push(js_to_sql_value(scope.vm(), vv)?);
-        }
-        Ok(BoundParams::Positional(items))
-    }
-}
-
-fn bind_params(stmt: &mut rusqlite::Statement<'_>, params: &BoundParams) -> Result<(), String> {
-    match params {
-        BoundParams::Positional(vals) => {
-            for (idx, v) in vals.iter().enumerate() {
-                stmt.raw_bind_parameter(idx + 1, v)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        BoundParams::Named(pairs) => {
-            for (name, v) in pairs {
-                let param_idx =
-                    if name.starts_with(':') || name.starts_with('@') || name.starts_with('$') {
-                        stmt.parameter_index(name).map_err(|e| e.to_string())?
-                    } else {
-                        let mut found = None;
-                        for prefix in [':', '@', '$'] {
-                            let candidate = format!("{prefix}{name}");
-                            if let Some(i) =
-                                stmt.parameter_index(&candidate).map_err(|e| e.to_string())?
-                            {
-                                found = Some(i);
-                                break;
-                            }
-                        }
-                        found
-                    };
-                if let Some(i) = param_idx {
-                    stmt.raw_bind_parameter(i, v).map_err(|e| e.to_string())?;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn build_row_layout(vm: &mut Vm, col_names: Vec<String>) -> CachedRowLayout {
@@ -277,15 +324,14 @@ fn build_row_layout(vm: &mut Vm, col_names: Vec<String>) -> CachedRowLayout {
     }
 }
 
-fn ensure_row_layout<'a>(
+fn ensure_row_layout_slot<'a>(
     vm: &mut Vm,
-    cache: &'a mut HashMap<String, CachedRowLayout>,
-    sql: &str,
+    slot: &'a mut Option<CachedRowLayout>,
     stmt: &rusqlite::Statement<'_>,
 ) -> &'a CachedRowLayout {
     let vm_addr = vm as *const Vm as usize;
     let col_count = stmt.column_count();
-    let hit = cache.get(sql).is_some_and(|l| {
+    let hit = slot.as_ref().is_some_and(|l| {
         l.vm_addr == vm_addr
             && l.col_names.len() == col_count
             && l.col_names
@@ -295,14 +341,30 @@ fn ensure_row_layout<'a>(
             && l.shape_id.is_none_or(|sh| vm.shapes.is_valid_id(sh))
     });
     if !hit {
-        if cache.len() >= MAX_CACHED_ROW_SHAPES_PER_CONN {
-            cache.clear();
-        }
         let col_names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
-        let layout = build_row_layout(vm, col_names);
-        cache.insert(sql.to_string(), layout);
+        *slot = Some(build_row_layout(vm, col_names));
     }
-    cache.get(sql).unwrap()
+    slot.as_ref().unwrap()
+}
+
+fn op_prepare(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let id = conn_id_arg(vm, args)?;
+    let sql = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+    let stmt_id = SQLITE_CONNS.with(|c| -> Result<usize, String> {
+        let mut map = c.borrow_mut();
+        let Some(st) = map.get_mut(&id) else {
+            return Err("database is not open".to_string());
+        };
+        // Validate syntax immediately on `db.prepare(sql)` (matching Node `node:sqlite`) and warm cache.
+        let _ = st.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let idx = st.stmts.len();
+        st.stmts.push((sql, None));
+        Ok(idx)
+    });
+    match stmt_id {
+        Ok(idx) => Ok(Value::from_f64(idx as f64)),
+        Err(e) => Err(throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}"))),
+    }
 }
 
 fn materialize_row(
@@ -391,7 +453,8 @@ fn op_open(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             id,
             ConnState {
                 conn,
-                row_layouts: HashMap::new(),
+                stmts: Vec::new(),
+                run_res_shape: (0, 0),
             },
         );
     });
@@ -414,7 +477,9 @@ fn op_exec(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         let Some(st) = map.get_mut(&id) else {
             return Err("database is not open".to_string());
         };
-        st.row_layouts.clear();
+        for (_, layout) in &mut st.stmts {
+            *layout = None;
+        }
         st.conn.execute_batch(&sql).map_err(|e| e.to_string())
     });
     match res {
@@ -425,25 +490,77 @@ fn op_exec(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
 
 fn op_run(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let id = conn_id_arg(vm, args)?;
-    let sql = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-    let params = extract_params(vm, args)?;
+    let stmt_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let stmt_idx_opt = stmt_arg.as_f64().map(|n| n as usize);
+    let fallback_sql = if stmt_idx_opt.is_none() {
+        Some(to_string_val(vm, stmt_arg)?)
+    } else {
+        None
+    };
+    let vm_addr = vm as *const Vm as usize;
 
-    let res = SQLITE_CONNS.with(|c| -> Result<(usize, i64), String> {
+    let (changes, last_id, cached_sh) = SQLITE_CONNS.with(|c| {
         let map = c.borrow();
         let Some(st) = map.get(&id) else {
-            return Err("database is not open".to_string());
+            return Err(throw_io(vm, "ERR_SQLITE_ERROR: database is not open"));
         };
-        let mut stmt = st.conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
-        bind_params(&mut stmt, &params)?;
-        let changes = stmt.raw_execute().map_err(|e| e.to_string())?;
+        let sql_ref: &str = if let Some(idx) = stmt_idx_opt {
+            let Some((s, _)) = st.stmts.get(idx) else {
+                return Err(throw_io(vm, "ERR_SQLITE_ERROR: invalid statement handle"));
+            };
+            s.as_str()
+        } else {
+            fallback_sql.as_deref().unwrap_or("")
+        };
+        let mut stmt = st
+            .conn
+            .prepare_cached(sql_ref)
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))?;
+        bind_args_direct(vm, &mut stmt, args)?;
+        let changes = stmt
+            .raw_execute()
+            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))?;
         let last_id = st.conn.last_insert_rowid();
-        Ok((changes, last_id))
-    });
+        Ok((changes, last_id, st.run_res_shape))
+    })?;
 
-    let (changes, last_id) = match res {
-        Ok(v) => v,
-        Err(e) => return Err(throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}"))),
+    // Reuse cached `{ changes, lastInsertRowid }` shape (0 atom interns / shape transitions per insert!).
+    let sh2 = if cached_sh.0 == vm_addr && cached_sh.1 != 0 && vm.shapes.is_valid_id(cached_sh.1) {
+        Some(cached_sh.1)
+    } else {
+        let a_ch = vm.roots.atoms.intern("changes");
+        let a_li = vm.roots.atoms.intern("lastInsertRowid");
+        let root_sh = vm.shapes.root_shape_id();
+        let computed = vm
+            .shapes
+            .transition_add(root_sh, a_ch, PROP_DEFAULT)
+            .and_then(|(sh1, _)| vm.shapes.transition_add(sh1, a_li, PROP_DEFAULT))
+            .map(|(sh2, _)| sh2)
+            .filter(|&sh2| !vm.shapes.is_dict(sh2));
+        if let Some(sh) = computed {
+            SQLITE_CONNS.with(|c| {
+                if let Some(st) = c.borrow_mut().get_mut(&id) {
+                    st.run_res_shape = (vm_addr, sh);
+                }
+            });
+        }
+        computed
     };
+    if let Some(sh) = sh2 {
+        let proto = vm.roots.intrinsics.object_proto;
+        let obj = alloc_object_with_shape_slots(
+            vm,
+            proto,
+            sh,
+            2,
+            &[
+                Value::from_f64(changes as f64),
+                Value::from_f64(last_id as f64),
+            ],
+        )
+        .map_err(|_| throw_io(vm, "Out of memory allocating SQLite run result"))?;
+        return Ok(Value::from_object(obj));
+    }
 
     let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 2)
         .map_err(|_| throw_io(vm, "Out of memory allocating SQLite run result"))?;
@@ -459,23 +576,37 @@ fn op_run(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
 
 fn op_query(vm: &mut Vm, args: &[Value], single: bool) -> Result<Value, Value> {
     let id = conn_id_arg(vm, args)?;
-    let sql = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-    let params = extract_params(vm, args)?;
+    let stmt_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let stmt_idx_opt = stmt_arg.as_f64().map(|n| n as usize);
+    let fallback_sql = if stmt_idx_opt.is_none() {
+        Some(to_string_val(vm, stmt_arg)?)
+    } else {
+        None
+    };
 
     // Stream rows directly from SQLite into pre-shaped JS objects without buffering
-    // intermediate `Vec<Vec<SqlValue>>` (`LLP 0031` Slice 1B).
+    // intermediate `Vec<Vec<SqlValue>>` or re-hashing SQL strings (`LLP 0031` Slice 1B + Wave 2).
     SQLITE_CONNS.with(|c| {
         let mut map = c.borrow_mut();
         let Some(st) = map.get_mut(&id) else {
             return Err(throw_io(vm, "ERR_SQLITE_ERROR: database is not open"));
         };
+        let mut temp_layout: Option<CachedRowLayout> = None;
+        let (sql_ref, layout_slot): (&str, &mut Option<CachedRowLayout>) =
+            if let Some(idx) = stmt_idx_opt {
+                let Some((s, slot)) = st.stmts.get_mut(idx) else {
+                    return Err(throw_io(vm, "ERR_SQLITE_ERROR: invalid statement handle"));
+                };
+                (s.as_str(), slot)
+            } else {
+                (fallback_sql.as_deref().unwrap_or(""), &mut temp_layout)
+            };
         let mut stmt = st
             .conn
-            .prepare_cached(&sql)
+            .prepare_cached(sql_ref)
             .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))?;
-        let layout = ensure_row_layout(vm, &mut st.row_layouts, &sql, &stmt);
-        bind_params(&mut stmt, &params)
-            .map_err(|e| throw_io(vm, &format!("ERR_SQLITE_ERROR: {e}")))?;
+        let layout = ensure_row_layout_slot(vm, layout_slot, &stmt);
+        bind_args_direct(vm, &mut stmt, args)?;
         let mut rows = stmt.raw_query();
 
         if single {

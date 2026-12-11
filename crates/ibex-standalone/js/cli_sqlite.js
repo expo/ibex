@@ -16,48 +16,86 @@ export function init(bridge, _handle) {
   }
 
   class StatementSync {
-    constructor(db, sql) {
+    constructor(db, sql, stmtId) {
       this._db = db;
       this._sql = String(sql);
+      this._stmtId = stmtId;
     }
     get sourceSQL() {
       return this._sql;
     }
-    run(...args) {
+    // Zero-rest-array fast paths for 0..=8 positional parameters (mode: 0=none, 1=pos1, 2=posN-direct, 3=posArr, 4=named).
+    run(a0, a1, a2, a3, a4, a5, a6, a7) {
       const id = this._db._ensureOpen();
-      if (args.length === 0) return bridge.sqliteRun(id, this._sql, false, null, null);
-      if (args.length === 1 && isNamedObj(args[0])) {
-        const obj = args[0];
-        const keys = Object.keys(obj);
-        const vals = new Array(keys.length);
-        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
-        return bridge.sqliteRun(id, this._sql, true, keys, vals);
+      const n = __ibex_argc();
+      if (n === 0) return bridge.sqliteRun(id, this._stmtId, 0);
+      if (n === 1) {
+        if (isNamedObj(a0)) {
+          const keys = Object.keys(a0);
+          const vals = new Array(keys.length);
+          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          return bridge.sqliteRun(id, this._stmtId, 4, keys, vals);
+        }
+        return bridge.sqliteRun(id, this._stmtId, 1, a0);
       }
-      return bridge.sqliteRun(id, this._sql, false, null, args);
+      if (n === 2) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1);
+      if (n === 3) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2);
+      if (n === 4) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3);
+      if (n === 5) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4);
+      if (n === 6) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
+      if (n === 7) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
+      if (n === 8) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
+      const all = new Array(n);
+      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      return bridge.sqliteRun(id, this._stmtId, 3, null, all);
     }
-    get(...args) {
+    get(a0, a1, a2, a3, a4, a5, a6, a7) {
       const id = this._db._ensureOpen();
-      if (args.length === 0) return bridge.sqliteGet(id, this._sql, false, null, null);
-      if (args.length === 1 && isNamedObj(args[0])) {
-        const obj = args[0];
-        const keys = Object.keys(obj);
-        const vals = new Array(keys.length);
-        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
-        return bridge.sqliteGet(id, this._sql, true, keys, vals);
+      const n = __ibex_argc();
+      if (n === 0) return bridge.sqliteGet(id, this._stmtId, 0);
+      if (n === 1) {
+        if (isNamedObj(a0)) {
+          const keys = Object.keys(a0);
+          const vals = new Array(keys.length);
+          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          return bridge.sqliteGet(id, this._stmtId, 4, keys, vals);
+        }
+        return bridge.sqliteGet(id, this._stmtId, 1, a0);
       }
-      return bridge.sqliteGet(id, this._sql, false, null, args);
+      if (n === 2) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1);
+      if (n === 3) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2);
+      if (n === 4) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3);
+      if (n === 5) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4);
+      if (n === 6) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
+      if (n === 7) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
+      if (n === 8) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
+      const all = new Array(n);
+      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      return bridge.sqliteGet(id, this._stmtId, 3, null, all);
     }
-    all(...args) {
+    all(a0, a1, a2, a3, a4, a5, a6, a7) {
       const id = this._db._ensureOpen();
-      if (args.length === 0) return bridge.sqliteAll(id, this._sql, false, null, null);
-      if (args.length === 1 && isNamedObj(args[0])) {
-        const obj = args[0];
-        const keys = Object.keys(obj);
-        const vals = new Array(keys.length);
-        for (let i = 0; i < keys.length; i++) vals[i] = obj[keys[i]];
-        return bridge.sqliteAll(id, this._sql, true, keys, vals);
+      const n = __ibex_argc();
+      if (n === 0) return bridge.sqliteAll(id, this._stmtId, 0);
+      if (n === 1) {
+        if (isNamedObj(a0)) {
+          const keys = Object.keys(a0);
+          const vals = new Array(keys.length);
+          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          return bridge.sqliteAll(id, this._stmtId, 4, keys, vals);
+        }
+        return bridge.sqliteAll(id, this._stmtId, 1, a0);
       }
-      return bridge.sqliteAll(id, this._sql, false, null, args);
+      if (n === 2) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1);
+      if (n === 3) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2);
+      if (n === 4) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3);
+      if (n === 5) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4);
+      if (n === 6) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
+      if (n === 7) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
+      if (n === 8) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
+      const all = new Array(n);
+      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      return bridge.sqliteAll(id, this._stmtId, 3, null, all);
     }
     iterate(...args) {
       return this.all(...args)[Symbol.iterator]();
@@ -103,8 +141,10 @@ export function init(bridge, _handle) {
       bridge.sqliteExec(id, String(sql));
     }
     prepare(sql) {
-      this._ensureOpen();
-      return new StatementSync(this, sql);
+      const id = this._ensureOpen();
+      const s = String(sql);
+      const stmtId = bridge.sqlitePrepare(id, s);
+      return new StatementSync(this, s, stmtId);
     }
   }
 

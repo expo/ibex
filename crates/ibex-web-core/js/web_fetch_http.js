@@ -240,6 +240,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #type = "default";
     #body = null;
     #rawBytes = null;
+    #rawText = null;
     #hadBody = false;
     #bodyUsed = false;
 
@@ -300,8 +301,14 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         const status = resp.#status;
         const statusText = resp.#statusText;
         const headers = dataInternal.headersGetRawEntries(resp.#headers);
-        if (isNullBodyStatusFast(status) || (!resp.#hadBody && resp.#body === null && resp.#rawBytes === null)) {
+        if (isNullBodyStatusFast(status) || (!resp.#hadBody && resp.#body === null && resp.#rawBytes === null && resp.#rawText === null)) {
           return { status, statusText, headers, rawBytes: null, stream: null };
+        }
+        if (resp.#body === null && resp.#rawText !== null) {
+          resp.#bodyUsed = true;
+          const rawText = resp.#rawText;
+          resp.#rawText = null;
+          return { status, statusText, headers, rawBytes: rawText, stream: null };
         }
         if (resp.#body === null && resp.#rawBytes !== null) {
           resp.#bodyUsed = true;
@@ -346,9 +353,22 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       this.#status = status;
       this.#statusText = statusText;
       this.#headers = new Headers(initHeaders);
+      // Fast path: defer UTF-8 `Uint8Array` encoding for plain string bodies (`LLP 0031` Wave 2)
+      // so `Ibex.serve` and `Response.prototype.text()` consume the string directly with 0 Uint8Array allocs.
+      if (typeof body === "string") {
+        this.#body = null;
+        this.#rawBytes = null;
+        this.#rawText = body;
+        this.#hadBody = true;
+        if (!dataInternal.headersHasTrusted(this.#headers, "content-type")) {
+          dataInternal.headersAppendTrusted(this.#headers, "content-type", "text/plain;charset=UTF-8");
+        }
+        return;
+      }
       const extracted = extractBody(body);
       this.#body = extracted.stream;
       this.#rawBytes = extracted.bytes;
+      this.#rawText = null;
       this.#hadBody = extracted.stream !== null || extracted.bytes !== null;
       if (extracted.contentType !== null && !dataInternal.headersHasTrusted(this.#headers, "content-type")) {
         dataInternal.headersAppendTrusted(this.#headers, "content-type", extracted.contentType);
@@ -364,7 +384,11 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     get headers() { return this.#headers; }
     get body() {
       if (this.#body === null && this.#hadBody) {
-        if (this.#rawBytes !== null) {
+        if (this.#rawText !== null) {
+          const u8 = UTF8_ENC.encode(this.#rawText);
+          this.#rawText = null;
+          this.#body = streamsInternal.createReadableStreamFromBytes(u8);
+        } else if (this.#rawBytes !== null) {
           this.#body = streamsInternal.createReadableStreamFromBytes(this.#rawBytes);
           this.#rawBytes = null;
         } else {
@@ -383,18 +407,19 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       }
       let bodyClone = null;
       let rawClone = null;
+      let textClone = null;
       if (this.#body !== null) {
         const branches = this.#body.tee();
         this.#body = branches[0];
         bodyClone = branches[1];
+      } else if (this.#rawText !== null) {
+        textClone = this.#rawText;
       } else if (this.#rawBytes !== null) {
         rawClone = this.#rawBytes.slice();
       }
-      const cloned = new Response(null, {
-        status: this.#status === 0 ? 200 : this.#status,
-        statusText: this.#statusText,
-      });
+      const cloned = new Response(INTERNAL_CTOR);
       cloned.#status = this.#status;
+      cloned.#statusText = this.#statusText;
       cloned.#url = this.#url;
       cloned.#redirected = this.#redirected;
       cloned.#type = this.#type;
@@ -403,11 +428,19 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         : new Headers(this.#headers);
       cloned.#body = bodyClone;
       cloned.#rawBytes = rawClone;
+      cloned.#rawText = textClone;
       cloned.#hadBody = this.#hadBody;
       return cloned;
     }
 
     async bytes() {
+      if (this.#body === null && this.#rawText !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        const txt = this.#rawText;
+        this.#rawText = null;
+        return UTF8_ENC.encode(txt);
+      }
       if (this.#body === null && this.#rawBytes !== null) {
         if (this.bodyUsed) throw new TypeError("Body has already been consumed");
         this.#bodyUsed = true;
@@ -426,6 +459,13 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async text() {
+      if (this.#body === null && this.#rawText !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        const txt = this.#rawText;
+        this.#rawText = null;
+        return txt;
+      }
       if (this.#body === null && this.#rawBytes !== null) {
         if (this.bodyUsed) throw new TypeError("Body has already been consumed");
         this.#bodyUsed = true;
@@ -472,7 +512,30 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (encoded === undefined) {
         throw new TypeError("Failed to execute 'json' on 'Response': Value is not JSON serializable");
       }
-      const r = new Response(UTF8_ENC.encode(encoded), init);
+      let status = 200;
+      let statusText = "";
+      let initHeaders = undefined;
+      if (init !== undefined && init !== null) {
+        if (typeof init !== "object") {
+          throw new TypeError("Failed to execute 'json' on 'Response': parameter 2 is not of type 'ResponseInit'.");
+        }
+        if (init.status !== undefined) status = Number(init.status);
+        if (init.statusText !== undefined) statusText = String(init.statusText);
+        if (init.headers !== undefined) initHeaders = init.headers;
+      }
+      if (!Number.isInteger(status) || status < 200 || status > 599) {
+        throw new RangeError("Failed to execute 'json' on 'Response': The status provided (" + status + ") is outside the range [200, 599].");
+      }
+      if (statusText.length !== 0) bridge.validateStatusText(statusText);
+      if (isNullBodyStatusFast(status)) {
+        throw new TypeError("Failed to execute 'json' on 'Response': Response with null body status cannot have body");
+      }
+      const r = new Response(INTERNAL_CTOR);
+      r.#status = status;
+      r.#statusText = statusText;
+      r.#headers = new Headers(initHeaders);
+      r.#rawText = encoded;
+      r.#hadBody = true;
       if (!dataInternal.headersHasTrusted(r.#headers, "content-type")) {
         dataInternal.headersAppendTrusted(r.#headers, "content-type", "application/json");
       }

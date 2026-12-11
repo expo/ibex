@@ -1069,9 +1069,17 @@ pub fn handle_http_server_event(
                 return Ok(());
             };
             let mut scope = vm.root_scope();
-            let m_s = scope.vm().alloc_str(&method).map_err(|_| VmError::OutOfMemory)?;
+            let m_s = scope
+                .vm()
+                .alloc_ascii_fast(method.as_bytes())
+                .map_err(|_| VmError::OutOfMemory)?;
             let h_m = scope.root(Value::from_string(m_s));
-            let u_s = scope.vm().alloc_str(&url).map_err(|_| VmError::OutOfMemory)?;
+            let u_s = if ibex_vm::string::is_all_ascii(url.as_bytes()) {
+                scope.vm().alloc_ascii_fast(url.as_bytes())
+            } else {
+                scope.vm().alloc_str(&url)
+            }
+            .map_err(|_| VmError::OutOfMemory)?;
             let h_u = scope.root(Value::from_string(u_s));
             let hdr_arr = alloc_array(scope.vm(), headers.len(), ElementsKind::PackedValues)
                 .map_err(|_| VmError::OutOfMemory)?;
@@ -1080,10 +1088,18 @@ pub fn handle_http_server_event(
                 let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
                     .map_err(|_| VmError::OutOfMemory)?;
                 let h_pair = scope.root(Value::from_object(pair));
-                let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
+                let ks = scope
+                    .vm()
+                    .alloc_ascii_fast(k.as_bytes())
+                    .map_err(|_| VmError::OutOfMemory)?;
                 let pp = scope.get_ptr(h_pair);
                 let _ = array_push(scope.vm(), pp, Value::from_string(ks));
-                let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
+                let vs = if ibex_vm::string::is_all_ascii(v.as_bytes()) {
+                    scope.vm().alloc_ascii_fast(v.as_bytes())
+                } else {
+                    scope.vm().alloc_str(v)
+                }
+                .map_err(|_| VmError::OutOfMemory)?;
                 let pp = scope.get_ptr(h_pair);
                 let _ = array_push(scope.vm(), pp, Value::from_string(vs));
                 let pv = scope.get(h_pair);
