@@ -777,7 +777,8 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                         nxt->regs = nr;
                         nxt->closure = cv;
                         nxt->this_val = tv;
-                        uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+                        uint32_t call_len = (post_pc > pc && (post_pc - pc) <= 255u) ? (post_pc - pc) : 0u;
+                        uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
                         memcpy(&nxt->fn_id, &fmeta, 8);
                         nxt->argc = argc;
                         nxt->mod_id = vm->cur_module_id;
@@ -850,20 +851,21 @@ int32_t ibex_aot_compact_call_noleaf(
 int32_t ibex_aot_compact_call_reg_noleaf(
     VmState *vm,
     CallFrame *fp,
-    FuncExecMeta *fm,
-    uint32_t pc,
-    uint32_t post_pc,
     uint64_t cv,
     uint64_t tv,
     uint64_t a0,
     uint64_t a1,
-    uint32_t argc,
-    uint8_t dst,
+    uint64_t call_meta,
     uint64_t *out_ret
 ) {
+    uint32_t pc = (uint32_t)call_meta;
+    uint32_t len = (uint32_t)((call_meta >> 32) & 0xffu);
+    uint8_t dst = (uint8_t)((call_meta >> 40) & 0xffu);
+    uint32_t argc = (uint32_t)((call_meta >> 48) & 0xffu);
     if (__builtin_expect(argc > 2u, 0)) __builtin_trap();
+    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
     return aot_compact_call_finish(
-        vm, fp, fm, pc, post_pc, cv, tv, a0, a1, NULL, argc, dst, 1, out_ret
+        vm, fp, fm, pc, pc + len, cv, tv, a0, a1, NULL, argc, dst, 1, out_ret
     );
 }
 
@@ -909,92 +911,64 @@ int32_t ibex_aot_compact_construct(
             memcpy(&ish, cl + 12, 4);
             memcpy(&cpr, cl + 16, 4);
             memcpy(&cmod, cl + 20, 4);
-            if (__builtin_expect(ish != 0u && cpr != 0u && cmod == vm->cur_module_id, 1)) {
-                const uint8_t *pr = cage + cpr;
-                uint64_t phdr;
-                memcpy(&phdr, pr, 8);
-                uint32_t pm = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32), psl = 0xffffffffu;
-                if (psh != 0u) {
-                    if (vm->ctor_proto_shapes[0] == psh) psl = vm->ctor_proto_slots[0];
-                    else if (vm->ctor_proto_shapes[1] == psh) psl = vm->ctor_proto_slots[1];
-                    else if (vm->ctor_proto_shapes[2] == psh) psl = vm->ctor_proto_slots[2];
-                    else if (vm->ctor_proto_shapes[3] == psh) psl = vm->ctor_proto_slots[3];
-                }
-                if (__builtin_expect(psl < (pm >> 16), 1)) {
-                    uint32_t psv;
-                    memcpy(&psv, pr + 16 + (size_t)psl * 4u, 4);
-                    uint64_t proto_v = unpack_sv(cage, psv);
-                    if (__builtin_expect((proto_v & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)proto_v] == CELL_OBJECT, 1)) {
-                        uint32_t cfid = (uint32_t)(cw0 >> 32);
-                        if (__builtin_expect(cfid < vm->num_funcs && vm->funcs[cfid].code != NULL
-                            && (vm->funcs[cfid].flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) == 0u
-                            && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {
-                            FuncExecMeta *cfm = &vm->funcs[cfid];
-                            CallFrame *nxt = fp + 1;
-                            uint64_t *nr = fp->regs + fp->num_regs;
-                            uint16_t nregs = cfm->num_regs;
-                            uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
-                            uint32_t icap = cfm->ctor_inline_cap;
-                            if (__builtin_expect(icap == 0u || icap > 32u || (icap & 1u) != 0u, 0)) icap = 12u;
-                            uint32_t sz = 16u + icap * 4u;
-                            if (__builtin_expect(nxt < vm->frames_end
-                                && vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= sz
-                                && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs, 1)) {
-                                uint32_t off = vm->nursery_ptr;
-                                vm->nursery_ptr = off + sz;
-                                uint8_t *inst = cage + off;
-                                uint64_t iw0 = (uint64_t)(CELL_OBJECT | (icap << 16)) | ((uint64_t)ish << 32);
-                                uint64_t iw1 = ((uint64_t)(uint32_t)proto_v) << 32;
-                                memcpy(inst, &iw0, 8); memcpy(inst + 8, &iw1, 8);
-                                init_empty_obj_slots(inst, icap);
-                                for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
-                                aot_fill_undef_fast(nr, argc, nregs);
-                                nxt->saved_ip = fm->code + post_pc;
-                                nxt->saved_regs = fp->regs;
-                                nxt->saved_ics = fm->ics;
-                                nxt->regs = nr;
-                                nxt->closure = cv;
-                                nxt->this_val = PTAG_OBJECT | (uint64_t)off;
-                                uint32_t call_len = (post_pc > pc && (post_pc - pc) <= 255u) ? (post_pc - pc) : 0u;
-                                uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
-                                memcpy(&nxt->fn_id, &fmeta, 8);
-                                nxt->argc = argc;
-                                nxt->mod_id = cmod | 0x80000000u;
-                                uint32_t budget = vm->fuel_budget_left;
-                                if (__builtin_expect(--budget == 0u, 0)) {
-                                    vm->fp = nxt;
-                                    vm->cur_ip = cfm->code;
-                                    budget = ibex_slow_budget(vm);
-                                    if (__builtin_expect(budget == 0u, 0)) {
-                                        vm->paused_regs = nr;
-                                        vm->paused_ics = cfm->ics;
-                                        vm->fuel_budget_left = 0u;
-                                        return DISPATCH_BUDGET;
-                                    }
-                                }
-                                vm->fp = nxt;
-                                vm->fuel_budget_left = budget;
-                                int32_t cst;
-                                if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
-                                    vm->aot_depth++;
-                                    cst = cfm->aot_fn(vm, nxt, out_ret);
-                                    vm->aot_depth--;
-                                } else {
-                                    cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
-                                }
-                                if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
-                                if (__builtin_expect(cst == DISPATCH_OK && ((*out_ret) & PTAG_MASK) != PTAG_OBJECT, 0)) {
-                                    if (__builtin_expect((cfm->flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
-                                        vm->cur_ip = fm->code + pc;
-                                        ibex_slow_derived_ctor_bad_ret(vm, *out_ret);
-                                        return DISPATCH_THROW;
-                                    }
-                                    *out_ret = nxt->this_val;
-                                }
-                                return cst;
-                            }
+            uint32_t cfid = (uint32_t)(cw0 >> 32);
+            if (__builtin_expect(ish != 0u && cpr != 0u && cmod == vm->cur_module_id
+                && cfid < vm->num_funcs && vm->funcs[cfid].code != NULL
+                && (vm->funcs[cfid].flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) == 0u
+                && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {
+                FuncExecMeta *cfm = &vm->funcs[cfid];
+                CallFrame *nxt = fp + 1;
+                uint64_t *nr = fp->regs + fp->num_regs;
+                uint16_t nregs = cfm->num_regs;
+                uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
+                uint64_t inst_v = ETAG_UNDEFINED;
+                if (__builtin_expect(nxt < vm->frames_end && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs
+                    && inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, &inst_v), 1)) {
+                    for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                    aot_fill_undef_fast(nr, argc, nregs);
+                    nxt->saved_ip = fm->code + post_pc;
+                    nxt->saved_regs = fp->regs;
+                    nxt->saved_ics = fm->ics;
+                    nxt->regs = nr;
+                    nxt->closure = cv;
+                    nxt->this_val = inst_v;
+                    uint32_t call_len = (post_pc > pc && (post_pc - pc) <= 255u) ? (post_pc - pc) : 0u;
+                    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
+                    memcpy(&nxt->fn_id, &fmeta, 8);
+                    nxt->argc = argc;
+                    nxt->mod_id = cmod | 0x80000000u;
+                    uint32_t budget = vm->fuel_budget_left;
+                    if (__builtin_expect(--budget == 0u, 0)) {
+                        vm->fp = nxt;
+                        vm->cur_ip = cfm->code;
+                        budget = ibex_slow_budget(vm);
+                        if (__builtin_expect(budget == 0u, 0)) {
+                            vm->paused_regs = nr;
+                            vm->paused_ics = cfm->ics;
+                            vm->fuel_budget_left = 0u;
+                            return DISPATCH_BUDGET;
                         }
                     }
+                    vm->fp = nxt;
+                    vm->fuel_budget_left = budget;
+                    int32_t cst;
+                    if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
+                        vm->aot_depth++;
+                        cst = cfm->aot_fn(vm, nxt, out_ret);
+                        vm->aot_depth--;
+                    } else {
+                        cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
+                    }
+                    if (__builtin_expect(cst != DISPATCH_BUDGET, 1)) vm->fp = fp;
+                    if (__builtin_expect(cst == DISPATCH_OK && ((*out_ret) & PTAG_MASK) != PTAG_OBJECT, 0)) {
+                        if (__builtin_expect((cfm->flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+                            vm->cur_ip = fm->code + pc;
+                            ibex_slow_derived_ctor_bad_ret(vm, *out_ret);
+                            return DISPATCH_THROW;
+                        }
+                        *out_ret = nxt->this_val;
+                    }
+                    return cst;
                 }
             }
         } else if ((uint8_t)cw0 == CELL_NATIVE_FN) {

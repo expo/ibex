@@ -44,6 +44,42 @@
  * GC Cell Field Byte Offsets (lockstep with `crates/ibex-heap/src/cell.rs`)
  * ============================================================================ */
 
+/* CellKind (exact lockstep with crates/ibex-heap/src/cell.rs) */
+#define CELL_BOXED_DOUBLE   1u
+#define CELL_OBJECT         2u
+#define CELL_SV_ARRAY       3u
+#define CELL_DOUBLE_ARRAY   4u
+#define CELL_ARRAY          5u
+#define CELL_STRING_INLINE  6u
+#define CELL_STRING_EXT     7u
+#define CELL_CLOSURE        8u
+#define CELL_UPVAL_CELL     9u
+#define CELL_NATIVE_FN      10u
+#define CELL_ARRAY_BUFFER   11u
+#define CELL_TYPED_ARRAY    12u
+#define CELL_PROMISE        15u
+#define CELL_MAP            16u
+#define CELL_SET            17u
+#define CELL_WEAKMAP        18u
+#define CELL_REGEXP         20u
+#define CELL_PROXY          21u
+#define CELL_STRING_SLICE   23u
+#define FLAG_FROZEN         (1u << 9)
+#define FLAG_OBJ_NON_CONFIG (1u << 11)
+#define FLAG_EXTERNAL       (1u << 11)
+#define FLAG_HOST_ARENA     (1u << 12)
+#define FLAG_DATAVIEW       (1u << 12)
+#define FLAG_NON_EXTENSIBLE (1u << 13)
+#define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
+#define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_AB_SHARED      (1u << 15)
+#define FLAG_TA_CUSTOM_PROTO (1u << 13)
+#define FLAG_TA_AUTO_LEN    (1u << 15)
+#define FLAG_TWO_BYTE       (1u << 10)
+#define FLAG_IMMUTABLE_PROTO (1u << 10)
+#define FLAG_COW            (1u << 13)
+#define FLAG_REMEMBERED     (1u << 14)
+
 /* CellHeader (8 bytes at offset 0 of every cell) */
 #define OFF_HDR_META                0u
 #define OFF_HDR_EXTRA               4u

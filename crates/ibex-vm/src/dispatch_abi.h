@@ -51,42 +51,6 @@
 #define SV_FALSE            ((3u << 3) | 7u)
 #define SV_TRUE             ((4u << 3) | 7u)
 
-/* CellKind (exact lockstep with crates/ibex-heap/src/cell.rs) */
-#define CELL_BOXED_DOUBLE   1u
-#define CELL_OBJECT         2u
-#define CELL_SV_ARRAY       3u
-#define CELL_DOUBLE_ARRAY   4u
-#define CELL_ARRAY          5u
-#define CELL_STRING_INLINE  6u
-#define CELL_STRING_EXT     7u
-#define CELL_CLOSURE        8u
-#define CELL_UPVAL_CELL     9u
-#define CELL_NATIVE_FN      10u
-#define CELL_ARRAY_BUFFER   11u
-#define CELL_TYPED_ARRAY    12u
-#define CELL_PROMISE        15u
-#define CELL_MAP            16u
-#define CELL_SET            17u
-#define CELL_WEAKMAP        18u
-#define CELL_REGEXP         20u
-#define CELL_PROXY          21u
-#define CELL_STRING_SLICE   23u
-#define FLAG_FROZEN         (1u << 9)
-#define FLAG_OBJ_NON_CONFIG (1u << 11)
-#define FLAG_EXTERNAL       (1u << 11)
-#define FLAG_HOST_ARENA     (1u << 12)
-#define FLAG_DATAVIEW       (1u << 12)
-#define FLAG_NON_EXTENSIBLE (1u << 13)
-#define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
-#define FLAG_AB_RESIZABLE   (1u << 13)
-#define FLAG_AB_SHARED      (1u << 15)
-#define FLAG_TA_CUSTOM_PROTO (1u << 13)
-#define FLAG_TA_AUTO_LEN    (1u << 15)
-#define FLAG_TWO_BYTE       (1u << 10)
-#define FLAG_IMMUTABLE_PROTO (1u << 10)
-#define FLAG_COW            (1u << 13)
-#define FLAG_REMEMBERED     (1u << 14)
-
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
 #define PIC_EMPTY           0u
 #define PIC_OWN_INLINE      1u
@@ -131,7 +95,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 5u
+#define IBEX_AOT_ABI_VERSION 6u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -438,7 +402,7 @@ extern int ibex_aot_compact_put_by_id(VmState *vm, uint8_t *cage, uint64_t ov, u
 extern int ibex_aot_compact_get_by_val(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
 extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
-extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint32_t argc, uint8_t dst, uint64_t *out_ret);
+extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t call_meta, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t ov, uint16_t atom, Pic4 *pic, uint8_t dst, int gk, uint64_t *io_cr);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
@@ -1476,6 +1440,32 @@ IBEX_ALWAYS_INLINE void init_empty_obj_slots(uint8_t *inst, uint32_t icap) {
         case 1: memcpy(inst + 16, &emp2, 8); IBEX_FALLTHROUGH;
         default: break;
     }
+}
+
+/* Nursery ObjectCell allocation for Construct fast paths (checks all 4 ctor_proto_shapes). */
+IBEX_ALWAYS_INLINE int inline_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint32_t ish, uint32_t cpr, uint32_t icap, uint64_t *out_inst) {
+    if (icap == 0u || icap > 32u || (icap & 1u) != 0u) icap = 12u;
+    uint32_t size = 16u + icap * 4u;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || size > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    const uint8_t *pr = cage + cpr; uint64_t phdr; memcpy(&phdr, pr, 8);
+    uint32_t pm = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32), psl = 0xffffffffu;
+    if (psh != 0u) {
+        if (vm->ctor_proto_shapes[0] == psh) psl = vm->ctor_proto_slots[0];
+        else if (vm->ctor_proto_shapes[1] == psh) psl = vm->ctor_proto_slots[1];
+        else if (vm->ctor_proto_shapes[2] == psh) psl = vm->ctor_proto_slots[2];
+        else if (vm->ctor_proto_shapes[3] == psh) psl = vm->ctor_proto_slots[3];
+    }
+    if (__builtin_expect(psl >= (pm >> 16), 0)) return 0;
+    uint32_t psv; memcpy(&psv, pr + 16u + (size_t)psl * 4u, 4); uint64_t pv = unpack_sv(cage, psv);
+    if (__builtin_expect((pv & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)pv] != CELL_OBJECT, 0)) return 0;
+    uint32_t off = vm->nursery_ptr; vm->nursery_ptr += size;
+    uint8_t *inst = cage + off;
+    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (icap << 16)) | ((uint64_t)ish << 32);
+    uint64_t iw1 = ((uint64_t)(uint32_t)pv) << 32;
+    memcpy(inst, &iw0, 8); memcpy(inst + 8u, &iw1, 8);
+    init_empty_obj_slots(inst, icap);
+    *out_inst = PTAG_OBJECT | (uint64_t)off;
+    return 1;
 }
 
 #endif
