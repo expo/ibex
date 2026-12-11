@@ -54,7 +54,7 @@ If `left-pad` gets compromised by hackers, it still shouldn't be able to read yo
 
 This concept has been around for a long time, but no one had ever built per-package capability security into the core of a mainstream language — doing the bookkeeping for grants was a pain for people to author by hand, and malware in libraries was never an actual big problem.
 
-All of those things are different now. Your agent can write the grants easily, and we find out about malware in npm modules every week. *(Shout out: you should also use [Socket](https://socket.dev/) to scan for malware.)*
+All of those things are different now. Your agent can write the grants easily, and we find out about malware in npm modules every week.
 
 ## Built for Agents
 
