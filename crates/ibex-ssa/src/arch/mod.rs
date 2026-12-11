@@ -8,6 +8,7 @@ pub mod x86_64_alloc;
 pub mod x86_64_call;
 pub mod x86_64_dv;
 pub mod x86_64_enc;
+pub mod x86_64_exits;
 pub mod x86_64_mem;
 pub mod x86_64_stubs;
 

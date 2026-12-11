@@ -49,6 +49,7 @@ pub mod interrupt;
 pub mod intl_bridge;
 pub mod intrinsics;
 pub mod iter_ops;
+pub mod jit_exit;
 pub mod jit_rt;
 pub mod compact_slow;
 pub mod json;

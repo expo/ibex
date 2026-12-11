@@ -6,8 +6,8 @@
 
 use super::{Label, Section};
 use super::x86_64::{
-    ALLOC_FP, ALLOC_GP, F_SCR0, F_SCR1, OFF_OUT_RET, OFF_TA_CACHE_0, OFF_TMP_OUT, R_CAGE, R_FP,
-    R_ROOTS, R_VM, SCR0, SCR1, SCR2, SCR3, X64Emitter,
+    ALLOC_FP, ALLOC_GP, F_SCR0, F_SCR1, OFF_TA_CACHE_0, OFF_TMP_OUT, R_CAGE, R_VM, SCR0, SCR1,
+    SCR2, SCR3, X64Emitter,
 };
 use crate::abi::*;
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
@@ -888,138 +888,6 @@ impl<'a> X64Emitter<'a> {
         a.buf.bind(lbl_miss);
         a.xor32_rr(SCR1, SCR1);
         a.ret();
-    }
-
-    /// Emit all cold `farcode` deopt stubs (deduplicated per `deopt_id` so multiple guards at the
-    /// same bytecode PC share ONE farcode stub instead of emitting N identical copies!).
-    pub(super) fn emit_all_deopt_stubs(&mut self) {
-        self.buf.set_section(Section::Far);
-        let stubs = self.deopt_stubs.clone();
-        for (lbl, deopt_id) in stubs {
-            self.buf.bind(lbl);
-            let d = self.hir.deopts[deopt_id as usize].clone();
-            // Load `SCR2 = fp->regs` ONCE if no `VirtualObj` helper clobbers it, saving 7 B per reg!
-            let has_vobj = d
-                .reg_map
-                .iter()
-                .any(|&(_, v)| matches!(self.hir.inst(v).op, HirOp::VirtualObj { .. }));
-            if !has_vobj {
-                X64Asm::new(&mut self.buf).mov_rm64(SCR2, R_FP, FP_OFF_REGS as i32);
-            }
-            for &(bc_reg, val_id) in &d.reg_map {
-                let op = self.hir.inst(val_id).op.clone();
-                if let HirOp::VirtualObj { tid, slot_vals } = op {
-                    self.emit_save_alloc_caller_gprs();
-                    {
-                        let mut a = X64Asm::new(&mut self.buf);
-                        a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                        a.mov_rr(Gpr::Rdi, R_VM);
-                        a.mov_ri32(Gpr::Rsi, tid as i32);
-                    }
-                    self.emit_call_helper(JitHelperId::SlowNewObjectBuf);
-                    self.emit_restore_alloc_caller_gprs();
-                    {
-                        let mut a = X64Asm::new(&mut self.buf);
-                        a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                        a.mov_mr64(SCR1, (bc_reg as i32) * 8, Gpr::Rax);
-                    }
-                    for (slot, sval) in slot_vals {
-                        self.materialize_val_to_scr0(sval);
-                        {
-                            let mut a = X64Asm::new(&mut self.buf);
-                            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
-                        }
-                        self.emit_save_alloc_caller_gprs();
-                        {
-                            let mut a = X64Asm::new(&mut self.buf);
-                            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                            a.mov_rr(Gpr::Rdi, R_VM);
-                            a.mov_rm64(Gpr::Rsi, R_FP, FP_OFF_REGS as i32);
-                            a.mov_rm64(Gpr::Rsi, Gpr::Rsi, (bc_reg as i32) * 8);
-                            a.mov_ri32(Gpr::Rdx, slot as i32);
-                            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT);
-                        }
-                        self.emit_call_helper(JitHelperId::SlowPutOwnSlot);
-                        self.emit_restore_alloc_caller_gprs();
-                    }
-                } else {
-                    self.materialize_val_to_scr0(val_id);
-                    let mut a = X64Asm::new(&mut self.buf);
-                    if !has_vobj {
-                        a.mov_mr64(SCR2, (bc_reg as i32) * 8, SCR0);
-                    } else {
-                        a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                        a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-                    }
-                }
-            }
-            let nroots = self.lir.num_root_slots as i32;
-            {
-                let mut a = X64Asm::new(&mut self.buf);
-                if nroots > 0 {
-                    a.mov_mr64(R_VM, VM_OFF_JIT_ROOT_SP as i32, R_ROOTS);
-                }
-                a.mov_rr(Gpr::Rdi, R_VM);
-                a.mov_rr(Gpr::Rsi, R_FP);
-                a.mov_ri32(Gpr::Rdx, d.bc_pc as i32);
-                a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_OUT_RET);
-            }
-            self.emit_call_helper(JitHelperId::DeoptToInterp);
-            let frame_bytes = self.frame_bytes;
-            let mut a = X64Asm::new(&mut self.buf);
-            a.add_ri32(Gpr::Rsp, frame_bytes);
-            a.pop(Gpr::R15);
-            a.pop(Gpr::R14);
-            a.pop(Gpr::R13);
-            a.pop(Gpr::R12);
-            a.pop(Gpr::Rbx);
-            a.pop(Gpr::Rbp);
-            a.ret();
-        }
-        // Emit exception-handler handoff stubs (`has_exc_handlers == true`):
-        // materializes exact live bytecode regs at `throw_pc`, pops `jit_root_stack`, and tail-dispatches
-        // into `ibex_jit_throw_to_interp(vm, fp, throw_pc, out_ret)`!
-        let tstubs = self.throw_stubs.clone();
-        for (lbl, deopt_id) in tstubs {
-            self.buf.bind(lbl);
-            let d = self.hir.deopts[deopt_id as usize].clone();
-            for &(bc_reg, val_id) in &d.reg_map {
-                let op = self.hir.inst(val_id).op.clone();
-                if matches!(op, HirOp::VirtualObj { .. }) {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
-                    a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                    a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-                } else {
-                    self.materialize_val_to_scr0(val_id);
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                    a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-                }
-            }
-            let nroots = self.lir.num_root_slots as i32;
-            {
-                let mut a = X64Asm::new(&mut self.buf);
-                if nroots > 0 {
-                    a.mov_mr64(R_VM, VM_OFF_JIT_ROOT_SP as i32, R_ROOTS);
-                }
-                a.mov_rr(Gpr::Rdi, R_VM);
-                a.mov_rr(Gpr::Rsi, R_FP);
-                a.mov_ri32(Gpr::Rdx, d.bc_pc as i32);
-                a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_OUT_RET);
-            }
-            self.emit_call_helper(JitHelperId::ThrowToInterp);
-            let frame_bytes = self.frame_bytes;
-            let mut a = X64Asm::new(&mut self.buf);
-            a.add_ri32(Gpr::Rsp, frame_bytes);
-            a.pop(Gpr::R15);
-            a.pop(Gpr::R14);
-            a.pop(Gpr::R13);
-            a.pop(Gpr::R12);
-            a.pop(Gpr::Rbx);
-            a.pop(Gpr::Rbp);
-            a.ret();
-        }
     }
 
     pub(super) fn is_val_only_used_in_term_else(&self, val: ValId, bi: usize) -> bool {

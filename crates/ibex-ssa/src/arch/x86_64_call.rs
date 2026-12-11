@@ -608,29 +608,14 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_non_ok);
-        // When `eax == STATUS_BUDGET` (`3`), the callee paused mid-execution and `dispatch.c` will
-        // later resume from `nxt` and return into THIS caller frame at `post_pc`!
-        // We MUST flush this caller's live bytecode registers (`deopt.reg_map`) into `fp->regs[r]`
-        // BEFORE returning `STATUS_BUDGET`, so resuming in `dispatch.c` after the callee returns
-        // sees the exact caller register state (`i`, `total`, `n`, `buf`, etc.)!
-        let lbl_not_budget = self.buf.new_label();
+        // Compact 12-byte RIP-relative `CalleeBudgetPause` exit (`LLP 0030.001` §2.2),
+        // replacing the per-call open-coded register-materialization loop!
+        let lbl_callee_budget = self.alloc_callee_budget_stub(deopt, dst_bc_reg);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.cmp32_ri(Gpr::Rax, STATUS_BUDGET);
-            a.jcc(Cc::Ne, lbl_not_budget);
+            a.jcc(Cc::E, lbl_callee_budget);
         }
-        let d = self.hir.deopts[deopt as usize].clone();
-        for &(bc_reg, val_id) in &d.reg_map {
-            if bc_reg == dst_bc_reg {
-                continue;
-            }
-            self.materialize_val_to_scr0(val_id);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-        }
-        X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
-        self.buf.bind(lbl_not_budget);
         if self.hir.has_exc_handlers {
             let tlbl = self.alloc_throw_stub(deopt);
             let mut a = X64Asm::new(&mut self.buf);
@@ -820,24 +805,12 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_non_ok);
-        let lbl_not_budget = self.buf.new_label();
+        let lbl_callee_budget = self.alloc_callee_budget_stub(deopt, dst_bc_reg);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.cmp32_ri(Gpr::Rax, STATUS_BUDGET);
-            a.jcc(Cc::Ne, lbl_not_budget);
+            a.jcc(Cc::E, lbl_callee_budget);
         }
-        let d = self.hir.deopts[deopt as usize].clone();
-        for &(bc_reg, val_id) in &d.reg_map {
-            if bc_reg == dst_bc_reg {
-                continue;
-            }
-            self.materialize_val_to_scr0(val_id);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-        }
-        X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
-        self.buf.bind(lbl_not_budget);
         if self.hir.has_exc_handlers {
             let tlbl = self.alloc_throw_stub(deopt);
             let mut a = X64Asm::new(&mut self.buf);

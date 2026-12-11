@@ -84,10 +84,12 @@ pub(super) struct X64Emitter<'a> {
     pub(super) lir: &'a LirFunction,
     pub(super) buf: CodeBuf,
     bb_labels: Vec<Label>,
-    pub(super) deopt_stubs: Vec<(Label, u32)>,
+    pub(super) exit_sites: Vec<super::x86_64_exits::ExitSiteSpec>,
     pub(super) deopt_label_map: Vec<Option<Label>>,
-    pub(super) throw_stubs: Vec<(Label, u32)>,
     pub(super) throw_label_map: Vec<Option<Label>>,
+    pub(super) prologue_overflow_lbl: Option<Label>,
+    pub(super) epilogue_lbl: Option<Label>,
+    pub(super) spill_base_off: i32,
     pub(super) val_inst_deopt_uses: Vec<u32>,
     pub(super) val_term_uses: Vec<u32>,
     pub(super) unpack_sv_stub: Option<Label>,
@@ -108,12 +110,6 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
     let mut buf = CodeBuf::new();
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as i32) + (lir.num_fp_stack as i32);
-    // On entry `rsp % 16 == 8`. `push rbp` -> 0; 5 callee-saved pushes = 40 -> `rsp % 16 == 8`.
-    // Locals start at `rbp - 48` (216 bytes fixed slots incl. 4-entry TA cache + `total_spills * 8`).
-    let raw_bytes = 216 + total_spills * 8;
-    let aligned = (raw_bytes + 15) & !15;
-    let frame_bytes = aligned + 8;
-
     let uses_ta_cache = hir.insts.iter().any(|ins| {
         !ins.dead
             && matches!(
@@ -132,6 +128,13 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
                     | HirOp::PutByVal { .. }
             )
     });
+    // When `!uses_ta_cache`, omit the 96-byte TA cache (`-152..-248`), placing spills at `-160`!
+    // `JitExitHeader.spill_base_off` records the exact per-function `spill_base_off` for exits!
+    let spill_base_off = if uses_ta_cache { OFF_SPILL_BASE } else { -160 };
+    let fixed_locals = if uses_ta_cache { 216 } else { 120 };
+    let raw_bytes = fixed_locals + total_spills * 8;
+    let aligned = (raw_bytes + 15) & !15;
+    let frame_bytes = aligned + 8;
     let nvals = hir.val_to_inst.len();
     let mut val_inst_deopt_uses = vec![0u32; nvals];
     let mut val_term_uses = vec![0u32; nvals];
@@ -167,10 +170,12 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
         lir,
         buf,
         bb_labels,
-        deopt_stubs: Vec::new(),
+        exit_sites: Vec::new(),
         deopt_label_map: vec![None; hir.deopts.len()],
-        throw_stubs: Vec::new(),
         throw_label_map: vec![None; hir.deopts.len()],
+        prologue_overflow_lbl: None,
+        epilogue_lbl: None,
+        spill_base_off,
         val_inst_deopt_uses,
         val_term_uses,
         unpack_sv_stub: None,
@@ -190,9 +195,10 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
     for bi in 0..hir.blocks.len() {
         em.emit_block(bi)?;
     }
-    em.emit_all_deopt_stubs();
+    let deopt_stubs = em.exit_sites.len();
+    em.emit_shared_epilogue();
     em.emit_shared_farcode_stubs();
-    let deopt_stubs = em.deopt_stubs.len();
+    em.emit_compact_exit_table();
     let (bytes, hot_len) = em.buf.finish()?;
     Ok(CompiledCode {
         arch: TargetArch::X86_64,
@@ -210,21 +216,20 @@ impl<'a> X64Emitter<'a> {
         if let Some(lbl) = self.deopt_label_map[idx] {
             return lbl;
         }
-        let lbl = self.buf.new_label();
+        let d = &self.hir.deopts[idx];
+        let lbl = self.alloc_exit_site(
+            d.bc_pc,
+            ibex_vm::jit_exit::JIT_EXIT_DEOPT,
+            ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD,
+            0xFF,
+            d.reg_map.clone(),
+        );
         self.deopt_label_map[idx] = Some(lbl);
-        self.deopt_stubs.push((lbl, deopt_id));
         lbl
     }
 
     pub(super) fn alloc_throw_stub(&mut self, deopt_id: u32) -> Label {
-        let idx = deopt_id as usize;
-        if let Some(lbl) = self.throw_label_map[idx] {
-            return lbl;
-        }
-        let lbl = self.buf.new_label();
-        self.throw_label_map[idx] = Some(lbl);
-        self.throw_stubs.push((lbl, deopt_id));
-        lbl
+        self.alloc_throw_exit_stub(deopt_id)
     }
 
     pub(super) fn emit_check_vm_status_after_helper(&mut self, deopt: u32, lbl_cont: Option<Label>) {
@@ -235,8 +240,10 @@ impl<'a> X64Emitter<'a> {
         let nroots = self.lir.num_root_slots as i32;
         let frame_bytes = self.frame_bytes;
         let fn_id = self.hir.fn_id;
-        let deopt0 = if !self.hir.deopts.is_empty() {
-            Some(self.alloc_deopt_stub(0))
+        let ov_lbl = if nroots > 0 {
+            let l = self.buf.new_label();
+            self.prologue_overflow_lbl = Some(l);
+            Some(l)
         } else {
             None
         };
@@ -278,9 +285,9 @@ impl<'a> X64Emitter<'a> {
             a.lea(SCR0, R_ROOTS, need_bytes);
             a.mov_rm64(SCR1, R_VM, VM_OFF_JIT_ROOT_END as i32);
             a.cmp_rr(SCR0, SCR1);
-            if let Some(d0) = deopt0 {
-                // If jit_root_stack exhausted or uninitialized (null), fall back cleanly to dispatch.c!
-                a.jcc(Cc::A, d0);
+            if let Some(ov) = ov_lbl {
+                // Direct prologue root-stack-exhausted bypass (`bc_pc = 0`, zero register materialization!).
+                a.jcc(Cc::A, ov);
             }
             a.mov_mr64(R_VM, VM_OFF_JIT_ROOT_SP as i32, SCR0);
             a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
@@ -291,9 +298,25 @@ impl<'a> X64Emitter<'a> {
     }
 
     pub(super) fn emit_epilogue_return_eax(&mut self) {
+        let lbl = match self.epilogue_lbl {
+            Some(l) => l,
+            None => {
+                let l = self.buf.new_label();
+                self.epilogue_lbl = Some(l);
+                l
+            }
+        };
+        X64Asm::new(&mut self.buf).jmp(lbl);
+    }
+
+    fn emit_shared_epilogue(&mut self) {
+        let Some(lbl) = self.epilogue_lbl else {
+            return;
+        };
         let nroots = self.lir.num_root_slots as i32;
         let clobber_dead = self.lir.clobber_dead;
-        let frame_bytes = self.frame_bytes;
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl);
         let mut a = X64Asm::new(&mut self.buf);
         if nroots > 0 {
             if clobber_dead {
@@ -304,7 +327,7 @@ impl<'a> X64Emitter<'a> {
             }
             a.mov_mr64(R_VM, VM_OFF_JIT_ROOT_SP as i32, R_ROOTS);
         }
-        a.add_ri32(Gpr::Rsp, frame_bytes);
+        a.lea(Gpr::Rsp, Gpr::Rbp, -40);
         a.pop(Gpr::R15);
         a.pop(Gpr::R14);
         a.pop(Gpr::R13);
@@ -322,12 +345,13 @@ impl<'a> X64Emitter<'a> {
             return;
         }
         let mut a = X64Asm::new(&mut self.buf);
+        let sb = self.spill_base_off;
         match loc {
             Loc::GpReg(r) => a.mov_rr(dst, ALLOC_GP[r as usize]),
             Loc::RootSlot(s) => a.mov_rm64(dst, R_ROOTS, (s as i32) * 8),
-            Loc::IntStack(s) => a.mov_rm64(dst, Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8),
+            Loc::IntStack(s) => a.mov_rm64(dst, Gpr::Rbp, sb - (s as i32) * 8),
             Loc::FpReg(r) => a.movq_gpr_xmm(dst, ALLOC_FP[r as usize]),
-            Loc::FpStack(s) => a.mov_rm64(dst, Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8),
+            Loc::FpStack(s) => a.mov_rm64(dst, Gpr::Rbp, sb - (nis + s as i32) * 8),
             Loc::RematUpval(_) => unreachable!(),
             Loc::None => a.mov_ri64(dst, VAL_ETAG_UNDEFINED),
         }
@@ -337,12 +361,13 @@ impl<'a> X64Emitter<'a> {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as i32;
         let mut a = X64Asm::new(&mut self.buf);
+        let sb = self.spill_base_off;
         match loc {
             Loc::GpReg(r) => a.mov_rr(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.mov_mr64(R_ROOTS, (s as i32) * 8, src),
-            Loc::IntStack(s) => a.mov_mr64(Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8, src),
+            Loc::IntStack(s) => a.mov_mr64(Gpr::Rbp, sb - (s as i32) * 8, src),
             Loc::FpReg(r) => a.movq_xmm_gpr(ALLOC_FP[r as usize], src),
-            Loc::FpStack(s) => a.mov_mr64(Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8, src),
+            Loc::FpStack(s) => a.mov_mr64(Gpr::Rbp, sb - (nis + s as i32) * 8, src),
             Loc::RematUpval(_) | Loc::None => {}
         }
     }
@@ -351,12 +376,13 @@ impl<'a> X64Emitter<'a> {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as i32;
         let mut a = X64Asm::new(&mut self.buf);
+        let sb = self.spill_base_off;
         match loc {
             Loc::FpReg(r) => a.movsd_rr(dst, ALLOC_FP[r as usize]),
-            Loc::FpStack(s) => a.movsd_rm(dst, Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8),
+            Loc::FpStack(s) => a.movsd_rm(dst, Gpr::Rbp, sb - (nis + s as i32) * 8),
             Loc::GpReg(r) => a.movq_xmm_gpr(dst, ALLOC_GP[r as usize]),
             Loc::RootSlot(s) => a.movsd_rm(dst, R_ROOTS, (s as i32) * 8),
-            Loc::IntStack(s) => a.movsd_rm(dst, Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8),
+            Loc::IntStack(s) => a.movsd_rm(dst, Gpr::Rbp, sb - (s as i32) * 8),
             Loc::RematUpval(_) | Loc::None => {}
         }
     }
@@ -365,12 +391,13 @@ impl<'a> X64Emitter<'a> {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as i32;
         let mut a = X64Asm::new(&mut self.buf);
+        let sb = self.spill_base_off;
         match loc {
             Loc::FpReg(r) => a.movsd_rr(ALLOC_FP[r as usize], src),
-            Loc::FpStack(s) => a.movsd_mr(Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8, src),
+            Loc::FpStack(s) => a.movsd_mr(Gpr::Rbp, sb - (nis + s as i32) * 8, src),
             Loc::GpReg(r) => a.movq_gpr_xmm(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.movsd_mr(R_ROOTS, (s as i32) * 8, src),
-            Loc::IntStack(s) => a.movsd_mr(Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8, src),
+            Loc::IntStack(s) => a.movsd_mr(Gpr::Rbp, sb - (s as i32) * 8, src),
             Loc::RematUpval(_) | Loc::None => {}
         }
     }
@@ -379,6 +406,7 @@ impl<'a> X64Emitter<'a> {
         if dst == src || dst == Loc::None || src == Loc::None {
             return;
         }
+        let sb = self.spill_base_off;
         let nis = self.lir.num_int_stack as i32;
         if let Loc::RematUpval(uv_idx) = src {
             self.emit_remat_upval(SCR0, uv_idx);
@@ -386,7 +414,7 @@ impl<'a> X64Emitter<'a> {
             match dst {
                 Loc::GpReg(d) => a.mov_rr(ALLOC_GP[d as usize], SCR0),
                 Loc::RootSlot(d) => a.mov_mr64(R_ROOTS, (d as i32) * 8, SCR0),
-                Loc::IntStack(d) => a.mov_mr64(Gpr::Rbp, OFF_SPILL_BASE - (d as i32) * 8, SCR0),
+                Loc::IntStack(d) => a.mov_mr64(Gpr::Rbp, sb - (d as i32) * 8, SCR0),
                 _ => {}
             }
             return;
@@ -395,23 +423,23 @@ impl<'a> X64Emitter<'a> {
         match (dst, src) {
             (Loc::GpReg(d), Loc::GpReg(s)) => a.mov_rr(ALLOC_GP[d as usize], ALLOC_GP[s as usize]),
             (Loc::FpReg(d), Loc::FpReg(s)) => a.movsd_rr(ALLOC_FP[d as usize], ALLOC_FP[s as usize]),
-            (Loc::FpReg(d), Loc::FpStack(s)) => a.movsd_rm(ALLOC_FP[d as usize], Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8),
-            (Loc::FpStack(d), Loc::FpReg(s)) => a.movsd_mr(Gpr::Rbp, OFF_SPILL_BASE - (nis + d as i32) * 8, ALLOC_FP[s as usize]),
+            (Loc::FpReg(d), Loc::FpStack(s)) => a.movsd_rm(ALLOC_FP[d as usize], Gpr::Rbp, sb - (nis + s as i32) * 8),
+            (Loc::FpStack(d), Loc::FpReg(s)) => a.movsd_mr(Gpr::Rbp, sb - (nis + d as i32) * 8, ALLOC_FP[s as usize]),
             (Loc::FpStack(d), Loc::FpStack(s)) => {
-                a.movsd_rm(F_SCR0, Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8);
-                a.movsd_mr(Gpr::Rbp, OFF_SPILL_BASE - (nis + d as i32) * 8, F_SCR0);
+                a.movsd_rm(F_SCR0, Gpr::Rbp, sb - (nis + s as i32) * 8);
+                a.movsd_mr(Gpr::Rbp, sb - (nis + d as i32) * 8, F_SCR0);
             }
             _ => {
                 match src {
                     Loc::GpReg(s) => a.mov_rr(SCR0, ALLOC_GP[s as usize]),
                     Loc::RootSlot(s) => a.mov_rm64(SCR0, R_ROOTS, (s as i32) * 8),
-                    Loc::IntStack(s) => a.mov_rm64(SCR0, Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8),
+                    Loc::IntStack(s) => a.mov_rm64(SCR0, Gpr::Rbp, sb - (s as i32) * 8),
                     _ => {}
                 }
                 match dst {
                     Loc::GpReg(d) => a.mov_rr(ALLOC_GP[d as usize], SCR0),
                     Loc::RootSlot(d) => a.mov_mr64(R_ROOTS, (d as i32) * 8, SCR0),
-                    Loc::IntStack(d) => a.mov_mr64(Gpr::Rbp, OFF_SPILL_BASE - (d as i32) * 8, SCR0),
+                    Loc::IntStack(d) => a.mov_mr64(Gpr::Rbp, sb - (d as i32) * 8, SCR0),
                     _ => {}
                 }
             }
@@ -420,6 +448,7 @@ impl<'a> X64Emitter<'a> {
 
     fn emit_edge_moves(&mut self, target_bb: usize, args: &[ValId]) {
         let params = &self.hir.blocks[target_bb].params;
+        let sb = self.spill_base_off;
         let nis = self.lir.num_int_stack as i32;
         let pairs: Vec<(Loc, Loc)> = params
             .iter()
@@ -434,14 +463,14 @@ impl<'a> X64Emitter<'a> {
                     if is_fp {
                         match src {
                             Loc::FpReg(r) => a.movsd_rr(F_SCR1, ALLOC_FP[r as usize]),
-                            Loc::FpStack(s) => a.movsd_rm(F_SCR1, Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8),
+                            Loc::FpStack(s) => a.movsd_rm(F_SCR1, Gpr::Rbp, sb - (nis + s as i32) * 8),
                             _ => {}
                         }
                     } else {
                         match src {
                             Loc::GpReg(r) => a.mov_rr(SCR1, ALLOC_GP[r as usize]),
                             Loc::RootSlot(s) => a.mov_rm64(SCR1, R_ROOTS, (s as i32) * 8),
-                            Loc::IntStack(s) => a.mov_rm64(SCR1, Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8),
+                            Loc::IntStack(s) => a.mov_rm64(SCR1, Gpr::Rbp, sb - (s as i32) * 8),
                             _ => {}
                         }
                     }
@@ -451,14 +480,14 @@ impl<'a> X64Emitter<'a> {
                     if is_fp {
                         match dst {
                             Loc::FpReg(r) => a.movsd_rr(ALLOC_FP[r as usize], F_SCR1),
-                            Loc::FpStack(s) => a.movsd_mr(Gpr::Rbp, OFF_SPILL_BASE - (nis + s as i32) * 8, F_SCR1),
+                            Loc::FpStack(s) => a.movsd_mr(Gpr::Rbp, sb - (nis + s as i32) * 8, F_SCR1),
                             _ => {}
                         }
                     } else {
                         match dst {
                             Loc::GpReg(r) => a.mov_rr(ALLOC_GP[r as usize], SCR1),
                             Loc::RootSlot(s) => a.mov_mr64(R_ROOTS, (s as i32) * 8, SCR1),
-                            Loc::IntStack(s) => a.mov_mr64(Gpr::Rbp, OFF_SPILL_BASE - (s as i32) * 8, SCR1),
+                            Loc::IntStack(s) => a.mov_mr64(Gpr::Rbp, sb - (s as i32) * 8, SCR1),
                             _ => {}
                         }
                     }
@@ -654,7 +683,7 @@ impl<'a> X64Emitter<'a> {
                 }
             }
             Terminator::Deopt { deopt } => {
-                let dlbl = self.alloc_deopt_stub(deopt);
+                let dlbl = self.alloc_deopt_stub_with_reason(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 X64Asm::new(&mut self.buf).jmp(dlbl);
             }
         }
@@ -692,38 +721,21 @@ impl<'a> X64Emitter<'a> {
         X64Asm::new(&mut self.buf).mov_rr(Gpr::Rdi, R_VM);
         self.emit_call_helper(JitHelperId::SlowBudget);
         self.emit_restore_alloc_caller_gprs();
-        let lbl_paused = self.buf.new_label();
+        let params = self.hir.blocks[target_bb].params.clone();
+        let pregs = self.hir.block_param_bc_regs.get(target_bb).cloned().unwrap_or_default();
+        let reg_map: Vec<(u8, ValId)> = params
+            .iter()
+            .enumerate()
+            .map(|(pi, &pval)| (pregs.get(pi).copied().unwrap_or(pi as u8), pval))
+            .collect();
+        let lbl_paused = self.alloc_local_budget_stub(target_pc, reg_map);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(Gpr::Rax, Gpr::Rax);
             a.jcc(Cc::E, lbl_paused);
             a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, Gpr::Rax);
             a.jmp(lbl_cont);
-            a.buf.bind(lbl_paused);
         }
-        // Spill all live block params of `target_bb` back to their exact `fp->regs[bc_reg]` slots!
-        let params = self.hir.blocks[target_bb].params.clone();
-        let pregs = self.hir.block_param_bc_regs.get(target_bb).cloned().unwrap_or_default();
-        for (pi, &pval) in params.iter().enumerate() {
-            let bc_r = pregs.get(pi).copied().unwrap_or(pi as u8);
-            self.materialize_val_to_scr0(pval);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(SCR1, (bc_r as i32) * 8, SCR0);
-        }
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR0, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(R_VM, VM_OFF_PAUSED_REGS as i32, SCR0);
-            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(SCR0, SCR0, FM_OFF_ICS as i32);
-            a.mov_mr64(R_VM, VM_OFF_PAUSED_ICS as i32, SCR0);
-            a.xor32_rr(SCR0, SCR0);
-            a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
-            a.mov_ri32(Gpr::Rax, STATUS_BUDGET);
-        }
-        self.emit_epilogue_return_eax();
-
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_cont);
     }
@@ -886,7 +898,7 @@ impl<'a> X64Emitter<'a> {
                             }
                         }
                         Loc::FpStack(bs) => {
-                            let disp = OFF_SPILL_BASE - (nis + bs as i32) * 8;
+                            let disp = self.spill_base_off - (nis + bs as i32) * 8;
                             let mut a = X64Asm::new(&mut self.buf);
                             match op {
                                 NumBinOp::Add => a.addsd_rm(tx, Gpr::Rbp, disp),
@@ -1058,11 +1070,12 @@ impl<'a> X64Emitter<'a> {
             }
             HirOp::ChargeCallFuel { count, deopt } => {
                 // Fast inline fuel decrement with cold `farcode` `SlowBudget` refill (ZERO deopt
-                // when fuel slice hits `<= count` under unlimited fuel, preserving exact `--step-fuel`!).
+                // when fuel slice hits `<= count` under unlimited fuel, preserving exact `--step-fuel`!
+                // Tagged `JIT_EXIT_REASON_FUEL` so bounded-fuel pauses NEVER count toward eviction!).
                 let c = (*count).max(1) as i32;
                 let lbl_refill = self.buf.new_label();
                 let lbl_cont = self.buf.new_label();
-                let dlbl = self.alloc_deopt_stub(*deopt);
+                let dlbl = self.alloc_deopt_stub_with_reason(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_FUEL);
                 {
                     let mut a = X64Asm::new(&mut self.buf);
                     a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);

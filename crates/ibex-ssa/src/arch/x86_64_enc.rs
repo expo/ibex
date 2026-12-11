@@ -355,6 +355,17 @@ impl<'a> X64Asm<'a> {
         }
     }
 
+    /// `lea dst, [rip + target_label]` (7-byte RIP-relative address load, position-independent!).
+    pub fn lea_rip_label(&mut self, dst: Gpr, target: Label) {
+        self.rex(true, dst as u8, 0, 0);
+        self.buf.emit_u8(0x8D);
+        // ModRM: mod=00, reg=dst&7, rm=101 (RIP+disp32)
+        self.buf.emit_u8((((dst as u8) & 7) << 3) | 0x05);
+        let patch_off = self.buf.cur_buf().len();
+        self.buf.emit_i32(0);
+        self.buf.record_fixup(patch_off, target, FixupKind::X86Rel32);
+    }
+
     pub fn add_rr(&mut self, dst: Gpr, src: Gpr) {
         self.rex(true, src as u8, 0, dst as u8);
         self.buf.emit_u8(0x01);

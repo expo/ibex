@@ -536,34 +536,15 @@ impl<'a> X64Emitter<'a> {
         X64Asm::new(&mut self.buf).mov_rr(Gpr::Rdi, R_VM);
         self.emit_call_helper(JitHelperId::SlowBudget);
         self.emit_restore_alloc_caller_gprs();
-        let lbl_paused = self.buf.new_label();
+        let d_map = self.hir.deopts[deopt as usize].reg_map.clone();
+        let lbl_paused = self.alloc_local_budget_stub(target_pc, d_map);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.test32_rr(Gpr::Rax, Gpr::Rax);
             a.jcc(Cc::E, lbl_paused);
             a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, Gpr::Rax);
             a.jmp(lbl_cont);
-            a.buf.bind(lbl_paused);
         }
-        let d = self.hir.deopts[deopt as usize].clone();
-        for &(bc_reg, val_id) in &d.reg_map {
-            self.materialize_val_to_scr0(val_id);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-        }
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR0, R_FP, FP_OFF_REGS as i32);
-            a.mov_mr64(R_VM, VM_OFF_PAUSED_REGS as i32, SCR0);
-            a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
-            a.mov_rm64(SCR0, SCR0, FM_OFF_ICS as i32);
-            a.mov_mr64(R_VM, VM_OFF_PAUSED_ICS as i32, SCR0);
-            a.xor32_rr(SCR0, SCR0);
-            a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
-            a.mov_ri32(Gpr::Rax, STATUS_BUDGET);
-        }
-        self.emit_epilogue_return_eax();
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_cont);
     }
@@ -1295,52 +1276,18 @@ impl<'a> X64Emitter<'a> {
         }
         self.buf.bind(lbl_err);
         if let Some(resume_pc) = bc_pc {
+            let d_map = self.hir.deopts[deopt as usize].reg_map.clone();
+            let lbl_local_budget = self.alloc_local_budget_stub(resume_pc, d_map);
+            let lbl_callee_budget = self.alloc_callee_budget_stub(deopt, skip_dst.unwrap_or(0xFF));
             let lbl_not_budget = self.buf.new_label();
-            let lbl_callee_paused = self.buf.new_label();
-            let lbl_budget_done = self.buf.new_label();
-            {
-                let mut a = X64Asm::new(&mut self.buf);
-                a.cmp32_ri(SCR1, STATUS_BUDGET);
-                a.jcc(Cc::Ne, lbl_not_budget);
-                a.mov_rm64(SCR2, R_VM, VM_OFF_FP as i32);
-                a.cmp_rr(SCR2, R_FP);
-                a.jcc(Cc::Ne, lbl_callee_paused);
-            }
-            let d = self.hir.deopts[deopt as usize].clone();
-            for &(bc_reg, val_id) in &d.reg_map {
-                self.materialize_val_to_scr0(val_id);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-            }
-            {
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rm64(SCR0, R_FP, FP_OFF_REGS as i32);
-                a.mov_mr64(R_VM, VM_OFF_PAUSED_REGS as i32, SCR0);
-                a.mov_rm64(SCR0, Gpr::Rbp, OFF_FM_PTR);
-                a.mov_rm64(SCR1, SCR0, FM_OFF_ICS as i32);
-                a.mov_mr64(R_VM, VM_OFF_PAUSED_ICS as i32, SCR1);
-                a.mov_rm64(SCR0, SCR0, FM_OFF_CODE as i32);
-                a.add_ri32(SCR0, resume_pc as i32);
-                a.mov_mr64(R_VM, VM_OFF_CUR_IP as i32, SCR0);
-                a.xor32_rr(SCR0, SCR0);
-                a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
-                a.jmp(lbl_budget_done);
-            }
-            self.buf.bind(lbl_callee_paused);
-            for &(bc_reg, val_id) in &d.reg_map {
-                if Some(bc_reg) == skip_dst {
-                    continue;
-                }
-                self.materialize_val_to_scr0(val_id);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
-            }
-            self.buf.bind(lbl_budget_done);
-            X64Asm::new(&mut self.buf).mov_ri32(Gpr::Rax, STATUS_BUDGET);
-            self.emit_epilogue_return_eax();
-            self.buf.bind(lbl_not_budget);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cmp32_ri(SCR1, STATUS_BUDGET);
+            a.jcc(Cc::Ne, lbl_not_budget);
+            a.mov_rm64(SCR2, R_VM, VM_OFF_FP as i32);
+            a.cmp_rr(SCR2, R_FP);
+            a.jcc(Cc::E, lbl_local_budget);
+            a.jmp(lbl_callee_budget);
+            a.buf.bind(lbl_not_budget);
         }
         if self.hir.has_exc_handlers {
             let tlbl = self.alloc_throw_stub(deopt);

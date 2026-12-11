@@ -19,7 +19,7 @@ use ibex_value::Value;
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0030.000`–`.002`).
-pub const JIT_HELPER_COUNT: usize = 57;
+pub const JIT_HELPER_COUNT: usize = 58;
 
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
 /// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
@@ -83,6 +83,7 @@ pub enum JitHelperId {
     SlowDefineOwn = 54,
     CompactGetIdSlow = 55,
     EnterInterpPrepared = 56,
+    HandleExit = 57,
 }
 
 /// Optional runtime JIT compiler callback registered by `crates/ibex-ssa` when `--features jit` is enabled.
@@ -111,6 +112,30 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     deopt_pc: u32,
     out_ret: *mut u64,
 ) -> i32 {
+    unsafe {
+        ibex_jit_deopt_to_interp_with_reason(
+            state,
+            fp,
+            deopt_pc,
+            crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD,
+            out_ret,
+        )
+    }
+}
+
+/// Deopt trampoline carrying explicit exit `reason` (`LLP 0030.000` §2.3, `LLP 0030.001` §2.2):
+/// only `JIT_EXIT_REASON_SPEC_GUARD` (`0`) increments eviction / records `jit_despec_pcs`;
+/// fuel exhaustion, cold unsupported ops, and root-stack overflow NEVER evict compiled code!
+#[allow(clippy::missing_safety_doc)]
+pub unsafe fn ibex_jit_deopt_to_interp_with_reason(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    deopt_pc: u32,
+    reason: u8,
+    out_ret: *mut u64,
+) -> i32 {
+    #[cfg(not(feature = "jit"))]
+    let _ = reason;
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     let fn_id = unsafe { (*fp).fn_id };
     static TRACE_DEOPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -143,7 +168,11 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     // Evict stale JIT code after 8 speculation deopts (NEVER on fuel/budget pause or throw!),
     // recording the deopting `bc_pc` so recompile de-speculates specifically that site!
     #[cfg(feature = "jit")]
-    if status != DISPATCH_BUDGET && status != DISPATCH_THROW && status != DISPATCH_OOM {
+    if reason == crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD
+        && status != DISPATCH_BUDGET
+        && status != DISPATCH_THROW
+        && status != DISPATCH_OOM
+    {
         let mod_id = vm.active_module;
         let ptrs = if let Some(m) = vm.modules.get_mut(mod_id as usize)
             && (fn_id as usize) < m.jit_fns.len()
@@ -469,6 +498,7 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_jit_define_own as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_get_id_slow as *const core::ffi::c_void),
         SyncPtr(ibex_aot_enter_interp_prepared as *const core::ffi::c_void),
+        SyncPtr(crate::jit_exit::ibex_jit_handle_exit as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
