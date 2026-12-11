@@ -221,15 +221,25 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         vm.state.jit_hotness = m.jit_hotness.as_mut_ptr();
     }
 
+    // Cache env filters ONCE at install time (NOT via `std::env::var` mutex+linear-scan on every
+    // hotness trigger across 2,500+ functions in Prettier/GraphQL!).
+    let env_max_fn: Option<u32> = std::env::var("IBEX_JIT_MAX_FN")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let env_only_fn: Option<u32> = std::env::var("IBEX_JIT_ONLY_FN")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    let env_trace = std::env::var_os("IBEX_JIT_TRACE").is_some();
+    let env_dump_hir = std::env::var_os("IBEX_JIT_DUMP_HIR").is_some();
+    let env_dump_bin: Option<String> = std::env::var("IBEX_JIT_DUMP_BIN").ok();
+
     vm.jit_compile_hook = Some(Box::new(move |vm: &mut Vm, mod_id: u32, fn_id: u32| {
-        if let Ok(filter) = std::env::var("IBEX_JIT_MAX_FN")
-            && let Ok(max_fn) = filter.parse::<u32>()
+        if let Some(max_fn) = env_max_fn
             && fn_id > max_fn
         {
             return None;
         }
-        if let Ok(only) = std::env::var("IBEX_JIT_ONLY_FN")
-            && let Ok(only_fn) = only.parse::<u32>()
+        if let Some(only_fn) = env_only_fn
             && fn_id != only_fn
         {
             return None;
@@ -262,11 +272,14 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
             let view = m.view();
             match crate::compile_function_host_detailed(&view, fn_id, &snap, compile_cfg) {
                 Ok((hir, lir, c)) => {
-                    if std::env::var_os("IBEX_JIT_TRACE").is_some() {
+                    if env_trace {
                         eprintln!("[ibex-jit] compiled mod={mod_id} fn#{fn_id} ({}B hot, {}B far)", c.hot_len, c.farcode_len());
                     }
-                    if std::env::var_os("IBEX_JIT_DUMP_HIR").is_some() {
-                        eprintln!("=== HIR fn#{fn_id} (root_slots={}) ===", lir.num_root_slots);
+                    if env_dump_hir {
+                        eprintln!(
+                            "=== HIR fn#{fn_id} (root_slots={}, param_cl={:?}, uv_cl={:?}, callee_ics={:?}) ===",
+                            lir.num_root_slots, snap.param_closures, snap.upval_closures, snap.callee_ic_hints
+                        );
                         for (bi, b) in hir.blocks.iter().enumerate() {
                             eprintln!("bb{bi} (pc={}, preds={:?}) params={:?}:", b.bc_pc, b.preds, b.params.iter().map(|v| (v.0, lir.val_loc[v.0 as usize])).collect::<Vec<_>>());
                             for &iid in &b.insts {
@@ -278,13 +291,13 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
                             eprintln!("  term: {:?}", b.term);
                         }
                     }
-                    if let Ok(path) = std::env::var("IBEX_JIT_DUMP_BIN") {
+                    if let Some(ref path) = env_dump_bin {
                         let _ = std::fs::write(format!("{path}_fn{fn_id}.bin"), &c.bytes);
                     }
                     c
                 }
                 Err(_e) => {
-                    if std::env::var_os("IBEX_JIT_TRACE").is_some() {
+                    if env_trace {
                         eprintln!("[ibex-jit] declined mod={mod_id} fn#{fn_id}: {_e}");
                     }
                     return None;

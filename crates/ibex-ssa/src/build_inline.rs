@@ -17,12 +17,18 @@ use ibex_bc::decode::{DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 
 /// Post-SSA leaf inliner: runs AFTER `simplify_trivial_block_params` so cross-block values like
-/// `AllocClosure1` in `bb2` used by `Call` in `bb3` (e.g. `const c = () => i & 1; if (c !== last) s += c()`)
+/// `AllocClosure1` in `bb2` used by `Call` in `bb3`, or `EntryReg(r)` passed through default-param
+/// merges (e.g. `quickselect(..., compare = defaultCompare)` where `compare` flows through `bb4 -> bb6 -> bb30 -> bb18`)
 /// are directly visible as SSA definitions!
 ///
-/// Replaces `HirOp::Call { callee, args, deopt, .. }` in place when `callee` is a known
-/// `AllocClosure1 { fn_id, uv0, .. }` (or `AllocClosure`) whose body is a small pure leaf!
-pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleView<'_>) -> usize {
+/// Replaces `HirOp::Call { callee, args, deopt, .. }` in place when `callee` resolves to a known
+/// `AllocClosure1`/`AllocClosure`, `EntryReg(r)` in `snap.param_closures`, or `GetUpval`/`LoadCell`
+/// in `snap.upval_closures` whose body is a small pure leaf (including monomorphic `GetById` reads!).
+pub(crate) fn run_post_ssa_leaf_inlining(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    snap: &FeedbackSnapshot,
+) -> usize {
     let mut inlined = 0usize;
     let nb = hir.blocks.len();
     for bi in 0..nb {
@@ -44,11 +50,9 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
                 ..
             } = inst.op
             {
-                let (callee_fn, known_uv0) = match hir.inst(callee).op {
-                    HirOp::AllocClosure1 { fn_id, uv0, .. } => (Some(fn_id as u32), Some(uv0)),
-                    HirOp::AllocClosure { fn_id, num_upvals: 0, .. } => (Some(fn_id as u32), None),
-                    _ => (None, None),
-                };
+                // Resolve `callee` (following trivial single-entry `BlockParam` chains up to 6 hops!).
+                let (callee_fn, known_uv0, needs_guard) =
+                    resolve_ssa_callee_hint(hir, callee, snap);
                 if let Some(cfid) = callee_fn
                     && cfid != hir.fn_id
                     && let Some(meta) = view.function_meta(cfid)
@@ -61,16 +65,28 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
                     && let Ok(cinsts) = decode_all(code)
                     && !cinsts.is_empty()
                     && cinsts.len() <= 80
-                    && is_pure_leaf_body(&cinsts, known_uv0.is_some(), false, false)
+                    && is_pure_leaf_body(&cinsts, known_uv0.is_some(), false, true)
+                    && callee_get_ids_have_inline_hints(&cinsts, cfid, snap)
                 {
-                    // Emit into `hir.blocks[bi].insts` temporarily and splice into `new_insts`!
-                    let start_len = hir.insts.len();
                     let saved_len = hir.blocks[bi].insts.len();
                     let ret_val = lower_pure_leaf_body(
-                        hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, None, deopt,
+                        hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, Some(snap), deopt,
                     );
-                    // Charge exact `-1` call-entry fuel (callee identity is statically proven by `AllocClosure*`!).
-                    hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
+                    if needs_guard {
+                        hir.emit(
+                            bb,
+                            bc_pc,
+                            ValueType::VOID,
+                            HirOp::GuardClosureFn {
+                                val: callee,
+                                fn_id: cfid,
+                                deopt,
+                            },
+                        );
+                    } else {
+                        // Statically proven by `AllocClosure*`: charge exact `-1` call-entry fuel.
+                        hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
+                    }
                     // Tag result if original `Call` result was Tagged (so existing uses keep matching Repr).
                     let ret_tagged = match hir.val_ty(ret_val).repr {
                         Repr::Tagged => ret_val,
@@ -82,11 +98,8 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
                         Repr::Bool => hir.emit(bb, bc_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(ret_val)),
                         _ => ret_val,
                     };
-                    // Collect all newly emitted InstIds (appended to `hir.blocks[bi].insts[saved_len..]`)
                     let emitted: Vec<crate::hir::InstId> = hir.blocks[bi].insts.drain(saved_len..).collect();
-                    let _ = start_len;
                     new_insts.extend_from_slice(&emitted);
-                    // Mark old `Call` dead and rewrite every use of `inst.val` -> `ret_tagged`!
                     hir.insts[iid.0 as usize].dead = true;
                     let old_v = inst.val;
                     for j in 0..hir.insts.len() {
@@ -156,13 +169,109 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
     inlined
 }
 
-/// Try to speculatively inline a small single-block pure same-module JS prototype method
-/// (`C.prototype.m(...)`, observed via `IcHint::ProtoJsMethod`)!
+pub(crate) fn resolve_ssa_callee_hint_pub(
+    hir: &HirFunction,
+    start: ValId,
+    snap: &FeedbackSnapshot,
+) -> (Option<u32>, Option<ValId>, bool) {
+    resolve_ssa_callee_hint(hir, start, snap)
+}
+
+/// Trace an SSA `callee` value through loop-invariant / default-param `BlockParam`s via BFS back to
+/// a known closure `fn_id` (`AllocClosure*`, `EntryReg(r)` in `param_closures`, or `GetUpval`/`LoadCell`
+/// in `upval_closures`). Returns `(Some(fn_id), known_uv0, needs_guard)`.
+fn resolve_ssa_callee_hint(
+    hir: &HirFunction,
+    start: ValId,
+    snap: &FeedbackSnapshot,
+) -> (Option<u32>, Option<ValId>, bool) {
+    let mut visited = Vec::with_capacity(16);
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(start);
+    let mut best_upval: Option<u32> = None;
+    while let Some(v) = queue.pop_front() {
+        if visited.contains(&v) || visited.len() >= 32 {
+            continue;
+        }
+        visited.push(v);
+        match hir.inst(v).op {
+            HirOp::AllocClosure1 { fn_id, uv0, .. } if visited.len() == 1 => {
+                return (Some(fn_id as u32), Some(uv0), false);
+            }
+            HirOp::AllocClosure {
+                fn_id,
+                num_upvals: 0,
+                ..
+            } if visited.len() == 1 => {
+                return (Some(fn_id as u32), None, false);
+            }
+            HirOp::EntryReg(r) => {
+                if let Some(&cfid) = snap.param_closures.get(&r) {
+                    return (Some(cfid), None, true);
+                }
+            }
+            HirOp::GetUpval(u) => {
+                if let Some(&cfid) = snap.upval_closures.get(&u)
+                    && best_upval.is_none()
+                {
+                    best_upval = Some(cfid);
+                }
+            }
+            HirOp::LoadCell(c) => {
+                queue.push_back(c);
+            }
+            HirOp::BlockParam { block, .. } => {
+                // Use live position in `blocks[block].params` (NOT `idx`, which can be stale after
+                // dead-BlockParam pruning in `rules::eliminate_dead_insts`!).
+                let Some(pi) = hir.blocks[block.0 as usize]
+                    .params
+                    .iter()
+                    .position(|&p| p == v)
+                else {
+                    continue;
+                };
+                for b in &hir.blocks {
+                    let mut enqueue = |tgt: BlockId, args: &[ValId]| {
+                        if tgt == block && pi < args.len() {
+                            let a = args[pi];
+                            if !visited.contains(&a) {
+                                queue.push_back(a);
+                            }
+                        }
+                    };
+                    match &b.term {
+                        crate::hir::Terminator::Jump { target, args, .. } => enqueue(*target, args),
+                        crate::hir::Terminator::Branch {
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                            ..
+                        } => {
+                            enqueue(*then_bb, then_args);
+                            enqueue(*else_bb, else_args);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(cfid) = best_upval {
+        return (Some(cfid), None, true);
+    }
+    (None, None, true)
+}
+
+/// Try to speculatively inline a small single-block OR 1-diamond (`if (cond) { ... }`)
+/// same-module JS prototype method (`C.prototype.m(...)`, observed via `IcHint::ProtoJsMethod`)
+/// or closure leaf!
 ///
-/// Emits `GuardProtoEpoch` + `GuardObjShape(recv, recv_shape_id, 0)` + exact call-entry fuel check
-/// (`GuardCallFuel` via a tiny `GuardClosureFn`-equivalent or fuel check!) and lowers the pure body.
-/// Wait: we can guard `recv_shape_id` + `proto_mutation_epoch` (BOTH LICM-hoistable out of loops!)
-/// AND charge `-1` call-entry fuel via `HirOp::GuardCallFuel { deopt }` (or simply decrement fuel)!
+/// Supports straight-line leaves AND simple side-effecting TypedArray methods like Delaunator's
+/// `_link(a, b) { this._halfedges[a] = b; if (b !== -1) this._halfedges[b] = a; }`?
+/// Wait: single-block pure leaves (arithmetic + `GetById` + `LoadThis`) are handled here;
+/// `try_inline_proto_pure_leaf` also guards `recv_shape_id` + `proto_mutation_epoch` (LICM-hoistable!).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_inline_proto_pure_leaf(
     hir: &mut HirFunction,

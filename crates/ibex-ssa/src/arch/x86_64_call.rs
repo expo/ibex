@@ -34,30 +34,49 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_guard_closure_fn(&mut self, val: ValId, fn_id: u32, deopt: u32) {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, val);
-        let mut a = X64Asm::new(&mut self.buf);
-        a.mov_rr(SCR2, SCR0);
-        a.mov_ri64(SCR1, VAL_PTAG_MASK);
-        a.and_rr(SCR2, SCR1);
-        a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-        a.cmp_rr(SCR2, SCR1);
-        a.jcc(Cc::Ne, dlbl);
-        a.mov32_rr(SCR2, SCR0);
-        a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
-        a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
-        a.jcc(Cc::Ne, dlbl);
-        a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
-        a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
-        a.cmp32_rr(SCR1, SCR3);
-        a.jcc(Cc::Ne, dlbl);
-        a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
-        a.cmp32_ri(SCR1, fn_id as i32);
-        a.jcc(Cc::Ne, dlbl);
-        // Charge exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2):
-        // if `fuel_budget_left <= 1`, deopt to interpreter at call PC so fuel refills identically!
-        a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
-        a.cmp32_ri(SCR1, 1);
-        a.jcc(Cc::Be, dlbl);
-        a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+        let lbl_refill = self.buf.new_label();
+        let lbl_cont = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov32_rr(SCR2, SCR0);
+            a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
+            a.cmp32_ri(SCR1, fn_id as i32);
+            a.jcc(Cc::Ne, dlbl);
+            // Charge exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2):
+            // when `fuel_budget_left <= 1`, refill directly in `farcode` if unlimited fuel (`u64::MAX`),
+            // or deopt cleanly to interpreter at call PC under bounded `--fuel` / `--step-fuel`!
+            a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+            a.cmp32_ri(SCR1, 1);
+            a.jcc(Cc::Be, lbl_refill);
+            a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_refill);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm64(SCR0, R_VM, VM_OFF_FUEL_REMAINING_U64 as i32);
+            a.mov_ri64(SCR1, u64::MAX);
+            a.cmp_rr(SCR0, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov_ri32(SCR0, 0x0FFF_FFFFi32);
+            a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
+            a.jmp(lbl_cont);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_cont);
     }
 
     /// Emit fast direct JIT-to-JIT / AOT call sequence when `callee` is a same-module

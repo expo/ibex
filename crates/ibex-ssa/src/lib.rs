@@ -14,6 +14,7 @@ pub mod build;
 pub(crate) mod build_calls;
 pub(crate) mod build_cfg;
 pub(crate) mod build_inline;
+pub(crate) mod build_inline_cfg;
 pub mod check;
 pub mod driver_obj;
 pub mod hir;
@@ -113,9 +114,21 @@ fn build_and_opt_lir(
     let opt_on = cfg.optimize && std::env::var("IBEX_SSA_NO_OPT").as_deref() != Ok("1");
     if opt_on {
         rules::run_rules(&mut hir);
-        if build_inline::run_post_ssa_leaf_inlining(&mut hir, view) > 0 {
+        let inl1 = build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap);
+        let inl2 = build_inline_cfg::run_post_ssa_cfg_inlining(&mut hir, view, snap);
+        if inl1 + inl2 > 0 {
             rules::run_rules(&mut hir);
         }
+    }
+    // Evaluate HIR profitability AFTER post-SSA leaf & CFG inlining (so helpers like Delaunator's
+    // `_addTriangle` whose 3 `_link` calls inline away to 0 calls pass cleanly!).
+    let meta_code_len = view
+        .function_meta(fn_id)
+        .map_or(0, |m| m.code_len);
+    if !build_cfg::is_hir_worth_compiling(&hir, meta_code_len, hir.num_bc_regs as usize) {
+        return Err(CompileError::Build(BuildError::NotWorthCompiling));
+    }
+    if opt_on {
         if cfg.verify_always {
             check_hir(&hir).map_err(CompileError::Verify)?;
         }

@@ -675,6 +675,11 @@ pub fn build_hir(
                                     },
                                 );
                                 regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: guarded, slot });
+                                if matches!(hir.inst(to).op, HirOp::LoadThis)
+                                    && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
+                                {
+                                    known_ta_kind[dst as usize] = Some(tk);
+                                }
                             }
                             IcHint::MonoOwnOverflow { shape_id, ov_slot } if shape_id != 0 => {
                                 let guarded = hir.emit(
@@ -1456,10 +1461,6 @@ pub fn build_hir(
 
     // Store per-block parameter bytecode register mapping so backedge fuel pauses spill to exact `fp->regs[r]`.
     hir.block_param_bc_regs = bb_param_regs;
-
-    if !crate::build_cfg::is_hir_worth_compiling(&hir, meta.code_len, nregs) {
-        return Err(BuildError::NotWorthCompiling);
-    }
 
     hir.recompute_preds();
     Ok(hir)

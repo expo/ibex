@@ -836,67 +836,7 @@ impl<'a> X64Emitter<'a> {
                         NumBinOp::Sub => X64Asm::new(&mut self.buf).subsd(F_SCR0, F_SCR1),
                         NumBinOp::Mul => X64Asm::new(&mut self.buf).mulsd(F_SCR0, F_SCR1),
                         NumBinOp::Div => X64Asm::new(&mut self.buf).divsd(F_SCR0, F_SCR1),
-                        NumBinOp::Mod => {
-                            // Fast inline integer `x % k` for positive `i32` divisor `k` (e.g. `e % 3` in Delaunator!)
-                            // Falls back to `SlowNumBinop` if non-integer, negative, or zero divisor.
-                            let lbl_mod_slow = self.buf.new_label();
-                            let lbl_mod_done = self.buf.new_label();
-                            {
-                                let mut a = X64Asm::new(&mut self.buf);
-                                a.cvttsd2si_r64(SCR0, F_SCR0); // ia in rax
-                                a.cvttsd2si_r64(SCR1, F_SCR1); // ib in r11
-                                // Check 0 <= ia <= INT32_MAX and 1 <= ib <= INT32_MAX (fast unsigned checks!)
-                                a.mov_ri64(SCR2, 0x7FFF_FFFFu64);
-                                a.cmp_rr(SCR0, SCR2);
-                                a.jcc(Cc::A, lbl_mod_slow);
-                                a.cmp_rr(SCR1, SCR2);
-                                a.jcc(Cc::A, lbl_mod_slow);
-                                a.test32_rr(SCR1, SCR1);
-                                a.jcc(Cc::E, lbl_mod_slow);
-                                // Verify exact integer inputs: (double)ia == a && (double)ib == b
-                                a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT - 16, F_SCR1);
-                                a.cvtsi2sd_r32(F_SCR1, SCR0);
-                                a.ucomisd(F_SCR0, F_SCR1);
-                                a.jcc(Cc::P, lbl_mod_slow);
-                                a.jcc(Cc::Ne, lbl_mod_slow);
-                                a.movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
-                                a.cvtsi2sd_r32(F_SCR1, SCR1);
-                                a.ucomisd(F_SCR0, F_SCR1);
-                                a.jcc(Cc::P, lbl_mod_slow);
-                                a.jcc(Cc::Ne, lbl_mod_slow);
-                                // Exact unsigned 32-bit `div r11d`: edx = 0, eax = ia -> edx = ia % ib!
-                                a.xor32_rr(Gpr::Rdx, Gpr::Rdx);
-                                a.buf.emit_bytes(&[0x41, 0xF7, 0xF3]); // div r11d
-                                a.cvtsi2sd_r32(F_SCR0, Gpr::Rdx);
-                                a.jmp(lbl_mod_done);
-                            }
-                            self.buf.set_section(Section::Far);
-                            self.buf.bind(lbl_mod_slow);
-                            self.load_fp(F_SCR0, *va);
-                            self.load_fp(F_SCR1, *vb);
-                            {
-                                let mut a = X64Asm::new(&mut self.buf);
-                                a.movq_gpr_xmm(SCR2, F_SCR0);
-                                a.movq_gpr_xmm(SCR3, F_SCR1);
-                            }
-                            self.emit_save_alloc_caller_gprs();
-                            {
-                                let mut a = X64Asm::new(&mut self.buf);
-                                a.mov_rr(Gpr::Rcx, SCR3);
-                                a.mov_rr(Gpr::Rdx, SCR2);
-                                a.mov_ri32(Gpr::Rsi, 4);
-                                a.mov_rr(Gpr::Rdi, R_VM);
-                            }
-                            self.emit_call_helper(JitHelperId::SlowNumBinop);
-                            self.emit_restore_alloc_caller_gprs();
-                            {
-                                let mut a = X64Asm::new(&mut self.buf);
-                                a.movq_xmm_gpr(F_SCR0, Gpr::Rax);
-                                a.jmp(lbl_mod_done);
-                            }
-                            self.buf.set_section(Section::Hot);
-                            self.buf.bind(lbl_mod_done);
-                        }
+                        NumBinOp::Mod => self.emit_f64_mod(*va, *vb),
                     }
                     self.store_fp(dst, F_SCR0);
                 }
@@ -1019,12 +959,33 @@ impl<'a> X64Emitter<'a> {
                 self.emit_guard_closure_fn(*val, *fn_id, *deopt);
             }
             HirOp::ChargeCallFuel { deopt } => {
+                // Fast inline fuel decrement with cold `farcode` `SlowBudget` refill (ZERO deopt
+                // when fuel slice hits 1 under unlimited fuel, preserving exact `--step-fuel`!).
+                let lbl_refill = self.buf.new_label();
+                let lbl_cont = self.buf.new_label();
                 let dlbl = self.alloc_deopt_stub(*deopt);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
-                a.cmp32_ri(SCR1, 1);
-                a.jcc(Cc::Be, dlbl);
-                a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                {
+                    let mut a = X64Asm::new(&mut self.buf);
+                    a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                    a.cmp32_ri(SCR1, 1);
+                    a.jcc(Cc::Be, lbl_refill);
+                    a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                }
+                self.buf.set_section(Section::Far);
+                self.buf.bind(lbl_refill);
+                {
+                    // If `fuel_remaining_u64 != u64::MAX`, deopt cleanly to interpreter for exact `--step-fuel`!
+                    let mut a = X64Asm::new(&mut self.buf);
+                    a.mov_rm64(SCR0, R_VM, VM_OFF_FUEL_REMAINING_U64 as i32);
+                    a.mov_ri64(SCR1, u64::MAX);
+                    a.cmp_rr(SCR0, SCR1);
+                    a.jcc(Cc::Ne, dlbl);
+                    a.mov_ri32(SCR0, 0x0FFF_FFFFi32);
+                    a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
+                    a.jmp(lbl_cont);
+                }
+                self.buf.set_section(Section::Hot);
+                self.buf.bind(lbl_cont);
             }
             HirOp::Call {
                 callee,

@@ -595,7 +595,26 @@ impl<'a> X64Emitter<'a> {
     }
 
     pub(super) fn emit_f64_floor(&mut self, dst: ValId, v: ValId) {
+        // Ultra-fast inline SSE2 `Math.floor(x)` for non-negative `0 <= x < 2^31` (99.9% of
+        // `_hashKey`, `Voronoi`, `quickselect` calls! Preserves `-0.0` via `SCR0 == 0` sign check!),
+        // falling back to `farcode` `TryCallNativeFast(BID_MATH_FLOOR)` for negative/large/NaN!
         self.load_fp(F_SCR0, v);
+        let lbl_slow = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            // If sign bit set (negative or -0.0), or exponent >= 2^31 (0x41E0_0000_0000_0000, incl. NaN/Inf): slow!
+            a.mov_ri64(SCR1, 0x41E0_0000_0000_0000u64);
+            a.cmp_rr(SCR0, SCR1);
+            a.jcc(Cc::Ae, lbl_slow);
+            // For `0.0 <= x < 2^31`: truncating `cvttsd2si` == exact `Math.floor(x)`!
+            a.cvttsd2si_r64(SCR0, F_SCR0);
+            a.cvtsi2sd_r32(F_SCR0, SCR0);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow);
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.movq_gpr_xmm(SCR0, F_SCR0);
@@ -617,7 +636,13 @@ impl<'a> X64Emitter<'a> {
         self.emit_call_helper(JitHelperId::TryCallNativeFast);
         X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 16);
         self.emit_restore_alloc_caller_gprs();
-        X64Asm::new(&mut self.buf).movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
         self.store_fp(dst, F_SCR0);
     }
 
@@ -658,5 +683,83 @@ impl<'a> X64Emitter<'a> {
             }
         }
         self.store_gp(dst, SCR0);
+    }
+
+    pub(super) fn emit_f64_mod(&mut self, va: ValId, vb: ValId) {
+        let const_divisor = match self.hir.inst(vb).op {
+            crate::hir::HirOp::ConstF64(bits) => {
+                let d = f64::from_bits(bits);
+                let k = d as i32;
+                (d.is_finite() && (k as f64) == d && k >= 1).then_some(k as u32)
+            }
+            _ => None,
+        };
+        let lbl_mod_slow = self.buf.new_label();
+        let lbl_mod_done = self.buf.new_label();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cvttsd2si_r64(SCR0, F_SCR0); // ia in rax
+            a.mov_ri64(SCR2, 0x7FFF_FFFFu64);
+            a.cmp_rr(SCR0, SCR2);
+            a.jcc(Cc::A, lbl_mod_slow);
+            a.cvtsi2sd_r32(F_SCR1, SCR0);
+            a.ucomisd(F_SCR0, F_SCR1);
+            a.jcc(Cc::P, lbl_mod_slow);
+            a.jcc(Cc::Ne, lbl_mod_slow);
+        }
+        if const_divisor == Some(3) {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov32_rr(SCR1, SCR0);
+            a.mov_ri64(SCR2, 0xAAAA_AAABu64);
+            a.buf.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC2]); // imul rax, rdx
+            a.buf.emit_bytes(&[0x48, 0xC1, 0xE8, 0x21]); // shr rax, 33
+            a.lea_sib(SCR0, SCR0, SCR0, 2, 0);
+            a.sub32_rr(SCR1, SCR0);
+            a.cvtsi2sd_r32(F_SCR0, SCR1);
+            a.jmp(lbl_mod_done);
+        } else {
+            self.load_fp(F_SCR1, vb);
+            let mut a = X64Asm::new(&mut self.buf);
+            a.cvttsd2si_r64(SCR1, F_SCR1);
+            a.mov_ri64(SCR2, 0x7FFF_FFFFu64);
+            a.cmp_rr(SCR1, SCR2);
+            a.jcc(Cc::A, lbl_mod_slow);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_mod_slow);
+            a.cvtsi2sd_r32(F_SCR0, SCR1);
+            a.ucomisd(F_SCR1, F_SCR0);
+            a.jcc(Cc::P, lbl_mod_slow);
+            a.jcc(Cc::Ne, lbl_mod_slow);
+            a.xor32_rr(Gpr::Rdx, Gpr::Rdx);
+            a.buf.emit_bytes(&[0x41, 0xF7, 0xF3]); // div r11d
+            a.cvtsi2sd_r32(F_SCR0, Gpr::Rdx);
+            a.jmp(lbl_mod_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_mod_slow);
+        self.load_fp(F_SCR0, va);
+        self.load_fp(F_SCR1, vb);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.movq_gpr_xmm(SCR2, F_SCR0);
+            a.movq_gpr_xmm(SCR3, F_SCR1);
+        }
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(Gpr::Rcx, SCR3);
+            a.mov_rr(Gpr::Rdx, SCR2);
+            a.mov_ri32(Gpr::Rsi, 4);
+            a.mov_rr(Gpr::Rdi, R_VM);
+        }
+        self.emit_call_helper(JitHelperId::SlowNumBinop);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.movq_xmm_gpr(F_SCR0, Gpr::Rax);
+            a.jmp(lbl_mod_done);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_mod_done);
     }
 }

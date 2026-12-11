@@ -21,12 +21,15 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     let mut pre_compute_ops = 0usize;
     let mut pre_mem_ops = 0usize;
     let mut pre_call_ops = 0usize;
+    let mut pre_helper_ops = 0usize;
     let mut pre_unsupported_ops = 0usize;
+    let mut num_branches = 0usize;
     for di in insts {
-        if let Some(target) = branch_target(&di.op)
-            && target <= di.pc
-        {
-            has_back_branch = true;
+        if let Some(target) = branch_target(&di.op) {
+            num_branches += 1;
+            if target <= di.pc {
+                has_back_branch = true;
+            }
         }
         match di.op {
             DecodedOp::Add { .. }
@@ -121,29 +124,49 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::GetById { .. }
             | DecodedOp::PutById { .. }
             | DecodedOp::GetGlobalById { .. }
-            | DecodedOp::InstanceOf { .. }
+            | DecodedOp::NewObject { .. }
+            | DecodedOp::NewArray { .. }
+            | DecodedOp::ArrayPush { .. }
+            | DecodedOp::StoreCell { .. } => pre_helper_ops += 1,
+            DecodedOp::InstanceOf { .. }
             | DecodedOp::In { .. }
             | DecodedOp::GetUpval { .. }
             | DecodedOp::GetUpvals { .. }
             | DecodedOp::LoadCell { .. }
-            | DecodedOp::StoreCell { .. }
-            | DecodedOp::NewObject { .. }
             | DecodedOp::RequireObject { .. }
-            | DecodedOp::NewArray { .. }
-            | DecodedOp::ArrayPush { .. }
             | DecodedOp::Ret(_)
             | DecodedOp::RetUndef => {}
             _ => pre_unsupported_ops += 1,
         }
     }
     if !has_back_branch {
-        // Also allow compact pure-leaf methods (`pre_call_ops == 0`, `pre_unsupported_ops == 0`)
-        // with `>= 4` compute/mem ops (e.g. `vBool`, `_link` with `PutByVal >= 2`) so callers like
-        // `vObj` and Delaunator `_legalize` can dispatch direct JIT-to-JIT calls instead of C FFI!
-        let small_leaf = pre_call_ops == 0 && pre_unsupported_ops == 0 && (pre_compute_ops + pre_mem_ops >= 4 || pre_mem_ops >= 2);
+        // Allow compact pure-leaf AND compute-heavy straight-line helpers (e.g. Delaunator's
+        // `orient2d`, `_hashKey`, `_addTriangle`, `_link`, MsgPack `writeU8`/`top`, RBush `intersects`):
+        // - Either call-free with `>= 2` compute/mem ops (or `PutByVal >= 2`),
+        // - Or a short (`<= 64` insts) compute/TA helper with `pre_call_ops <= 3` and
+        //   `pre_compute_ops + pre_mem_ops >= pre_call_ops * 2` (so Math.abs/floor/inline calls
+        //   compile cleanly instead of forcing 500k JIT->C->interp roundtrips from callers!).
+        let small_leaf = pre_unsupported_ops == 0
+            && ((pre_call_ops == 0
+                && ((pre_compute_ops >= 2 && pre_compute_ops + pre_mem_ops >= 4) || pre_mem_ops >= 2))
+                || (insts.len() <= 64
+                    && pre_call_ops <= 3
+                    && pre_compute_ops + pre_mem_ops >= pre_call_ops * 2
+                    && pre_compute_ops + pre_mem_ops >= 4));
         if !small_leaf {
             return false;
         }
+    }
+    // Reject giant low-compute switch/AST dispatchers BEFORE `capture_live` + `build_hir`!
+    // Mirrors `is_hir_worth_compiling` so we don't allocate 100s of SSA blocks just to decline!
+    if num_branches > 64 && pre_compute_ops < 20 {
+        return false;
+    }
+    if insts.len() > 350 && pre_compute_ops < 12 {
+        return false;
+    }
+    if pre_helper_ops > 24 && pre_compute_ops * 4 < pre_helper_ops {
+        return false;
     }
     if has_back_branch && pre_call_ops > 0 && pre_compute_ops + pre_mem_ops < pre_call_ops * 2 {
         // Still allow functions with a call-free inner loop (e.g. setup `new Uint8Array` + hot sum loop)!
@@ -856,8 +879,16 @@ pub(crate) fn is_hir_worth_compiling(
         if call_ops > 0 && pure_compute_ops < call_ops * 3 {
             return false;
         }
-        if !has_native_loop && (native_ops < 4 || call_ops > 0 || pure_compute_ops < 2) {
-            return false;
+        if !has_native_loop {
+            // Allow compact straight-line compute/TA helpers (`orient2d`, `_hashKey`, `_addTriangle`,
+            // `_link`, `intersects`) when they are small (`code_len <= 256`), have strong native ops,
+            // and either 0 calls or <= 3 calls dominated by compute/TA ops (so callers stay 100% JIT!).
+            let ok_straight = code_len <= 256
+                && ((call_ops == 0 && (native_ops >= 4 || (pure_compute_ops >= 2 && native_ops >= 2)))
+                    || (call_ops <= 3 && native_ops >= call_ops * 2 && (pure_compute_ops >= 4 || native_ops >= 6)));
+            if !ok_straight {
+                return false;
+            }
         }
     }
     // Reject large call-heavy switch/dispatchers (e.g. Prettier `fn#2029` 194 blocks / 10 calls /
