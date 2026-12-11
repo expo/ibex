@@ -202,20 +202,31 @@ pub(crate) fn is_nested_proto_callee_supported(
                 cold_deopt_pc = Some(target);
                 skip_to_pc = Some(end_pc);
             }
+            DecodedOp::Add { .. }
+            | DecodedOp::AddN { .. }
+            | DecodedOp::AddI8N { .. } => {
+                if has_store {
+                    return false;
+                }
+            }
             DecodedOp::LoadThis(_)
             | DecodedOp::LoadZero(_)
             | DecodedOp::LoadI8 { .. }
             | DecodedOp::LoadI32 { .. }
             | DecodedOp::Mov { .. }
-            | DecodedOp::Add { .. }
-            | DecodedOp::AddN { .. }
-            | DecodedOp::AddI8N { .. }
             | DecodedOp::GetByIdx { .. }
             | DecodedOp::GetByVal { .. }
             | DecodedOp::Ret(_)
             | DecodedOp::RetUndef => {}
-            DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {}
+            DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
+                if has_store {
+                    return false;
+                }
+            }
             DecodedOp::GetById { ic, .. } => {
+                if has_store {
+                    return false;
+                }
                 if !matches!(
                     snap.callee_ic_hints.get(&(cfid, ic)),
                     Some(
@@ -439,7 +450,11 @@ pub(crate) fn try_inline_nested_proto_call(
             deopt,
         },
     );
-    hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
+    // Defer `ChargeCallFuel { count: 2 }` (outer + nested call!) until immediately before the
+    // first side-effecting store in the nested callee (or just before returning on store-free
+    // paths) so ZERO fuel is ever decremented if any inner guard (`GuardObjShape`, `DataViewGet*`,
+    // `GuardNum`, `GuardBounds`, `LoadObjOverflowSlot`) deopts back to caller `call_pc`!
+    let mut charged_fuel = false;
 
     let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
     let mut regs = vec![undef; nregs];
@@ -610,12 +625,20 @@ pub(crate) fn try_inline_nested_proto_call(
                         } else {
                             return None;
                         };
+                        if !charged_fuel {
+                            hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 2, deopt });
+                            charged_fuel = true;
+                        }
                         emitted_store = true;
                         hir.emit(bb, pc, ValueType::VOID, HirOp::StoreObjSlot { obj: g, slot, val: tv, deopt });
                     }
                     Some(IcHint::MonoOwnOverflow { shape_id, ov_slot })
                         if to == grecv && shape_id == recv_shape_id =>
                     {
+                        if !charged_fuel {
+                            hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 2, deopt });
+                            charged_fuel = true;
+                        }
                         emitted_store = true;
                         hir.emit(
                             bb,
@@ -669,10 +692,23 @@ pub(crate) fn try_inline_nested_proto_call(
                     skip_end_pc = Some(end_pc);
                 }
             }
-            DecodedOp::Ret(r) => return Some(regs[r as usize]),
-            DecodedOp::RetUndef => return Some(undef),
+            DecodedOp::Ret(r) => {
+                if !charged_fuel {
+                    hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 2, deopt });
+                }
+                return Some(regs[r as usize]);
+            }
+            DecodedOp::RetUndef => {
+                if !charged_fuel {
+                    hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 2, deopt });
+                }
+                return Some(undef);
+            }
             _ => return None,
         }
+    }
+    if !charged_fuel {
+        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 2, deopt });
     }
     Some(undef)
 }
@@ -707,6 +743,7 @@ pub(crate) fn is_eligible_cfg_callee(
         return false;
     }
     let mut seen_store = false;
+    let mut seen_nested_call = false;
     let mut has_effect_or_branch = false;
     for di in &insts {
         if let Some(target) = crate::build_cfg::branch_target(&di.op) {
@@ -791,24 +828,26 @@ pub(crate) fn is_eligible_cfg_callee(
                 }
             }
             DecodedOp::LoadCell { .. } => {}
-            DecodedOp::CallProp0 { ic, .. } if !seen_store => {
+            DecodedOp::CallProp0 { ic, .. } if !seen_store && !seen_nested_call => {
                 if let Some(&IcHint::ProtoJsMethod { fn_id: c2, .. }) =
                     snap.callee_ic_hints.get(&(cfid, ic))
                     && c2 != cfid
                     && is_nested_proto_callee_supported(view, c2, snap)
                 {
+                    seen_nested_call = true;
                     seen_store = true;
                     has_effect_or_branch = true;
                 } else {
                     return false;
                 }
             }
-            DecodedOp::CallProp1 { ic, .. } if !seen_store => {
+            DecodedOp::CallProp1 { ic, .. } if !seen_store && !seen_nested_call => {
                 if let Some(&IcHint::ProtoJsMethod { fn_id: c2, .. }) =
                     snap.callee_ic_hints.get(&(cfid, ic))
                     && c2 != cfid
                     && is_nested_proto_callee_supported(view, c2, snap)
                 {
+                    seen_nested_call = true;
                     // If `c2` itself writes slots, mark `seen_store = true` so outer callee
                     // won't emit speculative `GuardNum`/`GuardObjShape` after the nested call!
                     if nested_proto_callee_has_store(view, c2) {

@@ -34,8 +34,6 @@ impl<'a> X64Emitter<'a> {
     pub(super) fn emit_guard_closure_fn(&mut self, val: ValId, fn_id: u32, deopt: u32) {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR0, val);
-        let lbl_refill = self.buf.new_label();
-        let lbl_cont = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_rr(SCR2, SCR0);
@@ -52,31 +50,14 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
             a.cmp32_rr(SCR1, SCR3);
             a.jcc(Cc::Ne, dlbl);
+            // Verify `callee` is same-module `CELL_CLOSURE` matching `fn_id`.
+            // Note: call-entry fuel is charged separately by `ChargeCallFuel` right before the first
+            // side-effecting store (or at callee exit on store-free paths) so a later guard deopt
+            // inside an inlined callee NEVER leaks `-1` fuel under `--step-fuel`!
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
             a.cmp32_ri(SCR1, fn_id as i32);
             a.jcc(Cc::Ne, dlbl);
-            // Charge exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2):
-            // when `fuel_budget_left <= 1`, refill directly in `farcode` if unlimited fuel (`u64::MAX`),
-            // or deopt cleanly to interpreter at call PC under bounded `--fuel` / `--step-fuel`!
-            a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
-            a.cmp32_ri(SCR1, 1);
-            a.jcc(Cc::Be, lbl_refill);
-            a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
         }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_refill);
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rm64(SCR0, R_VM, VM_OFF_FUEL_REMAINING_U64 as i32);
-            a.mov_ri64(SCR1, u64::MAX);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.mov_ri32(SCR0, 0x0FFF_FFFFi32);
-            a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);
-            a.jmp(lbl_cont);
-        }
-        self.buf.set_section(Section::Hot);
-        self.buf.bind(lbl_cont);
     }
 
     /// Emit fast direct JIT-to-JIT / AOT call sequence when `callee` is a same-module

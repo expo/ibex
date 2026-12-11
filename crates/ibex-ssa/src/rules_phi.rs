@@ -294,7 +294,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::Call { deopt, .. }
         | HirOp::CallProp { deopt, .. }
         | HirOp::Construct { deopt, .. }
-        | HirOp::ChargeCallFuel { deopt }
+        | HirOp::ChargeCallFuel { deopt, .. }
         | HirOp::FuelCheck { deopt, .. }
         | HirOp::Deopt { deopt } => Some(deopt),
         _ => None,

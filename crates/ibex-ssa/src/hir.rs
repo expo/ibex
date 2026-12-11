@@ -475,8 +475,8 @@ pub enum HirOp {
     },
 
     // --- Fuel & Control ---
-    /// Exact call-entry fuel decrement for inlined prototype methods (`budget <= 1` deopts cleanly).
-    ChargeCallFuel { deopt: u32 },
+    /// Exact call-entry fuel decrement (`count` >= 1) for inlined JS callees (`budget <= count` deopts cleanly).
+    ChargeCallFuel { count: u8, deopt: u32 },
     /// Exact interpreter fuel decrement & refill check on backedge / inlined leaf entry.
     FuelCheck { target_pc: u32, deopt: u32 },
     /// Unconditional deopt to interpreter at `deopt` (used for unsupported cold opcodes or cold branches).

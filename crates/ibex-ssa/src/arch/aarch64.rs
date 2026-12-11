@@ -1190,13 +1190,14 @@ impl<'a> Arm64Emitter<'a> {
                 }
                 self.store_gp(dst, X_SCR0);
             }
-            HirOp::ChargeCallFuel { deopt } => {
+            HirOp::ChargeCallFuel { count, deopt } => {
+                let c = (*count).max(1) as u32;
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 let mut a = Arm64Asm::new(&mut self.buf);
                 a.ldr_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-                a.cmp_w_imm(X_SCR0, 1);
+                a.cmp_w_imm(X_SCR0, c);
                 a.b_cond(ArmCond::Ls, dlbl);
-                a.sub_w_imm(X_SCR0, X_SCR0, 1);
+                a.sub_w_imm(X_SCR0, X_SCR0, c);
                 a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
             }
             HirOp::F64Cmp { op, a: va, b: vb } => {

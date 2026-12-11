@@ -833,3 +833,436 @@ impl<'a> X64Emitter<'a> {
         self.store_gp(dst, SCR0);
     }
 }
+
+impl<'a> X64Emitter<'a> {
+    /// Shared per-function `GetById` polymorphic `Pic4` probe subroutine (`Section::Hot`).
+    /// Inputs: `SCR0 = obj`, `SCR2 = ic * SIZE_PIC4`.
+    /// Outputs: on hit, `SCR0 = val`, `SCR1 = 1`; on miss, `SCR1 = 0`.
+    pub(super) fn emit_get_by_id_shared_stub(&mut self, lbl_stub: super::Label) {
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_stub);
+        let lbl_miss = self.buf.new_label();
+        let lbl_check_str = self.buf.new_label();
+        let lbl_hit = self.buf.new_label();
+        let lbl_check_ov = self.buf.new_label();
+        let lbl_check_proto = self.buf.new_label();
+        let lbl_check_proto_ov = self.buf.new_label();
+        let lbl_unpack = self.buf.new_label();
+        let unpack_lbl = self.unpack_sv_stub.unwrap();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rbp, OFF_FM_PTR);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rdi, FM_OFF_ICS as i32);
+            a.add_rr(Gpr::Rdi, SCR2);
+
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_check_str);
+
+            a.mov32_rr(SCR2, SCR0); // obj_off
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // meta
+            a.mov32_rr(SCR3, SCR1);
+            a.and32_ri(SCR3, 0xFF);
+            let lbl_check_arr = a.buf.new_label();
+            let lbl_check_set = a.buf.new_label();
+            let lbl_check_map = a.buf.new_label();
+            let lbl_synth_probe = a.buf.new_label();
+            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_check_arr);
+            a.shr32_imm(SCR1, 16); // inline_cap
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4); // shape_id
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::E, lbl_hit);
+            for k in 1..4 {
+                let off = (k * SIZE_PIC_ENTRY) as i32;
+                a.mov_rm32(SCR0, Gpr::Rdi, off + PIC_OFF_SHAPE_ID as i32);
+                a.cmp32_rr(SCR0, SCR3);
+                let lbl_next = a.buf.new_label();
+                a.jcc(Cc::Ne, lbl_next);
+                a.add_ri32(Gpr::Rdi, off);
+                a.jmp(lbl_hit);
+                a.buf.bind(lbl_next);
+            }
+            a.jmp(lbl_miss);
+
+            a.buf.bind(lbl_check_str);
+            a.mov_ri64(SCR1, VAL_PTAG_STRING);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_STRING as i32);
+            a.jmp(lbl_synth_probe);
+
+            a.buf.bind(lbl_check_arr);
+            a.cmp32_ri(SCR3, CELL_ARRAY as i32);
+            a.jcc(Cc::Ne, lbl_check_set);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_ARRAY_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_ARRAY as i32);
+            a.jmp(lbl_synth_probe);
+
+            a.buf.bind(lbl_check_set);
+            a.cmp32_ri(SCR3, CELL_SET as i32);
+            a.jcc(Cc::Ne, lbl_check_map);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_SET_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_SET as i32);
+            a.jmp(lbl_synth_probe);
+
+            a.buf.bind(lbl_check_map);
+            let lbl_check_weakmap = a.buf.new_label();
+            let lbl_check_regexp = a.buf.new_label();
+            a.cmp32_ri(SCR3, CELL_MAP as i32);
+            a.jcc(Cc::Ne, lbl_check_weakmap);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_MAP_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_MAP as i32);
+            a.jmp(lbl_synth_probe);
+
+            a.buf.bind(lbl_check_weakmap);
+            a.cmp32_ri(SCR3, CELL_WEAKMAP as i32);
+            a.jcc(Cc::Ne, lbl_check_regexp);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, COL_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_WEAKMAP_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_WEAKMAP as i32);
+            a.jmp(lbl_synth_probe);
+
+            a.buf.bind(lbl_check_regexp);
+            a.cmp32_ri(SCR3, CELL_REGEXP as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, REGEXP_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, REGEXP_OFF_PROTO as i32);
+            a.mov_rm32(SCR0, R_VM, VM_OFF_REGEXP_PROTO as i32);
+            a.cmp32_rr(SCR1, SCR0);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri32(SCR3, C_SYNTH_SHAPE_REGEXP as i32);
+
+            a.buf.bind(lbl_synth_probe);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
+            a.mov32_rr(SCR3, SCR0);
+            a.and32_ri(SCR3, 0xFF);
+            // Fast `PIC_REGEXP_LAST_INDEX` read (`re.lastIndex` in Prettier & PostCSS!)
+            a.cmp32_ri(SCR3, C_PIC_REGEXP_LAST_INDEX as i32);
+            a.jcc(Cc::Ne, lbl_check_proto);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, REGEXP_OFF_LAST_INDEX as i32);
+            a.jmp(lbl_unpack);
+
+            a.buf.bind(lbl_hit);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
+            a.mov32_rr(SCR3, SCR0);
+            a.and32_ri(SCR3, 0xFF);
+            a.cmp32_ri(SCR3, C_PIC_OWN_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_check_ov);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_miss);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
+            a.cmp32_ri(SCR0, SV_EMPTY_BITS as i32);
+            a.jcc(Cc::E, lbl_miss);
+            a.jmp(lbl_unpack);
+
+            a.buf.bind(lbl_check_ov);
+            a.cmp32_ri(SCR3, C_PIC_OWN_OVERFLOW as i32);
+            a.jcc(Cc::Ne, lbl_check_proto);
+            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32);
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, SVA_OFF_LEN as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_miss);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
+            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
+            a.cmp32_ri(SCR0, SV_EMPTY_BITS as i32);
+            a.jcc(Cc::E, lbl_miss);
+            a.jmp(lbl_unpack);
+
+            a.buf.bind(lbl_check_proto);
+            a.cmp32_ri(SCR3, C_PIC_PROTO_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_check_proto_ov);
+            a.shr32_imm(SCR0, 8);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+            a.and32_ri(SCR3, 0x00FF_FFFF);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rdi, PIC_OFF_AUX_U32 as i32);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
+            a.jmp(lbl_unpack);
+
+            a.buf.bind(lbl_check_proto_ov);
+            a.cmp32_ri(SCR3, C_PIC_ABSENT as i32);
+            let lbl_not_absent = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_not_absent);
+            a.shr32_imm(SCR0, 8);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+            a.and32_ri(SCR3, 0x00FF_FFFF);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_absent);
+            a.cmp32_ri(SCR3, C_PIC_PROTO_OVERFLOW as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.shr32_imm(SCR0, 8);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+            a.and32_ri(SCR3, 0x00FF_FFFF);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rdi, PIC_OFF_AUX_U32 as i32);
+            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32);
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, SVA_OFF_LEN as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_miss);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
+            a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
+
+            a.buf.bind(lbl_unpack);
+            a.call_rel(unpack_lbl);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_miss);
+            a.xor32_rr(SCR1, SCR1);
+            a.ret();
+        }
+    }
+}
+
+impl<'a> X64Emitter<'a> {
+    /// Inline zero-FFI `lhs instanceof rhs` fast path mirroring `ibex_rt_instanceof_fast`
+    /// (`dispatch_fast_w21.c:1211`) via `vm->instanceof_cache` (16-entry shape-keyed cache),
+    /// falling back to `farcode` `SlowInstanceof` on miss!
+    pub(super) fn emit_tagged_instanceof(
+        &mut self,
+        dst: ValId,
+        lhs: ValId,
+        rhs: ValId,
+        deopt: u32,
+    ) {
+        let dlbl = if self.hir.has_exc_handlers {
+            self.alloc_throw_stub(deopt)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
+        let lbl_slow = self.buf.new_label();
+        let lbl_false = self.buf.new_label();
+        let lbl_true = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        self.load_gp(SCR0, lhs);
+        self.load_gp(SCR2, rhs);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            // 1. Check `rhs` is `PTAG_OBJECT` & (`CELL_CLOSURE` or non-bound `CELL_NATIVE_FN`)
+            a.mov_rr(SCR1, SCR2);
+            a.mov_ri64(SCR3, VAL_PTAG_MASK);
+            a.and_rr(SCR1, SCR3);
+            a.mov_ri64(SCR3, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov32_rr(SCR2, SCR2); // ro_off
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.and32_ri(SCR1, 0xFF);
+            let lbl_chk_proto = a.buf.new_label();
+            a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
+            a.jcc(Cc::E, lbl_chk_proto);
+            a.cmp32_ri(SCR1, CELL_NATIVE_FN as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // nbid
+            a.cmp32_ri(SCR1, 160); // BoundCallback
+            a.jcc(Cc::E, lbl_slow);
+            a.buf.bind(lbl_chk_proto);
+            // Check `rproto != 0` and `rprops != 0` (save `rproto` in `[rbp + OFF_TMP_OUT]` for cache check!)
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 8);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_slow);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT, SCR1); // save rproto
+            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, 16); // rprops
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::E, lbl_slow);
+            // Check `po` is `CELL_OBJECT` with `psh != 0`
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // pmeta
+            a.mov32_rr(SCR3, SCR1);
+            a.and32_ri(SCR3, 0xFF);
+            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4); // psh
+            a.test32_rr(SCR3, SCR3);
+            a.jcc(Cc::E, lbl_slow);
+            // Probe `e = &vm->instanceof_cache[(psh * 2654435761u) & C_INSTANCEOF_CACHE_MASK]` (sizeof = 16)
+            a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_INSTANCEOF_CACHE as i32);
+            a.imul32_rri(SCR1, SCR3, 2654435761u32);
+            a.and32_ri(SCR1, C_INSTANCEOF_CACHE_MASK);
+            a.shl32_imm(SCR1, 4);
+            a.add_rr(Gpr::Rdi, SCR1); // Gpr::Rdi = e
+            a.mov_rm32(SCR1, Gpr::Rdi, IOE_OFF_RHS_PROPS_SHAPE as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32(SCR1, Gpr::Rdi, IOE_OFF_PROTO_EPOCH as i32);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32(SCR1, Gpr::Rdi, IOE_OFF_RHS_PROTO as i32);
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.movzx_rm16(SCR3, Gpr::Rdi, IOE_OFF_PROTO_SLOT as i32); // proto_slot
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.shr32_imm(SCR1, 16); // icap
+            // ES2024: if `lhs` is NOT `PTAG_OBJECT`, immediately return `false` (0)!
+            // (Matches `ibex_rt_instanceof_fast` BEFORE reading `po->slots[proto_slot]`.)
+            a.mov_rr(Gpr::Rdi, SCR0);
+            a.buf.emit_bytes(&[0x48, 0xC1, 0xEF, 48]); // shr rdi, 48
+            a.cmp32_ri(Gpr::Rdi, (VAL_PTAG_OBJECT >> 48) as i32);
+            a.jcc(Cc::Ne, lbl_false);
+            // Read `target_proto` from inline slot (`proto_slot < icap`) or overflow slot!
+            a.cmp32_rr(SCR3, SCR1);
+            let lbl_ov_proto = a.buf.new_label();
+            let lbl_have_psv = a.buf.new_label();
+            a.jcc(Cc::Ae, lbl_ov_proto);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_rm32_sib(SCR2, SCR2, SCR3, 4, 0);
+            a.jmp(lbl_have_psv);
+            a.buf.bind(lbl_ov_proto);
+            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32);
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::E, lbl_slow);
+            a.sub32_rr(SCR3, SCR1); // oidx = proto_slot - icap
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, SVA_OFF_LEN as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_slow);
+            a.lea_sib(SCR2, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
+            a.mov_rm32_sib(SCR2, SCR2, SCR3, 4, 0);
+            a.buf.bind(lbl_have_psv);
+            // Verify `target_proto` (`SCR2`) is `SV_TAG_OBJECT`
+            a.mov32_rr(SCR1, SCR2);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            a.cmp32_ri(SCR1, SV_TAG_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.and32_ri(SCR2, !7u32); // SCR2 = target_proto
+            // Read `cur = lhs->proto` (at +12 for `CELL_OBJECT`, `TA_OFF_PROTO` for `CELL_TYPED_ARRAY`,
+            // `AB_OFF_PROTO` for `CELL_ARRAY_BUFFER`, +8 for `CELL_ARRAY`/`CELL_CLOSURE`/`CELL_MAP`/...):
+            a.mov32_rr(SCR0, SCR0); // lo_off
+            a.movzx_rm8_sib(SCR1, R_CAGE, SCR0, 1, 0);
+            let lbl_not_plain_obj = a.buf.new_label();
+            let lbl_not_ta = a.buf.new_label();
+            let lbl_not_ab = a.buf.new_label();
+            let lbl_walk = a.buf.new_label();
+            a.cmp32_ri(SCR1, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_not_plain_obj);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, OBJ_OFF_PROTO as i32);
+            a.jmp(lbl_walk);
+            a.buf.bind(lbl_not_plain_obj);
+            a.cmp32_ri(SCR1, CELL_TYPED_ARRAY as i32);
+            a.jcc(Cc::Ne, lbl_not_ta);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, TA_OFF_PROTO as i32);
+            a.jmp(lbl_walk);
+            a.buf.bind(lbl_not_ta);
+            a.cmp32_ri(SCR1, CELL_ARRAY_BUFFER as i32);
+            a.jcc(Cc::Ne, lbl_not_ab);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, AB_OFF_PROTO as i32);
+            a.jmp(lbl_walk);
+            a.buf.bind(lbl_not_ab);
+            a.cmp32_ri(SCR1, CELL_ARRAY as i32);
+            let lbl_off8 = a.buf.new_label();
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_MAP as i32);
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_SET as i32);
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_WEAKMAP as i32);
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_REGEXP as i32);
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
+            a.jcc(Cc::E, lbl_off8);
+            a.cmp32_ri(SCR1, CELL_NATIVE_FN as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.buf.bind(lbl_off8);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, 8);
+            // Walk up to 8 prototype hops (`SCR0 = cur`, `SCR2 = target_proto`, `SCR3 = hop_count`)!
+            a.buf.bind(lbl_walk);
+            a.mov_ri32(SCR3, 8);
+            let lbl_loop = a.buf.new_label();
+            a.buf.bind(lbl_loop);
+            a.cmp32_rr(SCR0, SCR2);
+            a.jcc(Cc::E, lbl_true);
+            a.test32_rr(SCR0, SCR0);
+            a.jcc(Cc::E, lbl_false);
+            a.movzx_rm8_sib(SCR1, R_CAGE, SCR0, 1, 0);
+            a.cmp32_ri(SCR1, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, OBJ_OFF_PROTO as i32);
+            a.sub_ri32(SCR3, 1);
+            a.jcc(Cc::Ne, lbl_loop);
+            a.jmp(lbl_slow);
+
+            a.buf.bind(lbl_true);
+            a.mov_ri32(SCR0, 1);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_false);
+            a.xor32_rr(SCR0, SCR0);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow);
+        self.load_gp(SCR0, lhs);
+        self.load_gp(SCR2, rhs);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rr(Gpr::Rdx, SCR2);
+            a.mov_rr(Gpr::Rsi, SCR0);
+            a.mov_rr(Gpr::Rdi, R_VM);
+        }
+        self.emit_call_helper(JitHelperId::SlowInstanceof);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov32_rr(SCR0, Gpr::Rax);
+            a.jmp(lbl_done);
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
+        self.store_gp(dst, SCR0);
+    }
+}

@@ -118,10 +118,27 @@ pub const C_SYNTH_SHAPE_STRING: u32 = ibex_vm::abi::SYNTH_SHAPE_STRING;
 pub const C_SYNTH_SHAPE_ARRAY: u32 = ibex_vm::abi::SYNTH_SHAPE_ARRAY;
 pub const C_SYNTH_SHAPE_SET: u32 = ibex_vm::abi::SYNTH_SHAPE_SET;
 pub const C_SYNTH_SHAPE_MAP: u32 = ibex_vm::abi::SYNTH_SHAPE_MAP;
+pub const C_SYNTH_SHAPE_WEAKMAP: u32 = ibex_vm::abi::SYNTH_SHAPE_WEAKMAP;
 pub const CELL_SET: u8 = ibex_heap::CellKind::Set as u8;
 pub const CELL_MAP: u8 = ibex_heap::CellKind::Map as u8;
+pub const CELL_WEAKMAP: u8 = ibex_heap::CellKind::WeakMap as u8;
 pub const VM_OFF_SET_PROTO: usize = core::mem::offset_of!(VmState, set_proto);
 pub const VM_OFF_MAP_PROTO: usize = core::mem::offset_of!(VmState, map_proto);
+pub const VM_OFF_WEAKMAP_PROTO: usize = core::mem::offset_of!(VmState, weakmap_proto);
+pub const VM_OFF_REGEXP_PROTO: usize = core::mem::offset_of!(VmState, regexp_proto);
+pub const VM_OFF_INSTANCEOF_CACHE: usize = core::mem::offset_of!(VmState, instanceof_cache);
+pub const IOE_OFF_RHS_PROPS_SHAPE: usize =
+    core::mem::offset_of!(ibex_vm::abi::InstanceOfEntry, rhs_props_shape);
+pub const IOE_OFF_PROTO_EPOCH: usize =
+    core::mem::offset_of!(ibex_vm::abi::InstanceOfEntry, proto_epoch);
+pub const IOE_OFF_PROTO_SLOT: usize =
+    core::mem::offset_of!(ibex_vm::abi::InstanceOfEntry, proto_slot);
+pub const IOE_OFF_RHS_PROTO: usize =
+    core::mem::offset_of!(ibex_vm::abi::InstanceOfEntry, rhs_proto);
+pub const C_INSTANCEOF_CACHE_MASK: u32 = (ibex_vm::abi::INSTANCEOF_CACHE_LEN as u32) - 1;
+pub const TA_OFF_PROTO: usize = core::mem::offset_of!(TypedArrayCell, proto);
+pub const AB_OFF_PROTO: usize = core::mem::offset_of!(ibex_heap::ArrayBufferCell, proto);
+pub const REGEXP_OFF_PROTO: usize = core::mem::offset_of!(ibex_heap::RegExpCell, proto);
 pub const C_FUNC_FLAG_CLASS_CTOR: u32 = ibex_bc::FUNC_FLAG_CLASS_CTOR as u32;
 pub const C_AOT_MAX_DEPTH: u32 = ibex_vm::abi::AOT_MAX_DEPTH;
 pub const C_BID_BIGINT_STEP: u16 = 550;

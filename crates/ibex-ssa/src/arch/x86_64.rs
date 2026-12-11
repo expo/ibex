@@ -1050,18 +1050,24 @@ impl<'a> X64Emitter<'a> {
             HirOp::GuardClosureFn { val, fn_id, deopt } => {
                 self.emit_guard_closure_fn(*val, *fn_id, *deopt);
             }
-            HirOp::ChargeCallFuel { deopt } => {
+            HirOp::ChargeCallFuel { count, deopt } => {
                 // Fast inline fuel decrement with cold `farcode` `SlowBudget` refill (ZERO deopt
-                // when fuel slice hits 1 under unlimited fuel, preserving exact `--step-fuel`!).
+                // when fuel slice hits `<= count` under unlimited fuel, preserving exact `--step-fuel`!).
+                let c = (*count).max(1) as i32;
                 let lbl_refill = self.buf.new_label();
                 let lbl_cont = self.buf.new_label();
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 {
                     let mut a = X64Asm::new(&mut self.buf);
                     a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
-                    a.cmp32_ri(SCR1, 1);
+                    a.cmp32_ri(SCR1, c);
                     a.jcc(Cc::Be, lbl_refill);
-                    a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                    if c == 1 {
+                        a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                    } else {
+                        a.sub_ri32(SCR1, c);
+                        a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR1);
+                    }
                 }
                 self.buf.set_section(Section::Far);
                 self.buf.bind(lbl_refill);
@@ -1327,7 +1333,7 @@ impl<'a> X64Emitter<'a> {
                 self.emit_tagged_is_typeof(dst, *val, *tag);
             }
             HirOp::TaggedInstanceOf { lhs, rhs, deopt } => {
-                self.emit_tagged_bin_bool_helper(dst, *lhs, *rhs, JitHelperId::SlowInstanceof, *deopt);
+                self.emit_tagged_instanceof(dst, *lhs, *rhs, *deopt);
             }
             HirOp::TaggedIn { key, obj, deopt } => {
                 self.emit_tagged_bin_bool_helper(dst, *key, *obj, JitHelperId::SlowIn, *deopt);

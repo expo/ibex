@@ -984,3 +984,208 @@ fn jit_x86_64_waves7_to_11_try_catch_for_of_math_mod3_cfg_inline_and_ta_fast() {
         assert_eq!(vm.fuel_spent(), interp_fuel, "waves7-11 case '{name}' stepped fuel mismatch");
     }
 }
+
+/// Waves 18–19 verification tests:
+/// - `StoreObjOverflowSlot` + `LoadObjOverflowSlot` + `DataViewGetU8`/`U16Be`/`F64Be`/`SetU8`/`SetU16Be`
+/// - `LoadProtoMethodUpval` + 2-level nested `ProtoJsMethod` CFG inlining (`readHeadByte -> readU8`)
+/// - `Loc::RematUpval(u8)` across `MAY_GC` calls + `CELL_REGEXP` `.lastIndex` get/put + `CELL_WEAKMAP`
+/// - `LoadObjSlotPoly2` 2-shape polymorphic own-inline reads & inlined `intersects`
+/// - `BID_ARRAY_APPEND_ITERABLE` nursery clone (`String.fromCharCode(...units)`) + `Array.isArray`/`pop`
+/// - Inline `TaggedInstanceOf` via `vm->instanceof_cache` (incl. non-object, Date, class, custom `Symbol.hasInstance`)
+///
+/// Every case is verified for exact output, exact `fuel_spent`, `gc_stress=true`, `verify_always=true`,
+/// `clobber_dead=true`, and stepped `--step-fuel 17` parity!
+#[cfg(feature = "jit")]
+#[test]
+fn jit_x86_64_waves18_19_overflow_dataview_poly2_remat_instanceof_and_spread() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "overflow_slots_dataview_and_proto_method_upval_inlining",
+            r#"
+            "use strict";
+            let SENTINEL = -1;
+            class Dec {
+                constructor(buf) {
+                    this.f0=0; this.f1=1; this.f2=2; this.f3=3;
+                    this.f4=4; this.f5=5; this.f6=6; this.f7=7;
+                    this.pos = 0;
+                    this.view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+                    this.head = SENTINEL;
+                }
+                readU8() { const v = this.view.getUint8(this.pos); this.pos++; return v; }
+                readU16() { const v = this.view.getUint16(this.pos); this.pos += 2; return v; }
+                readF64() { const v = this.view.getFloat64(this.pos); this.pos += 8; return v; }
+                writeU8(b) { this.view.setUint8(this.pos, b); this.pos++; }
+                writeU16(w) { this.view.setUint16(this.pos, w); this.pos += 2; }
+                readHead() { if (this.head === SENTINEL) this.head = this.readU8(); return this.head; }
+                done() { this.head = SENTINEL; }
+                run(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) {
+                        this.pos = (i & 7) * 16;
+                        this.writeU8((i * 13) & 255);
+                        this.writeU16((i * 257) & 65535);
+                        this.pos = (i & 7) * 16;
+                        const h = this.readHead();
+                        this.done();
+                        const w = this.readU16();
+                        this.pos = (i & 7) * 16 + 8;
+                        const f = this.readF64();
+                        s += h + w + (f === f ? 1 : 0);
+                    }
+                    return s;
+                }
+            }
+            const buf = new Uint8Array(128);
+            const dv0 = new DataView(buf.buffer);
+            for (let k = 0; k < 8; k++) dv0.setFloat64(k * 16 + 8, k * 1.5 + 0.25);
+            const d = new Dec(buf);
+            let out = 0;
+            for (let r = 0; r < 12; r++) out += d.run(10);
+            out;
+            "#,
+        ),
+        (
+            "poly2_own_inline_intersects_and_array_pop_isarray",
+            r#"
+            "use strict";
+            function intersects(a, b) {
+                return b.minX <= a.maxX && b.minY <= a.maxY && b.maxX >= a.minX && b.maxY >= a.minY;
+            }
+            function scan(q, items) {
+                const stack = [items[0], items[1]];
+                let hits = 0;
+                for (let i = 0; i < items.length; i++) {
+                    const it = items[i];
+                    if (intersects(q, it)) {
+                        hits += Array.isArray(stack) ? 1 : 0;
+                        stack.push(i);
+                    }
+                }
+                while (stack.length > 0) {
+                    const v = stack.pop();
+                    if (typeof v === "number") hits += v & 3;
+                }
+                return hits;
+            }
+            const q = { minX: 2, minY: 2, maxX: 12, maxY: 12 };
+            const items = [
+                { children: [], height: 1, leaf: true, minX: 0, minY: 0, maxX: 5, maxY: 5 },
+                { minX: 10, minY: 10, maxX: 20, maxY: 20, id: 1 },
+                { children: [], height: 1, leaf: true, minX: 50, minY: 50, maxX: 60, maxY: 60 },
+                { minX: 3, minY: 3, maxX: 4, maxY: 4, id: 2 },
+            ];
+            let tot = 0;
+            for (let k = 0; k < 20; k++) tot += scan(q, items);
+            tot;
+            "#,
+        ),
+        (
+            "remat_upvals_regexp_last_index_weakmap_spread_and_instanceof",
+            r#"
+            "use strict";
+            class Box { constructor(v) { this.v = v; } }
+            function makeScanner() {
+                let c0=10, c1=20, c2=30, c3=40, c4=50, c5=60;
+                let re = /[a-z]+/g;
+                let wm = new WeakMap();
+                return function scan(str, obj, ctor) {
+                    let units = [];
+                    let acc = 0;
+                    re.lastIndex = 0;
+                    for (let i = 0; i < str.length; i++) {
+                        const ch = str.charCodeAt(i);
+                        units.push(ch);
+                        if (ch === c0 || ch === c1 || ch === c2 || ch === c3 || ch === c4 || ch === c5) {
+                            acc = (acc + (ch ^ (i * 3))) | 0;
+                        } else {
+                            acc = (acc + (ch & 31)) | 0;
+                        }
+                    }
+                    const s = String.fromCharCode(...units);
+                    const matched = re.test(s);
+                    const li = re.lastIndex;
+                    if (!wm.has(obj)) wm.set(obj, s.length);
+                    const isBox = obj instanceof Box;
+                    const isDate = obj instanceof Date;
+                    const isPrim = 42 instanceof Box;
+                    const isCustom = obj instanceof ctor;
+                    return (acc * 2 + li * 3 - (matched ? 1 : 0)) + wm.get(obj)
+                        + (isBox ? 10 : 0) + (isDate ? 100 : 0)
+                        + (isPrim ? 1000 : 0) + (isCustom ? 5 : 0);
+                };
+            }
+            const sc = makeScanner();
+            const b = new Box(7);
+            const dt = new Date(0);
+            const custom = { [Symbol.hasInstance](x) { return x === b; } };
+            let sum = 0;
+            for (let k = 0; k < 18; k++) {
+                sum += sc("hello_world", (k & 1) ? dt : b, (k === 17) ? custom : Box);
+            }
+            sum;
+            "#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let (interp_out, interp_fuel) = run_interp(src, None, false);
+        let (jit_out, jit_fuel, compiled) = run_jit(src, 3, false, true);
+        assert!(compiled >= 1, "waves18-19 case '{name}' expected >=1 compiled fn");
+        assert_eq!(
+            jit_out, interp_out,
+            "waves18-19 case '{name}' output mismatch (interp={interp_out}, jit={jit_out})"
+        );
+        assert_eq!(
+            jit_fuel, interp_fuel,
+            "waves18-19 case '{name}' fuel_spent mismatch (interp={interp_fuel}, jit={jit_fuel})"
+        );
+        let (interp_gc_out, interp_gc_fuel) = run_interp(src, None, true);
+        let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, 3, true, true);
+        assert_eq!(interp_gc_out, interp_out, "waves18-19 case '{name}' interp GC_STRESS mismatch");
+        assert_eq!(jit_gc_out, interp_out, "waves18-19 case '{name}' GC_STRESS mismatch");
+        assert_eq!(jit_gc_fuel, interp_gc_fuel, "waves18-19 case '{name}' GC_STRESS fuel mismatch");
+
+        let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut ivm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 17,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let mut iout = ivm.run_module_stepped(ibc.clone()).unwrap();
+        while matches!(iout, RunOutcome::OutOfFuel) {
+            iout = ivm.resume_with_fuel(17).unwrap();
+        }
+        let RunOutcome::Completed(ires) = iout else {
+            unreachable!()
+        };
+        assert_eq!(ivm.format_value(ires), interp_out, "waves18-19 case '{name}' interp stepped mismatch");
+        let interp_stepped_fuel = ivm.fuel_spent();
+
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 17,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            3,
+        );
+        let mut out = vm.run_module_stepped(ibc).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(17).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else {
+            unreachable!()
+        };
+        assert_eq!(vm.format_value(res), interp_out, "waves18-19 case '{name}' stepped output mismatch");
+        assert_eq!(vm.fuel_spent(), interp_stepped_fuel, "waves18-19 case '{name}' stepped fuel mismatch");
+    }
+}

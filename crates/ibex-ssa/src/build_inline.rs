@@ -80,13 +80,13 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                                 deopt,
                             },
                         );
-                    } else {
-                        // Statically proven by `AllocClosure*`: charge exact `-1` call-entry fuel.
-                        hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
                     }
                     let ret_val = lower_pure_leaf_body(
                         hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, Some(snap), deopt,
                     );
+                    // Charge exact `-1` call-entry fuel AFTER all pure body guards so any deopt
+                    // inside the leaf body never leaks fuel under `--step-fuel`!
+                    hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
                     // Tag result if original `Call` result was Tagged (so existing uses keep matching Repr).
                     let ret_tagged = match hir.val_ty(ret_val).repr {
                         Repr::Tagged => ret_val,
@@ -346,7 +346,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
         bb,
         call_pc,
         ValueType::VOID,
-        HirOp::ChargeCallFuel { deopt },
+        HirOp::ChargeCallFuel { count: 1, deopt },
     );
     Some(ret_val)
 }
@@ -485,8 +485,8 @@ pub(crate) fn try_inline_pure_leaf(
     // after lowering): Wait — all `GuardObjShape`/`GuardNum`/`LoadObjSlot` ops are side-effect-free
     // (only read memory and jump to `deopt` on mismatch). Wait: if `callee_val` was NOT `callee_fn_id`
     // and `arg` was not an object, `GuardObjShape` would simply deopt to `call_pc` too — same result!
-    // Putting `GuardClosureFn` LAST ensures `fuel_budget_left` is NEVER decremented if a shape or
-    // numeric guard inside the body fails and deopts back to `call_pc`!
+    // Putting `GuardClosureFn` + `ChargeCallFuel` LAST ensures `fuel_budget_left` is NEVER
+    // decremented if a shape or numeric guard inside the body fails and deopts back to `call_pc`!
     let ret_val = lower_pure_leaf_body(
         hir, view, bb, call_pc, callee_fn_id, &meta, &insts, None, arg_vals, known_uv0, Some(snap), deopt,
     );
@@ -499,6 +499,12 @@ pub(crate) fn try_inline_pure_leaf(
             fn_id: callee_fn_id,
             deopt,
         },
+    );
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType::VOID,
+        HirOp::ChargeCallFuel { count: 1, deopt },
     );
     Some(ret_val)
 }

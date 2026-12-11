@@ -801,11 +801,11 @@ uint64_t ibex_aot_call_native_or_hof(
                     return pres;
                 }
             }
-            if (__builtin_expect(vm->fuel_remaining_u64 == UINT64_MAX && (
+            if (__builtin_expect(
                 ((nbid == BID_FUNCTION_CALL || nbid == BID_FUNCTION_APPLY) && (this_val & PTAG_MASK) == PTAG_OBJECT)
                 || (nbid == BID_REFLECT_APPLY && argc == 3u
                     && (args[0] & PTAG_MASK) == PTAG_OBJECT && (args[2] & PTAG_MASK) == PTAG_OBJECT)
-                || nbid == BID_BOUND_CALLBACK), 1)) {
+                || (vm->fuel_remaining_u64 == UINT64_MAX && nbid == BID_BOUND_CALLBACK), 1)) {
                 CallFrame *caller_fp = vm->fp;
                 const uint8_t *ret_ip = vm->cur_ip;
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;

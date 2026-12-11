@@ -323,7 +323,7 @@ fn splice_cfg_callee(
                     deopt,
                 },
             );
-            let grecv = hir.emit(
+            hir.emit(
                 caller_bb,
                 pc,
                 ValueType {
@@ -336,9 +336,7 @@ fn splice_cfg_callee(
                     min_inline_cap: max_this_cap,
                     deopt,
                 },
-            );
-            hir.emit(caller_bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
-            grecv
+            )
         }
         InlineCallKind::ClosureCall {
             callee,
@@ -356,8 +354,6 @@ fn splice_cfg_callee(
                         deopt,
                     },
                 );
-            } else {
-                hir.emit(caller_bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
             }
             this_val
         }
@@ -481,9 +477,101 @@ fn splice_cfg_callee(
         cbb_entry_regs.push(rvals);
     }
 
-    // 4. Lower each callee block into SSA!
-    // Track whether ANY store has occurred yet (after a store, never emit speculative `GuardObjShape`
-    // that could deopt to `call_pc` — fall back to non-deopting inline-PIC `GetById` instead!).
+    // Track whether fuel has ALREADY been charged along every path reaching each callee block!
+    // We defer `ChargeCallFuel` until immediately BEFORE the first side-effecting store (or inside
+    // a nested `CallProp0`/`CallProp1` with `count: 2`, or right before `Ret`/`RetUndef` on a
+    // store-free path!). That guarantees ZERO fuel is ever decremented if any guard inside the
+    // callee (`LoadProtoMethodUpval`, `LoadObjOverflowSlot`, `DataViewGet*`, `GuardNum`, etc.)
+    // deopts back to caller `call_pc`, giving 100% exact `--step-fuel` parity!
+    //
+    // Because callee CFG is acyclic and leaders are sorted in topological (increasing PC) order,
+    // we propagate a single `fuel_charged: bool` state per block cleanly across merges via a
+    // `cbb_fuel_state: Vec<Option<bool>>` — if two predecessors disagree (e.g. diamond where one
+    // branch called a nested method or stored and the other skipped it), we emit `ChargeCallFuel`
+    // on the uncharged incoming edge BEFORE jumping to the merge block so the merge block always
+    // has uniform `fuel_charged = true`!
+    let mut cbb_has_store_on_entry = vec![false; leader_vec.len()];
+    let mut cbb_must_charge_on_entry = vec![false; leader_vec.len()];
+    {
+        // Forward dataflow over acyclic callee blocks (`0..leader_vec.len()`):
+        // compute whether each block's exit charges fuel (via store or nested call) and whether
+        // any successor merge receives mixed (charged + uncharged) predecessors!
+        let mut blk_charges = vec![false; leader_vec.len()];
+        for (bi, insts_b) in bb_insts.iter().enumerate() {
+            blk_charges[bi] = insts_b.iter().any(|d| {
+                matches!(
+                    d.op,
+                    DecodedOp::PutById { .. }
+                        | DecodedOp::PutByVal { .. }
+                        | DecodedOp::PutByIdx { .. }
+                        | DecodedOp::CallProp0 { .. }
+                        | DecodedOp::CallProp1 { .. }
+                        | DecodedOp::CallThis2 { .. }
+                )
+            });
+        }
+        let mut pred_charged: Vec<(bool, bool)> = vec![(false, false); leader_vec.len()]; // (saw_charged, saw_uncharged)
+        let mut exit_charged = vec![false; leader_vec.len()];
+        pred_charged[0] = (false, true);
+        for bi in 0..leader_vec.len() {
+            let (sc, su) = pred_charged[bi];
+            if !sc && !su {
+                continue;
+            }
+            // If ANY predecessor already charged fuel (e.g. a branch stored or ran a nested call),
+            // we force ALL uncharged edges into `bi` to emit `ChargeCallFuel { count: 1 }` before
+            // entering `bi`, so inside `bi` fuel is UNIFORMLY already charged (`cbb_has_store_on_entry[bi] = true`)!
+            let in_charged = sc;
+            cbb_has_store_on_entry[bi] = in_charged;
+            cbb_must_charge_on_entry[bi] = sc && su;
+            let out_charged = in_charged || blk_charges[bi];
+            exit_charged[bi] = out_charged;
+            let mut mark_succ = |tgt_pc: usize| {
+                if let Some(ti) = leader_vec.iter().position(|&p| p == tgt_pc) {
+                    if out_charged {
+                        pred_charged[ti].0 = true;
+                    } else {
+                        pred_charged[ti].1 = true;
+                    }
+                }
+            };
+            let mut term_b = false;
+            for d in &bb_insts[bi] {
+                match d.op {
+                    DecodedOp::Ret(_) | DecodedOp::RetUndef => {
+                        term_b = true;
+                        break;
+                    }
+                    DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
+                        mark_succ(target);
+                        term_b = true;
+                        break;
+                    }
+                    DecodedOp::JTrue { target, .. }
+                    | DecodedOp::JFalse { target, .. }
+                    | DecodedOp::JLess { target, .. }
+                    | DecodedOp::JLessN { target, .. }
+                    | DecodedOp::JLeN { target, .. }
+                    | DecodedOp::JStrictEq { target, .. }
+                    | DecodedOp::JStrictNeq { target, .. }
+                    | DecodedOp::JStrictEqI8 { target, .. }
+                    | DecodedOp::JStrictNeqI8 { target, .. } => {
+                        mark_succ(target);
+                        mark_succ(d.pc + d.len);
+                        term_b = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !term_b {
+                let fall_pc = bb_insts[bi].last().map_or(leader_vec[bi], |d| d.pc + d.len);
+                mark_succ(fall_pc);
+            }
+        }
+        let _ = exit_charged;
+    }
+
     let any_store_in_callee = bb_insts.iter().flatten().any(|d| {
         matches!(
             d.op,
@@ -495,6 +583,7 @@ fn splice_cfg_callee(
     for cbi in 0..leader_vec.len() {
         let bb = cbb_ids[cbi];
         let mut regs = cbb_entry_regs[cbi].clone();
+        let mut fuel_charged = cbb_has_store_on_entry[cbi];
         // Per-block map: `callee_reg -> (preguarded_ta_val, kind)` for `this.<ta_slot>` loads!
         let mut reg_ta: Vec<Option<(ValId, u8)>> = vec![None; nregs];
         // Per-block map: `callee_reg -> (dv_obj_reg, builtin_id, proto_epoch)` for DataView method loads!
@@ -507,6 +596,43 @@ fn splice_cfg_callee(
                 cur.iter().map(|&v| ensure_tagged(hir, bb, pc, v)).collect()
             }
         };
+        let emit_jump_to_callee_bb =
+            |hir: &mut HirFunction,
+             from_bb: BlockId,
+             cur_regs: &[ValId],
+             tgt_pc: usize,
+             cur_fuel_charged: bool|
+             -> (BlockId, Vec<ValId>) {
+                let ti = leader_vec.iter().position(|&p| p == tgt_pc).unwrap();
+                let tbb = cbb_ids[ti];
+                let args = if tbb == cbb_ids[0] {
+                    Vec::new()
+                } else {
+                    cur_regs.iter().map(|&v| ensure_tagged(hir, from_bb, pc, v)).collect()
+                };
+                if !cur_fuel_charged && cbb_has_store_on_entry[ti] {
+                    // Edge from uncharged block into a merge block whose other predecessor already
+                    // charged fuel (e.g. `if (cond) { store/call } return x;`): insert a tiny edge
+                    // block that charges `-1` fuel before jumping to `tbb`!
+                    let edge_bb = hir.new_block(pc);
+                    hir.block_param_bc_regs.push(Vec::new());
+                    hir.emit(
+                        edge_bb,
+                        pc,
+                        ValueType::VOID,
+                        HirOp::ChargeCallFuel { count: 1, deopt },
+                    );
+                    hir.blocks[edge_bb.0 as usize].term = Terminator::Jump {
+                        target: tbb,
+                        args,
+                        is_backedge: false,
+                    };
+                    (edge_bb, Vec::new())
+                } else {
+                    (tbb, args)
+                }
+            };
+        let _ = (&pack_callee, &cbb_must_charge_on_entry);
 
         for di in &bb_insts[cbi] {
             if let Some(dr) = callee_dst_reg(&di.op)
@@ -518,6 +644,9 @@ fn splice_cfg_callee(
             match di.op {
                 DecodedOp::Ret(r) => {
                     let rv = ensure_tagged(hir, bb, pc, regs[r as usize]);
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                    }
                     hir.blocks[bb.0 as usize].term = Terminator::Jump {
                         target: post_bb,
                         args: vec![rv],
@@ -527,6 +656,9 @@ fn splice_cfg_callee(
                     break;
                 }
                 DecodedOp::RetUndef => {
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                    }
                     hir.blocks[bb.0 as usize].term = Terminator::Jump {
                         target: post_bb,
                         args: vec![callee_undef],
@@ -763,6 +895,10 @@ fn splice_cfg_callee(
                 }
                 DecodedOp::PutById { obj, val, atom, ic } => {
                     emitted_store_so_far = true;
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                        fuel_charged = true;
+                    }
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
                     let tv = ensure_tagged(hir, bb, pc, regs[val as usize]);
                     let chint = snap.callee_ic_hints.get(&(site.cfid, ic)).copied();
@@ -837,6 +973,10 @@ fn splice_cfg_callee(
                 }
                 DecodedOp::PutByVal { obj, key, val } => {
                     emitted_store_so_far = true;
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                        fuel_charged = true;
+                    }
                     let ki = key as usize;
                     let vi = val as usize;
                     if let Some((gta, kind)) = reg_ta[obj as usize]
@@ -873,6 +1013,10 @@ fn splice_cfg_callee(
                 }
                 DecodedOp::PutByIdx { obj, val, idx } => {
                     emitted_store_so_far = true;
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                        fuel_charged = true;
+                    }
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
                     let kf = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::ConstF64((idx as f64).to_bits()));
                     let tk = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(kf));
@@ -942,6 +1086,7 @@ fn splice_cfg_callee(
                         hir, view, snap, bb, pc, deopt, to, recv_shape_id, proto_mutation_epoch, c2, &[],
                     ) {
                         emitted_store_so_far = true;
+                        fuel_charged = true;
                         regs[dst as usize] = inlined_v;
                     } else {
                         // Cold fallback: deopt cleanly before any store has occurred!
@@ -969,6 +1114,7 @@ fn splice_cfg_callee(
                         if crate::build_inline_helpers::nested_proto_callee_has_store(view, c2) {
                             emitted_store_so_far = true;
                         }
+                        fuel_charged = true;
                         regs[dst as usize] = inlined_v;
                     } else {
                         let _ = atom;
@@ -1050,6 +1196,10 @@ fn splice_cfg_callee(
                     let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
                     let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
                     let val_v = unbox_i32(hir, bb, pc, regs[a1 as usize], deopt);
+                    if !fuel_charged {
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                        fuel_charged = true;
+                    }
                     match bid {
                         crate::abi::BID_DATAVIEW_SET_UINT8 => {
                             hir.emit(
@@ -1181,8 +1331,7 @@ fn splice_cfg_callee(
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(inv));
                 }
                 DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
-                    let tbb = cpc_to_bb[&target];
-                    let args = pack_callee(hir, &regs, tbb);
+                    let (tbb, args) = emit_jump_to_callee_bb(hir, bb, &regs, target, fuel_charged);
                     hir.blocks[bb.0 as usize].term = Terminator::Jump { target: tbb, args, is_backedge: false };
                     terminated = true;
                     break;
@@ -1190,15 +1339,13 @@ fn splice_cfg_callee(
                 DecodedOp::JTrue { cond, target } | DecodedOp::JFalse { cond, target } => {
                     let tc = ensure_tagged(hir, bb, pc, regs[cond as usize]);
                     let bv = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, HirOp::ToTruthy(tc));
-                    let tbb = cpc_to_bb[&target];
-                    let fbb = cpc_to_bb[&(di.pc + di.len)];
-                    let (then_bb, else_bb) = if matches!(di.op, DecodedOp::JTrue { .. }) {
-                        (tbb, fbb)
+                    let (t_pc, f_pc) = if matches!(di.op, DecodedOp::JTrue { .. }) {
+                        (target, di.pc + di.len)
                     } else {
-                        (fbb, tbb)
+                        (di.pc + di.len, target)
                     };
-                    let then_args = pack_callee(hir, &regs, then_bb);
-                    let else_args = pack_callee(hir, &regs, else_bb);
+                    let (then_bb, then_args) = emit_jump_to_callee_bb(hir, bb, &regs, t_pc, fuel_charged);
+                    let (else_bb, else_args) = emit_jump_to_callee_bb(hir, bb, &regs, f_pc, fuel_charged);
                     hir.blocks[bb.0 as usize].term = Terminator::Branch {
                         cond: bv,
                         then_bb,
@@ -1218,15 +1365,13 @@ fn splice_cfg_callee(
                     let fb = unbox_f64(hir, bb, pc, regs[b as usize], deopt);
                     let cop = if matches!(di.op, DecodedOp::JLeN { .. }) { CmpOp::Le } else { CmpOp::Lt };
                     let bv = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, HirOp::F64Cmp { op: cop, a: fa, b: fb });
-                    let tbb = cpc_to_bb[&target];
-                    let fbb = cpc_to_bb[&(di.pc + di.len)];
-                    let then_args = pack_callee(hir, &regs, tbb);
-                    let else_args = pack_callee(hir, &regs, fbb);
+                    let (then_bb, then_args) = emit_jump_to_callee_bb(hir, bb, &regs, target, fuel_charged);
+                    let (else_bb, else_args) = emit_jump_to_callee_bb(hir, bb, &regs, di.pc + di.len, fuel_charged);
                     hir.blocks[bb.0 as usize].term = Terminator::Branch {
                         cond: bv,
-                        then_bb: tbb,
+                        then_bb,
                         then_args,
-                        else_bb: fbb,
+                        else_bb,
                         else_args,
                         then_backedge: false,
                         else_backedge: false,
@@ -1243,15 +1388,13 @@ fn splice_cfg_callee(
                         HirOp::TaggedStrictNeq { a: ta, b: tb }
                     };
                     let bv = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, op);
-                    let tbb = cpc_to_bb[&target];
-                    let fbb = cpc_to_bb[&(di.pc + di.len)];
-                    let then_args = pack_callee(hir, &regs, tbb);
-                    let else_args = pack_callee(hir, &regs, fbb);
+                    let (then_bb, then_args) = emit_jump_to_callee_bb(hir, bb, &regs, target, fuel_charged);
+                    let (else_bb, else_args) = emit_jump_to_callee_bb(hir, bb, &regs, di.pc + di.len, fuel_charged);
                     hir.blocks[bb.0 as usize].term = Terminator::Branch {
                         cond: bv,
-                        then_bb: tbb,
+                        then_bb,
                         then_args,
-                        else_bb: fbb,
+                        else_bb,
                         else_args,
                         then_backedge: false,
                         else_backedge: false,
@@ -1269,15 +1412,13 @@ fn splice_cfg_callee(
                         HirOp::TaggedStrictNeq { a: ta, b: tb }
                     };
                     let bv = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, op);
-                    let tbb = cpc_to_bb[&target];
-                    let fbb = cpc_to_bb[&(di.pc + di.len)];
-                    let then_args = pack_callee(hir, &regs, tbb);
-                    let else_args = pack_callee(hir, &regs, fbb);
+                    let (then_bb, then_args) = emit_jump_to_callee_bb(hir, bb, &regs, target, fuel_charged);
+                    let (else_bb, else_args) = emit_jump_to_callee_bb(hir, bb, &regs, di.pc + di.len, fuel_charged);
                     hir.blocks[bb.0 as usize].term = Terminator::Branch {
                         cond: bv,
-                        then_bb: tbb,
+                        then_bb,
                         then_args,
-                        else_bb: fbb,
+                        else_bb,
                         else_args,
                         then_backedge: false,
                         else_backedge: false,
@@ -1293,10 +1434,13 @@ fn splice_cfg_callee(
         }
         if !terminated {
             let fall_pc = bb_insts[cbi].last().map_or(leader_vec[cbi], |d| d.pc + d.len);
-            if let Some(&tbb) = cpc_to_bb.get(&fall_pc) {
-                let args = pack_callee(hir, &regs, tbb);
+            if cpc_to_bb.contains_key(&fall_pc) {
+                let (tbb, args) = emit_jump_to_callee_bb(hir, bb, &regs, fall_pc, fuel_charged);
                 hir.blocks[bb.0 as usize].term = Terminator::Jump { target: tbb, args, is_backedge: false };
             } else {
+                if !fuel_charged {
+                    hir.emit(bb, pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+                }
                 hir.blocks[bb.0 as usize].term = Terminator::Jump {
                     target: post_bb,
                     args: vec![callee_undef],
