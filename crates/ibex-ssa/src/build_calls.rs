@@ -287,6 +287,7 @@ pub(crate) fn lower_call_prop2(
         recv_shape_id,
         proto_mutation_epoch,
         fn_id: callee_fn,
+        ..
     }) = snap.ic_hints.get(&ic)
     {
         let to = ensure_tagged(hir, bb, pc, obj_val);
@@ -496,6 +497,7 @@ pub(crate) fn lower_call_prop1(
         recv_shape_id,
         proto_mutation_epoch,
         fn_id: callee_fn,
+        ..
     }) = snap.ic_hints.get(&ic)
     {
         let to = ensure_tagged(hir, bb, pc, obj_val);

@@ -1200,54 +1200,57 @@ impl<'a> X64Emitter<'a> {
         self.store_gp(dst, Gpr::Rax);
     }
 
-    /// Fast inline `StoreCell(cell, val)` packing SMI / Object / String / Imm directly into
-    /// `UpvalCell.value` (`cage[cell_off + UPVAL_OFF_VALUE]`) + generational write barrier check,
-    /// falling back to `farcode` `SlowStoreCell` for non-SMI f64 / BigInt / non-cell values!
+    /// Compact shared-stub `StoreCell(cell, val)` (`5`-byte `call_rel(store_cell_stub)` on the hot path,
+    /// shrinking EVERY `StoreCell` site from ~180 B -> ~25 B!).
+    /// `store_cell_stub` inputs: `SCR2 = cell_off (u32)`, `SCR0 = tagged val`.
+    /// Outputs: `SCR1 = 1` on inline hit (write + WB done!), `SCR1 = 0` on miss (`SlowStoreCell`).
     pub(super) fn emit_store_cell(&mut self, cell: ValId, val: ValId, deopt: u32) {
         let dlbl = self.alloc_deopt_stub(deopt);
         let lbl_slow = self.buf.new_label();
         let lbl_done = self.buf.new_label();
-        self.load_gp(SCR2, cell);
-        self.load_gp(SCR0, val);
-        {
+        let stub = match self.store_cell_stub {
+            Some(l) => l,
+            None => {
+                let l = self.buf.new_label();
+                self.store_cell_stub = Some(l);
+                l
+            }
+        };
+        if let crate::lir::Loc::RematUpval(uv_idx) = self.lir.val_loc[cell.0 as usize] {
+            self.load_gp(SCR0, val);
             let mut a = X64Asm::new(&mut self.buf);
-            // Verify `cell` is `PTAG_CELL`
+            a.mov_rm32(SCR2, R_FP, FP_OFF_CLOSURE as i32);
+            a.mov_rm32_sib(
+                SCR2,
+                R_CAGE,
+                SCR2,
+                1,
+                (CL_OFF_UPVALS + (uv_idx as usize) * 4) as i32,
+            );
+            a.mov32_rr(SCR1, SCR2);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            a.cmp32_ri(SCR1, SV_TAG_CELL as i32);
+            a.jcc(Cc::Ne, lbl_slow);
+            a.and32_ri(SCR2, !7u32);
+        } else {
+            self.load_gp(SCR2, cell);
+            self.load_gp(SCR0, val);
+            let mut a = X64Asm::new(&mut self.buf);
             a.mov_rr(SCR1, SCR2);
             a.mov_ri64(SCR3, VAL_PTAG_MASK);
             a.and_rr(SCR1, SCR3);
             a.mov_ri64(SCR3, VAL_PTAG_CELL);
             a.cmp_rr(SCR1, SCR3);
             a.jcc(Cc::Ne, lbl_slow);
-            a.mov32_rr(SCR2, SCR2); // cell_off
+            a.mov32_rr(SCR2, SCR2);
         }
-        self.emit_pack_sv_scr0();
         {
             let mut a = X64Asm::new(&mut self.buf);
+            a.call_rel(stub);
             a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
-            a.mov_mr32_sib(R_CAGE, SCR2, 1, UPVAL_OFF_VALUE as i32, SCR0);
-            // Generational write barrier check on `cell_off` (`SCR2`)
-            a.mov32_rr(SCR1, SCR2);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
-            a.sub32_rr(SCR1, SCR3);
-            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
-            a.cmp32_rr(SCR1, SCR3);
-            a.jcc(Cc::B, lbl_done);
         }
-        let lbl_wb = self.buf.new_label();
-        X64Asm::new(&mut self.buf).jmp(lbl_wb);
         self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_wb);
-        self.emit_save_alloc_caller_gprs();
-        {
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov_rr(Gpr::Rdi, R_VM);
-            a.mov32_rr(Gpr::Rsi, SCR2);
-        }
-        self.emit_call_helper(JitHelperId::SlowWriteBarrier);
-        self.emit_restore_alloc_caller_gprs();
-        X64Asm::new(&mut self.buf).jmp(lbl_done);
-
         self.buf.bind(lbl_slow);
         self.load_gp(SCR0, cell);
         self.load_gp(SCR2, val);

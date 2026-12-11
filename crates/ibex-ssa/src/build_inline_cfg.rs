@@ -23,6 +23,10 @@
 use crate::abi::{VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED};
 use crate::build_calls::{ensure_tagged, unbox_f64, unbox_i32};
 use crate::build_cfg::branch_target;
+use crate::build_inline_helpers::{
+    is_callee_recv_param, is_eligible_cfg_callee, try_elide_dead_proto_get_by_id,
+    try_inline_nested_proto_call,
+};
 use crate::hir::{
     BlockId, CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId, ValueType,
 };
@@ -31,9 +35,7 @@ use ibex_bc::decode::{DecodedInst, DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_INLINE_CFG_BYTES: u32 = 160;
-const MAX_INLINE_CFG_INSTS: usize = 48;
-const MAX_INLINE_SITES_PER_FN: usize = 12;
+const MAX_INLINE_SITES_PER_FN: usize = 24;
 
 /// Speculatively inline small acyclic multi-block helpers & methods (`Call` and `CallProp`)
 /// by splitting the caller basic block at the call site into `pre -> callee_cfg -> post(ret_val)`.
@@ -69,9 +71,12 @@ pub(crate) fn run_post_ssa_cfg_inlining(
                         recv_shape_id,
                         proto_mutation_epoch,
                         fn_id: cfid,
+                        holder_slot,
+                        holder_is_overflow,
+                        ..
                     }) = snap.ic_hints.get(ic)
                         && cfid != hir.fn_id
-                        && is_eligible_cfg_callee(view, cfid, snap)
+                        && is_eligible_cfg_callee(view, cfid, snap, true)
                     {
                         found_site = Some((
                             pos,
@@ -86,6 +91,8 @@ pub(crate) fn run_post_ssa_cfg_inlining(
                                     recv: *obj,
                                     recv_shape_id,
                                     proto_mutation_epoch,
+                                    holder_slot,
+                                    holder_is_overflow,
                                     dead_get_by_id: None,
                                 },
                             },
@@ -113,9 +120,12 @@ pub(crate) fn run_post_ssa_cfg_inlining(
                             recv_shape_id,
                             proto_mutation_epoch,
                             fn_id: cfid,
+                            holder_slot,
+                            holder_is_overflow,
+                            ..
                         }) = snap.ic_hints.get(&ic)
                         && cfid != hir.fn_id
-                        && is_eligible_cfg_callee(view, cfid, snap)
+                        && is_eligible_cfg_callee(view, cfid, snap, true)
                     {
                         found_site = Some((
                             pos,
@@ -130,6 +140,8 @@ pub(crate) fn run_post_ssa_cfg_inlining(
                                     recv: *this_val,
                                     recv_shape_id,
                                     proto_mutation_epoch,
+                                    holder_slot,
+                                    holder_is_overflow,
                                     dead_get_by_id: Some(*callee),
                                 },
                             },
@@ -141,7 +153,7 @@ pub(crate) fn run_post_ssa_cfg_inlining(
                     if known_uv0.is_none()
                         && let Some(cfid) = cfid_opt
                         && cfid != hir.fn_id
-                        && is_eligible_cfg_callee(view, cfid, snap)
+                        && is_eligible_cfg_callee(view, cfid, snap, false)
                     {
                         found_site = Some((
                             pos,
@@ -179,11 +191,14 @@ pub(crate) fn run_post_ssa_cfg_inlining(
     inlined
 }
 
+#[derive(Copy, Clone)]
 enum InlineCallKind {
     ProtoMethod {
         recv: ValId,
         recv_shape_id: u32,
         proto_mutation_epoch: u32,
+        holder_slot: u16,
+        holder_is_overflow: bool,
         dead_get_by_id: Option<ValId>,
     },
     ClosureCall {
@@ -201,188 +216,6 @@ struct InlineSite {
     cfid: u32,
     args: Vec<ValId>,
     kind: InlineCallKind,
-}
-
-fn is_eligible_cfg_callee(
-    view: &ModuleView<'_>,
-    cfid: u32,
-    snap: &FeedbackSnapshot,
-) -> bool {
-    let Some(meta) = view.function_meta(cfid) else {
-        return false;
-    };
-    if meta.exc_count > 0
-        || meta.code_len == 0
-        || meta.code_len > MAX_INLINE_CFG_BYTES
-        || meta.num_regs > 24
-        || (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
-    {
-        return false;
-    }
-    let Some(code) = view.function_code(&meta) else {
-        return false;
-    };
-    let Ok(insts) = decode_all(code) else {
-        return false;
-    };
-    if insts.is_empty() || insts.len() > MAX_INLINE_CFG_INSTS {
-        return false;
-    }
-    let mut seen_store = false;
-    let mut has_effect_or_branch = false;
-    for di in &insts {
-        // Must be strictly acyclic (only forward jumps!).
-        if let Some(target) = branch_target(&di.op) {
-            if target <= di.pc {
-                return false;
-            }
-            has_effect_or_branch = true;
-        }
-        match di.op {
-            DecodedOp::PutByVal { .. } | DecodedOp::PutByIdx { .. } => {
-                seen_store = true;
-                has_effect_or_branch = true;
-            }
-            DecodedOp::PutById { ic, .. } => {
-                // Allow `PutById` ONLY when feedback proves `MonoOwnInline` on a known shape
-                // (emits `StoreObjSlot` after entry `GuardObjShape`!).
-                if !matches!(
-                    snap.callee_ic_hints.get(&(cfid, ic)),
-                    Some(IcHint::MonoOwnInline { .. })
-                ) {
-                    return false;
-                }
-                seen_store = true;
-                has_effect_or_branch = true;
-            }
-            DecodedOp::GetById { ic, .. } => {
-                // If we already emitted a store, only allow GetById if it uses a monomorphic inline
-                // hint on `this` (hoisted/checked before stores) OR plain fallback `GetById` (never deopts!).
-                let _ = (ic, snap);
-            }
-            DecodedOp::GetByVal { .. } | DecodedOp::GetByIdx { .. } => {
-                has_effect_or_branch = true;
-            }
-            // Reject numeric-unboxing ops AFTER a side-effecting store unless safe (`TaggedAdd` fallback
-            // handles non-deopting `Add` after a store; bitwise ops/sub/mul/div/cmp reject after store).
-            DecodedOp::Add { .. } => {
-                // Allowed after store via non-deopting `TaggedAdd` (and before store via `F64Bin`!).
-            }
-            DecodedOp::AddN { .. }
-            | DecodedOp::AddI8N { .. }
-            | DecodedOp::Sub { .. }
-            | DecodedOp::SubN { .. }
-            | DecodedOp::Mul { .. }
-            | DecodedOp::MulN { .. }
-            | DecodedOp::Div { .. }
-            | DecodedOp::DivN { .. }
-            | DecodedOp::Mod { .. }
-            | DecodedOp::Neg { .. }
-            | DecodedOp::BitAnd { .. }
-            | DecodedOp::BitAndI8N { .. }
-            | DecodedOp::BitAndU16N { .. }
-            | DecodedOp::BitOr { .. }
-            | DecodedOp::BitXor { .. }
-            | DecodedOp::Shl { .. }
-            | DecodedOp::ShlI8 { .. }
-            | DecodedOp::Shr { .. }
-            | DecodedOp::ShrI8 { .. }
-            | DecodedOp::UShr { .. }
-            | DecodedOp::UShrI8 { .. }
-            | DecodedOp::Lt { .. }
-            | DecodedOp::Le { .. }
-            | DecodedOp::Gt { .. }
-            | DecodedOp::Ge { .. }
-            | DecodedOp::JLess { .. }
-            | DecodedOp::JLessN { .. }
-            | DecodedOp::JLeN { .. } => {
-                if seen_store {
-                    return false;
-                }
-            }
-            DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
-                if seen_store {
-                    return false;
-                }
-            }
-            DecodedOp::CallThis1 { callee, this_r, .. } if !seen_store => {
-                // Allow `this.view.getUint8(pos)` when `callee` was loaded by an earlier `GetById`
-                // with `ProtoMethod { builtin_id: BID_DATAVIEW_GET_UINT8 }`!
-                let dv_get = insts.iter().any(|prev| {
-                    matches!(prev.op, DecodedOp::GetById { dst, obj, ic, .. }
-                        if dst == callee && obj == this_r
-                        && matches!(
-                            snap.callee_ic_hints.get(&(cfid, ic)),
-                            Some(IcHint::ProtoMethod { builtin_id, .. })
-                                if *builtin_id == crate::abi::BID_DATAVIEW_GET_UINT8
-                        ))
-                });
-                if !dv_get {
-                    return false;
-                }
-                has_effect_or_branch = true;
-            }
-            DecodedOp::CallThis2 { callee, this_r, .. } if !seen_store => {
-                let dv_set = insts.iter().any(|prev| {
-                    matches!(prev.op, DecodedOp::GetById { dst, obj, ic, .. }
-                        if dst == callee && obj == this_r
-                        && matches!(
-                            snap.callee_ic_hints.get(&(cfid, ic)),
-                            Some(IcHint::ProtoMethod { builtin_id, .. })
-                                if *builtin_id == crate::abi::BID_DATAVIEW_SET_UINT8
-                        ))
-                });
-                if !dv_set {
-                    return false;
-                }
-                seen_store = true;
-                has_effect_or_branch = true;
-            }
-            DecodedOp::Mov { .. }
-            | DecodedOp::LoadThis(_)
-            | DecodedOp::LoadUndef(_)
-            | DecodedOp::LoadNull(_)
-            | DecodedOp::LoadTrue(_)
-            | DecodedOp::LoadFalse(_)
-            | DecodedOp::LoadZero(_)
-            | DecodedOp::LoadI8 { .. }
-            | DecodedOp::LoadI32 { .. }
-            | DecodedOp::LoadConstF64 { .. }
-            | DecodedOp::StrictEq { .. }
-            | DecodedOp::StrictNeq { .. }
-            | DecodedOp::Not { .. }
-            | DecodedOp::Jmp { .. }
-            | DecodedOp::Jmp32 { .. }
-            | DecodedOp::JTrue { .. }
-            | DecodedOp::JFalse { .. }
-            | DecodedOp::JStrictEq { .. }
-            | DecodedOp::JStrictNeq { .. }
-            | DecodedOp::JStrictEqI8 { .. }
-            | DecodedOp::JStrictNeqI8 { .. }
-            | DecodedOp::Ret(_)
-            | DecodedOp::RetUndef => {}
-            _ => return false,
-        }
-    }
-    if !has_effect_or_branch {
-        return false;
-    }
-    // Reject callees whose `GetById`s have NO monomorphic inline hints and NO stores (e.g. polymorphic
-    // `intersects` where `a`/`b` have 2 different shapes — inlining would turn `GetById` into `LoadStr + GetByVal`
-    // hash lookups instead of `Pic4` inline cache hits!).
-    if !seen_store {
-        for di in &insts {
-            if let DecodedOp::GetById { ic, .. } = di.op
-                && !matches!(
-                    snap.callee_ic_hints.get(&(cfid, ic)),
-                    Some(IcHint::MonoOwnInline { .. })
-                )
-            {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn splice_cfg_callee(
@@ -456,171 +289,10 @@ fn splice_cfg_callee(
             recv_shape_id,
             proto_mutation_epoch,
             dead_get_by_id,
+            ..
         } => {
-            // If this came from `GetById(this, atom, ic) + Call(callee, this, ...)`, and the
-            // `GetById` is ONLY used by this call (no other live instruction, terminator, or deopt),
-            // mark it dead right here (since `GuardProtoEpoch + GuardObjShape` already enforces
-            // exact receiver/prototype soundness — eliminating `CALL_ALL` / `MAY_GC` in `_addTriangle`
-            // and `_legalize`!).
             if let Some(get_val) = dead_get_by_id {
-                // Only safe to elide `GetById(recv, atom, ic)` if it lives in `caller_bb` BEFORE
-                // this call with NO intervening `WRITE_OBJ`/`WRITE_GLOBAL`/`CALL_ALL`, and no
-                // other live instruction/terminator/deopt (other than `site.deopt` at this call
-                // or later deopts where `get_val` is dead) uses it.
-                let giid = hir.val_to_inst[get_val.0 as usize];
-                let in_caller_bb = hir.blocks[caller_bb.0 as usize].insts.contains(&giid);
-                let mut used_elsewhere = !in_caller_bb;
-                if !used_elsewhere {
-                    let gpos = hir.blocks[caller_bb.0 as usize]
-                        .insts
-                        .iter()
-                        .position(|&x| x == giid)
-                        .unwrap();
-                    for &mid_id in &hir.blocks[caller_bb.0 as usize].insts[gpos + 1..] {
-                        let m = &hir.insts[mid_id.0 as usize];
-                        if !m.dead
-                            && (m.op.effect().has(crate::hir::Effect::WRITE_OBJ)
-                                || m.op.effect().has(crate::hir::Effect::WRITE_GLOBAL))
-                        {
-                            used_elsewhere = true;
-                            break;
-                        }
-                    }
-                }
-                if !used_elsewhere {
-                    for j in 0..hir.insts.len() {
-                        if !hir.insts[j].dead {
-                            hir.insts[j].op.for_each_use(|u| {
-                                if u == get_val {
-                                    used_elsewhere = true;
-                                }
-                            });
-                        }
-                    }
-                }
-                if !used_elsewhere {
-                    for b in &hir.blocks {
-                        match &b.term {
-                            Terminator::Return(v) if *v == get_val => used_elsewhere = true,
-                            Terminator::Jump { args, .. } if args.contains(&get_val) => {
-                                used_elsewhere = true;
-                            }
-                            Terminator::Branch {
-                                cond,
-                                then_args,
-                                else_args,
-                                ..
-                            } if *cond == get_val
-                                || then_args.contains(&get_val)
-                                || else_args.contains(&get_val) =>
-                            {
-                                used_elsewhere = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !used_elsewhere {
-                    // Check if any OTHER live instruction's deopt (excluding `site.deopt`, any deopt
-                    // strictly AFTER `call_pc` where `get_val` is dead, OR any pure read-only
-                    // instruction between `GetById` and `Call` whose deopt can also be scrubbed
-                    // if we instead check whether `get_val` is live at any deopt with `bc_pc <= gpc`)
-                    // references `get_val`!
-                    // Specifically: `GetById` at `gpc` writes `dst_reg` (dead immediately after `Call` at `pc`!).
-                    // If `deopt#d` is between `gpc < d.bc_pc <= pc` (e.g. `Add` computing arg1!), wait:
-                    // if `Add` deopts at `pc=61`, the interpreter resumes at `pc=61` and WILL read `r10` at `pc=65`!
-                    // So `Add` MUST either NOT deopt (already proved numeric: `F64Bin` has NO deopt!) OR
-                    // we redirect `gpos+1..` deopts to `gdeopt` too!
-                    // Better yet: check ONLY live instructions with `MAY_DEOPT` that actually use `deopt`!
-                    let gpos = hir.blocks[caller_bb.0 as usize]
-                        .insts
-                        .iter()
-                        .position(|&x| x == giid)
-                        .unwrap();
-                    let mid_deopts: BTreeSet<u32> = hir.blocks[caller_bb.0 as usize].insts[gpos + 1..]
-                        .iter()
-                        .filter_map(|&mid_id| {
-                            let m = &hir.insts[mid_id.0 as usize];
-                            if !m.dead {
-                                crate::rules::inst_deopt_id(&m.op)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    let mut live_deopts: BTreeSet<u32> = BTreeSet::new();
-                    for inst in &hir.insts {
-                        if !inst.dead
-                            && let Some(did) = crate::rules::inst_deopt_id(&inst.op)
-                        {
-                            live_deopts.insert(did);
-                        }
-                    }
-                    for b in &hir.blocks {
-                        if let Terminator::Deopt { deopt } = b.term {
-                            live_deopts.insert(deopt);
-                        }
-                    }
-                    let g_deopt_ok = live_deopts.into_iter().all(|di| {
-                        di == site.deopt
-                            || mid_deopts.contains(&di)
-                            || hir.deopts[di as usize].bc_pc > pc
-                            || !hir.deopts[di as usize]
-                                .reg_map
-                                .iter()
-                                .any(|&(_, v)| v == get_val)
-                    });
-                    if !g_deopt_ok {
-                        used_elsewhere = true;
-                    }
-                }
-                if !used_elsewhere
-                    && let HirOp::GetById { deopt: gdeopt, .. } = hir.insts[giid.0 as usize].op
-                {
-                    let gpos = hir.blocks[caller_bb.0 as usize]
-                        .insts
-                        .iter()
-                        .position(|&x| x == giid)
-                        .unwrap();
-                    let no_writes_between = hir.blocks[caller_bb.0 as usize].insts[gpos + 1..]
-                        .iter()
-                        .all(|&mid_id| {
-                            let m = &hir.insts[mid_id.0 as usize];
-                            m.dead
-                                || !m.op.effect().has(crate::hir::Effect::WRITE_OBJ)
-                                    && !m.op.effect().has(crate::hir::Effect::WRITE_ARR)
-                                    && !m.op.effect().has(crate::hir::Effect::WRITE_UPVAL)
-                                    && !m.op.effect().has(crate::hir::Effect::WRITE_GLOBAL)
-                                    && !m.op.effect().has(crate::hir::Effect::CONTROL)
-                        });
-                    if no_writes_between {
-                        hir.insts[giid.0 as usize].dead = true;
-                        let gstate = hir.deopts[gdeopt as usize].clone();
-                        // Redirect `site.deopt` AND any intermediate pure/read-only deopt between
-                        // `GetById` and `Call` back to `gdeopt` (since zero writes happened since `gpc`!),
-                        // and scrub dead `get_val` from strictly-later deopts!
-                        let mid_deopts: Vec<u32> = hir.blocks[caller_bb.0 as usize].insts[gpos + 1..]
-                            .iter()
-                            .filter_map(|&mid_id| {
-                                let m = &hir.insts[mid_id.0 as usize];
-                                if !m.dead {
-                                    crate::rules::inst_deopt_id(&m.op)
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        hir.deopts[site.deopt as usize] = gstate.clone();
-                        for md in mid_deopts {
-                            hir.deopts[md as usize] = gstate.clone();
-                        }
-                        for (di, d) in hir.deopts.iter_mut().enumerate() {
-                            if di as u32 != site.deopt && d.bc_pc > pc {
-                                d.reg_map.retain(|&(_, v)| v != get_val);
-                            }
-                        }
-                    }
-                }
+                try_elide_dead_proto_get_by_id(hir, caller_bb, get_val, pc, site.deopt);
             }
             // Compute the max inline slot read OR written on `this` inside this callee so the entry
             // `GuardObjShape` checks `min_inline_cap` ONCE BEFORE `ChargeCallFuel` & any store!
@@ -891,6 +563,67 @@ fn splice_cfg_callee(
                     let bits = view.const_f64(idx).unwrap_or(f64::NAN).to_bits();
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::ConstF64(bits));
                 }
+                DecodedOp::GetUpval { dst, idx } => {
+                    if let Some(&caller_uv) = snap.callee_shared_upvals.get(&(site.cfid, idx)) {
+                        regs[dst as usize] =
+                            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetUpval(caller_uv));
+                    } else if let InlineCallKind::ProtoMethod {
+                        holder_slot,
+                        holder_is_overflow,
+                        ..
+                    } = site.kind
+                    {
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::LoadProtoMethodUpval {
+                                recv: recv_val,
+                                callee_fn_id: site.cfid,
+                                holder_slot,
+                                holder_is_overflow,
+                                uv_idx: idx,
+                                deopt,
+                            },
+                        );
+                    } else {
+                        unreachable!();
+                    }
+                }
+                DecodedOp::GetUpvals { dst, start, count } => {
+                    for k in 0..count {
+                        let ui = start + k;
+                        if let Some(&caller_uv) = snap.callee_shared_upvals.get(&(site.cfid, ui)) {
+                            regs[(dst + k) as usize] =
+                                hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetUpval(caller_uv));
+                        } else if let InlineCallKind::ProtoMethod {
+                            holder_slot,
+                            holder_is_overflow,
+                            ..
+                        } = site.kind
+                        {
+                            regs[(dst + k) as usize] = hir.emit(
+                                bb,
+                                pc,
+                                ValueType::ANY_TAGGED,
+                                HirOp::LoadProtoMethodUpval {
+                                    recv: recv_val,
+                                    callee_fn_id: site.cfid,
+                                    holder_slot,
+                                    holder_is_overflow,
+                                    uv_idx: ui,
+                                    deopt,
+                                },
+                            );
+                        } else {
+                            unreachable!();
+                        }
+                    }
+                }
+                DecodedOp::LoadCell { dst, cell } => {
+                    let tc = ensure_tagged(hir, bb, pc, regs[cell as usize]);
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadCell(tc));
+                }
                 DecodedOp::GetById { dst, obj, atom, ic } => {
                     if let Some(&IcHint::ProtoMethod {
                         proto_mutation_epoch,
@@ -898,7 +631,11 @@ fn splice_cfg_callee(
                     }) = snap.callee_ic_hints.get(&(site.cfid, ic))
                         && matches!(
                             builtin_id,
-                            crate::abi::BID_DATAVIEW_GET_UINT8 | crate::abi::BID_DATAVIEW_SET_UINT8
+                            crate::abi::BID_DATAVIEW_GET_UINT8
+                                | crate::abi::BID_DATAVIEW_GET_UINT16
+                                | crate::abi::BID_DATAVIEW_GET_FLOAT64
+                                | crate::abi::BID_DATAVIEW_SET_UINT8
+                                | crate::abi::BID_DATAVIEW_SET_UINT16
                         )
                     {
                         reg_dv_method[dst as usize] = Some((obj, builtin_id, proto_mutation_epoch));
@@ -906,17 +643,27 @@ fn splice_cfg_callee(
                         continue;
                     }
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
-                    let is_guarded_this = matches!(
-                        site.kind,
-                        InlineCallKind::ProtoMethod { recv_shape_id, .. }
-                            if matches!(snap.callee_ic_hints.get(&(site.cfid, ic)), Some(&IcHint::MonoOwnInline { shape_id, .. }) if shape_id == recv_shape_id)
-                                && (to == recv_val || is_callee_recv_param(hir, to, recv_val))
+                    let chint = snap.callee_ic_hints.get(&(site.cfid, ic)).copied();
+                    let is_guarded_this_inline = matches!(
+                        (site.kind, chint),
+                        (
+                            InlineCallKind::ProtoMethod { recv_shape_id, .. },
+                            Some(IcHint::MonoOwnInline { shape_id, .. })
+                        ) if shape_id == recv_shape_id
+                            && (to == recv_val || is_callee_recv_param(hir, to, recv_val))
                     );
-                    if let Some(&IcHint::MonoOwnInline { shape_id, slot }) =
-                        snap.callee_ic_hints.get(&(site.cfid, ic))
-                        && (is_guarded_this || !any_store_in_callee)
+                    let is_guarded_this_ov = matches!(
+                        (site.kind, chint),
+                        (
+                            InlineCallKind::ProtoMethod { recv_shape_id, .. },
+                            Some(IcHint::MonoOwnOverflow { shape_id, .. })
+                        ) if shape_id == recv_shape_id
+                            && (to == recv_val || is_callee_recv_param(hir, to, recv_val))
+                    );
+                    if let Some(IcHint::MonoOwnInline { shape_id, slot }) = chint
+                        && (is_guarded_this_inline || !any_store_in_callee)
                     {
-                        let g = if is_guarded_this {
+                        let g = if is_guarded_this_inline {
                             recv_val
                         } else {
                             hir.emit(
@@ -934,7 +681,7 @@ fn splice_cfg_callee(
                                 },
                             )
                         };
-                        let loaded = if is_guarded_this
+                        let loaded = if is_guarded_this_inline
                             && let Some(&(gta, kind)) = preguarded_this_ta.get(&slot)
                         {
                             reg_ta[dst as usize] = Some((gta, kind));
@@ -948,6 +695,37 @@ fn splice_cfg_callee(
                             )
                         };
                         regs[dst as usize] = loaded;
+                    } else if let Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }) = chint
+                        && (is_guarded_this_ov || !any_store_in_callee)
+                    {
+                        let g = if is_guarded_this_ov {
+                            recv_val
+                        } else {
+                            hir.emit(
+                                bb,
+                                pc,
+                                ValueType {
+                                    shape_id,
+                                    ..ValueType::TAGGED_OBJECT
+                                },
+                                HirOp::GuardObjShape {
+                                    val: to,
+                                    shape_id,
+                                    min_inline_cap: 0,
+                                    deopt,
+                                },
+                            )
+                        };
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::LoadObjOverflowSlot {
+                                obj: g,
+                                ov_slot,
+                                deopt,
+                            },
+                        );
                     } else {
                         let kstr = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::LoadStr(atom as u32));
                         regs[dst as usize] = hir.emit(
@@ -966,15 +744,14 @@ fn splice_cfg_callee(
                     emitted_store_so_far = true;
                     let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
                     let tv = ensure_tagged(hir, bb, pc, regs[val as usize]);
-                    let is_guarded_this = matches!(
-                        site.kind,
-                        InlineCallKind::ProtoMethod { recv_shape_id, .. }
-                            if matches!(snap.callee_ic_hints.get(&(site.cfid, ic)), Some(&IcHint::MonoOwnInline { shape_id, .. }) if shape_id == recv_shape_id)
-                                && (to == recv_val || is_callee_recv_param(hir, to, recv_val))
-                    );
-                    if is_guarded_this
-                        && let Some(&IcHint::MonoOwnInline { slot, .. }) =
-                            snap.callee_ic_hints.get(&(site.cfid, ic))
+                    let chint = snap.callee_ic_hints.get(&(site.cfid, ic)).copied();
+                    let is_this = to == recv_val || is_callee_recv_param(hir, to, recv_val);
+                    if let (
+                        InlineCallKind::ProtoMethod { recv_shape_id, .. },
+                        Some(IcHint::MonoOwnInline { shape_id, slot }),
+                    ) = (site.kind, chint)
+                        && is_this
+                        && shape_id == recv_shape_id
                     {
                         hir.emit(
                             bb,
@@ -983,6 +760,24 @@ fn splice_cfg_callee(
                             HirOp::StoreObjSlot {
                                 obj: recv_val,
                                 slot,
+                                val: tv,
+                                deopt,
+                            },
+                        );
+                    } else if let (
+                        InlineCallKind::ProtoMethod { recv_shape_id, .. },
+                        Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }),
+                    ) = (site.kind, chint)
+                        && is_this
+                        && shape_id == recv_shape_id
+                    {
+                        hir.emit(
+                            bb,
+                            pc,
+                            ValueType::VOID,
+                            HirOp::StoreObjOverflowSlot {
+                                obj: recv_val,
+                                ov_slot,
                                 val: tv,
                                 deopt,
                             },
@@ -1111,38 +906,116 @@ fn splice_cfg_callee(
                     };
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op, a: fa, b: fb });
                 }
-                DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
-                    let Some((dv_r, bid, proto_ep)) = reg_dv_method[callee as usize] else {
+                DecodedOp::CallProp0 { dst, obj, atom, ic } => {
+                    let Some(&IcHint::ProtoJsMethod {
+                        recv_shape_id,
+                        proto_mutation_epoch,
+                        fn_id: c2,
+                        ..
+                    }) = snap.callee_ic_hints.get(&(site.cfid, ic))
+                    else {
                         unreachable!();
                     };
-                    debug_assert!(dv_r == this_r && bid == crate::abi::BID_DATAVIEW_GET_UINT8);
-                    hir.emit(
-                        bb,
-                        pc,
-                        ValueType::VOID,
-                        HirOp::GuardProtoEpoch {
-                            expected: proto_ep,
-                            deopt,
-                        },
-                    );
-                    let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
-                    let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
-                    regs[dst as usize] = hir.emit(
-                        bb,
-                        pc,
-                        ValueType::i32_range(0, 255),
-                        HirOp::DataViewGetU8 {
-                            dv: dv_v,
-                            idx: idx_v,
-                            deopt,
-                        },
-                    );
+                    let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
+                    if let Some(inlined_v) = try_inline_nested_proto_call(
+                        hir, view, snap, bb, pc, deopt, to, recv_shape_id, proto_mutation_epoch, c2, &[],
+                    ) {
+                        emitted_store_so_far = true;
+                        regs[dst as usize] = inlined_v;
+                    } else {
+                        // Cold fallback: deopt cleanly before any store has occurred!
+                        let _ = atom;
+                        hir.blocks[bb.0 as usize].term = Terminator::Deopt { deopt };
+                        terminated = true;
+                        break;
+                    }
+                }
+                DecodedOp::CallProp1 { dst, obj, a0, atom, ic } => {
+                    let Some(&IcHint::ProtoJsMethod {
+                        recv_shape_id,
+                        proto_mutation_epoch,
+                        fn_id: c2,
+                        ..
+                    }) = snap.callee_ic_hints.get(&(site.cfid, ic))
+                    else {
+                        unreachable!();
+                    };
+                    let to = ensure_tagged(hir, bb, pc, regs[obj as usize]);
+                    let va0 = regs[a0 as usize];
+                    if let Some(inlined_v) = try_inline_nested_proto_call(
+                        hir, view, snap, bb, pc, deopt, to, recv_shape_id, proto_mutation_epoch, c2, &[va0],
+                    ) {
+                        if crate::build_inline_helpers::nested_proto_callee_has_store(view, c2) {
+                            emitted_store_so_far = true;
+                        }
+                        regs[dst as usize] = inlined_v;
+                    } else {
+                        let _ = atom;
+                        hir.blocks[bb.0 as usize].term = Terminator::Deopt { deopt };
+                        terminated = true;
+                        break;
+                    }
+                }
+                DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
+                    if let Some((dv_r, bid, proto_ep)) = reg_dv_method[callee as usize] {
+                        debug_assert!(dv_r == this_r);
+                        hir.emit(
+                            bb,
+                            pc,
+                            ValueType::VOID,
+                            HirOp::GuardProtoEpoch {
+                                expected: proto_ep,
+                                deopt,
+                            },
+                        );
+                        let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
+                        let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
+                        regs[dst as usize] = match bid {
+                            crate::abi::BID_DATAVIEW_GET_UINT8 => hir.emit(
+                                bb,
+                                pc,
+                                ValueType::i32_range(0, 255),
+                                HirOp::DataViewGetU8 {
+                                    dv: dv_v,
+                                    idx: idx_v,
+                                    deopt,
+                                },
+                            ),
+                            crate::abi::BID_DATAVIEW_GET_UINT16 => hir.emit(
+                                bb,
+                                pc,
+                                ValueType::i32_range(0, 65535),
+                                HirOp::DataViewGetU16Be {
+                                    dv: dv_v,
+                                    idx: idx_v,
+                                    deopt,
+                                },
+                            ),
+                            crate::abi::BID_DATAVIEW_GET_FLOAT64 => hir.emit(
+                                bb,
+                                pc,
+                                ValueType::UNBOXED_F64,
+                                HirOp::DataViewGetF64Be {
+                                    dv: dv_v,
+                                    idx: idx_v,
+                                    deopt,
+                                },
+                            ),
+                            _ => unreachable!(),
+                        };
+                    } else {
+                        // Cold branch call (e.g. `this.resizeBuffer(needed * 2)` inside `ensureBufferSizeToWrite`!):
+                        // zero stores have executed yet, so deopt cleanly to caller `call_pc`!
+                        hir.blocks[bb.0 as usize].term = Terminator::Deopt { deopt };
+                        terminated = true;
+                        break;
+                    }
                 }
                 DecodedOp::CallThis2 { dst, callee, this_r, a0, a1 } => {
                     let Some((dv_r, bid, proto_ep)) = reg_dv_method[callee as usize] else {
                         unreachable!();
                     };
-                    debug_assert!(dv_r == this_r && bid == crate::abi::BID_DATAVIEW_SET_UINT8);
+                    debug_assert!(dv_r == this_r);
                     emitted_store_so_far = true;
                     hir.emit(
                         bb,
@@ -1156,17 +1029,35 @@ fn splice_cfg_callee(
                     let dv_v = ensure_tagged(hir, bb, pc, regs[this_r as usize]);
                     let idx_v = unbox_i32(hir, bb, pc, regs[a0 as usize], deopt);
                     let val_v = unbox_i32(hir, bb, pc, regs[a1 as usize], deopt);
-                    hir.emit(
-                        bb,
-                        pc,
-                        ValueType::VOID,
-                        HirOp::DataViewSetU8 {
-                            dv: dv_v,
-                            idx: idx_v,
-                            val: val_v,
-                            deopt,
-                        },
-                    );
+                    match bid {
+                        crate::abi::BID_DATAVIEW_SET_UINT8 => {
+                            hir.emit(
+                                bb,
+                                pc,
+                                ValueType::VOID,
+                                HirOp::DataViewSetU8 {
+                                    dv: dv_v,
+                                    idx: idx_v,
+                                    val: val_v,
+                                    deopt,
+                                },
+                            );
+                        }
+                        crate::abi::BID_DATAVIEW_SET_UINT16 => {
+                            hir.emit(
+                                bb,
+                                pc,
+                                ValueType::VOID,
+                                HirOp::DataViewSetU16Be {
+                                    dv: dv_v,
+                                    idx: idx_v,
+                                    val: val_v,
+                                    deopt,
+                                },
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
                     regs[dst as usize] = callee_undef;
                 }
                 DecodedOp::CallBuiltin { dst, bid, base, argc }
@@ -1399,42 +1290,6 @@ fn splice_cfg_callee(
     rep[site.call_val.0 as usize] = Some(ret_param);
     crate::rules::apply_replacements(hir, &rep);
     true
-}
-
-/// Check if a callee `BlockParam` `v` receives `recv_val` (all incoming edges pass `recv_val`!).
-fn is_callee_recv_param(hir: &HirFunction, v: ValId, recv_val: ValId) -> bool {
-    let HirOp::BlockParam { block, .. } = hir.inst(v).op else {
-        return false;
-    };
-    let Some(pi) = hir.blocks[block.0 as usize]
-        .params
-        .iter()
-        .position(|&p| p == v)
-    else {
-        return false;
-    };
-    let mut saw_edge = false;
-    for b in &hir.blocks {
-        let mut check = |tgt: BlockId, args: &[ValId]| -> bool {
-            if tgt == block && pi < args.len() {
-                saw_edge = true;
-                return args[pi] == recv_val;
-            }
-            true
-        };
-        match &b.term {
-            Terminator::Jump { target, args, .. } if !check(*target, args) => return false,
-            Terminator::Branch {
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-                ..
-            } if !check(*then_bb, then_args) || !check(*else_bb, else_args) => return false,
-            _ => {}
-        }
-    }
-    saw_edge
 }
 
 /// Return the destination bytecode register written by an eligible CFG-inlined opcode, if any.

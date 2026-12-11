@@ -260,14 +260,19 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::IterNext { deopt, .. }
         | HirOp::IterClose { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
+        | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::StoreObjSlot { deopt, .. }
+        | HirOp::StoreObjOverflowSlot { deopt, .. }
         | HirOp::LoadPackedDoubleElem { deopt, .. }
         | HirOp::StorePackedDoubleElem { deopt, .. }
         | HirOp::LoadTypedArrayElem { deopt, .. }
         | HirOp::DataViewGetU8 { deopt, .. }
+        | HirOp::DataViewGetU16Be { deopt, .. }
+        | HirOp::DataViewGetF64Be { deopt, .. }
         | HirOp::SumU8RangeFast { deopt, .. }
         | HirOp::StoreTypedArrayElem { deopt, .. }
         | HirOp::DataViewSetU8 { deopt, .. }
+        | HirOp::DataViewSetU16Be { deopt, .. }
         | HirOp::StoreCell { deopt, .. }
         | HirOp::AllocObjBuf { deopt, .. }
         | HirOp::AllocObj { deopt, .. }

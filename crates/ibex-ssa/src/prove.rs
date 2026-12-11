@@ -115,6 +115,10 @@ struct FactsScope {
     typed_arr_vals: HashMap<(ValId, u8), ValId>,
     /// Cached pure `LoadObjSlot(obj, slot) -> ValId`, invalidated by any `WRITE_OBJ` / `CALL_ALL`.
     obj_slots: HashMap<(ValId, u16), ValId>,
+    /// Cached `LoadObjOverflowSlot(obj, ov_slot) -> ValId`, invalidated by `StoreObjOverflowSlot(ov_slot)` / `WRITE_OBJ`.
+    obj_ov_slots: HashMap<(ValId, u16), ValId>,
+    /// Cached `LoadProtoMethodUpval(recv, callee_fn_id, uv_idx) -> ValId`, invalidated by `WRITE_GLOBAL`.
+    proto_method_upvals: HashMap<(ValId, u32, u8), ValId>,
     /// Cached `GuardNativeFn(val, builtin_id)` — immutable `NativeFnCell`s never mutate!
     native_fns: HashSet<(ValId, u32)>,
     /// Cached pure `F64Bin(op, a, b) -> ValId` and `I32Bin(op, a, b) -> ValId` GVN tables!
@@ -161,7 +165,10 @@ pub fn run_prove_and_opt(hir: &mut HirFunction) {
                 continue;
             }
             if inst.op.effect().has(Effect::WRITE_OBJ)
-                && !matches!(inst.op, HirOp::StoreObjSlot { .. })
+                && !matches!(
+                    inst.op,
+                    HirOp::StoreObjSlot { .. } | HirOp::StoreObjOverflowSlot { .. }
+                )
             {
                 first_guard.clear();
             }
@@ -223,6 +230,8 @@ fn walk_dom(
         // stores on a backedge or sibling branch can NEVER be shadowed by a stale pre-loop `LoadObjSlot`!
         if hir.blocks[bb].preds.len() > 1 {
             facts.obj_slots.clear();
+            facts.obj_ov_slots.clear();
+            facts.proto_method_upvals.clear();
             facts.obj_shapes.clear();
             facts.proto_epochs.clear();
             facts.packed_arrs.clear();
@@ -250,8 +259,21 @@ fn walk_dom(
             facts.ta_ptrs.clear();
             continue;
         }
+        // `StoreObjOverflowSlot` writes an EXISTING overflow slot (`ov_slot`) on a shape-guarded `ObjectCell`:
+        // - It NEVER changes ANY object's `shape_id`, `inline_cap`, or inline slots!
+        // - It ONLY mutates overflow slot `ov_slot`, keeping all other `obj_ov_slots` & `obj_slots` live!
+        if let HirOp::StoreObjOverflowSlot {
+            obj, ov_slot, val, ..
+        } = inst.op
+        {
+            facts.obj_ov_slots.retain(|&(_, s), _| s != ov_slot);
+            facts.obj_ov_slots.insert((obj, ov_slot), val);
+            facts.ta_ptrs.clear();
+            continue;
+        }
         if eff.has(Effect::WRITE_OBJ) || (eff.has(Effect::MAY_GC) && !matches!(inst.op, HirOp::LoadStr(_))) {
             facts.obj_slots.clear();
+            facts.obj_ov_slots.clear();
         }
         if eff.has(Effect::MAY_GC) && !matches!(inst.op, HirOp::LoadStr(_)) {
             facts.ta_ptrs.clear();
@@ -260,6 +282,7 @@ fn walk_dom(
         }
         if eff.has(Effect::WRITE_GLOBAL) {
             facts.proto_epochs.clear();
+            facts.proto_method_upvals.clear();
         }
         if eff.has(Effect::WRITE_OBJ) {
             facts.obj_shapes.clear();
@@ -425,8 +448,34 @@ fn walk_dom(
                     facts.obj_slots.insert((obj, slot), inst.val);
                 }
             }
+            HirOp::LoadObjOverflowSlot { obj, ov_slot, .. } => {
+                if let Some(&prev) = facts.obj_ov_slots.get(&(obj, ov_slot)) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.obj_ov_slots.insert((obj, ov_slot), inst.val);
+                }
+            }
+            HirOp::LoadProtoMethodUpval {
+                recv,
+                callee_fn_id,
+                uv_idx,
+                ..
+            } => {
+                if let Some(&prev) = facts.proto_method_upvals.get(&(recv, callee_fn_id, uv_idx)) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts
+                        .proto_method_upvals
+                        .insert((recv, callee_fn_id, uv_idx), inst.val);
+                }
+            }
             HirOp::StoreObjSlot { obj, slot, val, .. } => {
                 facts.obj_slots.insert((obj, slot), val);
+            }
+            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, .. } => {
+                facts.obj_ov_slots.insert((obj, ov_slot), val);
             }
             _ => {}
         }
@@ -677,6 +726,7 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
         let mut loop_has_mut_arr_len = false;
         let mut loop_changes_shape = false;
         let mut loop_mutated_slots: HashSet<u16> = HashSet::new();
+        let mut loop_mutated_ov_slots: HashSet<u16> = HashSet::new();
         let mut loop_arbitrary_obj_write = false;
         for &lb in &loop_blocks {
             for &id in &hir.blocks[lb].insts {
@@ -700,6 +750,10 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     HirOp::StoreObjSlot { slot, .. } => {
                         // `StoreObjSlot` writes ONLY `slot` and NEVER transitions any object shape or array length!
                         loop_mutated_slots.insert(slot);
+                    }
+                    HirOp::StoreObjOverflowSlot { ov_slot, .. } => {
+                        // `StoreObjOverflowSlot` writes ONLY overflow `ov_slot` and NEVER transitions any object shape!
+                        loop_mutated_ov_slots.insert(ov_slot);
                     }
                     HirOp::PutByVal { .. } => {
                         // Writing arr[i] = v could extend a JS Array's length when i >= arr.length;
@@ -865,7 +919,7 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     | HirOp::GetUpval(_)
                     | HirOp::InlineStrLen(_) => true,
                     HirOp::LoadStr(_) => allow_deopt_hoist,
-                    HirOp::GuardProtoEpoch { .. } => {
+                    HirOp::GuardProtoEpoch { .. } | HirOp::LoadProtoMethodUpval { .. } => {
                         allow_deopt_hoist && !loop_writes.has(Effect::WRITE_GLOBAL)
                     }
                     HirOp::GuardInlineAsciiStr { .. }
@@ -874,8 +928,10 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     HirOp::GuardObjShape { .. } => {
                         allow_deopt_hoist && !loop_changes_shape
                     }
-                    HirOp::LoadObjOverflowSlot { .. } => {
-                        allow_deopt_hoist && !loop_arbitrary_obj_write
+                    HirOp::LoadObjOverflowSlot { ov_slot, .. } => {
+                        allow_deopt_hoist
+                            && !loop_arbitrary_obj_write
+                            && !loop_mutated_ov_slots.contains(&ov_slot)
                     }
                     HirOp::LoadObjSlot { slot, .. } => {
                         !loop_arbitrary_obj_write && !loop_mutated_slots.contains(&slot)
@@ -935,6 +991,7 @@ fn rewrite_op_deopt(op: &mut HirOp, new_deopt: u32) {
         | HirOp::GuardNativeFn { deopt, .. }
         | HirOp::GuardObjShape { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
+        | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }
         | HirOp::GuardTypedArray { deopt, .. }

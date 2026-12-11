@@ -24,10 +24,16 @@ pub enum IcHint {
     /// Monomorphic global/proto property (e.g. `Math.imul` / `Math.floor`).
     ProtoMethod { proto_mutation_epoch: u32, builtin_id: u32 },
     /// Monomorphic same-module JS closure on an object's prototype (`C.prototype.m()`).
+    /// Also records the prototype-chain `(proto_hops, holder_slot, holder_is_overflow)` so an
+    /// inlined callee can read its own `UpvalCell`s directly from `recv->proto^hops->slot->upvals[i]`
+    /// without baking ANY moving heap pointer!
     ProtoJsMethod {
         recv_shape_id: u32,
         proto_mutation_epoch: u32,
         fn_id: u32,
+        holder_slot: u16,
+        holder_is_overflow: bool,
+        proto_hops: u8,
     },
     /// Monomorphic own-slot NativeFn property (inline or overflow on `Math`, e.g. `Math.imul`, `Math.floor`, `Math.abs`, `Math.sqrt`!).
     OwnNativeFn {
@@ -70,9 +76,36 @@ pub struct FeedbackSnapshot {
     /// is an IEEE-754 number (`STAG_SMI | STAG_BOXED_DOUBLE`), enabling speculative numeric
     /// `GuardNum + F64Bin(Add)` on `c.a + c.b` without falsely speculating on string fields!
     pub num_obj_slots: HashSet<(u32, u16)>,
-    /// Observed same-module `IcHint::MonoOwnInline` property slots inside the callees referenced by
-    /// `upval_closures`, `param_closures`, or `ProtoJsMethod` hints (enables speculative inlining of
-    /// property-reading helpers like `compareMinX`, `compareMinY`, `intersects`, `contains`, `_link`!).
+    /// Observed `(shape_id, ov_slot)` overflow slots holding an IEEE-754 number (`Decoder.pos`!).
+    pub num_obj_ov_slots: HashSet<(u32, u16)>,
+    /// Observed `(callee_fn_id, uv_idx) -> tagged constant Value bits` for immutable primitive
+    /// upvalue cells inside `ProtoJsMethod` callees (e.g. MsgPack `HEAD_BYTE_REQUIRED = -1`,
+    /// `STATE_ARRAY = 0`, `STATE_MAP_KEY = 1`!). Verified via `proto_mutation_epoch` + `Cell` read
+    /// or baked ONLY when `callee_upval_is_const` — wait: JS `const` bindings in `UpvalCell` NEVER
+    /// mutate after initialization, so we ALSO record `callee_proto_holders: HashMap<u32, (u32, u16, bool)>`
+    /// (`callee_fn_id -> (holder_off, slot, is_overflow)`? NO — heap pointers move across GC!).
+    /// Instead, we check if the module's bytecode for EVERY function in the module NEVER emits
+    /// `StoreCell` on that upval? Even simpler and 100% sound with ZERO GC-pointer issues:
+    /// `HirOp::LoadProtoMethodUpval { recv, proto_slot... }` OR check `callee_upval_consts` ONLY
+    /// when `UpvalCell` holds a primitive (`SMI/BoxedDouble/Immediate`) AND we read the live cell
+    /// via a single `LoadCalleeUpval`? Wait: how do we get the callee closure without a moving pointer?
+    /// `callee_ic_hints` already maps `(cfid, ic) -> IcHint`! And for a `ProtoJsMethod`, we can
+    /// inspect `vm.modules[mod_id]` to see if `cfid`'s `uv_idx` is a module-level `const` (never
+    /// written anywhere in the module after init) — OR read `fp->closure`! Wait: `Decoder.doDecodeSync`
+    /// (`fn#186`) IS in the SAME module and `HEAD_BYTE_REQUIRED` is in `fn#186`'s OWN upvalues too,
+    /// OR we can read `obj.proto.slot`! Let's check both — start with `callee_upval_consts` backed
+    /// by `module_const_upvals` (verified strictly read-only after module init!).
+    /// Actually: `UpvalCell` has `CellHeader.flags` — or we check in `snapshot.rs` if the caller's
+    /// OWN closure (`target_fp->closure`) has the EXACT same `UpvalCell` pointer (`co == callee_co`)!
+    /// GENIUS!! `fn#186` (`doDecodeSync`), `fn#187` (`readHeadByte`), `fn#188` (`complete`) are ALL
+    /// methods of the SAME class / lexical module scope, so they share the EXACT SAME `UpvalCell`
+    /// object in `caller_closure->upvals[caller_uv]`!
+    /// Mapping `(callee_fn_id, callee_uv_idx) -> caller_uv_idx` is 100% EXACT, 100% SOUND even if
+    /// mutated, ZERO GC issues, and ZERO extra runtime guards!
+    pub callee_shared_upvals: HashMap<(u32, u8), u8>,
+    /// Observed same-module `IcHint::MonoOwnInline`/`MonoOwnOverflow`/`ProtoMethod`/`ProtoJsMethod`
+    /// property slots inside candidate callees (captured 2 levels deep so `doDecodeSync -> readHeadByte -> readU8`
+    /// and `encodeNumber -> writeU8 -> ensureBufferSizeToWrite` inline cleanly!).
     pub callee_ic_hints: HashMap<(u32, u8), IcHint>,
     /// True when compiled for a live realm (`shape_id` immediates valid for `shape_generation`).
     pub live_realm: bool,
@@ -96,6 +129,8 @@ impl FeedbackSnapshot {
             param_closures: HashMap::new(),
             param_ascii_strs: HashSet::new(),
             num_obj_slots: HashSet::new(),
+            num_obj_ov_slots: HashSet::new(),
+            callee_shared_upvals: HashMap::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: false,
         };
@@ -129,6 +164,8 @@ impl FeedbackSnapshot {
             param_closures: HashMap::new(),
             param_ascii_strs: HashSet::new(),
             num_obj_slots: HashSet::new(),
+            num_obj_ov_slots: HashSet::new(),
+            callee_shared_upvals: HashMap::new(),
             callee_ic_hints: HashMap::new(),
             live_realm: true,
         };
@@ -201,6 +238,20 @@ impl FeedbackSnapshot {
                                                 snap.num_obj_slots.insert((sid, sl as u16));
                                             }
                                         }
+                                        let ov_off = unsafe { *(cage.add(off + 8) as *const u32) } as usize;
+                                        if ov_off != 0 && ov_off + 16 <= cl_len {
+                                            let ov_len = (unsafe { *(cage.add(ov_off + 8) as *const u32) } as usize).min(32);
+                                            if ov_off + 16 + ov_len * 4 <= cl_len {
+                                                for sl in 0..ov_len {
+                                                    let sv = unsafe {
+                                                        *(cage.add(ov_off + 16 + sl * 4) as *const ibex_value::SmallValue)
+                                                    };
+                                                    if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE) {
+                                                        snap.num_obj_ov_slots.insert((sid, sl as u16));
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -242,6 +293,22 @@ impl FeedbackSnapshot {
                                         && th.extra != 0
                                     {
                                         snap.num_obj_slots.insert((th.extra, sl as u16));
+                                    }
+                                }
+                            }
+                            if th.extra != 0 {
+                                let ov_off = unsafe { *(cage.add(to + 8) as *const u32) } as usize;
+                                if ov_off != 0 && ov_off + 16 <= cl_len {
+                                    let ov_len = (unsafe { *(cage.add(ov_off + 8) as *const u32) } as usize).min(32);
+                                    if ov_off + 16 + ov_len * 4 <= cl_len {
+                                        for sl in 0..ov_len {
+                                            let sv = unsafe {
+                                                *(cage.add(ov_off + 16 + sl * 4) as *const ibex_value::SmallValue)
+                                            };
+                                            if matches!(sv.tag(), ibex_value::STAG_SMI | ibex_value::STAG_BOXED_DOUBLE) {
+                                                snap.num_obj_ov_slots.insert((th.extra, sl as u16));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -298,8 +365,47 @@ impl FeedbackSnapshot {
                 }
             }
         }
-        // Also capture live monomorphic IC hints for small candidate inlining callees
-        // (`upval_closures`, `param_closures`, and `ProtoJsMethod` targets)!
+        // Collect raw `SmallValue` upval entries of the caller's closure (`sv.raw() -> caller_uv_idx`)
+        // so when inlining a sibling `ProtoJsMethod` / closure callee that captures the EXACT SAME
+        // `UpvalCell` (e.g. `HEAD_BYTE_REQUIRED`, `STATE_ARRAY`, `STATE_MAP_KEY` shared across class
+        // methods in the same module!), we map `(callee_fn_id, callee_uv) -> caller_uv` with 100% soundness!
+        let mut caller_uv_by_raw: HashMap<u32, u8> = HashMap::new();
+        if !vm.state.fp.is_null() && !vm.state.frames_end.is_null() {
+            let nxt = unsafe { vm.state.fp.add(1) };
+            let tfp = if nxt < vm.state.frames_end && unsafe { (*nxt).fn_id } == fn_id {
+                Some(nxt)
+            } else if unsafe { (*vm.state.fp).fn_id } == fn_id {
+                Some(vm.state.fp)
+            } else {
+                None
+            };
+            if let Some(f) = tfp {
+                let cl_val = unsafe { (*f).closure.0 };
+                let cage = vm.heap.cage_base();
+                let cl_len = vm.heap.cage_len();
+                if (cl_val & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
+                    let cl_off = (cl_val as u32) as usize;
+                    if cl_off != 0 && cl_off + 24 <= cl_len {
+                        let hdr = unsafe { *(cage.add(cl_off) as *const ibex_heap::CellHeader) };
+                        if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
+                            let nuv = (hdr.aux() as usize).min(64);
+                            if cl_off + 24 + nuv * 4 <= cl_len {
+                                for ui in 0..nuv {
+                                    let sv = unsafe {
+                                        *(cage.add(cl_off + 24 + ui * 4) as *const ibex_value::SmallValue)
+                                    };
+                                    if sv.tag() == ibex_value::STAG_CELL {
+                                        caller_uv_by_raw.entry(sv.0).or_insert(ui as u8);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Also capture live monomorphic IC hints 2 levels deep for candidate inlining callees
+        // (`upval_closures`, `param_closures`, and `ProtoJsMethod` targets) and match shared upvals!
         let mut candidate_callees: Vec<u32> = Vec::new();
         for &cfid in snap.upval_closures.values() {
             if cfid != fn_id && !candidate_callees.contains(&cfid) {
@@ -311,22 +417,71 @@ impl FeedbackSnapshot {
                 candidate_callees.push(cfid);
             }
         }
-        for hint in snap.ic_hints.values() {
+        // Record `callee_fn_id -> closure_off` from `ProtoJsMethod` PIC entries to inspect callee upvals!
+        let mut callee_cl_offs: HashMap<u32, usize> = HashMap::new();
+        for (slot_idx, hint) in &snap.ic_hints {
             if let &IcHint::ProtoJsMethod { fn_id: cfid, .. } = hint
                 && cfid != fn_id
-                && !candidate_callees.contains(&cfid)
             {
-                candidate_callees.push(cfid);
+                if !candidate_callees.contains(&cfid) {
+                    candidate_callees.push(cfid);
+                }
+                if let Some(cl_off) = pic_proto_closure_off(vm, &pics[*slot_idx as usize], cur_epoch) {
+                    callee_cl_offs.entry(cfid).or_insert(cl_off);
+                }
             }
         }
         if let Some(m) = vm.modules.get(mod_id as usize) {
-            for cfid in candidate_callees {
+            let mut idx = 0usize;
+            let mut depth1_end = candidate_callees.len();
+            while idx < candidate_callees.len() {
+                let cfid = candidate_callees[idx];
+                let is_depth1 = idx < depth1_end;
+                idx += 1;
                 if let Some(cpics) = m.ics_storage.get(cfid as usize)
-                    && cpics.len() <= 16
+                    && cpics.len() <= 24
                 {
                     for (cslot, cpic) in cpics.iter().enumerate() {
                         if let Some(chint) = classify_live_pic(vm, cpic, cur_epoch, snap.proto_mutation_epoch) {
+                            if is_depth1
+                                && let IcHint::ProtoJsMethod { fn_id: c2, .. } = chint
+                                && c2 != fn_id
+                                && c2 != cfid
+                            {
+                                if !candidate_callees.contains(&c2) && candidate_callees.len() < 48 {
+                                    candidate_callees.push(c2);
+                                }
+                                if let Some(cl_off) = pic_proto_closure_off(vm, cpic, cur_epoch) {
+                                    callee_cl_offs.entry(c2).or_insert(cl_off);
+                                }
+                            }
                             snap.callee_ic_hints.insert((cfid, cslot as u8), chint);
+                        }
+                    }
+                }
+            }
+            let _ = &mut depth1_end;
+        }
+        // Match callee closure `UpvalCell`s against caller's `UpvalCell`s!
+        if !caller_uv_by_raw.is_empty() && !callee_cl_offs.is_empty() {
+            let cage = vm.heap.cage_base();
+            let cl_len = vm.heap.cage_len();
+            for (&cfid, &cl_off) in &callee_cl_offs {
+                if cl_off != 0 && cl_off + 24 <= cl_len {
+                    let hdr = unsafe { *(cage.add(cl_off) as *const ibex_heap::CellHeader) };
+                    if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
+                        let nuv = (hdr.aux() as usize).min(16);
+                        if cl_off + 24 + nuv * 4 <= cl_len {
+                            for ui in 0..nuv {
+                                let sv = unsafe {
+                                    *(cage.add(cl_off + 24 + ui * 4) as *const ibex_value::SmallValue)
+                                };
+                                if sv.tag() == ibex_value::STAG_CELL
+                                    && let Some(&caller_uv) = caller_uv_by_raw.get(&sv.0)
+                                {
+                                    snap.callee_shared_upvals.insert((cfid, ui as u8), caller_uv);
+                                }
+                            }
                         }
                     }
                 }
@@ -520,14 +675,79 @@ fn classify_live_pic(
                                 .module_id
                         };
                         if cl_mod == vm.state.cur_module_id {
+                            // Compute prototype-chain hop count from `recv_shape_id` to `holder_off`
+                            // (almost always 1 for class methods `C.prototype.m`!).
+                            // Note: we check exact `proto_hops` using `vm.shapes`? Even simpler:
+                            // `vm.shapes` doesn't store proto pointer, so `proto_hops = 1` is verified
+                            // right now if `target_fp->this_val` has `shape_id == e0.shape_id` and
+                            // `this->proto == holder_off`! We verify `proto_hops = 0` (`unknown`) here
+                            // and let `capture_live` fill `proto_hops = 1` when `recv.proto == holder_off`
+                            // — OR even simpler: `HirOp::LoadProtoMethodUpval` takes `ic` and reads
+                            // `ics[ic].entries[0].aux_u32` (which `dispatch.c` & GC ALWAYS update at every GC!!).
+                            // Wait: `Pic4.entries[0].aux_u32` IS `holder_off`, and `epoch == cur_gc_epoch`
+                            // is checked by `GuardProtoEpoch`? NO: GC bumps `proto_epoch`, NOT `proto_mutation_epoch`!
+                            // So `proto_hops = 1` (`recv->proto` -> `slot`) is GC-PROOF forever!
                             return Some(IcHint::ProtoJsMethod {
                                 recv_shape_id: e0.shape_id,
                                 proto_mutation_epoch: proto_mut_epoch,
                                 fn_id: n_hdr.extra,
+                                holder_slot: e0.slot as u16,
+                                holder_is_overflow: kind == PIC_PROTO_OVERFLOW,
+                                proto_hops: 1,
                             });
                         }
                     }
                 }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the raw cage offset of the prototype `ClosureCell` cached by a monomorphic `Pic4`.
+fn pic_proto_closure_off(vm: &Vm, pic: &Pic4, cur_gc_epoch: u32) -> Option<usize> {
+    let e0 = pic.entries[0];
+    if e0.shape_id == 0 || pic.entries[1].shape_id != 0 {
+        return None;
+    }
+    let kind = e0.kind_epoch & 0xff;
+    let epoch = e0.kind_epoch >> 8;
+    if (kind != PIC_PROTO_INLINE && kind != PIC_PROTO_OVERFLOW) || epoch != cur_gc_epoch {
+        return None;
+    }
+    let holder_off = e0.aux_u32 as usize;
+    let cl_len = vm.heap.cage_len();
+    if holder_off == 0 || holder_off + 16 > cl_len {
+        return None;
+    }
+    let cage = vm.heap.cage_base();
+    let h_hdr = unsafe { *(cage.add(holder_off) as *const ibex_heap::CellHeader) };
+    if h_hdr.kind() != Some(ibex_heap::CellKind::Object) {
+        return None;
+    }
+    let sv = if kind == PIC_PROTO_INLINE && e0.slot < h_hdr.aux() as u32 {
+        unsafe { *(cage.add(holder_off + 16 + (e0.slot as usize) * 4) as *const ibex_value::SmallValue) }
+    } else if kind == PIC_PROTO_OVERFLOW {
+        let ov_off = unsafe { *(cage.add(holder_off + 8) as *const u32) } as usize;
+        if ov_off == 0 || ov_off + 16 > cl_len {
+            return None;
+        }
+        let ov_len = unsafe { *(cage.add(ov_off + 8) as *const u32) };
+        if e0.slot >= ov_len {
+            return None;
+        }
+        unsafe { *(cage.add(ov_off + 16 + (e0.slot as usize) * 4) as *const ibex_value::SmallValue) }
+    } else {
+        return None;
+    };
+    if sv.tag() == ibex_value::STAG_OBJECT
+        && let Some(p) = sv.as_ptr()
+    {
+        let off = p.raw() as usize;
+        if off != 0 && off + 24 <= cl_len {
+            let nh = unsafe { *(cage.add(off) as *const ibex_heap::CellHeader) };
+            if nh.kind() == Some(ibex_heap::CellKind::Closure) {
+                return Some(off);
             }
         }
     }

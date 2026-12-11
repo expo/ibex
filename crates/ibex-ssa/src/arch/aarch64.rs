@@ -164,7 +164,7 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.ldr_x(dst, X_SP, 16 + (s as u32) * 8),
             Loc::FpReg(r) => a.fmov_x_d(dst, ALLOC_FP[r as usize]),
             Loc::FpStack(s) => a.ldr_x(dst, X_SP, 16 + (nis + s as u32) * 8),
-            Loc::None => a.mov_imm64(dst, VAL_ETAG_UNDEFINED),
+            Loc::RematUpval(_) | Loc::None => a.mov_imm64(dst, VAL_ETAG_UNDEFINED),
         }
     }
 
@@ -178,7 +178,7 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_x(src, X_SP, 16 + (s as u32) * 8),
             Loc::FpReg(r) => a.fmov_d_x(ALLOC_FP[r as usize], src),
             Loc::FpStack(s) => a.str_x(src, X_SP, 16 + (nis + s as u32) * 8),
-            Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => {}
         }
     }
 
@@ -192,7 +192,7 @@ impl<'a> Arm64Emitter<'a> {
             Loc::GpReg(r) => a.fmov_d_x(dst, ALLOC_GP[r as usize]),
             Loc::RootSlot(s) => a.ldr_d(dst, X_ROOTS, (s as u32) * 8),
             Loc::IntStack(s) => a.ldr_d(dst, X_SP, 16 + (s as u32) * 8),
-            Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => {}
         }
     }
 
@@ -206,7 +206,7 @@ impl<'a> Arm64Emitter<'a> {
             Loc::GpReg(r) => a.fmov_x_d(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.str_d(src, X_ROOTS, (s as u32) * 8),
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
-            Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => {}
         }
     }
 
@@ -1347,8 +1347,13 @@ impl<'a> Arm64Emitter<'a> {
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }
+            | HirOp::StoreObjOverflowSlot { deopt, .. }
+            | HirOp::LoadProtoMethodUpval { deopt, .. }
             | HirOp::DataViewGetU8 { deopt, .. }
-            | HirOp::DataViewSetU8 { deopt, .. } => {
+            | HirOp::DataViewGetU16Be { deopt, .. }
+            | HirOp::DataViewGetF64Be { deopt, .. }
+            | HirOp::DataViewSetU8 { deopt, .. }
+            | HirOp::DataViewSetU16Be { deopt, .. } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 Arm64Asm::new(&mut self.buf).b(dlbl);
             }

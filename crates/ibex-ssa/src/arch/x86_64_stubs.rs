@@ -53,7 +53,9 @@ impl<'a> X64Emitter<'a> {
             let l = self.buf.new_label();
             self.unpack_sv_stub = Some(l);
         }
-        if (self.put_by_val_stub.is_some() || self.put_by_id_stub.is_some())
+        if (self.put_by_val_stub.is_some()
+            || self.put_by_id_stub.is_some()
+            || self.store_cell_stub.is_some())
             && self.pack_sv_stub.is_none()
         {
             let l = self.buf.new_label();
@@ -182,6 +184,12 @@ impl<'a> X64Emitter<'a> {
         #[cfg(feature = "jit")]
         if let Some(lbl_dc) = self.direct_call_stub {
             self.emit_direct_call_shared_stub(lbl_dc);
+        }
+        if let Some(lbl_eq) = self.strict_eq_stub {
+            self.emit_strict_eq_shared_stub(lbl_eq);
+        }
+        if let Some(lbl_sc) = self.store_cell_stub {
+            self.emit_store_cell_shared_stub(lbl_sc);
         }
     }
 
@@ -884,6 +892,14 @@ impl<'a> X64Emitter<'a> {
         for (lbl, deopt_id) in stubs {
             self.buf.bind(lbl);
             let d = self.hir.deopts[deopt_id as usize].clone();
+            // Load `SCR2 = fp->regs` ONCE if no `VirtualObj` helper clobbers it, saving 7 B per reg!
+            let has_vobj = d
+                .reg_map
+                .iter()
+                .any(|&(_, v)| matches!(self.hir.inst(v).op, HirOp::VirtualObj { .. }));
+            if !has_vobj {
+                X64Asm::new(&mut self.buf).mov_rm64(SCR2, R_FP, FP_OFF_REGS as i32);
+            }
             for &(bc_reg, val_id) in &d.reg_map {
                 let op = self.hir.inst(val_id).op.clone();
                 if let HirOp::VirtualObj { tid, slot_vals } = op {
@@ -923,8 +939,12 @@ impl<'a> X64Emitter<'a> {
                 } else {
                     self.materialize_val_to_scr0(val_id);
                     let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
-                    a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
+                    if !has_vobj {
+                        a.mov_mr64(SCR2, (bc_reg as i32) * 8, SCR0);
+                    } else {
+                        a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
+                        a.mov_mr64(SCR1, (bc_reg as i32) * 8, SCR0);
+                    }
                 }
             }
             let nroots = self.lir.num_root_slots as i32;
@@ -1253,8 +1273,9 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
             a.mov32_rr(SCR3, SCR1);
             a.and32_ri(SCR3, 0xFF | C_FLAG_FROZEN);
+            let lbl_check_regexp = a.buf.new_label();
             a.cmp32_ri(SCR3, CELL_OBJECT as i32);
-            a.jcc(Cc::Ne, lbl_miss);
+            a.jcc(Cc::Ne, lbl_check_regexp);
             a.shr32_imm(SCR1, 16);
             a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4);
             a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
@@ -1272,11 +1293,37 @@ impl<'a> X64Emitter<'a> {
             }
             a.jmp(lbl_miss);
 
+            // Fast `CELL_REGEXP` `.lastIndex = v` write (PostCSS `nextToken` `re.lastIndex = pos + 1` ->
+            // eliminates 54,000 `SlowPutById` FFI calls per run!!):
+            a.buf.bind(lbl_check_regexp);
+            a.cmp32_ri(SCR3, CELL_REGEXP as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, REGEXP_OFF_PROPS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
+            a.cmp32_ri(SCR0, C_SYNTH_SHAPE_REGEXP as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
+            a.and32_ri(SCR0, 0xFF);
+            a.cmp32_ri(SCR0, C_PIC_REGEXP_LAST_INDEX as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2); // container_off = re_off
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.call_rel(pack_lbl);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, REGEXP_OFF_LAST_INDEX as i32, SCR0);
+            let lbl_check_wb = a.buf.new_label();
+            a.jmp(lbl_check_wb);
+
             a.buf.bind(lbl_hit);
             a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
             a.and32_ri(SCR0, 0xFF);
+            let lbl_try_ov = a.buf.new_label();
             a.cmp32_ri(SCR0, C_PIC_OWN_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_miss);
+            a.jcc(Cc::Ne, lbl_try_ov);
             a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
             a.cmp32_rr(SCR3, SCR1);
             a.jcc(Cc::Ae, lbl_miss);
@@ -1290,6 +1337,32 @@ impl<'a> X64Emitter<'a> {
             a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16);
             a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
             a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);
+            a.jmp(lbl_check_wb);
+
+            // Fast `PIC_OWN_OVERFLOW` write (e.g. MsgPack `Decoder.pos` / `headByte` / `Encoder.pos`!):
+            // writes `ov->data[slot] = sv` directly and runs WB on `ov_off` (`SCR2`)!
+            a.buf.bind(lbl_try_ov);
+            a.cmp32_ri(SCR0, C_PIC_OWN_OVERFLOW as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_OVERFLOW as i32); // ov_off
+            a.test32_rr(SCR2, SCR2);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, SVA_OFF_LEN as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_miss);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2); // container_off = ov_off
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.call_rel(pack_lbl);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, SVA_OFF_DATA as i32);
+            a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);
+
+            a.buf.bind(lbl_check_wb);
             // Skip write barrier completely for non-pointer SmallValues (SMI / immediate / symbol)!
             a.mov32_rr(SCR1, SCR0);
             a.and32_ri(SCR1, SV_TAG_MASK);

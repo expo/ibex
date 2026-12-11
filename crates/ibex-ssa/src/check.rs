@@ -250,6 +250,13 @@ pub fn check_lir(hir: &HirFunction, lir: &LirFunction) -> Result<(), VerifyError
                     });
                 }
             }
+            Loc::RematUpval(u) => {
+                if !matches!(inst.op, HirOp::GetUpval(idx) if idx == u) {
+                    return Err(VerifyError {
+                        msg: format!("ValId({vi}) RematUpval({u}) assigned to non-GetUpval {:?}", inst.op),
+                    });
+                }
+            }
         }
     }
 
@@ -304,7 +311,7 @@ pub fn check_lir(hir: &HirFunction, lir: &LirFunction) -> Result<(), VerifyError
                     }
                     if lty.may_be_gc_ptr() {
                         match lir.val_loc[lv.0 as usize] {
-                            Loc::RootSlot(_) => {}
+                            Loc::RootSlot(_) | Loc::RematUpval(_) => {}
                             other => {
                                 return Err(VerifyError {
                                     msg: format!(

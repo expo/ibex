@@ -877,13 +877,90 @@ impl<'a> X64Emitter<'a> {
             self.store_gp(dst, SCR0);
             return;
         }
+        // Fast specialization when either operand is a KNOWN non-negative `i32` boxed to `f64`
+        // (`BoxF64(I32ToF64(iv))` with `i32_min >= 0`, e.g. `InlineStrCharCode` in PostCSS `nextToken`
+        // or `DataViewGetU8` in MsgPack!):
+        // Wait: if `iv` can be `0`, `-0.0 === +0.0`! For `b = +0.0` or `-0.0`, `ucomisd` handles both
+        // in 4 instructions (18 bytes vs 260 bytes!), and for non-number `other`, `other >= FIRST_TAG_BITS`
+        // immediately returns `false`!
+        let known_num_pair = if self.hir.val_ty(va).is_known_number() {
+            Some((va, vb))
+        } else if self.hir.val_ty(vb).is_known_number() {
+            Some((vb, va))
+        } else {
+            None
+        };
+        if let Some((num_v, other_v)) = known_num_pair {
+            self.load_gp(SCR0, num_v);
+            self.load_gp(SCR1, other_v);
+            let lbl_false = self.buf.new_label();
+            let lbl_done = self.buf.new_label();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                // If `other_v >= VAL_FIRST_TAG_BITS` (not a number), strictly unequal!
+                a.mov_ri64(SCR2, VAL_FIRST_TAG_BITS);
+                a.cmp_rr(SCR1, SCR2);
+                a.jcc(Cc::Ae, lbl_false);
+                // Both are IEEE-754 doubles: `ucomisd` handles `+0.0 === -0.0` and `NaN !== NaN`!
+                // CRITICAL: `setcc` emits `and32_ri(dst, 1)` which CLOBBERS EFLAGS (`ZF`/`PF`), so
+                // emit BOTH `setcc_raw` BEFORE masking!
+                a.movq_xmm_gpr(F_SCR0, SCR0);
+                a.movq_xmm_gpr(F_SCR1, SCR1);
+                a.ucomisd(F_SCR0, F_SCR1);
+                if is_neq {
+                    // `!=` is true if `PF=1` (NaN) OR `ZF=0`!
+                    a.setcc_raw(Cc::Ne, SCR0);
+                    a.setcc_raw(Cc::P, SCR1);
+                    a.or32_rr(SCR0, SCR1);
+                    a.and32_ri(SCR0, 1);
+                } else {
+                    // `==` is true iff `PF=0` AND `ZF=1`!
+                    a.setcc_raw(Cc::E, SCR0);
+                    a.setcc_raw(Cc::Np, SCR1);
+                    a.and32_rr(SCR0, SCR1);
+                    a.and32_ri(SCR0, 1);
+                }
+                a.jmp(lbl_done);
+                a.buf.bind(lbl_false);
+                a.mov_ri32(SCR0, i32::from(is_neq));
+                a.buf.bind(lbl_done);
+            }
+            self.store_gp(dst, SCR0);
+            return;
+        }
+        // General polymorphic `TaggedStrictEq` / `TaggedStrictNeq`: call shared per-function
+        // `strict_eq_stub` (`5`-byte `call_rel`, shrinking every site from ~260 B to ~18 B!).
+        let stub = match self.strict_eq_stub {
+            Some(l) => l,
+            None => {
+                let l = self.buf.new_label();
+                self.strict_eq_stub = Some(l);
+                l
+            }
+        };
         self.load_gp(SCR0, va);
         self.load_gp(SCR1, vb);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.call_rel(stub);
+            if is_neq {
+                a.mov_ri32(SCR1, 1);
+                a.xor32_rr(SCR0, SCR1);
+            }
+        }
+        self.store_gp(dst, SCR0);
+    }
+
+    /// Shared per-function `TaggedStrictEq` subroutine (`Section::Hot`).
+    /// Inputs: `SCR0 = va`, `SCR1 = vb`. Output: `SCR0 = 0` or `1` (exact JS `===`).
+    pub(super) fn emit_strict_eq_shared_stub(&mut self, lbl_stub: super::Label) {
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_stub);
         let lbl_num = self.buf.new_label();
+        let lbl_slow_str = self.buf.new_label();
         let lbl_slow = self.buf.new_label();
         let lbl_true = self.buf.new_label();
         let lbl_false = self.buf.new_label();
-        let lbl_done = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
             a.mov_ri64(SCR2, VAL_FIRST_TAG_BITS);
@@ -906,38 +983,29 @@ impl<'a> X64Emitter<'a> {
             a.cmp_rr(SCR2, SCR3);
             let lbl_check_bigint = a.buf.new_label();
             a.jcc(Cc::Ne, lbl_check_bigint);
-            // Fast inline 1-byte `CELL_STRING_INLINE` equality (`len` mismatch OR `<= 8`-byte payload compare -> ZERO C FFI!!):
-            // Handles 99% of AST node-type/token/tag string switches (`cur.type === "num"`, `p.type === "text_delta"`, etc.)!
+            // Fast inline 1-byte `CELL_STRING_INLINE` equality:
             a.mov32_rr(SCR2, SCR0); // off_a
             a.mov32_rr(SCR3, SCR1); // off_b
             a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 4); // len_a
-            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 4);     // len_b
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 4); // len_b
             a.cmp32_rr(Gpr::Rdi, SCR0);
-            a.jcc(Cc::Ne, lbl_false); // different lengths -> strictly NOT equal (even across inline/slice/ext/2-byte!)
+            a.jcc(Cc::Ne, lbl_false);
             a.test32_rr(Gpr::Rdi, Gpr::Rdi);
-            a.jcc(Cc::E, lbl_true);   // both length 0 -> strictly equal!
-            // Both same non-zero length: check both are 1-byte `CELL_STRING_INLINE` (`(meta & 0x20FF) == CELL_STRING_INLINE`)!
+            a.jcc(Cc::E, lbl_true);
             a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 0);
             a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
             a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_slow);
+            a.jcc(Cc::Ne, lbl_slow_str);
             a.mov_rm32_sib(SCR0, R_CAGE, SCR3, 1, 0);
             a.and32_ri(SCR0, 0x00FF | C_FLAG_TWO_BYTE);
             a.cmp32_ri(SCR0, CELL_STRING_INLINE as i32);
-            a.jcc(Cc::Ne, lbl_slow);
-            // Both 1-byte `CELL_STRING_INLINE` of equal length `Gpr::Rdi`! Compare inline bytes (`SCR0 = 0..len`)!
+            a.jcc(Cc::Ne, lbl_slow_str);
             a.lea_sib(SCR2, R_CAGE, SCR2, 1, STR_INLINE_OFF_DATA as i32);
             a.lea_sib(SCR3, R_CAGE, SCR3, 1, STR_INLINE_OFF_DATA as i32);
             let lbl_str_byte_loop = a.buf.new_label();
             a.xor32_rr(SCR0, SCR0);
             a.buf.bind(lbl_str_byte_loop);
             a.movzx_rm8_sib(SCR1, SCR2, SCR0, 1, 0);
-            // `cmp r11b, [rsi + rax]`? Use `movzx` into temp? Wait: we only have `SCR0, SCR1, SCR2, SCR3, Rdi`!
-            // Better: `cmp` first 4/8 bytes or load `b` byte into `SCR1` via shift/xor? Wait: compare 4 bytes if len >= 4, or
-            // even cleaner: load `b` byte into `Rbp` scratch? NO — use `cmp` directly against memory: `3A /r` or save `len` on stack?
-            // Wait: `cmp [rsi + rax], r11b` is 4 bytes: `44 38 1C 06` (`REX.R=1, 0x38, ModRM=00 011 100 (0x1C), SIB=00 000 110 (0x06)`)!!
-            // Let's verify: `0x38 /r` is `CMP r/m8, r8`. With `REX = 0x44` (`R=1`), `reg = 8 + 3 = 11` (`r11b`), `r/m = SIB([rsi + rax*1])`!
-            // ZERO extra registers needed!
             a.buf.emit_bytes(&[0x44, 0x38, 0x1C, 0x06]); // cmp [rsi + rax], r11b
             a.jcc(Cc::Ne, lbl_false);
             a.add_ri32(SCR0, 1);
@@ -958,9 +1026,28 @@ impl<'a> X64Emitter<'a> {
             a.jcc(Cc::P, lbl_false);
             a.jcc(Cc::E, lbl_true);
             a.jmp(lbl_false);
+
+            a.buf.bind(lbl_true);
+            a.mov_ri32(SCR0, 1);
+            a.ret();
+            a.buf.bind(lbl_false);
+            a.xor32_rr(SCR0, SCR0);
+            a.ret();
         }
         self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_slow_str);
+        {
+            // Restore tagged `va` (`SCR0 = VAL_PTAG_STRING | SCR2`) before falling into `SlowStrictEq`!
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_ri64(SCR0, VAL_PTAG_STRING);
+            a.or_rr(SCR0, SCR2);
+        }
         self.buf.bind(lbl_slow);
+        {
+            // Inside `call_rel(stub)`, `rsp` is 8-byte shifted (`rsp % 16 == 8`) -> `sub rsp, 8` restores 16B alignment!
+            let mut a = X64Asm::new(&mut self.buf);
+            a.sub_ri32(Gpr::Rsp, 8);
+        }
         self.emit_save_alloc_caller_gprs();
         {
             let mut a = X64Asm::new(&mut self.buf);
@@ -972,18 +1059,11 @@ impl<'a> X64Emitter<'a> {
         self.emit_restore_alloc_caller_gprs();
         {
             let mut a = X64Asm::new(&mut self.buf);
+            a.add_ri32(Gpr::Rsp, 8);
             a.test32_rr(Gpr::Rax, Gpr::Rax);
-            a.jcc(Cc::Ne, lbl_true);
-            a.jmp(lbl_false);
+            a.setcc(Cc::Ne, SCR0);
+            a.ret();
         }
-        self.buf.set_section(Section::Hot);
-        self.buf.bind(lbl_true);
-        X64Asm::new(&mut self.buf).mov_ri32(SCR0, i32::from(!is_neq));
-        X64Asm::new(&mut self.buf).jmp(lbl_done);
-        self.buf.bind(lbl_false);
-        X64Asm::new(&mut self.buf).mov_ri32(SCR0, i32::from(is_neq));
-        self.buf.bind(lbl_done);
-        self.store_gp(dst, SCR0);
     }
 
     pub(super) fn emit_tagged_is_typeof(&mut self, dst: ValId, val: ValId, tag: u8) {

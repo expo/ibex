@@ -340,6 +340,9 @@ pub enum HirOp {
     LoadObjOverflowSlot { obj: ValId, ov_slot: u16, deopt: u32 },
     /// Write inline own property slot `slot` on a shape-guarded `ObjectCell` (packs `SmallValue` + write barrier, deopts if boxed double needed & nursery full).
     StoreObjSlot { obj: ValId, slot: u16, val: ValId, deopt: u32 },
+    /// Write overflow own property slot `ov_slot` on a shape-guarded `ObjectCell` (`obj->overflow[ov_slot] = val`).
+    /// Never transitions `obj->shape_id` or `inline_cap`; deopts if `obj->overflow` is missing/short or non-SMI double needs slow path.
+    StoreObjOverflowSlot { obj: ValId, ov_slot: u16, val: ValId, deopt: u32 },
     /// Read `length` of a guarded `CELL_ARRAY` or `CELL_TYPED_ARRAY` (unboxed `i32`).
     ArrOrTaLen(ValId),
     /// Read `arr[idx]` from a guarded `PackedDouble` `CELL_ARRAY` after `GuardBounds` (unboxed `f64`).
@@ -361,8 +364,14 @@ pub enum HirOp {
     /// Guards `dv.shape_id == vm->dataview_shape_id`, resolves `ab` EPT buffer & bounds, returns unboxed `i32` (`0..=255`).
     /// Zero GC, zero C FFI, zero boxing!
     DataViewGetU8 { dv: ValId, idx: ValId, deopt: u32 },
+    /// Direct unboxed `DataView.prototype.getUint16(idx)` (big-endian, 1-arg default `littleEndian=false`), returns unboxed `i32` (`0..=65535`).
+    DataViewGetU16Be { dv: ValId, idx: ValId, deopt: u32 },
+    /// Direct unboxed `DataView.prototype.getFloat64(idx)` (big-endian, 1-arg default `littleEndian=false`), returns unboxed `f64`.
+    DataViewGetF64Be { dv: ValId, idx: ValId, deopt: u32 },
     /// Direct unboxed `DataView.prototype.setUint8(idx, val)` (`dv` is `DataView`, `idx` is `i32`, `val` is `i32`).
     DataViewSetU8 { dv: ValId, idx: ValId, val: ValId, deopt: u32 },
+    /// Direct unboxed `DataView.prototype.setUint16(idx, val)` (big-endian, 2-arg default `littleEndian=false`).
+    DataViewSetU16Be { dv: ValId, idx: ValId, val: ValId, deopt: u32 },
     /// Non-deopting, GC-free TypedArray store (`ta` pre-guarded by `GuardTypedArray`, `idx` is
     /// unboxed `i32`, `val` is unboxed `f64`). If `idx` is out of bounds (`(idx as u32) >= len`),
     /// silently does nothing (exact ES TypedArray Put semantics) and NEVER deopts or triggers GC!
@@ -370,6 +379,20 @@ pub enum HirOp {
     StoreTaElemSilentOob { ta: ValId, idx: ValId, val: ValId, kind: u8 },
     /// Read closure upvalue `idx` from `fp->closure` (unpacks `SmallValue` -> tagged `Value`).
     GetUpval(u8),
+    /// Read closure upvalue `uv_idx` from a prototype-method closure reached via
+    /// `recv->proto->slot[holder_slot]` (for inlined `ProtoJsMethod` callees whose `UpvalCell`s
+    /// aren't in the caller's own closure, e.g. MsgPack `Decoder.readHeadByte` / `complete`!).
+    /// Verified at runtime: `recv->proto` is `CELL_OBJECT` with `holder_slot` holding a
+    /// `CELL_CLOSURE` with `fn_id == callee_fn_id` and `uv_idx < nuv` (else deopt cleanly).
+    /// Zero GC-moving pointers baked in!
+    LoadProtoMethodUpval {
+        recv: ValId,
+        callee_fn_id: u32,
+        holder_slot: u16,
+        holder_is_overflow: bool,
+        uv_idx: u8,
+        deopt: u32,
+    },
     /// Read `UpvalCell::value` from cell register `cell` (unpacks `SmallValue`).
     LoadCell(ValId),
     /// Store `val` into `UpvalCell` (packs + write barrier).
@@ -677,17 +700,24 @@ impl HirOp {
             | Self::LoadTaDataPtr { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
 
             Self::LoadObjSlot { .. } => Effect::READ_OBJ,
-            Self::LoadObjOverflowSlot { .. } => Effect::READ_OBJ.union(Effect::MAY_DEOPT),
-            Self::StoreObjSlot { .. } => Effect::WRITE_OBJ.union(Effect::MAY_GC).union(Effect::MAY_DEOPT),
+            Self::LoadObjOverflowSlot { .. } | Self::LoadProtoMethodUpval { .. } => {
+                Effect::READ_OBJ.union(Effect::MAY_DEOPT)
+            }
+            Self::StoreObjSlot { .. } | Self::StoreObjOverflowSlot { .. } => {
+                Effect::WRITE_OBJ.union(Effect::MAY_GC).union(Effect::MAY_DEOPT)
+            }
             Self::ArrOrTaLen(_) => Effect::READ_ARR,
             Self::LoadTaElemFast { .. } => Effect::READ_ARR,
             Self::LoadPackedDoubleElem { .. }
             | Self::LoadTypedArrayElem { .. }
             | Self::DataViewGetU8 { .. }
+            | Self::DataViewGetU16Be { .. }
+            | Self::DataViewGetF64Be { .. }
             | Self::SumU8RangeFast { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
             Self::StorePackedDoubleElem { .. }
             | Self::StoreTypedArrayElem { .. }
             | Self::DataViewSetU8 { .. }
+            | Self::DataViewSetU16Be { .. }
             | Self::StoreTaElemFast { .. } => Effect::WRITE_ARR.union(Effect::MAY_DEOPT),
             Self::StoreTaElemSilentOob { .. } => Effect::WRITE_ARR,
             Self::LoadCell(_) => Effect::READ_UPVAL,
@@ -781,6 +811,7 @@ impl HirOp {
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
+            | Self::LoadProtoMethodUpval { recv: val, .. }
             | Self::ArrOrTaLen(val)
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
@@ -802,9 +833,12 @@ impl HirOp {
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }
             | Self::StoreObjSlot { obj: a, val: b, .. }
+            | Self::StoreObjOverflowSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
+            | Self::DataViewGetU16Be { dv: a, idx: b, .. }
+            | Self::DataViewGetF64Be { dv: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -820,6 +854,7 @@ impl HirOp {
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
             | Self::DataViewSetU8 { dv: a, idx: b, val: c, .. }
+            | Self::DataViewSetU16Be { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {
@@ -912,6 +947,7 @@ impl HirOp {
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
+            | Self::LoadProtoMethodUpval { recv: val, .. }
             | Self::ArrOrTaLen(val)
             | Self::LoadCell(val)
             | Self::GetLength { obj: val, .. }
@@ -933,9 +969,12 @@ impl HirOp {
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }
             | Self::StoreObjSlot { obj: a, val: b, .. }
+            | Self::StoreObjOverflowSlot { obj: a, val: b, .. }
             | Self::LoadPackedDoubleElem { arr: a, idx: b, .. }
             | Self::LoadTypedArrayElem { ta: a, idx: b, .. }
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
+            | Self::DataViewGetU16Be { dv: a, idx: b, .. }
+            | Self::DataViewGetF64Be { dv: a, idx: b, .. }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -951,6 +990,7 @@ impl HirOp {
             Self::StorePackedDoubleElem { arr: a, idx: b, val: c, .. }
             | Self::StoreTypedArrayElem { ta: a, idx: b, val: c, .. }
             | Self::DataViewSetU8 { dv: a, idx: b, val: c, .. }
+            | Self::DataViewSetU16Be { dv: a, idx: b, val: c, .. }
             | Self::StoreTaElemFast { data_ptr: a, idx: b, val: c, .. }
             | Self::StoreTaElemSilentOob { ta: a, idx: b, val: c, .. }
             | Self::PutByVal { obj: a, key: b, val: c, .. } => {

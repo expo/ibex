@@ -239,6 +239,35 @@ impl<'a> X64Asm<'a> {
         self.emit_modrm_sib(dst as u8, base, idx, scale, disp);
     }
 
+    pub fn movzx_rm16_sib(&mut self, dst: Gpr, base: Gpr, idx: Gpr, scale: u8, disp: i32) {
+        self.rex(false, dst as u8, idx as u8, base as u8);
+        self.buf.emit_bytes(&[0x0F, 0xB7]);
+        self.emit_modrm_sib(dst as u8, base, idx, scale, disp);
+    }
+
+    pub fn mov_mr16_sib(&mut self, base: Gpr, idx: Gpr, scale: u8, disp: i32, src: Gpr) {
+        self.buf.emit_u8(0x66);
+        self.rex(false, src as u8, idx as u8, base as u8);
+        self.buf.emit_u8(0x89);
+        self.emit_modrm_sib(src as u8, base, idx, scale, disp);
+    }
+
+    /// `rol r16, 8` (16-bit byte swap for big-endian `DataView.getUint16` / `setUint16`!).
+    pub fn rol16_8(&mut self, dst: Gpr) {
+        self.buf.emit_u8(0x66);
+        self.rex(false, 0, 0, dst as u8);
+        self.buf.emit_u8(0xC1);
+        self.buf.emit_u8(0xC0 | ((dst as u8) & 7));
+        self.buf.emit_u8(8);
+    }
+
+    /// `bswap r64` (64-bit byte swap for big-endian `DataView.getFloat64` / `setFloat64`!).
+    pub fn bswap64(&mut self, dst: Gpr) {
+        self.rex(true, 0, 0, dst as u8);
+        self.buf.emit_u8(0x0F);
+        self.buf.emit_u8(0xC8 | ((dst as u8) & 7));
+    }
+
     pub fn mov_rm32_sib(&mut self, dst: Gpr, base: Gpr, idx: Gpr, scale: u8, disp: i32) {
         self.rex(false, dst as u8, idx as u8, base as u8);
         self.buf.emit_u8(0x8B);

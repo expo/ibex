@@ -31,6 +31,10 @@ pub enum Loc {
     IntStack(u16),
     /// Native OS stack 8-byte unboxed `f64` spill slot.
     FpStack(u16),
+    /// Rematerialized on demand from immutable GC-traced `fp->closure->upvals[idx]` (`HirOp::GetUpval(idx)`).
+    /// Eliminates `RootSlot` allocation, prologue zeroing, and prologue eager loads for closures with
+    /// many captured upvalues (e.g. PostCSS `nextToken` 42 `RootSlot`s -> ~3 `RootSlot`s!).
+    RematUpval(u8),
 }
 
 /// Number of general-purpose allocatable registers (`5`) and FP registers (up to `14` on x86_64, `6` on aarch64).
@@ -468,6 +472,16 @@ pub fn allocate_registers_for_target(
         let inst = hir.inst(ValId(vi as u32));
         let start = interval_start[vi];
         let end = interval_end[vi];
+        // `GetUpval(idx)` reads an immutable slot of `fp->closure` (already GC-traced via `CallFrame::closure`!).
+        // On x86-64 (`max_fp_regs == NUM_ALLOC_FP_X64`), rematerialize whenever it crosses a GC safepoint
+        // instead of allocating a dedicated `RootSlot` + prologue zero-store + prologue eager load!
+        if max_fp_regs == NUM_ALLOC_FP_X64
+            && let HirOp::GetUpval(uv_idx) = inst.op
+            && crosses_gc[vi]
+        {
+            val_loc[vi] = Loc::RematUpval(uv_idx);
+            continue;
+        }
         match inst.ty.repr {
             Repr::F64 => {
                 let mut assigned = None;

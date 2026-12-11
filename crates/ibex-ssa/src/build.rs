@@ -16,7 +16,8 @@ use crate::build_calls::{
     unbox_i32,
 };
 use crate::build_cfg::{
-    branch_target, compute_bc_block_live_in, decoded_dst_reg, quick_profitability_precheck,
+    branch_target, compute_bc_block_liveness, compute_block_inst_live_before, decoded_dst_reg,
+    quick_profitability_precheck,
 };
 use crate::hir::{
     BlockId, CmpOp, DeoptState, HirFunction, HirOp, IntBinOp, NumBinOp, Terminator, ValId,
@@ -139,7 +140,8 @@ pub fn build_hir(
     // 2b. Compute bytecode register liveness per basic block (via `ibex_bc::spec`) so non-entry
     //     blocks only get SSA block parameters for registers that are ACTUALLY live-in (and `DeoptState`
     //     only snapshots live bytecode registers!). Eliminates 60–80% of wasted phi moves & root spills.
-    let bc_live_in = compute_bc_block_live_in(&bb_insts, &pc_to_bb, nregs, &handlers);
+    let (bc_live_in, bc_live_out) =
+        compute_bc_block_liveness(&bb_insts, &pc_to_bb, nregs, &handlers);
     let mut bb_param_regs: Vec<Vec<u8>> = Vec::with_capacity(leader_vec.len());
     let mut bb_entry_regs: Vec<Vec<ValId>> = Vec::with_capacity(leader_vec.len());
 
@@ -202,6 +204,8 @@ pub fn build_hir(
                 known_ascii_str[r as usize] = true;
             }
         }
+        let inst_live_before =
+            compute_block_inst_live_before(&bb_insts[bi], &bc_live_out[bi], nregs);
         let mut terminated = false;
 
         for (di_idx, di) in bb_insts[bi].iter().enumerate() {
@@ -210,10 +214,14 @@ pub fn build_hir(
             }
             let pc = di.pc as u32;
             let post_pc = (di.pc + di.len) as u32;
+            let live_at_di = &inst_live_before[di_idx];
             let mk_deopt = |hir: &mut HirFunction, cur_regs: &[ValId], deopt_pc: u32| -> u32 {
+                // Only snapshot bytecode registers ACTUALLY live at or after `di_idx`!
+                // (Also include `live_after` for `Call`/`CallProp` budget resume? Wait: any register
+                // live AFTER `di_idx` except `dst` is already in `live_at_di`!)
                 let mut reg_map = Vec::with_capacity(cur_regs.len());
                 for (r, &v) in cur_regs.iter().enumerate() {
-                    if v != entry_undef {
+                    if v != entry_undef && live_at_di[r] {
                         reg_map.push((r as u8, v));
                     }
                 }
@@ -299,11 +307,16 @@ pub fn build_hir(
                     let va = regs[a as usize];
                     let vb = regs[b as usize];
                     let is_observed_num_slot = |v: ValId| -> bool {
-                        if let HirOp::LoadObjSlot { obj, slot } = hir.inst(v).op {
-                            let sid = hir.val_ty(obj).shape_id;
-                            sid != 0 && snap.num_obj_slots.contains(&(sid, slot))
-                        } else {
-                            false
+                        match hir.inst(v).op {
+                            HirOp::LoadObjSlot { obj, slot } => {
+                                let sid = hir.val_ty(obj).shape_id;
+                                sid != 0 && snap.num_obj_slots.contains(&(sid, slot))
+                            }
+                            HirOp::LoadObjOverflowSlot { obj, ov_slot, .. } => {
+                                let sid = hir.val_ty(obj).shape_id;
+                                sid != 0 && snap.num_obj_ov_slots.contains(&(sid, ov_slot))
+                            }
+                            _ => false,
                         }
                     };
                     if hir.val_ty(va).is_known_number() && hir.val_ty(vb).is_known_number() {
@@ -829,6 +842,7 @@ pub fn build_hir(
                                                 | DecodedOp::LoadI32 { .. }
                                                 | DecodedOp::LoadZero(_)
                                                 | DecodedOp::LoadConstF64 { .. }
+                                                | DecodedOp::LoadCell { .. }
                                                 | DecodedOp::Add { .. }
                                                 | DecodedOp::AddN { .. }
                                                 | DecodedOp::AddI8N { .. }
@@ -867,21 +881,41 @@ pub fn build_hir(
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
                     let tv = ensure_tagged(&mut hir, bb, pc, regs[val as usize]);
                     if cfg.specialize_pic_shapes
-                        && let Some(&IcHint::MonoOwnInline { shape_id, slot }) = snap.ic_hints.get(&ic)
-                        && shape_id != 0
+                        && let Some(&hint) = snap.ic_hints.get(&ic)
                     {
-                        let guarded = hir.emit(
-                            bb,
-                            pc,
-                            ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
-                            HirOp::GuardObjShape {
-                                val: to,
-                                shape_id,
-                                min_inline_cap: slot + 1,
-                                deopt,
-                            },
-                        );
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::StoreObjSlot { obj: guarded, slot, val: tv, deopt });
+                        match hint {
+                            IcHint::MonoOwnInline { shape_id, slot } if shape_id != 0 => {
+                                let guarded = hir.emit(
+                                    bb,
+                                    pc,
+                                    ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
+                                    HirOp::GuardObjShape {
+                                        val: to,
+                                        shape_id,
+                                        min_inline_cap: slot + 1,
+                                        deopt,
+                                    },
+                                );
+                                hir.emit(bb, pc, ValueType::VOID, HirOp::StoreObjSlot { obj: guarded, slot, val: tv, deopt });
+                            }
+                            IcHint::MonoOwnOverflow { shape_id, ov_slot } if shape_id != 0 => {
+                                let guarded = hir.emit(
+                                    bb,
+                                    pc,
+                                    ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
+                                    HirOp::GuardObjShape {
+                                        val: to,
+                                        shape_id,
+                                        min_inline_cap: 0,
+                                        deopt,
+                                    },
+                                );
+                                hir.emit(bb, pc, ValueType::VOID, HirOp::StoreObjOverflowSlot { obj: guarded, ov_slot, val: tv, deopt });
+                            }
+                            _ => {
+                                hir.emit(bb, pc, ValueType::VOID, HirOp::PutById { obj: to, val: tv, atom, ic, deopt });
+                            }
+                        }
                     } else {
                         hir.emit(bb, pc, ValueType::VOID, HirOp::PutById { obj: to, val: tv, atom, ic, deopt });
                     }
@@ -1301,6 +1335,7 @@ pub fn build_hir(
                         recv_shape_id,
                         proto_mutation_epoch,
                         fn_id: callee_fn,
+                        ..
                     }) = snap.ic_hints.get(&ic)
                         && let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
                             &mut hir,

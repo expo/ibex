@@ -15,6 +15,7 @@ pub(crate) mod build_calls;
 pub(crate) mod build_cfg;
 pub(crate) mod build_inline;
 pub(crate) mod build_inline_cfg;
+pub(crate) mod build_inline_helpers;
 pub mod check;
 pub mod driver_obj;
 pub mod hir;
