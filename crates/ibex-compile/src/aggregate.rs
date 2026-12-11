@@ -166,10 +166,18 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
         } else {
-            self.emit(
-                Opcode::NewObject,
-                &[dst, object.properties.len().min(255) as u8],
-            );
+            let spread_count = object
+                .properties
+                .iter()
+                .filter(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)))
+                .count();
+            let init_cap = if spread_count > 0 {
+                let non_spread = object.properties.len() - spread_count;
+                (non_spread + spread_count * 12).clamp(8, 16) as u8
+            } else {
+                object.properties.len().min(255) as u8
+            };
+            self.emit(Opcode::NewObject, &[dst, init_cap]);
             for property in &object.properties {
                 let mark = self.mark();
                 match property {

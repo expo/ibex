@@ -1032,7 +1032,7 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
     {
         let src_sh = src_hdr.extra;
         crate::object_fast::ensure_enum_cache_charged(scope.vm(), src_sh)?;
-        let (has_boxed_prim, n_str, n_sym) = {
+        let (all_default, all_enum_data_no_proto, has_boxed_prim, n_str, n_sym) = {
             let cache = scope
                 .vm_ref()
                 .shapes
@@ -1041,6 +1041,8 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                 .as_ref()
                 .unwrap();
             (
+                cache.all_default_assignable,
+                cache.all_enum_data_no_proto,
                 cache.has_boxed_prim,
                 cache.str_keys.len(),
                 cache.sym_keys.len(),
@@ -1048,20 +1050,41 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         };
         if !has_boxed_prim {
             let total_keys = n_str.saturating_add(n_sym);
-            let prop_count = scope.vm_ref().shapes.get(src_sh).prop_count as usize;
-            let assign_pre = if total_keys == prop_count && total_keys > 0 && total_keys <= 8 {
-                let tgt_v = scope.get(h_tgt);
-                let src_p = scope.get_ptr(h_src);
-                crate::pic_cache::assign_cache_precheck(scope.vm(), tgt_v, src_p, src_sh, true)
-            } else {
-                None
-            };
             if total_keys > 32 {
                 scope
                     .vm()
                     .charge_runtime_fuel((total_keys / 32) as u64)
                     .map_err(|_| Value::UNDEFINED)?;
             }
+            let tv = scope.get(h_tgt);
+            let sv = scope.get(h_src);
+            let r_t = scope.vm().push_root(tv);
+            let r_s = scope.vm().push_root(sv);
+            let cloned = crate::object_fast::try_clone_empty_target_for_copy(
+                scope.vm(),
+                r_t,
+                r_s,
+                src_sh,
+                all_default,
+                false,
+            )
+            .inspect_err(|_| scope.vm().pop_roots(r_t))?;
+            scope.vm().pop_roots(r_t);
+            if cloned {
+                return Ok(scope.get(h_tgt));
+            }
+            let prop_count = scope.vm_ref().shapes.get(src_sh).prop_count as usize;
+            let assign_pre = if all_enum_data_no_proto
+                && total_keys == prop_count
+                && total_keys > 0
+                && total_keys <= crate::abi::ASSIGN_CACHE_MAX_PROPS
+            {
+                let tgt_v = scope.get(h_tgt);
+                let src_p = scope.get_ptr(h_src);
+                crate::pic_cache::assign_cache_precheck(scope.vm(), tgt_v, src_p, src_sh, true)
+            } else {
+                None
+            };
             for k in 0..total_keys {
                 let (atom, slot) = {
                     let c = scope

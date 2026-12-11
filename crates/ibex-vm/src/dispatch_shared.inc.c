@@ -531,9 +531,14 @@ L_put_by_id_body: {
                 obj_off = (uint32_t)regs[obj_r];
                 uint8_t *obj2 = cage + obj_off;
                 memcpy(obj2 + 16 + sl * 4u, &sv, 4);
-                memcpy(obj2 + 4, &new_sh, 4);
                 check_write_barrier(vm, cage, obj_off, sv);
-                NEXT_AT(ip + OP_LENGTHS[*ip]);
+                const uint8_t *nip = ip + OP_LENGTHS[*ip];
+                if (__builtin_expect((*nip == OP_PUT_BY_ID8 || *nip == OP_PUT_BY_ID) && nip[1] == obj_r, 0)) {
+                    nip = ibex_try_put_add_chain(vm, cage, regs, ics, obj_r, obj_off, icap, new_sh, nip);
+                    NEXT_AT(nip);
+                }
+                memcpy(obj2 + 4, &new_sh, 4);
+                NEXT_AT(nip);
             } else if (kind == PIC_ADD_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
                 if (ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, aux_u32, vv)) {
                     NEXT_AT(ip + OP_LENGTHS[*ip]);

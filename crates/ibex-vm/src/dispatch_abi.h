@@ -131,7 +131,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 4u
+#define IBEX_AOT_ABI_VERSION 5u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -171,8 +171,8 @@ typedef struct { uint64_t mask_lo, mask_hi; uint32_t kind, aux; const uint8_t *l
 typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; } RegExpCtorEntry;
 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
-typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[8]; } ObjectAssignEntry;
-typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[8]; } ObjectRestEntry;
+typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[32]; } ObjectAssignEntry;
+typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[16]; } ObjectRestEntry;
 typedef struct { uint32_t props_shape, old_iter_shape, proto_slot, target_proto, new_iter_shape, proto_epoch; } GenProtoEntry;
 
 #define CAP_FAST_NONE      0u
@@ -221,7 +221,7 @@ typedef struct {
     uint16_t num_upvalues;
     uint16_t num_ics;
     uint16_t flags;
-    uint16_t pad0;
+    uint16_t ctor_inline_cap;
     uint32_t pad1;
 } FuncExecMeta;
 
@@ -383,8 +383,8 @@ _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
-_Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
-_Static_assert(sizeof(ObjectRestEntry) == 32, "ObjectRestEntry size mismatch");
+_Static_assert(sizeof(ObjectAssignEntry) == 48, "ObjectAssignEntry size mismatch");
+_Static_assert(sizeof(ObjectRestEntry) == 40, "ObjectRestEntry size mismatch");
 _Static_assert(sizeof(GenProtoEntry) == 24, "GenProtoEntry size mismatch");
 _Static_assert(sizeof(InstanceOfEntry) == 16, "InstanceOfEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
@@ -485,6 +485,7 @@ extern uint64_t ibex_aot_call_native_or_hof(VmState *vm, uint64_t callee, uint64
 extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_call_w16_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_put_add_overflow(VmState *vm, uint8_t *cage, uint32_t obj_off, uint8_t *obj, uint32_t icap, uint32_t rsl, uint32_t new_sh, uint64_t vv);
+extern const uint8_t *ibex_try_put_add_chain(VmState *vm, uint8_t *cage, const uint64_t *regs, const Pic4 *ics, uint8_t obj_r, uint32_t obj_off, uint32_t icap, uint32_t cur_sh, const uint8_t *nip);
 extern int ibex_try_array_push_grow_1(VmState *vm, uint8_t *cage, uint32_t arr_off, uint8_t *ar, uint32_t meta, uint32_t len, uint32_t st_off, uint64_t vv);
 extern int ibex_try_add_str_i32_fast(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint64_t *out_res) IBEX_COLD;
 extern int ibex_try_private_brand_get(const VmState *vm, const uint8_t *cage, uint64_t brand_v, uint64_t target_v, uint64_t *out_val);
@@ -1451,6 +1452,30 @@ IBEX_ALWAYS_INLINE int inline_try_object_is(uint64_t a0, uint64_t a1, uint64_t *
         return 1;
     }
     return 0;
+}
+
+/* Unrolled fill of `icap` (even, 2..=32) inline object slots with `SV_EMPTY`. */
+IBEX_ALWAYS_INLINE void init_empty_obj_slots(uint8_t *inst, uint32_t icap) {
+    uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    switch (icap >> 1) {
+        case 16: memcpy(inst + 136, &emp2, 8); IBEX_FALLTHROUGH;
+        case 15: memcpy(inst + 128, &emp2, 8); IBEX_FALLTHROUGH;
+        case 14: memcpy(inst + 120, &emp2, 8); IBEX_FALLTHROUGH;
+        case 13: memcpy(inst + 112, &emp2, 8); IBEX_FALLTHROUGH;
+        case 12: memcpy(inst + 104, &emp2, 8); IBEX_FALLTHROUGH;
+        case 11: memcpy(inst + 96, &emp2, 8); IBEX_FALLTHROUGH;
+        case 10: memcpy(inst + 88, &emp2, 8); IBEX_FALLTHROUGH;
+        case 9: memcpy(inst + 80, &emp2, 8); IBEX_FALLTHROUGH;
+        case 8: memcpy(inst + 72, &emp2, 8); IBEX_FALLTHROUGH;
+        case 7: memcpy(inst + 64, &emp2, 8); IBEX_FALLTHROUGH;
+        case 6: memcpy(inst + 56, &emp2, 8); IBEX_FALLTHROUGH;
+        case 5: memcpy(inst + 48, &emp2, 8); IBEX_FALLTHROUGH;
+        case 4: memcpy(inst + 40, &emp2, 8); IBEX_FALLTHROUGH;
+        case 3: memcpy(inst + 32, &emp2, 8); IBEX_FALLTHROUGH;
+        case 2: memcpy(inst + 24, &emp2, 8); IBEX_FALLTHROUGH;
+        case 1: memcpy(inst + 16, &emp2, 8); IBEX_FALLTHROUGH;
+        default: break;
+    }
 }
 
 #endif

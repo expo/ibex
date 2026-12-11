@@ -11,6 +11,7 @@
 
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
+#include "ibex_isa_gen.h"
 #include <math.h>
 #include <string.h>
 
@@ -207,6 +208,45 @@ int ibex_try_put_add_overflow(
     memcpy(obj + 4, &new_sh, 4);
     check_write_barrier(vm, cage, obj_off, noff);
     return 1;
+}
+
+/* Consecutive `OP_PUT_BY_ID`/`OP_PUT_BY_ID8` `PIC_ADD_INLINE` super-step on the same object
+ * register (constructors & object factories): skips per-field dispatch and defers the shape
+ * header write until the end of the run (`try_pack_sv_fast` never triggers GC). */
+const uint8_t *ibex_try_put_add_chain(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *regs,
+    const Pic4 *ics,
+    uint8_t obj_r,
+    uint32_t obj_off,
+    uint32_t icap,
+    uint32_t cur_sh,
+    const uint8_t *nip
+) {
+    uint8_t *obj2 = cage + obj_off;
+    uint32_t ep24 = vm->proto_epoch & 0x00ffffffu;
+    int in_nursery = ((obj_off - vm->nursery_start) < vm->nursery_size);
+    for (;;) {
+        uint8_t op = *nip;
+        if ((op != OP_PUT_BY_ID8 && op != OP_PUT_BY_ID) || nip[1] != obj_r) break;
+        int nis8 = (op == OP_PUT_BY_ID8);
+        const PicEntry *ne = ics[nis8 ? nip[4] : nip[5]].entries;
+        if (__builtin_expect(ne->shape_id != cur_sh, 0)) {
+            if (ne[1].shape_id == cur_sh) ne += 1;
+            else break;
+        }
+        uint32_t nke = ne->kind_epoch;
+        if (__builtin_expect((nke & 0xffu) != PIC_ADD_INLINE || (nke >> 8) != ep24 || ne->slot >= icap, 0)) break;
+        uint32_t nsv;
+        if (__builtin_expect(!try_pack_sv_fast(vm, cage, regs[nip[2]], &nsv), 0)) break;
+        memcpy(obj2 + 16 + (size_t)ne->slot * 4u, &nsv, 4);
+        if (__builtin_expect(!in_nursery, 0)) check_write_barrier(vm, cage, obj_off, nsv);
+        cur_sh = ne->aux_u32;
+        nip += nis8 ? OP_LEN_PUT_BY_ID8 : OP_LEN_PUT_BY_ID;
+    }
+    memcpy(obj2 + 4, &cur_sh, 4);
+    return nip;
 }
 
 static inline int is_ascii_ws(uint8_t c) {

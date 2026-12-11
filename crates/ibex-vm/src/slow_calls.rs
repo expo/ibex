@@ -257,6 +257,68 @@ pub unsafe extern "C" fn ibex_slow_call_native(
     }
 }
 
+/// Estimate inline slot capacity for a constructor by counting distinct `PutById` property
+/// atoms written to `this` (from `LoadThis` and `Mov` aliases) in its bytecode.
+/// Returns `0` when no direct `this.<prop> = ...` stores exist; otherwise an even cap in `2..=32`.
+fn estimate_ctor_inline_cap(code: &[u8]) -> u16 {
+    let mut this_regs = [0u64; 4];
+    let mut atoms = [0u16; 32];
+    let mut n_atoms = 0usize;
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let Ok(inst) = ibex_bc::decode_inst(code, pc) else {
+            break;
+        };
+        let op = inst.op;
+        match op {
+            ibex_bc::DecodedOp::LoadThis(dst) => {
+                this_regs[(dst >> 6) as usize] |= 1u64 << (dst & 63);
+            }
+            ibex_bc::DecodedOp::Mov { dst, src } => {
+                let is_this = (this_regs[(src >> 6) as usize] & (1u64 << (src & 63))) != 0;
+                if is_this {
+                    this_regs[(dst >> 6) as usize] |= 1u64 << (dst & 63);
+                } else {
+                    this_regs[(dst >> 6) as usize] &= !(1u64 << (dst & 63));
+                }
+            }
+            ibex_bc::DecodedOp::PutById { obj, atom, .. } => {
+                if (this_regs[(obj >> 6) as usize] & (1u64 << (obj & 63))) != 0
+                    && !atoms[..n_atoms].contains(&atom)
+                    && n_atoms < atoms.len()
+                {
+                    atoms[n_atoms] = atom;
+                    n_atoms += 1;
+                }
+            }
+            ibex_bc::DecodedOp::GetUpvals { dst, count, .. } => {
+                for r in dst..dst.saturating_add(count) {
+                    this_regs[(r >> 6) as usize] &= !(1u64 << (r & 63));
+                }
+            }
+            _ => {
+                if let Some(opcode) = ibex_bc::Opcode::from_u8(code[pc]) {
+                    for operand in opcode.spec().operands {
+                        if matches!(
+                            operand.kind,
+                            ibex_bc::OperandKind::RegDst | ibex_bc::OperandKind::RegInOut
+                        ) {
+                            let r = code[pc + operand.byte_offset as usize];
+                            this_regs[(r >> 6) as usize] &= !(1u64 << (r & 63));
+                        }
+                    }
+                }
+            }
+        }
+        pc += inst.len;
+    }
+    if n_atoms == 0 {
+        0
+    } else {
+        (((n_atoms as u16) + 1) & !1).clamp(2, 32)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_construct(
     state: *mut VmState,
@@ -422,7 +484,39 @@ pub unsafe extern "C" fn ibex_slow_construct(
                 (*(scope.vm_ref().heap.ptr_to_raw(proto) as *const CellHeader)).kind()
                     == Some(CellKind::Object)
             };
-        let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, 12) else {
+        let (cl_mod, cl_fn_id) = unsafe {
+            let cl_ptr = scope.get(h_callee).as_ptr().unwrap();
+            let cl = &*(scope.vm_ref().heap.ptr_to_raw(cl_ptr) as *const ClosureCell);
+            (cl.module_id as usize, cl.header.extra as usize)
+        };
+        let cached_cap = scope
+            .vm_ref()
+            .modules
+            .get(cl_mod)
+            .and_then(|m| m.funcs.get(cl_fn_id))
+            .map_or(0, |fm| fm.ctor_inline_cap);
+        let static_est = if cached_cap != 0 {
+            0
+        } else {
+            scope
+                .vm_ref()
+                .modules
+                .get(cl_mod)
+                .and_then(|m| {
+                    let view = m.view();
+                    m.func_metas
+                        .get(cl_fn_id)
+                        .and_then(|meta| view.function_code(meta))
+                        .map(estimate_ctor_inline_cap)
+                })
+                .unwrap_or(0)
+        };
+        let init_cap = if cached_cap != 0 {
+            cached_cap
+        } else {
+            static_est.max(12)
+        };
+        let Ok(inst) = alloc_object_with_proto(scope.vm(), proto, init_cap) else {
             scope.vm().state.status = DISPATCH_OOM;
             return Value::UNDEFINED.raw();
         };
@@ -466,6 +560,38 @@ pub unsafe extern "C" fn ibex_slow_construct(
         scope.vm().construct_targets.pop();
         scope.vm().pop_roots(nt_root);
         let inst_live = scope.get(h_inst);
+        if let Ok(ret_v) = res {
+            let used_inst = !ret_v.is_object() || ret_v == inst_live;
+            // Monotonic high-water cap in `4..=32` (even); empty constructors keep 12 inline slots
+            // because prototype-carrier constructors often receive properties afterward.
+            let best_cap = if used_inst {
+                let final_sh = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(inst_live.as_ptr().unwrap())
+                        as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
+                };
+                let observed = scope.vm_ref().shapes.get(final_sh).prop_count;
+                let raw_cap = observed.max(u32::from(static_est));
+                if raw_cap == 0 {
+                    Some(12u16)
+                } else {
+                    let cap = raw_cap.clamp(4, 32);
+                    Some(((cap + 1) & !1).min(32) as u16)
+                }
+            } else if static_est != 0 {
+                Some(static_est.clamp(4, 32))
+            } else {
+                None
+            };
+            if let Some(best_cap) = best_cap
+                && let Some(m) = scope.vm().modules.get_mut(cl_mod)
+                && let Some(fm) = m.funcs.get_mut(cl_fn_id)
+                && (fm.ctor_inline_cap == 0 || best_cap > fm.ctor_inline_cap)
+            {
+                fm.ctor_inline_cap = best_cap;
+            }
+        }
         let mapped = res.map(|v| if v.is_object() { v } else { inst_live });
         return settle_slow_call(scope.vm(), mapped);
     }

@@ -900,8 +900,7 @@ int32_t ibex_aot_compact_construct(
     uint64_t *out_ret
 ) {
     uint8_t *cage = vm->cage_base;
-    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 64u <= vm->nursery_end
-        && (cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
+    if (__builtin_expect(!vm->gc_stress && (cv & PTAG_MASK) == PTAG_OBJECT, 1)) {
         const uint8_t *cl = cage + (uint32_t)cv;
         uint64_t cw0;
         memcpy(&cw0, cl, 8);
@@ -935,17 +934,19 @@ int32_t ibex_aot_compact_construct(
                             uint64_t *nr = fp->regs + fp->num_regs;
                             uint16_t nregs = cfm->num_regs;
                             uint16_t fregs = argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
-                            if (__builtin_expect(nxt < vm->frames_end && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs, 1)) {
+                            uint32_t icap = cfm->ctor_inline_cap;
+                            if (__builtin_expect(icap == 0u || icap > 32u || (icap & 1u) != 0u, 0)) icap = 12u;
+                            uint32_t sz = 16u + icap * 4u;
+                            if (__builtin_expect(nxt < vm->frames_end
+                                && vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= sz
+                                && (size_t)(vm->reg_stack_end - nr) >= (size_t)fregs, 1)) {
                                 uint32_t off = vm->nursery_ptr;
-                                vm->nursery_ptr = off + 64u;
+                                vm->nursery_ptr = off + sz;
                                 uint8_t *inst = cage + off;
-                                uint64_t iw0 = (uint64_t)(CELL_OBJECT | (12u << 16)) | ((uint64_t)ish << 32);
+                                uint64_t iw0 = (uint64_t)(CELL_OBJECT | (icap << 16)) | ((uint64_t)ish << 32);
                                 uint64_t iw1 = ((uint64_t)(uint32_t)proto_v) << 32;
-                                uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
                                 memcpy(inst, &iw0, 8); memcpy(inst + 8, &iw1, 8);
-                                memcpy(inst + 16, &emp2, 8); memcpy(inst + 24, &emp2, 8);
-                                memcpy(inst + 32, &emp2, 8); memcpy(inst + 40, &emp2, 8);
-                                memcpy(inst + 48, &emp2, 8); memcpy(inst + 56, &emp2, 8);
+                                init_empty_obj_slots(inst, icap);
                                 for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
                                 aot_fill_undef_fast(nr, argc, nregs);
                                 nxt->saved_ip = fm->code + post_pc;

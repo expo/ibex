@@ -173,6 +173,10 @@ pub struct ShapeEnumCache {
     /// True iff rooted at default `Object.prototype` shape (1), `flags == 0`, contiguous slots
     /// `0..prop_count`, all `PROP_DEFAULT`, no internal atoms, no accessors.
     pub all_default_assignable: bool,
+    /// True iff non-dict, no accessors, no internal atoms, no `"__proto__"` key, and all own
+    /// slots `0..prop_count` are contiguous enumerable data properties (including constructor/class
+    /// instances and frozen/non-writable data objects).
+    pub all_enum_data_no_proto: bool,
     /// True iff this shape has the internal `\0@prim` property (boxed primitive).
     pub has_boxed_prim: bool,
 }
@@ -851,6 +855,9 @@ impl ShapeTable {
             raw.reverse();
             let sh = &self.shapes[id as usize];
             let mut all_default = root == 1 && sh.flags == 0 && raw.len() == sh.prop_count as usize;
+            let mut all_enum_data_no_proto = (sh.flags & (SHAPE_FLAG_DICT | SHAPE_FLAG_HAS_ACCESSOR))
+                == 0
+                && raw.len() == sh.prop_count as usize;
             let mut has_boxed_prim = false;
             let mut indices: Vec<(u32, u32, u32)> = Vec::new();
             let mut str_non_idx: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
@@ -858,11 +865,18 @@ impl ShapeTable {
             for (idx, &(atom, desc)) in raw.iter().enumerate() {
                 if atoms.is_internal_atom(atom) {
                     all_default = false;
+                    all_enum_data_no_proto = false;
                     has_boxed_prim = true;
                     continue;
                 }
                 if desc.attrs != PROP_DEFAULT || desc.slot as usize != idx {
                     all_default = false;
+                }
+                if desc.slot as usize != idx
+                    || (desc.attrs & PROP_ENUMERABLE) == 0
+                    || (desc.attrs & PROP_ACCESSOR) != 0
+                {
+                    all_enum_data_no_proto = false;
                 }
                 if (desc.attrs & PROP_ENUMERABLE) == 0 {
                     continue;
@@ -873,6 +887,7 @@ impl ShapeTable {
                     let s = atoms.get_str(atom);
                     if s == "__proto__" {
                         all_default = false;
+                        all_enum_data_no_proto = false;
                     }
                     if !s.is_empty()
                         && s.as_bytes()[0].is_ascii_digit()
@@ -908,6 +923,7 @@ impl ShapeTable {
                 str_keys: str_boxed,
                 sym_keys: sym_boxed,
                 all_default_assignable: all_default,
+                all_enum_data_no_proto,
                 has_boxed_prim,
             }));
         }
