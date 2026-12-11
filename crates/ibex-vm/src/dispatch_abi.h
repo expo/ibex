@@ -131,7 +131,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 4u
+#define IBEX_AOT_ABI_VERSION 5u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)

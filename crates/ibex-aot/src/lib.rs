@@ -53,7 +53,7 @@ pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h"
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-pub const IBEX_AOT_ABI_VERSION: u32 = 4;
+pub const IBEX_AOT_ABI_VERSION: u32 = 5;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
