@@ -740,6 +740,14 @@ pub fn build_hir(
                                 );
                                 regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjOverflowSlot { obj: guarded, ov_slot, deopt });
                             }
+                            IcHint::Poly2OwnInline { shape0, slot0, shape1, slot1 } => {
+                                regs[dst as usize] = hir.emit(
+                                    bb,
+                                    pc,
+                                    ValueType::ANY_TAGGED,
+                                    HirOp::LoadObjSlotPoly2 { obj: to, shape0, slot0, shape1, slot1, deopt },
+                                );
+                            }
                             IcHint::OwnNativeFn { shape_id, slot, is_overflow, builtin_id } => {
                                 let guarded = hir.emit(
                                     bb,
@@ -763,97 +771,15 @@ pub fn build_hir(
                                 if cfg.specialize_str_char_code
                                     && prop_name.as_deref() == Some("charCodeAt") =>
                             {
-                                // If `GetById(dst, obj, "charCodeAt")` is paired with a `CallThis1(_, dst, obj, _)`
-                                // in this block before `dst` is otherwise read, skip emitting `GetById` completely
-                                // (replacing with pure `GuardProtoEpoch` + `GuardInlineAsciiStr`)! Zero PIC lookup!
-                                let mut paired_pure_call = false;
-                                let mut reads = Vec::new();
-                                let mut writes = Vec::new();
-                                let mut call_idx_opt = None;
-                                for (off, later) in bb_insts[bi][di_idx + 1..].iter().enumerate() {
-                                    if let DecodedOp::CallThis1 {
-                                        callee: c2,
-                                        this_r: t2,
-                                        ..
-                                    } = later.op
-                                        && c2 == dst
-                                        && t2 == obj
-                                    {
-                                        call_idx_opt = Some(di_idx + 1 + off);
-                                        break;
-                                    }
-                                    reads.clear();
-                                    writes.clear();
-                                    crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
-                                    if reads.contains(&dst) || writes.contains(&dst) || writes.contains(&obj) {
-                                        break;
-                                    }
-                                }
-                                if let Some(call_idx) = call_idx_opt {
-                                    // Verify `dst` is NOT read after `call_idx` in this block AND not live-in to any successor
-                                    // (or overwritten first) — in `ibex-compile` `CallThis1` ALWAYS uses a fresh temp reg!
-                                    let mut used_after = false;
-                                    let mut overwritten_after = false;
-                                    for later in &bb_insts[bi][call_idx + 1..] {
-                                        reads.clear();
-                                        writes.clear();
-                                        crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
-                                        if reads.contains(&dst) {
-                                            used_after = true;
-                                            break;
-                                        }
-                                        if writes.contains(&dst) {
-                                            overwritten_after = true;
-                                            break;
-                                        }
-                                    }
-                                    let live_out = if overwritten_after {
-                                        false
-                                    } else {
-                                        // Conservative: check if `dst` is in ANY non-entry block's live-in params?
-                                        // Check actual successor blocks of `bi`!
-                                        let mut lo = false;
-                                        if let Some(last) = bb_insts[bi].last() {
-                                            let nxt = last.pc + last.len;
-                                            if let Some(t) = branch_target(&last.op)
-                                                && let Some(&tb) = pc_to_bb.get(&t)
-                                                && bc_live_in[tb.0 as usize][dst as usize]
-                                            {
-                                                lo = true;
-                                            }
-                                            if !matches!(last.op, DecodedOp::Jmp { .. } | DecodedOp::Jmp32 { .. } | DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Throw(_) | DecodedOp::ThrowError { .. })
-                                                && let Some(&fb) = pc_to_bb.get(&nxt)
-                                                && bc_live_in[fb.0 as usize][dst as usize]
-                                            {
-                                                lo = true;
-                                            }
-                                        }
-                                        lo
-                                    };
-                                    // Also ensure no instruction between `di_idx+1..call_idx` can deopt (only pure arithmetic/mov/const!)
-                                    // Wait: if a deopt happens between `di_idx` and `call_idx`, `bc_pc` is before `CallThis1` and `regs[dst]` would need the method!
-                                    // Check `call_idx == di_idx + 1` OR every intervening op is pure `AddI8N`/`Load*`/`Mov` — even better, if intervening ops can deopt,
-                                    // set `deopt_pc` of `CallThis1` to `pc` (the `GetById` pc!) when `call_idx == di_idx + 1`!
-                                    let contiguous_or_safe = bb_insts[bi][di_idx + 1..call_idx].iter().all(|m| {
-                                        matches!(
-                                            m.op,
-                                            DecodedOp::Mov { .. }
-                                                | DecodedOp::LoadI8 { .. }
-                                                | DecodedOp::LoadI32 { .. }
-                                                | DecodedOp::LoadZero(_)
-                                                | DecodedOp::LoadConstF64 { .. }
-                                                | DecodedOp::LoadCell { .. }
-                                                | DecodedOp::Add { .. }
-                                                | DecodedOp::AddN { .. }
-                                                | DecodedOp::AddI8N { .. }
-                                                | DecodedOp::Sub { .. }
-                                                | DecodedOp::SubN { .. }
-                                        )
-                                    });
-                                    if !used_after && !live_out && contiguous_or_safe {
-                                        paired_pure_call = true;
-                                    }
-                                }
+                                let paired_pure_call = crate::build_calls::is_paired_pure_char_code_at(
+                                    &bb_insts[bi],
+                                    di_idx,
+                                    dst,
+                                    obj,
+                                    nregs,
+                                    &pc_to_bb,
+                                    &bc_live_in,
+                                );
                                 hir.emit(bb, pc, ValueType::VOID, HirOp::GuardProtoEpoch { expected: proto_mutation_epoch, deopt });
                                 if paired_pure_call {
                                     hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: to, deopt });

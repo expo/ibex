@@ -336,6 +336,16 @@ pub enum HirOp {
     AsciiCodeToStr { code: ValId, deopt: u32 },
     /// Read inline own property slot `slot` from a shape-guarded `ObjectCell` (unpacks `SmallValue` -> tagged `Value`).
     LoadObjSlot { obj: ValId, slot: u16 },
+    /// Read inline own property slot for a 2-shape polymorphic `ObjectCell` (`shape0->slot0` or `shape1->slot1`).
+    /// Pure `Effect::READ_OBJ | Effect::MAY_DEOPT`, ZERO GC, ZERO C FFI, inline SMI fast unpack!
+    LoadObjSlotPoly2 {
+        obj: ValId,
+        shape0: u32,
+        slot0: u16,
+        shape1: u32,
+        slot1: u16,
+        deopt: u32,
+    },
     /// Read overflow own property slot `ov_slot` from a shape-guarded `ObjectCell` (`obj->overflow[ov_slot]`).
     LoadObjOverflowSlot { obj: ValId, ov_slot: u16, deopt: u32 },
     /// Write inline own property slot `slot` on a shape-guarded `ObjectCell` (packs `SmallValue` + write barrier, deopts if boxed double needed & nursery full).
@@ -700,7 +710,9 @@ impl HirOp {
             | Self::LoadTaDataPtr { .. } => Effect::READ_ARR.union(Effect::MAY_DEOPT),
 
             Self::LoadObjSlot { .. } => Effect::READ_OBJ,
-            Self::LoadObjOverflowSlot { .. } | Self::LoadProtoMethodUpval { .. } => {
+            Self::LoadObjOverflowSlot { .. }
+            | Self::LoadObjSlotPoly2 { .. }
+            | Self::LoadProtoMethodUpval { .. } => {
                 Effect::READ_OBJ.union(Effect::MAY_DEOPT)
             }
             Self::StoreObjSlot { .. } | Self::StoreObjOverflowSlot { .. } => {
@@ -810,6 +822,7 @@ impl HirOp {
             | Self::InlineStrLen(val)
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
+            | Self::LoadObjSlotPoly2 { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::LoadProtoMethodUpval { recv: val, .. }
             | Self::ArrOrTaLen(val)
@@ -946,6 +959,7 @@ impl HirOp {
             | Self::InlineStrLen(val)
             | Self::AsciiCodeToStr { code: val, .. }
             | Self::LoadObjSlot { obj: val, .. }
+            | Self::LoadObjSlotPoly2 { obj: val, .. }
             | Self::LoadObjOverflowSlot { obj: val, .. }
             | Self::LoadProtoMethodUpval { recv: val, .. }
             | Self::ArrOrTaLen(val)

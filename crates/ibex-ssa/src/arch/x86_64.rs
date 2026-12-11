@@ -1121,6 +1121,16 @@ impl<'a> X64Emitter<'a> {
             HirOp::LoadObjSlot { obj, slot } => {
                 self.emit_load_obj_slot(dst, *obj, *slot);
             }
+            HirOp::LoadObjSlotPoly2 {
+                obj,
+                shape0,
+                slot0,
+                shape1,
+                slot1,
+                deopt,
+            } => {
+                self.emit_load_obj_slot_poly2(dst, *obj, *shape0, *slot0, *shape1, *slot1, *deopt);
+            }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 self.emit_load_obj_overflow_slot(dst, *obj, *ov_slot, *deopt);
             }

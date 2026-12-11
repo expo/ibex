@@ -260,6 +260,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::IterNext { deopt, .. }
         | HirOp::IterClose { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
+        | HirOp::LoadObjSlotPoly2 { deopt, .. }
         | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::StoreObjSlot { deopt, .. }
         | HirOp::StoreObjOverflowSlot { deopt, .. }

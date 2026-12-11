@@ -179,8 +179,11 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         return false;
     }
     if has_back_branch && pre_call_ops > 0 && pre_compute_ops + pre_mem_ops < pre_call_ops * 2 {
-        // Still allow functions with a call-free inner loop (e.g. setup `new Uint8Array` + hot sum loop)!
-        let mut has_call_free_loop = false;
+        // Still allow small/medium loopy functions (`<= 120` insts, e.g. RBush `search`, `multiSelect`,
+        // `MiniSearch.createPath`) where post-SSA leaf/CFG inlining & `ArrayPushRet` turn `Call`s into
+        // pure native loops, OR functions with a call-free inner loop!
+        let small_inlinable_loop = insts.len() <= 80 && pre_call_ops <= 8 && pre_unsupported_ops == 0;
+        let mut has_call_free_loop = small_inlinable_loop;
         for (i, di) in insts.iter().enumerate() {
             if let Some(target) = branch_target(&di.op)
                 && target <= di.pc
@@ -883,6 +886,7 @@ pub(crate) fn is_hir_worth_compiling(
                     }
                 }
                 HirOp::LoadObjSlot { .. }
+                | HirOp::LoadObjSlotPoly2 { .. }
                 | HirOp::LoadObjOverflowSlot { .. }
                 | HirOp::StoreObjSlot { .. }
                 | HirOp::StoreObjOverflowSlot { .. }

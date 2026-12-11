@@ -908,6 +908,7 @@ pub(crate) fn is_eligible_cfg_callee(
                     snap.callee_ic_hints.get(&(cfid, ic)),
                     Some(
                         IcHint::MonoOwnInline { .. }
+                            | IcHint::Poly2OwnInline { .. }
                             | IcHint::MonoOwnOverflow { .. }
                             | IcHint::ProtoMethod { .. }
                     )

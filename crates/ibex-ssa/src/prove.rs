@@ -936,6 +936,13 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     HirOp::LoadObjSlot { slot, .. } => {
                         !loop_arbitrary_obj_write && !loop_mutated_slots.contains(&slot)
                     }
+                    HirOp::LoadObjSlotPoly2 { slot0, slot1, .. } => {
+                        allow_deopt_hoist
+                            && !loop_changes_shape
+                            && !loop_arbitrary_obj_write
+                            && !loop_mutated_slots.contains(&slot0)
+                            && !loop_mutated_slots.contains(&slot1)
+                    }
                     HirOp::GetLength { obj, .. } => {
                         allow_deopt_hoist
                             && (str_guarded_vals.contains_key(&obj)
@@ -991,6 +998,7 @@ fn rewrite_op_deopt(op: &mut HirOp, new_deopt: u32) {
         | HirOp::GuardNativeFn { deopt, .. }
         | HirOp::GuardObjShape { deopt, .. }
         | HirOp::LoadObjOverflowSlot { deopt, .. }
+        | HirOp::LoadObjSlotPoly2 { deopt, .. }
         | HirOp::LoadProtoMethodUpval { deopt, .. }
         | HirOp::GetLength { deopt, .. }
         | HirOp::GuardPackedDoubleArr { deopt, .. }

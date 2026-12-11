@@ -535,3 +535,95 @@ pub(crate) fn lower_call_prop1(
         },
     )
 }
+
+/// Check whether `GetById(dst, obj, "charCodeAt")` at `di_idx` in `block_insts` is paired with a
+/// `CallThis1(_, dst, obj, _)` before `dst` or `obj` is modified, `dst` is dead after the call,
+/// and all intervening ops are pure/read-only (so `GetById` can be elided into `GuardProtoEpoch` +
+/// `GuardInlineAsciiStr`).
+pub(crate) fn is_paired_pure_char_code_at(
+    block_insts: &[ibex_bc::decode::DecodedInst],
+    di_idx: usize,
+    dst: u8,
+    obj: u8,
+    nregs: usize,
+    pc_to_bb: &std::collections::BTreeMap<usize, BlockId>,
+    bc_live_in: &[Vec<bool>],
+) -> bool {
+    use ibex_bc::decode::DecodedOp;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let mut call_idx_opt = None;
+    for (off, later) in block_insts[di_idx + 1..].iter().enumerate() {
+        if let DecodedOp::CallThis1 {
+            callee: c2,
+            this_r: t2,
+            ..
+        } = later.op
+            && c2 == dst
+            && t2 == obj
+        {
+            call_idx_opt = Some(di_idx + 1 + off);
+            break;
+        }
+        reads.clear();
+        writes.clear();
+        crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
+        if reads.contains(&dst) || writes.contains(&dst) || writes.contains(&obj) {
+            return false;
+        }
+    }
+    let Some(call_idx) = call_idx_opt else {
+        return false;
+    };
+    let mut overwritten_after = false;
+    for later in &block_insts[call_idx + 1..] {
+        reads.clear();
+        writes.clear();
+        crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
+        if reads.contains(&dst) {
+            return false;
+        }
+        if writes.contains(&dst) {
+            overwritten_after = true;
+            break;
+        }
+    }
+    if !overwritten_after && let Some(last) = block_insts.last() {
+        let nxt = last.pc + last.len;
+        if let Some(t) = crate::build_cfg::branch_target(&last.op)
+            && let Some(&tb) = pc_to_bb.get(&t)
+            && bc_live_in[tb.0 as usize][dst as usize]
+        {
+            return false;
+        }
+        if !matches!(
+            last.op,
+            DecodedOp::Jmp { .. }
+                | DecodedOp::Jmp32 { .. }
+                | DecodedOp::Ret(_)
+                | DecodedOp::RetUndef
+                | DecodedOp::Throw(_)
+                | DecodedOp::ThrowError { .. }
+        ) && let Some(&fb) = pc_to_bb.get(&nxt)
+            && bc_live_in[fb.0 as usize][dst as usize]
+        {
+            return false;
+        }
+    }
+    block_insts[di_idx + 1..call_idx].iter().all(|m| {
+        matches!(
+            m.op,
+            DecodedOp::Mov { .. }
+                | DecodedOp::LoadI8 { .. }
+                | DecodedOp::LoadI32 { .. }
+                | DecodedOp::LoadZero(_)
+                | DecodedOp::LoadConstF64 { .. }
+                | DecodedOp::LoadCell { .. }
+                | DecodedOp::Add { .. }
+                | DecodedOp::AddN { .. }
+                | DecodedOp::AddI8N { .. }
+                | DecodedOp::Sub { .. }
+                | DecodedOp::SubN { .. }
+        )
+    })
+}

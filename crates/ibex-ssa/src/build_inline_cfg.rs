@@ -726,6 +726,27 @@ fn splice_cfg_callee(
                                 deopt,
                             },
                         );
+                    } else if let Some(IcHint::Poly2OwnInline {
+                        shape0,
+                        slot0,
+                        shape1,
+                        slot1,
+                    }) = chint
+                        && !any_store_in_callee
+                    {
+                        regs[dst as usize] = hir.emit(
+                            bb,
+                            pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::LoadObjSlotPoly2 {
+                                obj: to,
+                                shape0,
+                                slot0,
+                                shape1,
+                                slot1,
+                                deopt,
+                            },
+                        );
                     } else {
                         let kstr = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::LoadStr(atom as u32));
                         regs[dst as usize] = hir.emit(

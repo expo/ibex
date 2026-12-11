@@ -69,9 +69,6 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                     && callee_get_ids_have_inline_hints(&cinsts, cfid, snap)
                 {
                     let saved_len = hir.blocks[bi].insts.len();
-                    let ret_val = lower_pure_leaf_body(
-                        hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, Some(snap), deopt,
-                    );
                     if needs_guard {
                         hir.emit(
                             bb,
@@ -87,6 +84,9 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                         // Statically proven by `AllocClosure*`: charge exact `-1` call-entry fuel.
                         hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
                     }
+                    let ret_val = lower_pure_leaf_body(
+                        hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, Some(snap), deopt,
+                    );
                     // Tag result if original `Call` result was Tagged (so existing uses keep matching Repr).
                     let ret_tagged = match hir.val_ty(ret_val).repr {
                         Repr::Tagged => ret_val,
@@ -212,6 +212,14 @@ fn resolve_ssa_callee_hint(
             }
             HirOp::GetUpval(u) => {
                 if let Some(&cfid) = snap.upval_closures.get(&u)
+                    && best_upval.is_none()
+                {
+                    best_upval = Some(cfid);
+                }
+            }
+            HirOp::GetById { ic, .. } => {
+                // Recognize `const fn = this.toBBox; fn(x)` where `ic` cached `ProtoJsMethod` (`fn#93` = `x => x`)!
+                if let Some(&IcHint::ProtoJsMethod { fn_id: cfid, .. }) = snap.ic_hints.get(&ic)
                     && best_upval.is_none()
                 {
                     best_upval = Some(cfid);
@@ -352,7 +360,7 @@ fn callee_get_ids_have_inline_hints(
         if let DecodedOp::GetById { ic, .. } = di.op
             && !matches!(
                 snap.callee_ic_hints.get(&(callee_fn_id, ic)),
-                Some(IcHint::MonoOwnInline { .. })
+                Some(IcHint::MonoOwnInline { .. } | IcHint::Poly2OwnInline { .. })
             )
         {
             return false;
@@ -579,32 +587,52 @@ fn lower_pure_leaf_body(
             }
             DecodedOp::GetById { dst, obj, ic, .. } => {
                 let to = ensure_tag(hir, cregs[obj as usize]);
-                if let Some(s) = snap
-                    && let Some(&IcHint::MonoOwnInline { shape_id, slot }) =
-                        s.callee_ic_hints.get(&(callee_fn_id, ic))
-                {
-                    let g = hir.emit(
-                        bb,
-                        call_pc,
-                        ValueType {
-                            shape_id,
-                            ..ValueType::TAGGED_OBJECT
-                        },
-                        HirOp::GuardObjShape {
-                            val: to,
-                            shape_id,
-                            min_inline_cap: slot + 1,
-                            deopt,
-                        },
-                    );
-                    cregs[dst as usize] = hir.emit(
-                        bb,
-                        call_pc,
-                        ValueType::ANY_TAGGED,
-                        HirOp::LoadObjSlot { obj: g, slot },
-                    );
-                } else {
-                    cregs[dst as usize] = undef;
+                match snap.and_then(|s| s.callee_ic_hints.get(&(callee_fn_id, ic)).copied()) {
+                    Some(IcHint::MonoOwnInline { shape_id, slot }) => {
+                        let g = hir.emit(
+                            bb,
+                            call_pc,
+                            ValueType {
+                                shape_id,
+                                ..ValueType::TAGGED_OBJECT
+                            },
+                            HirOp::GuardObjShape {
+                                val: to,
+                                shape_id,
+                                min_inline_cap: slot + 1,
+                                deopt,
+                            },
+                        );
+                        cregs[dst as usize] = hir.emit(
+                            bb,
+                            call_pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::LoadObjSlot { obj: g, slot },
+                        );
+                    }
+                    Some(IcHint::Poly2OwnInline {
+                        shape0,
+                        slot0,
+                        shape1,
+                        slot1,
+                    }) => {
+                        cregs[dst as usize] = hir.emit(
+                            bb,
+                            call_pc,
+                            ValueType::ANY_TAGGED,
+                            HirOp::LoadObjSlotPoly2 {
+                                obj: to,
+                                shape0,
+                                slot0,
+                                shape1,
+                                slot1,
+                                deopt,
+                            },
+                        );
+                    }
+                    _ => {
+                        cregs[dst as usize] = undef;
+                    }
                 }
             }
             DecodedOp::LoadUndef(d) => cregs[d as usize] = undef,

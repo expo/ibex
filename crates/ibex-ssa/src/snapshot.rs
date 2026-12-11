@@ -17,6 +17,15 @@ pub enum IcHint {
     /// Monomorphic ordinary `ObjectCell` own inline slot (`shape_id != 0` in Arm B live JIT;
     /// `shape_id == 0` in Arm A offline PGO where runtime `Pic4` validation stays dynamic).
     MonoOwnInline { shape_id: u32, slot: u16 },
+    /// 2-shape polymorphic own inline slot (e.g. RBush `intersects`/`contains` receiving both
+    /// tree nodes `shape_id=1081` and query/item bboxes `shape_id=1086`, or Prettier AST `.type`!).
+    /// Lowers to a GC-free, zero-FFI 2-shape inline probe (`HirOp::LoadObjSlotPoly2`)!
+    Poly2OwnInline {
+        shape0: u32,
+        slot0: u16,
+        shape1: u32,
+        slot1: u16,
+    },
     /// Monomorphic ordinary `ObjectCell` own overflow slot (`obj->overflow[slot]`, used by `globalThis` & `Math`!).
     MonoOwnOverflow { shape_id: u32, ov_slot: u16 },
     /// Monomorphic string method call (`SYNTH_SHAPE_STRING` + clean `proto_mutation_epoch`).
@@ -501,8 +510,30 @@ fn classify_live_pic(
     if e0.shape_id == 0 {
         return None;
     }
-    // Only specialize monomorphic sites here (entries[1] empty).
-    if pic.entries[1].shape_id != 0 {
+    // Specialize monomorphic (`entries[1].shape_id == 0`) OR 2-shape polymorphic own-inline sites
+    // (`entries[0]` + `entries[1]` both `PIC_OWN_INLINE`, `entries[2]` empty — e.g. RBush `intersects`/`contains`
+    // and Prettier AST `.type` switches!).
+    let e1 = pic.entries[1];
+    if e1.shape_id != 0 {
+        if pic.entries[2].shape_id == 0
+            && (e0.kind_epoch & 0xff) == PIC_OWN_INLINE
+            && (e1.kind_epoch & 0xff) == PIC_OWN_INLINE
+            && e0.shape_id < 0x8000_0000
+            && e1.shape_id < 0x8000_0000
+            && e0.slot < 512
+            && e1.slot < 512
+            && vm.shapes.is_valid_id(e0.shape_id)
+            && !vm.shapes.is_dict(e0.shape_id)
+            && vm.shapes.is_valid_id(e1.shape_id)
+            && !vm.shapes.is_dict(e1.shape_id)
+        {
+            return Some(IcHint::Poly2OwnInline {
+                shape0: e0.shape_id,
+                slot0: e0.slot as u16,
+                shape1: e1.shape_id,
+                slot1: e1.slot as u16,
+            });
+        }
         return None;
     }
     let kind = e0.kind_epoch & 0xff;

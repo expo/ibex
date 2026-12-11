@@ -752,3 +752,84 @@ impl<'a> X64Emitter<'a> {
         self.buf.bind(lbl_done);
     }
 }
+
+impl<'a> X64Emitter<'a> {
+    /// Inline 2-shape polymorphic own-inline property read (`shape0 -> slot0` OR `shape1 -> slot1`),
+    /// with inline SMI fast unpack! Zero GC, zero C FFI, zero `Pic4` scan!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_load_obj_slot_poly2(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        shape0: u32,
+        slot0: u16,
+        shape1: u32,
+        slot1: u16,
+        deopt: u32,
+    ) {
+        let dlbl = self.alloc_deopt_stub(deopt);
+        let lbl_try1 = self.buf.new_label();
+        let lbl_unpack = self.buf.new_label();
+        let lbl_not_smi = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        self.load_gp(SCR0, obj);
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            // 1. Check `PTAG_OBJECT` & `CELL_OBJECT`
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+            a.mov32_rr(SCR2, SCR0); // obj_off
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // meta
+            a.mov32_rr(SCR3, SCR1);
+            a.and32_ri(SCR3, 0xFF);
+            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, dlbl);
+            a.shr32_imm(SCR1, 16); // inline_cap
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4); // shape_id
+            // 2. Check `shape0` -> `slot0`
+            a.cmp32_ri(SCR3, shape0 as i32);
+            a.jcc(Cc::Ne, lbl_try1);
+            a.cmp32_ri(SCR1, (slot0 as i32) + 1);
+            a.jcc(Cc::B, dlbl);
+            a.mov_rm32_sib(
+                SCR0,
+                R_CAGE,
+                SCR2,
+                1,
+                (OBJ_OFF_SLOTS + (slot0 as usize) * 4) as i32,
+            );
+            a.jmp(lbl_unpack);
+            // 3. Check `shape1` -> `slot1`
+            a.buf.bind(lbl_try1);
+            a.cmp32_ri(SCR3, shape1 as i32);
+            a.jcc(Cc::Ne, dlbl);
+            a.cmp32_ri(SCR1, (slot1 as i32) + 1);
+            a.jcc(Cc::B, dlbl);
+            a.mov_rm32_sib(
+                SCR0,
+                R_CAGE,
+                SCR2,
+                1,
+                (OBJ_OFF_SLOTS + (slot1 as usize) * 4) as i32,
+            );
+            // 4. Inline SMI fast unpack + `unpack_sv_stub` fallback!
+            a.buf.bind(lbl_unpack);
+            a.mov32_rr(SCR1, SCR0);
+            a.and32_ri(SCR1, SV_TAG_MASK);
+            a.cmp32_ri(SCR1, SV_TAG_SMI as i32);
+            a.jcc(Cc::Ne, lbl_not_smi);
+            a.sar32_imm(SCR0, 3);
+            a.cvtsi2sd_r32(F_SCR0, SCR0);
+            a.movq_gpr_xmm(SCR0, F_SCR0);
+            a.jmp(lbl_done);
+            a.buf.bind(lbl_not_smi);
+        }
+        self.emit_unpack_sv_scr0();
+        self.buf.bind(lbl_done);
+        self.store_gp(dst, SCR0);
+    }
+}
