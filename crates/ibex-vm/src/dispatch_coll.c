@@ -940,7 +940,7 @@ int ibex_try_call_builtin_extra(
         const uint8_t *ar = cage + (uint32_t)args[0];
         uint64_t ahdr; memcpy(&ahdr, ar, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32), ek = ameta >> 16;
-        if ((ameta & 0xffu) != CELL_ARRAY || (ek != 1u && !(ek == 0u && alen == 0u)) || alen > 8u) return 0;
+        if ((ameta & 0xffu) != CELL_ARRAY || (ek != 1u && !(ek == 0u && alen == 0u)) || alen > 16u) return 0;
         uint32_t sh = vm->args_shapes[alen];
         if (sh == 0u) return 0;
         uint32_t st_off; memcpy(&st_off, ar + 12, 4);

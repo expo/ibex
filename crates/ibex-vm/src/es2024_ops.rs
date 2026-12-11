@@ -870,7 +870,7 @@ pub fn dispatch_es2024(
             let a_args = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
             let op_p = scope.get_ptr(h_obj);
             let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
-            if len <= 8 && scope.vm_ref().shapes.args_shapes[len] == 0 {
+            if len <= 16 && scope.vm_ref().shapes.args_shapes[len] == 0 {
                 let op_p = scope.get_ptr(h_obj);
                 let final_sh = unsafe {
                     (*(scope.vm_ref().heap.ptr_to_raw(op_p) as *const ibex_heap::ObjectCell))

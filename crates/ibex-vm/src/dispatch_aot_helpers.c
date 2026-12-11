@@ -495,8 +495,8 @@ int ibex_aot_compact_get_by_val(
                     }
                 } else if (k == CELL_TYPED_ARRAY && idx < len) {
                     if (inline_ta_get(vm, cage, o, m, idx, out_val)) return 1;
-                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
-                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {
+                } else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
+                    for (uint32_t _ak = idx + 1u; _ak <= 16u; _ak++) {
                         if (vm->args_shapes[_ak] == len) {
                             if (idx < (m >> 16)) {
                                 uint32_t sv;

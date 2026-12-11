@@ -59,7 +59,8 @@
         }
         uint64_t cat;
         if (inline_short_ascii_concat(vm, cage, a, b, &cat)
-            || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)) {
+            || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)
+            || ibex_try_add_str_prim_fast(vm, cage, a, b, &cat)) {
             regs[ip[1]] = cat;
             NEXT_AT(ip + OP_LEN_ADD);
         }

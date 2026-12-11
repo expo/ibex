@@ -21,6 +21,7 @@ pub fn alloc_match_props_obj(
         let (s2, _) = vm.shapes.transition_add(s1, a_inp, PROP_DEFAULT).unwrap();
         let (s3, _) = vm.shapes.transition_add(s2, a_grp, PROP_DEFAULT).unwrap();
         vm.match_props_shape = s3;
+        vm.state.match_props_shape = s3;
         s3
     };
     let saved = vm.push_root(Value::from_string(input_str));

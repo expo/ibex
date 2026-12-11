@@ -87,7 +87,7 @@
                         regs[dst] = tv;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
-                } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
+                } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 16u) {
                     uint64_t av;
                     if (ibex_try_get_args_idx(vm, cage, obj, meta, len, idx, &av)) {
                         regs[dst] = av;

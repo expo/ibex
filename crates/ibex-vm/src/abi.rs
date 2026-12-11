@@ -660,7 +660,7 @@ pub struct VmState {
     pub args_cache_epoch: u32,
     pub args_iter_sv: u32,
     pub args_callee_sv: u32,
-    pub args_shapes: [u32; 9],
+    pub args_shapes: [u32; 17],
     /// Cached `Set.prototype` shape ID + inline slot for live `Set.prototype.add` check in C `new Set(arr)`.
     pub set_proto_shape: u32,
     /// Active mutable external-string tail-append tip cache (`LLP 0007.015` §2.3).
@@ -713,6 +713,9 @@ pub struct VmState {
     pub float64_array_proto: HeapPtr32,
     /// GC-invariant prototype/global mutation epoch (`LLP 0029` §3.4, never bumped on GC).
     pub proto_mutation_epoch: u32,
+    /// Cached null-proto `{ index, input, groups }` shape ID for C RegExp match-array nursery allocation.
+    pub match_props_shape: u32,
+    pub match_props_pad: u32,
     /// Dedicated GC-traced SSA/JIT temporary root stack cursor (`LLP 0029` §3.1).
     pub jit_root_sp: *mut u64,
     pub jit_root_end: *mut u64,

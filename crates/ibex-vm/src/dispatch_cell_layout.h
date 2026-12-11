@@ -263,6 +263,7 @@
 #define BID_MAP_HAS                 213u
 #define BID_MAP_DELETE              214u
 #define BID_MAP_CLEAR               215u
+#define BID_MAP_FOR_EACH            216u
 #define BID_MAP_KEYS                217u
 #define BID_MAP_VALUES              218u
 #define BID_MAP_ENTRIES             219u
@@ -271,6 +272,7 @@
 #define BID_SET_HAS                 222u
 #define BID_SET_DELETE              223u
 #define BID_SET_CLEAR               224u
+#define BID_SET_FOR_EACH            225u
 #define BID_SET_VALUES              226u
 #define BID_WEAKMAP_CTOR            230u
 #define BID_WEAKMAP_GET             231u
@@ -281,6 +283,7 @@
 #define BID_REFLECT_APPLY           254u
 #define BID_OBJECT_IS               260u
 #define BID_ARRAY_UNSHIFT           272u
+#define BID_ARRAY_SPLICE            273u
 #define BID_ARRAY_FLAT              274u
 #define BID_ARRAY_FIND_INDEX        276u
 #define BID_ARRAY_AT                279u

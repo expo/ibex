@@ -309,8 +309,8 @@ pub struct ShapeTable {
     /// Memoized `(base_shape, extra_flags, clear_attr_mask) -> derived_shape` transitions
     /// (prevents shape explosion when `Object.freeze`/`Object.seal` runs on many objects).
     pub(crate) integrity_transitions: FxHashMap<(u32, u16, u8), u32>,
-    /// Cached unmapped `arguments` object shapes for arities `0..=8` (lazily populated).
-    pub(crate) args_shapes: [u32; 9],
+    /// Cached unmapped `arguments` object shapes for arities `0..=16` (lazily populated).
+    pub(crate) args_shapes: [u32; 17],
     /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
     pub(crate) mutation_epoch: u64,
     /// Approximate heap bytes owned by Rust-side `ShapeTable` storage (`shapes` + `prop_map`s).
@@ -372,7 +372,7 @@ impl ShapeTable {
             shape_generation: 1,
             frozen_empty_shape,
             integrity_transitions: FxHashMap::default(),
-            args_shapes: [0; 9],
+            args_shapes: [0; 17],
             mutation_epoch: 0,
             approx_bytes,
             charged_bytes: 0,
@@ -490,7 +490,7 @@ impl ShapeTable {
             shape_generation: 1,
             frozen_empty_shape: 0,
             integrity_transitions: FxHashMap::default(),
-            args_shapes: [0; 9],
+            args_shapes: [0; 17],
             mutation_epoch: 0,
             approx_bytes: 0,
             charged_bytes: 0,

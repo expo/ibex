@@ -359,7 +359,7 @@ struct VmState {
     uint32_t args_cache_epoch;
     uint32_t args_iter_sv;
     uint32_t args_callee_sv;
-    uint32_t args_shapes[9];
+    uint32_t args_shapes[17];
     uint32_t set_proto_shape;
     uint8_t *str_append_base;
     uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
@@ -369,7 +369,7 @@ struct VmState {
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
     uint32_t map_proto_shape, map_set_slot;
     uint32_t iter_proto_clean_epoch, ta_subarray_clean_epoch;
-    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch;
+    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch, match_props_shape, match_props_pad;
     uint64_t *jit_root_sp, *jit_root_end;
     const void *const *jit_helpers;
 #ifdef IBEX_JIT

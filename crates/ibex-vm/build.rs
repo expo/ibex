@@ -66,6 +66,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_fast_w18.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w21.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w22.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w23.c");
     println!("cargo:rerun-if-changed=src/dispatch_aot_helpers.c");
     println!("cargo:rerun-if-changed=src/dispatch_arith.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
@@ -188,6 +189,7 @@ fn main() {
         helpers_build.file("src/dispatch_fast_w18.c");
         helpers_build.file("src/dispatch_fast_w21.c");
         helpers_build.file("src/dispatch_fast_w22.c");
+        helpers_build.file("src/dispatch_fast_w23.c");
         helpers_build.file("src/dispatch_aot_helpers.c");
         configure_common(&mut helpers_build, "-Os");
         helpers_build.compile("ibex_dispatch_helpers");
@@ -201,6 +203,7 @@ fn main() {
         build.file("src/dispatch_fast_w18.c");
         build.file("src/dispatch_fast_w21.c");
         build.file("src/dispatch_fast_w22.c");
+        build.file("src/dispatch_fast_w23.c");
         build.file("src/dispatch_aot_helpers.c");
         configure_common(&mut build, "-O3");
         build.compile("ibex_dispatch");

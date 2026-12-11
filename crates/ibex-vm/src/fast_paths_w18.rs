@@ -430,7 +430,7 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
         for e in vm.caches.for_in_cache.iter_mut() {
             if e.shape_id != 0 {
                 let n = (e.count as usize).min(16);
-                if e.keys[..n].iter().any(|&k| is_n(k)) {
+                if e.keys[..n].iter().any(|&k| is_n(k & !7)) {
                     *e = crate::abi::ForInCacheEntry::default();
                 }
             }

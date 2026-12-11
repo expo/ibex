@@ -41,6 +41,11 @@ extern int ibex_try_push_proxy_apply_frame(
     const uint64_t *call_args, uint32_t call_argc,
     CallFrame **out_nxt, const uint8_t **out_code
 );
+extern int ibex_try_coll_foreach_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
+    uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc,
+    uint32_t *io_budget, uint64_t *out_res
+);
 extern void ibex_slow_throw_proxy_set_falsy(VmState *vm) IBEX_COLD;
 extern int32_t ibex_slow_check_proxy_set_invariants(VmState *vm, uint64_t target, uint64_t key, uint64_t val) IBEX_COLD;
 extern double ibex_slow_to_number_raw(VmState *vm, uint64_t val_raw) IBEX_COLD;
@@ -857,12 +862,14 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if ((nbid >= BID_ARRAY_MAP && nbid <= BID_ARRAY_FIND) || nbid == BID_ARRAY_FIND_INDEX || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
                 int k = (nbid == BID_ARRAY_SORT)
                     ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
-                    : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res);
+                    : ((nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
+                        ? ibex_try_coll_foreach_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)
+                        : ibex_try_array_hof_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res));
                 vm->fuel_budget_left = budget;
                 if (k == 1) return out_res;
                 if (k == 2) return ETAG_UNDEFINED;

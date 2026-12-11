@@ -147,6 +147,7 @@ impl Vm {
         self.iter_obj_shape = tmpl.iter_obj_shape;
         self.iter_result_shape = tmpl.iter_result_shape;
         self.match_props_shape = 0;
+        self.state.match_props_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
         self.join.clear();
@@ -711,7 +712,7 @@ impl Vm {
         self.state.iter_proto_clean_epoch = 0;
         self.state.ta_subarray_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
-        self.state.args_shapes = [0; 9];
+        self.state.args_shapes = [0; 17];
         self.state.str_append_ext_id = u32::MAX;
         self.state.str_append_base = core::ptr::null_mut();
         self.state.obj_len_slots = [0; 4];

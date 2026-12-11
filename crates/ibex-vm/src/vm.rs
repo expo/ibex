@@ -404,7 +404,7 @@ impl Vm {
             proxy_get_shapes: [0; 4], proxy_get_slots: [0; 4],
             for_in_cache: caches.for_in_cache.as_mut_ptr(), for_in_clean_epoch: 0,
             args_cache_epoch: 0, args_iter_sv: 0, args_callee_sv: 0,
-            args_shapes: [0; 9], set_proto_shape: 0,
+            args_shapes: [0; 17], set_proto_shape: 0,
             str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
             assign_cache: caches.assign_cache.as_mut_ptr(),
@@ -418,6 +418,8 @@ impl Vm {
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
             proto_mutation_epoch: 1,
+            match_props_shape: 0,
+            match_props_pad: 0,
             jit_root_sp: core::ptr::null_mut(),
             jit_root_end: core::ptr::null_mut(),
             jit_helpers: crate::jit_rt::jit_helper_table(),
@@ -852,6 +854,7 @@ impl Vm {
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
         self.state.iter_obj_shape = self.iter_obj_shape;
         self.state.iter_result_shape = self.iter_result_shape;
+        self.state.match_props_shape = self.match_props_shape;
         if self.obj_to_str_atoms[0] != 0 {
             for i in 0..8 {
                 let a = self.obj_to_str_atoms[i] as usize;
