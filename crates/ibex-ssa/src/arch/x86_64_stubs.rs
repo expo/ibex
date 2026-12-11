@@ -276,8 +276,26 @@ impl<'a> X64Emitter<'a> {
         a.buf.bind(lbl_not_u);
         a.mov_ri64(SCR1, VAL_ETAG_NULL);
         a.cmp_rr(SCR0, SCR1);
-        a.jcc(Cc::Ne, lbl_miss);
+        let lbl_not_null = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_null);
         a.mov_ri32(SCR0, ((2u32 << 3) | SV_TAG_IMMEDIATE) as i32);
+        a.jmp(lbl_ok);
+
+        // `ETAG_SYMBOL` (`0xfffb_0000_0000_0000 | sym_id`): packs to `(sym_id << 4) | STAG_SYM_OR_CAP`
+        // when `sym_id < (1 << 28)` (React `$$typeof: REACT_ELEMENT_TYPE` in `ReactElement`!).
+        a.buf.bind(lbl_not_null);
+        a.mov_rr(SCR3, SCR0);
+        a.mov_ri64(SCR1, VAL_ETAG_MASK);
+        a.and_rr(SCR3, SCR1);
+        a.mov_ri64(SCR1, VAL_ETAG_SYMBOL);
+        a.cmp_rr(SCR3, SCR1);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR1, SCR0);
+        a.cmp32_ri(SCR1, 1 << 28);
+        a.jcc(Cc::Ae, lbl_miss);
+        a.shl32_imm(SCR1, 4);
+        a.or32_ri(SCR1, SV_TAG_SYM_OR_CAP);
+        a.mov32_rr(SCR0, SCR1);
 
         a.buf.bind(lbl_ok);
         a.mov_ri32(SCR1, 1);
@@ -1205,5 +1223,102 @@ impl<'a> X64Emitter<'a> {
         a.xor32_rr(SCR0, SCR0);
         a.buf.bind(lbl_done);
         self.store_gp(dst, SCR0);
+    }
+
+    /// Shared per-function `PutById` polymorphic `Pic4` probe subroutine (`Section::Hot`).
+    /// Inputs: `SCR0 = obj`, `SCR3 = val`, `SCR2 = ic * SIZE_PIC4`.
+    /// Outputs: `SCR1 = 1` on inline hit (nursery write or write-barrier done!), `SCR1 = 0` on miss.
+    pub(super) fn emit_put_by_id_shared_stub(&mut self, lbl_stub: super::Label) {
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_stub);
+        let lbl_miss = self.buf.new_label();
+        let lbl_hit = self.buf.new_label();
+        let lbl_wb = self.buf.new_label();
+        let lbl_ok = self.buf.new_label();
+        let pack_lbl = self.pack_sv_stub.unwrap();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR3);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rbp, super::x86_64::OFF_FM_PTR);
+            a.mov_rm64(Gpr::Rdi, Gpr::Rdi, FM_OFF_ICS as i32);
+            a.add_rr(Gpr::Rdi, SCR2);
+
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(SCR1, VAL_PTAG_MASK);
+            a.and_rr(SCR2, SCR1);
+            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, SCR1);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov32_rr(SCR2, SCR0);
+            a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
+            a.mov32_rr(SCR3, SCR1);
+            a.and32_ri(SCR3, 0xFF | C_FLAG_FROZEN);
+            a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.shr32_imm(SCR1, 16);
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_SHAPE_ID as i32);
+            a.cmp32_rr(SCR0, SCR3);
+            a.jcc(Cc::E, lbl_hit);
+            for k in 1..4 {
+                let off = (k * SIZE_PIC_ENTRY) as i32;
+                a.mov_rm32(SCR0, Gpr::Rdi, off + PIC_OFF_SHAPE_ID as i32);
+                a.cmp32_rr(SCR0, SCR3);
+                let lbl_next = a.buf.new_label();
+                a.jcc(Cc::Ne, lbl_next);
+                a.add_ri32(Gpr::Rdi, off);
+                a.jmp(lbl_hit);
+                a.buf.bind(lbl_next);
+            }
+            a.jmp(lbl_miss);
+
+            a.buf.bind(lbl_hit);
+            a.mov_rm32(SCR0, Gpr::Rdi, PIC_OFF_KIND_EPOCH as i32);
+            a.and32_ri(SCR0, 0xFF);
+            a.cmp32_ri(SCR0, C_PIC_OWN_INLINE as i32);
+            a.jcc(Cc::Ne, lbl_miss);
+            a.mov_rm32(SCR3, Gpr::Rdi, PIC_OFF_SLOT as i32);
+            a.cmp32_rr(SCR3, SCR1);
+            a.jcc(Cc::Ae, lbl_miss);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2);
+            a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+            a.call_rel(pack_lbl);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::E, lbl_miss);
+            a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);
+            a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+            a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);
+            a.mov32_rr(SCR1, SCR2);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
+            a.sub32_rr(SCR1, SCR3);
+            a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
+            a.cmp32_rr(SCR1, SCR3);
+            a.jcc(Cc::Ae, lbl_wb);
+            a.buf.bind(lbl_ok);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_miss);
+            a.xor32_rr(SCR1, SCR1);
+            a.ret();
+        }
+        self.buf.set_section(Section::Far);
+        self.buf.bind(lbl_wb);
+        X64Asm::new(&mut self.buf).sub_ri32(Gpr::Rsp, 8);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rr(Gpr::Rdi, R_VM);
+            a.mov_rm32(Gpr::Rsi, Gpr::Rbp, OFF_TMP_OUT - 8);
+        }
+        self.emit_call_helper(JitHelperId::SlowWriteBarrier);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.jmp(lbl_ok);
+        }
     }
 }

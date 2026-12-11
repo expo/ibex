@@ -187,6 +187,8 @@ pub const VAL_ETAG_UNDEFINED: u64 = ETAG_UNDEFINED;
 pub const VAL_ETAG_NULL: u64 = ETAG_NULL;
 pub const VAL_ETAG_FALSE: u64 = ETAG_BOOL;
 pub const VAL_ETAG_TRUE: u64 = ETAG_BOOL | 1;
+pub const VAL_ETAG_MASK: u64 = ibex_value::value_core::ETAG_MASK;
+pub const VAL_ETAG_SYMBOL: u64 = ibex_value::value_core::ETAG_SYMBOL;
 pub const VAL_PTAG_MASK: u64 = PTAG_MASK;
 pub const VAL_PTAG_OBJECT: u64 = PTAG_OBJECT;
 pub const VAL_PTAG_STRING: u64 = PTAG_STRING;
@@ -224,6 +226,10 @@ pub const BID_MATH_POW: u32 = 98;
 pub const BID_MATH_IMUL: u32 = 103;
 pub const BID_MATH_CLZ32: u32 = 104;
 pub const C_BID_IS_FAST_ARRAY: u16 = 408;
+pub const C_BID_ARRAY_APPEND_ITERABLE: u16 = 411;
+pub const BID_ARRAY_PUSH: u32 = 33;
+pub const VM_OFF_ARRAY_PUSH_CLEAN_EPOCH: usize =
+    core::mem::offset_of!(VmState, array_push_clean_epoch);
 
 /// Poison bit pattern written into dead `jit_root_stack` slots when `clobber_dead` is enabled
 /// (valid non-pointer `ETAG_EMPTY` sentinel so GC ignores it while accidental reads fail loudly).

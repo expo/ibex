@@ -325,3 +325,211 @@ pub(crate) fn lower_call_prop2(
         },
     )
 }
+
+/// Lower `CallProp1` (`obj.atom(a0)`) with `charCodeAt`, `Array.prototype.push`, `Math.{abs,floor,sqrt}`,
+/// and monomorphic prototype leaf inlining!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_call_prop1(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    snap: &FeedbackSnapshot,
+    specialize_str_char_code: bool,
+    specialize_math: bool,
+    bb: BlockId,
+    pc: u32,
+    post_pc: u32,
+    dst: u8,
+    obj_val: ValId,
+    a0_val: ValId,
+    atom: u16,
+    ic: u8,
+    deopt: u32,
+) -> ValId {
+    use crate::abi::{BID_ARRAY_PUSH, BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT};
+    let prop_name = view.string_to_rust(atom as u32);
+    if specialize_str_char_code
+        && prop_name.as_deref() == Some("charCodeAt")
+        && let Some(&IcHint::StringMethod { proto_mutation_epoch }) = snap.ic_hints.get(&ic)
+    {
+        hir.emit(
+            bb,
+            pc,
+            ValueType::VOID,
+            HirOp::GuardProtoEpoch {
+                expected: proto_mutation_epoch,
+                deopt,
+            },
+        );
+        let ts = ensure_tagged(hir, bb, pc, obj_val);
+        let gs = hir.emit(
+            bb,
+            pc,
+            ValueType::TAGGED_STRING,
+            HirOp::GuardInlineAsciiStr { val: ts, deopt },
+        );
+        let idx = unbox_i32(hir, bb, pc, a0_val, deopt);
+        let slen = hir.emit(
+            bb,
+            pc,
+            ValueType::i32_range(0, i32::MAX),
+            HirOp::InlineStrLen(gs),
+        );
+        hir.emit(
+            bb,
+            pc,
+            ValueType::VOID,
+            HirOp::GuardBounds {
+                idx,
+                len: slen,
+                deopt,
+            },
+        );
+        return hir.emit(
+            bb,
+            pc,
+            ValueType::i32_range(0, 255),
+            HirOp::InlineStrCharCode { str_val: gs, idx },
+        );
+    }
+    if prop_name.as_deref() == Some("push")
+        && let Some(&IcHint::ProtoMethod {
+            proto_mutation_epoch,
+            builtin_id,
+        }) = snap.ic_hints.get(&ic)
+        && builtin_id == BID_ARRAY_PUSH
+    {
+        let to = ensure_tagged(hir, bb, pc, obj_val);
+        let va0 = ensure_tagged(hir, bb, pc, a0_val);
+        return hir.emit(
+            bb,
+            pc,
+            ValueType::TAGGED_NUMBER,
+            HirOp::ArrayPushRet {
+                arr: to,
+                val: va0,
+                proto_epoch: proto_mutation_epoch,
+                deopt,
+            },
+        );
+    }
+    if specialize_math
+        && let Some(&IcHint::OwnNativeFn {
+            shape_id,
+            slot,
+            is_overflow,
+            builtin_id,
+        }) = snap.ic_hints.get(&ic)
+        && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
+    {
+        let to = ensure_tagged(hir, bb, pc, obj_val);
+        let g = hir.emit(
+            bb,
+            pc,
+            ValueType {
+                shape_id,
+                ..ValueType::TAGGED_OBJECT
+            },
+            HirOp::GuardObjShape {
+                val: to,
+                shape_id,
+                min_inline_cap: if is_overflow { 0 } else { slot + 1 },
+                deopt,
+            },
+        );
+        let nf = if is_overflow {
+            hir.emit(
+                bb,
+                pc,
+                ValueType::ANY_TAGGED,
+                HirOp::LoadObjOverflowSlot {
+                    obj: g,
+                    ov_slot: slot,
+                    deopt,
+                },
+            )
+        } else {
+            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: g, slot })
+        };
+        hir.emit(
+            bb,
+            pc,
+            ValueType::VOID,
+            HirOp::GuardNativeFn {
+                val: nf,
+                builtin_id,
+                deopt,
+            },
+        );
+        let fa = unbox_f64(hir, bb, pc, a0_val, deopt);
+        let res = match builtin_id {
+            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
+            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
+            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
+        };
+        return hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
+    }
+    if specialize_math
+        && let Some(&IcHint::ProtoMethod {
+            proto_mutation_epoch,
+            builtin_id,
+        }) = snap.ic_hints.get(&ic)
+        && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
+    {
+        hir.emit(
+            bb,
+            pc,
+            ValueType::VOID,
+            HirOp::GuardProtoEpoch {
+                expected: proto_mutation_epoch,
+                deopt,
+            },
+        );
+        let fa = unbox_f64(hir, bb, pc, a0_val, deopt);
+        let res = match builtin_id {
+            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
+            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
+            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
+        };
+        return hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
+    }
+    if let Some(&IcHint::ProtoJsMethod {
+        recv_shape_id,
+        proto_mutation_epoch,
+        fn_id: callee_fn,
+    }) = snap.ic_hints.get(&ic)
+    {
+        let to = ensure_tagged(hir, bb, pc, obj_val);
+        if let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
+            hir,
+            view,
+            snap,
+            bb,
+            pc,
+            to,
+            recv_shape_id,
+            proto_mutation_epoch,
+            callee_fn,
+            &[a0_val],
+            deopt,
+        ) {
+            return inlined;
+        }
+    }
+    let to = ensure_tagged(hir, bb, pc, obj_val);
+    let va0 = ensure_tagged(hir, bb, pc, a0_val);
+    hir.emit(
+        bb,
+        pc,
+        ValueType::ANY_TAGGED,
+        HirOp::CallProp {
+            obj: to,
+            atom,
+            ic,
+            args: vec![va0],
+            dst_bc_reg: dst,
+            bc_pc: pc,
+            post_pc,
+            deopt,
+        },
+    )
+}

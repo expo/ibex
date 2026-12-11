@@ -245,7 +245,8 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
             return None;
         }
         // Fast pre-filter before capturing live Pic4 snapshot or allocating HIR!
-        {
+        // Skip pre-filter when `IBEX_JIT_ONLY_FN` is explicitly set (for targeted benchmarking/debugging).
+        if env_only_fn.is_none() {
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();
             let meta = view.function_meta(fn_id)?;
@@ -261,12 +262,15 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
-        let compile_cfg = vm
+        let mut compile_cfg = vm
             .jit_engine_state
             .as_ref()
             .and_then(|s| s.downcast_ref::<JitEngine>())
             .map(|e| e.config)
             .unwrap_or_default();
+        if env_only_fn.is_some() {
+            compile_cfg.build.skip_profitability = true;
+        }
         let compiled = {
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();

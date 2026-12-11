@@ -125,7 +125,9 @@ fn build_and_opt_lir(
     let meta_code_len = view
         .function_meta(fn_id)
         .map_or(0, |m| m.code_len);
-    if !build_cfg::is_hir_worth_compiling(&hir, meta_code_len, hir.num_bc_regs as usize) {
+    if !cfg.build.skip_profitability
+        && !build_cfg::is_hir_worth_compiling(&hir, meta_code_len, hir.num_bc_regs as usize)
+    {
         return Err(CompileError::Build(BuildError::NotWorthCompiling));
     }
     if opt_on {

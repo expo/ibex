@@ -673,6 +673,8 @@ fn run_licm(hir: &mut HirFunction, idom: &[Option<usize>]) {
                     | HirOp::CallProp { .. }
                     | HirOp::Construct { .. }
                     | HirOp::ArrayPush { .. }
+                    | HirOp::ArrayPushRet { .. }
+                    | HirOp::CallBuiltinOp { .. }
                     | HirOp::PutById { .. }
                     | HirOp::StoreObjSlot { .. } => {
                         loop_has_call_or_gc = true;

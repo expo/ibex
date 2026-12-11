@@ -383,6 +383,13 @@ pub enum HirOp {
     AllocArrBuf { tid: u16, deopt: u32 },
     /// Push `val` onto `arr`.
     ArrayPush { arr: ValId, val: ValId, deopt: u32 },
+    /// Fast `arr.push(val)` specialized from `CallProp1`/`CallThis1` (`Array.prototype.push`):
+    /// guards `proto_mutation_epoch == expected` & `array_push_clean_epoch == proto_epoch`,
+    /// pushes inline (`PackedDouble`/`PackedValues` nursery fast-path), and returns new `length`!
+    ArrayPushRet { arr: ValId, val: ValId, proto_epoch: u32, deopt: u32 },
+    /// Generic `OP_CALL_BUILTIN` for small VM builtins (`argc <= 4`, e.g. `BID_ARRAY_APPEND_ITERABLE=411`,
+    /// `BID_COPY_DATA_PROPERTIES=574`) via `SlowCallBuiltin` (prevents cold-deopt exit in `utf8DecodeJs`!).
+    CallBuiltinOp { bid: u16, args: Vec<ValId>, deopt: u32 },
     /// Allocate a closure `fn_id` with `num_upvals` uninitialized upvalue slots (`NewClosure`).
     AllocClosure { fn_id: u16, num_upvals: u8, deopt: u32 },
     /// Allocate a 1-upvalue closure `fn_id` with initial upvalue `uv0` (`NewClosure1`).
@@ -689,9 +696,10 @@ impl HirOp {
             Self::SetClosureUpval { .. } => {
                 Effect::WRITE_UPVAL.union(Effect::MAY_GC).union(Effect::MAY_DEOPT)
             }
-            Self::ArrayPush { .. } => {
+            Self::ArrayPush { .. } | Self::ArrayPushRet { .. } => {
                 Effect::WRITE_ARR.union(Effect::MAY_GC).union(Effect::MAY_THROW).union(Effect::MAY_DEOPT)
             }
+            Self::CallBuiltinOp { .. } => Effect::CALL_ALL,
             Self::TaggedAdd { .. }
             | Self::TaggedInstanceOf { .. }
             | Self::TaggedIn { .. }
@@ -792,6 +800,7 @@ impl HirOp {
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
+            | Self::ArrayPushRet { arr: a, val: b, .. }
             | Self::SetClosureUpval { closure: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
             | Self::GetByVal { obj: a, key: b, .. } => {
@@ -829,6 +838,11 @@ impl HirOp {
             }
             Self::Construct { callee, ref args, .. } => {
                 f(callee);
+                for &a in args {
+                    f(a);
+                }
+            }
+            Self::CallBuiltinOp { ref args, .. } => {
                 for &a in args {
                     f(a);
                 }
@@ -915,6 +929,7 @@ impl HirOp {
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
             | Self::ArrayPush { arr: a, val: b, .. }
+            | Self::ArrayPushRet { arr: a, val: b, .. }
             | Self::SetClosureUpval { closure: a, val: b, .. }
             | Self::PutById { obj: a, val: b, .. }
             | Self::GetByVal { obj: a, key: b, .. } => {
@@ -952,6 +967,11 @@ impl HirOp {
             }
             Self::Construct { callee, args, .. } => {
                 f(callee);
+                for a in args.iter_mut() {
+                    f(a);
+                }
+            }
+            Self::CallBuiltinOp { args, .. } => {
                 for a in args.iter_mut() {
                     f(a);
                 }

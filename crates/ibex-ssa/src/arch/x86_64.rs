@@ -1194,6 +1194,12 @@ impl<'a> X64Emitter<'a> {
             HirOp::ArrayPush { arr, val, deopt } => {
                 self.emit_array_push(*arr, *val, *deopt);
             }
+            HirOp::ArrayPushRet { arr, val, proto_epoch, deopt } => {
+                self.emit_array_push_ret(dst, *arr, *val, *proto_epoch, *deopt);
+            }
+            HirOp::CallBuiltinOp { bid, args, deopt } => {
+                self.emit_call_builtin_op(dst, *bid, args, *deopt);
+            }
             HirOp::StoreObjSlot { obj, slot, val, deopt } => {
                 self.emit_store_obj_slot(*obj, *slot, *val, *deopt);
             }

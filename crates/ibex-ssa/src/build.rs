@@ -12,7 +12,8 @@ use crate::abi::{
     VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
 };
 use crate::build_calls::{
-    ensure_tagged, lower_call_prop2, try_lower_known_math_call, unbox_f64, unbox_i32,
+    ensure_tagged, lower_call_prop1, lower_call_prop2, try_lower_known_math_call, unbox_f64,
+    unbox_i32,
 };
 use crate::build_cfg::{
     branch_target, compute_bc_block_live_in, decoded_dst_reg, quick_profitability_precheck,
@@ -38,6 +39,7 @@ pub struct BuildConfig {
     pub specialize_str_char_code: bool,
     pub specialize_pic_shapes: bool,
     pub specialize_typed_loops: bool,
+    pub skip_profitability: bool,
 }
 
 impl Default for BuildConfig {
@@ -47,6 +49,7 @@ impl Default for BuildConfig {
             specialize_str_char_code: true,
             specialize_pic_shapes: true,
             specialize_typed_loops: true,
+            skip_profitability: false,
         }
     }
 }
@@ -84,7 +87,7 @@ pub fn build_hir(
         .function_code(&meta)
         .ok_or_else(|| BuildError::Decode("invalid code slice".into()))?;
     let insts = decode_all(code).map_err(|e| BuildError::Decode(e.to_string()))?;
-    if !quick_profitability_precheck(&insts) {
+    if !cfg.skip_profitability && !quick_profitability_precheck(&insts) {
         return Err(BuildError::NotWorthCompiling);
     }
 
@@ -1268,80 +1271,10 @@ pub fn build_hir(
                 }
                 DecodedOp::CallProp1 { dst, obj, a0, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
-                    let prop_name = view.string_to_rust(atom as u32);
-                    if cfg.specialize_str_char_code
-                        && prop_name.as_deref() == Some("charCodeAt")
-                        && let Some(&IcHint::StringMethod { proto_mutation_epoch }) = snap.ic_hints.get(&ic)
-                    {
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardProtoEpoch { expected: proto_mutation_epoch, deopt });
-                        let ts = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                        let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: ts, deopt });
-                        let idx = unbox_i32(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let slen = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::InlineStrLen(gs));
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt });
-                        let cu = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
-                        regs[dst as usize] = cu;
-                    } else if cfg.specialize_math
-                        && let Some(&IcHint::OwnNativeFn { shape_id, slot, is_overflow, builtin_id }) = snap.ic_hints.get(&ic)
-                        && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
-                    {
-                        let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                        let g = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT }, HirOp::GuardObjShape {
-                            val: to, shape_id, min_inline_cap: if is_overflow { 0 } else { slot + 1 }, deopt,
-                        });
-                        let nf = if is_overflow {
-                            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjOverflowSlot { obj: g, ov_slot: slot, deopt })
-                        } else {
-                            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: g, slot })
-                        };
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: nf, builtin_id, deopt });
-                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let res = match builtin_id {
-                            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
-                            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
-                            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
-                        };
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
-                    } else if cfg.specialize_math
-                        && let Some(&IcHint::ProtoMethod { proto_mutation_epoch, builtin_id }) = snap.ic_hints.get(&ic)
-                        && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
-                    {
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardProtoEpoch { expected: proto_mutation_epoch, deopt });
-                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let res = match builtin_id {
-                            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
-                            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
-                            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
-                        };
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
-                    } else if let Some(&IcHint::ProtoJsMethod {
-                        recv_shape_id,
-                        proto_mutation_epoch,
-                        fn_id: callee_fn,
-                    }) = snap.ic_hints.get(&ic)
-                        && let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize])
-                        && let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
-                            &mut hir,
-                            view,
-                            snap,
-                            bb,
-                            pc,
-                            to,
-                            recv_shape_id,
-                            proto_mutation_epoch,
-                            callee_fn,
-                            &[regs[a0 as usize]],
-                            deopt,
-                        )
-                    {
-                        regs[dst as usize] = inlined;
-                    } else {
-                        let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
-                        let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::CallProp {
-                            obj: to, atom, ic, args: vec![va0], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                        });
-                    }
+                    regs[dst as usize] = lower_call_prop1(
+                        &mut hir, view, snap, cfg.specialize_str_char_code, cfg.specialize_math,
+                        bb, pc, post_pc, dst, regs[obj as usize], regs[a0 as usize], atom, ic, deopt,
+                    );
                 }
                 DecodedOp::CallProp2 { dst, obj, a0, a1, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -1453,6 +1386,26 @@ pub fn build_hir(
                     let tv = ensure_tagged(&mut hir, bb, pc, regs[base as usize]);
                     let b = hir.emit(bb, pc, ValueType::UNBOXED_BOOL, HirOp::IsFastArray { val: tv });
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(b));
+                }
+                DecodedOp::CallBuiltin { dst, bid, base, argc }
+                    if argc <= 4
+                        && matches!(
+                            bid,
+                            crate::abi::C_BID_ARRAY_APPEND_ITERABLE
+                                | crate::abi::C_BID_IS_FAST_ARRAY
+                        ) =>
+                {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let mut bargs = Vec::with_capacity(argc as usize);
+                    for k in 0..argc {
+                        bargs.push(ensure_tagged(&mut hir, bb, pc, regs[(base + k) as usize]));
+                    }
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::ANY_TAGGED,
+                        HirOp::CallBuiltinOp { bid, args: bargs, deopt },
+                    );
                 }
                 _ => {
                     // Clean cold deopt fallback for unsupported opcodes (preserves 100% semantics!).

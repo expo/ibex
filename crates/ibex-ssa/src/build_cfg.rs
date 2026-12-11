@@ -76,10 +76,10 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::PutByIdx { .. }
             | DecodedOp::NewObjectWithBuffer { .. }
             | DecodedOp::NewArrayWithBuffer { .. }
-            | DecodedOp::NewClosure { .. }
-            | DecodedOp::NewClosure1 { .. }
-            | DecodedOp::SetClosureUpval { .. }
             | DecodedOp::PutOwnBySlot { .. } => pre_mem_ops += 1,
+            DecodedOp::NewClosure { .. }
+            | DecodedOp::NewClosure1 { .. }
+            | DecodedOp::SetClosureUpval { .. } => pre_helper_ops += 1,
             DecodedOp::Call { argc, .. } | DecodedOp::Construct { argc, .. } if argc <= 8 => pre_call_ops += 1,
             DecodedOp::Call0 { .. }
             | DecodedOp::Call1 { .. }
@@ -140,19 +140,29 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         }
     }
     if !has_back_branch {
-        // Allow compact pure-leaf AND compute-heavy straight-line helpers (e.g. Delaunator's
-        // `orient2d`, `_hashKey`, `_addTriangle`, `_link`, MsgPack `writeU8`/`top`, RBush `intersects`):
-        // - Either call-free with `>= 2` compute/mem ops (or `PutByVal >= 2`),
-        // - Or a short (`<= 64` insts) compute/TA helper with `pre_call_ops <= 3` and
-        //   `pre_compute_ops + pre_mem_ops >= pre_call_ops * 2` (so Math.abs/floor/inline calls
-        //   compile cleanly instead of forcing 500k JIT->C->interp roundtrips from callers!).
+        // Straight-line functions without loops ONLY beat `dispatch.c` when they do genuine
+        // numeric/bitwise/TypedArray compute (e.g. `orient2d`, `_hashKey`, `_addTriangle`, `_link`,
+        // `inCircle`, `pseudoAngle`, `intersects`, `contains`, `calcBM25Score`, `vNum`/`vStr`/`vBool`).
+        // Pure object-literal factories (`NewObjectWithBuffer + PutOwnBySlot` with 0 arithmetic, like
+        // Prettier `D2`/`kt3`/`O3`, React `ReactElement`/`createFormatContext`, GraphQL `addPath`/
+        // `buildResolveInfo`) spend ~0.1-0.3ms compiling + lose on prologue/root-stack setup vs
+        // `dispatch.c`! Keep straight-line compilation strictly to compute/TA-heavy leaves.
+        let mut pre_ta_or_idx_ops = 0usize;
+        for di in insts {
+            if matches!(
+                di.op,
+                DecodedOp::GetByVal { .. } | DecodedOp::PutByVal { .. }
+            ) {
+                pre_ta_or_idx_ops += 1;
+            }
+        }
         let small_leaf = pre_unsupported_ops == 0
-            && ((pre_call_ops == 0
-                && ((pre_compute_ops >= 2 && pre_compute_ops + pre_mem_ops >= 4) || pre_mem_ops >= 2))
+            && (pre_compute_ops >= 2 || pre_ta_or_idx_ops >= 2)
+            && ((pre_call_ops == 0 && (pre_compute_ops + pre_ta_or_idx_ops >= 2))
                 || (insts.len() <= 64
                     && pre_call_ops <= 3
-                    && pre_compute_ops + pre_mem_ops >= pre_call_ops * 2
-                    && pre_compute_ops + pre_mem_ops >= 4));
+                    && pre_compute_ops + pre_ta_or_idx_ops >= pre_call_ops * 2
+                    && pre_compute_ops + pre_ta_or_idx_ops >= 4));
         if !small_leaf {
             return false;
         }
@@ -820,7 +830,8 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::InlineStrCharCode { .. }
                 | HirOp::LoadTypedArrayElem { .. }
                 | HirOp::StoreTypedArrayElem { .. }
-                | HirOp::StoreTaElemSilentOob { .. } => {
+                | HirOp::StoreTaElemSilentOob { .. }
+                | HirOp::ArrayPushRet { .. } => {
                     native_ops += 1;
                     pure_compute_ops += 1;
                     if in_loop {
@@ -832,9 +843,6 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::StoreObjSlot { .. }
                 | HirOp::AllocObjBuf { .. }
                 | HirOp::AllocArrBuf { .. }
-                | HirOp::AllocClosure { .. }
-                | HirOp::AllocClosure1 { .. }
-                | HirOp::SetClosureUpval { .. }
                 | HirOp::GetByVal { .. }
                 | HirOp::PutByVal { .. } => {
                     native_ops += 1;
@@ -842,7 +850,10 @@ pub(crate) fn is_hir_worth_compiling(
                         loop_native_ops += 1;
                     }
                 }
-                HirOp::Call { .. } | HirOp::CallProp { .. } | HirOp::Construct { .. } => {
+                HirOp::Call { .. }
+                | HirOp::CallProp { .. }
+                | HirOp::Construct { .. }
+                | HirOp::CallBuiltinOp { .. } => {
                     helper_ops += 1;
                     call_ops += 1;
                     if in_loop {
@@ -855,6 +866,9 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::GetGlobalById { .. }
                 | HirOp::AllocObj { .. }
                 | HirOp::AllocArr { .. }
+                | HirOp::AllocClosure { .. }
+                | HirOp::AllocClosure1 { .. }
+                | HirOp::SetClosureUpval { .. }
                 | HirOp::ArrayPush { .. }
                 | HirOp::IterOpen { .. }
                 | HirOp::IterNext { .. }
@@ -881,12 +895,14 @@ pub(crate) fn is_hir_worth_compiling(
             return false;
         }
         if !has_native_loop {
-            // Allow compact straight-line compute/TA helpers (`orient2d`, `_hashKey`, `_addTriangle`,
-            // `_link`, `intersects`) when they are small (`code_len <= 256`), have strong native ops,
-            // and either 0 calls or <= 3 calls dominated by compute/TA ops (so callers stay 100% JIT!).
+            // Only compile straight-line functions with genuine numeric/bitwise/TypedArray compute
+            // (`orient2d`, `_hashKey`, `_addTriangle`, `_link`, `intersects`, `calcBM25Score`, `vNum`, `vStr`).
+            // Leave pure object-literal factories (`ReactElement`, `buildResolveInfo`, Prettier AST builders)
+            // in `dispatch.c` to eliminate cold compile tax with zero execution regression!
             let ok_straight = code_len <= 256
-                && ((call_ops == 0 && (native_ops >= 4 || (pure_compute_ops >= 2 && native_ops >= 2)))
-                    || (call_ops <= 3 && native_ops >= call_ops * 2 && (pure_compute_ops >= 4 || native_ops >= 6)));
+                && pure_compute_ops >= 2
+                && ((call_ops == 0 && native_ops >= 2)
+                    || (call_ops <= 3 && native_ops >= call_ops * 2 && pure_compute_ops >= 4));
             if !ok_straight {
                 return false;
             }
