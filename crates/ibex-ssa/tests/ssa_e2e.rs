@@ -642,6 +642,44 @@ fn jit_x86_64_wave2_virtual_obj_deopt_direct_calls_leaf_inlining_and_f64_eq() {
             acc;
             "#,
         ),
+        (
+            "wave3_string_slice_charcode_and_by_val_string_keys",
+            r#"
+            "use strict";
+            function hashSlice(s) {
+                let h = 2166136261 | 0;
+                for (let i = 0; i < s.length; i++) {
+                    h = Math.imul(h ^ s.charCodeAt(i), 16777619) | 0;
+                }
+                return h;
+            }
+            function copyByStrKey(src, keys) {
+                const out = {};
+                let sum = 0;
+                for (let i = 0; i < keys.length; i++) {
+                    const k = keys[i];
+                    const v = src[k];
+                    out[k] = v;
+                    if (typeof v === "number") sum += v;
+                }
+                return sum + out.a + out.c;
+            }
+            const bigInline = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+            const bigExt = bigInline + bigInline + bigInline + bigInline;
+            const slInline = bigInline.slice(5, 45);
+            const slExt = bigExt.slice(12, 180);
+            const obj = { a: 7, b: "hi", c: 13, d: true };
+            const keys = Object.keys(obj);
+            let acc = 0;
+            for (let k = 0; k < 25; k++) {
+                acc = (acc ^ hashSlice(slInline) ^ hashSlice(slExt)) | 0;
+                acc = (acc + copyByStrKey(obj, keys)) | 0;
+            }
+            // Also verify 2-byte slice deopt parity!
+            const u16Slice = ("hello_🚀_world_héllo_end").slice(4, 18);
+            acc + ":" + hashSlice(u16Slice);
+            "#,
+        ),
     ];
 
     for &(name, src) in cases {

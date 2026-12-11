@@ -127,8 +127,14 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             _ => pre_unsupported_ops += 1,
         }
     }
-    if !has_back_branch && (pre_unsupported_ops > 0 || pre_compute_ops + pre_mem_ops < 6) {
-        return false;
+    if !has_back_branch {
+        // Also allow compact pure-leaf methods (`pre_call_ops == 0`, `pre_unsupported_ops == 0`)
+        // with `>= 4` compute/mem ops (e.g. `vBool`, `_link` with `PutByVal >= 2`) so callers like
+        // `vObj` and Delaunator `_legalize` can dispatch direct JIT-to-JIT calls instead of C FFI!
+        let small_leaf = pre_call_ops == 0 && pre_unsupported_ops == 0 && (pre_compute_ops + pre_mem_ops >= 4 || pre_mem_ops >= 2);
+        if !small_leaf {
+            return false;
+        }
     }
     if has_back_branch && pre_call_ops > 0 && pre_compute_ops + pre_mem_ops < pre_call_ops * 2 {
         return false;

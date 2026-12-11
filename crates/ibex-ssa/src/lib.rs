@@ -80,14 +80,30 @@ impl core::fmt::Display for CompileError {
     }
 }
 
-/// Compile one `.ibc` function through the complete SSA pipeline and return its `HirFunction`,
-/// `LirFunction`, and `CompiledCode`.
-pub fn compile_function_detailed(
+/// Compile one `.ibc` function through the complete SSA pipeline for the HOST runtime JIT
+/// (only emits host-arch machine code so runtime JIT binaries never link dead cross-arch encoders!).
+#[cfg(feature = "jit")]
+pub fn compile_function_host_detailed(
     view: &ModuleView<'_>,
     fn_id: u32,
     snap: &FeedbackSnapshot,
     cfg: CompileConfig,
 ) -> Result<(HirFunction, LirFunction, CompiledCode), CompileError> {
+    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, cfg)?;
+    #[cfg(target_arch = "x86_64")]
+    let code = arch::x86_64::emit_x86_64(&hir, &lir).map_err(CompileError::Codegen)?;
+    #[cfg(target_arch = "aarch64")]
+    let code = arch::aarch64::emit_aarch64(&hir, &lir, cfg.aarch64_jscvt)
+        .map_err(CompileError::Codegen)?;
+    Ok((hir, lir, code))
+}
+
+fn build_and_opt_lir(
+    view: &ModuleView<'_>,
+    fn_id: u32,
+    snap: &FeedbackSnapshot,
+    cfg: CompileConfig,
+) -> Result<(HirFunction, LirFunction), CompileError> {
     let mut hir = build_hir(view, fn_id, snap, cfg.build).map_err(CompileError::Build)?;
     if cfg.verify_always {
         check_hir(&hir).map_err(CompileError::Verify)?;
@@ -119,6 +135,18 @@ pub fn compile_function_detailed(
     if cfg.verify_always {
         check_lir(&hir, &lir).map_err(CompileError::Verify)?;
     }
+    Ok((hir, lir))
+}
+
+/// Compile one `.ibc` function through the complete SSA pipeline and return its `HirFunction`,
+/// `LirFunction`, and `CompiledCode`.
+pub fn compile_function_detailed(
+    view: &ModuleView<'_>,
+    fn_id: u32,
+    snap: &FeedbackSnapshot,
+    cfg: CompileConfig,
+) -> Result<(HirFunction, LirFunction, CompiledCode), CompileError> {
+    let (hir, lir) = build_and_opt_lir(view, fn_id, snap, cfg)?;
     let code = match cfg.target {
         TargetArch::X86_64 => arch::x86_64::emit_x86_64(&hir, &lir),
         TargetArch::Aarch64 => arch::aarch64::emit_aarch64(&hir, &lir, cfg.aarch64_jscvt),

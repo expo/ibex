@@ -807,11 +807,24 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                             cst = cfm->aot_fn(vm, nxt, out_ret);
                             vm->aot_depth--;
 #ifdef IBEX_JIT
-                        } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH
-                            && vm->jit_fns[cfid] != NULL) {
-                            vm->jit_depth++;
-                            cst = vm->jit_fns[cfid](vm, nxt, out_ret);
-                            vm->jit_depth--;
+                        } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+                            IbexAotFn jf = vm->jit_fns[cfid];
+                            if (jf == NULL && vm->jit_hotness != NULL) {
+                                uint16_t hc = vm->jit_hotness[cfid];
+                                if (hc != 0xffffu && --vm->jit_hotness[cfid] == 0u) {
+                                    vm->fp = fp;
+                                    vm->cur_ip = fm->code + pc;
+                                    jf = ibex_slow_jit_compile(vm, cfid);
+                                    vm->fp = nxt;
+                                }
+                            }
+                            if (jf != NULL) {
+                                vm->jit_depth++;
+                                cst = jf(vm, nxt, out_ret);
+                                vm->jit_depth--;
+                            } else {
+                                cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
+                            }
 #endif
                         } else {
                             cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);

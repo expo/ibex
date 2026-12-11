@@ -29,10 +29,31 @@ impl<'a> X64Emitter<'a> {
         X64Asm::new(&mut self.buf).call_rel(lbl);
     }
 
-    /// Emit shared per-function `farcode` helper subroutines (`unpack_sv_stub`, `get_by_val_stub`,
-    /// `put_by_val_stub`). Sharing `GetByVal`/`PutByVal` shrinks large numeric/mesh functions like
-    /// Delaunay `_legalize` (`27 KB -> 4 KB`) and `update` (`116 KB -> 14 KB`) by `6×–8×` in L1i!
+    /// Emit ultra-compact 5-byte `call pack_sv_stub` packing tagged `SCR0` -> SmallValue in `SCR0`
+    /// (`SCR1 = 1` on success, `SCR1 = 0` on miss; preserves `SCR2`, clobbers `SCR1`/`SCR3`/`Rdi`/`F_SCR0`/`F_SCR1`).
+    pub(super) fn emit_pack_sv_scr0(&mut self) {
+        let lbl = match self.pack_sv_stub {
+            Some(l) => l,
+            None => {
+                let l = self.buf.new_label();
+                self.pack_sv_stub = Some(l);
+                l
+            }
+        };
+        X64Asm::new(&mut self.buf).call_rel(lbl);
+    }
+
+    /// Emit shared per-function helper subroutines (`unpack_sv_stub`, `pack_sv_stub`,
+    /// `get_by_val_stub`, `put_by_val_stub`).
     pub(super) fn emit_shared_farcode_stubs(&mut self) {
+        if self.get_by_val_stub.is_some() && self.unpack_sv_stub.is_none() {
+            let l = self.buf.new_label();
+            self.unpack_sv_stub = Some(l);
+        }
+        if self.put_by_val_stub.is_some() && self.pack_sv_stub.is_none() {
+            let l = self.buf.new_label();
+            self.pack_sv_stub = Some(l);
+        }
         if let Some(lbl_stub) = self.unpack_sv_stub {
             self.buf.set_section(Section::Far);
             self.buf.bind(lbl_stub);
@@ -138,12 +159,110 @@ impl<'a> X64Emitter<'a> {
             a.mov_ri64(SCR0, VAL_ETAG_TRUE);
             a.ret();
         }
+        if let Some(lbl_pack) = self.pack_sv_stub {
+            self.emit_pack_sv_shared_stub(lbl_pack);
+        }
         if let Some(lbl_gv) = self.get_by_val_stub {
             self.emit_get_by_val_shared_stub(lbl_gv);
         }
         if let Some(lbl_pv) = self.put_by_val_stub {
             self.emit_put_by_val_shared_stub(lbl_pv);
         }
+        #[cfg(feature = "jit")]
+        if let Some(lbl_dc) = self.direct_call_stub {
+            self.emit_direct_call_shared_stub(lbl_dc);
+        }
+    }
+
+    /// Shared `pack_sv` subroutine (`Section::Hot`).
+    /// Input: tagged `Value` in `SCR0` (preserves `SCR2`).
+    /// Output: `SCR1 = 1` & `SCR0 = SmallValue` (u32), or `SCR1 = 0` on fallback (non-SMI double / BigInt / etc.).
+    fn emit_pack_sv_shared_stub(&mut self, lbl_stub: super::Label) {
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_stub);
+        let mut a = X64Asm::new(&mut self.buf);
+        let lbl_ok = a.buf.new_label();
+        let lbl_miss = a.buf.new_label();
+        let lbl_check_tag = a.buf.new_label();
+        a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
+        a.cmp_rr(SCR0, SCR1);
+        a.jcc(Cc::Ae, lbl_check_tag);
+        a.mov_ri64(SCR1, 1u64 << 63);
+        a.cmp_rr(SCR0, SCR1);
+        a.jcc(Cc::E, lbl_miss);
+        a.movq_xmm_gpr(F_SCR0, SCR0);
+        a.cvttsd2si_r64(SCR1, F_SCR0);
+        a.cvtsi2sd_r32(F_SCR1, SCR1);
+        a.ucomisd(F_SCR0, F_SCR1);
+        a.jcc(Cc::P, lbl_miss);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR3, SCR1);
+        a.shl32_imm(SCR3, 3);
+        a.mov32_rr(Gpr::Rdi, SCR3);
+        a.sar32_imm(Gpr::Rdi, 3);
+        a.cmp32_rr(Gpr::Rdi, SCR1);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_ri32(SCR0, SV_TAG_SMI as i32);
+        a.or32_rr(SCR0, SCR3);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_check_tag);
+        a.mov_rr(SCR3, SCR0);
+        a.mov_ri64(SCR1, VAL_PTAG_MASK);
+        a.and_rr(SCR3, SCR1);
+        a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+        a.cmp_rr(SCR3, SCR1);
+        let lbl_not_obj = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_obj);
+        a.mov32_rr(SCR0, SCR0);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_not_obj);
+        a.mov_ri64(SCR1, VAL_PTAG_STRING);
+        a.cmp_rr(SCR3, SCR1);
+        let lbl_not_str = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_str);
+        a.mov32_rr(SCR0, SCR0);
+        a.mov_ri32(SCR1, SV_TAG_STRING as i32);
+        a.or32_rr(SCR0, SCR1);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_not_str);
+        a.mov_ri64(SCR1, VAL_ETAG_TRUE);
+        a.cmp_rr(SCR0, SCR1);
+        let lbl_not_t = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_t);
+        a.mov_ri32(SCR0, ((4u32 << 3) | SV_TAG_IMMEDIATE) as i32);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_not_t);
+        a.mov_ri64(SCR1, VAL_ETAG_FALSE);
+        a.cmp_rr(SCR0, SCR1);
+        let lbl_not_f = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_f);
+        a.mov_ri32(SCR0, ((3u32 << 3) | SV_TAG_IMMEDIATE) as i32);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_not_f);
+        a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
+        a.cmp_rr(SCR0, SCR1);
+        let lbl_not_u = a.buf.new_label();
+        a.jcc(Cc::Ne, lbl_not_u);
+        a.mov_ri32(SCR0, ((1u32 << 3) | SV_TAG_IMMEDIATE) as i32);
+        a.jmp(lbl_ok);
+
+        a.buf.bind(lbl_not_u);
+        a.mov_ri64(SCR1, VAL_ETAG_NULL);
+        a.cmp_rr(SCR0, SCR1);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_ri32(SCR0, ((2u32 << 3) | SV_TAG_IMMEDIATE) as i32);
+
+        a.buf.bind(lbl_ok);
+        a.mov_ri32(SCR1, 1);
+        a.ret();
+        a.buf.bind(lbl_miss);
+        a.xor32_rr(SCR1, SCR1);
+        a.ret();
     }
 
     /// Shared per-function `GetByVal` fast-path subroutine (`Section::Hot`! Called via 5-byte `call_rel`).
@@ -161,9 +280,10 @@ impl<'a> X64Emitter<'a> {
         a.mov_ri64(SCR3, VAL_PTAG_OBJECT);
         a.cmp_rr(SCR2, SCR3);
         a.jcc(Cc::Ne, lbl_miss);
+        let lbl_str_key = a.buf.new_label();
         a.mov_ri64(SCR3, 0x41E0_0000_0000_0000u64);
         a.cmp_rr(SCR1, SCR3);
-        a.jcc(Cc::Ae, lbl_miss);
+        a.jcc(Cc::Ae, lbl_str_key);
         a.movq_xmm_gpr(F_SCR0, SCR1);
         a.cvttsd2si_r64(SCR3, F_SCR0);
         a.cvtsi2sd_r32(F_SCR1, SCR3);
@@ -299,6 +419,80 @@ impl<'a> X64Emitter<'a> {
         a.buf.bind(lbl_hit);
         a.mov_ri32(SCR1, 1);
         a.ret();
+
+        // Fast string-key `by_val_get` 2-way probe (`obj[str_key]` on ordinary `CELL_OBJECT`!)
+        // Matches `inline_by_val_lookup_2way` + `inline_by_val_get_read` (`dispatch_fast_inline.h:748`)
+        // for cached-hash 1-byte string keys with exact pointer match (`be->key_str == kptr`).
+        a.buf.bind(lbl_str_key);
+        a.mov_rr(SCR2, SCR1);
+        a.mov_ri64(SCR3, VAL_PTAG_MASK);
+        a.and_rr(SCR2, SCR3);
+        a.mov_ri64(SCR3, VAL_PTAG_STRING);
+        a.cmp_rr(SCR2, SCR3);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR2, SCR0); // SCR2 = obj_off
+        a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 0); // meta
+        a.mov32_rr(SCR3, Gpr::Rdi);
+        a.and32_ri(SCR3, 0xFF);
+        a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR1, SCR1); // SCR1 = kptr
+        // Check 1-byte string with cached non-zero hash at `[cage + kptr + 8]`
+        a.mov_rm32_sib(SCR3, R_CAGE, SCR1, 1, 0);
+        a.test32_ri(SCR3, C_FLAG_TWO_BYTE);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_rm32_sib(SCR3, R_CAGE, SCR1, 1, 8); // kh = cached hash
+        a.test32_rr(SCR3, SCR3);
+        a.jcc(Cc::E, lbl_miss);
+        // base = ((sh * 2654435761) ^ (kh * 40503)) & 4094
+        a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // SCR0 = sh
+        a.imul32_rri(SCR3, SCR3, 40503);
+        a.imul32_rri(Gpr::Rdi, SCR0, 2654435761);
+        a.xor32_rr(SCR3, Gpr::Rdi);
+        a.and32_ri(SCR3, 4094);
+        a.shl32_imm(SCR3, 4); // * 16 (SIZE_BY_VAL_ENTRY)
+        a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_BY_VAL_GET as i32);
+        a.add_rr(Gpr::Rdi, SCR3);
+        // Probe way 0, then way 1: `be->shape_id == sh && be->key_str == kptr`
+        let lbl_bv_hit = a.buf.new_label();
+        let lbl_bv_way1 = a.buf.new_label();
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SHAPE_ID as i32);
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ne, lbl_bv_way1);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_KEY_STR as i32);
+        a.cmp32_rr(SCR3, SCR1);
+        a.jcc(Cc::E, lbl_bv_hit);
+        a.buf.bind(lbl_bv_way1);
+        a.add_ri32(Gpr::Rdi, SIZE_BY_VAL_ENTRY as i32);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SHAPE_ID as i32);
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_KEY_STR as i32);
+        a.cmp32_rr(SCR3, SCR1);
+        a.jcc(Cc::Ne, lbl_miss);
+
+        a.buf.bind(lbl_bv_hit);
+        // Check `(be->slot_kind >> 24) == PIC_OWN_INLINE` && `slot < icap`
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SLOT_KIND as i32);
+        a.mov32_rr(SCR0, SCR3);
+        a.shr32_imm(SCR0, 24);
+        a.cmp32_ri(SCR0, C_PIC_OWN_INLINE as i32);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.and32_ri(SCR3, 0x00FF_FFFF); // slot
+        a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 0);
+        a.shr32_imm(SCR0, 16); // icap
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ae, lbl_miss);
+        a.lea_sib(SCR2, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+        a.mov_rm32_sib(SCR0, SCR2, SCR3, 4, 0);
+        a.cmp32_ri(SCR0, SV_EMPTY_BITS as i32);
+        a.jcc(Cc::E, lbl_miss);
+        let unpack_lbl = self.unpack_sv_stub.unwrap();
+        let mut a = X64Asm::new(&mut self.buf);
+        a.call_rel(unpack_lbl);
+        a.mov_ri32(SCR1, 1);
+        a.ret();
+
         a.buf.bind(lbl_miss);
         a.xor32_rr(SCR1, SCR1);
         a.ret();
@@ -313,9 +507,8 @@ impl<'a> X64Emitter<'a> {
         let mut a = X64Asm::new(&mut self.buf);
         let lbl_miss = a.buf.new_label();
         let lbl_hit = a.buf.new_label();
-        a.mov_ri64(SCR2, VAL_FIRST_TAG_BITS);
-        a.cmp_rr(SCR3, SCR2);
-        a.jcc(Cc::Ae, lbl_miss);
+        let lbl_str_key = a.buf.new_label();
+        // Check `ov` is `PTAG_OBJECT` first, save `val` (`SCR3`) into `[rbp + OFF_TMP_OUT]`.
         a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR3);
         a.mov_rr(SCR2, SCR0);
         a.mov_ri64(SCR3, VAL_PTAG_MASK);
@@ -323,8 +516,14 @@ impl<'a> X64Emitter<'a> {
         a.mov_ri64(SCR3, VAL_PTAG_OBJECT);
         a.cmp_rr(SCR2, SCR3);
         a.jcc(Cc::Ne, lbl_miss);
+        // Dispatch numeric vs string key!
         a.mov_ri64(SCR3, 0x41E0_0000_0000_0000u64);
         a.cmp_rr(SCR1, SCR3);
+        a.jcc(Cc::Ae, lbl_str_key);
+        // Numeric path requires numeric `val` (`< FIRST_TAG_BITS`) for DoubleArray / TypedArray fast path!
+        a.mov_rm64(SCR3, Gpr::Rbp, OFF_TMP_OUT);
+        a.mov_ri64(SCR2, VAL_FIRST_TAG_BITS);
+        a.cmp_rr(SCR3, SCR2);
         a.jcc(Cc::Ae, lbl_miss);
         a.movq_xmm_gpr(F_SCR0, SCR1);
         a.cvttsd2si_r64(SCR3, F_SCR0);
@@ -432,6 +631,102 @@ impl<'a> X64Emitter<'a> {
         a.buf.bind(lbl_hit);
         a.mov_ri32(SCR1, 1);
         a.ret();
+
+        // Fast string-key `by_val_put` 2-way probe (`out[k] = val` for `PIC_OWN_INLINE` & `PIC_ADD_INLINE`!)
+        // Handles BOTH updating existing inline slots AND transitioning empty/partial shapes in-place
+        // (e.g. `out[k] = r.value` in `j4_schema`!) with zero C FFI overhead!
+        a.buf.bind(lbl_str_key);
+        a.mov_rr(SCR2, SCR1);
+        a.mov_ri64(SCR3, VAL_PTAG_MASK);
+        a.and_rr(SCR2, SCR3);
+        a.mov_ri64(SCR3, VAL_PTAG_STRING);
+        a.cmp_rr(SCR2, SCR3);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR2, SCR0); // SCR2 = obj_off
+        a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 0); // meta
+        a.mov32_rr(SCR3, Gpr::Rdi);
+        a.and32_ri(SCR3, 0xFF | C_FLAG_FROZEN);
+        a.cmp32_ri(SCR3, CELL_OBJECT as i32);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov32_rr(SCR1, SCR1); // SCR1 = kptr
+        a.mov_rm32_sib(SCR3, R_CAGE, SCR1, 1, 0);
+        a.test32_ri(SCR3, C_FLAG_TWO_BYTE);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_rm32_sib(SCR3, R_CAGE, SCR1, 1, 8); // kh
+        a.test32_rr(SCR3, SCR3);
+        a.jcc(Cc::E, lbl_miss);
+        // base = ((sh * 2654435761) ^ (kh * 40503)) & 4094
+        a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // sh
+        a.imul32_rri(SCR3, SCR3, 40503);
+        a.imul32_rri(Gpr::Rdi, SCR0, 2654435761);
+        a.xor32_rr(SCR3, Gpr::Rdi);
+        a.and32_ri(SCR3, 4094);
+        a.shl32_imm(SCR3, 4);
+        a.mov_rm64(Gpr::Rdi, R_VM, VM_OFF_BY_VAL_PUT as i32);
+        a.add_rr(Gpr::Rdi, SCR3);
+        let lbl_bp_hit = a.buf.new_label();
+        let lbl_bp_way1 = a.buf.new_label();
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SHAPE_ID as i32);
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ne, lbl_bp_way1);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_KEY_STR as i32);
+        a.cmp32_rr(SCR3, SCR1);
+        a.jcc(Cc::E, lbl_bp_hit);
+        a.buf.bind(lbl_bp_way1);
+        a.add_ri32(Gpr::Rdi, SIZE_BY_VAL_ENTRY as i32);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SHAPE_ID as i32);
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_KEY_STR as i32);
+        a.cmp32_rr(SCR3, SCR1);
+        a.jcc(Cc::Ne, lbl_miss);
+
+        a.buf.bind(lbl_bp_hit);
+        // Check `obj_off` is in nursery (so we can skip SlowWriteBarrier inside stub; tenured falls back cleanly!)
+        a.mov32_rr(SCR0, SCR2);
+        a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
+        a.sub32_rr(SCR0, SCR3);
+        a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
+        a.cmp32_rr(SCR0, SCR3);
+        a.jcc(Cc::Ae, lbl_miss);
+        // Check `bkind == PIC_OWN_INLINE || bkind == PIC_ADD_INLINE` && `slot < icap`
+        a.mov_rm32(SCR3, Gpr::Rdi, BV_OFF_SLOT_KIND as i32);
+        a.mov32_rr(SCR0, SCR3);
+        a.shr32_imm(SCR0, 24);
+        let lbl_bp_ok_kind = a.buf.new_label();
+        a.cmp32_ri(SCR0, C_PIC_OWN_INLINE as i32);
+        a.jcc(Cc::E, lbl_bp_ok_kind);
+        a.cmp32_ri(SCR0, C_PIC_ADD_INLINE as i32);
+        a.jcc(Cc::Ne, lbl_miss);
+        a.buf.bind(lbl_bp_ok_kind);
+        a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0); // save bkind
+        a.and32_ri(SCR3, 0x007F_FFFF); // slot
+        a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 0);
+        a.shr32_imm(SCR0, 16); // icap
+        a.cmp32_rr(SCR3, SCR0);
+        a.jcc(Cc::Ae, lbl_miss);
+        a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3); // save slot
+        a.mov_rm32(SCR0, Gpr::Rdi, BV_OFF_NEW_SHAPE_ID as i32);
+        a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 24, SCR0); // save new_shape_id
+        // Pack `val` (`[rbp + OFF_TMP_OUT]`) via shared `pack_sv_stub` (preserves `SCR2 = obj_off`!)
+        a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT);
+        let pack_lbl = self.pack_sv_stub.unwrap();
+        let mut a = X64Asm::new(&mut self.buf);
+        a.call_rel(pack_lbl);
+        a.test32_rr(SCR1, SCR1);
+        a.jcc(Cc::E, lbl_miss);
+        // Write packed SmallValue into `cage[obj_off + 16 + slot * 4]`
+        a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16); // slot
+        a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
+        a.mov_mr32_sib(Gpr::Rdi, SCR3, 4, 0, SCR0);
+        // If `bkind == PIC_ADD_INLINE`, transition `obj->shape_id = new_shape_id`!
+        a.mov_rm32(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8);
+        a.cmp32_ri(SCR0, C_PIC_ADD_INLINE as i32);
+        a.jcc(Cc::Ne, lbl_hit);
+        a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 24);
+        a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR3);
+        a.jmp(lbl_hit);
+
         a.buf.bind(lbl_miss);
         a.xor32_rr(SCR1, SCR1);
         a.ret();
@@ -441,85 +736,12 @@ impl<'a> X64Emitter<'a> {
         let dlbl = self.alloc_deopt_stub(deopt);
         self.load_gp(SCR2, obj);
         self.load_gp(SCR0, val);
-        let lbl_store = self.buf.new_label();
-        let lbl_check_tag = self.buf.new_label();
+        self.emit_pack_sv_scr0();
         let lbl_wb_done = self.buf.new_label();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ae, lbl_check_tag);
-            a.mov_ri64(SCR1, 1u64 << 63);
-            a.cmp_rr(SCR0, SCR1);
+            a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, dlbl);
-            a.movq_xmm_gpr(F_SCR0, SCR0);
-            a.cvttsd2si_r64(SCR1, F_SCR0);
-            a.cvtsi2sd_r32(F_SCR1, SCR1);
-            a.ucomisd(F_SCR0, F_SCR1);
-            a.jcc(Cc::P, dlbl);
-            a.jcc(Cc::Ne, dlbl);
-            a.mov32_rr(SCR3, SCR1);
-            a.shl32_imm(SCR3, 3);
-            a.mov32_rr(Gpr::Rdi, SCR3);
-            a.sar32_imm(Gpr::Rdi, 3);
-            a.cmp32_rr(Gpr::Rdi, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.mov_ri32(SCR0, SV_TAG_SMI as i32);
-            a.or32_rr(SCR0, SCR3);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_check_tag);
-            a.mov_rr(SCR3, SCR0);
-            a.mov_ri64(SCR1, VAL_PTAG_MASK);
-            a.and_rr(SCR3, SCR1);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_obj = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_obj);
-            a.mov32_rr(SCR0, SCR0);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_obj);
-            a.mov_ri64(SCR1, VAL_PTAG_STRING);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_str = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_str);
-            a.mov32_rr(SCR0, SCR0);
-            a.mov_ri32(SCR1, SV_TAG_STRING as i32);
-            a.or32_rr(SCR0, SCR1);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_str);
-            a.mov_ri64(SCR1, VAL_ETAG_TRUE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_t = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_t);
-            a.mov_ri32(SCR0, ((4u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_t);
-            a.mov_ri64(SCR1, VAL_ETAG_FALSE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_f = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_f);
-            a.mov_ri32(SCR0, ((3u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_f);
-            a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_u = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_u);
-            a.mov_ri32(SCR0, ((1u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_u);
-            a.mov_ri64(SCR1, VAL_ETAG_NULL);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ne, dlbl);
-            a.mov_ri32(SCR0, ((2u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-
-            a.buf.bind(lbl_store);
             a.mov32_rr(SCR2, SCR2);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
             a.test32_ri(SCR1, C_FLAG_FROZEN);
@@ -975,86 +1197,13 @@ impl<'a> X64Emitter<'a> {
             a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR2);
             a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3);
         }
-        // Pack `val` into SmallValue (fast inline SMI / Object / String / Bool / Undef / Null, else slow!).
+        // Pack `val` into SmallValue via shared `pack_sv_stub`!
         self.load_gp(SCR0, val);
+        self.emit_pack_sv_scr0();
         {
             let mut a = X64Asm::new(&mut self.buf);
-            let lbl_store = a.buf.new_label();
-            let lbl_check_tag = a.buf.new_label();
-            a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ae, lbl_check_tag);
-            a.mov_ri64(SCR1, 1u64 << 63);
-            a.cmp_rr(SCR0, SCR1);
+            a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
-            a.movq_xmm_gpr(F_SCR0, SCR0);
-            a.cvttsd2si_r64(SCR1, F_SCR0);
-            a.cvtsi2sd_r32(F_SCR1, SCR1);
-            a.ucomisd(F_SCR0, F_SCR1);
-            a.jcc(Cc::P, lbl_slow);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov32_rr(SCR3, SCR1);
-            a.shl32_imm(SCR3, 3);
-            a.mov32_rr(Gpr::Rdi, SCR3);
-            a.sar32_imm(Gpr::Rdi, 3);
-            a.cmp32_rr(Gpr::Rdi, SCR1);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov_ri32(SCR0, SV_TAG_SMI as i32);
-            a.or32_rr(SCR0, SCR3);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_check_tag);
-            a.mov_rr(SCR3, SCR0);
-            a.mov_ri64(SCR1, VAL_PTAG_MASK);
-            a.and_rr(SCR3, SCR1);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_obj = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_obj);
-            a.mov32_rr(SCR0, SCR0);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_obj);
-            a.mov_ri64(SCR1, VAL_PTAG_STRING);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_str = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_str);
-            a.mov32_rr(SCR0, SCR0);
-            a.mov_ri32(SCR1, SV_TAG_STRING as i32);
-            a.or32_rr(SCR0, SCR1);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_str);
-            a.mov_ri64(SCR1, VAL_ETAG_TRUE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_t = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_t);
-            a.mov_ri32(SCR0, ((4u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_t);
-            a.mov_ri64(SCR1, VAL_ETAG_FALSE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_f = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_f);
-            a.mov_ri32(SCR0, ((3u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_f);
-            a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_u = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_u);
-            a.mov_ri32(SCR0, ((1u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_u);
-            a.mov_ri64(SCR1, VAL_ETAG_NULL);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov_ri32(SCR0, ((2u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-
-            a.buf.bind(lbl_store);
             a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);  // obj_off
             a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16); // slot
             a.lea_sib(Gpr::Rdi, R_CAGE, SCR2, 1, OBJ_OFF_SLOTS as i32);
@@ -1247,83 +1396,12 @@ impl<'a> X64Emitter<'a> {
             a.cmp_rr(SCR1, SCR3);
             a.jcc(Cc::Ne, lbl_slow);
             a.mov32_rr(SCR2, SCR2); // cell_off
-            // Pack `SCR0` (`val`) -> SmallValue in `SCR0`
-            let lbl_store = a.buf.new_label();
-            let lbl_check_tag = a.buf.new_label();
-            a.mov_ri64(SCR1, VAL_FIRST_TAG_BITS);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ae, lbl_check_tag);
-            a.mov_ri64(SCR1, 1u64 << 63);
-            a.cmp_rr(SCR0, SCR1);
+        }
+        self.emit_pack_sv_scr0();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.test32_rr(SCR1, SCR1);
             a.jcc(Cc::E, lbl_slow);
-            a.movq_xmm_gpr(F_SCR0, SCR0);
-            a.cvttsd2si_r64(SCR1, F_SCR0);
-            a.cvtsi2sd_r32(F_SCR1, SCR1);
-            a.ucomisd(F_SCR0, F_SCR1);
-            a.jcc(Cc::P, lbl_slow);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov32_rr(SCR3, SCR1);
-            a.shl32_imm(SCR3, 3);
-            a.mov32_rr(Gpr::Rdi, SCR3);
-            a.sar32_imm(Gpr::Rdi, 3);
-            a.cmp32_rr(Gpr::Rdi, SCR1);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov_ri32(SCR0, SV_TAG_SMI as i32);
-            a.or32_rr(SCR0, SCR3);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_check_tag);
-            a.mov_rr(SCR3, SCR0);
-            a.mov_ri64(SCR1, VAL_PTAG_MASK);
-            a.and_rr(SCR3, SCR1);
-            a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_obj = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_obj);
-            a.mov32_rr(SCR0, SCR0);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_obj);
-            a.mov_ri64(SCR1, VAL_PTAG_STRING);
-            a.cmp_rr(SCR3, SCR1);
-            let lbl_not_str = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_str);
-            a.mov32_rr(SCR0, SCR0);
-            a.mov_ri32(SCR1, SV_TAG_STRING as i32);
-            a.or32_rr(SCR0, SCR1);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_str);
-            a.mov_ri64(SCR1, VAL_ETAG_TRUE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_t = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_t);
-            a.mov_ri32(SCR0, ((4u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_t);
-            a.mov_ri64(SCR1, VAL_ETAG_FALSE);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_f = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_f);
-            a.mov_ri32(SCR0, ((3u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_f);
-            a.mov_ri64(SCR1, VAL_ETAG_UNDEFINED);
-            a.cmp_rr(SCR0, SCR1);
-            let lbl_not_u = a.buf.new_label();
-            a.jcc(Cc::Ne, lbl_not_u);
-            a.mov_ri32(SCR0, ((1u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-            a.jmp(lbl_store);
-
-            a.buf.bind(lbl_not_u);
-            a.mov_ri64(SCR1, VAL_ETAG_NULL);
-            a.cmp_rr(SCR0, SCR1);
-            a.jcc(Cc::Ne, lbl_slow);
-            a.mov_ri32(SCR0, ((2u32 << 3) | SV_TAG_IMMEDIATE) as i32);
-
-            a.buf.bind(lbl_store);
             a.mov_mr32_sib(R_CAGE, SCR2, 1, UPVAL_OFF_VALUE as i32, SCR0);
             // Generational write barrier check on `cell_off` (`SCR2`)
             a.mov32_rr(SCR1, SCR2);

@@ -372,6 +372,13 @@ impl<'a> X64Asm<'a> {
         self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
     }
 
+    pub fn imul32_rri(&mut self, dst: Gpr, src: Gpr, imm: u32) {
+        self.rex(false, dst as u8, 0, src as u8);
+        self.buf.emit_u8(0x69);
+        self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
+        self.buf.emit_u32(imm);
+    }
+
     pub fn not32(&mut self, dst: Gpr) {
         self.rex(false, 0, 0, dst as u8);
         self.buf.emit_u8(0xF7);
@@ -412,6 +419,13 @@ impl<'a> X64Asm<'a> {
 
     pub fn shl32_imm(&mut self, dst: Gpr, imm: u8) {
         self.rex(false, 0, 0, dst as u8);
+        self.buf.emit_u8(0xC1);
+        self.buf.emit_u8(0xE0 | ((dst as u8) & 7));
+        self.buf.emit_u8(imm);
+    }
+
+    pub fn shl_imm(&mut self, dst: Gpr, imm: u8) {
+        self.rex(true, 0, 0, dst as u8);
         self.buf.emit_u8(0xC1);
         self.buf.emit_u8(0xE0 | ((dst as u8) & 7));
         self.buf.emit_u8(imm);

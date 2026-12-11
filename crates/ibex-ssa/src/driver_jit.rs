@@ -243,7 +243,7 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
         let compiled = {
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();
-            match crate::compile_function_detailed(&view, fn_id, &snap, compile_cfg) {
+            match crate::compile_function_host_detailed(&view, fn_id, &snap, compile_cfg) {
                 Ok((hir, lir, c)) => {
                     if std::env::var_os("IBEX_JIT_TRACE").is_some() {
                         eprintln!("[ibex-jit] compiled mod={mod_id} fn#{fn_id} ({}B hot, {}B far)", c.hot_len, c.farcode_len());

@@ -1387,7 +1387,7 @@ pub fn build_hir(
     if call_ops > 0 && pure_compute_ops < call_ops * 3 {
         return Err(BuildError::NotWorthCompiling);
     }
-    if !has_native_loop && (native_ops < 6 || call_ops > 0) {
+    if !has_native_loop && (native_ops < 4 || call_ops > 0) {
         return Err(BuildError::NotWorthCompiling);
     }
 

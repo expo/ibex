@@ -76,8 +76,11 @@ pub(super) struct X64Emitter<'a> {
     bb_labels: Vec<Label>,
     deopt_stubs: Vec<(Label, u32)>,
     pub(super) unpack_sv_stub: Option<Label>,
+    pub(super) pack_sv_stub: Option<Label>,
     pub(super) get_by_val_stub: Option<Label>,
     pub(super) put_by_val_stub: Option<Label>,
+    #[cfg(feature = "jit")]
+    pub(super) direct_call_stub: Option<Label>,
     frame_bytes: i32,
 }
 
@@ -98,8 +101,11 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
         bb_labels,
         deopt_stubs: Vec::new(),
         unpack_sv_stub: None,
+        pack_sv_stub: None,
         get_by_val_stub: None,
         put_by_val_stub: None,
+        #[cfg(feature = "jit")]
+        direct_call_stub: None,
         frame_bytes,
     };
     em.emit_prologue();
@@ -869,7 +875,8 @@ impl<'a> X64Emitter<'a> {
                 a.jcc(Cc::Ne, dlbl);
             }
             HirOp::GuardInlineAsciiStr { val, deopt } => {
-                // Accepts BOTH `CELL_STRING_INLINE` AND `CELL_STRING_EXTERNAL` 1-byte ASCII strings!
+                // Accepts 1-byte `CELL_STRING_INLINE`, `CELL_STRING_EXTERNAL`, AND `CELL_STRING_SLICE`
+                // (zero-copy `.slice()` substrings with 1-byte INLINE/EXTERNAL parent)!
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(SCR0, *val);
                 {
@@ -884,10 +891,19 @@ impl<'a> X64Emitter<'a> {
                     a.mov32_rr(SCR2, SCR0);
                     a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0);
                     a.and32_ri(SCR1, 0xFF | C_FLAG_TWO_BYTE);
-                    a.cmp32_ri(SCR1, CELL_STRING_INLINE as i32);
                     let lbl_ok = a.buf.new_label();
+                    a.cmp32_ri(SCR1, CELL_STRING_INLINE as i32);
                     a.jcc(Cc::E, lbl_ok);
-                    // Also allow 1-byte `CELL_STRING_EXTERNAL` (resolved via EPT in `InlineStrCharCode`!)
+                    a.cmp32_ri(SCR1, CELL_STRING_EXTERNAL as i32);
+                    a.jcc(Cc::E, lbl_ok);
+                    // Also allow 1-byte `CELL_STRING_SLICE` whose parent is `INLINE` or `EXTERNAL`!
+                    a.cmp32_ri(SCR1, CELL_STRING_SLICE as i32);
+                    a.jcc(Cc::Ne, dlbl);
+                    a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, STR_SLICE_OFF_PARENT as i32);
+                    a.mov_rm32_sib(SCR1, R_CAGE, SCR3, 1, 0);
+                    a.and32_ri(SCR1, 0xFF | C_FLAG_TWO_BYTE);
+                    a.cmp32_ri(SCR1, CELL_STRING_INLINE as i32);
+                    a.jcc(Cc::E, lbl_ok);
                     a.cmp32_ri(SCR1, CELL_STRING_EXTERNAL as i32);
                     a.jcc(Cc::Ne, dlbl);
                     a.buf.bind(lbl_ok);
@@ -939,50 +955,10 @@ impl<'a> X64Emitter<'a> {
                 builtin_id,
                 deopt,
             } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *val);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rr(SCR2, SCR0);
-                a.mov_ri64(SCR1, VAL_PTAG_MASK);
-                a.and_rr(SCR2, SCR1);
-                a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-                a.cmp_rr(SCR2, SCR1);
-                a.jcc(Cc::Ne, dlbl);
-                a.mov32_rr(SCR2, SCR0);
-                a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
-                a.cmp32_ri(SCR1, CELL_NATIVE_FN as i32);
-                a.jcc(Cc::Ne, dlbl);
-                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4);
-                a.cmp32_ri(SCR1, *builtin_id as i32);
-                a.jcc(Cc::Ne, dlbl);
+                self.emit_guard_native_fn(*val, *builtin_id, *deopt);
             }
             HirOp::GuardClosureFn { val, fn_id, deopt } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *val);
-                let mut a = X64Asm::new(&mut self.buf);
-                a.mov_rr(SCR2, SCR0);
-                a.mov_ri64(SCR1, VAL_PTAG_MASK);
-                a.and_rr(SCR2, SCR1);
-                a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
-                a.cmp_rr(SCR2, SCR1);
-                a.jcc(Cc::Ne, dlbl);
-                a.mov32_rr(SCR2, SCR0);
-                a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
-                a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
-                a.jcc(Cc::Ne, dlbl);
-                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
-                a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
-                a.cmp32_rr(SCR1, SCR3);
-                a.jcc(Cc::Ne, dlbl);
-                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
-                a.cmp32_ri(SCR1, *fn_id as i32);
-                a.jcc(Cc::Ne, dlbl);
-                // Charge exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2):
-                // if `fuel_budget_left <= 1`, deopt to interpreter at call PC so fuel refills identically!
-                a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
-                a.cmp32_ri(SCR1, 1);
-                a.jcc(Cc::Be, dlbl);
-                a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                self.emit_guard_closure_fn(*val, *fn_id, *deopt);
             }
             HirOp::Call {
                 callee,
@@ -1007,23 +983,35 @@ impl<'a> X64Emitter<'a> {
             HirOp::InlineStrCharCode { str_val, idx } => {
                 self.load_gp(SCR0, *str_val);
                 self.load_gp(SCR1, *idx);
+                let lbl_non_inline = self.buf.new_label();
                 let lbl_ext = self.buf.new_label();
                 let lbl_done = self.buf.new_label();
                 {
                     let mut a = X64Asm::new(&mut self.buf);
                     a.mov32_rr(SCR2, SCR0);
+                    a.mov32_rr(SCR1, SCR1);
                     a.movzx_rm8_sib(SCR3, R_CAGE, SCR2, 1, 0);
                     a.cmp32_ri(SCR3, CELL_STRING_INLINE as i32);
-                    a.jcc(Cc::Ne, lbl_ext);
-                    a.mov32_rr(SCR1, SCR1);
+                    a.jcc(Cc::Ne, lbl_non_inline);
+                    let lbl_load_inline = a.buf.new_label();
+                    a.buf.bind(lbl_load_inline);
                     a.add_rr(SCR2, SCR1);
                     a.movzx_rm8_sib(SCR0, R_CAGE, SCR2, 1, STR_INLINE_OFF_DATA as i32);
                     a.jmp(lbl_done);
 
+                    // Unwrap `CELL_STRING_SLICE` (`idx += slice.byte_offset`, `cell = slice.parent`)
+                    a.buf.bind(lbl_non_inline);
+                    a.cmp32_ri(SCR3, CELL_STRING_SLICE as i32);
+                    a.jcc(Cc::Ne, lbl_ext);
+                    a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, STR_SLICE_OFF_BYTE_OFF as i32);
+                    a.add32_rr(SCR1, SCR0); // idx += byte_offset
+                    a.mov_rm32_sib(SCR2, R_CAGE, SCR2, 1, STR_SLICE_OFF_PARENT as i32); // parent off
+                    a.movzx_rm8_sib(SCR3, R_CAGE, SCR2, 1, 0);
+                    a.cmp32_ri(SCR3, CELL_STRING_INLINE as i32);
+                    a.jcc(Cc::E, lbl_load_inline);
+
                     a.buf.bind(lbl_ext);
                     // External 1-byte string: read `ept_handle` at `[cage + off + STR_EXT_OFF_EPT]`.
-                    // GC EPT table (`(handle & EPT_ARENA_BIT) == 0`): `entry = vm->ept_entries[handle & EPT_INDEX_MASK]`.
-                    // Note: `EptEntry { ptr: *mut u8 (off 0), byte_len: u32 (off 8), tag_flags: u32 (off 12) }` = 16 bytes!
                     a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, STR_EXT_OFF_EPT as i32);
                     a.mov32_rr(SCR3, SCR0);
                     a.and32_ri(SCR0, ibex_heap::ept_core::EPT_INDEX_MASK);
@@ -1038,7 +1026,6 @@ impl<'a> X64Emitter<'a> {
                     a.mov_rm64(SCR2, R_VM, VM_OFF_ARENA_EPT_ENTRIES as i32);
                     a.buf.bind(lbl_load_ptr);
                     a.mov_rm64_sib(SCR2, SCR2, SCR0, 1, 0); // EptEntry.ptr
-                    a.mov32_rr(SCR1, SCR1);
                     a.movzx_rm8_sib(SCR0, SCR2, SCR1, 1, 0);
 
                     a.buf.bind(lbl_done);
