@@ -1,0 +1,597 @@
+type V8Row = {
+  id: string,
+  name: string,
+  isIbex: bool,
+  score: number,
+  label: string,
+  barPath: string,
+}
+
+type BoundaryRow = {
+  id: string,
+  name: string,
+  isIbex: bool,
+  label: string,
+  barPath: string,
+}
+
+type BoundaryMetric = {
+  key: string,
+  title: string,
+  unit: string,
+  detail: string,
+  rows: BoundaryRow[],
+}
+
+data v8Jitless: V8Row[] from "./v8-v7-jitless.json"
+data v8Jit: V8Row[] from "./v8-v7-jit.json"
+data boundaryMetrics: BoundaryMetric[] from "./boundary-benchmarks.json"
+
+routes nav:
+  home "/" render=build
+  notfound render=build
+
+component App:
+  state boundaryKey = "push-objs"
+  state dark = false
+
+  derive activeBoundary = match boundaryMetrics.find(m => m.key == boundaryKey) { case some(m) => m, case none => BoundaryMetric(key="push-objs", title="Push 10k objects", unit="µs", detail="", rows=[]) }
+
+  action pickBoundary(key: string):
+    boundaryKey = key
+
+  action toggleTheme:
+    let next = !dark
+    dark = next
+    setScheme(next ? "dark" : "light")
+
+  view:
+    column(
+      width="100%",
+      min-height="100vh",
+      color-scheme=(dark ? "dark" : "light"),
+      background-color=(dark ? "#151618" : "#ffffff"),
+      color=(dark ? "#ededf0" : "#1d2024"),
+      font-family="Inter, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif",
+      font-size=14,
+      line-height=1.4,
+      overflow-x="hidden",
+      box-sizing="border-box"
+    ):
+      head(
+        title="Ibex — The fastest JIT-less TypeScript VM, made for pairing with Rust",
+        description="Ibex is an embeddable, AOT-compilable, fuel-metered TypeScript and JavaScript VM written in Rust."
+      )
+
+      // Top bar
+      header(
+        width="100%",
+        max-width=640,
+        align-self="center",
+        padding-top=48,
+        padding-left=20,
+        padding-right=20,
+        display="flex",
+        align-items="center",
+        justify-content="space-between",
+        color="#808086",
+        font-size=12,
+        box-sizing="border-box"
+      ):
+        link(
+          href="https://github.com/expo/ibex",
+          display="flex",
+          align-items="center",
+          gap=6,
+          color="inherit",
+          text-decoration="none"
+        ):
+          svg(width=16, height=16, viewBox="0 0 24 24", fill="currentColor", aria-hidden="true"):
+            path(d="M12 1.60205C5.9225 1.60205 1 6.41965 1 12.3676C1 17.1314 4.14875 21.155 8.52125 22.5815C9.07125 22.6757 9.2775 22.3527 9.2775 22.0701C9.2775 21.8144 9.26375 20.9666 9.26375 20.065C6.5 20.5629 5.785 19.4056 5.565 18.8001C5.44125 18.4906 4.905 17.5351 4.4375 17.2794C4.0525 17.0776 3.5025 16.5797 4.42375 16.5662C5.29 16.5528 5.90875 17.3467 6.115 17.6697C7.105 19.298 8.68625 18.8404 9.31875 18.5578C9.415 17.8581 9.70375 17.3871 10.02 17.1179C7.5725 16.8488 5.015 15.9203 5.015 11.8024C5.015 10.6317 5.44125 9.66278 6.1425 8.90919C6.0325 8.64005 5.6475 7.53658 6.2525 6.05631C6.2525 6.05631 7.17375 5.77372 9.2775 7.15978C10.1575 6.91756 11.0925 6.79645 12.0275 6.79645C12.9625 6.79645 13.8975 6.91756 14.7775 7.15978C16.8813 5.76026 17.8025 6.05631 17.8025 6.05631C18.4075 7.53658 18.0225 8.64005 17.9125 8.90919C18.6138 9.66278 19.04 10.6182 19.04 11.8024C19.04 15.9337 16.4688 16.8488 14.0213 17.1179C14.42 17.4544 14.7638 18.1003 14.7638 19.1096C14.7638 20.5495 14.75 21.7068 14.75 22.0701C14.75 22.3527 14.9563 22.6891 15.5063 22.5815C17.69 21.86 19.5875 20.4865 20.9318 18.6542C22.2761 16.822 22.9994 14.6233 23 12.3676C23 6.41965 18.0775 1.60205 12 1.60205Z")
+          text("expo/ibex")
+
+        row(align-items="center", gap=10):
+          link(
+            href="https://github.com/expo/ibex/releases/tag/standalone-v0.1.1",
+            color="inherit",
+            text-decoration="none"
+          ):
+            text("Releases (v0.1.1)")
+          button(
+            press=toggleTheme,
+            appearance="none",
+            aria-label=(dark ? "Use light theme" : "Use dark theme"),
+            aria-pressed=dark,
+            testId="theme-toggle",
+            width=32,
+            height=16,
+            padding=3,
+            border-width=0,
+            border-radius=12,
+            background-color=(dark ? "#44a657" : "#d9d9e1"),
+            display="flex",
+            align-items="center",
+            cursor="pointer",
+            box-sizing="border-box"
+          ):
+            view(
+              width=10,
+              height=10,
+              border-radius=5,
+              background-color="#ffffff",
+              margin-left=(dark ? 16 : 0)
+            )
+
+      // Main column
+      main(
+        width="100%",
+        max-width=640,
+        align-self="center",
+        padding-left=20,
+        padding-right=20,
+        box-sizing="border-box"
+      ):
+        // Hero
+        section(
+          display="flex",
+          flex-direction="column",
+          align-items="center",
+          text-align="center",
+          padding-top=52,
+          padding-bottom=52
+        ):
+          if dark:
+            image(
+              "assets/ibex-dark.svg",
+              alt="Ibex mascot",
+              width=96,
+              height=96,
+              loading="eager",
+              fetchpriority="high",
+              object-fit="contain"
+            )
+          else:
+            image(
+              "assets/ibex.svg",
+              alt="Ibex mascot",
+              width=96,
+              height=96,
+              loading="eager",
+              fetchpriority="high",
+              object-fit="contain"
+            )
+          column(align-items="center", margin-top=14, margin-bottom=20):
+            h1(
+              "Ibex",
+              font-size=32,
+              line-height=1.14,
+              letter-spacing=-1.0,
+              font-weight=750,
+              margin=0
+            )
+            text(
+              "The fastest JIT-less TypeScript VM\nMade for pairing with Rust",
+              font-size=32,
+              line-height=1.14,
+              letter-spacing=-1.0,
+              font-weight=500,
+              white-space="pre-line"
+            )
+          link(
+            href="https://github.com/expo/ibex#readme",
+            background-color=(dark ? "#ededf0" : "#000000"),
+            color=(dark ? "#151618" : "#ffffff"),
+            border-radius=30,
+            padding-top=9,
+            padding-bottom=9,
+            padding-left=17,
+            padding-right=17,
+            font-size=14,
+            font-weight=500,
+            text-decoration="none"
+          ):
+            text("Get started")
+
+        // Intro + Benchmarks
+        section(aria-label="Overview"):
+          column(gap=18, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.55):
+            text("Ibex is a TypeScript VM made to pair with Rust in high-performance projects. It is the fastest known JIT-less TypeScript VM and very petite — adding it to a Rust project takes about 3 MiB.")
+            column(gap=10):
+              text("It has three levels of compilation for different use cases:")
+              ol(margin-top=0, margin-bottom=0, padding-left=20, display="flex", flex-direction="column", gap=8):
+                li:
+                  text("**Bytecode interpreter (default):** Precompile any JS/TS to `.ibc` bytecode for tiny binaries, instant startup, iOS compliance, and OTA updates.", markup="markdown")
+                li:
+                  text("**JS/TS Native AOT (`--aot`):** Compile any normal JS/TS — or just its hot paths — to native machine code running inside the same VM with the same GC.", markup="markdown")
+                li:
+                  text("**Ibex TypeScript (`.ibx.ts`):** For true C/Rust-level performance on compute-heavy workloads, write a strict, statically verified subset of TypeScript that compiles directly to native code (or plain browser JS or Wasm) with zero JS VM and no garbage collector (< 100 KiB). In many cases it runs as fast as C and Rust; on average it lands within 10–20% of idiomatic C and Rust.", markup="markdown")
+            text("Of course, you can also write the most performance-critical parts of your software directly in Rust, and this is what makes Ibex really unique. The way it stores JS/TS data structures is designed to make sharing them with Rust as easy and cheap as possible. You can bounce back and forth between TypeScript and Rust without paying a significant performance cost, making mixed-language systems feel much more seamless than usual.")
+            text("Another thing that makes Ibex unique is its built-in capability security model. When enabled, it restricts the permissions of the npm packages your project imports to exactly what you (or your agent) specify — so a compromised `left-pad` can't read your environment variables or exfiltrate data over the network.", markup="markdown")
+            column(gap=8):
+              text("Some examples of things it is great for:")
+              ul(margin-top=0, margin-bottom=0, padding-left=20, display="flex", flex-direction="column", gap=6):
+                li:
+                  text("Command-line scripts written purely in TypeScript")
+                li:
+                  text("Coding harnesses written in a mix of Rust and TypeScript")
+                li:
+                  text("Embedding in native clients — for example, Ibex powers the Exact framework on iOS, Android, macOS, and more")
+
+          // Benchmark Card 1: Standard v8-v7 suite (single view, no tabs)
+          column(
+            margin-top=40,
+            padding-top=17,
+            padding-bottom=17,
+            padding-left=16,
+            padding-right=16,
+            border-width=1,
+            border-style="solid",
+            border-color=(dark ? "#33343a" : "#e0e1e6"),
+            border-radius=8,
+            background-color=(dark ? "#1b1c20" : "#ffffff"),
+            box-sizing="border-box"
+          ):
+            h3("V8 Benchmark Suite v7", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
+            text(
+              "Standard v8-v7 (bench-v8) composite score across 7 JIT-less JavaScript VMs on Apple M5 Ultra. Higher is faster.",
+              color=(dark ? "#a1a3ad" : "#606570")
+            )
+
+            // Key stats row
+            view(
+              display="grid",
+              grid-template-columns="minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr)",
+              gap=12,
+              margin-top=22,
+              margin-bottom=22
+            ):
+              column:
+                text("6,882", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Ibex AOT · #1 JIT-less VM", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+              column:
+                text("6,552", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Ibex interpreter · 1.43× V8-noJIT", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+              column:
+                text("2.21×", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Faster than QuickJS · 1.26× Hermes", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+
+            // JIT-less VM bars
+            column(testId="v8-jitless-results", padding-top=4):
+              for r in v8Jitless key=r.id:
+                view(
+                  display="grid",
+                  grid-template-columns="minmax(124px, 152px) minmax(44px, 1fr) minmax(68px, auto)",
+                  align-items="center",
+                  min-height=44,
+                  gap=10,
+                  border-bottom-width=1,
+                  border-bottom-style="solid",
+                  border-bottom-color=(dark ? "#33343a" : "#e0e1e6"),
+                  font-size=14,
+                  testId=`v8-row-${r.id}`
+                ):
+                  row(align-items="center", gap=8, white-space="nowrap"):
+                    EngineIcon(engine=r.id, dark=dark)
+                    text(
+                      r.name,
+                      font-weight=(r.isIbex ? 600 : 400),
+                      color=(r.isIbex ? (dark ? "#ededf0" : "#1d2024") : (dark ? "#c9cbd4" : "#2e3238"))
+                    )
+                  svg(
+                    width="100%",
+                    height=12,
+                    viewBox="0 0 1000 12",
+                    preserveAspectRatio="none",
+                    aria-hidden="true"
+                  ):
+                    path(
+                      d="M0 0H1000V12H0Z",
+                      fill=(dark ? "#292a30" : "#eeeef0")
+                    )
+                    path(
+                      d=r.barPath,
+                      fill=(r.isIbex ? "#44a657" : (dark ? "#676971" : "#cdcdcf"))
+                    )
+                  text(
+                    r.label,
+                    text-align="right",
+                    white-space="nowrap",
+                    font-variant-numeric="tabular-nums",
+                    font-weight=(r.isIbex ? 600 : 400),
+                    color=(r.isIbex ? (dark ? "#ededf0" : "#1d2024") : (dark ? "#a1a3ad" : "#606570"))
+                  )
+
+            // JIT reference strip (compact)
+            column(
+              margin-top=18,
+              padding-top=12,
+              padding-bottom=10,
+              padding-left=12,
+              padding-right=12,
+              border-radius=6,
+              background-color=(dark ? "#16171a" : "#f7f7f9"),
+              gap=6
+            ):
+              text(
+                "JIT reference (same machine, full multi-tier JIT enabled)",
+                font-size=11,
+                font-weight=600,
+                color=(dark ? "#a1a3ad" : "#606570")
+              )
+              row(gap=18, flex-wrap="wrap", font-size=12, font-variant-numeric="tabular-nums"):
+                for r in v8Jit key=r.id:
+                  row(align-items="center", gap=6):
+                    EngineIcon(engine=r.id, dark=dark)
+                    text(r.name, color=(dark ? "#c9cbd4" : "#2e3238"))
+                    text(r.label, font-weight=600, color=(dark ? "#ededf0" : "#1d2024"))
+
+            // Methodology notes
+            ol(
+              margin-top=20,
+              margin-bottom=0,
+              padding-left=18,
+              color=(dark ? "#a1a3ad" : "#606570"),
+              font-size=12,
+              line-height=1.6
+            ):
+              li:
+                text("Higher is better. Standard v8-v7 (bench-v8) suite: geometric mean across Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer, RegExp, Splay, and NavierStokes.")
+              li:
+                text("Measured sequentially on Apple M5 Ultra (macOS arm64): Ibex & Ibex AOT built with Clang + Rust PGO (--max-heap-mb 512, --no-lockdown), Hermes 1.0.0 HBC (-O), Node.js v24.21 (--jitless and JIT), system JSC (--useJIT=false), QuickJS 2026-06-04, Boa 0.22.0, and Bun 1.4.2.")
+
+          // Benchmark Card 2: Rust <-> JS Boundary Communication (multi-tab, real LLP 0007 data)
+          column(
+            margin-top=24,
+            padding-top=17,
+            padding-bottom=17,
+            padding-left=16,
+            padding-right=16,
+            border-width=1,
+            border-style="solid",
+            border-color=(dark ? "#33343a" : "#e0e1e6"),
+            border-radius=8,
+            background-color=(dark ? "#1b1c20" : "#ffffff"),
+            box-sizing="border-box"
+          ):
+            h3("Rust ↔ JavaScript boundary", font-size=14, font-weight=600, margin-top=0, margin-bottom=2)
+            text(
+              "Structured object transfer between Rust and embedded script runtimes via ibex-seam. Lower is faster.",
+              color=(dark ? "#a1a3ad" : "#606570")
+            )
+
+            // Key boundary stats
+            view(
+              display="grid",
+              grid-template-columns="minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr)",
+              gap=12,
+              margin-top=22,
+              margin-bottom=24
+            ):
+              column:
+                text("197 µs", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Push 10k objects (28× faster than V8)", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+              column:
+                text("58.3 µs", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Pull 10k objects (16× faster than V8)", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+              column:
+                text("0 JSON", font-size=16, font-weight=600, line-height=1.2, margin-bottom=1, font-variant-numeric="tabular-nums")
+                text("Pre-shaped records & borrowed &str", font-size=12, line-height=1.3, color=(dark ? "#a1a3ad" : "#606570"))
+
+            // Tab bar for boundary workloads
+            row(
+              role="tablist",
+              aria-label="Rust to JavaScript boundary workload",
+              gap=14,
+              overflow-x="auto",
+              border-bottom-width=1,
+              border-bottom-style="solid",
+              border-bottom-color=(dark ? "#33343a" : "#e0e1e6")
+            ):
+              for m in boundaryMetrics key=m.key:
+                button(
+                  role="tab",
+                  id=`btab-${m.key}`,
+                  aria-controls="boundary-results",
+                  aria-selected=(m.key == boundaryKey),
+                  press=pickBoundary(m.key),
+                  testId=`btab-${m.key}`,
+                  appearance="none",
+                  background-color="transparent",
+                  border-width=0,
+                  border-bottom-width=2,
+                  border-bottom-style="solid",
+                  border-bottom-color=(m.key == boundaryKey ? (dark ? "#ededf0" : "#1d2024") : "transparent"),
+                  color=(m.key == boundaryKey ? (dark ? "#ededf0" : "#1d2024") : "#808086"),
+                  padding-top=8,
+                  padding-bottom=8,
+                  padding-left=0,
+                  padding-right=0,
+                  font-size=12,
+                  font-weight=(m.key == boundaryKey ? 600 : 400),
+                  white-space="nowrap",
+                  cursor="pointer"
+                ):
+                  text(m.title)
+
+            // Boundary bar chart rows
+            column(
+              id="boundary-results",
+              role="tabpanel",
+              aria-label=activeBoundary.title,
+              testId="boundary-results",
+              padding-top=18,
+              min-height=270
+            ):
+              for r in activeBoundary.rows key=r.id:
+                view(
+                  display="grid",
+                  grid-template-columns="minmax(136px, 168px) minmax(44px, 1fr) minmax(82px, auto)",
+                  align-items="center",
+                  min-height=44,
+                  gap=10,
+                  border-bottom-width=1,
+                  border-bottom-style="solid",
+                  border-bottom-color=(dark ? "#33343a" : "#e0e1e6"),
+                  font-size=14,
+                  testId=`boundary-row-${r.id}`
+                ):
+                  row(align-items="center", gap=8, white-space="nowrap"):
+                    EngineIcon(engine=r.id, dark=dark)
+                    text(
+                      r.name,
+                      font-weight=(r.isIbex ? 600 : 400),
+                      color=(r.isIbex ? (dark ? "#ededf0" : "#1d2024") : (dark ? "#c9cbd4" : "#2e3238"))
+                    )
+                  svg(
+                    width="100%",
+                    height=12,
+                    viewBox="0 0 1000 12",
+                    preserveAspectRatio="none",
+                    aria-hidden="true"
+                  ):
+                    path(
+                      d="M0 0H1000V12H0Z",
+                      fill=(dark ? "#292a30" : "#eeeef0")
+                    )
+                    path(
+                      d=r.barPath,
+                      fill=(r.isIbex ? "#44a657" : (dark ? "#676971" : "#cdcdcf"))
+                    )
+                  text(
+                    r.label,
+                    text-align="right",
+                    white-space="nowrap",
+                    font-variant-numeric="tabular-nums",
+                    font-weight=(r.isIbex ? 600 : 400),
+                    color=(r.isIbex ? (dark ? "#ededf0" : "#1d2024") : (dark ? "#a1a3ad" : "#606570"))
+                  )
+
+            // Boundary notes
+            ol(
+              margin-top=22,
+              margin-bottom=0,
+              padding-left=18,
+              color=(dark ? "#a1a3ad" : "#606570"),
+              font-size=12,
+              line-height=1.6
+            ):
+              li:
+                text("Lower is better.")
+              li:
+                text(activeBoundary.detail)
+              li:
+                text("Measured on Apple M5 Ultra (release, idle-CPU medians) from LLP 0007.001 & LLP 0007.002 cross-engine boundary suite comparing ibex-seam, Hermes C++ JSI, V8 135 (rusty_v8), QuickJS-NG, and LuaJIT 2.1 (C API).")
+              li:
+                link(
+                  href="https://github.com/expo/ibex/blob/main/crates/ibex-seam/examples/boundary_bench.rs",
+                  color="inherit",
+                  text-decoration="underline"
+                ):
+                  text("Reproducible harness: crates/ibex-seam/examples/boundary_bench.rs")
+
+        // Highlights
+        section(aria-labelledby="highlights", margin-top=80):
+          row(align-items="center", gap=6, margin-bottom=42):
+            svg(
+              width=15,
+              height=15,
+              viewBox="0 0 24 24",
+              fill="currentColor",
+              color=(dark ? "#a1a3ad" : "#606570"),
+              aria-hidden="true"
+            ):
+              path(d="M12.8184 3.81836C12.8184 3.60136 12.7316 3.3927 12.5781 3.23926C12.4247 3.08607 12.2168 3 12 3C11.7832 3 11.5753 3.08607 11.4219 3.23926C11.2684 3.3927 11.1816 3.60136 11.1816 3.81836V3.97656C11.1797 4.46392 11.0356 4.94029 10.7666 5.34668C10.4974 5.7531 10.115 6.07257 9.66699 6.26465C9.58678 6.29903 9.50197 6.32054 9.41602 6.33301C9.01001 6.47438 8.57369 6.50972 8.14844 6.43262C7.65693 6.3435 7.20279 6.11004 6.8457 5.76074L6.83789 5.75293L6.78418 5.69824L6.7832 5.69727C6.70727 5.62133 6.61678 5.56163 6.51758 5.52051C6.41827 5.47935 6.3116 5.45801 6.2041 5.45801C6.09678 5.45807 5.99075 5.47943 5.8916 5.52051C5.79242 5.56162 5.7019 5.62135 5.62598 5.69727L5.625 5.69824C5.54894 5.77421 5.48844 5.86457 5.44727 5.96387C5.40609 6.06319 5.38477 6.16982 5.38477 6.27734C5.38478 6.38484 5.4061 6.49152 5.44727 6.59082C5.47821 6.66541 5.52018 6.73473 5.57129 6.79688L5.625 6.85645L5.6875 6.91895C6.03672 7.27595 6.27119 7.72932 6.36035 8.2207C6.44947 8.71221 6.38919 9.21976 6.1875 9.67676L6.18652 9.67578C6.00967 10.1217 5.7102 10.5085 5.31934 10.7881C4.91144 11.0798 4.42517 11.2421 3.92383 11.2539C3.91616 11.2541 3.90806 11.2549 3.90039 11.2549H3.81836C3.60136 11.2549 3.3927 11.3407 3.23926 11.4941C3.08603 11.6475 3.00012 11.8555 3 12.0723C3 12.2892 3.08591 12.4979 3.23926 12.6514C3.3927 12.8048 3.60136 12.8906 3.81836 12.8906H3.97656C4.46402 12.8926 4.94024 13.0375 5.34668 13.3066C5.7502 13.5739 6.06727 13.9526 6.25977 14.3965H6.26074C6.4623 14.8534 6.52171 15.3602 6.43262 15.8516C6.3435 16.3431 6.11004 16.7972 5.76074 17.1543L5.75293 17.1621L5.69824 17.2158L5.69727 17.2168C5.62133 17.2927 5.56163 17.3832 5.52051 17.4824C5.47935 17.5817 5.45801 17.6884 5.45801 17.7959C5.45807 17.9032 5.47943 18.0093 5.52051 18.1084C5.56162 18.2076 5.62135 18.2981 5.69727 18.374L5.69824 18.375C5.77421 18.4511 5.86457 18.5116 5.96387 18.5527C6.06319 18.5939 6.16982 18.6152 6.27734 18.6152C6.38484 18.6152 6.49152 18.5939 6.59082 18.5527C6.69007 18.5116 6.78051 18.451 6.85645 18.375L6.91895 18.3125C7.27595 17.9633 7.72932 17.7288 8.2207 17.6396C8.71221 17.5505 9.21976 17.6108 9.67676 17.8125H9.67578C10.1218 17.9893 10.5084 18.2897 10.7881 18.6807C11.0798 19.0886 11.2421 19.5748 11.2539 20.0762C11.2541 20.0838 11.2549 20.0919 11.2549 20.0996V20.1816C11.2549 20.3986 11.3407 20.6073 11.4941 20.7607C11.6475 20.914 11.8555 20.9999 12.0723 21C12.2892 21 12.4979 20.9141 12.6514 20.7607C12.8048 20.6073 12.8906 20.3986 12.8906 20.1816V20.0234C12.8926 19.536 13.0375 19.0598 13.3066 18.6533C13.5739 18.2497 13.9524 17.9317 14.3965 17.7393L14.5693 17.6709C14.9794 17.5253 15.4213 17.4894 15.8516 17.5674C16.2817 17.6454 16.6828 17.8341 17.0156 18.1143L17.1543 18.2393L17.1621 18.2471L17.2158 18.3018L17.2168 18.3027C17.2927 18.3787 17.3832 18.4384 17.4824 18.4795C17.5817 18.5206 17.6884 18.542 17.7959 18.542C17.9032 18.5419 18.0093 18.5206 18.1084 18.4795C18.2076 18.4384 18.2981 18.3787 18.374 18.3027L18.375 18.3018C18.4511 18.2258 18.5116 18.1354 18.5527 18.0361C18.5939 17.9368 18.6152 17.8302 18.6152 17.7227C18.6152 17.6152 18.5939 17.5085 18.5527 17.4092C18.5218 17.3346 18.4798 17.2653 18.4287 17.2031L18.375 17.1436L18.3125 17.0811C17.9633 16.724 17.7288 16.2707 17.6396 15.7793C17.5617 15.3493 17.5978 14.907 17.7432 14.4971L17.8125 14.3232C18.005 13.8795 18.3221 13.5006 18.7256 13.2334C19.132 12.9643 19.6083 12.8204 20.0957 12.8184H20.1816C20.3986 12.8184 20.6073 12.7316 20.7607 12.5781C20.9139 12.4247 21 12.2168 21 12C21 11.7832 20.9139 11.5753 20.7607 11.4219C20.6073 11.2684 20.3986 11.1816 20.1816 11.1816H20.0234C19.5361 11.1797 19.0597 11.0356 18.6533 10.7666C18.2469 10.4975 17.9274 10.115 17.7354 9.66699C17.701 9.58674 17.6785 9.50202 17.666 9.41602C17.5247 9.01009 17.4903 8.57358 17.5674 8.14844C17.6565 7.65693 17.89 7.20279 18.2393 6.8457L18.2471 6.83789L18.3018 6.78418L18.3027 6.7832C18.3787 6.70727 18.4384 6.61678 18.4795 6.51758C18.5206 6.41827 18.542 6.3116 18.542 6.2041C18.5419 6.09678 18.5206 5.99075 18.4795 5.8916C18.4384 5.79242 18.3787 5.7019 18.3027 5.62598L18.3018 5.625C18.2258 5.54894 18.1354 5.48844 18.0361 5.44727C17.9368 5.40609 17.8302 5.38477 17.7227 5.38477C17.6152 5.38478 17.5085 5.4061 17.4092 5.44727C17.3346 5.47821 17.2653 5.52018 17.2031 5.57129L17.1436 5.625L17.0811 5.6875C16.724 6.03672 16.2707 6.27119 15.7793 6.36035C15.2878 6.44947 14.7802 6.38919 14.3232 6.1875V6.18652C13.8796 5.994 13.5005 5.67775 13.2334 5.27441C12.9643 4.86804 12.8204 4.39168 12.8184 3.9043V3.81836ZM14 12C14 10.8954 13.1046 10 12 10C10.8954 10 10 10.8954 10 12C10 13.1046 10.8954 14 12 14C13.1046 14 14 13.1046 14 12ZM16 12C16 14.2091 14.2091 16 12 16C9.79086 16 8 14.2091 8 12C8 9.79086 9.79086 8 12 8C14.2091 8 16 9.79086 16 12ZM14.8184 3.89648L14.8242 3.96875C14.8351 4.04036 14.8611 4.10905 14.9014 4.16992C14.9552 4.25119 15.0315 4.3151 15.1211 4.35352L15.1309 4.35742C15.2222 4.39772 15.3237 4.41033 15.4219 4.39258C15.5202 4.37475 15.6112 4.32767 15.6826 4.25781L15.7295 4.21094C15.9911 3.94918 16.3017 3.74133 16.6436 3.59961C16.9856 3.45781 17.3524 3.38477 17.7227 3.38477C18.0929 3.38477 18.4597 3.45784 18.8018 3.59961C19.1436 3.74132 19.4542 3.94922 19.7158 4.21094L19.9023 4.41602C20.0778 4.62971 20.2208 4.86867 20.3271 5.125C20.4689 5.46699 20.5419 5.8339 20.542 6.2041C20.542 6.57445 20.469 6.94206 20.3271 7.28418C20.2208 7.54051 20.0778 7.77948 19.9023 7.99316L19.7158 8.19824L19.6621 8.25293C19.5965 8.323 19.5524 8.41031 19.5352 8.50488C19.5174 8.60308 19.5291 8.70458 19.5693 8.7959C19.594 8.85186 19.6119 8.91053 19.626 8.96973C19.6615 9.01997 19.7051 9.0643 19.7568 9.09863C19.8381 9.15247 19.9337 9.18125 20.0312 9.18164H20.1816C20.929 9.18164 21.6463 9.47838 22.1748 10.0068C22.7033 10.5353 23 11.2526 23 12C23 12.7474 22.7033 13.4647 22.1748 13.9932C21.6463 14.5216 20.929 14.8184 20.1816 14.8184H20.1035L20.0312 14.8242C19.9596 14.8351 19.891 14.8611 19.8301 14.9014C19.7488 14.9552 19.6849 15.0315 19.6465 15.1211L19.6426 15.1309C19.6023 15.2222 19.5897 15.3237 19.6074 15.4219C19.6252 15.5202 19.6723 15.6112 19.7422 15.6826L19.7881 15.7285C20.0501 15.9903 20.2586 16.3014 20.4004 16.6436C20.5422 16.9856 20.6152 17.3524 20.6152 17.7227C20.6152 18.0929 20.5422 18.4597 20.4004 18.8018C20.2587 19.1436 20.0498 19.4532 19.7881 19.7148L19.7891 19.7158C19.5275 19.9777 19.2169 20.1854 18.875 20.3271C18.533 20.4689 18.1661 20.5419 17.7959 20.542C17.4255 20.542 17.0579 20.469 16.7158 20.3271C16.4595 20.2208 16.2205 20.0778 16.0068 19.9023L15.8018 19.7158L15.7471 19.6621H15.7461C15.6761 19.5968 15.5895 19.5523 15.4951 19.5352C15.3969 19.5174 15.2954 19.5291 15.2041 19.5693L15.1943 19.5742V19.5732C15.1047 19.6116 15.0275 19.6756 14.9736 19.7568C14.9198 19.8381 14.891 19.9337 14.8906 20.0312V20.1816C14.8906 20.9291 14.5939 21.6463 14.0654 22.1748C13.5369 22.7032 12.8196 23 12.0723 23C11.3251 22.9999 10.6085 22.7031 10.0801 22.1748C9.55157 21.6463 9.25488 20.9291 9.25488 20.1816V20.123L9.24707 20.0488C9.2342 19.9754 9.20585 19.9049 9.16211 19.8438C9.1038 19.7623 9.02177 19.7007 8.92773 19.666C8.90807 19.6588 8.88831 19.651 8.86914 19.6426C8.77783 19.6023 8.67634 19.5897 8.57812 19.6074C8.47982 19.6252 8.3888 19.6723 8.31738 19.7422L8.27051 19.7891C8.00889 20.0508 7.69831 20.2587 7.35645 20.4004C7.01436 20.5422 6.64764 20.6152 6.27734 20.6152C5.90706 20.6152 5.54031 20.5422 5.19824 20.4004C4.85612 20.2586 4.54494 20.0501 4.2832 19.7881V19.7871C4.02204 19.5258 3.81438 19.2163 3.67285 18.875C3.53109 18.533 3.45807 18.1661 3.45801 17.7959C3.45801 17.4255 3.53103 17.0579 3.67285 16.7158C3.81465 16.3739 4.02233 16.0633 4.28418 15.8018L4.33789 15.7471C4.40348 15.677 4.44763 15.5897 4.46484 15.4951C4.48265 15.3969 4.47089 15.2954 4.43066 15.2041L4.42578 15.1943V15.1934C4.38735 15.104 4.32423 15.0273 4.24316 14.9736C4.18212 14.9332 4.11285 14.9073 4.04102 14.8965L3.96875 14.8906H3.81836C3.07093 14.8906 2.35371 14.5939 1.8252 14.0654C1.29677 13.5369 1 12.8196 1 12.0723C1.00012 11.3251 1.2969 10.6085 1.8252 10.0801C2.35371 9.55157 3.07093 9.25488 3.81836 9.25488H3.87695C3.97714 9.25247 4.07474 9.22041 4.15625 9.16211C4.23775 9.1038 4.29935 9.02177 4.33398 8.92773L4.35742 8.86914C4.39772 8.77783 4.41033 8.67634 4.39258 8.57812C4.37475 8.47982 4.32767 8.3888 4.25781 8.31738L4.21094 8.27051V8.26953C3.94942 8.00802 3.74124 7.6981 3.59961 7.35645C3.45781 7.01437 3.38477 6.64765 3.38477 6.27734C3.38477 5.90706 3.45784 5.54031 3.59961 5.19824C3.74143 4.85612 3.94989 4.54494 4.21191 4.2832C4.47331 4.02181 4.78353 3.81447 5.125 3.67285C5.46699 3.53109 5.8339 3.45807 6.2041 3.45801C6.57445 3.45801 6.94206 3.53103 7.28418 3.67285C7.62606 3.81465 7.93666 4.02233 8.19824 4.28418L8.25098 4.33594C8.32138 4.40258 8.4094 4.44747 8.50488 4.46484C8.60307 4.48265 8.70458 4.47089 8.7959 4.43066L8.89355 4.39355C8.91862 4.38549 8.94414 4.37911 8.96973 4.37305C9.01977 4.33759 9.0644 4.29478 9.09863 4.24316C9.15175 4.16295 9.1805 4.0688 9.18164 3.97266V3.81836C9.18164 3.07097 9.47838 2.3537 10.0068 1.8252C10.5353 1.29668 11.2526 1 12 1C12.7474 1 13.4647 1.29668 13.9932 1.8252C14.5216 2.3537 14.8184 3.07097 14.8184 3.81836V3.89648Z")
+            h2("Highlights", id="highlights", font-size=14, font-weight=600, margin=0)
+            view(flex=1, height=1, background-color=(dark ? "#33343a" : "#e0e1e6"), margin-left=4)
+
+          column(gap=40):
+            article:
+              h3("Zero-copy Rust ↔ TypeScript data seam", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Stream pre-shaped records, strings, and read-only binary buffers directly between Rust and TypeScript via ibex-seam with zero JSON serialization — pushing 10,000 objects up to 28× faster than V8.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Direct TypeScript to bytecode — zero JIT, tiny footprint", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Compile .ts, .tsx, and .js in a single pass via Oxc with no bundler or tsc step. Ships as a ~2 MiB stripped runtime using ~4 MiB RAM, runs on iOS without JIT, and links 0 bytes for unused crates.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Selective native AOT, on demand", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Compile whole modules or auto-selected hot functions ahead of time to native C11 machine code. Matches JIT-class speed on app workloads and DataView scans with exact interpreter fuel parity and zero JIT.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Microsecond sandboxes built for AI agents", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Reset an isolated TypeScript realm in ~20–25 µs without containers or subprocesses. Emit live .d.ts tool definitions, return structured JSON envelopes, and checkpoint, fork, or roll back heap state instantly.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Capability security & deterministic fuel budgets", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Intrinsics are frozen and scripts have zero ambient filesystem, network, or eval authority unless you mint a revocable capability. Hard fuel limits, memory caps, and timeouts cannot be caught by try/catch.", color=(dark ? "#a1a3ad" : "#606570"))
+            article:
+              h3("Machine-checked security core & 99.98% ES2024", font-size=14, font-weight=600, margin-top=0, margin-bottom=5)
+              text("Backed by an offline-reproducible proof ledger across Verus (285 obligations), Lean 4 (42 theorems), CBMC (11 C ABI harnesses), and Z3, alongside 99.98% strict ES2024 conformance on tc39/test262.", color=(dark ? "#a1a3ad" : "#606570"))
+
+        // Footer links
+        footer(
+          display="flex",
+          flex-wrap="wrap",
+          justify-content="center",
+          gap=6,
+          font-size=12,
+          color=(dark ? "#a1a3ad" : "#606570"),
+          padding-top=64,
+          padding-bottom=82
+        ):
+          link(href="https://github.com/expo/ibex/blob/main/LICENSE", color="inherit", text-decoration="none"):
+            text("MIT license")
+          text("·")
+          link(href="https://github.com/expo/ibex/blob/main/AGENTS.md", color="inherit", text-decoration="underline"):
+            text("AGENTS.md")
+          text("·")
+          link(href="https://github.com/expo/ibex/tree/main/rules", color="inherit", text-decoration="underline"):
+            text("RULES.md")
+          text("·")
+          link(href="https://github.com/expo/ibex/blob/main/llp/0000-ibex3.explainer.md", color="inherit", text-decoration="underline"):
+            text("llp/0000-ibex3.explainer.md")
+
+      // Footer pillar illustration
+      view(
+        width="100%",
+        max-width=894,
+        align-self="center",
+        overflow="hidden",
+        line-height=0
+      ):
+        if dark:
+          image(
+            "assets/footer-dark.svg",
+            alt="",
+            width="100%",
+            aspect-ratio="894 / 452",
+            object-fit="contain",
+            display="block"
+          )
+        else:
+          image(
+            "assets/footer.svg",
+            alt="",
+            width="100%",
+            aspect-ratio="894 / 452",
+            object-fit="contain",
+            display="block"
+          )
+
+component EngineIcon(engine: string, dark: bool):
+  view:
+    if engine == "ibex3" || engine == "ibex3-aot" || engine == "ibex3-serde":
+      if dark:
+        image("assets/ibex-small-dark.svg", alt="", width=20, height=20, object-fit="contain")
+      else:
+        image("assets/ibex-small.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "quickjs":
+      image("assets/javascript.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "hermes" || engine == "static-hermes":
+      image("assets/hermes.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "bun" || engine == "bun-aot":
+      image("assets/bun.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "luajit" || engine == "luajit-c":
+      image("assets/luajit.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "jsc-jitless":
+      image("assets/jsc.svg", alt="", width=20, height=20, object-fit="contain")
+    elif engine == "boa":
+      image("assets/boa.svg", alt="", width=20, height=20, object-fit="contain")
+    else:
+      image("assets/nodejs.svg", alt="", width=20, height=20, object-fit="contain")

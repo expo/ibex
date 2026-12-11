@@ -1,0 +1,18 @@
+[
+  {
+    "id": "bun",
+    "name": "Bun (JSC JIT)",
+    "isIbex": false,
+    "score": 93038,
+    "label": "93,038",
+    "barPath": "M0 0H1000V12H0Z"
+  },
+  {
+    "id": "node",
+    "name": "Node.js (V8 JIT)",
+    "isIbex": false,
+    "score": 74813,
+    "label": "74,813",
+    "barPath": "M0 0H804V12H0Z"
+  }
+]

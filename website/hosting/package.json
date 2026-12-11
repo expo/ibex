@@ -1,0 +1,5 @@
+{
+  "name": "ibex-website-hosting",
+  "private": true,
+  "description": "The EAS Hosting project: `eas deploy --export-dir ../dist` publishes what `bun run build` built."
+}

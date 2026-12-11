@@ -1,0 +1,8 @@
+{
+  "name": "ibex-website",
+  "private": true,
+  "scripts": {
+    "build": "rm -rf dist && cargo run --manifest-path \"${EXACT3:-../../exact3}/Cargo.toml\" -p exact-cli --bin exact -- --static-web build . --out dist",
+    "start": "bunx serve dist"
+  }
+}
