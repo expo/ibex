@@ -1048,7 +1048,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &raw_args, known_closure_uv0[base as usize], deopt,
+                            &mut hir, view, snap, bb, pc, tc, cfid, &raw_args, known_closure_uv0[base as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
@@ -1077,7 +1077,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid,
+                            &mut hir, view, snap, bb, pc, tc, cfid,
                             &[regs[a0 as usize], regs[a1 as usize], regs[a2 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
@@ -1107,7 +1107,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &[], known_closure_uv0[callee as usize], deopt,
+                            &mut hir, view, snap, bb, pc, tc, cfid, &[], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
@@ -1126,7 +1126,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid, &[regs[a0 as usize]], known_closure_uv0[callee as usize], deopt,
+                            &mut hir, view, snap, bb, pc, tc, cfid, &[regs[a0 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
                         regs[dst as usize] = inlined;
@@ -1146,7 +1146,7 @@ pub fn build_hir(
                     if let Some(cfid) = hint_fn
                         && cfid != fn_id
                         && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
-                            &mut hir, view, bb, pc, tc, cfid,
+                            &mut hir, view, snap, bb, pc, tc, cfid,
                             &[regs[a0 as usize], regs[a1 as usize]], known_closure_uv0[callee as usize], deopt,
                         )
                     {
@@ -1290,6 +1290,7 @@ pub fn build_hir(
                         && let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
                             &mut hir,
                             view,
+                            snap,
                             bb,
                             pc,
                             to,
@@ -1327,6 +1328,7 @@ pub fn build_hir(
                         && let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
                             &mut hir,
                             view,
+                            snap,
                             bb,
                             pc,
                             to,

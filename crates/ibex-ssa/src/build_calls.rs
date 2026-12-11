@@ -293,6 +293,7 @@ pub(crate) fn lower_call_prop2(
         if let Some(inlined) = crate::build_inline::try_inline_proto_pure_leaf(
             hir,
             view,
+            snap,
             bb,
             pc,
             to,

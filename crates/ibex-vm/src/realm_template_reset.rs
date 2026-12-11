@@ -376,6 +376,8 @@ impl Vm {
                     jit_fns: vec![None; nf].into_boxed_slice(),
                     #[cfg(feature = "jit")]
                     jit_hotness: vec![16u16; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_evictions: vec![0u8; nf].into_boxed_slice(),
                 });
             }
         }

@@ -135,6 +135,40 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
+    // Hot-deopt adaptive recompile / eviction:
+    // If a JIT function keeps deopting at runtime (e.g. a monomorphic shape guard became
+    // polymorphic like RBush `intersects` seeing both leaf bbox & tree node, or React `fn#398`
+    // seeing a second element shape), evict the stale JIT entry after 4 deopts and allow
+    // 1 fast adaptive recompile (after 8 calls to warm polymorphic Pic4s); if it still
+    // deopts 4x after recompile, permanently fall back to `dispatch.c`!
+    #[cfg(feature = "jit")]
+    {
+        let mod_id = vm.active_module;
+        let ptrs = if let Some(m) = vm.modules.get_mut(mod_id as usize)
+            && (fn_id as usize) < m.jit_fns.len()
+            && m.jit_fns[fn_id as usize].is_some()
+        {
+            let hc = m.jit_hotness[fn_id as usize];
+            if hc > 0xFFFB {
+                m.jit_hotness[fn_id as usize] = hc - 1;
+                None
+            } else {
+                m.jit_fns[fn_id as usize] = None;
+                let prev_ev = m.jit_evictions.get(fn_id as usize).copied().unwrap_or(2);
+                if let Some(e) = m.jit_evictions.get_mut(fn_id as usize) {
+                    *e = e.saturating_add(1);
+                }
+                m.jit_hotness[fn_id as usize] = if prev_ev == 0 { 8 } else { u16::MAX };
+                Some((m.jit_fns.as_mut_ptr(), m.jit_hotness.as_mut_ptr()))
+            }
+        } else {
+            None
+        };
+        if let Some((fp_ptr, hp_ptr)) = ptrs {
+            vm.state.jit_fns = fp_ptr;
+            vm.state.jit_hotness = hp_ptr;
+        }
+    }
     status
 }
 

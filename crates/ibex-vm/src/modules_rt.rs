@@ -195,6 +195,9 @@ pub struct LoadedModule {
     /// Per-function hotness countdown (`u16::MAX` = disabled/compiled; decremented to 0 -> compile).
     #[cfg(feature = "jit")]
     pub jit_hotness: Box<[u16]>,
+    /// Per-function deopt eviction count (caps adaptive recompilation to 1 retry per function).
+    #[cfg(feature = "jit")]
+    pub jit_evictions: Box<[u8]>,
 }
 
 impl LoadedModule {
@@ -423,6 +426,8 @@ impl Vm {
             jit_fns: vec![None; nf].into_boxed_slice(),
             #[cfg(feature = "jit")]
             jit_hotness: vec![self.jit_hotness_threshold.max(1); nf].into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_evictions: vec![0u8; nf].into_boxed_slice(),
         });
         self.activate_module(mod_id);
         Ok(mod_id)

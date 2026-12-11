@@ -12,6 +12,7 @@
 
 use crate::abi::{VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED};
 use crate::hir::{BlockId, CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, ValId, ValueType};
+use crate::snapshot::{FeedbackSnapshot, IcHint};
 use ibex_bc::decode::{DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 
@@ -60,13 +61,13 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
                     && let Ok(cinsts) = decode_all(code)
                     && !cinsts.is_empty()
                     && cinsts.len() <= 80
-                    && is_pure_leaf_body(&cinsts, known_uv0.is_some())
+                    && is_pure_leaf_body(&cinsts, known_uv0.is_some(), false, false)
                 {
                     // Emit into `hir.blocks[bi].insts` temporarily and splice into `new_insts`!
                     let start_len = hir.insts.len();
                     let saved_len = hir.blocks[bi].insts.len();
                     let ret_val = lower_pure_leaf_body(
-                        hir, view, bb, bc_pc, &meta, &cinsts, args, known_uv0, deopt,
+                        hir, view, bb, bc_pc, cfid, &meta, &cinsts, None, args, known_uv0, None, deopt,
                     );
                     // Charge exact `-1` call-entry fuel (callee identity is statically proven by `AllocClosure*`!).
                     hir.emit(bb, bc_pc, ValueType::VOID, HirOp::ChargeCallFuel { deopt });
@@ -166,6 +167,7 @@ pub(crate) fn run_post_ssa_leaf_inlining(hir: &mut HirFunction, view: &ModuleVie
 pub(crate) fn try_inline_proto_pure_leaf(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
+    snap: &FeedbackSnapshot,
     bb: BlockId,
     call_pc: u32,
     recv_val: ValId,
@@ -189,7 +191,10 @@ pub(crate) fn try_inline_proto_pure_leaf(
     if insts.is_empty() || insts.len() > 80 {
         return None;
     }
-    if !is_pure_leaf_body(&insts, false) {
+    if !is_pure_leaf_body(&insts, false, true, true) {
+        return None;
+    }
+    if !callee_get_ids_have_inline_hints(&insts, callee_fn_id, snap) {
         return None;
     }
     // Emit LICM-hoistable guards FIRST (zero side effects if they deopt!).
@@ -216,7 +221,9 @@ pub(crate) fn try_inline_proto_pure_leaf(
             deopt,
         },
     );
-    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, None, deopt);
+    let ret_val = lower_pure_leaf_body(
+        hir, view, bb, call_pc, callee_fn_id, &meta, &insts, Some(recv_val), arg_vals, None, Some(snap), deopt,
+    );
     // Charge exact `-1` call-entry fuel AFTER all pure guards (deopts cleanly to `call_pc` if fuel <= 1!).
     hir.emit(
         bb,
@@ -227,7 +234,30 @@ pub(crate) fn try_inline_proto_pure_leaf(
     Some(ret_val)
 }
 
-fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst], allow_uv0: bool) -> bool {
+fn callee_get_ids_have_inline_hints(
+    insts: &[ibex_bc::decode::DecodedInst],
+    callee_fn_id: u32,
+    snap: &FeedbackSnapshot,
+) -> bool {
+    for di in insts {
+        if let DecodedOp::GetById { ic, .. } = di.op
+            && !matches!(
+                snap.callee_ic_hints.get(&(callee_fn_id, ic)),
+                Some(IcHint::MonoOwnInline { .. })
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_pure_leaf_body(
+    insts: &[ibex_bc::decode::DecodedInst],
+    allow_uv0: bool,
+    allow_this: bool,
+    allow_get_id: bool,
+) -> bool {
     let last_idx = insts.len() - 1;
     for (i, di) in insts.iter().enumerate() {
         if i == last_idx {
@@ -277,7 +307,9 @@ fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst], allow_uv0: bool) ->
                 | DecodedOp::StrictEq { .. }
                 | DecodedOp::StrictNeq { .. }
                 | DecodedOp::Not { .. }
-        ) || (allow_uv0 && matches!(di.op, DecodedOp::GetUpval { idx: 0, .. }));
+        ) || (allow_uv0 && matches!(di.op, DecodedOp::GetUpval { idx: 0, .. }))
+            || (allow_this && matches!(di.op, DecodedOp::LoadThis(_)))
+            || (allow_get_id && matches!(di.op, DecodedOp::GetById { .. }));
         if !ok {
             return false;
         }
@@ -294,6 +326,7 @@ fn is_pure_leaf_body(insts: &[ibex_bc::decode::DecodedInst], allow_uv0: bool) ->
 pub(crate) fn try_inline_pure_leaf(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
+    snap: &FeedbackSnapshot,
     bb: BlockId,
     call_pc: u32,
     callee_val: ValId,
@@ -324,10 +357,22 @@ pub(crate) fn try_inline_pure_leaf(
     {
         known_uv0 = Some(uv0);
     }
-    if !is_pure_leaf_body(&insts, known_uv0.is_some()) {
+    if !is_pure_leaf_body(&insts, known_uv0.is_some(), false, true) {
         return None;
     }
-    let ret_val = lower_pure_leaf_body(hir, view, bb, call_pc, &meta, &insts, arg_vals, known_uv0, deopt);
+    if !callee_get_ids_have_inline_hints(&insts, callee_fn_id, snap) {
+        return None;
+    }
+    // Guard closure identity & shape BEFORE decrementing call-entry fuel!
+    // Emit `GuardClosureFn` AFTER pure body ops only when no `GetById` (or use `GuardClosureFn`
+    // after lowering): Wait — all `GuardObjShape`/`GuardNum`/`LoadObjSlot` ops are side-effect-free
+    // (only read memory and jump to `deopt` on mismatch). Wait: if `callee_val` was NOT `callee_fn_id`
+    // and `arg` was not an object, `GuardObjShape` would simply deopt to `call_pc` too — same result!
+    // Putting `GuardClosureFn` LAST ensures `fuel_budget_left` is NEVER decremented if a shape or
+    // numeric guard inside the body fails and deopts back to `call_pc`!
+    let ret_val = lower_pure_leaf_body(
+        hir, view, bb, call_pc, callee_fn_id, &meta, &insts, None, arg_vals, known_uv0, Some(snap), deopt,
+    );
     hir.emit(
         bb,
         call_pc,
@@ -347,10 +392,13 @@ fn lower_pure_leaf_body(
     view: &ModuleView<'_>,
     bb: BlockId,
     call_pc: u32,
+    callee_fn_id: u32,
     meta: &ibex_bc::format::FunctionMeta,
     insts: &[ibex_bc::decode::DecodedInst],
+    recv_val: Option<ValId>,
     arg_vals: &[ValId],
     known_uv0: Option<ValId>,
+    snap: Option<&FeedbackSnapshot>,
     deopt: u32,
 ) -> ValId {
 
@@ -410,8 +458,45 @@ fn lower_pure_leaf_body(
                 ret_val = undef;
             }
             DecodedOp::Mov { dst, src } => cregs[dst as usize] = cregs[src as usize],
+            DecodedOp::LoadThis(d) => {
+                cregs[d as usize] = recv_val.unwrap_or(undef);
+            }
             DecodedOp::GetUpval { dst, idx: 0 } => {
                 cregs[dst as usize] = known_uv0.unwrap_or(undef);
+            }
+            DecodedOp::GetLength { dst, obj } => {
+                let to = ensure_tag(hir, cregs[obj as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_NUMBER, HirOp::GetLength { obj: to, deopt });
+            }
+            DecodedOp::GetById { dst, obj, ic, .. } => {
+                let to = ensure_tag(hir, cregs[obj as usize]);
+                if let Some(s) = snap
+                    && let Some(&IcHint::MonoOwnInline { shape_id, slot }) =
+                        s.callee_ic_hints.get(&(callee_fn_id, ic))
+                {
+                    let g = hir.emit(
+                        bb,
+                        call_pc,
+                        ValueType {
+                            shape_id,
+                            ..ValueType::TAGGED_OBJECT
+                        },
+                        HirOp::GuardObjShape {
+                            val: to,
+                            shape_id,
+                            min_inline_cap: slot + 1,
+                            deopt,
+                        },
+                    );
+                    cregs[dst as usize] = hir.emit(
+                        bb,
+                        call_pc,
+                        ValueType::ANY_TAGGED,
+                        HirOp::LoadObjSlot { obj: g, slot },
+                    );
+                } else {
+                    cregs[dst as usize] = undef;
+                }
             }
             DecodedOp::LoadUndef(d) => cregs[d as usize] = undef,
             DecodedOp::LoadNull(d) => {

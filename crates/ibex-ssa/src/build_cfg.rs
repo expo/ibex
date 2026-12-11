@@ -559,9 +559,15 @@ pub(crate) fn scan_bb0_invariant_hints(
     let mut reg_is_this = vec![false; nregs];
     let mut reg_ta_kind: Vec<Option<u8>> = vec![None; nregs];
     let mut reg_ta_ctor_kind: Vec<Option<u8>> = vec![None; nregs];
+    let mut reg_direct_closure: Vec<Option<u32>> = vec![None; nregs];
     for (&r, &k) in &snap.param_ta_kinds {
         if (r as usize) < nregs {
             reg_ta_kind[r as usize] = Some(k);
+        }
+    }
+    for (&r, &cfid) in &snap.param_closures {
+        if (r as usize) < nregs {
+            reg_direct_closure[r as usize] = Some(cfid);
         }
     }
     if let Some(bb0) = bb_insts.first() {
@@ -623,14 +629,19 @@ pub(crate) fn scan_bb0_invariant_hints(
                     }
                 }
                 DecodedOp::GetById { dst, obj, ic, .. } => {
-                    if (dst as usize) < nregs
-                        && (obj as usize) < nregs
-                        && reg_is_this[obj as usize]
-                        && let Some(&crate::snapshot::IcHint::MonoOwnInline { slot, .. }) =
+                    if (dst as usize) < nregs && (obj as usize) < nregs {
+                        if reg_is_this[obj as usize]
+                            && let Some(&crate::snapshot::IcHint::MonoOwnInline { slot, .. }) =
+                                snap.ic_hints.get(&ic)
+                            && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
+                        {
+                            reg_ta_kind[dst as usize] = Some(tk);
+                        }
+                        if let Some(&crate::snapshot::IcHint::ProtoJsMethod { fn_id: cfid, .. }) =
                             snap.ic_hints.get(&ic)
-                        && let Some(&tk) = snap.this_slot_ta_kinds.get(&slot)
-                    {
-                        reg_ta_kind[dst as usize] = Some(tk);
+                        {
+                            reg_direct_closure[dst as usize] = Some(cfid);
+                        }
                     }
                 }
                 DecodedOp::Mov { dst, src } => {
@@ -641,6 +652,9 @@ pub(crate) fn scan_bb0_invariant_hints(
                         }
                         if reg_ta_kind[src as usize].is_some() {
                             reg_ta_kind[dst as usize] = reg_ta_kind[src as usize];
+                        }
+                        if reg_direct_closure[src as usize].is_some() {
+                            reg_direct_closure[dst as usize] = reg_direct_closure[src as usize];
                         }
                     }
                 }
@@ -681,6 +695,11 @@ pub(crate) fn scan_bb0_invariant_hints(
             if let Some(&nbid) = snap.upval_natives.get(&ui) {
                 inv_native[r] = Some(nbid);
             }
+        }
+        if inv_closure[r].is_none()
+            && let Some(cfid) = reg_direct_closure[r]
+        {
+            inv_closure[r] = Some(cfid);
         }
         if let Some(tk) = reg_ta_kind[r] {
             inv_ta[r] = Some(tk);

@@ -60,6 +60,13 @@ pub struct FeedbackSnapshot {
     pub param_ta_kinds: HashMap<u8, u8>,
     pub this_slot_ta_kinds: HashMap<u16, u8>,
     pub upval_ta_kinds: HashMap<u8, u8>,
+    /// Observed same-module closure `fn_id` passed as entry parameter `r` (e.g. `compare` callback
+    /// in `quickselect(arr, k, left, right, compare)` -> `compareMinX`/`compareMinY`!).
+    pub param_closures: HashMap<u8, u32>,
+    /// Observed same-module `IcHint::MonoOwnInline` property slots inside the callees referenced by
+    /// `upval_closures`, `param_closures`, or `ProtoJsMethod` hints (enables speculative inlining of
+    /// property-reading helpers like `compareMinX`, `compareMinY`, `intersects`, `contains`, `_link`!).
+    pub callee_ic_hints: HashMap<(u32, u8), IcHint>,
     /// True when compiled for a live realm (`shape_id` immediates valid for `shape_generation`).
     pub live_realm: bool,
 }
@@ -79,6 +86,8 @@ impl FeedbackSnapshot {
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
+            param_closures: HashMap::new(),
+            callee_ic_hints: HashMap::new(),
             live_realm: false,
         };
         for (&(fid, slot), &kind) in pgo.ic_kinds.range((fn_id, 0)..=(fn_id, u8::MAX)) {
@@ -108,6 +117,8 @@ impl FeedbackSnapshot {
             param_ta_kinds: HashMap::new(),
             this_slot_ta_kinds: HashMap::new(),
             upval_ta_kinds: HashMap::new(),
+            param_closures: HashMap::new(),
+            callee_ic_hints: HashMap::new(),
             live_realm: true,
         };
         let Some(m) = vm.modules.get(mod_id as usize) else {
@@ -158,10 +169,17 @@ impl FeedbackSnapshot {
                 if !fregs.is_null() {
                     for r in 0..argc {
                         let v = unsafe { *fregs.add(r) };
-                        if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT
-                            && let Some(k) = classify_ta_off((v as u32) as usize)
-                        {
-                            snap.param_ta_kinds.insert(r as u8, k);
+                        if (v & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
+                            let off = (v as u32) as usize;
+                            if let Some(k) = classify_ta_off(off) {
+                                snap.param_ta_kinds.insert(r as u8, k);
+                            } else if off != 0 && off + 24 <= cl_len {
+                                let h = unsafe { *(cage.add(off) as *const ibex_heap::CellHeader) };
+                                let cmod = unsafe { *(cage.add(off + 20) as *const u32) };
+                                if h.kind() == Some(ibex_heap::CellKind::Closure) && cmod == mod_id {
+                                    snap.param_closures.insert(r as u8, h.extra);
+                                }
+                            }
                         }
                     }
                 }
@@ -233,6 +251,40 @@ impl FeedbackSnapshot {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+        // Also capture live monomorphic IC hints for small candidate inlining callees
+        // (`upval_closures`, `param_closures`, and `ProtoJsMethod` targets)!
+        let mut candidate_callees: Vec<u32> = Vec::new();
+        for &cfid in snap.upval_closures.values() {
+            if cfid != fn_id && !candidate_callees.contains(&cfid) {
+                candidate_callees.push(cfid);
+            }
+        }
+        for &cfid in snap.param_closures.values() {
+            if cfid != fn_id && !candidate_callees.contains(&cfid) {
+                candidate_callees.push(cfid);
+            }
+        }
+        for hint in snap.ic_hints.values() {
+            if let &IcHint::ProtoJsMethod { fn_id: cfid, .. } = hint
+                && cfid != fn_id
+                && !candidate_callees.contains(&cfid)
+            {
+                candidate_callees.push(cfid);
+            }
+        }
+        if let Some(m) = vm.modules.get(mod_id as usize) {
+            for cfid in candidate_callees {
+                if let Some(cpics) = m.ics_storage.get(cfid as usize)
+                    && cpics.len() <= 16
+                {
+                    for (cslot, cpic) in cpics.iter().enumerate() {
+                        if let Some(chint) = classify_live_pic(vm, cpic, cur_epoch, snap.proto_mutation_epoch) {
+                            snap.callee_ic_hints.insert((cfid, cslot as u8), chint);
                         }
                     }
                 }
