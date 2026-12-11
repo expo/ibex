@@ -367,7 +367,23 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         }
                     } else {
                         self.emit_script_var_hoists()?;
-                        self.statements(&program.body)?;
+                        let idx = (!self.analysis.is_cjs && program.source_type.is_script())
+                            .then(|| {
+                                program.body.iter().rposition(|s| {
+                                    !matches!(s, Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_))
+                                })
+                            })
+                            .flatten()
+                            .filter(|&i| matches!(program.body[i], Statement::ExpressionStatement(_)));
+                        if let Some(i) = idx && let Statement::ExpressionStatement(e) = &program.body[i] {
+                            self.statements(&program.body[..i])?;
+                            let val = self.expr(&e.expression)?;
+                            self.statements(&program.body[i + 1..])?;
+                            self.emit(Opcode::Ret, &[val]);
+                            fell_through = false;
+                        } else {
+                            self.statements(&program.body)?;
+                        }
                     }
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
