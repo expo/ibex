@@ -47,7 +47,13 @@ impl<'a> X64Emitter<'a> {
     /// Emit shared per-function helper subroutines (`unpack_sv_stub`, `pack_sv_stub`,
     /// `get_by_val_stub`, `put_by_val_stub`, `direct_call_stub`).
     pub(super) fn emit_shared_farcode_stubs(&mut self) {
-        if (self.get_by_val_stub.is_some() || self.get_by_id_stub.is_some())
+        #[cfg(feature = "jit")]
+        let need_unpack_for_dc = self.direct_call_stub.is_some();
+        #[cfg(not(feature = "jit"))]
+        let need_unpack_for_dc = false;
+        if (self.get_by_val_stub.is_some()
+            || self.get_by_id_stub.is_some()
+            || need_unpack_for_dc)
             && self.unpack_sv_stub.is_none()
         {
             let l = self.buf.new_label();

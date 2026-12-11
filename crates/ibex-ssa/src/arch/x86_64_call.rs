@@ -110,6 +110,7 @@ impl<'a> X64Emitter<'a> {
         let lbl_miss = self.buf.new_label();
         let lbl_ret_ok = self.buf.new_label();
         let lbl_check_native = self.buf.new_label();
+        let unpack_lbl = self.unpack_sv_stub.unwrap();
         {
             let mut a = X64Asm::new(&mut self.buf);
             // Pack `(post_pc << 32) | (dst_bc_reg << 16) | argc` into `SCR0` and `push SCR0` (1 push -> 16B aligned!!).
@@ -274,10 +275,12 @@ impl<'a> X64Emitter<'a> {
             a.lea(Gpr::Rdx, Gpr::Rbp, OFF_TMP_OUT);
             a.call_r(Gpr::R11);
             a.mov_rm64(R_CAGE, R_VM, VM_OFF_CAGE_BASE as i32);
-            // Invalidate per-frame TypedArray cache across any JS call (callee may trigger GC/detach!).
-            a.xor32_rr(Gpr::R11, Gpr::R11);
-            for k in 0..4 {
-                a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, Gpr::R11);
+            // Invalidate per-frame TypedArray cache ONLY if this function actually uses it!
+            if self.uses_ta_cache {
+                a.xor32_rr(Gpr::R11, Gpr::R11);
+                for k in 0..4 {
+                    a.mov_mr32(Gpr::Rbp, super::x86_64::OFF_TA_CACHE_0 - k * 24, Gpr::R11);
+                }
             }
         }
         self.emit_restore_alloc_caller_gprs();
@@ -293,8 +296,9 @@ impl<'a> X64Emitter<'a> {
             a.ret();
 
             // Fast zero-safepoint `CELL_NATIVE_FN` branch (`argc <= 3`, e.g. `Map.prototype.{get,set,has,keys}`,
-            // `Array.prototype.push/slice`, `String.prototype.slice/indexOf/startsWith`, `Set.prototype.has`):
-            // calls `ibex_try_call_native_fast` directly without entering `CompactCall*Noleaf`!
+            // `Array.prototype.{push,pop,slice}`, `Array.isArray`, `String.prototype.{slice,indexOf,startsWith}`):
+            // Inline `Array.prototype.pop()` (0-arg) and `Array.isArray(x)` (1-arg) right in hot asm,
+            // and dispatch all other fast natives directly to `ibex_try_call_native_fast`!
             a.buf.bind(lbl_check_native);
             a.cmp32_ri(SCR1, CELL_NATIVE_FN as i32);
             a.jcc(Cc::Ne, lbl_miss);
@@ -302,6 +306,117 @@ impl<'a> X64Emitter<'a> {
             a.cmp32_ri(SCR3, 3);
             a.jcc(Cc::A, lbl_miss);
             a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // nbid = CellHeader.extra
+            let lbl_not_is_arr = a.buf.new_label();
+            a.cmp32_ri(SCR1, BID_ARRAY_IS_ARRAY as i32);
+            a.jcc(Cc::Ne, lbl_not_is_arr);
+            // Inline `Array.isArray(args[0])`!
+            a.test32_rr(SCR3, SCR3);
+            let lbl_ia_false = a.buf.new_label();
+            let lbl_ia_true = a.buf.new_label();
+            a.jcc(Cc::E, lbl_ia_false);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(Gpr::Rdi, VAL_PTAG_MASK);
+            a.and_rr(SCR2, Gpr::Rdi);
+            a.mov_ri64(Gpr::Rdi, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, Gpr::Rdi);
+            a.jcc(Cc::Ne, lbl_ia_false);
+            a.mov32_rr(SCR2, SCR0);
+            a.movzx_rm8_sib(SCR0, R_CAGE, SCR2, 1, 0);
+            a.cmp32_ri(SCR0, CELL_ARRAY as i32);
+            a.jcc(Cc::E, lbl_ia_true);
+            a.cmp32_ri(SCR0, ibex_heap::CellKind::Proxy as i32);
+            a.jcc(Cc::E, lbl_miss);
+            a.buf.bind(lbl_ia_false);
+            a.mov_ri64(SCR0, VAL_ETAG_FALSE);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+            a.buf.bind(lbl_ia_true);
+            a.mov_ri64(SCR0, VAL_ETAG_TRUE);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_is_arr);
+            // Inline `Array.prototype.pop()` (0-arg fast path, handles PackedDouble & PackedValues
+            // directly in hot asm without C FFI — hot in RBush `multiSelect`/`search`/`_all` & Prettier!).
+            let lbl_not_pop = a.buf.new_label();
+            a.cmp32_ri(SCR1, BID_ARRAY_POP as i32);
+            a.jcc(Cc::Ne, lbl_not_pop);
+            a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 8); // tv = arr
+            a.mov_rr(SCR2, SCR0);
+            a.mov_ri64(Gpr::Rdi, VAL_PTAG_MASK);
+            a.and_rr(SCR2, Gpr::Rdi);
+            a.mov_ri64(Gpr::Rdi, VAL_PTAG_OBJECT);
+            a.cmp_rr(SCR2, Gpr::Rdi);
+            a.jcc(Cc::Ne, lbl_not_pop);
+            a.mov32_rr(SCR2, SCR0); // arr_off
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, 0); // meta
+            a.mov32_rr(SCR0, Gpr::Rdi);
+            a.and32_ri(SCR0, 0xFF | C_FLAG_FROZEN | C_FLAG_ARRAY_HAS_INDEX_PROPS);
+            a.cmp32_ri(SCR0, CELL_ARRAY as i32);
+            a.jcc(Cc::Ne, lbl_not_pop);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, ARR_OFF_PROPS as i32);
+            a.test32_rr(SCR0, SCR0);
+            a.jcc(Cc::Ne, lbl_not_pop);
+            a.mov_rm32_sib(SCR0, R_CAGE, SCR2, 1, 4); // len
+            let lbl_pop_empty = a.buf.new_label();
+            a.test32_rr(SCR0, SCR0);
+            a.jcc(Cc::E, lbl_pop_empty);
+            a.sub_ri32(SCR0, 1); // nlen = len - 1
+            a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, ARR_OFF_STORAGE as i32); // st_off
+            a.test32_rr(SCR3, SCR3);
+            a.jcc(Cc::E, lbl_not_pop);
+            a.shr32_imm(Gpr::Rdi, 16); // ek
+            a.test32_rr(Gpr::Rdi, Gpr::Rdi);
+            let lbl_pop_sv = a.buf.new_label();
+            a.jcc(Cc::Ne, lbl_pop_sv);
+            // PackedDouble (`ek == 0`)
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR3, 1, DA_OFF_LEN as i32);
+            a.cmp32_rr(SCR0, Gpr::Rdi);
+            a.jcc(Cc::Ae, lbl_not_pop);
+            a.mov_mr32_sib(R_CAGE, SCR3, 1, DA_OFF_LEN as i32, SCR0);
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR0);
+            a.lea_sib(SCR2, R_CAGE, SCR3, 1, DA_OFF_DATA as i32);
+            a.mov_rm64_sib(SCR0, SCR2, SCR0, 8, 0);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_pop_sv);
+            a.cmp32_ri(Gpr::Rdi, 1); // PackedValues (`ek == 1`, zero holes!)
+            a.jcc(Cc::Ne, lbl_not_pop);
+            a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR3, 1, SVA_OFF_LEN as i32);
+            a.cmp32_rr(SCR0, Gpr::Rdi);
+            a.jcc(Cc::Ae, lbl_not_pop);
+            a.mov_mr32_sib(R_CAGE, SCR3, 1, SVA_OFF_LEN as i32, SCR0);
+            a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR0);
+            a.lea_sib(SCR2, R_CAGE, SCR3, 1, SVA_OFF_DATA as i32);
+            a.mov_rm32_sib(SCR0, SCR2, SCR0, 4, 0);
+            a.call_rel(unpack_lbl);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_pop_empty);
+            a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
+            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+            a.xor32_rr(Gpr::Rax, Gpr::Rax);
+            a.add_ri32(Gpr::Rsp, 8);
+            a.mov_ri32(SCR1, 1);
+            a.ret();
+
+            a.buf.bind(lbl_not_pop);
+            a.movzx_rm16(SCR3, Gpr::Rsp, 0); // reload argc (may have been clobbered by pop check!)
             a.cmp32_ri(SCR1, 200); // BID_INVOKE_HOST_CAP (200) & BID_INVOKE_EXTERNAL_NATIVE (201) -> slow
             a.jcc(Cc::E, lbl_miss);
             a.cmp32_ri(SCR1, 201);

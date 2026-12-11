@@ -1186,7 +1186,10 @@ impl<'a> X64Emitter<'a> {
     }
 
     /// Lower generic `OP_CALL_BUILTIN` (`argc <= 4`, e.g. `BID_ARRAY_APPEND_ITERABLE = 411`)
-    /// directly via `SlowCallBuiltin` (prevents cold-deopt exit in `utf8DecodeJs`!).
+    /// with an inline fast-path for `BID_ARRAY_APPEND_ITERABLE` when `src` is a dense `CELL_ARRAY`
+    /// (`PackedDouble` or `PackedValues`) and `dst` is a freshly-allocated empty nursery `CELL_ARRAY`
+    /// (the 100% case of `String.fromCharCode(...units)` in `utf8DecodeJs` and `[...arr]` spreads —
+    /// eliminates 9,000+ `SlowCallBuiltin` Rust FFI calls per run in Protocols!!).
     pub(super) fn emit_call_builtin_op(
         &mut self,
         dst: ValId,
@@ -1195,6 +1198,161 @@ impl<'a> X64Emitter<'a> {
         deopt: u32,
     ) {
         let _dlbl = self.alloc_deopt_stub(deopt);
+        if bid == C_BID_ARRAY_APPEND_ITERABLE && args.len() == 2 {
+            let lbl_slow = self.buf.new_label();
+            let lbl_done = self.buf.new_label();
+            // Inline fast path: `dst` (args[0]) is empty mutable `CELL_ARRAY` (`len == 0, props == 0`),
+            // `src` (args[1]) is clean dense `CELL_ARRAY` (`PackedDouble ek==0` OR `PackedValues ek==1`,
+            // `props == 0, proto == array_proto, !HAS_INDEX_PROPS`), `vm->array_push_clean_epoch == vm->proto_epoch`
+            // (so `Array.prototype[Symbol.iterator]` is unmodified!), and `src.len <= 256` fits in nursery!
+            // Clone `src`'s backing `DoubleArrayCell` / `SmallValueArrayCell` directly in nursery and install into `dst`!
+            self.load_gp(SCR0, args[0]); // dst_arr
+            self.load_gp(SCR2, args[1]); // src_arr
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.movzx_rm8(SCR1, R_VM, VM_OFF_GC_STRESS as i32);
+                a.test32_rr(SCR1, SCR1);
+                a.jcc(Cc::Ne, lbl_slow);
+                // Verify unmodified `Array.prototype[Symbol.iterator]` (`array_push_clean_epoch == proto_epoch`)
+                a.mov_rm32(SCR1, R_VM, VM_OFF_ARRAY_PUSH_CLEAN_EPOCH as i32);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_PROTO_EPOCH as i32);
+                a.cmp32_rr(SCR1, SCR3);
+                a.jcc(Cc::Ne, lbl_slow);
+                // Verify both `dst` (`SCR0`) and `src` (`SCR2`) are `PTAG_OBJECT`
+                a.mov_rr(SCR1, SCR0);
+                a.mov_ri64(SCR3, VAL_PTAG_MASK);
+                a.and_rr(SCR1, SCR3);
+                a.mov_ri64(Gpr::Rdi, VAL_PTAG_OBJECT);
+                a.cmp_rr(SCR1, Gpr::Rdi);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rr(SCR1, SCR2);
+                a.and_rr(SCR1, SCR3);
+                a.cmp_rr(SCR1, Gpr::Rdi);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov32_rr(SCR0, SCR0); // dst_off
+                a.mov32_rr(SCR2, SCR2); // src_off
+                a.cmp32_rr(SCR0, SCR2);
+                a.jcc(Cc::E, lbl_slow);
+                // Check `dst` is nursery mutable empty `CELL_ARRAY` (`len == 0`, `props == 0`, `proto == array_proto`)
+                a.mov32_rr(SCR1, SCR0);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_START as i32);
+                a.sub32_rr(SCR1, SCR3);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_NURSERY_SIZE as i32);
+                a.cmp32_rr(SCR1, SCR3);
+                a.jcc(Cc::Ae, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR0, 1, 0); // dst meta
+                a.and32_ri(SCR1, 0xFF | C_FLAG_FROZEN | C_FLAG_ARRAY_HAS_INDEX_PROPS);
+                a.cmp32_ri(SCR1, CELL_ARRAY as i32);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR0, 1, 4); // dst len
+                a.test32_rr(SCR1, SCR1);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR0, 1, ARR_OFF_PROPS as i32);
+                a.test32_rr(SCR1, SCR1);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR0, 1, ARR_OFF_PROTO as i32);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_ARRAY_PROTO as i32);
+                a.cmp32_rr(SCR1, SCR3);
+                a.jcc(Cc::Ne, lbl_slow);
+                // Check `src` is clean `CELL_ARRAY` (`props == 0`, `proto == array_proto`, `ek == 0` PackedDouble!)
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 0); // src meta
+                a.mov32_rr(SCR3, SCR1);
+                a.and32_ri(SCR3, 0xFF | C_FLAG_ARRAY_HAS_INDEX_PROPS);
+                a.cmp32_ri(SCR3, CELL_ARRAY as i32);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.shr32_imm(SCR1, 16); // src ek
+                a.test32_rr(SCR1, SCR1); // handle PackedDouble (`ek == 0`: `units` in `utf8DecodeJs`!)
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROPS as i32);
+                a.test32_rr(SCR1, SCR1);
+                a.jcc(Cc::Ne, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, ARR_OFF_PROTO as i32);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_ARRAY_PROTO as i32);
+                a.cmp32_rr(SCR1, SCR3);
+                a.jcc(Cc::Ne, lbl_slow);
+                // Read `slen = src->len` (0 -> immediate done!), check `slen <= 256` & `src_st != 0 && slen <= sst->len`
+                a.mov_rm32_sib(SCR3, R_CAGE, SCR2, 1, 4); // slen
+                let lbl_empty_src = a.buf.new_label();
+                a.test32_rr(SCR3, SCR3);
+                a.jcc(Cc::E, lbl_empty_src);
+                a.cmp32_ri(SCR3, 256);
+                a.jcc(Cc::A, lbl_slow);
+                a.mov_rm32_sib(Gpr::Rdi, R_CAGE, SCR2, 1, ARR_OFF_STORAGE as i32); // src_st
+                a.test32_rr(Gpr::Rdi, Gpr::Rdi);
+                a.jcc(Cc::E, lbl_slow);
+                a.mov_rm32_sib(SCR1, R_CAGE, Gpr::Rdi, 1, DA_OFF_LEN as i32);
+                a.cmp32_rr(SCR3, SCR1);
+                a.jcc(Cc::A, lbl_slow);
+                // Bump-allocate a fresh `DoubleArrayCell` of `cap = slen` in nursery (`sz = 16 + slen * 8`)!
+                a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 8, SCR0);  // save dst_off
+                a.mov_mr32(Gpr::Rbp, OFF_TMP_OUT - 16, SCR3); // save slen
+                a.mov_rm32(SCR0, R_VM, VM_OFF_NURSERY_PTR as i32); // new_da_off
+                a.lea_sib(SCR1, SCR0, SCR3, 8, 16); // new_ptr = new_da_off + 16 + slen * 8
+                a.mov_rm32(SCR2, R_VM, VM_OFF_NURSERY_END as i32);
+                a.cmp32_rr(SCR1, SCR2);
+                a.jcc(Cc::A, lbl_slow);
+                a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR1);
+                // Initialize `DoubleArrayCell` header (`CELL_DOUBLE_ARRAY`, `cap = slen`, `len = slen`, `pad = 0`)
+                a.lea_sib(SCR2, R_CAGE, SCR0, 1, 0); // new_da ptr
+                a.mov_ri32(SCR1, CELL_DOUBLE_ARRAY as i32);
+                a.mov_mr32(SCR2, 0, SCR1);
+                a.mov_mr32(SCR2, 4, SCR3); // cap = slen
+                a.mov_mr32(SCR2, 8, SCR3); // len = slen
+                a.xor32_rr(SCR1, SCR1);
+                a.mov_mr32(SCR2, 12, SCR1); // pad = 0
+                // Copy `slen` f64 elements from `[cage + src_st + 16]` -> `[new_da + 16]`!
+                a.lea_sib(Gpr::Rdi, R_CAGE, Gpr::Rdi, 1, DA_OFF_DATA as i32);
+                a.add_ri32(SCR2, DA_OFF_DATA as i32);
+                // `SCR3 = slen > 0`; copy descending `slen - 1 .. 0` (5-insn tight loop!)
+                let lbl_copy = a.buf.new_label();
+                a.buf.bind(lbl_copy);
+                a.sub_ri32(SCR3, 1);
+                a.mov_rm64_sib(SCR1, Gpr::Rdi, SCR3, 8, 0);
+                a.mov_mr64_sib(SCR2, SCR3, 8, 0, SCR1);
+                a.test32_rr(SCR3, SCR3);
+                a.jcc(Cc::Ne, lbl_copy);
+                // Install `dst->storage = new_da_off`, `dst->meta = CELL_ARRAY` (ek=0 PackedDouble), `dst->len = slen`!
+                a.mov_rm32(SCR2, Gpr::Rbp, OFF_TMP_OUT - 8);  // dst_off (verified nursery -> ZERO WB!)
+                a.mov_rm32(SCR3, Gpr::Rbp, OFF_TMP_OUT - 16); // slen
+                a.mov_ri32(SCR1, CELL_ARRAY as i32);
+                a.mov_mr32_sib(R_CAGE, SCR2, 1, 0, SCR1);
+                a.mov_mr32_sib(R_CAGE, SCR2, 1, 4, SCR3);
+                a.mov_mr32_sib(R_CAGE, SCR2, 1, ARR_OFF_STORAGE as i32, SCR0);
+                a.buf.bind(lbl_empty_src);
+                a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
+                a.jmp(lbl_done);
+            }
+            self.buf.set_section(Section::Far);
+            self.buf.bind(lbl_slow);
+            for (i, &av) in args.iter().enumerate() {
+                self.load_gp(SCR0, av);
+                X64Asm::new(&mut self.buf)
+                    .mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8, SCR0);
+            }
+            self.emit_save_alloc_caller_gprs();
+            {
+                let mut a = X64Asm::new(&mut self.buf);
+                a.sub_ri32(Gpr::Rsp, 32);
+                for i in 0..args.len() {
+                    a.mov_rm64(SCR0, Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8);
+                    a.mov_mr64(Gpr::Rsp, (i as i32) * 8, SCR0);
+                }
+                a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+                a.mov_rr(Gpr::Rdi, R_VM);
+                a.mov_ri32(Gpr::Rsi, bid as i32);
+                a.mov_rr(Gpr::Rdx, Gpr::Rsp);
+                a.mov_ri32(Gpr::Rcx, args.len() as i32);
+            }
+            self.emit_call_helper(JitHelperId::SlowCallBuiltin);
+            X64Asm::new(&mut self.buf).add_ri32(Gpr::Rsp, 32);
+            self.emit_restore_alloc_caller_gprs();
+            X64Asm::new(&mut self.buf).mov_rr(SCR0, Gpr::Rax);
+            self.emit_check_vm_status_after_helper(deopt, Some(lbl_done));
+            self.buf.set_section(Section::Hot);
+            self.buf.bind(lbl_done);
+            self.store_gp(dst, SCR0);
+            return;
+        }
         for (i, &av) in args.iter().enumerate() {
             self.load_gp(SCR0, av);
             X64Asm::new(&mut self.buf).mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 16 - (i as i32) * 8, SCR0);

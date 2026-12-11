@@ -243,7 +243,9 @@ pub const BID_MATH_IMUL: u32 = 103;
 pub const BID_MATH_CLZ32: u32 = 104;
 pub const C_BID_IS_FAST_ARRAY: u16 = 408;
 pub const C_BID_ARRAY_APPEND_ITERABLE: u16 = 411;
+pub const BID_ARRAY_IS_ARRAY: u32 = 31;
 pub const BID_ARRAY_PUSH: u32 = 33;
+pub const BID_ARRAY_POP: u32 = 34;
 pub const VM_OFF_ARRAY_PUSH_CLEAN_EPOCH: usize =
     core::mem::offset_of!(VmState, array_push_clean_epoch);
 
