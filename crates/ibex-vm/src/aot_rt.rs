@@ -348,6 +348,9 @@ unsafe fn aot_main_impl(
             return 1;
         }
     };
+    // Ensure VM-owned `jit_root_stack` is allocated so Arm A `--aot=ssa` native code
+    // has its dedicated GC root stack ready from frame 0 (`LLP 0029` §3.1).
+    crate::jit_rt::ensure_jit_root_stack(&mut vm);
 
     let run_res = if let Some(slice) = cli.step_fuel {
         let mut pauses = 0u64;

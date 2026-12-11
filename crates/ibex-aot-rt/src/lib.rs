@@ -153,5 +153,6 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_vm::jit_rt::ibex_jit_deopt_to_interp as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];

@@ -9,6 +9,7 @@ default = []
 intl = ["dep:ibex-intl"]
 web-apis = []
 shared-memory = ["ibex-heap/shared-memory"]
+jit = []
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }

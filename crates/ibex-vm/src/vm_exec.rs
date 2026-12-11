@@ -192,6 +192,11 @@ impl Vm {
             let fm = &m.funcs[fn_id as usize];
             (fm.num_regs as usize, fm.ics, fm.aot_fn)
         };
+        #[cfg(feature = "jit")]
+        let jit_fn = self
+            .modules
+            .get(mod_id as usize)
+            .and_then(|m| m.jit_fns.get(fn_id as usize).copied().flatten());
 
         self.sync_heap_from_state();
 
@@ -321,6 +326,31 @@ impl Vm {
         }
 
         let cage_ptr = self.state.cage_base;
+        #[cfg(feature = "jit")]
+        let jit_entry = if aot_fn.is_none()
+            && self.state.jit_depth < crate::abi::AOT_MAX_DEPTH
+        {
+            if jit_fn.is_some() {
+                jit_fn
+            } else if self.jit_compile_hook.is_some()
+                && let Some(m) = self.modules.get_mut(mod_id as usize)
+                && let Some(hc) = m.jit_hotness.get_mut(fn_id as usize)
+                && *hc != u16::MAX
+            {
+                *hc = hc.saturating_sub(1);
+                if *hc == 0 {
+                    unsafe { crate::jit_rt::ibex_slow_jit_compile(self.state.as_ptr(), fn_id) }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "jit"))]
+        let jit_entry: Option<crate::abi::IbexAotFn> = None;
         let status = if let Some(aot) = aot_fn {
             if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
                 let err = self.make_range_error("Maximum call stack size exceeded");
@@ -336,6 +366,23 @@ impl Vm {
                     self.state.return_val = Value(ret_raw);
                 }
                 st
+            }
+        } else if let Some(jf) = jit_entry {
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_depth += 1;
+                let mut ret_raw = Value::UNDEFINED.raw();
+                let st = unsafe { self.enter_aot_fn(jf, frame_ptr, &mut ret_raw) };
+                self.state.jit_depth -= 1;
+                if st == DISPATCH_OK {
+                    self.state.return_val = Value(ret_raw);
+                }
+                st
+            }
+            #[cfg(not(feature = "jit"))]
+            {
+                let _ = jf;
+                unreachable!()
             }
         } else {
             unsafe { self.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) }
@@ -389,6 +436,13 @@ impl Vm {
         self.state.entry_fp = prev_entry_fp;
         self.state.fp = prev_fp;
         self.state.cur_ip = prev_cur_ip;
+        #[cfg(feature = "jit")]
+        if prev_active == 0 && self.state.jit_depth == 0
+            && let Some(mut hook) = self.jit_lifecycle_hook.take()
+        {
+            hook(self, false);
+            self.jit_lifecycle_hook = Some(hook);
+        }
         if self.active_module != prev_mod {
             self.activate_module(prev_mod);
         }

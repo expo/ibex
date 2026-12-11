@@ -420,6 +420,13 @@ impl RootVisitor for VmRoots {
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
         }
+        // 14. Dedicated SSA/JIT GC-traced temporary root stack & prototype handles (`LLP 0029` §3.1/§3.4).
+        for slot in self.jit_root_stack.iter_mut() {
+            v.visit_value(slot);
+        }
+        for p in &mut self.jit_handles {
+            v.visit_ptr(p);
+        }
     }
 
     fn begin_major_gc(&mut self) {

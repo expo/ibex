@@ -706,6 +706,22 @@ pub struct VmState {
     pub int32_array_proto: HeapPtr32,
     /// Intrinsic `Float64Array.prototype` for zero-FFI `Float64Array.prototype.subarray` (`155`).
     pub float64_array_proto: HeapPtr32,
+    /// GC-invariant prototype/global mutation epoch (`LLP 0029` §3.4, never bumped on GC).
+    pub proto_mutation_epoch: u32,
+    /// Dedicated GC-traced SSA/JIT temporary root stack cursor (`LLP 0029` §3.1).
+    pub jit_root_sp: *mut u64,
+    pub jit_root_end: *mut u64,
+    /// Position-independent runtime helper pointer table (`JitHelperId`, `LLP 0029` §4).
+    pub jit_helpers: *const *const core::ffi::c_void,
+    /// Opt-in runtime JIT active-module dispatch table & hotness counters (`0 B` when `jit` disabled).
+    #[cfg(feature = "jit")]
+    pub jit_fns: *mut Option<IbexAotFn>,
+    #[cfg(feature = "jit")]
+    pub jit_hotness: *mut u16,
+    #[cfg(feature = "jit")]
+    pub jit_depth: u32,
+    #[cfg(feature = "jit")]
+    pub jit_pad: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

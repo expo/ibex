@@ -299,8 +299,11 @@ pub struct Shape {
 #[derive(Clone)]
 pub struct ShapeTable {
     pub(crate) shapes: Vec<Shape>,
-    /// Monotonic epoch bumped whenever any prototype object is mutated.
     pub proto_epoch: u32,
+    /// Bumped strictly on prototype/global mutations, never on GC (@ref LLP 0029#34-epoch-split--moving-pic4-prototype-holder-soundness — GC-invariant proto epoch).
+    pub proto_mutation_epoch: u32,
+    /// Bumped on `rewind_to` / `sweep_dead_dict_shapes` so shape IDs never alias compiled code.
+    pub shape_generation: u64,
     /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
     pub(crate) frozen_empty_shape: u32,
     /// Memoized `(base_shape, extra_flags, clear_attr_mask) -> derived_shape` transitions
@@ -365,6 +368,8 @@ impl ShapeTable {
         Self {
             shapes,
             proto_epoch,
+            proto_mutation_epoch: 1,
+            shape_generation: 1,
             frozen_empty_shape,
             integrity_transitions: FxHashMap::default(),
             args_shapes: [0; 9],
@@ -447,6 +452,7 @@ impl ShapeTable {
         self.promise_comb_clean = (u32::MAX, false, 0, 0, 0, 0);
         self.free_dict_shapes.clear();
         self.live_dict_shapes = tmpl.live_dict_shapes;
+        self.shape_generation = self.shape_generation.wrapping_add(1);
     }
 
     pub fn new() -> Self {
@@ -480,6 +486,8 @@ impl ShapeTable {
         Self {
             shapes,
             proto_epoch: 1,
+            proto_mutation_epoch: 1,
+            shape_generation: 1,
             frozen_empty_shape: 0,
             integrity_transitions: FxHashMap::default(),
             args_shapes: [0; 9],
@@ -666,14 +674,16 @@ impl ShapeTable {
 
     #[inline]
     pub fn bump_proto_epoch(&mut self) -> u32 {
+        let next = self.proto_mutation_epoch.wrapping_add(1);
+        self.proto_mutation_epoch = if next == 0 { 1 } else { next };
+        self.bump_gc_proto_epoch()
+    }
+
+    #[inline]
+    pub fn bump_gc_proto_epoch(&mut self) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let next = self.proto_epoch.wrapping_add(1);
-        // Never allow low 24 bits to be 0 (or full u32 to be 0) so cleared PIC entries never match.
-        self.proto_epoch = if (next & 0x00ff_ffff) == 0 {
-            next.wrapping_add(1)
-        } else {
-            next
-        };
+        self.proto_epoch = if (next & 0x00ff_ffff) == 0 { next.wrapping_add(1) } else { next };
         self.proto_epoch
     }
 
@@ -1400,6 +1410,7 @@ impl ShapeTable {
             return 0;
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.shape_generation = self.shape_generation.wrapping_add(1);
         while self.shapes.len() > start
             && (self.shapes.last().unwrap().flags & SHAPE_FLAG_RECLAIMED) != 0
         {

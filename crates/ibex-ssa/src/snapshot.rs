@@ -1,0 +1,260 @@
+//! Immutable `FeedbackSnapshot` unifying offline `.pgo` feedback (Arm A) and live `Pic4` /
+//! `ShapeTable` state (Arm B) so the shared SSA optimizer never branches on which driver is running.
+//!
+//! @ref LLP 0029#2-core-architecture-one-shared-cratesibex-ssa-core-two-thin-drivers — unified FeedbackSnapshot
+
+use ibex_aot::pgo_feedback::{IcFeedbackKind, PgoFeedback};
+use ibex_vm::abi::{
+    PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, PIC_PROTO_OVERFLOW, Pic4,
+    SYNTH_SHAPE_STRING,
+};
+use ibex_vm::vm::Vm;
+use std::collections::HashMap;
+
+/// Observed feedback for a single inline cache slot (`ic_slot`) in one function.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IcHint {
+    /// Monomorphic ordinary `ObjectCell` own inline slot (`shape_id != 0` in Arm B live JIT;
+    /// `shape_id == 0` in Arm A offline PGO where runtime `Pic4` validation stays dynamic).
+    MonoOwnInline { shape_id: u32, slot: u16 },
+    /// Monomorphic ordinary `ObjectCell` own overflow slot (`obj->overflow[slot]`, used by `globalThis` & `Math`!).
+    MonoOwnOverflow { shape_id: u32, ov_slot: u16 },
+    /// Monomorphic string method call (`SYNTH_SHAPE_STRING` + clean `proto_mutation_epoch`).
+    StringMethod { proto_mutation_epoch: u32 },
+    /// Monomorphic global/proto property (e.g. `Math.imul` / `Math.floor`).
+    ProtoMethod { proto_mutation_epoch: u32, builtin_id: u32 },
+    /// Monomorphic own-slot NativeFn property (inline or overflow on `Math`, e.g. `Math.imul`, `Math.floor`, `Math.abs`, `Math.sqrt`!).
+    OwnNativeFn {
+        shape_id: u32,
+        slot: u16,
+        is_overflow: bool,
+        builtin_id: u32,
+    },
+    /// Offline cardinality hint without baked `shape_id`.
+    Cardinality(IcFeedbackKind),
+}
+
+/// Immutable per-function speculative feedback snapshot taken before SSA construction.
+#[derive(Clone, Debug, Default)]
+pub struct FeedbackSnapshot {
+    pub fn_id: u32,
+    pub proto_mutation_epoch: u32,
+    pub shape_generation: u64,
+    pub ic_hints: HashMap<u8, IcHint>,
+    /// Monomorphic same-module callee `(call_pc) -> callee_fn_id`.
+    pub mono_callees: HashMap<u32, u32>,
+    /// True when compiled for a live realm (`shape_id` immediates valid for `shape_generation`).
+    pub live_realm: bool,
+}
+
+impl FeedbackSnapshot {
+    /// Build a snapshot from offline `.pgo` feedback (Arm A build-time `.o` driver).
+    /// Never bakes live `shape_id`s — only cardinality & monomorphic callee IDs.
+    pub fn from_pgo(fn_id: u32, pgo: &PgoFeedback) -> Self {
+        let mut snap = Self {
+            fn_id,
+            proto_mutation_epoch: 0,
+            shape_generation: 0,
+            ic_hints: HashMap::new(),
+            mono_callees: HashMap::new(),
+            live_realm: false,
+        };
+        for (&(fid, slot), &kind) in pgo.ic_kinds.range((fn_id, 0)..=(fn_id, u8::MAX)) {
+            if fid == fn_id {
+                snap.ic_hints.insert(slot, IcHint::Cardinality(kind));
+            }
+        }
+        for (&(caller, end_pc), &(callee, _hits)) in &pgo.mono_calls {
+            if caller == fn_id {
+                snap.mono_callees.insert(end_pc, callee);
+            }
+        }
+        snap
+    }
+
+    /// Capture an immutable live snapshot from a running `Vm`'s `Pic4` table (Arm B runtime JIT).
+    /// Rejects dictionary shapes (`Shape::is_dict`) from baked `shape_id` immediates (`LLP 0029` §3.4).
+    pub fn capture_live(vm: &Vm, mod_id: u32, fn_id: u32) -> Self {
+        let mut snap = Self {
+            fn_id,
+            proto_mutation_epoch: vm.shapes.proto_mutation_epoch,
+            shape_generation: vm.shapes.shape_generation,
+            ic_hints: HashMap::new(),
+            mono_callees: HashMap::new(),
+            live_realm: true,
+        };
+        let Some(m) = vm.modules.get(mod_id as usize) else {
+            return snap;
+        };
+        let Some(pics) = m.ics_storage.get(fn_id as usize) else {
+            return snap;
+        };
+        let cur_epoch = vm.shapes.proto_epoch & 0x00ff_ffff;
+        for (slot_idx, pic) in pics.iter().enumerate() {
+            if let Some(hint) = classify_live_pic(vm, pic, cur_epoch, snap.proto_mutation_epoch) {
+                snap.ic_hints.insert(slot_idx as u8, hint);
+            }
+        }
+        snap
+    }
+}
+
+fn classify_live_pic(
+    vm: &Vm,
+    pic: &Pic4,
+    cur_gc_epoch: u32,
+    proto_mut_epoch: u32,
+) -> Option<IcHint> {
+    let e0 = pic.entries[0];
+    if e0.shape_id == 0 {
+        return None;
+    }
+    // Only specialize monomorphic sites here (entries[1] empty).
+    if pic.entries[1].shape_id != 0 {
+        return None;
+    }
+    let kind = e0.kind_epoch & 0xff;
+    let epoch = e0.kind_epoch >> 8;
+    if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) && e0.shape_id < 0x8000_0000 {
+        let is_overflow = kind == PIC_OWN_OVERFLOW;
+        // Reject dict shapes (`LLP 0029` §3.4).
+        if vm.shapes.is_valid_id(e0.shape_id) && !vm.shapes.is_dict(e0.shape_id) && e0.slot < 512 {
+            // Detect immutable Math builtin own properties (inline OR overflow: `Math` has 25+ properties!).
+            let math_ptr = vm.roots.intrinsics.math_obj;
+            if !math_ptr.is_null() {
+                let cage = vm.heap.cage_base();
+                let m_hdr = unsafe { *(cage.add(math_ptr.raw() as usize) as *const ibex_heap::CellHeader) };
+                if m_hdr.kind() == Some(ibex_heap::CellKind::Object) && m_hdr.extra == e0.shape_id {
+                    let sv_opt = if !is_overflow && e0.slot < m_hdr.aux() as u32 {
+                        Some(unsafe {
+                            *(cage.add(math_ptr.raw() as usize + 16 + (e0.slot as usize) * 4)
+                                as *const ibex_value::SmallValue)
+                        })
+                    } else if is_overflow {
+                        let ov_off = unsafe {
+                            *(cage.add(math_ptr.raw() as usize + 8) as *const u32)
+                        };
+                        if ov_off != 0 {
+                            let ov_len = unsafe { *(cage.add(ov_off as usize + 8) as *const u32) };
+                            if e0.slot < ov_len {
+                                Some(unsafe {
+                                    *(cage.add(ov_off as usize + 16 + (e0.slot as usize) * 4)
+                                        as *const ibex_value::SmallValue)
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(sv) = sv_opt
+                        && let Some(nf_ptr) = sv.as_ptr()
+                        && sv.tag() == ibex_value::STAG_OBJECT
+                    {
+                        let n_hdr = unsafe {
+                            *(cage.add(nf_ptr.raw() as usize) as *const ibex_heap::CellHeader)
+                        };
+                        if n_hdr.kind() == Some(ibex_heap::CellKind::NativeFn) {
+                            return Some(IcHint::OwnNativeFn {
+                                shape_id: e0.shape_id,
+                                slot: e0.slot as u16,
+                                is_overflow,
+                                builtin_id: n_hdr.extra,
+                            });
+                        }
+                    }
+                }
+            }
+            if is_overflow {
+                return Some(IcHint::MonoOwnOverflow {
+                    shape_id: e0.shape_id,
+                    ov_slot: e0.slot as u16,
+                });
+            }
+            return Some(IcHint::MonoOwnInline {
+                shape_id: e0.shape_id,
+                slot: e0.slot as u16,
+            });
+        }
+    } else if (kind == PIC_PROTO_INLINE || kind == PIC_PROTO_OVERFLOW) && epoch == cur_gc_epoch {
+        if e0.shape_id == SYNTH_SHAPE_STRING {
+            // Verify the cached holder slot is actually the unmodified NativeFn (e.g. charCodeAt == 73)!
+            let holder_off = e0.aux_u32;
+            let mut bid = 0u32;
+            if holder_off != 0 && (holder_off as usize) + 16 < vm.heap.cage_len() {
+                let cage = vm.heap.cage_base();
+                let h_hdr = unsafe { *(cage.add(holder_off as usize) as *const ibex_heap::CellHeader) };
+                if h_hdr.kind() == Some(ibex_heap::CellKind::Object) {
+                    let sv_opt = if kind == PIC_PROTO_INLINE && e0.slot < h_hdr.aux() as u32 {
+                        Some(unsafe {
+                            *(cage.add(holder_off as usize + 16 + (e0.slot as usize) * 4)
+                                as *const ibex_value::SmallValue)
+                        })
+                    } else if kind == PIC_PROTO_OVERFLOW {
+                        let ov_off = unsafe { *(cage.add(holder_off as usize + 8) as *const u32) };
+                        if ov_off != 0 {
+                            let ov_len = unsafe { *(cage.add(ov_off as usize + 8) as *const u32) };
+                            if e0.slot < ov_len {
+                                Some(unsafe {
+                                    *(cage.add(ov_off as usize + 16 + (e0.slot as usize) * 4)
+                                        as *const ibex_value::SmallValue)
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(sv) = sv_opt
+                        && let Some(nf_ptr) = sv.as_ptr()
+                        && sv.tag() == ibex_value::STAG_OBJECT
+                    {
+                        let n_hdr = unsafe {
+                            *(cage.add(nf_ptr.raw() as usize) as *const ibex_heap::CellHeader)
+                        };
+                        if n_hdr.kind() == Some(ibex_heap::CellKind::NativeFn) {
+                            bid = n_hdr.extra;
+                        }
+                    }
+                }
+            }
+            if bid != 0 {
+                return Some(IcHint::StringMethod {
+                    proto_mutation_epoch: proto_mut_epoch,
+                });
+            }
+        }
+        // Check if holder[slot] is an unmodified NativeFn (e.g. Math.imul / Math.floor / Math.sqrt).
+        let holder_off = e0.aux_u32;
+        if holder_off != 0 && (holder_off as usize) + 16 < vm.heap.cage_len() {
+            let cage = vm.heap.cage_base();
+            let h_hdr = unsafe { *(cage.add(holder_off as usize) as *const ibex_heap::CellHeader) };
+            if h_hdr.kind() == Some(ibex_heap::CellKind::Object) && e0.slot < h_hdr.aux() as u32 {
+                let sv = unsafe {
+                    *(cage.add(holder_off as usize + 16 + (e0.slot as usize) * 4)
+                        as *const ibex_value::SmallValue)
+                };
+                if let Some(nf_ptr) = sv.as_ptr()
+                    && sv.tag() == ibex_value::STAG_OBJECT
+                {
+                    let n_hdr = unsafe {
+                        *(cage.add(nf_ptr.raw() as usize) as *const ibex_heap::CellHeader)
+                    };
+                    if n_hdr.kind() == Some(ibex_heap::CellKind::NativeFn) {
+                        return Some(IcHint::ProtoMethod {
+                            proto_mutation_epoch: proto_mut_epoch,
+                            builtin_id: n_hdr.extra,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}

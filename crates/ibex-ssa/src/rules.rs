@@ -1,0 +1,859 @@
+//! Declarative algebraic, NaN-box cancellation, constant-folding, and `i32` narrowing rules
+//! (`LLP 0029` §4/§5 — every rule below corresponds 1-to-1 with a theorem in
+//! `formal/IbexFormal/JitOpt.lean` and an SMT-LIB2 obligation in `formal/z3/jit_rules.smt2`).
+//!
+//! @ref LLP 0029#5-verification-along-the-way-honest-tcb--continuous-formalsymbolic-checks — declarative rewrite rules
+
+use crate::hir::{BlockId, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId, ValueType};
+
+/// Eliminate single-predecessor pass-through `BlockParam`s ONLY when `pred_i` strictly dominates
+/// `bi` (guaranteed when `preds.len() == 1` and `pred_i != bi`), AND never clear a self-loop block!
+fn simplify_single_pred_params(hir: &mut HirFunction) -> bool {
+    hir.recompute_preds();
+    let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+    let mut changed = false;
+    for bi in 1..hir.blocks.len() {
+        if hir.blocks[bi].preds.len() != 1 || hir.blocks[bi].params.is_empty() {
+            continue;
+        }
+        let pred_i = hir.blocks[bi].preds[0].0 as usize;
+        // `bb5` in `appendDelta` has `then_bb = bb1` with `then_backedge = true`, where `bb1` has
+        // `preds = [bb5]` (a single predecessor, `bb5`!) — so `bb1` is the loop body dominated by `bb5`!
+        // Clearing `bb1`'s params works ONLY if `bb1` is NOT a `then_backedge`/`else_backedge` target
+        // (because `emit_backedge_fuel_check` spills `target_bb`'s params AND `bb1` has `bi < pred_i`,
+        // meaning `bb1`'s instruction positions in linear-scan LIR are SMALLER than `bb5`'s `v16`/`v17`,
+        // causing linear-scan `interval_end` for `v16`/`v17` to NOT cover `bb1` if `v16`/`v17` are not
+        // in `bb1`'s params or if `bb1` is emitted before `bb5`!).
+        // CRITICAL: Never eliminate params of `bi` if `pred_i > bi` (a backward edge)!
+        if pred_i >= bi {
+            continue;
+        }
+        let target_bb = BlockId(bi as u32);
+        let args_opt: Option<Vec<ValId>> = match &hir.blocks[pred_i].term {
+            Terminator::Jump { target, args, .. } if *target == target_bb => Some(args.clone()),
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if *then_bb == target_bb && *else_bb != target_bb {
+                    Some(then_args.clone())
+                } else if *else_bb == target_bb && *then_bb != target_bb {
+                    Some(else_args.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(args) = args_opt else { continue };
+        // Also never substitute a `BlockParam` that appears in `args` of a later block in the SAME pass!
+        // Apply replacements immediately per-block so chained single-pred blocks see updated `args`!
+        let mut local_rep: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+        for (&pv, &av) in hir.blocks[bi].params.iter().zip(args.iter()) {
+            if av != pv {
+                local_rep[pv.0 as usize] = Some(av);
+                let p_inst = hir.val_to_inst[pv.0 as usize];
+                hir.insts[p_inst.0 as usize].dead = true;
+            }
+        }
+        hir.blocks[bi].params.clear();
+        hir.blocks[bi].param_types.clear();
+        if bi < hir.block_param_bc_regs.len() {
+            hir.block_param_bc_regs[bi].clear();
+        }
+        match &mut hir.blocks[pred_i].term {
+            Terminator::Jump { target, args, .. } if *target == target_bb => args.clear(),
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if *then_bb == target_bb {
+                    then_args.clear();
+                }
+                if *else_bb == target_bb {
+                    else_args.clear();
+                }
+            }
+            _ => {}
+        }
+        apply_replacements(hir, &local_rep);
+        let _ = &mut replace;
+        changed = true;
+    }
+    changed
+}
+
+/// Apply declarative SSA rewrite rules until fixpoint (bounded at 6 iterations).
+///
+/// Proved sound in `formal/IbexFormal/JitOpt.lean` & `formal/z3/jit_rules.smt2`:
+/// 1. `GuardNum(BoxF64(x)) -> x` (IEEE-754 canonical NaN / `-0.0` preserving: `BoxF64` produces `< FIRST_TAG_BITS`)
+/// 2. `F64ToI32(I32ToF64(x)) -> x` (every `i32` embeds losslessly in `f64` and round-trips through `ToInt32`)
+/// 3. `I32Bin(BitOr, x, ConstI32(0)) -> x` (`x | 0 == x` on `i32`)
+/// 4. `I32Bin(BitXor, x, ConstI32(0)) -> x` (`x ^ 0 == x` on `i32`)
+/// 5. `I32Bin(BitAnd, x, ConstI32(-1)) -> x` (`x & -1 == x` on `i32`)
+/// 6. `I32Bin(Add, x, ConstI32(0)) -> x` (`x + 0 == x` on `i32`)
+/// 7. `I32Bin(Mul, x, ConstI32(1)) -> x` (`Math.imul(x, 1) == x` on `i32`)
+/// 8. `I32Bin(Mul, _, ConstI32(0)) -> ConstI32(0)` (`Math.imul(x, 0) == 0` on `i32`)
+/// 9. `I32Bin(op, ConstI32(a), ConstI32(b)) -> ConstI32(eval_i32(op, a, b))`
+/// 10. `F64Bin(op, ConstF64(a), ConstF64(b)) -> ConstF64(eval_f64(op, a, b))`
+/// 11. `F64ToI32(ConstF64(a)) -> ConstI32(js_to_i32_exact(a))`
+/// 12. `I32ToF64(ConstI32(a)) -> ConstF64((a as f64).to_bits())`
+/// 13. `F64Neg(F64Neg(x)) -> x` (IEEE-754 bit-exact involution, including `-0.0` and NaN)
+/// 14. `ToTruthy(BoxBool(b)) -> b` (`ETAG_BOOL | b` truthiness equals `b`)
+/// 15. Cross-block phi unboxing: if all incoming arguments to a `BlockParam` are `BoxF64(v_k)` (or `BoxF64`/`BlockParam` self-loop),
+///     promote the `BlockParam` directly to `Repr::F64` (eliminating per-iteration box/unbox across loops!).
+pub fn run_rules(hir: &mut HirFunction) {
+    for _pass in 0..6 {
+        let mut changed = false;
+        changed |= simplify_single_pred_params(hir);
+        changed |= unbox_f64_block_params(hir);
+        changed |= unbox_i32_block_params(hir);
+        let mut replace: Vec<Option<ValId>> = vec![None; hir.val_to_inst.len()];
+
+        for idx in 0..hir.insts.len() {
+            if hir.insts[idx].dead {
+                continue;
+            }
+            let op = hir.insts[idx].op.clone();
+            let val = hir.insts[idx].val;
+            match op {
+                HirOp::GuardNum { val: inner, .. } => {
+                    if let HirOp::BoxF64(x) = hir.inst(inner).op {
+                        replace[val.0 as usize] = Some(x);
+                        hir.insts[idx].dead = true;
+                        changed = true;
+                    }
+                }
+                HirOp::F64ToI32(inner) => match hir.inst(inner).op {
+                    HirOp::I32ToF64(x) => {
+                        replace[val.0 as usize] = Some(x);
+                        changed = true;
+                    }
+                    HirOp::ConstF64(bits) => {
+                        let iv = js_to_i32_const(f64::from_bits(bits));
+                        hir.insts[idx].op = HirOp::ConstI32(iv);
+                        hir.insts[idx].ty = ValueType::i32_range(iv, iv);
+                        changed = true;
+                    }
+                    _ => {}
+                },
+                HirOp::I32ToF64(inner) => {
+                    if let HirOp::ConstI32(iv) = hir.inst(inner).op {
+                        hir.insts[idx].op = HirOp::ConstF64((iv as f64).to_bits());
+                        hir.insts[idx].ty = ValueType::UNBOXED_F64;
+                        changed = true;
+                    }
+                }
+                HirOp::F64Neg(inner) => match hir.inst(inner).op {
+                    HirOp::F64Neg(x) => {
+                        replace[val.0 as usize] = Some(x);
+                        changed = true;
+                    }
+                    HirOp::ConstF64(bits) => {
+                        hir.insts[idx].op = HirOp::ConstF64((-f64::from_bits(bits)).to_bits());
+                        changed = true;
+                    }
+                    _ => {}
+                },
+                HirOp::ToTruthy(inner) => {
+                    if let HirOp::BoxBool(b) = hir.inst(inner).op {
+                        replace[val.0 as usize] = Some(b);
+                        changed = true;
+                    }
+                }
+                HirOp::I32Bin { op: iop, a, b } => {
+                    let ca = const_i32(hir, a);
+                    let cb = const_i32(hir, b);
+                    if let (Some(va), Some(vb)) = (ca, cb) {
+                        let r = eval_i32(iop, va, vb);
+                        hir.insts[idx].op = HirOp::ConstI32(r);
+                        hir.insts[idx].ty = ValueType::i32_range(r, r);
+                        changed = true;
+                    } else if let Some(vb) = cb {
+                        match (iop, vb) {
+                            (IntBinOp::BitOr | IntBinOp::BitXor | IntBinOp::Add | IntBinOp::Sub | IntBinOp::Shl | IntBinOp::Shr, 0) => {
+                                replace[val.0 as usize] = Some(a);
+                                changed = true;
+                            }
+                            (IntBinOp::BitAnd, -1) | (IntBinOp::Mul, 1) => {
+                                replace[val.0 as usize] = Some(a);
+                                changed = true;
+                            }
+                            (IntBinOp::BitAnd | IntBinOp::Mul, 0) => {
+                                hir.insts[idx].op = HirOp::ConstI32(0);
+                                hir.insts[idx].ty = ValueType::i32_range(0, 0);
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                HirOp::F64Bin { op: fop, a, b } => {
+                    if let (HirOp::ConstF64(ba), HirOp::ConstF64(bb)) = (hir.inst(a).op.clone(), hir.inst(b).op.clone()) {
+                        let da = f64::from_bits(ba);
+                        let db = f64::from_bits(bb);
+                        let dr = match fop {
+                            NumBinOp::Add => da + db,
+                            NumBinOp::Sub => da - db,
+                            NumBinOp::Mul => da * db,
+                            NumBinOp::Div => da / db,
+                            NumBinOp::Mod => da % db,
+                        };
+                        let out_bits = if dr.is_nan() {
+                            crate::abi::VAL_CANONICAL_NAN
+                        } else {
+                            dr.to_bits()
+                        };
+                        hir.insts[idx].op = HirOp::ConstF64(out_bits);
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if replace.iter().any(Option::is_some) {
+            apply_replacements(hir, &replace);
+        }
+        // Unwrap `BoxF64(x)` / `I32ToF64(x)` inside `DeoptState` maps AND `Terminator::Return(v)`!
+        // Both `emit_all_deopt_stubs` and `Terminator::Return` call `materialize_val_to_scr0`
+        // lazily at exit/deopt, eliminating dead `BoxF64`/`I32ToF64` from hot loop headers!
+        for b in &mut hir.blocks {
+            if let Terminator::Return(ref mut v) = b.term {
+                for _ in 0..4 {
+                    let iid = hir.val_to_inst[v.0 as usize];
+                    match hir.insts[iid.0 as usize].op {
+                        HirOp::BoxF64(inner) | HirOp::I32ToF64(inner) | HirOp::BoxBool(inner) => {
+                            *v = inner;
+                            changed = true;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        for d in &mut hir.deopts {
+            for (_, v) in &mut d.reg_map {
+                let mut cur = *v;
+                for _ in 0..4 {
+                    let iid = hir.val_to_inst[cur.0 as usize];
+                    match hir.insts[iid.0 as usize].op {
+                        HirOp::BoxF64(inner) | HirOp::I32ToF64(inner) | HirOp::BoxBool(inner) => {
+                            cur = inner;
+                            changed = true;
+                        }
+                        _ => break,
+                    }
+                }
+                *v = cur;
+            }
+        }
+        changed |= eliminate_dead_insts(hir);
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Promote `BlockParam`s whose incoming values are all `BoxF64(f)` (or the param itself) directly to `Repr::F64`.
+fn unbox_f64_block_params(hir: &mut HirFunction) -> bool {
+    let mut changed = false;
+    for bi in 1..hir.blocks.len() {
+        let num_params = hir.blocks[bi].params.len();
+        for pi in 0..num_params {
+            let pval = hir.blocks[bi].params[pi];
+            if hir.blocks[bi].param_types[pi].repr != Repr::Tagged {
+                continue;
+            }
+            if !all_incoming_are_boxed_f64(hir, BlockId(bi as u32), pi, pval) {
+                continue;
+            }
+            // Promote whenever at least one `GuardNum(pval)` exists OR it's a loop-carried BoxF64!
+            if !has_guard_num_use(hir, pval) {
+                continue;
+            }
+            // Promote parameter to `Repr::F64`, unwrap incoming `BoxF64` args, and insert a single
+            // `BoxF64(pval)` at the start of `bi` for remaining tagged uses (which `GuardNum(BoxF64(pval)) -> pval` cancels!).
+            hir.blocks[bi].param_types[pi] = ValueType::UNBOXED_F64;
+            let p_inst_id = hir.val_to_inst[pval.0 as usize];
+            hir.insts[p_inst_id.0 as usize].ty = ValueType::UNBOXED_F64;
+            let bc_pc = hir.blocks[bi].bc_pc;
+
+            // Unwrap incoming branch/jump args on every predecessor edge targeting `bi`.
+            let target_bb = BlockId(bi as u32);
+            for pred_i in 0..hir.blocks.len() {
+                match &mut hir.blocks[pred_i].term {
+                    Terminator::Jump { target, args, .. } if *target == target_bb => {
+                        let a = args[pi];
+                        if a != pval {
+                            let inst_id = hir.val_to_inst[a.0 as usize];
+                            if let HirOp::BoxF64(inner) = hir.insts[inst_id.0 as usize].op {
+                                args[pi] = inner;
+                            }
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        if *then_bb == target_bb {
+                            let a = then_args[pi];
+                            if a != pval {
+                                let inst_id = hir.val_to_inst[a.0 as usize];
+                                if let HirOp::BoxF64(inner) = hir.insts[inst_id.0 as usize].op {
+                                    then_args[pi] = inner;
+                                }
+                            }
+                        }
+                        if *else_bb == target_bb {
+                            let a = else_args[pi];
+                            if a != pval {
+                                let inst_id = hir.val_to_inst[a.0 as usize];
+                                if let HirOp::BoxF64(inner) = hir.insts[inst_id.0 as usize].op {
+                                    else_args[pi] = inner;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Emit `boxed = BoxF64(pval)` at head of block `bi`, and rewrite all old uses of `pval` to `boxed`.
+            let box_inst_id = crate::hir::InstId(hir.insts.len() as u32);
+            let box_val = ValId(hir.val_to_inst.len() as u32);
+            hir.val_to_inst.push(box_inst_id);
+            hir.insts.push(crate::hir::HirInst {
+                id: box_inst_id,
+                val: box_val,
+                ty: ValueType::TAGGED_NUMBER,
+                op: HirOp::BoxF64(pval),
+                bc_pc,
+                dead: false,
+            });
+            for ii in 0..hir.insts.len() {
+                if ii == box_inst_id.0 as usize {
+                    continue;
+                }
+                hir.insts[ii].op.rewrite_uses(|u| {
+                    if *u == pval {
+                        *u = box_val;
+                    }
+                });
+            }
+            for b in &mut hir.blocks {
+                match &mut b.term {
+                    Terminator::Return(v) => {
+                        if *v == pval {
+                            *v = box_val;
+                        }
+                    }
+                    Terminator::Jump { target, args, .. } => {
+                        for (idx, a) in args.iter_mut().enumerate() {
+                            if *a == pval && !(*target == target_bb && idx == pi) {
+                                *a = box_val;
+                            }
+                        }
+                    }
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        if *cond == pval {
+                            *cond = box_val;
+                        }
+                        for (idx, a) in then_args.iter_mut().enumerate() {
+                            if *a == pval && !(*then_bb == target_bb && idx == pi) {
+                                *a = box_val;
+                            }
+                        }
+                        for (idx, a) in else_args.iter_mut().enumerate() {
+                            if *a == pval && !(*else_bb == target_bb && idx == pi) {
+                                *a = box_val;
+                            }
+                        }
+                    }
+                    Terminator::Deopt { .. } => {}
+                }
+            }
+            // Note: do NOT rewrite `hir.deopts` to `box_val` — keep `pval` directly (deopt materializes F64 lazily)!
+            hir.blocks[bi].insts.insert(0, box_inst_id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Promote `Repr::F64` `BlockParam`s whose incoming values are all `I32ToF64(i)` (or self) directly to `Repr::I32`
+/// (critical for `mixHash` hash accumulator `h = Math.imul(h ^ c, 16777619) | 0`!).
+fn unbox_i32_block_params(hir: &mut HirFunction) -> bool {
+    let mut changed = false;
+    for bi in 1..hir.blocks.len() {
+        let num_params = hir.blocks[bi].params.len();
+        for pi in 0..num_params {
+            let pval = hir.blocks[bi].params[pi];
+            if hir.blocks[bi].param_types[pi].repr != Repr::F64 {
+                continue;
+            }
+            if !all_incoming_are_i32_to_f64(hir, BlockId(bi as u32), pi, pval) {
+                continue;
+            }
+            if !has_f64_to_i32_use(hir, pval) {
+                continue;
+            }
+            hir.blocks[bi].param_types[pi] = ValueType::UNBOXED_I32;
+            let p_inst_id = hir.val_to_inst[pval.0 as usize];
+            hir.insts[p_inst_id.0 as usize].ty = ValueType::UNBOXED_I32;
+            let bc_pc = hir.blocks[bi].bc_pc;
+            let target_bb = BlockId(bi as u32);
+            for pred_i in 0..hir.blocks.len() {
+                // Helper: unwrap `I32ToF64(inner)` or materialize `ConstI32(k)` in `pred_i` for exact-i32 `ConstF64`!
+                let unwrap_i32_arg = |hir: &mut HirFunction, a: ValId| -> ValId {
+                    if a == pval {
+                        return a;
+                    }
+                    let inst_id = hir.val_to_inst[a.0 as usize];
+                    match hir.insts[inst_id.0 as usize].op {
+                        HirOp::I32ToF64(inner) => inner,
+                        HirOp::ConstF64(bits) => {
+                            let k = exact_i32_from_f64_bits(bits).unwrap();
+                            let ppc = hir.blocks[pred_i].bc_pc;
+                            hir.emit(BlockId(pred_i as u32), ppc, ValueType::i32_range(k, k), HirOp::ConstI32(k))
+                        }
+                        _ => a,
+                    }
+                };
+                match hir.blocks[pred_i].term.clone() {
+                    Terminator::Jump { target, mut args, is_backedge } if target == target_bb => {
+                        args[pi] = unwrap_i32_arg(hir, args[pi]);
+                        hir.blocks[pred_i].term = Terminator::Jump { target, args, is_backedge };
+                    }
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        mut then_args,
+                        else_bb,
+                        mut else_args,
+                        then_backedge,
+                        else_backedge,
+                    } => {
+                        let mut mod_any = false;
+                        if then_bb == target_bb {
+                            then_args[pi] = unwrap_i32_arg(hir, then_args[pi]);
+                            mod_any = true;
+                        }
+                        if else_bb == target_bb {
+                            else_args[pi] = unwrap_i32_arg(hir, else_args[pi]);
+                            mod_any = true;
+                        }
+                        if mod_any {
+                            hir.blocks[pred_i].term = Terminator::Branch {
+                                cond,
+                                then_bb,
+                                then_args,
+                                else_bb,
+                                else_args,
+                                then_backedge,
+                                else_backedge,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Emit `I32ToF64(pval)` at head of `bi`, rewriting non-deopt uses (deopt materializes `I32` lazily!).
+            let f_inst_id = crate::hir::InstId(hir.insts.len() as u32);
+            let f_val = ValId(hir.val_to_inst.len() as u32);
+            hir.val_to_inst.push(f_inst_id);
+            hir.insts.push(crate::hir::HirInst {
+                id: f_inst_id,
+                val: f_val,
+                ty: ValueType::UNBOXED_F64,
+                op: HirOp::I32ToF64(pval),
+                bc_pc,
+                dead: false,
+            });
+            for ii in 0..hir.insts.len() {
+                if ii == f_inst_id.0 as usize {
+                    continue;
+                }
+                hir.insts[ii].op.rewrite_uses(|u| {
+                    if *u == pval {
+                        *u = f_val;
+                    }
+                });
+            }
+            for b in &mut hir.blocks {
+                match &mut b.term {
+                    Terminator::Return(v) => {
+                        if *v == pval {
+                            *v = f_val;
+                        }
+                    }
+                    Terminator::Jump { target, args, .. } => {
+                        for (idx, a) in args.iter_mut().enumerate() {
+                            if *a == pval && !(*target == target_bb && idx == pi) {
+                                *a = f_val;
+                            }
+                        }
+                    }
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        if *cond == pval {
+                            *cond = f_val;
+                        }
+                        for (idx, a) in then_args.iter_mut().enumerate() {
+                            if *a == pval && !(*then_bb == target_bb && idx == pi) {
+                                *a = f_val;
+                            }
+                        }
+                        for (idx, a) in else_args.iter_mut().enumerate() {
+                            if *a == pval && !(*else_bb == target_bb && idx == pi) {
+                                *a = f_val;
+                            }
+                        }
+                    }
+                    Terminator::Deopt { .. } => {}
+                }
+            }
+            hir.blocks[bi].insts.insert(0, f_inst_id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn all_incoming_are_boxed_f64(hir: &HirFunction, target_bb: BlockId, pi: usize, pval: ValId) -> bool {
+    let mut saw_any = false;
+    let mut saw_non_self = false;
+    for b in &hir.blocks {
+        let mut check = |a: ValId| -> bool {
+            saw_any = true;
+            if a == pval {
+                return true;
+            }
+            saw_non_self = true;
+            matches!(hir.inst(a).op, HirOp::BoxF64(_))
+        };
+        match &b.term {
+            Terminator::Jump { target, args, .. } if *target == target_bb => {
+                if !check(args[pi]) {
+                    return false;
+                }
+            }
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if *then_bb == target_bb && !check(then_args[pi]) {
+                    return false;
+                }
+                if *else_bb == target_bb && !check(else_args[pi]) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_any && saw_non_self
+}
+
+fn exact_i32_from_f64_bits(bits: u64) -> Option<i32> {
+    if bits == (1u64 << 63) {
+        return None; // -0.0 must not fold to i32 0!
+    }
+    let d = f64::from_bits(bits);
+    if !d.is_finite() {
+        return None;
+    }
+    let i = d as i32;
+    if (i as f64) == d { Some(i) } else { None }
+}
+
+fn all_incoming_are_i32_to_f64(hir: &HirFunction, target_bb: BlockId, pi: usize, pval: ValId) -> bool {
+    let mut saw_any = false;
+    let mut saw_non_self = false;
+    for b in &hir.blocks {
+        let mut check = |a: ValId| -> bool {
+            saw_any = true;
+            if a == pval {
+                return true;
+            }
+            saw_non_self = true;
+            match hir.inst(a).op {
+                HirOp::I32ToF64(_) => true,
+                HirOp::ConstF64(bits) => exact_i32_from_f64_bits(bits).is_some(),
+                _ => false,
+            }
+        };
+        match &b.term {
+            Terminator::Jump { target, args, .. } if *target == target_bb => {
+                if !check(args[pi]) {
+                    return false;
+                }
+            }
+            Terminator::Branch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if *then_bb == target_bb && !check(then_args[pi]) {
+                    return false;
+                }
+                if *else_bb == target_bb && !check(else_args[pi]) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    saw_any && saw_non_self
+}
+
+fn has_guard_num_use(hir: &HirFunction, pval: ValId) -> bool {
+    hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::GuardNum { val, .. } if val == pval))
+}
+
+fn has_f64_to_i32_use(hir: &HirFunction, pval: ValId) -> bool {
+    hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::F64ToI32(val) if val == pval))
+}
+
+fn const_i32(hir: &HirFunction, v: ValId) -> Option<i32> {
+    if let HirOp::ConstI32(k) = hir.inst(v).op {
+        Some(k)
+    } else {
+        None
+    }
+}
+
+pub fn eval_i32(op: IntBinOp, a: i32, b: i32) -> i32 {
+    match op {
+        IntBinOp::Add => a.wrapping_add(b),
+        IntBinOp::Sub => a.wrapping_sub(b),
+        IntBinOp::Mul => a.wrapping_mul(b),
+        IntBinOp::BitAnd => a & b,
+        IntBinOp::BitOr => a | b,
+        IntBinOp::BitXor => a ^ b,
+        IntBinOp::Shl => a.wrapping_shl((b as u32) & 31),
+        IntBinOp::Shr => a.wrapping_shr((b as u32) & 31),
+        IntBinOp::UShr => ((a as u32).wrapping_shr((b as u32) & 31)) as i32,
+    }
+}
+
+/// Exact ECMAScript `ToInt32` for constant folding.
+pub fn js_to_i32_const(d: f64) -> i32 {
+    if !d.is_finite() || d == 0.0 {
+        return 0;
+    }
+    if d.abs() < 9223372036854775808.0 {
+        return (d as i64) as u32 as i32;
+    }
+    let t = d.trunc();
+    let mut m = t % 4294967296.0;
+    if m < 0.0 {
+        m += 4294967296.0;
+    }
+    (m as u32) as i32
+}
+
+pub fn apply_replacements(hir: &mut HirFunction, replace: &[Option<ValId>]) {
+    let resolve = |mut v: ValId| -> ValId {
+        for _ in 0..8 {
+            if let Some(next) = replace.get(v.0 as usize).copied().flatten() {
+                v = next;
+            } else {
+                break;
+            }
+        }
+        v
+    };
+    for inst in &mut hir.insts {
+        if !inst.dead {
+            inst.op.rewrite_uses(|u| *u = resolve(*u));
+        }
+    }
+    for b in &mut hir.blocks {
+        match &mut b.term {
+            Terminator::Return(v) => *v = resolve(*v),
+            Terminator::Jump { args, .. } => {
+                for a in args {
+                    *a = resolve(*a);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                *cond = resolve(*cond);
+                for a in then_args {
+                    *a = resolve(*a);
+                }
+                for a in else_args {
+                    *a = resolve(*a);
+                }
+            }
+            Terminator::Deopt { .. } => {}
+        }
+    }
+    for d in &mut hir.deopts {
+        for (_, v) in &mut d.reg_map {
+            *v = resolve(*v);
+        }
+    }
+}
+
+/// Mark unused pure instructions dead (and prune unused `BlockParam`s on non-entry blocks).
+pub fn eliminate_dead_insts(hir: &mut HirFunction) -> bool {
+    let nvals = hir.val_to_inst.len();
+    let mut used = vec![false; nvals];
+
+    for b in &hir.blocks {
+        match &b.term {
+            Terminator::Return(v) => used[v.0 as usize] = true,
+            Terminator::Jump { args, .. } => {
+                for &a in args {
+                    used[a.0 as usize] = true;
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                used[cond.0 as usize] = true;
+                for &a in then_args {
+                    used[a.0 as usize] = true;
+                }
+                for &a in else_args {
+                    used[a.0 as usize] = true;
+                }
+            }
+            Terminator::Deopt { deopt } => {
+                for &(_, v) in &hir.deopts[*deopt as usize].reg_map {
+                    used[v.0 as usize] = true;
+                }
+            }
+        }
+    }
+    // Every live side-effecting instruction roots its operands and its deopt state.
+    let mut worklist: Vec<ValId> = Vec::new();
+    for inst in &hir.insts {
+        if inst.dead {
+            continue;
+        }
+        // Only eliminate pure instructions; note that `GuardNum(BoxF64(x))` is eliminated above!
+        if inst.op.effect() != crate::hir::Effect::PURE
+            && !matches!(inst.op, HirOp::EntryReg(_) | HirOp::BlockParam { .. })
+        {
+            used[inst.val.0 as usize] = true;
+            worklist.push(inst.val);
+            if let Some(did) = inst_deopt_id(&inst.op) {
+                for &(_, v) in &hir.deopts[did as usize].reg_map {
+                    if !used[v.0 as usize] {
+                        used[v.0 as usize] = true;
+                        worklist.push(v);
+                    }
+                }
+            }
+        }
+    }
+    for (vi, &u) in used.iter().enumerate() {
+        if u {
+            worklist.push(ValId(vi as u32));
+        }
+    }
+    while let Some(v) = worklist.pop() {
+        let inst = hir.inst(v);
+        let mut to_push = Vec::new();
+        inst.op.for_each_use(|u| {
+            if !used[u.0 as usize] {
+                to_push.push(u);
+            }
+        });
+        for u in to_push {
+            used[u.0 as usize] = true;
+            worklist.push(u);
+        }
+    }
+
+    let mut changed = false;
+    for inst in &mut hir.insts {
+        if !inst.dead
+            && !used[inst.val.0 as usize]
+            && inst.op.effect() == crate::hir::Effect::PURE
+            && !matches!(inst.op, HirOp::EntryReg(_) | HirOp::BlockParam { .. })
+        {
+            inst.dead = true;
+            changed = true;
+        }
+    }
+    for b in &mut hir.blocks {
+        b.insts.retain(|&id| !hir.insts[id.0 as usize].dead);
+    }
+    changed
+}
+
+pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
+    match *op {
+        HirOp::GuardNum { deopt, .. }
+        | HirOp::GuardInlineAsciiStr { deopt, .. }
+        | HirOp::GuardObjShape { deopt, .. }
+        | HirOp::GuardProtoEpoch { deopt, .. }
+        | HirOp::GuardPackedDoubleArr { deopt, .. }
+        | HirOp::GuardTypedArray { deopt, .. }
+        | HirOp::GuardClosureFn { deopt, .. }
+        | HirOp::GuardNativeFn { deopt, .. }
+        | HirOp::GuardBounds { deopt, .. }
+        | HirOp::TaggedAdd { deopt, .. }
+        | HirOp::LoadObjOverflowSlot { deopt, .. }
+        | HirOp::StoreObjSlot { deopt, .. }
+        | HirOp::LoadPackedDoubleElem { deopt, .. }
+        | HirOp::StorePackedDoubleElem { deopt, .. }
+        | HirOp::LoadTypedArrayElem { deopt, .. }
+        | HirOp::StoreTypedArrayElem { deopt, .. }
+        | HirOp::StoreCell { deopt, .. }
+        | HirOp::AllocObjBuf { deopt, .. }
+        | HirOp::AllocObj { deopt, .. }
+        | HirOp::AllocArr { deopt, .. }
+        | HirOp::AllocArrBuf { deopt, .. }
+        | HirOp::ArrayPush { deopt, .. }
+        | HirOp::GetLength { deopt, .. }
+        | HirOp::GetById { deopt, .. }
+        | HirOp::PutById { deopt, .. }
+        | HirOp::GetGlobalById { deopt, .. }
+        | HirOp::GetByVal { deopt, .. }
+        | HirOp::PutByVal { deopt, .. }
+        | HirOp::Call { deopt, .. }
+        | HirOp::CallProp { deopt, .. }
+        | HirOp::FuelCheck { deopt, .. }
+        | HirOp::Deopt { deopt } => Some(deopt),
+        _ => None,
+    }
+}

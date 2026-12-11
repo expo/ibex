@@ -1,0 +1,137 @@
+//! `ibex-ssa` — Shared pure-Rust Speculative CFG-SSA Compiler Core (`LLP 0029`).
+//!
+//! Compiles verified `.ibc` bytecode + `FeedbackSnapshot` through one unified CFG-SSA pipeline:
+//!   `build -> rules -> prove/opt -> [sink] -> lir -> check -> arch/{x86_64, aarch64}`
+//!
+//! Drives **two** thin output backends over the exact same IR, optimizer, and verifier:
+//! - **Arm A (`driver_obj`):** Zero-Clang build-time ELF64 / Mach-O `.o` emitter (iOS-legal, 0 ms warmup).
+//! - **Arm B (`driver_jit`, `#[cfg(feature = "jit")]`):** Opt-in runtime W^X JIT with live `Pic4`
+//!   feedback (`0 B` linked in default/Exact3/iOS builds).
+
+pub mod abi;
+pub mod arch;
+pub mod build;
+pub mod check;
+pub mod driver_obj;
+pub mod hir;
+pub mod lir;
+pub mod prove;
+pub mod rules;
+pub mod sink;
+pub mod snapshot;
+
+#[cfg(feature = "jit")]
+pub mod driver_jit;
+
+use arch::{CompiledCode, TargetArch};
+use build::{BuildConfig, BuildError, build_hir};
+use check::{VerifyError, check_hir, check_lir};
+use hir::HirFunction;
+use ibex_bc::format::ModuleView;
+use lir::{LirFunction, allocate_registers};
+use snapshot::FeedbackSnapshot;
+
+#[derive(Copy, Clone, Debug)]
+pub struct CompileConfig {
+    pub target: TargetArch,
+    pub build: BuildConfig,
+    /// Enable speculative optimization passes (`rules` + `prove`/GVN/LICM).
+    pub optimize: bool,
+    /// Enable Phase 1B-2 allocation sinking (`sink.rs`).
+    pub alloc_sinking: bool,
+    /// Enable ARMv8.3 `FJCVTZS` single-cycle JS `ToInt32` on `aarch64` (Apple Silicon).
+    pub aarch64_jscvt: bool,
+    /// Always run `check_hir` + `check_lir` symbolic verification (always on in debug builds).
+    pub verify_always: bool,
+    /// Go-style `-d=clobberdead`: poison `jit_root_stack` slots on return to catch stale root reads.
+    pub clobber_dead: bool,
+}
+
+impl Default for CompileConfig {
+    fn default() -> Self {
+        Self {
+            target: TargetArch::HOST,
+            build: BuildConfig::default(),
+            optimize: true,
+            alloc_sinking: true,
+            aarch64_jscvt: true,
+            verify_always: cfg!(debug_assertions),
+            clobber_dead: cfg!(debug_assertions),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CompileError {
+    Build(BuildError),
+    Verify(VerifyError),
+    Codegen(String),
+}
+
+impl core::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Build(e) => write!(f, "build: {e:?}"),
+            Self::Verify(e) => write!(f, "{e}"),
+            Self::Codegen(s) => write!(f, "codegen: {s}"),
+        }
+    }
+}
+
+/// Compile one `.ibc` function through the complete SSA pipeline and return its `HirFunction`,
+/// `LirFunction`, and `CompiledCode`.
+pub fn compile_function_detailed(
+    view: &ModuleView<'_>,
+    fn_id: u32,
+    snap: &FeedbackSnapshot,
+    cfg: CompileConfig,
+) -> Result<(HirFunction, LirFunction, CompiledCode), CompileError> {
+    let mut hir = build_hir(view, fn_id, snap, cfg.build).map_err(CompileError::Build)?;
+    if cfg.verify_always {
+        check_hir(&hir).map_err(CompileError::Verify)?;
+    }
+    let opt_on = cfg.optimize && std::env::var("IBEX_SSA_NO_OPT").as_deref() != Ok("1");
+    if opt_on {
+        rules::run_rules(&mut hir);
+        if cfg.verify_always {
+            check_hir(&hir).map_err(CompileError::Verify)?;
+        }
+        if std::env::var("IBEX_SSA_NO_PROVE").as_deref() != Ok("1") {
+            prove::run_prove_and_opt(&mut hir);
+            rules::run_rules(&mut hir);
+            // Second prove/LICM pass picks up newly-unboxed values & guards hoisted into preheaders.
+            prove::run_prove_and_opt(&mut hir);
+            rules::run_rules(&mut hir);
+            if cfg.verify_always {
+                check_hir(&hir).map_err(CompileError::Verify)?;
+            }
+        }
+        if cfg.alloc_sinking && std::env::var("IBEX_SSA_NO_SINK").as_deref() != Ok("1") {
+            let sunk = sink::run_allocation_sinking(&mut hir);
+            if sunk > 0 && cfg.verify_always {
+                check_hir(&hir).map_err(CompileError::Verify)?;
+            }
+        }
+    }
+    let lir = allocate_registers(&hir, cfg.clobber_dead);
+    if cfg.verify_always {
+        check_lir(&hir, &lir).map_err(CompileError::Verify)?;
+    }
+    let code = match cfg.target {
+        TargetArch::X86_64 => arch::x86_64::emit_x86_64(&hir, &lir),
+        TargetArch::Aarch64 => arch::aarch64::emit_aarch64(&hir, &lir, cfg.aarch64_jscvt),
+    }
+    .map_err(CompileError::Codegen)?;
+    Ok((hir, lir, code))
+}
+
+/// Compile one `.ibc` function directly to `CompiledCode`.
+pub fn compile_function(
+    view: &ModuleView<'_>,
+    fn_id: u32,
+    snap: &FeedbackSnapshot,
+    cfg: CompileConfig,
+) -> Result<CompiledCode, CompileError> {
+    let (_, _, code) = compile_function_detailed(view, fn_id, snap, cfg)?;
+    Ok(code)
+}

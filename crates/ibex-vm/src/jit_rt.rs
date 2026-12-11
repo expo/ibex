@@ -1,0 +1,330 @@
+//! Runtime VM hooks for `crates/ibex-ssa` (shared between Arm A AOT `.o` and Arm B opt-in JIT).
+//!
+//! Separated into its own module to keep `vm.rs`, `aot_rt.rs`, and `dispatch_abi.h` cleanly under
+//! the 1,500-line cap while keeping every `--features jit` runtime hook `0 B` in default/iOS builds.
+//!
+//! @ref LLP 0029#31-dedicated-vm-owned-jit_root_stack-never-extending-fp-regsbc_num_regs — dedicated GC-traced jit_root_stack
+//! @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — explicit deopt trampoline
+
+use crate::abi::{
+    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
+    VmState,
+};
+#[cfg(feature = "jit")]
+use crate::abi::IbexAotFn;
+use crate::vm::Vm;
+use ibex_value::Value;
+
+/// Dedicated GC-traced temporary root stack length for SSA/JIT compiled frames (`8,192` slots = 64 KiB, demand-zeroed).
+pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
+
+/// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4).
+pub const JIT_HELPER_COUNT: usize = 48;
+
+/// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
+/// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
+#[repr(usize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum JitHelperId {
+    DeoptToInterp = 0,
+    SlowBudget = 1,
+    SlowThrow = 2,
+    SlowStackOverflow = 3,
+    SlowWriteBarrier = 4,
+    SlowBoxDouble = 5,
+    SlowAdd = 6,
+    SlowNumBinop = 7,
+    SlowNumUnop = 8,
+    SlowToNumber = 9,
+    SlowToBool = 10,
+    SlowStrictEq = 11,
+    SlowAbstractEq = 12,
+    SlowLt = 13,
+    SlowLe = 14,
+    SlowGt = 15,
+    SlowGe = 16,
+    SlowTypeof = 17,
+    SlowInstanceof = 18,
+    SlowIn = 19,
+    SlowLoadStr = 20,
+    SlowGetLength = 21,
+    SlowGetById = 22,
+    SlowGetGlobalById = 23,
+    SlowPutById = 24,
+    SlowGetByVal = 25,
+    SlowPutByVal = 26,
+    SlowNewObject = 27,
+    SlowNewObjectBuf = 28,
+    SlowNewArray = 29,
+    SlowNewArrayBuf = 30,
+    SlowArrayPush = 31,
+    SlowNewClosure = 32,
+    SlowNewClosure1 = 33,
+    SlowNewCell = 34,
+    SlowStoreCell = 35,
+    SlowCallNative = 36,
+    SlowConstruct = 37,
+    SlowCallBuiltin = 38,
+    SlowVerifyFn = 39,
+    CompactGetById = 40,
+    CompactPutById = 41,
+    CompactGetByVal = 42,
+    CompactPutByVal = 43,
+    CompactCallRegNoleaf = 44,
+    CompactCallNoleaf = 45,
+    CompactConstruct = 46,
+    TryCallNativeFast = 47,
+}
+
+/// Optional runtime JIT compiler callback registered by `crates/ibex-ssa` when `--features jit` is enabled.
+///
+/// Called synchronously on the VM thread when a function's hotness counter reaches 0.
+/// Returns `Some(fn_ptr)` if compiled and installed into `LoadedModule::jit_fns[fn_id]`.
+#[cfg(feature = "jit")]
+pub type JitCompileHook = Box<dyn FnMut(&mut Vm, u32, u32) -> Option<IbexAotFn>>;
+
+/// Optional runtime JIT turn-boundary / reset callback (retires dead code slabs safely at `jit_depth == 0`).
+#[cfg(feature = "jit")]
+pub type JitLifecycleHook = Box<dyn FnMut(&mut Vm, bool)>;
+
+/// Single deopt trampoline shared by Arm A (build-time `.o`) and Arm B (runtime W^X JIT).
+///
+/// Resumes the *current* frame `fp` in `dispatch.c` starting at `deopt_ip` (`fm->code + deopt_pc`),
+/// setting `entry_fp = fp` so `OP_RET`, `OP_THROW`, `DISPATCH_BUDGET`, and `DISPATCH_OOM` return
+/// cleanly to the compiled caller with zero caller-side awareness.
+///
+/// @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — ibex_jit_deopt_to_interp
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    deopt_pc: u32,
+    out_ret: *mut u64,
+) -> i32 {
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    let fn_id = unsafe { (*fp).fn_id };
+    let code_ptr = match vm.ensure_verified(fn_id) {
+        Ok(p) => p,
+        Err(_) => {
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            return DISPATCH_VERIFY_ERR;
+        }
+    };
+    let ics_ptr = unsafe { (*vm.state.funcs.add(fn_id as usize)).ics };
+    let regs_ptr = unsafe { (*fp).regs };
+    let budget = vm.state.fuel_budget_left;
+    let prev_entry_fp = vm.state.entry_fp;
+    let deopt_ip = unsafe { code_ptr.add(deopt_pc as usize) };
+    vm.state.entry_fp = fp;
+    vm.state.fp = fp;
+    vm.state.cur_ip = deopt_ip;
+    vm.state.status = DISPATCH_OK;
+    let cage_ptr = vm.state.cage_base;
+    let status = unsafe { vm.enter_c_dispatch(deopt_ip, regs_ptr, cage_ptr, ics_ptr, budget) };
+    vm.state.entry_fp = prev_entry_fp;
+    if status == DISPATCH_OK && !out_ret.is_null() {
+        unsafe { *out_ret = vm.state.return_val.raw() };
+    }
+    status
+}
+
+/// Cold runtime JIT hotness trigger called from `dispatch.c` when a function's `u16` hotness
+/// counter reaches zero (`#ifdef IBEX_JIT` only).
+///
+/// Never throws or mutates `fp->regs`; returns the newly compiled `IbexAotFn` or `NULL` (in which
+/// case `dispatch.c` continues interpreting normally and disables further attempts for `fn_id`).
+#[cfg(feature = "jit")]
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_jit_compile(
+    state: *mut VmState,
+    fn_id: u32,
+) -> Option<IbexAotFn> {
+    let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let mod_id = vm.active_module;
+    let mut hook = vm.jit_compile_hook.take()?;
+    let compiled = hook(vm, mod_id, fn_id);
+    vm.jit_compile_hook = Some(hook);
+    if let Some(f) = compiled {
+        if let Some(m) = vm.modules.get_mut(mod_id as usize)
+            && (fn_id as usize) < m.jit_fns.len()
+        {
+            m.jit_fns[fn_id as usize] = Some(f);
+            m.jit_hotness[fn_id as usize] = u16::MAX;
+            if vm.active_module == mod_id {
+                vm.state.jit_fns = m.jit_fns.as_mut_ptr();
+                vm.state.jit_hotness = m.jit_hotness.as_mut_ptr();
+            }
+        }
+    } else if let Some(m) = vm.modules.get_mut(mod_id as usize)
+        && (fn_id as usize) < m.jit_hotness.len()
+    {
+        // Permanently mark uncompilable / over-cap so we never re-enter slow compile on hot loops.
+        m.jit_hotness[fn_id as usize] = u16::MAX;
+    }
+    compiled
+}
+
+unsafe extern "C" {
+    fn ibex_aot_compact_get_by_id(
+        vm: *const VmState,
+        cage: *const u8,
+        ov: u64,
+        atom_id: u16,
+        pic: *const crate::abi::Pic4,
+        out_val: *mut u64,
+    ) -> i32;
+    fn ibex_aot_compact_put_by_id(
+        vm: *mut VmState,
+        cage: *mut u8,
+        ov: u64,
+        val: u64,
+        atom_id: u32,
+        pic: *const crate::abi::Pic4,
+    ) -> i32;
+    fn ibex_aot_compact_get_by_val(
+        vm: *const VmState,
+        cage: *const u8,
+        ov: u64,
+        kv: u64,
+        out_val: *mut u64,
+    ) -> i32;
+    fn ibex_aot_compact_put_by_val(
+        vm: *mut VmState,
+        cage: *mut u8,
+        ov: u64,
+        kv: u64,
+        vv: u64,
+    ) -> i32;
+    fn ibex_aot_compact_call_reg_noleaf(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        pc: u32,
+        post_pc: u32,
+        cv: u64,
+        tv: u64,
+        a0: u64,
+        a1: u64,
+        argc: u32,
+        dst: u8,
+        out_ret: *mut u64,
+    ) -> i32;
+    fn ibex_aot_compact_call_noleaf(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        pc: u32,
+        post_pc: u32,
+        cv: u64,
+        tv: u64,
+        args: *const u64,
+        argc: u32,
+        dst: u8,
+        out_ret: *mut u64,
+    ) -> i32;
+    fn ibex_aot_compact_construct(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        pc: u32,
+        post_pc: u32,
+        cv: u64,
+        args: *const u64,
+        argc: u32,
+        dst: u8,
+        out_ret: *mut u64,
+    ) -> i32;
+    fn ibex_try_call_native_fast(
+        vm: *mut VmState,
+        cage: *mut u8,
+        bid: u32,
+        this_val: u64,
+        args: *const u64,
+        argc: u32,
+        out_res: *mut u64,
+    ) -> i32;
+}
+
+/// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
+/// code calls runtime slow paths indirectly via `[vm + OFF_JIT_HELPERS]` (position-independent).
+pub fn jit_helper_table() -> *const *const core::ffi::c_void {
+    use crate::slow;
+    #[repr(transparent)]
+    struct SyncPtr(*const core::ffi::c_void);
+    unsafe impl Sync for SyncPtr {}
+    static TABLE: [SyncPtr; JIT_HELPER_COUNT] = [
+        SyncPtr(ibex_jit_deopt_to_interp as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_budget as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_throw as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_stack_overflow as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_write_barrier as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_box_double as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_add as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_num_binop as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_num_unop as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_to_number as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_to_bool as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_strict_eq as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_abstract_eq as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_lt as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_le as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_gt as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_ge as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_typeof as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_instanceof as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_in as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_load_str as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_get_length as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_get_by_id as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_get_global_by_id as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_put_by_id as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_get_by_val as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_put_by_val as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_object as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_object_buf as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_array as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_array_buf as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_array_push as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_closure as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_closure1 as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_new_cell as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_store_cell as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_call_native as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_construct as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_call_builtin as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_verify_fn as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_get_by_id as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_put_by_id as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_get_by_val as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_put_by_val as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_call_reg_noleaf as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_call_noleaf as *const core::ffi::c_void),
+        SyncPtr(ibex_aot_compact_construct as *const core::ffi::c_void),
+        SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
+    ];
+    TABLE.as_ptr() as *const *const core::ffi::c_void
+}
+
+/// Ensure the demand-allocated `jit_root_stack` is allocated and wired into `VmState`.
+pub fn ensure_jit_root_stack(vm: &mut Vm) {
+    if vm.roots.jit_root_stack.is_empty() {
+        let mut stack: Box<[Value]> =
+            vec![Value::UNDEFINED; DEFAULT_JIT_ROOT_STACK_LEN].into_boxed_slice();
+        let base = stack.as_mut_ptr() as *mut u64;
+        let end = unsafe { base.add(stack.len()) };
+        vm.state.jit_root_sp = base;
+        vm.state.jit_root_end = end;
+        vm.roots.jit_root_stack = stack;
+    }
+}
+
+/// Validate `DISPATCH_BUDGET`/`DISPATCH_OOM`/`DISPATCH_THROW` constants match `jit_rt` expectations.
+const _: () = {
+    assert!(DISPATCH_OK == 0);
+    assert!(DISPATCH_THROW == 1);
+    assert!(DISPATCH_OOM == 2);
+    assert!(DISPATCH_BUDGET == 3);
+};

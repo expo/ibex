@@ -245,6 +245,13 @@ impl Vm {
                         m.funcs[fi].aot_fn = aot_fn;
                     }
                 }
+                #[cfg(feature = "jit")]
+                {
+                    if !shapes_unchanged {
+                        m.jit_fns.fill(None);
+                        m.jit_hotness.fill(16u16);
+                    }
+                }
                 m.mod_str_atoms.copy_from_slice(&tm.mod_str_atoms);
                 self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
                 for (oid, slots) in tm.obj_tmpl_slots.iter().enumerate() {
@@ -365,6 +372,10 @@ impl Vm {
                     preverified: false,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
+                    #[cfg(feature = "jit")]
+                    jit_fns: vec![None; nf].into_boxed_slice(),
+                    #[cfg(feature = "jit")]
+                    jit_hotness: vec![16u16; nf].into_boxed_slice(),
                 });
             }
         }
@@ -505,6 +516,14 @@ impl Vm {
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
                 host_seam_registry,
+                #[cfg(feature = "jit")]
+                jit_compile_hook: _jit_compile_preserved,
+                #[cfg(feature = "jit")]
+                jit_lifecycle_hook: _jit_lifecycle_preserved,
+                #[cfg(feature = "jit")]
+                jit_engine_state: _jit_engine_preserved,
+                #[cfg(feature = "jit")]
+                jit_hotness_threshold: _jit_hotness_preserved,
             } = self;
             *host_seam_registry = None;
 
@@ -544,9 +563,13 @@ impl Vm {
                 template_cache_bytes: _template_cache_bytes_cleared,
                 live_object_shapes,
                 live_object_shapes_committed,
+                jit_root_stack,
+                jit_handles,
             } = roots;
 
             *active_frames = 0;
+            jit_root_stack.fill(Value::UNDEFINED);
+            jit_handles.clear();
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
@@ -712,6 +735,14 @@ impl Vm {
         self.state.pad1 = 0;
         self.state.nursery_epoch_refs = 0;
         self.state.aot_depth = 0;
+        if !self.roots.jit_root_stack.is_empty() {
+            self.state.jit_root_sp = self.roots.jit_root_stack.as_mut_ptr() as *mut u64;
+        }
+        #[cfg(feature = "jit")]
+        {
+            self.state.jit_depth = 0;
+        }
+        self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
         self.state.fuel_spent = 0;
         self.state.fuel_slice_granted = 0;
         self.state.fuel_budget_left = 0;
@@ -731,8 +762,18 @@ impl Vm {
             self.state.num_obj_tmpls = 0;
             self.state.arr_tmpls = core::ptr::null_mut();
             self.state.num_arr_tmpls = 0;
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = core::ptr::null_mut();
+                self.state.jit_hotness = core::ptr::null_mut();
+            }
         }
         self.sync_state_from_heap();
+        #[cfg(feature = "jit")]
+        if let Some(mut hook) = self.jit_lifecycle_hook.take() {
+            hook(self, !shapes_unchanged);
+            self.jit_lifecycle_hook = Some(hook);
+        }
         Ok(root_value)
     }
 

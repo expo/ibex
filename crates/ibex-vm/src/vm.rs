@@ -149,6 +149,10 @@ pub struct VmRoots {
     pub(crate) live_object_shapes: Vec<u64>,
     /// True iff `live_object_shapes` corresponds to a committed major GC awaiting dict-shape sweep.
     pub(crate) live_object_shapes_committed: bool,
+    /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
+    pub jit_root_stack: Box<[Value]>,
+    /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
+    pub jit_handles: Vec<HeapPtr32>,
 }
 
 include!("vm_config.rs");
@@ -267,6 +271,18 @@ pub struct Vm {
     /// Per-VM opaque storage for descriptor-driven native SEAM C leaves (`LLP 0020.027 §3.2`).
     /// @ref LLP 0020.027#32-single-audited-dispatcher-cratesibex-seamsrcc_leafrs — per-VM leaf registry
     pub host_seam_registry: Option<Box<dyn core::any::Any>>,
+    /// Opt-in runtime JIT compile callback (`0 B` when `jit` feature is disabled, `LLP 0029` §3.5).
+    #[cfg(feature = "jit")]
+    pub jit_compile_hook: Option<crate::jit_rt::JitCompileHook>,
+    /// Opt-in runtime JIT lifecycle hook (called at turn boundaries & `reset_from_template` when `jit_depth == 0`).
+    #[cfg(feature = "jit")]
+    pub jit_lifecycle_hook: Option<crate::jit_rt::JitLifecycleHook>,
+    /// Opaque per-VM runtime JIT engine slab owner (`crates/ibex-ssa` `JitEngine`, `0 B` when `jit` disabled).
+    #[cfg(feature = "jit")]
+    pub jit_engine_state: Option<Box<dyn core::any::Any>>,
+    /// Default hotness threshold applied to newly loaded modules when runtime JIT is enabled.
+    #[cfg(feature = "jit")]
+    pub jit_hotness_threshold: u16,
 }
 
 impl Vm {
@@ -401,6 +417,18 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
+            proto_mutation_epoch: 1,
+            jit_root_sp: core::ptr::null_mut(),
+            jit_root_end: core::ptr::null_mut(),
+            jit_helpers: crate::jit_rt::jit_helper_table(),
+            #[cfg(feature = "jit")]
+            jit_fns: core::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            jit_hotness: core::ptr::null_mut(),
+            #[cfg(feature = "jit")]
+            jit_depth: 0,
+            #[cfg(feature = "jit")]
+            jit_pad: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -444,6 +472,8 @@ impl Vm {
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
                 live_object_shapes_committed: false,
+                jit_root_stack: Box::default(),
+                jit_handles: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
             wk,
@@ -538,6 +568,14 @@ impl Vm {
             ephemeral_pic_dirty: false,
             subsystems,
             host_seam_registry: None,
+            #[cfg(feature = "jit")]
+            jit_compile_hook: None,
+            #[cfg(feature = "jit")]
+            jit_lifecycle_hook: None,
+            #[cfg(feature = "jit")]
+            jit_engine_state: None,
+            #[cfg(feature = "jit")]
+            jit_hotness_threshold: 16,
         })
     }
 
@@ -761,6 +799,7 @@ impl Vm {
             ];
             self.state.proto_epoch = self.shapes.proto_epoch;
         }
+        self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
     }
 
     #[inline(always)]
@@ -951,7 +990,7 @@ impl Vm {
     pub(crate) fn after_gc_caches(&mut self, prev_minor: u64, prev_major: u64) {
         if self.heap.major_gcs != prev_major {
             self.reclaim_dead_dict_shapes_after_major();
-            self.shapes.bump_proto_epoch();
+            self.shapes.bump_gc_proto_epoch();
             self.has_nursery_pic_holders.set(false);
             self.state.nursery_epoch_refs = 0;
             self.last_major_live_callbacks = self.roots.bound_callbacks.len();
@@ -960,7 +999,7 @@ impl Vm {
             let _ = self.sync_kernel_aux_bytes();
         } else if self.heap.minor_gcs != prev_minor {
             if self.has_nursery_pic_holders.get() || self.state.nursery_epoch_refs != 0 {
-                self.shapes.bump_proto_epoch();
+                self.shapes.bump_gc_proto_epoch();
                 self.has_nursery_pic_holders.set(false);
                 self.state.nursery_epoch_refs = 0;
             } else {
@@ -1339,7 +1378,7 @@ impl Vm {
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
         self.reclaim_dead_dict_shapes_after_major();
-        self.shapes.bump_proto_epoch();
+        self.shapes.bump_gc_proto_epoch();
         self.last_major_live_callbacks = self.roots.bound_callbacks.len();
         let _ = self.sync_kernel_aux_bytes();
         self.sync_state_from_heap();

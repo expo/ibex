@@ -60,17 +60,26 @@ pub fn put_prop_with_ic(
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
-                if (is_proto
-                    && (ptr == vm.roots.intrinsics.array_proto
-                        || vm.roots.atoms.symbol_for_atom(atom).is_some()
-                        || matches!(
-                            vm.roots.atoms.get_str(atom),
-                            "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec" | "test"
-                        )))
+                if is_proto
                     || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
                 {
-                    vm.shapes.bump_proto_epoch();
-                    vm.sync_epoch_and_caches();
+                    // Any own-slot mutation on a prototype object (`is_proto`) MUST invalidate
+                    // `proto_mutation_epoch` (so JIT `GuardProtoEpoch` on e.g. `String.prototype.charCodeAt`
+                    // deopts immediately!); keep `proto_epoch` bump for array/builtin/symbol hot hooks too.
+                    vm.shapes.proto_mutation_epoch = vm.shapes.proto_mutation_epoch.wrapping_add(1);
+                    vm.state.proto_mutation_epoch = vm.shapes.proto_mutation_epoch;
+                    if (is_proto
+                        && (ptr == vm.roots.intrinsics.array_proto
+                            || vm.roots.atoms.symbol_for_atom(atom).is_some()
+                            || matches!(
+                                vm.roots.atoms.get_str(atom),
+                                "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec" | "test"
+                            )))
+                        || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
+                    {
+                        vm.shapes.bump_proto_epoch();
+                        vm.sync_epoch_and_caches();
+                    }
                 }
                 return Ok(());
             }

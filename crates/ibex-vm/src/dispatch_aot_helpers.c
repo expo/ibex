@@ -806,6 +806,13 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                             vm->aot_depth++;
                             cst = cfm->aot_fn(vm, nxt, out_ret);
                             vm->aot_depth--;
+#ifdef IBEX_JIT
+                        } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH
+                            && vm->jit_fns[cfid] != NULL) {
+                            vm->jit_depth++;
+                            cst = vm->jit_fns[cfid](vm, nxt, out_ret);
+                            vm->jit_depth--;
+#endif
                         } else {
                             cst = ibex_aot_dispatch_interpreted(vm, nxt, cfid, out_ret);
                         }

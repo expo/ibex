@@ -189,6 +189,12 @@ pub struct LoadedModule {
     ///
     /// @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — manifest-bound HostCapResolve
     pub declared_caps: HashSet<(String, String)>,
+    /// Module-owned runtime JIT dispatch slots (`0 B` when `jit` disabled, `LLP 0029` §3.3).
+    #[cfg(feature = "jit")]
+    pub jit_fns: Box<[Option<crate::abi::IbexAotFn>]>,
+    /// Per-function hotness countdown (`u16::MAX` = disabled/compiled; decremented to 0 -> compile).
+    #[cfg(feature = "jit")]
+    pub jit_hotness: Box<[u16]>,
 }
 
 impl LoadedModule {
@@ -226,6 +232,11 @@ impl Vm {
             self.state.arr_tmpls = m.arr_tmpls.as_mut_ptr();
             self.state.num_arr_tmpls = m.arr_tmpls.len() as u32;
             self.state.consts = m.consts.as_ptr();
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = m.jit_fns.as_mut_ptr();
+                self.state.jit_hotness = m.jit_hotness.as_mut_ptr();
+            }
             if let Some(ms) = self.roots.mod_strings.get(idx) {
                 self.state.mod_strings = ms.as_ptr();
                 self.state.num_mod_strings = ms.len() as u32;
@@ -241,6 +252,11 @@ impl Vm {
             self.state.arr_tmpls = core::ptr::null_mut();
             self.state.num_arr_tmpls = 0;
             self.state.consts = core::ptr::null();
+            #[cfg(feature = "jit")]
+            {
+                self.state.jit_fns = core::ptr::null_mut();
+                self.state.jit_hotness = core::ptr::null_mut();
+            }
             self.state.mod_strings = core::ptr::null();
             self.state.num_mod_strings = 0;
         }
@@ -403,6 +419,10 @@ impl Vm {
             preverified: false,
             entry_func,
             declared_caps,
+            #[cfg(feature = "jit")]
+            jit_fns: vec![None; nf].into_boxed_slice(),
+            #[cfg(feature = "jit")]
+            jit_hotness: vec![self.jit_hotness_threshold.max(1); nf].into_boxed_slice(),
         });
         self.activate_module(mod_id);
         Ok(mod_id)

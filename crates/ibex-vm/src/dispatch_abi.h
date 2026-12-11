@@ -367,11 +367,15 @@ struct VmState {
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
     uint32_t map_proto_shape, map_set_slot;
-    uint32_t iter_proto_clean_epoch;
-    uint32_t ta_subarray_clean_epoch;
-    uint32_t uint8_array_proto;
-    uint32_t int32_array_proto;
-    uint32_t float64_array_proto;
+    uint32_t iter_proto_clean_epoch, ta_subarray_clean_epoch;
+    uint32_t uint8_array_proto, int32_array_proto, float64_array_proto, proto_mutation_epoch;
+    uint64_t *jit_root_sp, *jit_root_end;
+    const void *const *jit_helpers;
+#ifdef IBEX_JIT
+    IbexAotFn *jit_fns;
+    uint16_t *jit_hotness;
+    uint32_t jit_depth, jit_pad;
+#endif
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -497,6 +501,10 @@ extern const uint8_t *ibex_slow_throw(VmState *vm, uint64_t exc) IBEX_COLD;
 extern uint32_t ibex_slow_find_handler_in_frame(VmState *vm, uint32_t fn_id, uint32_t bc_pc, uint32_t *out_exc_reg) IBEX_COLD;
 extern int32_t ibex_slow_stack_overflow(VmState *vm) IBEX_COLD;
 extern int32_t ibex_aot_dispatch_interpreted(VmState *vm, CallFrame *nxt, uint32_t fn_id, uint64_t *out_ret) IBEX_COLD;
+extern int32_t ibex_jit_deopt_to_interp(VmState *vm, CallFrame *fp, uint32_t deopt_pc, uint64_t *out_ret) IBEX_COLD;
+#ifdef IBEX_JIT
+extern IbexAotFn ibex_slow_jit_compile(VmState *vm, uint32_t fn_id) IBEX_COLD;
+#endif
 extern int32_t ibex_aot_main(
     const uint8_t *ibc_ptr,
     size_t ibc_len,
@@ -744,6 +752,36 @@ IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
     *budget_io = vm->fuel_budget_left;
     return st;
 }
+#ifdef IBEX_JIT
+IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_jit(
+    VmState *vm,
+    CallFrame *nxt,
+    const uint8_t *code,
+    IbexAotFn jit_fn,
+    uint32_t *budget_io,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect(--(*budget_io) == 0u, 0)) {
+        vm->fp = nxt;
+        vm->cur_ip = code;
+        *budget_io = ibex_slow_budget(vm);
+        if (__builtin_expect(*budget_io == 0u, 0)) {
+            vm->paused_regs = nxt->regs;
+            vm->paused_ics = vm->funcs[nxt->fn_id].ics;
+            vm->fuel_budget_left = 0u;
+            return vm->status;
+        }
+    }
+    vm->fp = nxt;
+    vm->fuel_budget_left = *budget_io;
+    vm->jit_depth++;
+    int32_t st = jit_fn(vm, nxt, out_ret);
+    vm->jit_depth--;
+    if (__builtin_expect(st == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
+    *budget_io = vm->fuel_budget_left;
+    return st;
+}
+#endif
 
 IBEX_ALWAYS_INLINE void check_write_barrier(VmState *vm, uint8_t *cage, uint32_t container_off, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;

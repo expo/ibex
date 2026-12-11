@@ -1024,6 +1024,29 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #define REFILL_BUDGET_AT(target_ip) \
     do { ip = (target_ip); goto L_refill_budget; } while (0)
 
+#ifdef IBEX_JIT
+#define IBEX_JIT_MAYBE_CALL(fn_id_, nxt_, code_) \
+    if (__builtin_expect(vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH, 1)) { \
+        IbexAotFn _jf = vm->jit_fns[(fn_id_)]; \
+        if (__builtin_expect(_jf != NULL, 0)) { \
+            slow_aot_fn = _jf; slow_aot_nxt = (nxt_); slow_aot_code = (code_); \
+            goto L_call_jit_slow; \
+        } \
+        uint16_t _hc = vm->jit_hotness[(fn_id_)]; \
+        if (__builtin_expect(_hc != 0xffffu && --vm->jit_hotness[(fn_id_)] == 0u, 0)) { \
+            vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget; \
+            _jf = ibex_slow_jit_compile(vm, (fn_id_)); \
+            cage = vm->cage_base; budget = vm->fuel_budget_left; \
+            if (_jf != NULL) { \
+                slow_aot_fn = _jf; slow_aot_nxt = (nxt_); slow_aot_code = (code_); \
+                goto L_call_jit_slow; \
+            } \
+        } \
+    }
+#else
+#define IBEX_JIT_MAYBE_CALL(fn_id_, nxt_, code_)
+#endif
+
 #define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, argc_, allow_retry_, init_regs_) \
     do { \
         if (__builtin_expect(((callee_v_) & PTAG_MASK) == PTAG_OBJECT, 1)) { \
@@ -1064,6 +1087,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
                             slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
                             goto L_call_aot_slow; \
                         } \
+                        IBEX_JIT_MAYBE_CALL(_fn_id, _nxt, _code) \
                         fp = _nxt; regs = new_regs; ics = _fm->ics; \
                         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
                         NEXT_AT(_code); \
@@ -1443,4 +1467,17 @@ L_call_aot_slow: {
     if (st == DISPATCH_THROW) HANDLE_THROW(vm->exception);
     vm->fp = fp; return st;
 }
+#ifdef IBEX_JIT
+L_call_jit_slow: {
+    uint64_t jit_ret = ETAG_UNDEFINED;
+    int32_t st = ibex_dispatch_call_jit(vm, slow_aot_nxt, slow_aot_code, slow_aot_fn, &budget, &jit_ret);
+    if (__builtin_expect(st == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
+    cage = vm->cage_base;
+    if (__builtin_expect(st == DISPATCH_OK, 1)) {
+        vm->fp = fp; regs[slow_aot_nxt->dst_reg] = jit_ret; NEXT_AT(slow_aot_nxt->saved_ip);
+    }
+    if (st == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+    vm->fp = fp; return st;
+}
+#endif
 }

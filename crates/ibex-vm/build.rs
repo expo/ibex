@@ -156,6 +156,10 @@ fn main() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");
         }
+        if env::var_os("CARGO_FEATURE_JIT").is_some() {
+            // @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — opt-in runtime JIT hooks
+            build.define("IBEX_JIT", "1");
+        }
         if let Some(ref gen_path) = pgo_gen {
             if gen_path.ends_with(".profraw") {
                 build.flag(format!("-fprofile-instr-generate={gen_path}"));
