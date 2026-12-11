@@ -767,6 +767,11 @@ pub(crate) fn builtin_array_from_es2024(
     if has_map && !crate::proxy::is_callable(vm, map_fn) {
         return Err(vm.make_type_error("Array.from mapFn is not a function"));
     }
+    if !has_map
+        && let Some(res) = crate::array::try_array_from_collection_iter(vm, this_val, items)
+    {
+        return res;
+    }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(this_val);
     let h_items = scope.root(items);

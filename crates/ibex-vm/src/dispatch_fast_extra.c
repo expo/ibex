@@ -904,8 +904,56 @@ int ibex_try_call_builtin_extra2(
     uint32_t argc,
     uint64_t *out_val
 ) {
-    if (bid == BID_COPY_DATA_PROPERTIES && argc == 2u) {
+    if ((bid == BID_COPY_DATA_PROPERTIES && argc == 2u) || bid == BID_OBJECT_ASSIGN) {
         return ibex_try_object_assign_fast(vm, cage, args, argc, out_val);
+    }
+    if (bid == BID_CALL_SUPER_SPREAD && argc == 3u
+        && (args[0] & PTAG_MASK) == PTAG_OBJECT
+        && (args[1] & PTAG_MASK) == PTAG_OBJECT
+        && (args[2] & PTAG_MASK) == PTAG_OBJECT
+        && !vm->gc_stress
+        && vm->nursery_end >= vm->nursery_ptr
+        && vm->nursery_end - vm->nursery_ptr >= 80u) {
+        /* Fast C path for `class Sub extends Map/Set/WeakMap { constructor(...a) { super(...a); } }`
+         * with 0 arguments (e.g. GraphQL `new AccumulatorMap()` -> 1,183 calls!).
+         * Preserves exact derived prototype from `this_val->proto` (already set from `newTarget.prototype`)! */
+        const uint8_t *base_o = cage + (uint32_t)args[0];
+        uint64_t bhdr; memcpy(&bhdr, base_o, 8);
+        if ((uint8_t)bhdr == CELL_NATIVE_FN) {
+            uint32_t nbid = (uint32_t)(bhdr >> 32);
+            if (nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR || nbid == BID_WEAKMAP_CTOR) {
+                const uint8_t *arr = cage + (uint32_t)args[2];
+                uint64_t ahdr; memcpy(&ahdr, arr, 8);
+                if (((uint32_t)ahdr & 0xffu) == CELL_ARRAY && (uint32_t)(ahdr >> 32) == 0u) {
+                    const uint8_t *tv = cage + (uint32_t)args[1];
+                    uint32_t tmeta; memcpy(&tmeta, tv, 4);
+                    if ((tmeta & 0xffu) == CELL_OBJECT) {
+                        uint32_t tproto; memcpy(&tproto, tv + 12, 4);
+                        if (tproto != 0u) {
+                            uint32_t kind = (nbid == BID_MAP_CTOR) ? CELL_MAP : ((nbid == BID_SET_CTOR) ? CELL_SET : CELL_WEAKMAP);
+                            uint32_t eflags = (nbid == BID_WEAKMAP_CTOR) ? 0x8000u : 0u;
+                            uint32_t ea_off = vm->nursery_ptr;
+                            uint32_t co_off = ea_off + 48u;
+                            vm->nursery_ptr = ea_off + 80u;
+                            uint8_t *ea = cage + ea_off;
+                            uint64_t ew0 = (uint64_t)(CELL_SV_ARRAY | eflags) | ((uint64_t)8u << 32);
+                            uint64_t z = 0ull;
+                            uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+                            memcpy(ea, &ew0, 8); memcpy(ea + 8, &z, 8);
+                            memcpy(ea + 16, &emp2, 8); memcpy(ea + 24, &emp2, 8);
+                            memcpy(ea + 32, &emp2, 8); memcpy(ea + 40, &emp2, 8);
+                            uint8_t *co = cage + co_off;
+                            uint64_t cw0 = (uint64_t)kind;
+                            uint64_t cw1 = (uint64_t)tproto | ((uint64_t)ea_off << 32);
+                            memcpy(co, &cw0, 8); memcpy(co + 8, &cw1, 8);
+                            memcpy(co + 16, &z, 8); memcpy(co + 24, &z, 8);
+                            *out_val = PTAG_OBJECT | (uint64_t)co_off;
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
     }
     if (bid == BID_CALL_SUPER && argc == 2u && args[1] == ETAG_UNDEFINED) {
         uint64_t base = args[0];

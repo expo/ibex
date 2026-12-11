@@ -1423,4 +1423,34 @@ impl<'a> X64Emitter<'a> {
         }
         self.store_fp(dst, F_SCR0);
     }
+
+    pub(super) fn emit_tagged_bin_bool_helper(
+        &mut self,
+        dst: ValId,
+        a: ValId,
+        b: ValId,
+        helper: JitHelperId,
+        deopt: u32,
+    ) {
+        let dlbl = self.alloc_deopt_stub(deopt);
+        self.load_gp(SCR0, a);
+        self.load_gp(SCR2, b);
+        self.emit_save_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+            a.mov_rr(Gpr::Rdx, SCR2);
+            a.mov_rr(Gpr::Rsi, SCR0);
+            a.mov_rr(Gpr::Rdi, R_VM);
+        }
+        self.emit_call_helper(helper);
+        self.emit_restore_alloc_caller_gprs();
+        {
+            let mut a = X64Asm::new(&mut self.buf);
+            a.mov_rm32(SCR1, R_VM, VM_OFF_STATUS as i32);
+            a.test32_rr(SCR1, SCR1);
+            a.jcc(Cc::Ne, dlbl);
+        }
+        self.store_gp(dst, Gpr::Rax);
+    }
 }

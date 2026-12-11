@@ -306,6 +306,10 @@ pub enum HirOp {
     TaggedTypeOf(ValId),
     /// Tagged `JTypeOf` predicate (`tag` from `ibex_bc::spec::TYPEOF_TAG_*`).
     TaggedIsTypeOf { val: ValId, tag: u8 },
+    /// `lhs instanceof rhs` -> unboxed `bool` (`SlowInstanceof` helper).
+    TaggedInstanceOf { lhs: ValId, rhs: ValId, deopt: u32 },
+    /// `key in obj` -> unboxed `bool` (`SlowIn` helper).
+    TaggedIn { key: ValId, obj: ValId, deopt: u32 },
 
     // --- Specialized Memory / Object / Array / String Operations ---
     /// Read length of a guarded `CELL_STRING_INLINE` (unboxed `i32`).
@@ -655,6 +659,8 @@ impl HirOp {
                 Effect::WRITE_ARR.union(Effect::MAY_GC).union(Effect::MAY_THROW).union(Effect::MAY_DEOPT)
             }
             Self::TaggedAdd { .. }
+            | Self::TaggedInstanceOf { .. }
+            | Self::TaggedIn { .. }
             | Self::GetLength { .. }
             | Self::GetById { .. }
             | Self::PutById { .. }
@@ -729,6 +735,8 @@ impl HirOp {
             | Self::I32Bin { a, b, .. }
             | Self::I32Cmp { a, b, .. }
             | Self::TaggedAdd { a, b, .. }
+            | Self::TaggedInstanceOf { lhs: a, rhs: b, .. }
+            | Self::TaggedIn { key: a, obj: b, .. }
             | Self::TaggedStrictEq { a, b }
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }
@@ -841,6 +849,8 @@ impl HirOp {
             | Self::I32Bin { a, b, .. }
             | Self::I32Cmp { a, b, .. }
             | Self::TaggedAdd { a, b, .. }
+            | Self::TaggedInstanceOf { lhs: a, rhs: b, .. }
+            | Self::TaggedIn { key: a, obj: b, .. }
             | Self::TaggedStrictEq { a, b }
             | Self::TaggedStrictNeq { a, b }
             | Self::InlineStrCharCode { str_val: a, idx: b }

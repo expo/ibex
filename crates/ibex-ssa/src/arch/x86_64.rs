@@ -1325,6 +1325,12 @@ impl<'a> X64Emitter<'a> {
             HirOp::TaggedIsTypeOf { val, tag } => {
                 self.emit_tagged_is_typeof(dst, *val, *tag);
             }
+            HirOp::TaggedInstanceOf { lhs, rhs, deopt } => {
+                self.emit_tagged_bin_bool_helper(dst, *lhs, *rhs, JitHelperId::SlowInstanceof, *deopt);
+            }
+            HirOp::TaggedIn { key, obj, deopt } => {
+                self.emit_tagged_bin_bool_helper(dst, *key, *obj, JitHelperId::SlowIn, *deopt);
+            }
             HirOp::TaggedAdd { a: va, b: vb, deopt } => {
                 self.emit_tagged_add(dst, *va, *vb, *deopt);
             }

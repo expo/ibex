@@ -63,9 +63,7 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             DecodedOp::CallBuiltin { bid, argc: 2, .. } if bid == crate::abi::C_BID_BIGINT_STEP => {
                 pre_compute_ops += 1;
             }
-            | DecodedOp::GetById { .. }
-            | DecodedOp::PutById { .. }
-            | DecodedOp::GetByVal { .. }
+            DecodedOp::GetByVal { .. }
             | DecodedOp::PutByVal { .. }
             | DecodedOp::GetByIdx { .. }
             | DecodedOp::PutByIdx { .. }
@@ -116,7 +114,11 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             | DecodedOp::JStrictEqI8 { .. }
             | DecodedOp::JStrictNeqI8 { .. }
             | DecodedOp::GetLength { .. }
+            | DecodedOp::GetById { .. }
+            | DecodedOp::PutById { .. }
             | DecodedOp::GetGlobalById { .. }
+            | DecodedOp::InstanceOf { .. }
+            | DecodedOp::In { .. }
             | DecodedOp::GetUpval { .. }
             | DecodedOp::GetUpvals { .. }
             | DecodedOp::LoadCell { .. }
@@ -794,7 +796,7 @@ pub(crate) fn is_hir_worth_compiling(
         if call_ops > 0 && pure_compute_ops < call_ops * 3 {
             return false;
         }
-        if !has_native_loop && (native_ops < 3 || call_ops > 0) {
+        if !has_native_loop && (native_ops < 4 || call_ops > 0) {
             return false;
         }
     }

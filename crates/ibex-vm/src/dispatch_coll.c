@@ -996,7 +996,7 @@ int ibex_try_call_builtin_extra(
     }
     if (bid == BID_CALL_SUPER) return inline_try_call_super_get_proto(cage, args, argc, out_val);
     if (bid == BID_REFLECT_GET) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);
-    if (bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_COPY_DATA_PROPERTIES) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
+    if (bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_COPY_DATA_PROPERTIES || bid == BID_OBJECT_ASSIGN || bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD) return ibex_try_call_builtin_extra2(vm, cage, bid, args, argc, out_val);
     return 0;
 }
 

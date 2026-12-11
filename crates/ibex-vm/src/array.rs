@@ -1166,3 +1166,155 @@ pub(crate) fn call_iter_cb(
     }
     vm.call_value(cb, this_arg, args)
 }
+
+/// Zero-allocation direct fast path for `Array.from(map.keys() / map.values() / set.values())`
+/// when `this_val == Array`, `!has_map`, `items` is an unmodified built-in iterator
+/// (`iter_obj_shape`), and its prototype's `Symbol.iterator` / `next` are the unmodified intrinsics.
+pub(crate) fn try_array_from_collection_iter(
+    vm: &mut Vm,
+    this_val: Value,
+    items: Value,
+) -> Option<Result<Value, Value>> {
+    if this_val != Value::from_object(vm.roots.intrinsics.array_ctor)
+        || !items.is_object()
+        || vm.iter_obj_shape == 0
+    {
+        return None;
+    }
+    let iter_ptr = items.as_ptr()?;
+    let (is_iter_obj, proto) = unsafe {
+        let obj = &*(vm.heap.ptr_to_raw(iter_ptr) as *const ibex_heap::ObjectCell);
+        (
+            obj.header.kind() == Some(CellKind::Object) && obj.header.extra == vm.iter_obj_shape,
+            obj.proto,
+        )
+    };
+    if !is_iter_obj
+        || proto.is_null()
+        || (proto != vm.roots.intrinsics.map_iter_proto
+            && proto != vm.roots.intrinsics.set_iter_proto)
+    {
+        return None;
+    }
+    let a_iter = vm.roots.atoms.intern_symbol(crate::collections::SYM_ITERATOR);
+    let a_next = vm.roots.atoms.intern("next");
+    let (ip_sh, base_p) = unsafe {
+        let po = &*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell);
+        (po.header.extra, po.proto)
+    };
+    let iter_clean = vm.shapes.lookup(ip_sh, a_next).is_some_and(|d| {
+        (d.attrs & crate::shape::PROP_ACCESSOR) == 0 && {
+            let nv = crate::object::read_own_slot(vm, proto, d.slot);
+            nv.is_object() && unsafe {
+                let h = *(vm.heap.ptr_to_raw(nv.as_ptr().unwrap()) as *const CellHeader);
+                h.kind() == Some(CellKind::NativeFn)
+                    && h.extra == crate::builtins::BuiltinId::IteratorNext as u32
+            }
+        }
+    }) && vm.shapes.lookup(ip_sh, a_iter).is_none()
+        && !base_p.is_null()
+        && {
+            let bp_sh = unsafe {
+                (*(vm.heap.ptr_to_raw(base_p) as *const ibex_heap::ObjectCell)).header.extra
+            };
+            vm.shapes.lookup(bp_sh, a_iter).is_some_and(|d| {
+                (d.attrs & crate::shape::PROP_ACCESSOR) == 0 && {
+                    let iv = crate::object::read_own_slot(vm, base_p, d.slot);
+                    iv.is_object() && unsafe {
+                        let h = *(vm.heap.ptr_to_raw(iv.as_ptr().unwrap()) as *const CellHeader);
+                        h.kind() == Some(CellKind::NativeFn)
+                            && h.extra == crate::builtins::BuiltinId::ReturnThis as u32
+                    }
+                }
+            })
+        };
+    if !iter_clean {
+        return None;
+    }
+    let (target_sv, idx_sv, kind_sv, epoch_sv) = unsafe {
+        let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+        (slots[0], slots[1], slots[2], slots[3])
+    };
+    let kind_raw = kind_sv.as_smi().unwrap_or(0x100);
+    // MapKeys=4, MapValues=5, SetValues=7
+    let is_map_kv = (kind_raw & 0x100) == 0 && matches!(kind_raw & 0xff, 4 | 5);
+    let is_set_v = (kind_raw & 0x100) == 0 && (kind_raw & 0xff) == 7;
+    if !is_map_kv && !is_set_v {
+        return None;
+    }
+    let target = vm.unpack_small_value(target_sv);
+    let col_ptr = target.as_ptr().filter(|_| target.is_object())?;
+    let (entries, live, cur_epoch) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const ibex_heap::CollectionCell);
+        (c.entries, c.header.extra as usize, c.clear_epoch & 0x0fff_ffff)
+    };
+    let mut idx = idx_sv.as_smi().unwrap_or(0).max(0) as usize;
+    let iter_epoch = epoch_sv.as_smi().unwrap_or(0) as u32;
+    if cur_epoch != iter_epoch {
+        idx = 0;
+    }
+    // Mark iterator exhausted immediately (matches running to completion).
+    unsafe {
+        let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+        slots[2] = ibex_value::SmallValue::from_smi(kind_raw | 0x100).unwrap();
+    }
+    if live == 0 || entries.is_null() {
+        return Some(
+            alloc_array(vm, 0, ElementsKind::PackedValues)
+                .map(Value::from_object)
+                .map_err(|_| vm.make_range_error("Out of memory")),
+        );
+    }
+    // Root `col_ptr` across `alloc_array`!
+    let mut scope = vm.root_scope();
+    let h_col = scope.root(Value::from_object(col_ptr));
+    let arr = match alloc_array(scope.vm(), live, ElementsKind::PackedValues) {
+        Ok(a) => a,
+        Err(_) => return Some(Err(scope.vm().make_range_error("Out of memory"))),
+    };
+    let col_live = scope.get_ptr(h_col);
+    let ent_ptr = unsafe {
+        (*(scope.vm_ref().heap.ptr_to_raw(col_live) as *const ibex_heap::CollectionCell)).entries
+    };
+    let mut count = 0u32;
+    if !ent_ptr.is_null() {
+        let cage = scope.vm_ref().heap.cage_base();
+        let eraw = unsafe { cage.add(ent_ptr.raw() as usize) };
+        let ecell = unsafe { &*(eraw as *const ibex_heap::SmallValueArrayCell) };
+        let elen = (ecell.len as usize).min(ecell.header.extra as usize);
+        let ebase = unsafe {
+            eraw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                as *const ibex_value::SmallValue
+        };
+        let arr_st = unsafe {
+            (*(cage.add(arr.raw() as usize) as *const ibex_heap::ArrayCell)).storage
+        };
+        let dst_raw = unsafe { cage.add(arr_st.raw() as usize) };
+        let dst_base = unsafe {
+            dst_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                as *mut ibex_value::SmallValue
+        };
+        let stride = if is_map_kv { 2usize } else { 1usize };
+        let off = if (kind_raw & 0xff) == 5 { 1usize } else { 0usize };
+        let mut i = idx.saturating_mul(stride);
+        while i + stride <= elen && (count as usize) < live {
+            let k_sv = unsafe { *ebase.add(i) };
+            if k_sv != ibex_value::SmallValue::EMPTY {
+                let sv = unsafe { *ebase.add(i + off) };
+                unsafe { *dst_base.add(count as usize) = sv };
+                count += 1;
+            }
+            i += stride;
+        }
+        unsafe {
+            (*(dst_raw as *mut ibex_heap::SmallValueArrayCell)).len = count;
+            (*(cage.add(arr.raw() as usize) as *mut ibex_heap::ArrayCell))
+                .header
+                .extra = count;
+        }
+        if !scope.vm_ref().heap.is_nursery(arr_st) {
+            scope.vm().heap.remember_container(arr_st);
+        }
+    }
+    Some(Ok(Value::from_object(arr)))
+}

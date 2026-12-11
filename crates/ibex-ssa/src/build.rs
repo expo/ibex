@@ -399,6 +399,28 @@ pub fn build_hir(
                     let ts = ensure_tagged(&mut hir, bb, pc, regs[src as usize]);
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::TaggedTypeOf(ts));
                 }
+                DecodedOp::InstanceOf { dst, lhs, rhs } => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let tl = ensure_tagged(&mut hir, bb, pc, regs[lhs as usize]);
+                    let tr = ensure_tagged(&mut hir, bb, pc, regs[rhs as usize]);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::UNBOXED_BOOL,
+                        HirOp::TaggedInstanceOf { lhs: tl, rhs: tr, deopt },
+                    );
+                }
+                DecodedOp::In { dst, key, obj } => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let tk = ensure_tagged(&mut hir, bb, pc, regs[key as usize]);
+                    let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::UNBOXED_BOOL,
+                        HirOp::TaggedIn { key: tk, obj: to, deopt },
+                    );
+                }
                 DecodedOp::StrictEq { dst, a, b } => {
                     let ta = ensure_tagged(&mut hir, bb, pc, regs[a as usize]);
                     let tb = ensure_tagged(&mut hir, bb, pc, regs[b as usize]);
