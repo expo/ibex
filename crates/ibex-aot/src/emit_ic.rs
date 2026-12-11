@@ -116,13 +116,13 @@ pub(crate) fn emit_cold_ic_helpers(
             out,
             "static __attribute__((noinline, unused)) int32_t {prefix}_compact_call_reg(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret) {{"
         );
-        let _ = writeln!(out, "    uint8_t *cage = vm->cage_base; uint32_t argc = AOT_SITE_X(site);");
+        let _ = writeln!(out, "    uint8_t *cage = vm->cage_base;");
         let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
         let _ = writeln!(out, "        const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");
         let _ = writeln!(out, "        if (__builtin_expect(((uint32_t)cw0 & 0xffu) == CELL_CLOSURE, 1)) {{");
         let _ = writeln!(out, "            uint32_t cl_mod; memcpy(&cl_mod, cl + 20, 4); uint32_t cfid = (uint32_t)(cw0 >> 32);");
         let _ = writeln!(out, "            if (__builtin_expect(cl_mod == vm->cur_module_id && {prefix}_IS_LEAF(cfid) && vm->fuel_budget_left > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 0)) {{");
-        let _ = writeln!(out, "                if ({prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, argc >= 1u ? a0 : ETAG_UNDEFINED, argc >= 2u ? a1 : ETAG_UNDEFINED, ETAG_UNDEFINED, out_ret)) {{ vm->fuel_budget_left -= 1u; return DISPATCH_OK; }}");
+        let _ = writeln!(out, "                if ({prefix}_dispatch_fast_leaf(vm, cage, cfid, (uint32_t)cv, tv, a0, a1, ETAG_UNDEFINED, out_ret)) {{ vm->fuel_budget_left -= 1u; return DISPATCH_OK; }}");
         let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
@@ -224,15 +224,11 @@ pub(crate) fn plan_get_by_id_cse(
                 active.remove(&dst);
             }
             DecodedOp::PutById { obj, ic, .. } => {
-                // Fast-path `PIC_OWN_INLINE`/`PIC_OWN_OVERFLOW` preserves every object's shape;
-                // `PIC_ADD_INLINE` invalidates all other active CSE slots before updating this
-                // slot's cached header to the new shape ID; `cold_pic_put_poly`/`check_slow`
-                // invalidate all live slots via `active_slots_at[inst_idx]`. PGO `Cold` /
-                // `MonoAddInline` sites bypass this path, so clear CSE.
-                let fb_breaks_cse = matches!(
-                    feedback.and_then(|fb| fb.ic_kind(fa.fn_id, ic)),
-                    Some(IcFeedbackKind::Cold | IcFeedbackKind::MonoAddInline)
-                );
+                // An inline store keeps the shape or, when it adds a property, clears every other
+                // live slot and caches the new header; `compact_put_by_id` and `check_slow` clear
+                // all live slots via `active_slots_at[inst_idx]`. PGO `Cold` sites have no inline
+                // store, so clear CSE.
+                let fb_breaks_cse = feedback.and_then(|fb| fb.ic_kind(fa.fn_id, ic)) == Some(IcFeedbackKind::Cold);
                 if fb_breaks_cse {
                     active.clear();
                 } else if let Some(&cand_idx) = active.get(&obj) {

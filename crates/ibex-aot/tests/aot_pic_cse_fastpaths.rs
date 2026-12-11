@@ -383,7 +383,7 @@ console.log(out.join(","));
     assert!(c_src.contains("!ibex_aot_compact_put_by_id("));
     assert!(c_src.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
 
-    // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback (breaks CSE cleanly).
+    // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback.
     let pgo_src = r#"
 "use strict";
 function addMidBlock(a, b) {

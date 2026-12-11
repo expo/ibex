@@ -877,7 +877,7 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     // Apple clang outlines repeated machine code on arm64 even at -O2, which puts extra calls on
     // hot paths: V8-v7 Crypto and EarleyBoyer lose about 25%.
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-    if !opts.optimize_size && opts.cc.as_deref().is_none_or(|cc| cc.contains("clang")) {
+    if !opts.optimize_size && opts.cc.as_deref().is_none_or(|cc| !cc.contains("gcc")) {
         cmd.arg("-mno-outline");
     }
     if let Some(ref cpu) = opts.target_cpu {
