@@ -447,6 +447,7 @@ extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_unop(VmState *vm, uint32_t op, uint64_t a) IBEX_COLD;
 extern double ibex_slow_to_number(VmState *vm, uint64_t v) IBEX_COLD;
+extern uint64_t ibex_slow_inc_dec(VmState *vm, uint64_t src, int32_t delta) IBEX_COLD;
 extern uint32_t ibex_slow_to_bool(VmState *vm, uint64_t v) IBEX_COLD;
 extern uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint32_t ibex_slow_abstract_eq(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;

@@ -531,6 +531,10 @@ fn analyze_fn_types(
                     let src_ty = state.get(ins[2] as usize);
                     state.set(ins[1] as usize, src_ty);
                 }
+                Opcode::IncDec => {
+                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    state.set(ins[1] as usize, RegType::Any);
+                }
                 Opcode::Neg
                 | Opcode::BitNot
                 | Opcode::Not

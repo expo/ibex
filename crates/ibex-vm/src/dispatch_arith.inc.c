@@ -111,6 +111,25 @@
         regs[ip[1]] = f64_to_u64(da + (double)(int8_t)ip[3]);
         NEXT_AT(ip + OP_LEN_ADD_I8_N);
     }
+    OP_LABEL(OP_INC_DEC, inc_dec) {
+        uint8_t dst = ip[1], src_r = ip[2];
+        int32_t delta = (int8_t)ip[3];
+        uint64_t ov = regs[src_r];
+        if (__builtin_expect(ov < FIRST_TAG_BITS, 1)) {
+            regs[dst] = delta == 0 ? ov : f64_to_u64(u64_to_f64(ov) + (double)delta);
+            NEXT_AT(ip + OP_LEN_INC_DEC);
+        }
+        double da;
+        if (inline_prim_to_f64(ov, &da)) {
+            regs[dst] = delta == 0 ? f64_to_u64(da) : f64_to_u64(da + (double)delta);
+            NEXT_AT(ip + OP_LEN_INC_DEC);
+        }
+        PREP_SLOW();
+        uint64_t r = ibex_slow_inc_dec(vm, ov, delta);
+        CHECK_SLOW_STATUS();
+        regs[dst] = r;
+        NEXT_AT(ip + OP_LEN_INC_DEC);
+    }
     OP_LABEL(OP_BIT_AND_I8_N, bit_and_i8_n) {
         double da;
         TO_NUM(da, regs[ip[2]]);

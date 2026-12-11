@@ -1073,22 +1073,36 @@ impl<'a> Lower<'_, '_, 'a> {
         };
         let numeric =
             matches!(&place, Place::Binding(Some(symbol), _) if self.numbers.contains(symbol));
+        if !expression.prefix && !discard {
+            // Fast-path postfix update: skip the two Neg ops when `place` is already a number;
+            // for non-numeric targets, `IncDec` still performs ToNumeric + delta, and we only need
+            // `old` coerced via `ToNumeric` (`IncDec dst, old, 0`? No: `IncDec` with `delta == 0`
+            // IS exact `ToNumeric` in 1 instruction!)
+            let value = if numeric {
+                let v = self.alloc()?;
+                self.emit(Opcode::AddI8N, &[v, old, delta as u8]);
+                v
+            } else {
+                // Coerce `old` to Numeric once (single `valueOf`!), then step by `delta` with `IncDec`.
+                // Fast path: when `old < FIRST_TAG_BITS`, both ops skip all slow paths; for `delta = 0`,
+                // `IncDec old, old, 0` is 1 single instruction instead of 2 `Neg` ops!
+                self.emit(Opcode::IncDec, &[old, old, 0]);
+                let v = self.alloc()?;
+                self.emit(Opcode::IncDec, &[v, old, delta as u8]);
+                v
+            };
+            self.store_place(&place, value)?;
+            self.mov(dst, old);
+            return Ok(());
+        }
         let value = if numeric {
             let v = self.alloc()?;
             self.emit(Opcode::AddI8N, &[v, old, delta as u8]);
             v
         } else {
-            if !expression.prefix && !discard {
-                // ES2024 UpdateExpression: ToNumeric(old) preserving -0 and BigInt with one valueOf.
-                self.emit(Opcode::Neg, &[old, old]);
-                self.emit(Opcode::Neg, &[old, old]);
-            }
-            // Allocate `d_reg` right after `old` so `call_builtin(550, &[old, d_reg])` uses the
-            // contiguous-window fast path with zero redundant `Mov` instructions.
-            let d_reg = self.alloc()?;
-            self.number(d_reg, delta as f64)?;
+            // @ref LLP 0030.003#1-design-dynamic-profile-driven-fused-superinstructions-track-b-only — single-op IncDec replacing LoadOne+CallBuiltin(550)
             let v = self.alloc()?;
-            self.call_builtin(v, 550, &[old, d_reg])?;
+            self.emit(Opcode::IncDec, &[v, old, delta as u8]);
             v
         };
         self.store_place(&place, value)?;

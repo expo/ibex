@@ -66,6 +66,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Mod { .. }
         | DecodedOp::Neg { .. }
         | DecodedOp::AddI8N { .. }
+        | DecodedOp::IncDec { .. }
         | DecodedOp::BitAndI8N { .. }
         | DecodedOp::BitAndU16N { .. }
         | DecodedOp::ShlI8 { .. }
@@ -433,6 +434,16 @@ pub fn emit_fast_leaf_helper(
                     "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();"
                 );
                 let _ = writeln!(out, "    r{dst} = f64_to_u64(-u64_to_f64(r{src}));");
+            }
+            DecodedOp::IncDec { dst, old, delta } => {
+                let _ = writeln!(out, "    if (__builtin_expect(r{old} >= FIRST_TAG_BITS, 0)) FL_BAIL();");
+                if delta == 0 {
+                    if dst != old {
+                        let _ = writeln!(out, "    r{dst} = r{old};");
+                    }
+                } else {
+                    let _ = writeln!(out, "    r{dst} = f64_to_u64(u64_to_f64(r{old}) + (double)({delta}));");
+                }
             }
             DecodedOp::AddI8N { dst, src, imm } => {
                 let _ = writeln!(
