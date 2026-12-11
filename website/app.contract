@@ -192,34 +192,15 @@ component App:
           ):
             text("Get started")
 
-        // Intro + Benchmarks
+        // Narrative essay + inline live benchmarks
         section(aria-label="Overview"):
-          column(gap=18, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.55):
-            text("Ibex is a TypeScript VM made to pair with Rust in high-performance projects. It is the fastest known JIT-less TypeScript VM and very petite — adding it to a Rust project takes about 3 MiB.")
-            column(gap=10):
-              text("It has three levels of compilation for different use cases:")
-              ol(margin-top=0, margin-bottom=0, padding-left=20, display="flex", flex-direction="column", gap=8):
-                li:
-                  text("**Bytecode interpreter (default):** Precompile any JS/TS to `.ibc` bytecode for tiny binaries, instant startup, iOS compliance, and OTA updates.", markup="markdown")
-                li:
-                  text("**JS/TS Native AOT (`--aot`):** Compile any normal JS/TS — or just its hot paths — to native machine code running inside the same VM with the same GC.", markup="markdown")
-                li:
-                  text("**Ibex TypeScript (`.ibx.ts`):** For true C/Rust-level performance on compute-heavy workloads, write a strict, statically verified subset of TypeScript that compiles directly to native code (or plain browser JS or Wasm) with zero JS VM and no garbage collector (< 100 KiB). In many cases it runs as fast as C and Rust; on average it lands within 10–20% of idiomatic C and Rust.", markup="markdown")
-            text("Of course, you can also write the most performance-critical parts of your software directly in Rust, and this is what makes Ibex really unique. The way it stores JS/TS data structures is designed to make sharing them with Rust as easy and cheap as possible. You can bounce back and forth between TypeScript and Rust without paying a significant performance cost, making mixed-language systems feel much more seamless than usual.")
-            text("Another thing that makes Ibex unique is its built-in capability security model. When enabled, it restricts the permissions of the npm packages your project imports to exactly what you (or your agent) specify — so a compromised `left-pad` can't read your environment variables or exfiltrate data over the network.", markup="markdown")
-            column(gap=8):
-              text("Some examples of things it is great for:")
-              ul(margin-top=0, margin-bottom=0, padding-left=20, display="flex", flex-direction="column", gap=6):
-                li:
-                  text("Command-line scripts written purely in TypeScript")
-                li:
-                  text("Coding harnesses written in a mix of Rust and TypeScript")
-                li:
-                  text("Embedding in native clients — for example, Ibex powers the Exact framework on iOS, Android, macOS, and more")
+          column(gap=18, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.6):
+            text("Ibex is a new JIT-less TypeScript VM where Rust and TypeScript share data directly. It is very fast, very petite (~3 MiB added to a Rust project), and made to pair with Rust in high-performance software.")
 
-          // Benchmark Card 1: Standard v8-v7 suite (single view, no tabs)
+          // Benchmark Card 1: Standard v8-v7 suite (live interactive chart, placed right after the intro)
           column(
-            margin-top=40,
+            margin-top=32,
+            margin-bottom=36,
             padding-top=17,
             padding-bottom=17,
             padding-left=16,
@@ -339,9 +320,25 @@ component App:
               li:
                 text("Measured sequentially on Apple M5 Ultra (macOS arm64): Ibex & Ibex AOT built with Clang + Rust PGO (--max-heap-mb 512, --no-lockdown), Hermes 1.0.0 HBC (-O), Node.js v24.21 (--jitless and JIT), system JSC (--useJIT=false), QuickJS 2026-06-04, Boa 0.22.0, and Bun 1.4.2.")
 
-          // Benchmark Card 2: Rust <-> JS Boundary Communication (multi-tab, real LLP 0007 data)
+          // Best of both worlds + 4-rung ladder
+          column(gap=18, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.6):
+            text("Consider how two popular coding harnesses are built: Codex is all Rust, while Claude Code is all TypeScript. Claude Code uses Bun AOT to stay fast and responsive, but the Bun runtime is large and not as fast or memory-efficient as equivalent Rust. Codex is all Rust, but iterating on UI polish across a gigantic Rust codebase can be a slow nightmare.")
+            text("Ibex is a way to get the best of both worlds. Write the hot parts of your app in Rust, and write the parts you want to iterate on quickly in TypeScript. Ibex gives you a whole ladder from most dynamic to most compiled:")
+            ol(margin-top=0, margin-bottom=0, padding-left=20, display="flex", flex-direction="column", gap=12):
+              li:
+                text("**The Ibex interpreter.** Run TypeScript/JavaScript directly or precompile to compact `.ibc` bytecode. Starts instantly, ships tiny binaries, works on iOS without a JIT, and can be updated dynamically over the air.", markup="markdown")
+              li:
+                text("**TS/JS Native AOT (`--aot`).** Faster still. Compile any normal JS/TS — or just its hot paths — to native machine code running inside the same VM with the same GC. Slightly larger and compiled ahead of time.", markup="markdown")
+              li:
+                text("**Ibex TypeScript (`.ibx.ts`).** Much, much faster. A strict, statically verified subset of TypeScript that compiles directly to native code (or plain browser JS or Wasm) with zero JS VM and no GC (< 100 KiB). In many cases it runs as fast as C and Rust; on average it lands within 10–20% of idiomatic C and Rust — great for math- and compute-heavy workloads like real-time audio, physics, or live camera filters.", markup="markdown")
+              li:
+                text("**Rust.** For the most demanding parts of your system, drop straight into Rust for maximum speed and memory efficiency.", markup="markdown")
+            text("It is easy to move between these tiers, and you don't have to carefully plan out upfront which parts of your code live in which language because Rust and TypeScript share the same data directly — with zero JSON serialization.")
+
+          // Benchmark Card 2: Rust <-> JS Boundary Communication (live interactive chart)
           column(
-            margin-top=24,
+            margin-top=32,
+            margin-bottom=36,
             padding-top=17,
             padding-bottom=17,
             padding-left=16,
@@ -488,6 +485,19 @@ component App:
                   text-decoration="underline"
                 ):
                   text("Reproducible harness: crates/ibex-seam/examples/boundary_bench.rs")
+
+          // Capability security, built for agents, and closing
+          column(gap=22, color=(dark ? "#a1a3ad" : "#606570"), line-height=1.6):
+            column(gap=10):
+              h2("Per-package capability security", font-size=15, font-weight=650, color=(dark ? "#ededf0" : "#1d2024"), margin=0)
+              text("Ibex has a capability security model built into its core. For every module, you can specify exactly which capabilities it is granted. If `left-pad` gets compromised, it still can't read your environment variables or make a network request to exfiltrate them because it was never granted those capabilities.", markup="markdown")
+              text("Object-capability security has been around for decades, but no mainstream language runtime ever built per-package grants into its core — bookkeeping the permissions was tedious for humans, and supply-chain malware in libraries used to be rare. Both of those are different now: coding agents can maintain capability grants effortlessly, and malware in npm packages turns up every week.")
+            column(gap=10):
+              h2("Built for agents", font-size=15, font-weight=650, color=(dark ? "#ededf0" : "#1d2024"), margin=0)
+              text("Ibex doesn't ship Chrome DevTools. Instead, it gives agents structured JSON output, exact TypeScript stack traces, deterministic replay (pinned clock and RNG), and microsecond heap checkpoints and rollback. It also enforces deterministic fuel budgets instead of flaky wall-clock timeouts, alongside hard memory caps that guest code cannot catch.")
+            column(gap=10):
+              h2("Where it runs", font-size=15, font-weight=650, color=(dark ? "#ededf0" : "#1d2024"), margin=0)
+              text("Ibex is the TypeScript/JS VM that powers the Exact framework across iOS, Android, and macOS, and it works just as well for standalone TypeScript CLIs, coding harnesses, and embedded Rust hosts. This is for all the computers currently on fire compiling gigantic agentic Rust rewrites 24/7.")
 
         // Highlights
         section(aria-labelledby="highlights", margin-top=80):
