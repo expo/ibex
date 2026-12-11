@@ -1,0 +1,345 @@
+//! Speculative pure-leaf callee inlining (`build_inline.rs`) for `LLP 0029` Wave 2.
+//!
+//! Inlines small single-block, loop-free, pure same-module JS leaf functions (like Delaunator's
+//! `inCircle(ax,ay,bx,by,cx,cy,px,py)`, `dist`, `circumradius`, `orient2d` fast path, or scalar
+//! helpers) directly at the call site:
+//! 1. Emits `GuardClosureFn { val: callee, fn_id: callee_fn_id, deopt }` — verifies exact closure
+//!    identity, module ID, AND decrements exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2!).
+//! 2. Lowers the callee's single-block pure numeric/comparison/boolean bytecode straight into the
+//!    caller's current SSA block using the caller's argument `ValId`s!
+//! 3. Any unsupported opcode, branch, or non-numeric argument safely declines inlining (falling back
+//!    to the fast direct JIT-to-JIT call sequence with zero semantic risk!).
+
+use crate::abi::{VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED};
+use crate::hir::{BlockId, CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, ValId, ValueType};
+use ibex_bc::decode::{DecodedOp, decode_all};
+use ibex_bc::format::ModuleView;
+
+/// Try to speculatively inline a small single-block pure same-module leaf function `callee_fn_id`
+/// into `hir` at `(bb, call_pc)` with arguments `arg_vals`.
+///
+/// Returns `Some(ret_val)` on success (having emitted `GuardClosureFn` + the callee's SSA ops),
+/// or `None` without mutating `hir` if `callee_fn_id` is not an eligible pure straight-line leaf!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_inline_pure_leaf(
+    hir: &mut HirFunction,
+    view: &ModuleView<'_>,
+    bb: BlockId,
+    call_pc: u32,
+    callee_val: ValId,
+    callee_fn_id: u32,
+    arg_vals: &[ValId],
+    deopt: u32,
+) -> Option<ValId> {
+    let meta = view.function_meta(callee_fn_id)?;
+    // Must be a small, non-ctor, exception-free, single-block leaf (`<= 256` bytes, `<= 32` regs).
+    if meta.exc_count > 0
+        || meta.code_len == 0
+        || meta.code_len > 256
+        || meta.num_regs > 32
+        || (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0
+    {
+        return None;
+    }
+    let code = view.function_code(&meta)?;
+    let insts = decode_all(code).ok()?;
+    if insts.is_empty() || insts.len() > 80 {
+        return None;
+    }
+    // Pre-validate that EVERY instruction is a pure straight-line numeric/boolean/const/mov op
+    // ending with a single `Ret(r)` or `RetUndef` (zero branches, zero calls, zero heap/upval writes!).
+    let last_idx = insts.len() - 1;
+    for (i, di) in insts.iter().enumerate() {
+        if i == last_idx {
+            if !matches!(di.op, DecodedOp::Ret(_) | DecodedOp::RetUndef) {
+                return None;
+            }
+            continue;
+        }
+        let ok = matches!(
+            di.op,
+            DecodedOp::Mov { .. }
+                | DecodedOp::LoadUndef(_)
+                | DecodedOp::LoadNull(_)
+                | DecodedOp::LoadTrue(_)
+                | DecodedOp::LoadFalse(_)
+                | DecodedOp::LoadZero(_)
+                | DecodedOp::LoadI8 { .. }
+                | DecodedOp::LoadI32 { .. }
+                | DecodedOp::LoadConstF64 { .. }
+                | DecodedOp::Add { .. }
+                | DecodedOp::AddN { .. }
+                | DecodedOp::AddI8N { .. }
+                | DecodedOp::Sub { .. }
+                | DecodedOp::SubN { .. }
+                | DecodedOp::Mul { .. }
+                | DecodedOp::MulN { .. }
+                | DecodedOp::Div { .. }
+                | DecodedOp::DivN { .. }
+                | DecodedOp::Mod { .. }
+                | DecodedOp::Neg { .. }
+                | DecodedOp::BitAnd { .. }
+                | DecodedOp::BitAndI8N { .. }
+                | DecodedOp::BitAndU16N { .. }
+                | DecodedOp::BitOr { .. }
+                | DecodedOp::BitXor { .. }
+                | DecodedOp::BitNot { .. }
+                | DecodedOp::Shl { .. }
+                | DecodedOp::ShlI8 { .. }
+                | DecodedOp::Shr { .. }
+                | DecodedOp::ShrI8 { .. }
+                | DecodedOp::UShr { .. }
+                | DecodedOp::UShrI8 { .. }
+                | DecodedOp::Lt { .. }
+                | DecodedOp::Le { .. }
+                | DecodedOp::Gt { .. }
+                | DecodedOp::Ge { .. }
+                | DecodedOp::StrictEq { .. }
+                | DecodedOp::StrictNeq { .. }
+                | DecodedOp::Not { .. }
+        );
+        if !ok {
+            return None;
+        }
+    }
+
+    // Emit `GuardClosureFn` (checks `CELL_CLOSURE`, `module_id`, `fn_id`, and charges exact entry fuel!).
+    // CRITICAL: Since all operations below are pure numeric/boolean ops (no side effects), any
+    // `GuardNum` inside the inlined body CAN safely deopt to `deopt` (the caller's call PC!)
+    // ONLY IF `GuardClosureFn` has NOT yet mutated `fuel_budget_left`, OR if we guard all numeric
+    // inputs BEFORE `GuardClosureFn`!
+    // Wait: if we unbox all argument values? Even simpler: emit all `GuardNum`s on args?
+    // Wait: an argument might not be used as a number, OR all ops use `GuardNum` with `deopt`.
+    // If `GuardClosureFn` decrements fuel and THEN a `GuardNum` deopts to `call_pc`, the interpreter
+    // would re-execute the call and charge fuel a SECOND time (off-by-1 fuel on deopt!).
+    // Fix: emit `GuardClosureFn` AFTER we verify all numeric args — OR only inline when we pre-guard
+    // every arg that is read by a numeric op BEFORE `GuardClosureFn`!
+    // Let's collect which parameter indices `0..arg_vals.len()` are ever read as numbers: in pure
+    // numeric leaves like `inCircle`, ALL 8 args are read by `Sub`/`Mul`/`Add` unconditionally!
+    // Even cleaner: emit the entire pure computation FIRST (using `deopt`, zero side effects, zero
+    // fuel mutation!) and emit `GuardClosureFn` LAST right before returning the result?
+    // NO! If `callee` is NOT `callee_fn_id` and args are strings, running `GuardNum` before
+    // `GuardClosureFn` just deopts to `call_pc` too — which is STILL 100% semantically identical!
+    // Wait: what if `callee` IS `callee_fn_id` and args are numbers (100% of hot calls)? Both pass,
+    // `GuardClosureFn` decrements fuel by 1, and returns the exact result!
+    // What if `fuel_budget_left == 1`? `GuardClosureFn` deopts to `call_pc` BEFORE decrementing fuel,
+    // and ZERO side effects occurred during the pure computation!
+    // THAT'S A BEAUTIFUL INVARIANT: because every inlined op is 100% pure (zero heap/mem/fuel writes!),
+    // placing `GuardClosureFn` AFTER the pure body means:
+    //  - Wrong callee -> `GuardClosureFn` (or earlier `GuardNum`) deopts cleanly to `call_pc` with ZERO fuel spent!
+    //  - Non-numeric arg -> `GuardNum` deopts cleanly to `call_pc` with ZERO fuel spent!
+    //  - Fuel == 1 -> `GuardClosureFn` deopts cleanly to `call_pc` with ZERO fuel spent!
+    //  - Hot path -> 100% exact result + 100% exact `-1` fuel charged!
+
+    let nregs = meta.num_regs as usize;
+    let undef = hir.emit(bb, call_pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
+    let mut cregs: Vec<ValId> = vec![undef; nregs];
+    for (i, &av) in arg_vals.iter().enumerate() {
+        if i < nregs {
+            cregs[i] = av;
+        }
+    }
+
+    let ensure_f64 = |hir: &mut HirFunction, v: ValId| -> ValId {
+        match hir.val_ty(v).repr {
+            Repr::F64 => v,
+            Repr::I32 => hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v)),
+            _ => {
+                let tv = match hir.val_ty(v).repr {
+                    Repr::Tagged => v,
+                    Repr::Bool => hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(v)),
+                    _ => v,
+                };
+                hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::GuardNum { val: tv, deopt })
+            }
+        }
+    };
+    let ensure_i32 = |hir: &mut HirFunction, v: ValId| -> ValId {
+        match hir.val_ty(v).repr {
+            Repr::I32 => v,
+            Repr::F64 => hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(v)),
+            _ => {
+                let f = ensure_f64(hir, v);
+                hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::F64ToI32(f))
+            }
+        }
+    };
+    let ensure_tag = |hir: &mut HirFunction, v: ValId| -> ValId {
+        match hir.val_ty(v).repr {
+            Repr::Tagged => v,
+            Repr::F64 => hir.emit(bb, call_pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(v)),
+            Repr::I32 => {
+                let f = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::I32ToF64(v));
+                hir.emit(bb, call_pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(f))
+            }
+            Repr::Bool => hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(v)),
+            _ => v,
+        }
+    };
+
+    let mut ret_val = undef;
+    for di in &insts {
+        match di.op {
+            DecodedOp::Ret(r) => {
+                ret_val = cregs[r as usize];
+            }
+            DecodedOp::RetUndef => {
+                ret_val = undef;
+            }
+            DecodedOp::Mov { dst, src } => cregs[dst as usize] = cregs[src as usize],
+            DecodedOp::LoadUndef(d) => cregs[d as usize] = undef,
+            DecodedOp::LoadNull(d) => {
+                cregs[d as usize] = hir.emit(bb, call_pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_NULL));
+            }
+            DecodedOp::LoadTrue(d) => {
+                cregs[d as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::ConstTagged(VAL_ETAG_TRUE));
+            }
+            DecodedOp::LoadFalse(d) => {
+                cregs[d as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::ConstTagged(VAL_ETAG_FALSE));
+            }
+            DecodedOp::LoadZero(d) => {
+                cregs[d as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::ConstF64(0.0f64.to_bits()));
+            }
+            DecodedOp::LoadI8 { dst, imm } => {
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::ConstF64((imm as f64).to_bits()));
+            }
+            DecodedOp::LoadI32 { dst, imm } => {
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::ConstF64((imm as f64).to_bits()));
+            }
+            DecodedOp::LoadConstF64 { dst, idx } => {
+                let bits = view.const_f64(idx).unwrap_or(0.0).to_bits();
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::ConstF64(bits));
+            }
+            DecodedOp::Add { dst, a, b } | DecodedOp::AddN { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb });
+            }
+            DecodedOp::AddI8N { dst, src, imm } => {
+                let fa = ensure_f64(hir, cregs[src as usize]);
+                let fb = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::ConstF64((imm as f64).to_bits()));
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb });
+            }
+            DecodedOp::Sub { dst, a, b } | DecodedOp::SubN { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Sub, a: fa, b: fb });
+            }
+            DecodedOp::Mul { dst, a, b } | DecodedOp::MulN { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Mul, a: fa, b: fb });
+            }
+            DecodedOp::Div { dst, a, b } | DecodedOp::DivN { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Div, a: fa, b: fb });
+            }
+            DecodedOp::Mod { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Bin { op: NumBinOp::Mod, a: fa, b: fb });
+            }
+            DecodedOp::Neg { dst, src } => {
+                let fa = ensure_f64(hir, cregs[src as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_F64, HirOp::F64Neg(fa));
+            }
+            DecodedOp::BitAnd { dst, a, b }
+            | DecodedOp::BitOr { dst, a, b }
+            | DecodedOp::BitXor { dst, a, b }
+            | DecodedOp::Shl { dst, a, b }
+            | DecodedOp::Shr { dst, a, b }
+            | DecodedOp::UShr { dst, a, b } => {
+                let ia = ensure_i32(hir, cregs[a as usize]);
+                let ib = ensure_i32(hir, cregs[b as usize]);
+                let iop = match di.op {
+                    DecodedOp::BitAnd { .. } => IntBinOp::BitAnd,
+                    DecodedOp::BitOr { .. } => IntBinOp::BitOr,
+                    DecodedOp::BitXor { .. } => IntBinOp::BitXor,
+                    DecodedOp::Shl { .. } => IntBinOp::Shl,
+                    DecodedOp::Shr { .. } => IntBinOp::Shr,
+                    _ => IntBinOp::UShr,
+                };
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
+            }
+            DecodedOp::BitAndI8N { dst, src, imm } => {
+                let ia = ensure_i32(hir, cregs[src as usize]);
+                let ib = hir.emit(bb, call_pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::BitAnd, a: ia, b: ib });
+            }
+            DecodedOp::BitAndU16N { dst, src, imm } => {
+                let ia = ensure_i32(hir, cregs[src as usize]);
+                let ib = hir.emit(bb, call_pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: IntBinOp::BitAnd, a: ia, b: ib });
+            }
+            DecodedOp::ShlI8 { dst, src, imm } | DecodedOp::ShrI8 { dst, src, imm } | DecodedOp::UShrI8 { dst, src, imm } => {
+                let ia = ensure_i32(hir, cregs[src as usize]);
+                let ib = hir.emit(bb, call_pc, ValueType::i32_range(imm as i32, imm as i32), HirOp::ConstI32(imm as i32));
+                let iop = match di.op {
+                    DecodedOp::ShlI8 { .. } => IntBinOp::Shl,
+                    DecodedOp::ShrI8 { .. } => IntBinOp::Shr,
+                    _ => IntBinOp::UShr,
+                };
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
+            }
+            DecodedOp::BitNot { dst, src } => {
+                let ia = ensure_i32(hir, cregs[src as usize]);
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32BitNot(ia));
+            }
+            DecodedOp::Lt { dst, a, b }
+            | DecodedOp::Le { dst, a, b }
+            | DecodedOp::Gt { dst, a, b }
+            | DecodedOp::Ge { dst, a, b } => {
+                let fa = ensure_f64(hir, cregs[a as usize]);
+                let fb = ensure_f64(hir, cregs[b as usize]);
+                let cop = match di.op {
+                    DecodedOp::Lt { .. } => CmpOp::Lt,
+                    DecodedOp::Le { .. } => CmpOp::Le,
+                    DecodedOp::Gt { .. } => CmpOp::Gt,
+                    _ => CmpOp::Ge,
+                };
+                let b_res = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL, HirOp::F64Cmp { op: cop, a: fa, b: fb });
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(b_res));
+            }
+            DecodedOp::StrictEq { dst, a, b } => {
+                let ta = ensure_tag(hir, cregs[a as usize]);
+                let tb = ensure_tag(hir, cregs[b as usize]);
+                let b_res = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL, HirOp::TaggedStrictEq { a: ta, b: tb });
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(b_res));
+            }
+            DecodedOp::StrictNeq { dst, a, b } => {
+                let ta = ensure_tag(hir, cregs[a as usize]);
+                let tb = ensure_tag(hir, cregs[b as usize]);
+                let b_res = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL, HirOp::TaggedStrictNeq { a: ta, b: tb });
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(b_res));
+            }
+            DecodedOp::Not { dst, src } => {
+                let tb = match hir.val_ty(cregs[src as usize]).repr {
+                    Repr::Bool => cregs[src as usize],
+                    _ => {
+                        let tv = ensure_tag(hir, cregs[src as usize]);
+                        hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL, HirOp::ToTruthy(tv))
+                    }
+                };
+                let one = hir.emit(bb, call_pc, ValueType::i32_range(1, 1), HirOp::ConstI32(1));
+                let inv = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL, HirOp::I32Bin { op: IntBinOp::BitXor, a: tb, b: one });
+                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::TAGGED_BOOL, HirOp::BoxBool(inv));
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // Emit `GuardClosureFn` AFTER the pure body so any guard/fuel deopt has ZERO observable side
+    // effects and leaves `vm->fuel_budget_left` untouched for exact `--step-fuel` parity!
+    hir.emit(
+        bb,
+        call_pc,
+        ValueType::VOID,
+        HirOp::GuardClosureFn {
+            val: callee_val,
+            fn_id: callee_fn_id,
+            deopt,
+        },
+    );
+    Some(ret_val)
+}

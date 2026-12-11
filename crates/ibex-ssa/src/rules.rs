@@ -143,6 +143,104 @@ pub fn run_rules(hir: &mut HirFunction) {
                     }
                     _ => {}
                 },
+                HirOp::TaggedStrictEq { a, b } | HirOp::TaggedStrictNeq { a, b } => {
+                    let is_neq = matches!(op, HirOp::TaggedStrictNeq { .. });
+                    if let (HirOp::BoxF64(fa), HirOp::BoxF64(fb)) =
+                        (hir.inst(a).op.clone(), hir.inst(b).op.clone())
+                    {
+                        // If both `fa` and `fb` are `I32ToF64(ia)` / `ConstF64(exact i32)`, emit
+                        // a 2-byte `I32Cmp` instead of 100 bytes of `TaggedStrictEq` + `SlowStrictEq`!
+                        let as_i32 = |v: ValId| -> Option<ValId> {
+                            match hir.inst(v).op {
+                                HirOp::I32ToF64(iv) => Some(iv),
+                                _ => None,
+                            }
+                        };
+                        let const_exact_i32 = |v: ValId| -> Option<i32> {
+                            if let HirOp::ConstF64(bits) = hir.inst(v).op {
+                                let d = f64::from_bits(bits);
+                                let i = d as i32;
+                                if d.is_finite() && (i as f64) == d && bits != (1u64 << 63) {
+                                    return Some(i);
+                                }
+                            }
+                            None
+                        };
+                        let cmp_op = if is_neq {
+                            crate::hir::CmpOp::Neq
+                        } else {
+                            crate::hir::CmpOp::Eq
+                        };
+                        if let (Some(ia), Some(ib)) = (as_i32(fa), as_i32(fb)) {
+                            hir.insts[idx].op = HirOp::I32Cmp {
+                                op: cmp_op,
+                                a: ia,
+                                b: ib,
+                            };
+                            changed = true;
+                        } else if let (Some(ia), Some(ci)) = (as_i32(fa), const_exact_i32(fb)) {
+                            let bc_pc = hir.insts[idx].bc_pc;
+                            let cid = crate::hir::InstId(hir.insts.len() as u32);
+                            let cv = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(cid);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: cid,
+                                val: cv,
+                                ty: ValueType::i32_range(ci, ci),
+                                op: HirOp::ConstI32(ci),
+                                bc_pc,
+                                dead: false,
+                            });
+                            let target_iid = crate::hir::InstId(idx as u32);
+                            for bl in &mut hir.blocks {
+                                if let Some(pos) = bl.insts.iter().position(|&id| id == target_iid) {
+                                    bl.insts.insert(pos, cid);
+                                    break;
+                                }
+                            }
+                            hir.insts[idx].op = HirOp::I32Cmp {
+                                op: cmp_op,
+                                a: ia,
+                                b: cv,
+                            };
+                            changed = true;
+                        } else if let (Some(ci), Some(ib)) = (const_exact_i32(fa), as_i32(fb)) {
+                            let bc_pc = hir.insts[idx].bc_pc;
+                            let cid = crate::hir::InstId(hir.insts.len() as u32);
+                            let cv = ValId(hir.val_to_inst.len() as u32);
+                            hir.val_to_inst.push(cid);
+                            hir.insts.push(crate::hir::HirInst {
+                                id: cid,
+                                val: cv,
+                                ty: ValueType::i32_range(ci, ci),
+                                op: HirOp::ConstI32(ci),
+                                bc_pc,
+                                dead: false,
+                            });
+                            let target_iid = crate::hir::InstId(idx as u32);
+                            for bl in &mut hir.blocks {
+                                if let Some(pos) = bl.insts.iter().position(|&id| id == target_iid) {
+                                    bl.insts.insert(pos, cid);
+                                    break;
+                                }
+                            }
+                            hir.insts[idx].op = HirOp::I32Cmp {
+                                op: cmp_op,
+                                a: cv,
+                                b: ib,
+                            };
+                            changed = true;
+                        } else {
+                            // General boxed-f64 strict equality -> `F64Cmp(Eq/Ne, fa, fb)`!
+                            hir.insts[idx].op = HirOp::F64Cmp {
+                                op: cmp_op,
+                                a: fa,
+                                b: fb,
+                            };
+                            changed = true;
+                        }
+                    }
+                }
                 HirOp::I32ToF64(inner) => {
                     if let HirOp::ConstI32(iv) = hir.inst(inner).op {
                         hir.insts[idx].op = HirOp::ConstF64((iv as f64).to_bits());
@@ -192,6 +290,38 @@ pub fn run_rules(hir: &mut HirFunction) {
                             }
                             _ => {}
                         }
+                    }
+                }
+                HirOp::TaggedAdd { a, b, .. } => {
+                    // When both operands are statically `BoxF64(fa)` and `BoxF64(fb)`, rewrite
+                    // `TaggedAdd(BoxF64(fa), BoxF64(fb))` -> `BoxF64(F64Bin(Add, fa, fb))`!
+                    // Eliminates tagged-check + slow-path branches and unlocks cross-block `F64` unboxing!
+                    if let (HirOp::BoxF64(fa), HirOp::BoxF64(fb)) =
+                        (hir.inst(a).op.clone(), hir.inst(b).op.clone())
+                    {
+                        let bc_pc = hir.insts[idx].bc_pc;
+                        let add_id = crate::hir::InstId(hir.insts.len() as u32);
+                        let add_v = ValId(hir.val_to_inst.len() as u32);
+                        hir.val_to_inst.push(add_id);
+                        hir.insts.push(crate::hir::HirInst {
+                            id: add_id,
+                            val: add_v,
+                            ty: ValueType::UNBOXED_F64,
+                            op: HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb },
+                            bc_pc,
+                            dead: false,
+                        });
+                        // Insert `add_id` right before `idx` in its owning block.
+                        let target_iid = crate::hir::InstId(idx as u32);
+                        for bl in &mut hir.blocks {
+                            if let Some(pos) = bl.insts.iter().position(|&id| id == target_iid) {
+                                bl.insts.insert(pos, add_id);
+                                break;
+                            }
+                        }
+                        hir.insts[idx].op = HirOp::BoxF64(add_v);
+                        hir.insts[idx].ty = ValueType::TAGGED_NUMBER;
+                        changed = true;
                     }
                 }
                 HirOp::F64Bin { op: fop, a, b } => {

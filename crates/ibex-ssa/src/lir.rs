@@ -177,7 +177,7 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
     // save/restore XMM0..XMM5 right inside `farcode` refill so `FuelCheck` NEVER forces hot loop
     // `f64` accumulators to spill to the stack!
     let mut crosses_gc = vec![false; nvals];
-    let mut crosses_call = vec![false; nvals];
+    let crosses_call = vec![false; nvals];
     for (bi, b) in hir.blocks.iter().enumerate() {
         let mut live: HashSet<ValId> = live_out[bi].clone();
         match &b.term {
@@ -216,7 +216,9 @@ pub fn allocate_registers(hir: &HirFunction, clobber_dead: bool) -> LirFunction 
             if eff.has(Effect::MAY_GC) {
                 for &lv in &live {
                     crosses_gc[lv.0 as usize] = true;
-                    crosses_call[lv.0 as usize] = true;
+                    // `x86_64` saves/restores XMM0..XMM5 around every C helper call (and `aarch64` uses
+                    // callee-saved `d8..d13`!), so pure `F64` values do NOT need to be forced off XMM/D
+                    // registers across `MAY_GC`! Only mark `crosses_call` if we actually don't preserve FP regs.
                 }
             }
             inst.op.for_each_use(|u| {

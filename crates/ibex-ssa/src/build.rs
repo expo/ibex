@@ -11,6 +11,9 @@ use crate::abi::{
     BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_IMUL, BID_MATH_SQRT,
     VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
 };
+use crate::build_cfg::{
+    branch_target, compute_bc_block_live_in, decoded_dst_reg, quick_profitability_precheck,
+};
 use crate::hir::{
     BlockId, CmpOp, DeoptState, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId,
     ValueType,
@@ -77,7 +80,7 @@ pub fn build_hir(
         .function_code(&meta)
         .ok_or_else(|| BuildError::Decode("invalid code slice".into()))?;
     let insts = decode_all(code).map_err(|e| BuildError::Decode(e.to_string()))?;
-    if insts.is_empty() {
+    if !quick_profitability_precheck(&insts) {
         return Err(BuildError::NotWorthCompiling);
     }
 
@@ -155,14 +158,74 @@ pub fn build_hir(
     }
 
     // 4. Lower each basic block into SSA HIR.
+    // Pre-scan single-def upvalue closure registers (`GetUpval`/`LoadCell` in bb0 never overwritten!)
+    // so even loop-body blocks (`bb5` in Delaunator `_legalize`!) know `r14` holds `inCircle` (`fn#19`)!
+    let mut invariant_reg_closure: Vec<Option<u32>> = vec![None; nregs];
+    if !snap.upval_closures.is_empty() {
+        let mut reg_write_count = vec![0usize; nregs];
+        let mut reg_uv_src: Vec<Option<u8>> = vec![None; nregs];
+        for di in &bb_insts[0] {
+            if let DecodedOp::GetUpval { dst, idx } = di.op {
+                reg_uv_src[dst as usize] = Some(idx);
+            } else if let DecodedOp::GetUpvals { dst, start, count } = di.op {
+                for k in 0..count {
+                    reg_uv_src[(dst + k) as usize] = Some(start + k);
+                }
+            } else if let DecodedOp::LoadCell { dst, cell } = di.op
+                && let Some(ui) = reg_uv_src[cell as usize]
+            {
+                reg_uv_src[dst as usize] = Some(ui);
+            }
+        }
+        let mut rtmp = Vec::new();
+        let mut wtmp = Vec::new();
+        for blk in &bb_insts {
+            for di in blk {
+                rtmp.clear();
+                wtmp.clear();
+                crate::build_cfg::decoded_reg_rw(&di.op, nregs, &mut rtmp, &mut wtmp);
+                for &w in &wtmp {
+                    if (w as usize) < nregs {
+                        reg_write_count[w as usize] += 1;
+                    }
+                }
+            }
+        }
+        for r in 0..nregs {
+            if reg_write_count[r] <= 2
+                && let Some(ui) = reg_uv_src[r]
+                && let Some(&cfid) = snap.upval_closures.get(&ui)
+            {
+                // Verify every write to `r` across the entire function is inside `bb0` (e.g. GetUpval then LoadCell into same reg!).
+                let writes_outside_bb0 = bb_insts[1..].iter().any(|blk| {
+                    blk.iter().any(|di| {
+                        rtmp.clear();
+                        wtmp.clear();
+                        crate::build_cfg::decoded_reg_rw(&di.op, nregs, &mut rtmp, &mut wtmp);
+                        wtmp.contains(&(r as u8))
+                    })
+                });
+                if !writes_outside_bb0 {
+                    invariant_reg_closure[r] = Some(cfid);
+                }
+            }
+        }
+    }
+
     for bi in 0..leader_vec.len() {
         let bb = BlockId(bi as u32);
         let mut regs = bb_entry_regs[bi].clone();
-        // Track known `NativeFn` builtin IDs loaded from `GetById` (e.g. `Math.imul` -> `CallThis2`!).
+        // Track known `NativeFn` builtin IDs loaded from `GetById` (e.g. `Math.imul` -> `CallThis2`,
+        // `s.charCodeAt` -> `CallThis1`!).
         let mut known_native_fn: Vec<Option<u32>> = vec![None; nregs];
+        let mut known_str_method_obj: Vec<Option<u8>> = vec![None; nregs];
+        let mut known_str_method_pc: Vec<Option<u32>> = vec![None; nregs];
+        // Track upvalue closure hints per bytecode register (propagated across `GetUpval`/`LoadCell`/`Mov`
+        // and block-param merges? Track intra-block + across simple block params via `val_closure_fn`!).
+        let mut known_closure_fn: Vec<Option<u32>> = invariant_reg_closure.clone();
         let mut terminated = false;
 
-        for di in &bb_insts[bi] {
+        for (di_idx, di) in bb_insts[bi].iter().enumerate() {
             if hir.insts.len() > MAX_SSA_HIR_INSTS {
                 return Err(BuildError::TooManyHirNodes);
             }
@@ -189,6 +252,11 @@ pub fn build_hir(
             // Invalidate `known_native_fn[dst]` whenever `dst` is written (re-set below for GetById).
             if let Some(dreg) = decoded_dst_reg(&di.op) {
                 known_native_fn[dreg as usize] = None;
+                known_str_method_obj[dreg as usize] = None;
+                known_str_method_pc[dreg as usize] = None;
+                if !matches!(di.op, DecodedOp::Mov { .. } | DecodedOp::LoadCell { .. }) {
+                    known_closure_fn[dreg as usize] = None;
+                }
             }
 
             match di.op {
@@ -206,6 +274,8 @@ pub fn build_hir(
                 }
                 DecodedOp::Mov { dst, src } => {
                     regs[dst as usize] = regs[src as usize];
+                    known_native_fn[dst as usize] = known_native_fn[src as usize];
+                    known_closure_fn[dst as usize] = known_closure_fn[src as usize];
                 }
                 DecodedOp::LoadUndef(dst) => {
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
@@ -585,6 +655,7 @@ pub fn build_hir(
                 DecodedOp::GetById { dst, obj, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
+                    let prop_name = view.string_to_rust(atom as u32);
                     if cfg.specialize_pic_shapes
                         && let Some(&hint) = snap.ic_hints.get(&ic)
                     {
@@ -635,6 +706,109 @@ pub fn build_hir(
                                     hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: guarded, slot })
                                 };
                                 known_native_fn[dst as usize] = Some(builtin_id);
+                            }
+                            IcHint::StringMethod { proto_mutation_epoch }
+                                if cfg.specialize_str_char_code
+                                    && prop_name.as_deref() == Some("charCodeAt") =>
+                            {
+                                // If `GetById(dst, obj, "charCodeAt")` is paired with a `CallThis1(_, dst, obj, _)`
+                                // in this block before `dst` is otherwise read, skip emitting `GetById` completely
+                                // (replacing with pure `GuardProtoEpoch` + `GuardInlineAsciiStr`)! Zero PIC lookup!
+                                let mut paired_pure_call = false;
+                                let mut reads = Vec::new();
+                                let mut writes = Vec::new();
+                                let mut call_idx_opt = None;
+                                for (off, later) in bb_insts[bi][di_idx + 1..].iter().enumerate() {
+                                    if let DecodedOp::CallThis1 {
+                                        callee: c2,
+                                        this_r: t2,
+                                        ..
+                                    } = later.op
+                                        && c2 == dst
+                                        && t2 == obj
+                                    {
+                                        call_idx_opt = Some(di_idx + 1 + off);
+                                        break;
+                                    }
+                                    reads.clear();
+                                    writes.clear();
+                                    crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
+                                    if reads.contains(&dst) || writes.contains(&dst) || writes.contains(&obj) {
+                                        break;
+                                    }
+                                }
+                                if let Some(call_idx) = call_idx_opt {
+                                    // Verify `dst` is NOT read after `call_idx` in this block AND not live-in to any successor
+                                    // (or overwritten first) — in `ibex-compile` `CallThis1` ALWAYS uses a fresh temp reg!
+                                    let mut used_after = false;
+                                    let mut overwritten_after = false;
+                                    for later in &bb_insts[bi][call_idx + 1..] {
+                                        reads.clear();
+                                        writes.clear();
+                                        crate::build_cfg::decoded_reg_rw(&later.op, nregs, &mut reads, &mut writes);
+                                        if reads.contains(&dst) {
+                                            used_after = true;
+                                            break;
+                                        }
+                                        if writes.contains(&dst) {
+                                            overwritten_after = true;
+                                            break;
+                                        }
+                                    }
+                                    let live_out = if overwritten_after {
+                                        false
+                                    } else {
+                                        // Conservative: check if `dst` is in ANY non-entry block's live-in params?
+                                        // Check actual successor blocks of `bi`!
+                                        let mut lo = false;
+                                        if let Some(last) = bb_insts[bi].last() {
+                                            let nxt = last.pc + last.len;
+                                            if let Some(t) = branch_target(&last.op)
+                                                && let Some(&tb) = pc_to_bb.get(&t)
+                                                && bc_live_in[tb.0 as usize][dst as usize]
+                                            {
+                                                lo = true;
+                                            }
+                                            if !matches!(last.op, DecodedOp::Jmp { .. } | DecodedOp::Jmp32 { .. } | DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Throw(_) | DecodedOp::ThrowError { .. })
+                                                && let Some(&fb) = pc_to_bb.get(&nxt)
+                                                && bc_live_in[fb.0 as usize][dst as usize]
+                                            {
+                                                lo = true;
+                                            }
+                                        }
+                                        lo
+                                    };
+                                    // Also ensure no instruction between `di_idx+1..call_idx` can deopt (only pure arithmetic/mov/const!)
+                                    // Wait: if a deopt happens between `di_idx` and `call_idx`, `bc_pc` is before `CallThis1` and `regs[dst]` would need the method!
+                                    // Check `call_idx == di_idx + 1` OR every intervening op is pure `AddI8N`/`Load*`/`Mov` — even better, if intervening ops can deopt,
+                                    // set `deopt_pc` of `CallThis1` to `pc` (the `GetById` pc!) when `call_idx == di_idx + 1`!
+                                    let contiguous_or_safe = bb_insts[bi][di_idx + 1..call_idx].iter().all(|m| {
+                                        matches!(
+                                            m.op,
+                                            DecodedOp::Mov { .. }
+                                                | DecodedOp::LoadI8 { .. }
+                                                | DecodedOp::LoadI32 { .. }
+                                                | DecodedOp::LoadZero(_)
+                                                | DecodedOp::LoadConstF64 { .. }
+                                        )
+                                    });
+                                    if !used_after && !live_out && contiguous_or_safe {
+                                        paired_pure_call = true;
+                                    }
+                                }
+                                hir.emit(bb, pc, ValueType::VOID, HirOp::GuardProtoEpoch { expected: proto_mutation_epoch, deopt });
+                                if paired_pure_call {
+                                    hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: to, deopt });
+                                    regs[dst as usize] = entry_undef;
+                                    known_native_fn[dst as usize] = Some(crate::abi::BID_STRING_CHAR_CODE_AT);
+                                    known_str_method_obj[dst as usize] = Some(obj);
+                                    known_str_method_pc[dst as usize] = Some(pc);
+                                } else {
+                                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetById { obj: to, atom, ic, deopt });
+                                    known_native_fn[dst as usize] = Some(crate::abi::BID_STRING_CHAR_CODE_AT);
+                                    known_str_method_obj[dst as usize] = Some(obj);
+                                    known_str_method_pc[dst as usize] = None;
+                                }
                             }
                             _ => {
                                 regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetById { obj: to, atom, ic, deopt });
@@ -732,15 +906,24 @@ pub fn build_hir(
                 }
                 DecodedOp::GetUpval { dst, idx } => {
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetUpval(idx));
+                    if let Some(&cfid) = snap.upval_closures.get(&idx) {
+                        known_closure_fn[dst as usize] = Some(cfid);
+                    }
                 }
                 DecodedOp::GetUpvals { dst, start, count } => {
                     for k in 0..count {
-                        regs[(dst + k) as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetUpval(start + k));
+                        let ui = start + k;
+                        regs[(dst + k) as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetUpval(ui));
+                        if let Some(&cfid) = snap.upval_closures.get(&ui) {
+                            known_closure_fn[(dst + k) as usize] = Some(cfid);
+                        }
                     }
                 }
                 DecodedOp::LoadCell { dst, cell } => {
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[cell as usize]);
+                    let hint = known_closure_fn[cell as usize];
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadCell(tc));
+                    known_closure_fn[dst as usize] = hint;
                 }
                 DecodedOp::StoreCell { cell, val } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -788,45 +971,94 @@ pub fn build_hir(
                     let tv = ensure_tagged(&mut hir, bb, pc, regs[val as usize]);
                     hir.emit(bb, pc, ValueType::VOID, HirOp::ArrayPush { arr: ta, val: tv, deopt });
                 }
-                DecodedOp::Call { dst, base, argc } if argc <= 3 => {
+                DecodedOp::Call { dst, base, argc } if argc <= 8 => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[base as usize]);
-                    let tt = ensure_tagged(&mut hir, bb, pc, regs[(base + 1) as usize]);
-                    let mut cargs = Vec::with_capacity(argc as usize);
+                    let mut raw_args = Vec::with_capacity(argc as usize);
                     for k in 0..argc {
-                        cargs.push(ensure_tagged(&mut hir, bb, pc, regs[(base + 2 + k) as usize]));
+                        raw_args.push(regs[(base + 2 + k) as usize]);
                     }
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
-                        callee: tc, this_val: tt, args: cargs, dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                    });
+                    let hint_fn = known_closure_fn[base as usize]
+                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    if let Some(cfid) = hint_fn
+                        && cfid != fn_id
+                        && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
+                            &mut hir, view, bb, pc, tc, cfid, &raw_args, deopt,
+                        )
+                    {
+                        regs[dst as usize] = inlined;
+                    } else {
+                        let tt = ensure_tagged(&mut hir, bb, pc, regs[(base + 1) as usize]);
+                        let cargs: Vec<ValId> = raw_args
+                            .into_iter()
+                            .map(|v| ensure_tagged(&mut hir, bb, pc, v))
+                            .collect();
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
+                            callee: tc, this_val: tt, args: cargs, dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
+                        });
+                    }
                 }
                 DecodedOp::Call3 { dst, callee, a0, a1, a2 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
-                    let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
-                    let va1 = ensure_tagged(&mut hir, bb, pc, regs[a1 as usize]);
-                    let va2 = ensure_tagged(&mut hir, bb, pc, regs[a2 as usize]);
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
-                        callee: tc, this_val: undef, args: vec![va0, va1, va2], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                    });
+                    let hint_fn = known_closure_fn[callee as usize]
+                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    if let Some(cfid) = hint_fn
+                        && cfid != fn_id
+                        && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
+                            &mut hir, view, bb, pc, tc, cfid,
+                            &[regs[a0 as usize], regs[a1 as usize], regs[a2 as usize]], deopt,
+                        )
+                    {
+                        regs[dst as usize] = inlined;
+                    } else {
+                        let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
+                        let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
+                        let va1 = ensure_tagged(&mut hir, bb, pc, regs[a1 as usize]);
+                        let va2 = ensure_tagged(&mut hir, bb, pc, regs[a2 as usize]);
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
+                            callee: tc, this_val: undef, args: vec![va0, va1, va2], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
+                        });
+                    }
                 }
                 DecodedOp::Call0 { dst, callee } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
-                        callee: tc, this_val: undef, args: Vec::new(), dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                    });
+                    let hint_fn = known_closure_fn[callee as usize]
+                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    if let Some(cfid) = hint_fn
+                        && cfid != fn_id
+                        && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
+                            &mut hir, view, bb, pc, tc, cfid, &[], deopt,
+                        )
+                    {
+                        regs[dst as usize] = inlined;
+                    } else {
+                        let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
+                            callee: tc, this_val: undef, args: Vec::new(), dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
+                        });
+                    }
                 }
                 DecodedOp::Call1 { dst, callee, a0 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
-                    let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
-                        callee: tc, this_val: undef, args: vec![va0], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
-                    });
+                    let hint_fn = known_closure_fn[callee as usize]
+                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    if let Some(cfid) = hint_fn
+                        && cfid != fn_id
+                        && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
+                            &mut hir, view, bb, pc, tc, cfid, &[regs[a0 as usize]], deopt,
+                        )
+                    {
+                        regs[dst as usize] = inlined;
+                    } else {
+                        let undef = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
+                        let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::Call {
+                            callee: tc, this_val: undef, args: vec![va0], dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
+                        });
+                    }
                 }
                 DecodedOp::Call2 { dst, callee, a0, a1 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -836,7 +1068,17 @@ pub fn build_hir(
                         hir.inst(regs[a1 as usize]).op,
                         HirOp::ConstF64(b) if f64::from_bits(b) == 2.0
                     );
-                    if cfg.specialize_math && is_const_two {
+                    let hint_fn = known_closure_fn[callee as usize]
+                        .or_else(|| snap.mono_callees.get(&post_pc).copied());
+                    if let Some(cfid) = hint_fn
+                        && cfid != fn_id
+                        && let Some(inlined) = crate::build_inline::try_inline_pure_leaf(
+                            &mut hir, view, bb, pc, tc, cfid,
+                            &[regs[a0 as usize], regs[a1 as usize]], deopt,
+                        )
+                    {
+                        regs[dst as usize] = inlined;
+                    } else if cfg.specialize_math && is_const_two {
                         // Emit fast guarded `Math.pow(x, 2)` inline (`GuardNativeFn(BID_MATH_POW)` -> `x * x`),
                         // falling back cleanly to `Call2` if callee isn't `Math.pow`!
                         // Note: `Math.pow` is `BuiltinId::MathPow = 98`.
@@ -864,7 +1106,23 @@ pub fn build_hir(
                 DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let tc = ensure_tagged(&mut hir, bb, pc, regs[callee as usize]);
-                    if cfg.specialize_math
+                    if cfg.specialize_str_char_code
+                        && known_native_fn[callee as usize] == Some(crate::abi::BID_STRING_CHAR_CODE_AT)
+                        && known_str_method_obj[callee as usize] == Some(this_r)
+                    {
+                        let call_deopt = if let Some(get_pc) = known_str_method_pc[callee as usize] {
+                            mk_deopt(&mut hir, &regs, get_pc)
+                        } else {
+                            deopt
+                        };
+                        let ts = ensure_tagged(&mut hir, bb, pc, regs[this_r as usize]);
+                        let gs = hir.emit(bb, pc, ValueType::TAGGED_STRING, HirOp::GuardInlineAsciiStr { val: ts, deopt: call_deopt });
+                        let idx = unbox_i32(&mut hir, bb, pc, regs[a0 as usize], call_deopt);
+                        let slen = hir.emit(bb, pc, ValueType::i32_range(0, i32::MAX), HirOp::InlineStrLen(gs));
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt: call_deopt });
+                        let cu = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
+                        regs[dst as usize] = cu;
+                    } else if cfg.specialize_math
                         && let Some(bid) = known_native_fn[callee as usize]
                         && matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
                     {
@@ -917,6 +1175,27 @@ pub fn build_hir(
                         hir.emit(bb, pc, ValueType::VOID, HirOp::GuardBounds { idx, len: slen, deopt });
                         let cu = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
                         regs[dst as usize] = cu;
+                    } else if cfg.specialize_math
+                        && let Some(&IcHint::OwnNativeFn { shape_id, slot, is_overflow, builtin_id }) = snap.ic_hints.get(&ic)
+                        && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
+                    {
+                        let to = ensure_tagged(&mut hir, bb, pc, regs[obj as usize]);
+                        let g = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT }, HirOp::GuardObjShape {
+                            val: to, shape_id, min_inline_cap: if is_overflow { 0 } else { slot + 1 }, deopt,
+                        });
+                        let nf = if is_overflow {
+                            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjOverflowSlot { obj: g, ov_slot: slot, deopt })
+                        } else {
+                            hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::LoadObjSlot { obj: g, slot })
+                        };
+                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: nf, builtin_id, deopt });
+                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
+                        let res = match builtin_id {
+                            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
+                            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
+                            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
+                        };
+                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
                     } else if cfg.specialize_math
                         && let Some(&IcHint::ProtoMethod { proto_mutation_epoch, builtin_id }) = snap.ic_hints.get(&ic)
                         && matches!(builtin_id, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
@@ -984,6 +1263,20 @@ pub fn build_hir(
                         obj: to, atom, ic, args: Vec::new(), dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
                     });
                 }
+                DecodedOp::CallBuiltin { dst, bid, base, argc }
+                    if bid == crate::abi::C_BID_BIGINT_STEP && argc == 2 =>
+                {
+                    // `BID_BIGINT_STEP` (`for (i++)` loop step): fast `f64` add when both operands are numbers!
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    let fa = unbox_f64(&mut hir, bb, pc, regs[base as usize], deopt);
+                    let fb = unbox_f64(&mut hir, bb, pc, regs[(base + 1) as usize], deopt);
+                    regs[dst as usize] = hir.emit(
+                        bb,
+                        pc,
+                        ValueType::UNBOXED_F64,
+                        HirOp::F64Bin { op: NumBinOp::Add, a: fa, b: fb },
+                    );
+                }
                 _ => {
                     // Clean cold deopt fallback for unsupported opcodes (preserves 100% semantics!).
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -1041,12 +1334,13 @@ pub fn build_hir(
         return Err(BuildError::NotWorthCompiling);
     }
 
-    // Profitability check: keep `dispatch.c` for huge glue/call-heavy functions that lack
-    // native arithmetic/string/array/TypedArray fast loops (prevents L1i thrashing and wasted
-    // runtime compile cost on non-beneficial wrappers while ALWAYS compiling hot numeric,
-    // string, object-slot, and array/TypedArray loops!).
+    // Profitability check: keep `dispatch.c` for call-heavy/glue functions where C computed-goto
+    // already beats JIT->C helper bounce overhead, while ALWAYS compiling genuine compute loops
+    // (numeric, bitwise, string `charCodeAt`, array/TypedArray loops) and pure math kernels!
     let mut native_ops = 0usize;
+    let mut pure_compute_ops = 0usize;
     let mut helper_ops = 0usize;
+    let mut call_ops = 0usize;
     for inst in &hir.insts {
         if inst.dead {
             continue;
@@ -1060,17 +1354,22 @@ pub fn build_hir(
             | HirOp::I32Bin { .. }
             | HirOp::I32BitNot(_)
             | HirOp::I32Cmp { .. }
-            | HirOp::InlineStrCharCode { .. }
-            | HirOp::LoadObjSlot { .. }
+            | HirOp::InlineStrCharCode { .. } => {
+                native_ops += 1;
+                pure_compute_ops += 1;
+            }
+            HirOp::LoadObjSlot { .. }
             | HirOp::StoreObjSlot { .. }
             | HirOp::AllocObjBuf { .. }
             | HirOp::GetByVal { .. }
             | HirOp::PutByVal { .. } => native_ops += 1,
+            HirOp::Call { .. } | HirOp::CallProp { .. } => {
+                helper_ops += 1;
+                call_ops += 1;
+            }
             HirOp::GetById { .. }
             | HirOp::PutById { .. }
             | HirOp::GetGlobalById { .. }
-            | HirOp::Call { .. }
-            | HirOp::CallProp { .. }
             | HirOp::AllocObj { .. }
             | HirOp::AllocArr { .. }
             | HirOp::AllocArrBuf { .. }
@@ -1079,332 +1378,21 @@ pub fn build_hir(
             _ => {}
         }
     }
-    // Decline functions dominated by FFI/helper calls (where C `dispatch.c` computed-goto + inline
-    // call/PIC fast paths already win!) or huge cold/call-heavy functions that bloat L1i.
     if (helper_ops > 0 && helper_ops * 2 > native_ops) || (meta.code_len > 2048 && helper_ops >= 8) {
         return Err(BuildError::NotWorthCompiling);
     }
-    // Small straight-line functions with zero loops and zero native math/slot ops aren't worth
-    // an mprotect + indirect call overhead vs dispatch.c's inline CALL frame setup.
-    if !has_native_loop && native_ops < 2 {
+    // Decline call-heavy dynamic-dispatch loops (e.g. Prettier AST walker `jt2`, XML `compress`,
+    // PostCSS `raw`) that do almost zero numeric/bitwise/charCode compute — those are dominated by
+    // C helper / polymorphic calls where `dispatch.c` has zero register-save/FFI overhead!
+    if call_ops > 0 && pure_compute_ops < call_ops * 3 {
+        return Err(BuildError::NotWorthCompiling);
+    }
+    if !has_native_loop && (native_ops < 6 || call_ops > 0) {
         return Err(BuildError::NotWorthCompiling);
     }
 
     hir.recompute_preds();
     Ok(hir)
-}
-
-fn compute_bc_block_live_in(
-    bb_insts: &[Vec<DecodedInst>],
-    pc_to_bb: &BTreeMap<usize, BlockId>,
-    nregs: usize,
-) -> Vec<Vec<bool>> {
-    let nb = bb_insts.len();
-    let mut use_b = vec![vec![false; nregs]; nb];
-    let mut def_b = vec![vec![false; nregs]; nb];
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
-
-    for bi in 0..nb {
-        for di in &bb_insts[bi] {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            decoded_reg_rw(&di.op, nregs, &mut reads, &mut writes);
-            for r in reads {
-                if (r as usize) < nregs && !def_b[bi][r as usize] {
-                    use_b[bi][r as usize] = true;
-                }
-            }
-            for r in writes {
-                if (r as usize) < nregs {
-                    def_b[bi][r as usize] = true;
-                }
-            }
-        }
-        if let Some(last) = bb_insts[bi].last() {
-            let next_pc = last.pc + last.len;
-            if let Some(t) = branch_target(&last.op) {
-                if let Some(&tb) = pc_to_bb.get(&t) {
-                    succs[bi].push(tb.0 as usize);
-                }
-                if !matches!(last.op, DecodedOp::Jmp { .. } | DecodedOp::Jmp32 { .. })
-                    && let Some(&fb) = pc_to_bb.get(&next_pc)
-                {
-                    succs[bi].push(fb.0 as usize);
-                }
-            } else if !matches!(
-                last.op,
-                DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Throw(_) | DecodedOp::ThrowError { .. }
-            ) && let Some(&fb) = pc_to_bb.get(&next_pc)
-            {
-                succs[bi].push(fb.0 as usize);
-            }
-        }
-    }
-
-    let mut live_in = use_b.clone();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for bi in (0..nb).rev() {
-            for r in 0..nregs {
-                if live_in[bi][r] || def_b[bi][r] {
-                    continue;
-                }
-                if succs[bi].iter().any(|&s| live_in[s][r]) {
-                    live_in[bi][r] = true;
-                    changed = true;
-                }
-            }
-        }
-    }
-    live_in
-}
-
-fn decoded_dst_reg(op: &DecodedOp) -> Option<u8> {
-    match *op {
-        DecodedOp::Mov { dst, .. }
-        | DecodedOp::LoadUndef(dst)
-        | DecodedOp::LoadNull(dst)
-        | DecodedOp::LoadTrue(dst)
-        | DecodedOp::LoadFalse(dst)
-        | DecodedOp::LoadZero(dst)
-        | DecodedOp::LoadI8 { dst, .. }
-        | DecodedOp::LoadI32 { dst, .. }
-        | DecodedOp::LoadConstF64 { dst, .. }
-        | DecodedOp::LoadStr { dst, .. }
-        | DecodedOp::LoadGlobal(dst)
-        | DecodedOp::LoadThis(dst)
-        | DecodedOp::Add { dst, .. }
-        | DecodedOp::AddN { dst, .. }
-        | DecodedOp::Sub { dst, .. }
-        | DecodedOp::SubN { dst, .. }
-        | DecodedOp::Mul { dst, .. }
-        | DecodedOp::MulN { dst, .. }
-        | DecodedOp::Div { dst, .. }
-        | DecodedOp::DivN { dst, .. }
-        | DecodedOp::Mod { dst, .. }
-        | DecodedOp::Neg { dst, .. }
-        | DecodedOp::BitAnd { dst, .. }
-        | DecodedOp::BitOr { dst, .. }
-        | DecodedOp::BitXor { dst, .. }
-        | DecodedOp::BitNot { dst, .. }
-        | DecodedOp::Shl { dst, .. }
-        | DecodedOp::Shr { dst, .. }
-        | DecodedOp::UShr { dst, .. }
-        | DecodedOp::Not { dst, .. }
-        | DecodedOp::TypeOf { dst, .. }
-        | DecodedOp::AddI8N { dst, .. }
-        | DecodedOp::BitAndI8N { dst, .. }
-        | DecodedOp::ShlI8 { dst, .. }
-        | DecodedOp::ShrI8 { dst, .. }
-        | DecodedOp::UShrI8 { dst, .. }
-        | DecodedOp::BitAndU16N { dst, .. }
-        | DecodedOp::Eq { dst, .. }
-        | DecodedOp::Neq { dst, .. }
-        | DecodedOp::StrictEq { dst, .. }
-        | DecodedOp::StrictNeq { dst, .. }
-        | DecodedOp::Lt { dst, .. }
-        | DecodedOp::Le { dst, .. }
-        | DecodedOp::Gt { dst, .. }
-        | DecodedOp::Ge { dst, .. }
-        | DecodedOp::NewObject { dst, .. }
-        | DecodedOp::NewObjectWithBuffer { dst, .. }
-        | DecodedOp::GetById { dst, .. }
-        | DecodedOp::GetGlobalById { dst, .. }
-        | DecodedOp::GetByVal { dst, .. }
-        | DecodedOp::GetByIdx { dst, .. }
-        | DecodedOp::NewArray { dst, .. }
-        | DecodedOp::NewArrayWithBuffer { dst, .. }
-        | DecodedOp::GetLength { dst, .. }
-        | DecodedOp::NewObjectWithProto { dst, .. }
-        | DecodedOp::DeleteById { dst, .. }
-        | DecodedOp::DeleteByVal { dst, .. }
-        | DecodedOp::NewClosure { dst, .. }
-        | DecodedOp::NewClosure1 { dst, .. }
-        | DecodedOp::GetUpval { dst, .. }
-        | DecodedOp::NewCell { dst, .. }
-        | DecodedOp::LoadCell { dst, .. }
-        | DecodedOp::Call { dst, .. }
-        | DecodedOp::Construct { dst, .. }
-        | DecodedOp::CallBuiltin { dst, .. }
-        | DecodedOp::Call0 { dst, .. }
-        | DecodedOp::Call1 { dst, .. }
-        | DecodedOp::Call2 { dst, .. }
-        | DecodedOp::Call3 { dst, .. }
-        | DecodedOp::CallThis0 { dst, .. }
-        | DecodedOp::CallThis1 { dst, .. }
-        | DecodedOp::CallThis2 { dst, .. }
-        | DecodedOp::CallProp0 { dst, .. }
-        | DecodedOp::CallProp1 { dst, .. }
-        | DecodedOp::CallProp2 { dst, .. }
-        | DecodedOp::NewRestArray { dst, .. }
-        | DecodedOp::InstanceOf { dst, .. }
-        | DecodedOp::In { dst, .. }
-        | DecodedOp::IterOpen { dst, .. }
-        | DecodedOp::IterNext { dst, .. } => Some(dst),
-        DecodedOp::IncAndJLessN { ra, .. } => Some(ra),
-        _ => None,
-    }
-}
-
-fn decoded_reg_rw(op: &DecodedOp, nregs: usize, reads: &mut Vec<u8>, writes: &mut Vec<u8>) {
-    match *op {
-        DecodedOp::Ret(r) | DecodedOp::Throw(r) | DecodedOp::RequireObject { src: r } => reads.push(r),
-        DecodedOp::RetUndef
-        | DecodedOp::Jmp { .. }
-        | DecodedOp::Jmp32 { .. }
-        | DecodedOp::ThrowError { .. } => {}
-        DecodedOp::LoadUndef(d)
-        | DecodedOp::LoadNull(d)
-        | DecodedOp::LoadTrue(d)
-        | DecodedOp::LoadFalse(d)
-        | DecodedOp::LoadZero(d)
-        | DecodedOp::LoadI8 { dst: d, .. }
-        | DecodedOp::LoadI32 { dst: d, .. }
-        | DecodedOp::LoadConstF64 { dst: d, .. }
-        | DecodedOp::LoadStr { dst: d, .. }
-        | DecodedOp::LoadGlobal(d)
-        | DecodedOp::LoadThis(d)
-        | DecodedOp::NewObject { dst: d, .. }
-        | DecodedOp::NewObjectWithBuffer { dst: d, .. }
-        | DecodedOp::NewArray { dst: d, .. }
-        | DecodedOp::NewArrayWithBuffer { dst: d, .. }
-        | DecodedOp::GetGlobalById { dst: d, .. }
-        | DecodedOp::NewClosure { dst: d, .. }
-        | DecodedOp::GetUpval { dst: d, .. }
-        | DecodedOp::NewRestArray { dst: d, .. } => writes.push(d),
-        DecodedOp::GetUpvals { dst, count, .. } => {
-            for k in 0..count {
-                writes.push(dst + k);
-            }
-        }
-        DecodedOp::Mov { dst, src }
-        | DecodedOp::Neg { dst, src }
-        | DecodedOp::BitNot { dst, src }
-        | DecodedOp::Not { dst, src }
-        | DecodedOp::TypeOf { dst, src }
-        | DecodedOp::AddI8N { dst, src, .. }
-        | DecodedOp::BitAndI8N { dst, src, .. }
-        | DecodedOp::ShlI8 { dst, src, .. }
-        | DecodedOp::ShrI8 { dst, src, .. }
-        | DecodedOp::UShrI8 { dst, src, .. }
-        | DecodedOp::BitAndU16N { dst, src, .. }
-        | DecodedOp::GetById { dst, obj: src, .. }
-        | DecodedOp::GetByIdx { dst, obj: src, .. }
-        | DecodedOp::GetLength { dst, obj: src }
-        | DecodedOp::NewObjectWithProto { dst, proto: src, .. }
-        | DecodedOp::DeleteById { dst, obj: src, .. }
-        | DecodedOp::NewCell { dst, src }
-        | DecodedOp::LoadCell { dst, cell: src }
-        | DecodedOp::NewClosure1 { dst, uv: src, .. }
-        | DecodedOp::Call0 { dst, callee: src }
-        | DecodedOp::CallProp0 { dst, obj: src, .. }
-        | DecodedOp::IterOpen { dst, src } => {
-            reads.push(src);
-            writes.push(dst);
-        }
-        DecodedOp::Add { dst, a, b }
-        | DecodedOp::AddN { dst, a, b }
-        | DecodedOp::Sub { dst, a, b }
-        | DecodedOp::SubN { dst, a, b }
-        | DecodedOp::Mul { dst, a, b }
-        | DecodedOp::MulN { dst, a, b }
-        | DecodedOp::Div { dst, a, b }
-        | DecodedOp::DivN { dst, a, b }
-        | DecodedOp::Mod { dst, a, b }
-        | DecodedOp::BitAnd { dst, a, b }
-        | DecodedOp::BitOr { dst, a, b }
-        | DecodedOp::BitXor { dst, a, b }
-        | DecodedOp::Shl { dst, a, b }
-        | DecodedOp::Shr { dst, a, b }
-        | DecodedOp::UShr { dst, a, b }
-        | DecodedOp::Eq { dst, a, b }
-        | DecodedOp::Neq { dst, a, b }
-        | DecodedOp::StrictEq { dst, a, b }
-        | DecodedOp::StrictNeq { dst, a, b }
-        | DecodedOp::Lt { dst, a, b }
-        | DecodedOp::Le { dst, a, b }
-        | DecodedOp::Gt { dst, a, b }
-        | DecodedOp::Ge { dst, a, b }
-        | DecodedOp::GetByVal { dst, obj: a, key: b }
-        | DecodedOp::DeleteByVal { dst, obj: a, key: b }
-        | DecodedOp::Call1 { dst, callee: a, a0: b }
-        | DecodedOp::CallThis0 { dst, callee: a, this_r: b }
-        | DecodedOp::CallProp1 { dst, obj: a, a0: b, .. }
-        | DecodedOp::InstanceOf { dst, lhs: a, rhs: b }
-        | DecodedOp::In { dst, key: a, obj: b }
-        | DecodedOp::IterNext { dst, iter: a, next: b, .. } => {
-            reads.push(a);
-            reads.push(b);
-            writes.push(dst);
-        }
-        DecodedOp::Call2 { dst, callee, a0, a1 }
-        | DecodedOp::CallThis1 { dst, callee, this_r: a0, a0: a1 }
-        | DecodedOp::CallProp2 { dst, obj: callee, a0, a1, .. } => {
-            reads.push(callee);
-            reads.push(a0);
-            reads.push(a1);
-            writes.push(dst);
-        }
-        DecodedOp::Call3 { dst, callee, a0, a1, a2 }
-        | DecodedOp::CallThis2 { dst, callee, this_r: a0, a0: a1, a1: a2 } => {
-            reads.push(callee);
-            reads.push(a0);
-            reads.push(a1);
-            reads.push(a2);
-            writes.push(dst);
-        }
-        DecodedOp::PutById { obj: a, val: b, .. }
-        | DecodedOp::PutByIdx { obj: a, val: b, .. }
-        | DecodedOp::PutOwnBySlot { obj: a, val: b, .. }
-        | DecodedOp::ArrayPush { arr: a, val: b }
-        | DecodedOp::SetClosureUpval { cl: a, val: b, .. }
-        | DecodedOp::StoreCell { cell: a, val: b }
-        | DecodedOp::JLess { a, b, .. }
-        | DecodedOp::JLessN { a, b, .. }
-        | DecodedOp::JLeN { a, b, .. }
-        | DecodedOp::JStrictEq { a, b, .. }
-        | DecodedOp::JStrictNeq { a, b, .. } => {
-            reads.push(a);
-            reads.push(b);
-        }
-        DecodedOp::IncAndJLessN { ra, rb, .. } => {
-            reads.push(ra);
-            reads.push(rb);
-            writes.push(ra);
-        }
-        DecodedOp::PutByVal { obj, key, val }
-        | DecodedOp::DefineOwn { obj, key, val, .. } => {
-            reads.push(obj);
-            reads.push(key);
-            reads.push(val);
-        }
-        DecodedOp::PutGlobalById { val, .. }
-        | DecodedOp::JTrue { cond: val, .. }
-        | DecodedOp::JFalse { cond: val, .. }
-        | DecodedOp::JNullish { cond: val, .. }
-        | DecodedOp::JNotNullish { cond: val, .. }
-        | DecodedOp::JTypeOf { src: val, .. }
-        | DecodedOp::JStrictEqI8 { a: val, .. }
-        | DecodedOp::JStrictNeqI8 { a: val, .. }
-        | DecodedOp::IterClose { iter: val, .. } => reads.push(val),
-        DecodedOp::Call { dst, base, argc } | DecodedOp::Construct { dst, base, argc } => {
-            for k in 0..(2 + argc as usize) {
-                if (base as usize) + k < nregs {
-                    reads.push(base + k as u8);
-                }
-            }
-            writes.push(dst);
-        }
-        DecodedOp::CallBuiltin { dst, base, argc, .. } => {
-            for k in 0..(argc as usize) {
-                if (base as usize) + k < nregs {
-                    reads.push(base + k as u8);
-                }
-            }
-            writes.push(dst);
-        }
-    }
 }
 
 fn ensure_tagged(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId) -> ValId {
@@ -1444,26 +1432,4 @@ fn unbox_i32(hir: &mut HirFunction, bb: BlockId, pc: u32, v: ValId, deopt: u32) 
 
 fn tag_all(hir: &mut HirFunction, bb: BlockId, pc: u32, regs: &[ValId]) -> Vec<ValId> {
     regs.iter().map(|&v| ensure_tagged(hir, bb, pc, v)).collect()
-}
-
-fn branch_target(op: &DecodedOp) -> Option<usize> {
-    match *op {
-        DecodedOp::Jmp { target }
-        | DecodedOp::Jmp32 { target }
-        | DecodedOp::JTrue { target, .. }
-        | DecodedOp::JFalse { target, .. }
-        | DecodedOp::JNullish { target, .. }
-        | DecodedOp::JNotNullish { target, .. }
-        | DecodedOp::JTypeOf { target, .. }
-        | DecodedOp::JLess { target, .. }
-        | DecodedOp::JLessN { target, .. }
-        | DecodedOp::JLeN { target, .. }
-        | DecodedOp::JStrictEq { target, .. }
-        | DecodedOp::JStrictNeq { target, .. }
-        | DecodedOp::IncAndJLessN { target, .. }
-        | DecodedOp::JStrictEqI8 { target, .. }
-        | DecodedOp::JStrictNeqI8 { target, .. }
-        | DecodedOp::IterNext { target, .. } => Some(target),
-        _ => None,
-    }
 }

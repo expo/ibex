@@ -204,6 +204,34 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
     }
 
     vm.jit_compile_hook = Some(Box::new(move |vm: &mut Vm, mod_id: u32, fn_id: u32| {
+        if let Ok(filter) = std::env::var("IBEX_JIT_MAX_FN")
+            && let Ok(max_fn) = filter.parse::<u32>()
+            && fn_id > max_fn
+        {
+            return None;
+        }
+        if let Ok(only) = std::env::var("IBEX_JIT_ONLY_FN")
+            && let Ok(only_fn) = only.parse::<u32>()
+            && fn_id != only_fn
+        {
+            return None;
+        }
+        // Fast pre-filter before capturing live Pic4 snapshot or allocating HIR!
+        {
+            let m = vm.modules.get(mod_id as usize)?;
+            let view = m.view();
+            let meta = view.function_meta(fn_id)?;
+            if meta.exc_count > 0
+                || meta.code_len == 0
+                || meta.code_len as usize > crate::build::MAX_SSA_CODE_BYTES
+            {
+                return None;
+            }
+            let code = view.function_code(&meta)?;
+            if !crate::build_cfg::quick_code_precheck(code) {
+                return None;
+            }
+        }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, mod_id, fn_id);
         let compile_cfg = vm
@@ -213,18 +241,6 @@ pub fn install_runtime_jit(vm: &mut Vm, config: CompileConfig, hotness_threshold
             .map(|e| e.config)
             .unwrap_or_default();
         let compiled = {
-            if let Ok(filter) = std::env::var("IBEX_JIT_MAX_FN")
-                && let Ok(max_fn) = filter.parse::<u32>()
-                && fn_id > max_fn
-            {
-                return None;
-            }
-            if let Ok(only) = std::env::var("IBEX_JIT_ONLY_FN")
-                && let Ok(only_fn) = only.parse::<u32>()
-                && fn_id != only_fn
-            {
-                return None;
-            }
             let m = vm.modules.get(mod_id as usize)?;
             let view = m.view();
             match crate::compile_function_detailed(&view, fn_id, &snap, compile_cfg) {

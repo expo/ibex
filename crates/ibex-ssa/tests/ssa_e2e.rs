@@ -526,3 +526,166 @@ fn jit_x86_64_safe_slab_retirement_and_recompilation() {
     let v2 = vm.run_module(ibc).unwrap();
     assert_eq!(vm.format_value(v1), vm.format_value(v2));
 }
+
+/// Wave 2 verification tests:
+/// 1. `VirtualObj` allocation sinking + deopt slot-store replay (guard failure AFTER a sunk
+///    `AllocObjBuf` + `StoreObjSlot` materializes the exact object & slot values for `dispatch.c`!).
+/// 2. Direct JIT-to-JIT calls with `argc = 0..8` & `cfm->num_regs <= 32` + `--step-fuel` parity.
+/// 3. Speculative pure-leaf inlining (`inCircle`-style 8-arg upvalue closure) with wrong-callee
+///    deopt, non-numeric-arg deopt, and exact `--step-fuel` parity!
+/// 4. `Uint8Array` inline writes + `F64Cmp(Eq/Neq)` NaN/float strict equality (`setcc_raw` flags).
+#[cfg(feature = "jit")]
+#[test]
+fn jit_x86_64_wave2_virtual_obj_deopt_direct_calls_leaf_inlining_and_f64_eq() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "virtual_obj_sinking_and_post_store_deopt_replay",
+            r#"
+            "use strict";
+            function sunkDeopt(x, y, trigger) {
+                let acc = 0;
+                for (let i = 0; i < 4; i++) {
+                    const tmp = { a: x + i, b: y * 2 + i };
+                    // Trigger a numeric guard failure AFTER `tmp` has been allocated & stored,
+                    // while `tmp` is STILL live in the loop for `tmp.a + tmp.b`!
+                    acc += tmp.a + (trigger + i) + tmp.b;
+                }
+                return acc;
+            }
+            let sum = 0;
+            for (let k = 0; k < 20; k++) sum += sunkDeopt(k, k + 1, k);
+            // Force deopt inside the loop after `tmp` creation by passing a string `trigger`:
+            const d = sunkDeopt(10, 20, "Z");
+            sum + ":" + d;
+            "#,
+        ),
+        (
+            "speculative_leaf_inlining_8args_and_wrong_callee_deopt",
+            r#"
+            "use strict";
+            function makeRunner() {
+                let leaf = function inCircle8(ax, ay, bx, by, cx, cy, px, py) {
+                    const dx = ax - px, dy = ay - py;
+                    const ex = bx - px, ey = by - py;
+                    const fx = cx - px, fy = cy - py;
+                    const ap = dx * dx + dy * dy;
+                    const bp = ex * ex + ey * ey;
+                    const cp = fx * fx + fy * fy;
+                    return dx * (ey * cp - bp * fy) - dy * (ex * cp - bp * fx) + ap * (ex * fy - ey * fx) < 0;
+                };
+                function run(n, x0) {
+                    let hits = 0;
+                    for (let i = 0; i < n; i++) {
+                        if (leaf(x0 + i, 1, 5, 2, 3, 7, 2 + (i & 3), 3)) hits += 1;
+                    }
+                    return hits;
+                }
+                return {
+                    run,
+                    swap(fn2) { leaf = fn2; },
+                };
+            }
+            const r = makeRunner();
+            let total = 0;
+            for (let k = 0; k < 25; k++) total += r.run(12, k & 7);
+            // Now swap `leaf` to a different closure -> `GuardClosureFn` MUST deopt cleanly!
+            r.swap((a, b, c, d, e, f, g, h) => (a + b + c + d + e + f + g + h) > 20);
+            const afterSwap = r.run(12, 1);
+            // Also pass a non-numeric argument -> `GuardNum` MUST deopt cleanly!
+            const afterStr = r.run(4, "2");
+            total + ":" + afterSwap + ":" + afterStr;
+            "#,
+        ),
+        (
+            "direct_jit_to_jit_calls_0_to_8_args_and_uint8_writes",
+            r#"
+            "use strict";
+            function callee8(a, b, c, d, e, f, g, h) {
+                let s = a + b + c + d + e + f + g + h;
+                for (let i = 0; i < 3; i++) s += (i * 2) - 1;
+                return s;
+            }
+            function callerLoop(buf, n) {
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    const v = callee8(i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7);
+                    buf[i & 15] = v;
+                    total += buf[i & 15];
+                }
+                return total;
+            }
+            const u8 = new Uint8Array(16);
+            let res = 0;
+            for (let k = 0; k < 25; k++) res += callerLoop(u8, 16);
+            res + ":" + u8[0] + ":" + u8[7] + ":" + u8[15];
+            "#,
+        ),
+        (
+            "f64_strict_eq_neq_nan_and_neg_zero",
+            r#"
+            "use strict";
+            function checkEq(arr) {
+                let mask = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    const x = arr[i];
+                    if (x === x) mask += 1;
+                    if (x !== x) mask += 100;
+                    if (x === 0) mask += 1000;
+                    if (x !== 0) mask += 10000;
+                    if (x === 3.5) mask += 100000;
+                }
+                return mask;
+            }
+            const vals = [0, -0, NaN, 3.5, 3.5, -1.25, Infinity, -Infinity];
+            let acc = 0;
+            for (let k = 0; k < 25; k++) acc += checkEq(vals);
+            acc;
+            "#,
+        ),
+    ];
+
+    for &(name, src) in cases {
+        let (interp_out, interp_fuel) = run_interp(src, None, false);
+        let (jit_out, jit_fuel, compiled) = run_jit(src, 4, false, true);
+        assert!(compiled >= 1, "wave2 case '{name}' expected >=1 compiled fn");
+        assert_eq!(
+            jit_out, interp_out,
+            "wave2 case '{name}' output mismatch (interp={interp_out}, jit={jit_out})"
+        );
+        assert_eq!(
+            jit_fuel, interp_fuel,
+            "wave2 case '{name}' fuel_spent mismatch (interp={interp_fuel}, jit={jit_fuel})"
+        );
+        // Verify under GC_STRESS + clobberdead
+        let (jit_gc_out, jit_gc_fuel, _) = run_jit(src, 4, true, true);
+        assert_eq!(jit_gc_out, interp_out, "wave2 case '{name}' GC_STRESS mismatch");
+        assert_eq!(jit_gc_fuel, interp_fuel, "wave2 case '{name}' GC_STRESS fuel mismatch");
+
+        // Verify exact `--step-fuel` resumable pause/resume parity (step = 11)!
+        let ibc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: 11,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_ssa::driver_jit::install_runtime_jit(
+            &mut vm,
+            CompileConfig {
+                verify_always: true,
+                clobber_dead: true,
+                ..CompileConfig::default()
+            },
+            3,
+        );
+        let mut out = vm.run_module_stepped(ibc).unwrap();
+        while matches!(out, RunOutcome::OutOfFuel) {
+            out = vm.resume_with_fuel(11).unwrap();
+        }
+        let RunOutcome::Completed(res) = out else {
+            unreachable!()
+        };
+        assert_eq!(vm.format_value(res), interp_out, "wave2 case '{name}' stepped output mismatch");
+        assert_eq!(vm.fuel_spent(), interp_fuel, "wave2 case '{name}' stepped fuel mismatch");
+    }
+}

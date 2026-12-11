@@ -3,6 +3,7 @@
 
 pub mod aarch64;
 pub mod x86_64;
+pub mod x86_64_call;
 pub mod x86_64_enc;
 pub mod x86_64_mem;
 

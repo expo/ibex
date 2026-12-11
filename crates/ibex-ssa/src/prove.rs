@@ -110,6 +110,13 @@ struct FactsScope {
     non_neg_i32: HashSet<ValId>,
     /// Cached pure `LoadObjSlot(obj, slot) -> ValId`, invalidated by any `WRITE_OBJ` / `CALL_ALL`.
     obj_slots: HashMap<(ValId, u16), ValId>,
+    /// Cached `GuardNativeFn(val, builtin_id)` — immutable `NativeFnCell`s never mutate!
+    native_fns: HashSet<(ValId, u32)>,
+    /// Cached pure `F64Bin(op, a, b) -> ValId` and `I32Bin(op, a, b) -> ValId` GVN tables!
+    f64_bins: HashMap<(crate::hir::NumBinOp, ValId, ValId), ValId>,
+    i32_bins: HashMap<(crate::hir::IntBinOp, ValId, ValId), ValId>,
+    /// Cached `BoxF64(v) -> ValId` GVN table!
+    box_f64s: HashMap<ValId, ValId>,
     /// Cached pure `ConstF64`/`ConstI32` GVN table.
     const_f64: HashMap<u64, ValId>,
     const_i32: HashMap<i32, ValId>,
@@ -223,11 +230,51 @@ fn walk_dom(
                 min_inline_cap,
                 ..
             } => {
-                if let Some(&prev) = facts.obj_shapes.get(&(val, shape_id, min_inline_cap)) {
+                // Any dominating `GuardObjShape(val, shape_id, cap2)` with `cap2 >= min_inline_cap`
+                // strictly dominates and satisfies this guard!
+                let dom_prev = facts
+                    .obj_shapes
+                    .iter()
+                    .find(|&(&(v, sid, cap), _)| v == val && sid == shape_id && cap >= min_inline_cap)
+                    .map(|(_, &prev)| prev);
+                if let Some(prev) = dom_prev {
                     replace[inst.val.0 as usize] = Some(prev);
                     to_kill.push(inst_id);
                 } else {
                     facts.obj_shapes.insert((val, shape_id, min_inline_cap), inst.val);
+                }
+            }
+            HirOp::GuardNativeFn {
+                val, builtin_id, ..
+            } => {
+                if facts.native_fns.contains(&(val, builtin_id)) {
+                    to_kill.push(inst_id);
+                } else {
+                    facts.native_fns.insert((val, builtin_id));
+                }
+            }
+            HirOp::F64Bin { op, a, b } => {
+                if let Some(&prev) = facts.f64_bins.get(&(op, a, b)) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.f64_bins.insert((op, a, b), inst.val);
+                }
+            }
+            HirOp::I32Bin { op, a, b } => {
+                if let Some(&prev) = facts.i32_bins.get(&(op, a, b)) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.i32_bins.insert((op, a, b), inst.val);
+                }
+            }
+            HirOp::BoxF64(f) => {
+                if let Some(&prev) = facts.box_f64s.get(&f) {
+                    replace[inst.val.0 as usize] = Some(prev);
+                    to_kill.push(inst_id);
+                } else {
+                    facts.box_f64s.insert(f, inst.val);
                 }
             }
             HirOp::GuardPackedDoubleArr { val, .. } => {

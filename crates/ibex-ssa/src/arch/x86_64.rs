@@ -59,13 +59,15 @@ const ALLOC_FP: [Xmm; 6] = [
 /// - `[rbp - 48]` = saved `out_ret: *mut u64`
 /// - `[rbp - 56]` = saved `fp->regs: *mut u64`
 /// - `[rbp - 64]` = saved `fm: *mut FuncExecMeta` (`&vm->funcs[fn_id]`)
-/// - `[rbp - 72]` = scratch 8-byte `out_val` / arg spill buffer
-/// - `[rbp - 104 ..]` = unboxed integer/FP spill slots
+/// - `[rbp - 72]` = scratch `out_val` / `cv`
+/// - `[rbp - 80]` = `tv` (`this_val`)
+/// - `[rbp - 88 .. -144]` = up to 8 direct-call arg slots (`a0..a7`)
+/// - `[rbp - 152 ..]` = unboxed integer/FP spill slots
 const OFF_OUT_RET: i32 = -48;
 const OFF_FP_REGS: i32 = -56;
 pub(super) const OFF_FM_PTR: i32 = -64;
 pub(super) const OFF_TMP_OUT: i32 = -72;
-const OFF_SPILL_BASE: i32 = -104;
+const OFF_SPILL_BASE: i32 = -152;
 
 pub(super) struct X64Emitter<'a> {
     pub(super) hir: &'a HirFunction,
@@ -73,6 +75,9 @@ pub(super) struct X64Emitter<'a> {
     pub(super) buf: CodeBuf,
     bb_labels: Vec<Label>,
     deopt_stubs: Vec<(Label, u32)>,
+    pub(super) unpack_sv_stub: Option<Label>,
+    pub(super) get_by_val_stub: Option<Label>,
+    pub(super) put_by_val_stub: Option<Label>,
     frame_bytes: i32,
 }
 
@@ -81,8 +86,8 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as i32) + (lir.num_fp_stack as i32);
     // On entry `rsp % 16 == 8`. `push rbp` -> 0; 5 callee-saved pushes = 40 -> `rsp % 16 == 8`.
-    // Locals start at `rbp - 48` (so `64 + total_spills * 8` bytes below the 5 pushes).
-    let raw_bytes = 64 + total_spills * 8;
+    // Locals start at `rbp - 48` (112 bytes fixed slots + `total_spills * 8` below the 5 pushes).
+    let raw_bytes = 112 + total_spills * 8;
     let aligned = (raw_bytes + 15) & !15;
     let frame_bytes = aligned + 8;
 
@@ -92,12 +97,16 @@ pub fn emit_x86_64(hir: &HirFunction, lir: &LirFunction) -> Result<CompiledCode,
         buf,
         bb_labels,
         deopt_stubs: Vec::new(),
+        unpack_sv_stub: None,
+        get_by_val_stub: None,
+        put_by_val_stub: None,
         frame_bytes,
     };
     em.emit_prologue();
     for bi in 0..hir.blocks.len() {
         em.emit_block(bi)?;
     }
+    em.emit_shared_farcode_stubs();
     em.emit_all_deopt_stubs();
     let deopt_stubs = em.deopt_stubs.len();
     let (bytes, hot_len) = em.buf.finish()?;
@@ -517,7 +526,7 @@ impl<'a> X64Emitter<'a> {
     }
 
     /// Materialize any SSA `ValId` (tagged, unboxed f64, unboxed i32, unboxed bool) into `SCR0` as a NaN-boxed `Value`.
-    fn materialize_val_to_scr0(&mut self, v: ValId) {
+    pub(super) fn materialize_val_to_scr0(&mut self, v: ValId) {
         let ty = self.hir.val_ty(v);
         match ty.repr {
             Repr::Tagged => self.load_gp(SCR0, v),
@@ -682,37 +691,29 @@ impl<'a> X64Emitter<'a> {
                             {
                                 let mut a = X64Asm::new(&mut self.buf);
                                 a.cvttsd2si_r64(SCR0, F_SCR0); // ia in rax
-                                a.cvtsi2sd_r32(F_SCR0, SCR0);
-                                // Verify F_SCR0 == original a (load_fp again into scratch? Keep orig in [rbp+OFF_TMP_OUT]!)
-                                a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT, F_SCR0);
-                            }
-                            self.load_fp(F_SCR0, *va);
-                            {
-                                let mut a = X64Asm::new(&mut self.buf);
-                                a.cvttsd2si_r64(SCR0, F_SCR0); // ia
-                                a.cvttsd2si_r64(SCR1, F_SCR1); // ib
-                                // Check ia >= 0 && ib > 0 && (double)ia == a && (double)ib == b
-                                a.cmp32_ri(SCR0, 0);
-                                a.jcc(Cc::L, lbl_mod_slow);
-                                a.cmp32_ri(SCR1, 1);
-                                a.jcc(Cc::L, lbl_mod_slow);
-                                a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
-                                a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT - 8, SCR1);
-                                a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT - 16, F_SCR0);
-                                a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT - 24, F_SCR1);
+                                a.cvttsd2si_r64(SCR1, F_SCR1); // ib in r11
+                                // Check 0 <= ia <= INT32_MAX and 1 <= ib <= INT32_MAX (fast unsigned checks!)
+                                a.mov_ri64(SCR2, 0x7FFF_FFFFu64);
+                                a.cmp_rr(SCR0, SCR2);
+                                a.jcc(Cc::A, lbl_mod_slow);
+                                a.cmp_rr(SCR1, SCR2);
+                                a.jcc(Cc::A, lbl_mod_slow);
+                                a.test32_rr(SCR1, SCR1);
+                                a.jcc(Cc::E, lbl_mod_slow);
+                                // Verify exact integer inputs: (double)ia == a && (double)ib == b
+                                a.movsd_mr(Gpr::Rbp, OFF_TMP_OUT - 16, F_SCR1);
                                 a.cvtsi2sd_r32(F_SCR1, SCR0);
                                 a.ucomisd(F_SCR0, F_SCR1);
                                 a.jcc(Cc::P, lbl_mod_slow);
                                 a.jcc(Cc::Ne, lbl_mod_slow);
-                                a.movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT - 24);
+                                a.movsd_rm(F_SCR0, Gpr::Rbp, OFF_TMP_OUT - 16);
                                 a.cvtsi2sd_r32(F_SCR1, SCR1);
                                 a.ucomisd(F_SCR0, F_SCR1);
                                 a.jcc(Cc::P, lbl_mod_slow);
                                 a.jcc(Cc::Ne, lbl_mod_slow);
                                 // Exact unsigned 32-bit `div r11d`: edx = 0, eax = ia -> edx = ia % ib!
                                 a.xor32_rr(Gpr::Rdx, Gpr::Rdx);
-                                // `div r11d` = `41 F7 F3`
-                                a.buf.emit_bytes(&[0x41, 0xF7, 0xF3]);
+                                a.buf.emit_bytes(&[0x41, 0xF7, 0xF3]); // div r11d
                                 a.cvtsi2sd_r32(F_SCR0, Gpr::Rdx);
                                 a.jmp(lbl_mod_done);
                             }
@@ -955,6 +956,34 @@ impl<'a> X64Emitter<'a> {
                 a.cmp32_ri(SCR1, *builtin_id as i32);
                 a.jcc(Cc::Ne, dlbl);
             }
+            HirOp::GuardClosureFn { val, fn_id, deopt } => {
+                let dlbl = self.alloc_deopt_stub(*deopt);
+                self.load_gp(SCR0, *val);
+                let mut a = X64Asm::new(&mut self.buf);
+                a.mov_rr(SCR2, SCR0);
+                a.mov_ri64(SCR1, VAL_PTAG_MASK);
+                a.and_rr(SCR2, SCR1);
+                a.mov_ri64(SCR1, VAL_PTAG_OBJECT);
+                a.cmp_rr(SCR2, SCR1);
+                a.jcc(Cc::Ne, dlbl);
+                a.mov32_rr(SCR2, SCR0);
+                a.movzx_rm8_sib(SCR1, R_CAGE, SCR2, 1, 0);
+                a.cmp32_ri(SCR1, CELL_CLOSURE as i32);
+                a.jcc(Cc::Ne, dlbl);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, CL_OFF_MOD_ID as i32);
+                a.mov_rm32(SCR3, R_VM, VM_OFF_CUR_MODULE_ID as i32);
+                a.cmp32_rr(SCR1, SCR3);
+                a.jcc(Cc::Ne, dlbl);
+                a.mov_rm32_sib(SCR1, R_CAGE, SCR2, 1, 4); // CellHeader.extra == fn_id
+                a.cmp32_ri(SCR1, *fn_id as i32);
+                a.jcc(Cc::Ne, dlbl);
+                // Charge exact call-entry fuel (`--budget` parity per `LLP 0029` §3.2):
+                // if `fuel_budget_left <= 1`, deopt to interpreter at call PC so fuel refills identically!
+                a.mov_rm32(SCR1, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+                a.cmp32_ri(SCR1, 1);
+                a.jcc(Cc::Be, dlbl);
+                a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
+            }
             HirOp::Call {
                 callee,
                 this_val,
@@ -963,7 +992,7 @@ impl<'a> X64Emitter<'a> {
                 bc_pc,
                 post_pc,
                 deopt,
-            } if args.len() <= 3 => {
+            } if args.len() <= 8 => {
                 self.emit_call(dst, *callee, *this_val, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt);
             }
             HirOp::InlineStrLen(s) => {
@@ -1068,24 +1097,7 @@ impl<'a> X64Emitter<'a> {
                 self.emit_alloc_helper(dst, *cap as u32, JitHelperId::SlowNewObject, *deopt);
             }
             HirOp::StoreCell { cell, val, deopt } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(SCR0, *cell);
-                self.load_gp(SCR2, *val);
-                self.emit_save_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
-                    a.mov_rr(Gpr::Rdx, SCR2);
-                    a.mov_rr(Gpr::Rsi, SCR0);
-                    a.mov_rr(Gpr::Rdi, R_VM);
-                }
-                self.emit_call_helper(JitHelperId::SlowStoreCell);
-                self.emit_restore_alloc_caller_gprs();
-                {
-                    let mut a = X64Asm::new(&mut self.buf);
-                    a.test32_rr(Gpr::Rax, Gpr::Rax);
-                    a.jcc(Cc::Ne, dlbl);
-                }
+                self.emit_store_cell(*cell, *val, *deopt);
             }
             HirOp::ArrayPush { arr, val, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
@@ -1189,18 +1201,20 @@ impl<'a> X64Emitter<'a> {
                         a.setcc(Cc::Ae, SCR0);
                     }
                     CmpOp::Eq => {
-                        // a == b: ZF=1 && PF=0
+                        // a == b: ZF=1 && PF=0 — NOTE: read BOTH flags BEFORE `and32_ri` clobbers PF/ZF!
                         a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc(Cc::E, SCR0);
-                        a.setcc(Cc::Np, SCR1);
+                        a.setcc_raw(Cc::E, SCR0);
+                        a.setcc_raw(Cc::Np, SCR1);
                         a.and32_rr(SCR0, SCR1);
+                        a.and32_ri(SCR0, 1);
                     }
                     CmpOp::Neq => {
-                        // a != b: ZF=0 || PF=1
+                        // a != b: ZF=0 || PF=1 — NOTE: read BOTH flags BEFORE `and32_ri` clobbers PF/ZF!
                         a.ucomisd(F_SCR0, F_SCR1);
-                        a.setcc(Cc::Ne, SCR0);
-                        a.setcc(Cc::P, SCR1);
+                        a.setcc_raw(Cc::Ne, SCR0);
+                        a.setcc_raw(Cc::P, SCR1);
                         a.or32_rr(SCR0, SCR1);
+                        a.and32_ri(SCR0, 1);
                     }
                 }
                 self.store_gp(dst, SCR0);
@@ -1406,11 +1420,11 @@ impl<'a> X64Emitter<'a> {
             self.buf.bind(lbl);
             let d = self.hir.deopts[deopt_id as usize].clone();
             // Materialize all live bytecode registers into `fp->regs[r]` BEFORE restoring `jit_root_sp`.
-            // Note: `VirtualObj` values are materialized via `ibex_slow_new_object_buf` + `StoreObjSlot` if sunk!
+            // Note: `VirtualObj` values are materialized via `ibex_slow_new_object_buf` + `ibex_slow_put_own_slot`!
             for &(bc_reg, val_id) in &d.reg_map {
                 let op = self.hir.inst(val_id).op.clone();
                 if let HirOp::VirtualObj { tid, slot_vals } = op {
-                    // Allocate real object on deopt via `ibex_slow_new_object_buf(vm, tid)` and write its slots.
+                    // Allocate real object on deopt via `ibex_slow_new_object_buf(vm, tid)` and replay all stored slots!
                     self.emit_save_alloc_caller_gprs();
                     {
                         let mut a = X64Asm::new(&mut self.buf);
@@ -1420,13 +1434,31 @@ impl<'a> X64Emitter<'a> {
                     }
                     self.emit_call_helper(JitHelperId::SlowNewObjectBuf);
                     self.emit_restore_alloc_caller_gprs();
-                    // Write `fp->regs[bc_reg] = obj` immediately so it is GC-rooted during any slot boxing!
+                    // Write `fp->regs[bc_reg] = obj` immediately so it is GC-rooted during slot replay!
                     {
                         let mut a = X64Asm::new(&mut self.buf);
                         a.mov_rm64(SCR1, R_FP, FP_OFF_REGS as i32);
                         a.mov_mr64(SCR1, (bc_reg as i32) * 8, Gpr::Rax);
                     }
-                    let _ = slot_vals;
+                    for (slot, sval) in slot_vals {
+                        self.materialize_val_to_scr0(sval);
+                        {
+                            let mut a = X64Asm::new(&mut self.buf);
+                            a.mov_mr64(Gpr::Rbp, OFF_TMP_OUT, SCR0);
+                        }
+                        self.emit_save_alloc_caller_gprs();
+                        {
+                            let mut a = X64Asm::new(&mut self.buf);
+                            a.mov_mr64(R_VM, VM_OFF_FP as i32, R_FP);
+                            a.mov_rr(Gpr::Rdi, R_VM);
+                            a.mov_rm64(Gpr::Rsi, R_FP, FP_OFF_REGS as i32);
+                            a.mov_rm64(Gpr::Rsi, Gpr::Rsi, (bc_reg as i32) * 8); // obj (GC-updated!)
+                            a.mov_ri32(Gpr::Rdx, slot as i32);
+                            a.mov_rm64(Gpr::Rcx, Gpr::Rbp, OFF_TMP_OUT);
+                        }
+                        self.emit_call_helper(JitHelperId::SlowPutOwnSlot);
+                        self.emit_restore_alloc_caller_gprs();
+                    }
                 } else {
                     self.materialize_val_to_scr0(val_id);
                     let mut a = X64Asm::new(&mut self.buf);

@@ -43,6 +43,9 @@ pub struct FeedbackSnapshot {
     pub ic_hints: HashMap<u8, IcHint>,
     /// Monomorphic same-module callee `(call_pc) -> callee_fn_id`.
     pub mono_callees: HashMap<u32, u32>,
+    /// Observed same-module closure `fn_id` inside caller's upvalue `uv_idx` (direct or via `UpvalCell`).
+    /// Used for guarded speculative leaf inlining (`GuardClosureFn` + entry-fuel check)!
+    pub upval_closures: HashMap<u8, u32>,
     /// True when compiled for a live realm (`shape_id` immediates valid for `shape_generation`).
     pub live_realm: bool,
 }
@@ -57,6 +60,7 @@ impl FeedbackSnapshot {
             shape_generation: 0,
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
+            upval_closures: HashMap::new(),
             live_realm: false,
         };
         for (&(fid, slot), &kind) in pgo.ic_kinds.range((fn_id, 0)..=(fn_id, u8::MAX)) {
@@ -81,6 +85,7 @@ impl FeedbackSnapshot {
             shape_generation: vm.shapes.shape_generation,
             ic_hints: HashMap::new(),
             mono_callees: HashMap::new(),
+            upval_closures: HashMap::new(),
             live_realm: true,
         };
         let Some(m) = vm.modules.get(mod_id as usize) else {
@@ -93,6 +98,66 @@ impl FeedbackSnapshot {
         for (slot_idx, pic) in pics.iter().enumerate() {
             if let Some(hint) = classify_live_pic(vm, pic, cur_epoch, snap.proto_mutation_epoch) {
                 snap.ic_hints.insert(slot_idx as u8, hint);
+            }
+        }
+        // Inspect the active frame's closure (when `vm.state.fp + 1` or `vm.state.fp` holds `fn_id`)
+        // to record same-module closure upvalues for guarded speculative leaf inlining!
+        // Note: `ibex_slow_jit_compile` is called right before entering `nxt = fp + 1`, so `nxt`
+        // (`vm.state.fp.add(1)`) has `nxt->closure` set to the exact closure being invoked!
+        if !vm.state.fp.is_null() && !vm.state.frames_end.is_null() {
+            let nxt = unsafe { vm.state.fp.add(1) };
+            let cl_val = if nxt < vm.state.frames_end && unsafe { (*nxt).fn_id } == fn_id {
+                unsafe { (*nxt).closure.0 }
+            } else if unsafe { (*vm.state.fp).fn_id } == fn_id {
+                unsafe { (*vm.state.fp).closure.0 }
+            } else {
+                0
+            };
+            if (cl_val & ibex_value::value_core::PTAG_MASK) == ibex_value::value_core::PTAG_OBJECT {
+                let cl_off = (cl_val as u32) as usize;
+                let cage = vm.heap.cage_base();
+                let cl_len = vm.heap.cage_len();
+                if cl_off != 0 && cl_off + 24 <= cl_len {
+                    let hdr = unsafe { *(cage.add(cl_off) as *const ibex_heap::CellHeader) };
+                    if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
+                        let nuv = (hdr.aux() as usize).min(32);
+                        if cl_off + 24 + nuv * 4 <= cl_len {
+                            for ui in 0..nuv {
+                                let sv = unsafe {
+                                    *(cage.add(cl_off + 24 + ui * 4) as *const ibex_value::SmallValue)
+                                };
+                                let inner_sv = if sv.tag() == ibex_value::STAG_CELL {
+                                    if let Some(cp) = sv.as_ptr() {
+                                        let co = cp.raw() as usize;
+                                        if co != 0 && co + 16 <= cl_len {
+                                            unsafe { *(cage.add(co + crate::abi::UPVAL_OFF_VALUE) as *const ibex_value::SmallValue) }
+                                        } else {
+                                            sv
+                                        }
+                                    } else {
+                                        sv
+                                    }
+                                } else {
+                                    sv
+                                };
+                                if inner_sv.tag() == ibex_value::STAG_OBJECT
+                                    && let Some(tp) = inner_sv.as_ptr()
+                                {
+                                    let to = tp.raw() as usize;
+                                    if to != 0 && to + 24 <= cl_len {
+                                        let th = unsafe { *(cage.add(to) as *const ibex_heap::CellHeader) };
+                                        let tmod = unsafe { *(cage.add(to + 20) as *const u32) };
+                                        if th.kind() == Some(ibex_heap::CellKind::Closure)
+                                            && tmod == mod_id
+                                        {
+                                            snap.upval_closures.insert(ui as u8, th.extra);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         snap

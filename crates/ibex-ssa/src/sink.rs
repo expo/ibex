@@ -141,26 +141,50 @@ pub fn run_allocation_sinking(hir: &mut HirFunction) -> usize {
         if !all_reads_covered {
             continue;
         }
-        // Only sink when `cand` is NOT referenced by any deopt state (safe zero-materialization
-        // scalar replacement) OR when all slot_vals are materialized on deopt.
-        // Currently keep deopt-referenced allocations materialized until full slot-store
-        // materialization in `emit_all_deopt_stubs` is wired.
+        // Check if referenced in any `DeoptState`; if so, replace `AllocObjBuf` with `VirtualObj { tid, slot_vals }`
+        // so `emit_all_deopt_stubs` materializes the exact object + replayed slots lazily on cold guard exit!
         let used_in_deopt = hir
             .deopts
             .iter()
             .any(|d| d.reg_map.iter().any(|&(_, v)| v == cand));
         if used_in_deopt {
-            continue;
+            let mut slot_vals: Vec<(u16, ValId)> = slot_stores
+                .iter()
+                .filter(|&(&(obj, _), _)| obj == cand)
+                .map(|(&(_, slot), &sv)| (slot, sv))
+                .collect();
+            slot_vals.sort_by_key(|&(slot, _)| slot);
+            let max_store_pc = hir
+                .insts
+                .iter()
+                .filter(|i| !i.dead && matches!(i.op, HirOp::StoreObjSlot { obj, .. } if obj == cand))
+                .map(|i| i.bc_pc)
+                .max()
+                .unwrap_or(0);
+            let all_deopts_post_store = hir.deopts.iter().all(|d| {
+                !d.reg_map.iter().any(|&(_, v)| v == cand) || d.bc_pc > max_store_pc
+            });
+            if !all_deopts_post_store {
+                continue;
+            }
+            for (rid, rval, sv) in reads {
+                replace[rval.0 as usize] = Some(sv);
+                kill_list.push(rid);
+            }
+            for sid in stores {
+                kill_list.push(sid);
+            }
+            hir.insts[alloc_inst_id.0 as usize].op = HirOp::VirtualObj { tid, slot_vals };
+        } else {
+            for (rid, rval, sv) in reads {
+                replace[rval.0 as usize] = Some(sv);
+                kill_list.push(rid);
+            }
+            for sid in stores {
+                kill_list.push(sid);
+            }
+            kill_list.push(alloc_inst_id);
         }
-        for (rid, rval, sv) in reads {
-            replace[rval.0 as usize] = Some(sv);
-            kill_list.push(rid);
-        }
-        for sid in stores {
-            kill_list.push(sid);
-        }
-        kill_list.push(alloc_inst_id);
-        let _ = tid;
         sunk_count += 1;
     }
 

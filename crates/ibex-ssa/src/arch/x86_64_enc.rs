@@ -261,6 +261,19 @@ impl<'a> X64Asm<'a> {
         self.emit_modrm_sib(src as u8, base, idx, scale, disp);
     }
 
+    pub fn mov_mr64_sib(&mut self, base: Gpr, idx: Gpr, scale: u8, disp: i32, src: Gpr) {
+        self.rex(true, src as u8, idx as u8, base as u8);
+        self.buf.emit_u8(0x89);
+        self.emit_modrm_sib(src as u8, base, idx, scale, disp);
+    }
+
+    pub fn or32_ri(&mut self, dst: Gpr, imm: u32) {
+        self.rex(false, 0, 0, dst as u8);
+        self.buf.emit_u8(0x81);
+        self.buf.emit_u8(0xC8 | ((dst as u8) & 7));
+        self.buf.emit_u32(imm);
+    }
+
     pub fn lea(&mut self, dst: Gpr, base: Gpr, disp: i32) {
         self.rex(true, dst as u8, 0, base as u8);
         self.buf.emit_u8(0x8D);
@@ -449,10 +462,14 @@ impl<'a> X64Asm<'a> {
         self.buf.emit_u32(imm);
     }
 
-    pub fn setcc(&mut self, cc: Cc, dst: Gpr) {
+    pub fn setcc_raw(&mut self, cc: Cc, dst: Gpr) {
         self.rex_force(false, 0, 0, dst as u8);
         self.buf.emit_bytes(&[0x0F, 0x90 | (cc as u8)]);
         self.buf.emit_u8(0xC0 | ((dst as u8) & 7));
+    }
+
+    pub fn setcc(&mut self, cc: Cc, dst: Gpr) {
+        self.setcc_raw(cc, dst);
         self.and32_ri(dst, 1);
     }
 
@@ -480,6 +497,13 @@ impl<'a> X64Asm<'a> {
         self.rex(false, 0, 0, target as u8);
         self.buf.emit_u8(0xFF);
         self.buf.emit_u8(0xD0 | ((target as u8) & 7));
+    }
+
+    pub fn call_rel(&mut self, target: Label) {
+        self.buf.emit_u8(0xE8);
+        let patch = self.buf.cur_buf().len();
+        self.buf.emit_i32(0);
+        self.buf.record_fixup(patch, target, FixupKind::X86Rel32);
     }
 
     // --- SSE2 Scalar Double (f64) Instructions ---

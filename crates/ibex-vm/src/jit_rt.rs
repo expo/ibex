@@ -19,7 +19,7 @@ use ibex_value::Value;
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4).
-pub const JIT_HELPER_COUNT: usize = 48;
+pub const JIT_HELPER_COUNT: usize = 50;
 
 /// Fixed indices into `VmState::jit_helpers` (`*const *const core::ffi::c_void`) so generated
 /// position-independent machine code (both Arm A `.o` and Arm B JIT) never bakes raw addresses.
@@ -74,6 +74,8 @@ pub enum JitHelperId {
     CompactCallNoleaf = 45,
     CompactConstruct = 46,
     TryCallNativeFast = 47,
+    SlowPutOwnSlot = 48,
+    TryAddStrFast = 49,
 }
 
 /// Optional runtime JIT compiler callback registered by `crates/ibex-ssa` when `--features jit` is enabled.
@@ -246,6 +248,13 @@ unsafe extern "C" {
         argc: u32,
         out_res: *mut u64,
     ) -> i32;
+    fn ibex_try_add_str_fast(
+        vm: *mut VmState,
+        cage: *mut u8,
+        a: u64,
+        b: u64,
+        out_val: *mut u64,
+    ) -> i32;
 }
 
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
@@ -304,6 +313,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_compact_call_noleaf as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_construct as *const core::ffi::c_void),
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
+        SyncPtr(slow::ibex_slow_put_own_slot as *const core::ffi::c_void),
+        SyncPtr(ibex_try_add_str_fast as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

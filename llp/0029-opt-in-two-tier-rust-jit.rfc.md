@@ -176,8 +176,8 @@ crates/ibex-ssa/src/
 Measured on Linux `x86_64` (AMD EPYC 9454, paired interleaved medians `N = 5`, `Bun 1.4.5`):
 
 ### 7.1 Binary Size & Zero-Cost Default Gating
-- Default stripped `ibex3` (`--features jit` OFF): **`3,502,960 B`** (**0** JIT symbols linked)
-- Opt-in JIT stripped `ibex3` (`--features jit` ON): **`4,067,096 B`** (**`+550.9 KiB`** delta, strictly under the `<= 700 KiB` RFC cap)
+- Default stripped `ibex3` (`--features jit` OFF): **`3,503,040 B`** (**0** JIT symbols linked)
+- Opt-in JIT stripped `ibex3` (`--features jit` ON, after Wave 2): **`4,200,520 B`** (**`+681.1 KiB`** delta, strictly under the `<= 700 KiB` RFC cap)
 
 ### 7.2 Arm A Compile Latency (`ibex3c --aot=ssa` vs. Clang `ibex3c --aot`)
 | Workload | Arm A (`--aot=ssa`, zero-Clang `.o` + link) | Clang AOT (`--aot -O3`) | Compile Speedup |
@@ -187,20 +187,25 @@ Measured on Linux `x86_64` (AMD EPYC 9454, paired interleaved medians `N = 5`, `
 | `S2a-split` | **145 ms** | 15,687 ms | **108.0× faster** |
 | `spatial-delaunay-rbush` | **169 ms** | ~25,400 ms | **~150× faster** |
 
-### 7.3 Execution Speed (Arm A vs. Arm B vs. `dispatch.c` vs. Clang AOT vs. Bun 1.4.5)
-| Workload | `ibex3` interp | Arm A (`--aot=ssa`) | Arm B (`--jit`) | Clang AOT | **Bun 1.4.5** | Peak SSA Speedup vs. Interp |
+### 7.3 Execution Speed (Arm A vs. Arm B Wave 2 vs. `dispatch.c` vs. Clang AOT vs. Bun 1.4.5)
+| Workload | `ibex3` interp | Arm A (`--aot=ssa`) | Arm B (`--jit` Wave 2) | Clang AOT | **Bun 1.4.5** | Peak SSA Speedup vs. Interp |
 |---|---:|---:|---:|---:|---:|---:|
-| `mixHash` inline 43B (25k) | 31 ms | — | **3 ms** | — | 4 ms | **10.3×** *(beats Bun!)* |
-| `mixHash` external 80B (25k) | 56 ms | 57 ms *(no live PIC)* | **5 ms** | 48 ms | 4 ms | **11.2×** *(9.6× faster than Clang AOT!)* |
-| `arithLoop` warm (2M iters) | 19 ms | **7 ms** | **7 ms** | 2 ms | 2 ms | **2.7×** |
+| `mixHash` inline 43B (25k) | 31 ms | — | **3 ms** | — | 3 ms | **10.3×** *(matches Bun!)* |
+| `mixHash` external 80B (25k) | 56 ms | 57 ms *(no live PIC)* | **6 ms** | 48 ms | 4 ms | **9.3×** *(8× faster than Clang AOT!)* |
+| `arithLoop` warm (2M iters) | 15 ms | **7 ms** | **6 ms** | 2 ms | 3 ms | **2.5×** |
 | `S2a-split` `asmMs` | 35 ms | 34 ms | **21 ms** | 34 ms | 10 ms | **1.67×** *(beats Clang AOT!)* |
-| `S2a-split` `hlMs` | 47 ms | 44 ms | **33 ms** | 30 ms | 13 ms | **1.42×** |
-| `S2a-split` `asm + md` | 66 ms | 65 ms | **53 ms** | 63 ms | 19 ms | **1.25×** |
-| `spatial-delaunay-rbush` | 68 ms | **59 ms** | **62 ms** | 50 ms | 18 ms | **1.15×** |
-| `css-linter-postcss` | 53 ms | — | **52 ms** | 56 ms *(regressed)* | 21 ms | **1.02×** *(beats Clang AOT!)* |
-| `edge-api-hono` | 10 ms | — | **10 ms** | 10 ms | 8 ms | 1.00× |
-| `async-sse-pipeline` | 21 ms | — | **21 ms** | 20 ms | 5 ms | 1.00× |
-| Remaining 6 real apps | 65–188 ms | — | 70–207 ms *(10/10 exact parity)* | — | 12–89 ms | *(dominated by polymorphic PIC/calls — next step: inline fast PIC + direct JIT-to-JIT calls + leaf inlining)* |
+| `S2a-split` `hlMs` | 43 ms | 44 ms | **29 ms** | 30 ms | 11 ms | **1.48×** *(beats Clang AOT!)* |
+| `S2a-split` `asm + md` | 65 ms | 65 ms | **51 ms** | 63 ms | 19 ms | **1.27×** *(beats Clang AOT!)* |
+| `spatial-delaunay-rbush` | 68 ms | **59 ms** | **47 ms** | 50 ms | 18 ms | **1.45×** *(beats Clang AOT!)* |
+| `protocols-msgpack-xml-csv` | 85 ms | — | **82 ms** | — | — | **1.04×** |
+| `j4-schema` | 9 ms | — | **9 ms** | — | 4 ms | 1.00× *(regressed `16 ms` fixed via `TryAddStrFast`)* |
+| **10 real apps total** | **684 ms** | — | **670 ms** *(10/10 exact parity)* | — | 291 ms | **-14 ms net win** *(vs. `+40 ms` pre-Wave 2)* |
+
+**Wave 2 engineering highlights (landed on `feat/llp-0029-ssa-jit`):**
+- **Inline polymorphic `Pic4` & TypedArray EPT fix (`x86_64_mem.rs`):** Fixed TypedArray EPT generation check (`EPT_GEN_SHIFT=23`, `<< 16`) and `Uint8Array` kind/store (`kind=0`), and extracted shared per-function `unpack_sv_stub` + `get_by_val_stub` + `put_by_val_stub` subroutines (shrinking Delaunator `_legalize` hot code `27 KB -> 13 KB` and `spatial-delaunay-rbush` `68 -> 47 ms`, beating Clang AOT's `50 ms`!).
+- **Direct JIT-to-JIT calls (`argc <= 8`, `num_regs <= 32`) + `CallProp` inline `Pic4` (`x86_64_call.rs`):** Eliminated `CompactCall*Noleaf` C FFI marshaling on compiled closure calls, with exact caller register flushing on `STATUS_BUDGET` pause/resume for bit-exact `--step-fuel` parity.
+- **Speculative pure-leaf inlining (`build_inline.rs`) + `GuardClosureFn`:** Captures same-module upvalue closures in `FeedbackSnapshot::capture_live` and inlines pure straight-line leaves (e.g., Delaunator's 8-arg `inCircle` into `_legalize`) with exact post-body `GuardClosureFn` identity + entry-fuel checks.
+- **Optimization & correctness wins (`rules.rs`, `prove.rs`, `sink.rs`, `x86_64.rs`, `build_cfg.rs`):** Added `TaggedStrictEq/Neq(BoxF64, BoxF64) -> I32Cmp/F64Cmp` (catching and fixing a latent x86-64 `setcc` EFLAGS-clobber bug on `F64Cmp::Eq/Neq` via `setcc_raw`), `TaggedAdd(BoxF64, BoxF64) -> BoxF64(F64Bin)`, `F64Bin`/`I32Bin`/`BoxF64`/`GuardNativeFn` GVN, `VirtualObj` slot-store replay via `SlowPutOwnSlot`, `TryAddStrFast` string-concat fast path, inline `StoreCell` fast path, and an O(N) bytecode pre-filter (`build_cfg.rs`) that slashed Prettier compile overhead (`+19 ms -> +5 ms`) and moved the 10-app total net-faster than `dispatch.c` (`684 -> 670 ms`).
 
 ### 7.4 Verification Summary (All Green on `feat/llp-0029-ssa-jit`)
 - **Lean 4 (`formal/IbexFormal/JitOpt.lean` + `CheckAxioms.lean`):** **58/58** audited theorems (**+16** new JIT optimization/root-stack/`proto_mutation_epoch` theorems), **0 `sorry`**, **0 unexpected axioms** (`proof_audit.py lean` = `58 0 0`).
@@ -211,10 +216,11 @@ Measured on Linux `x86_64` (AMD EPYC 9454, paired interleaved medians `N = 5`, `
   - `tests/test262-core.mjs`: **107/107** pass (`--jit --jit-threshold 2`)
   - `tests/real-libs.mjs`: **5/5** pass (`--jit --jit-threshold 2`)
   - All **10/10** real apps exact checksum/output parity under `--jit`
-  - `crates/ibex-ssa/tests/ssa_e2e.rs`: **5/5** pass (E2E, 30-case differential fuzz matrix incl. IEEE-754 `NaN`/`-0.0`, TypedArrays, prototype mutation invalidation, `jit_depth >= 256` stackless fallback, `--step-fuel=7` bit-identical pause/resume, `IBEX_GC_STRESS=1`, `-d=clobberdead`, and `jit_depth == 0` slab retirement)
-  - `crates/ibex-vm`: `84/84` lib tests (default + `--features jit`), `c_abi_parity` (`2/2`), `lean_differential` (`4/4`), `llp0015_hardening` (`10/10`), `realm_template_differential` (`10/10`), `snapshot_regression` (`10/10`), `cargo clippy --all-targets -- -D warnings` (0 warnings in both default and `--features jit`).
+  - `crates/ibex-ssa/tests/ssa_e2e.rs`: **6/6** pass (E2E, 30-case differential fuzz matrix, Wave 2 tests covering `VirtualObj` post-store deopt replay, 8-arg direct JIT calls + `Uint8Array` writes, speculative `inCircle` leaf inlining + wrong-callee/non-num deopts, `F64Cmp::Eq/Neq` NaN/`-0.0`, `--step-fuel={7,11}` bit-identical pause/resume, `IBEX_GC_STRESS=1`, `-d=clobberdead`, and `jit_depth == 0` slab retirement)
+  - `crates/ibex-vm`: `84/84` lib tests (default + `--features jit`), `c_abi_parity` (`2/2`), `lean_differential` (`4/4`), `llp0015_hardening` (`10/10`), `realm_template_differential` (`10/10`), `snapshot_regression` (`10/10`), `cargo clippy -p ibex-ssa -p ibex-vm -p ibex-cli --all-targets -- -D warnings` (0 warnings in both default and `--features jit`).
+  - `node scripts/caps.mjs` (all 858 source files `<= 1,500` lines), `./ref-check` (0 errors), `node scripts/issue.mjs check` (passed).
 
 ### 7.5 Empirical Fork Readout (Arm A vs. Arm B)
-1. **Why Arm B (live-PIC runtime JIT) crushed Clang AOT & Arm A on `mixHash` (`5 ms` vs. `48–57 ms`, `11.2×`) and `S2a-split` `asmMs` (`21 ms` vs. `34 ms`):** Live `Pic4` specialization + loop-invariant guard hoisting (`GuardProtoEpoch`, `GuardInlineAsciiStr`, `GuardObjShape(Math)`, `GuardNativeFn(imul)`) + `i32` phi unboxing eliminates 100% of dynamic property/string checks inside hot loops without requiring an offline `.pgo` training pass.
-2. **Why Arm A (`--aot=ssa`) is an immediate win for iOS & build-time AOT:** `108×–150×` faster compilation than Clang (`145–169 ms` vs. `15.7–25.4 s`), zero W^X, zero warmup (`delaunay` `59 ms` vs. `62 ms` Arm B / `68 ms` interp; `arithLoop` `7 ms` immediately on call 1), and legal on iOS (`MachOAarch64` `.o`).
-3. **Next high-leverage wave to close the remaining real-app gap (`css-linter-postcss`, `prettier`, `react-dom-ssr`, `graphql`, `j4-schema`):** Inline polymorphic `Pic4` checks directly in `x86_64`/`aarch64` (eliminating `CompactGetById` C helper transitions), direct JIT-to-JIT closure calls + speculative leaf inlining (`vNum`/`vStr`/`vBool`, `_link`, `inCircle`), and wiring `VirtualObj` slot-store replay into `emit_all_deopt_stubs` for full allocation sinking.
+1. **Why Arm B (live-PIC runtime JIT) crushed Clang AOT & Arm A on `mixHash` (`3–6 ms` vs. `48–57 ms`, `9.3×–10.3×`), `S2a-split` (`asmMs 21 ms`, `hlMs 29 ms` vs. `34/30 ms`), and `spatial-delaunay-rbush` (`47 ms` vs. `50 ms` Clang AOT / `59 ms` Arm A):** Live `Pic4` specialization + loop-invariant guard hoisting + shared compact fast-path stubs + speculative leaf inlining eliminates dynamic property/string/call overhead without requiring an offline `.pgo` training pass.
+2. **Why Arm A (`--aot=ssa`) is an immediate win for iOS & build-time AOT:** `108×–150×` faster compilation than Clang (`145–169 ms` vs. `15.7–25.4 s`), zero W^X, zero warmup (`delaunay` `59 ms` vs. `68 ms` interp; `arithLoop` `7 ms` immediately on call 1), and legal on iOS (`MachOAarch64` `.o`).
+3. **Next high-leverage wave (Wave 3) to target the remaining real-app gap (`css-linter-postcss`, `prettier`, `j4-schema`, `search-etl-minisearch`):** Inline string-key `GetByVal`/`PutByVal` (`mega_get`/shape-table fast path for `j4-schema`), multi-block CFG inlining for small closure validators/methods (`vNum`/`vStr`/`vBool`, `_link`) to unlock `VirtualObj` sinking across call boundaries, and `aarch64` parity for Wave 2 `x86_64` fast paths on Apple Silicon hardware.

@@ -11,6 +11,8 @@
 pub mod abi;
 pub mod arch;
 pub mod build;
+pub(crate) mod build_cfg;
+pub(crate) mod build_inline;
 pub mod check;
 pub mod driver_obj;
 pub mod hir;
