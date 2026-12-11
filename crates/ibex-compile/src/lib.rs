@@ -13,6 +13,7 @@ pub mod cap_manifest;
 mod cjs;
 mod class;
 mod class_scope;
+mod const_prop;
 mod debug_info;
 pub mod dts;
 mod expr;
@@ -516,6 +517,8 @@ fn compile_parsed_with_report<'a>(
     Ok((bytes, report))
 }
 
+#[cfg(test)]
+mod const_prop_tests;
 #[cfg(test)]
 mod es2024_tests;
 #[cfg(test)]

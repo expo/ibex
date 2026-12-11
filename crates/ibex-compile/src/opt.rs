@@ -1102,24 +1102,55 @@ pub(crate) fn static_truthiness(e: &Expression<'_>, check_boundaries: bool) -> O
 }
 
 pub(crate) fn numeric_constant(e: &Expression<'_>, check_boundaries: bool) -> Option<f64> {
+    numeric_constant_with(e, check_boundaries, &|_| None)
+}
+
+pub(crate) fn numeric_constant_with<F>(
+    e: &Expression<'_>,
+    check_boundaries: bool,
+    resolve_id: &F,
+) -> Option<f64>
+where
+    F: Fn(&IdentifierReference<'_>) -> Option<f64>,
+{
+    numeric_constant_depth(e, check_boundaries, resolve_id, 0)
+}
+
+fn numeric_constant_depth<F>(
+    e: &Expression<'_>,
+    check_boundaries: bool,
+    resolve_id: &F,
+    depth: usize,
+) -> Option<f64>
+where
+    F: Fn(&IdentifierReference<'_>) -> Option<f64>,
+{
+    if depth > 16 {
+        return None;
+    }
     match e {
         Expression::NumericLiteral(n) => Some(n.value),
-        Expression::ParenthesizedExpression(e) => numeric_constant(&e.expression, check_boundaries),
-        Expression::TSAsExpression(e) if !check_boundaries => {
-            numeric_constant(&e.expression, check_boundaries)
+        Expression::Identifier(id) => resolve_id(id),
+        Expression::ParenthesizedExpression(e) => {
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
         }
-        Expression::TSSatisfiesExpression(e) => numeric_constant(&e.expression, check_boundaries),
+        Expression::TSAsExpression(e) if !check_boundaries => {
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
+        }
+        Expression::TSSatisfiesExpression(e) => {
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
+        }
         Expression::TSTypeAssertion(e) if !check_boundaries => {
-            numeric_constant(&e.expression, check_boundaries)
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
         }
         Expression::TSNonNullExpression(e) if !check_boundaries => {
-            numeric_constant(&e.expression, check_boundaries)
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
         }
         Expression::TSInstantiationExpression(e) => {
-            numeric_constant(&e.expression, check_boundaries)
+            numeric_constant_depth(&e.expression, check_boundaries, resolve_id, depth + 1)
         }
         Expression::UnaryExpression(e) => {
-            let n = numeric_constant(&e.argument, check_boundaries)?;
+            let n = numeric_constant_depth(&e.argument, check_boundaries, resolve_id, depth + 1)?;
             match e.operator.as_str() {
                 "-" => Some(-n),
                 "+" => Some(n),
@@ -1128,41 +1159,43 @@ pub(crate) fn numeric_constant(e: &Expression<'_>, check_boundaries: bool) -> Op
             }
         }
         Expression::BinaryExpression(e) => {
-            let (a, b) = (
-                numeric_constant(&e.left, check_boundaries)?,
-                numeric_constant(&e.right, check_boundaries)?,
-            );
-            Some(match e.operator.as_str() {
-                "+" => a + b,
-                "-" => a - b,
-                "*" => a * b,
-                "/" => a / b,
-                "%" => a % b,
-                "**" => {
-                    if b.is_nan() {
-                        f64::NAN
-                    } else if b == 0.0 {
-                        1.0
-                    } else if a.abs() == 1.0 && b.is_infinite() {
-                        f64::NAN
-                    } else {
-                        a.powf(b)
-                    }
-                }
-                "&" => (to_i32(a) & to_i32(b)) as f64,
-                "|" => (to_i32(a) | to_i32(b)) as f64,
-                "^" => (to_i32(a) ^ to_i32(b)) as f64,
-                "<<" => to_i32(a).wrapping_shl(to_i32(b) as u32 & 31) as f64,
-                ">>" => (to_i32(a) >> (to_i32(b) as u32 & 31)) as f64,
-                ">>>" => ((to_i32(a) as u32) >> (to_i32(b) as u32 & 31)) as f64,
-                _ => return None,
-            })
+            let a = numeric_constant_depth(&e.left, check_boundaries, resolve_id, depth + 1)?;
+            let b = numeric_constant_depth(&e.right, check_boundaries, resolve_id, depth + 1)?;
+            eval_binary_num(e.operator.as_str(), a, b)
         }
         _ => None,
     }
 }
 
-fn to_i32(n: f64) -> i32 {
+pub(crate) fn eval_binary_num(op: &str, a: f64, b: f64) -> Option<f64> {
+    Some(match op {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" => a / b,
+        "%" => a % b,
+        "**" => {
+            if b.is_nan() {
+                f64::NAN
+            } else if b == 0.0 {
+                1.0
+            } else if a.abs() == 1.0 && b.is_infinite() {
+                f64::NAN
+            } else {
+                a.powf(b)
+            }
+        }
+        "&" => (to_i32(a) & to_i32(b)) as f64,
+        "|" => (to_i32(a) | to_i32(b)) as f64,
+        "^" => (to_i32(a) ^ to_i32(b)) as f64,
+        "<<" => to_i32(a).wrapping_shl(to_i32(b) as u32 & 31) as f64,
+        ">>" => (to_i32(a) >> (to_i32(b) as u32 & 31)) as f64,
+        ">>>" => ((to_i32(a) as u32) >> (to_i32(b) as u32 & 31)) as f64,
+        _ => return None,
+    })
+}
+
+pub(crate) fn to_i32(n: f64) -> i32 {
     if !n.is_finite() || n == 0.0 {
         return 0;
     }
