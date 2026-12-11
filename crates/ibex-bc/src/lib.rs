@@ -13,6 +13,24 @@ mod pack_meta;
 pub mod spec;
 pub mod verify;
 pub mod verify_core;
+#[cfg(feature = "laser-bc-verify")]
+#[allow(dead_code, unused_imports)]
+pub mod laser_verify {
+    pub mod ibc_header {
+        include!("laser/ibc_header.rs");
+    }
+    pub mod ibc_decode {
+        include!("laser/ibc_decode.rs");
+    }
+    pub mod ibc_cfg {
+        include!("laser/ibc_cfg.rs");
+    }
+
+    /// Run Laser A2's 3-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
+    pub fn verify_module_full(bytes: &[u8]) -> Result<u32, ibc_cfg::LaserError> {
+        ibc_cfg::verify_ibc_module_full(bytes)
+    }
+}
 
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
@@ -339,5 +357,119 @@ mod tests {
             verify_module_header(&bad_prof_bytes).err().unwrap().kind,
             "manifest.profile"
         );
+    }
+
+    #[cfg(feature = "laser-bc-verify")]
+    #[test]
+    fn laser_bc_verify_parity_on_valid_and_corrupt_ibc_fixtures() {
+        // 1. Valid multi-instruction counted loop fixture (identical to `encode_verify_and_disassemble_round_trip`).
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("main");
+        let mut e = Emitter::new();
+        e.emit_u8_i8(Opcode::LoadI8, 0, 0);
+        e.emit_u8_i8(Opcode::LoadI8, 1, 0);
+        e.emit_u8_i8(Opcode::LoadI8, 2, 10);
+        let loop_pc = e.pos();
+        e.emit_u8_u8_u8(Opcode::AddN, 0, 0, 1);
+        let (br_start, br_patch) = e.emit_jcond2(Opcode::IncAndJLessN, 1, 2);
+        e.patch_i16(br_start, br_patch, loop_pc);
+        e.emit_u8(Opcode::Ret, 0);
+        let fn_id = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fn_id as u32);
+        let valid_bytes = mb.finish();
+
+        let view = verify_module_header(&valid_bytes).expect("rust valid header");
+        verify_function(&view, 0).expect("rust valid fn");
+        let laser_ok = laser_verify::verify_module_full(&valid_bytes)
+            .expect("Laser A2 verify_module_full must accept valid .ibc module");
+        assert_eq!(laser_ok, 6, "expected 6 verified instructions across 1 function");
+
+        // 2. Corrupt header magic -> both Rust and Laser reject!
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(verify_module_header(&bad_magic).is_err());
+        assert!(laser_verify::verify_module_full(&bad_magic).is_err());
+
+        // 3. Truncated module -> both Rust and Laser reject!
+        let trunc = &valid_bytes[..valid_bytes.len() - 4];
+        assert!(verify_module_header(trunc).is_err());
+        assert!(laser_verify::verify_module_full(trunc).is_err());
+
+        // 4. Out-of-bounds register (`LoadI8 r5, 1` with `num_regs = 2`) -> both reject!
+        let mut mb_reg = ModuleBuilder::new();
+        let nm = mb_reg.intern_string("bad_reg");
+        let mut e1 = Emitter::new();
+        e1.emit_u8_i8(Opcode::LoadI8, 5, 1);
+        e1.emit_u8(Opcode::Ret, 0);
+        mb_reg.add_function(FuncBuild {
+            name_str: nm,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e1.finish(),
+            handlers: vec![],
+        });
+        mb_reg.set_entry(0);
+        let bad_reg_bytes = mb_reg.finish();
+        let v_reg = verify_module_header(&bad_reg_bytes).unwrap();
+        assert!(verify_function(&v_reg, 0).is_err());
+        assert!(laser_verify::verify_module_full(&bad_reg_bytes).is_err());
+
+        // 5. Non-boundary jump target (`Jmp +1` into LoadI8 operand) -> both reject!
+        let mut mb_jmp = ModuleBuilder::new();
+        let nj = mb_jmp.intern_string("bad_jmp");
+        let mut e2 = Emitter::new();
+        e2.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        let (j_start, j_patch) = e2.emit_jmp(Opcode::Jmp);
+        e2.patch_i16(j_start, j_patch, 1);
+        mb_jmp.add_function(FuncBuild {
+            name_str: nj,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e2.finish(),
+            handlers: vec![],
+        });
+        mb_jmp.set_entry(0);
+        let bad_jmp_bytes = mb_jmp.finish();
+        let v_jmp = verify_module_header(&bad_jmp_bytes).unwrap();
+        assert!(verify_function(&v_jmp, 0).is_err());
+        assert!(laser_verify::verify_module_full(&bad_jmp_bytes).is_err());
+
+        // 6. Cell-escape CFG bug (Stage 2b Pool + Worklist lattice): `NewCell r0, r1; Ret r0` -> both reject!
+        let mut mb_cell = ModuleBuilder::new();
+        let nc = mb_cell.intern_string("cell_escape");
+        let mut e3 = Emitter::new();
+        e3.emit_u8_i8(Opcode::LoadI8, 1, 7);
+        e3.emit_u8_u8(Opcode::NewCell, 0, 1);
+        e3.emit_u8(Opcode::Ret, 0);
+        mb_cell.add_function(FuncBuild {
+            name_str: nc,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e3.finish(),
+            handlers: vec![],
+        });
+        mb_cell.set_entry(0);
+        let cell_escape_bytes = mb_cell.finish();
+        let v_cell = verify_module_header(&cell_escape_bytes).unwrap();
+        assert!(verify_function(&v_cell, 0).is_err());
+        assert!(laser_verify::verify_module_full(&cell_escape_bytes).is_err());
     }
 }
