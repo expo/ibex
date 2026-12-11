@@ -65,29 +65,27 @@ const B64_DEC_LUT: [i8; 256] = {
     lut
 };
 
-#[inline(always)]
-fn hex_nibble(b: u8) -> i8 {
-    HEX_DEC_LUT[b as usize]
-}
-
-fn encode_hex_bytes(src: &[u8]) -> Vec<u8> {
-    let out_len = src.len() * 2;
-    let mut out = Vec::with_capacity(out_len);
-    #[allow(clippy::uninit_vec)]
-    unsafe {
-        out.set_len(out_len);
-    }
+fn encode_hex_bytes(src: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let out_len = src.len().checked_mul(2).ok_or("hex output length overflow")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| "OOM encoding hex")?;
     let dst = out.as_mut_ptr();
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
     if src.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 runtime-verified above; `out` has `src.len() * 2` writable bytes.
+        // SAFETY: AVX2 runtime-verified above; `out` has `out_len` spare writable bytes.
         i = unsafe { encode_hex_avx2(src, dst) };
     }
     #[cfg(target_arch = "x86_64")]
     if src.len() - i >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: SSSE3 runtime-verified above; `out` has `src.len() * 2` writable bytes.
+        // SAFETY: SSSE3 runtime-verified above; `out` has `out_len` spare writable bytes.
         i += unsafe { encode_hex_ssse3(&src[i..], dst.add(i * 2)) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if src.len() >= 16 {
+        // SAFETY: NEON is mandatory on aarch64; `out` has `out_len` spare writable bytes.
+        i = unsafe { encode_hex_neon(src, dst) };
     }
     while i < src.len() {
         let b = src[i];
@@ -97,7 +95,11 @@ fn encode_hex_bytes(src: &[u8]) -> Vec<u8> {
         }
         i += 1;
     }
-    out
+    // SAFETY: Every byte in `0..out_len` was initialized above.
+    unsafe {
+        out.set_len(out_len);
+    }
+    Ok(out)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -154,17 +156,46 @@ unsafe fn encode_hex_ssse3(src: &[u8], dst: *mut u8) -> usize {
     i
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn encode_hex_neon(src: &[u8], dst: *mut u8) -> usize {
+    use std::arch::aarch64::*;
+    let lut = unsafe { vld1q_u8(HEX_LOWER.as_ptr()) };
+    let mask_lo = vdupq_n_u8(0x0f);
+    let mut i = 0usize;
+    let len = src.len();
+    while i + 16 <= len {
+        let v = unsafe { vld1q_u8(src.as_ptr().add(i)) };
+        let hi_asc = vqtbl1q_u8(lut, vshrq_n_u8(v, 4));
+        let lo_asc = vqtbl1q_u8(lut, vandq_u8(v, mask_lo));
+        // Interleave hi and lo ASCII bytes directly on store via `vst2q_u8`.
+        unsafe {
+            vst2q_u8(dst.add(i * 2), uint8x16x2_t(hi_asc, lo_asc));
+        }
+        i += 16;
+    }
+    i
+}
+
 fn decode_hex_bytes(src: &[u8]) -> Vec<u8> {
     let pairs = src.len() >> 1;
     let mut out = Vec::with_capacity(pairs);
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
     if pairs >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: SSSE3 runtime-verified above.
-        #[allow(clippy::uninit_vec)]
+        // SAFETY: SSSE3 runtime-verified above; `decode_hex_ssse3` writes into spare capacity
+        // and returns the exact count `i <= pairs` of initialized bytes.
         unsafe {
-            out.set_len(pairs);
             i = decode_hex_ssse3(src, pairs, out.as_mut_ptr());
+            out.set_len(i);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if pairs >= 16 {
+        // SAFETY: NEON is mandatory on aarch64; `decode_hex_neon` writes into spare capacity
+        // and returns the exact count `i <= pairs` of initialized bytes.
+        unsafe {
+            i = decode_hex_neon(src, pairs, out.as_mut_ptr());
             out.set_len(i);
         }
     }
@@ -252,27 +283,77 @@ unsafe fn decode_hex_ssse3(src: &[u8], pairs: usize, dst: *mut u8) -> usize {
     i
 }
 
-fn encode_b64_bytes(src: &[u8], url_safe: bool) -> Vec<u8> {
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_hex_neon(src: &[u8], pairs: usize, dst: *mut u8) -> usize {
+    use std::arch::aarch64::*;
+    let c0 = vdupq_n_u8(b'0');
+    let c10 = vdupq_n_u8(10);
+    let lc_mask = vdupq_n_u8(0x20);
+    let ca = vdupq_n_u8(b'a');
+    let c6 = vdupq_n_u8(6);
+    let mut i = 0usize;
+    while i + 16 <= pairs {
+        // De-interleave 32 ASCII hex bytes into 16 high-nibble chars and 16 low-nibble chars!
+        let uint8x16x2_t(hi_ch, lo_ch) = unsafe { vld2q_u8(src.as_ptr().add(i * 2)) };
+        let d_hi = vsubq_u8(hi_ch, c0);
+        let is_dig_hi = vcltq_u8(d_hi, c10);
+        let a_hi = vsubq_u8(vorrq_u8(hi_ch, lc_mask), ca);
+        let is_hex_hi = vcltq_u8(a_hi, c6);
+        let hi_ok = vorrq_u8(is_dig_hi, is_hex_hi);
+        let hi_n = vbslq_u8(is_dig_hi, d_hi, vaddq_u8(a_hi, c10));
+
+        let d_lo = vsubq_u8(lo_ch, c0);
+        let is_dig_lo = vcltq_u8(d_lo, c10);
+        let a_lo = vsubq_u8(vorrq_u8(lo_ch, lc_mask), ca);
+        let is_hex_lo = vcltq_u8(a_lo, c6);
+        let lo_ok = vorrq_u8(is_dig_lo, is_hex_lo);
+        let lo_n = vbslq_u8(is_dig_lo, d_lo, vaddq_u8(a_lo, c10));
+
+        if vminvq_u8(vandq_u8(hi_ok, lo_ok)) == 0 {
+            return i;
+        }
+        let packed = vorrq_u8(vshlq_n_u8(hi_n, 4), lo_n);
+        unsafe {
+            vst1q_u8(dst.add(i), packed);
+        }
+        i += 16;
+    }
+    i
+}
+
+fn encode_b64_bytes(src: &[u8], url_safe: bool) -> Result<Vec<u8>, &'static str> {
     let table = if url_safe { B64_URL } else { B64_STD };
     let full_groups = src.len() / 3;
     let rem = src.len() % 3;
     let out_len = if url_safe {
-        full_groups * 4 + if rem == 0 { 0 } else { rem + 1 }
+        full_groups
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(if rem == 0 { 0 } else { rem + 1 }))
+            .ok_or("base64 output length overflow")?
     } else {
-        src.len().div_ceil(3) * 4
+        src.len()
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or("base64 output length overflow")?
     };
-    let mut out = Vec::with_capacity(out_len);
-    #[allow(clippy::uninit_vec)]
-    unsafe {
-        out.set_len(out_len);
-    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len)
+        .map_err(|_| "OOM encoding base64")?;
     let dst = out.as_mut_ptr();
     let mut i = 0usize;
     let mut o = 0usize;
     #[cfg(target_arch = "x86_64")]
     if src.len() >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: SSSE3 runtime-verified above; `out` has `out_len` writable bytes.
+        // SAFETY: SSSE3 runtime-verified above; `out` has `out_len` spare writable bytes.
         let (si, so) = unsafe { encode_b64_ssse3(src, dst, url_safe) };
+        i = si;
+        o = so;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if src.len() >= 48 {
+        // SAFETY: NEON is mandatory on aarch64; `out` has `out_len` spare writable bytes.
+        let (si, so) = unsafe { encode_b64_neon(src, dst, url_safe) };
         i = si;
         o = so;
     }
@@ -308,7 +389,11 @@ fn encode_b64_bytes(src: &[u8], url_safe: bool) -> Vec<u8> {
             }
         }
     }
-    out
+    // SAFETY: Every byte in `0..out_len` was initialized above.
+    unsafe {
+        out.set_len(out_len);
+    }
+    Ok(out)
 }
 
 /// Wojciech Muła / Daniel Lemire SSSE3 12-byte -> 16-char Base64 encoder.
@@ -357,18 +442,65 @@ unsafe fn encode_b64_ssse3(src: &[u8], dst: *mut u8, url_safe: bool) -> (usize, 
     (i, o)
 }
 
+/// NEON 48-byte -> 64-char Base64 encoder using `vld3q_u8` + `vqtbl4q_u8` + `vst4q_u8`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn encode_b64_neon(src: &[u8], dst: *mut u8, url_safe: bool) -> (usize, usize) {
+    use std::arch::aarch64::*;
+    let table = if url_safe { B64_URL } else { B64_STD };
+    let lut = unsafe {
+        uint8x16x4_t(
+            vld1q_u8(table.as_ptr()),
+            vld1q_u8(table.as_ptr().add(16)),
+            vld1q_u8(table.as_ptr().add(32)),
+            vld1q_u8(table.as_ptr().add(48)),
+        )
+    };
+    let mask6 = vdupq_n_u8(0x3f);
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i + 48 <= src.len() {
+        let uint8x16x3_t(b0, b1, b2) = unsafe { vld3q_u8(src.as_ptr().add(i)) };
+        let i0 = vshrq_n_u8(b0, 2);
+        let i1 = vandq_u8(vorrq_u8(vshlq_n_u8(b0, 4), vshrq_n_u8(b1, 4)), mask6);
+        let i2 = vandq_u8(vorrq_u8(vshlq_n_u8(b1, 2), vshrq_n_u8(b2, 6)), mask6);
+        let i3 = vandq_u8(b2, mask6);
+        let out = uint8x16x4_t(
+            vqtbl4q_u8(lut, i0),
+            vqtbl4q_u8(lut, i1),
+            vqtbl4q_u8(lut, i2),
+            vqtbl4q_u8(lut, i3),
+        );
+        unsafe {
+            vst4q_u8(dst.add(o), out);
+        }
+        i += 48;
+        o += 64;
+    }
+    (i, o)
+}
+
 fn decode_b64_bytes(src: &[u8]) -> Vec<u8> {
-    let cap = (src.len() * 3) / 4 + 4;
+    let cap = (src.len() / 4) * 3 + 7;
     let mut out = Vec::with_capacity(cap);
     let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
     if src.len() >= 20 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: SSSE3 runtime-verified above; `out` has `(src.len() * 3) / 4 + 4` writable bytes
-        // so the 16-byte store per 12 decoded bytes stays strictly within capacity.
-        #[allow(clippy::uninit_vec)]
+        // SAFETY: SSSE3 runtime-verified above; `out` has `(src.len() / 4) * 3 + 7` spare bytes
+        // so the 16-byte store per 12 decoded bytes stays strictly within capacity, and we set
+        // `out`'s length strictly to the initialized byte count `so` afterward.
         unsafe {
-            out.set_len(cap);
             let (si, so) = decode_b64_ssse3(src, out.as_mut_ptr());
+            out.set_len(so);
+            i = si;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if src.len() >= 64 {
+        // SAFETY: NEON is mandatory on aarch64; `vst3q_u8` writes exact 48 bytes per 64 chars
+        // into spare capacity, and we set `out`'s length strictly to `so` afterward.
+        unsafe {
+            let (si, so) = decode_b64_neon(src, out.as_mut_ptr());
             out.set_len(so);
             i = si;
         }
@@ -488,6 +620,67 @@ unsafe fn decode_b64_ssse3(src: &[u8], dst: *mut u8) -> (usize, usize) {
     (i, o)
 }
 
+/// NEON 64-char -> 48-byte Base64 decoder using `vld4q_u8` + `vst3q_u8` (handles both
+/// standard `+`/`/` and URL-safe `-`/`_`; bails cleanly to scalar loop on `=` or whitespace).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_b64_neon(src: &[u8], dst: *mut u8) -> (usize, usize) {
+    use std::arch::aarch64::*;
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn decode_16_b64(v: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+        let du = vsubq_u8(v, vdupq_n_u8(b'A'));
+        let is_u = vcltq_u8(du, vdupq_n_u8(26));
+        let dl = vsubq_u8(v, vdupq_n_u8(b'a'));
+        let is_l = vcltq_u8(dl, vdupq_n_u8(26));
+        let dd = vsubq_u8(v, vdupq_n_u8(b'0'));
+        let is_d = vcltq_u8(dd, vdupq_n_u8(10));
+        let is_62 = vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'+')), vceqq_u8(v, vdupq_n_u8(b'-')));
+        let is_63 = vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'/')), vceqq_u8(v, vdupq_n_u8(b'_')));
+        let valid = vorrq_u8(
+            vorrq_u8(is_u, is_l),
+            vorrq_u8(is_d, vorrq_u8(is_62, is_63)),
+        );
+        let sextet = vorrq_u8(
+            vorrq_u8(
+                vandq_u8(is_u, du),
+                vandq_u8(is_l, vaddq_u8(dl, vdupq_n_u8(26))),
+            ),
+            vorrq_u8(
+                vandq_u8(is_d, vaddq_u8(dd, vdupq_n_u8(52))),
+                vorrq_u8(
+                    vandq_u8(is_62, vdupq_n_u8(62)),
+                    vandq_u8(is_63, vdupq_n_u8(63)),
+                ),
+            ),
+        );
+        (sextet, valid)
+    }
+
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while i + 64 <= src.len() {
+        let uint8x16x4_t(c0, c1, c2, c3) = unsafe { vld4q_u8(src.as_ptr().add(i)) };
+        let (s0, ok0) = decode_16_b64(c0);
+        let (s1, ok1) = decode_16_b64(c1);
+        let (s2, ok2) = decode_16_b64(c2);
+        let (s3, ok3) = decode_16_b64(c3);
+        let all_ok = vandq_u8(vandq_u8(ok0, ok1), vandq_u8(ok2, ok3));
+        if vminvq_u8(all_ok) == 0 {
+            break;
+        }
+        let b0 = vorrq_u8(vshlq_n_u8(s0, 2), vshrq_n_u8(s1, 4));
+        let b1 = vorrq_u8(vshlq_n_u8(s1, 4), vshrq_n_u8(s2, 2));
+        let b2 = vorrq_u8(vshlq_n_u8(s2, 6), s3);
+        unsafe {
+            vst3q_u8(dst.add(o), uint8x16x3_t(b0, b1, b2));
+        }
+        i += 64;
+        o += 48;
+    }
+    (i, o)
+}
+
 fn byte_length_b64(src: &[u8]) -> usize {
     // Fast path for clean canonical Base64 strings (no whitespace/invalid chars inside):
     let mut len = src.len();
@@ -585,50 +778,6 @@ unsafe fn count_valid_b64_ssse3(src: &[u8], len: usize) -> usize {
     i
 }
 
-fn byte_length_hex(src: &[u8]) -> usize {
-    let pairs = src.len() >> 1;
-    let mut i = 0usize;
-    #[cfg(target_arch = "x86_64")]
-    if pairs >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
-        // SAFETY: SSSE3 runtime-verified above.
-        i = unsafe { count_valid_hex_pairs_ssse3(src, pairs) };
-    }
-    while i < pairs {
-        if hex_nibble(src[i * 2]) < 0 || hex_nibble(src[i * 2 + 1]) < 0 {
-            return i;
-        }
-        i += 1;
-    }
-    pairs
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn count_valid_hex_pairs_ssse3(src: &[u8], pairs: usize) -> usize {
-    use std::arch::x86_64::*;
-    let zero_off = _mm_set1_epi8(b'0' as i8);
-    let nine_plus_1 = _mm_set1_epi8(10);
-    let lc_mask = _mm_set1_epi8(0x20);
-    let a_off = _mm_set1_epi8(b'a' as i8);
-    let six = _mm_set1_epi8(6);
-    let neg1 = _mm_set1_epi8(-1);
-    let mut i = 0usize;
-    while i + 16 <= pairs {
-        for half in 0..2 {
-            let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i * 2 + half * 16) as *const __m128i) };
-            let d = _mm_sub_epi8(v, zero_off);
-            let is_dig = _mm_and_si128(_mm_cmpgt_epi8(nine_plus_1, d), _mm_cmpgt_epi8(d, neg1));
-            let a = _mm_sub_epi8(_mm_or_si128(v, lc_mask), a_off);
-            let is_hex = _mm_and_si128(_mm_cmpgt_epi8(six, a), _mm_cmpgt_epi8(a, neg1));
-            if _mm_movemask_epi8(_mm_or_si128(is_dig, is_hex)) != 0xffff {
-                return i;
-            }
-        }
-        i += 16;
-    }
-    i
-}
-
 /// Fast byte-subslice search using `libc::memchr` (SIMD AVX2/SSE2) for both 1-byte and
 /// multi-byte needles, verifying last byte before middle slice comparison.
 fn find_subslice(hay: &[u8], needle: &[u8], start: usize) -> isize {
@@ -704,7 +853,7 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     match op {
         OP_BUF_ENCODE_HEX => {
             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let out = with_bytes(vm, v, encode_hex_bytes)?;
+            let out = with_bytes(vm, v, encode_hex_bytes)?.map_err(|e| throw_io(vm, e))?;
             vm.alloc_ascii_owned(out)
                 .map(Value::from_string)
                 .map_err(|_| throw_io(vm, "OOM encoding hex"))
@@ -717,7 +866,8 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         OP_BUF_ENCODE_B64 => {
             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
             let url_safe = args.get(1).and_then(|x| x.as_bool()).unwrap_or(false);
-            let out = with_bytes(vm, v, |b| encode_b64_bytes(b, url_safe))?;
+            let out = with_bytes(vm, v, |b| encode_b64_bytes(b, url_safe))?
+                .map_err(|e| throw_io(vm, e))?;
             vm.alloc_ascii_owned(out)
                 .map(Value::from_string)
                 .map_err(|_| throw_io(vm, "OOM encoding base64"))
@@ -836,8 +986,12 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 Some(Ok(o)) => o,
                 Some(Err(e)) => return Err(throw_io(vm, e)),
                 None => {
-                    let ba = with_bytes(vm, a, |s| s.to_vec())?;
-                    with_bytes(vm, b, |sb| ba.as_slice().cmp(sb))?
+                    // Root `b` across `with_bytes(vm, a, ...)` in case `a.toString()` triggers moving GC!
+                    let mut scope = vm.root_scope();
+                    let h_b = scope.root(b);
+                    let ba = with_bytes(scope.vm(), a, |s| s.to_vec())?;
+                    let b_live = scope.get(h_b);
+                    with_bytes(scope.vm(), b_live, |sb| ba.as_slice().cmp(sb))?
                 }
             };
             let res = match ord {
@@ -861,8 +1015,12 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 Some(Ok(i)) => i,
                 Some(Err(e)) => return Err(throw_io(vm, e)),
                 None => {
-                    let needle = with_bytes(vm, needle_v, |s| s.to_vec())?;
-                    with_bytes(vm, hay_v, |hay| find_subslice(hay, &needle, off))?
+                    // Root `hay_v` across `with_bytes(vm, needle_v, ...)` in case coercion triggers moving GC!
+                    let mut scope = vm.root_scope();
+                    let h_hay = scope.root(hay_v);
+                    let needle = with_bytes(scope.vm(), needle_v, |s| s.to_vec())?;
+                    let hay_live = scope.get(h_hay);
+                    with_bytes(scope.vm(), hay_live, |hay| find_subslice(hay, &needle, off))?
                 }
             };
             Ok(Value::from_f64(idx as f64))
@@ -883,28 +1041,42 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         }
         OP_BUF_BYTE_LENGTH => {
             let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let enc = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+            let mut scope = vm.root_scope();
+            let h_v = scope.root(v);
+            let enc = to_string_val(scope.vm(), args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+            let v = scope.get(h_v);
             let n = match enc.as_str() {
-                "hex" => with_str_ascii_or_utf8(vm, v, byte_length_hex)?,
-                "base64" | "base64url" => with_str_ascii_or_utf8(vm, v, byte_length_b64)?,
+                // Node.js & Bun compute `Buffer.byteLength(str, "hex")` from UTF-16 code-unit length >>> 1.
+                "hex" => {
+                    if v.is_string()
+                        && let Some(ptr) = v.as_ptr()
+                    {
+                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
+                        let units = if is_two_byte { bytes.len() / 2 } else { bytes.len() };
+                        units >> 1
+                    } else {
+                        to_string_val(scope.vm(), v)?.encode_utf16().count() >> 1
+                    }
+                }
+                "base64" | "base64url" => with_str_ascii_or_utf8(scope.vm(), v, byte_length_b64)?,
                 "latin1" | "ascii" => {
                     if v.is_string()
                         && let Some(ptr) = v.as_ptr()
                     {
-                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
                         if is_two_byte { bytes.len() / 2 } else { bytes.len() }
                     } else {
-                        to_string_val(vm, v)?.encode_utf16().count()
+                        to_string_val(scope.vm(), v)?.encode_utf16().count()
                     }
                 }
                 "utf16le" => {
                     if v.is_string()
                         && let Some(ptr) = v.as_ptr()
                     {
-                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
                         if is_two_byte { bytes.len() } else { bytes.len() * 2 }
                     } else {
-                        to_string_val(vm, v)?.encode_utf16().count() * 2
+                        to_string_val(scope.vm(), v)?.encode_utf16().count() * 2
                     }
                 }
                 _ => {
@@ -912,7 +1084,7 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     if v.is_string()
                         && let Some(ptr) = v.as_ptr()
                     {
-                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                        let (bytes, is_two_byte, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
                         if !is_two_byte && is_all_ascii(bytes) {
                             bytes.len()
                         } else if !is_two_byte {
@@ -920,15 +1092,47 @@ pub fn dispatch_buffer(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                             let non_ascii = bytes.iter().filter(|&&b| b >= 0x80).count();
                             bytes.len() + non_ascii
                         } else {
-                            to_string_val(vm, v)?.len()
+                            to_string_val(scope.vm(), v)?.len()
                         }
                     } else {
-                        to_string_val(vm, v)?.len()
+                        to_string_val(scope.vm(), v)?.len()
                     }
                 }
             };
             Ok(Value::from_f64(n as f64))
         }
         _ => Ok(Value::UNDEFINED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_base64_simd_codecs_match_scalar_across_all_lengths_and_edges() {
+        for len in [0usize, 1, 2, 3, 4, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 129, 257] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            let hex = encode_hex_bytes(&data).unwrap();
+            assert_eq!(hex.len(), len * 2);
+            assert_eq!(decode_hex_bytes(&hex), data, "hex roundtrip len={len}");
+            // Uppercase hex decode + partial invalid truncation
+            let hex_upper: Vec<u8> = hex.iter().map(|b| b.to_ascii_uppercase()).collect();
+            assert_eq!(decode_hex_bytes(&hex_upper), data, "HEX upper len={len}");
+
+            for url_safe in [false, true] {
+                let b64 = encode_b64_bytes(&data, url_safe).unwrap();
+                assert_eq!(byte_length_b64(&b64), len, "b64 byteLength len={len} url={url_safe}");
+                assert_eq!(decode_b64_bytes(&b64), data, "b64 roundtrip len={len} url={url_safe}");
+            }
+        }
+        // Invalid hex stops at first invalid pair
+        let mut bad_hex = encode_hex_bytes(&[0xdeu8; 32]).unwrap();
+        bad_hex[34] = b'z';
+        assert_eq!(decode_hex_bytes(&bad_hex).len(), 17);
+        // Whitespace inside Base64 falls back cleanly to scalar loop
+        let b64_ws = b"SGVs\nbG8g\r\nV29ybGQh";
+        assert_eq!(decode_b64_bytes(b64_ws), b"Hello World!");
+        assert_eq!(byte_length_b64(b64_ws), 12);
     }
 }

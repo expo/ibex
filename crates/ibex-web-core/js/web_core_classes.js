@@ -221,6 +221,9 @@ export function init(bridge) {
         signalCheckBrand(opts.signal);
         if (signalIsAborted(opts.signal)) return;
       }
+      // Re-read `#listeners` AFTER observable type/options conversions so re-entrant
+      // `addEventListener` calls inside `type.toString()` or option getters are not clobbered!
+      map = this.#listeners;
       if (map === null) {
         map = new Map();
         this.#listeners = map;
@@ -267,10 +270,13 @@ export function init(bridge) {
       if (objectIsFrozen(this)) {
         throw new TypeErrorCtor("Cannot removeEventListener on a frozen EventTarget");
       }
-      if (callback === null || callback === undefined || map === null) return;
+      if (callback === null || callback === undefined) return;
+      // Preserve observable argument conversions even when `#listeners` is still lazily `null`.
       const typeStr = String(type);
       const capture = parseCaptureOption(options);
-      const list = map.get(typeStr);
+      const liveMap = this.#listeners;
+      if (liveMap === null) return;
+      const list = liveMap.get(typeStr);
       if (list === undefined) return;
       for (let i = 0; i < list.length; i++) {
         const e = list[i];

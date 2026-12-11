@@ -33,14 +33,19 @@ export function init(bridge, streamsInternal) {
     return null;
   }
 
+  const StrCharCodeAt = String.prototype.charCodeAt;
+  const StrToLowerCase = String.prototype.toLowerCase;
+  const StrSlice = String.prototype.slice;
+
   // Fast ASCII header-name validator & OWS trimmer (`LLP 0031` Wave 2) avoiding Rust FFI on
-  // common valid HTTP header names/values (falls back to `bridge` on non-ASCII / invalid bytes).
+  // common valid HTTP header names/values (uses captured intrinsic String methods so user
+  // overrides of `String.prototype` cannot alter validation; falls back to `bridge` on non-ASCII/invalid).
   function validateHeaderNameFast(s) {
     const len = s.length;
     if (len === 0) return bridge.validateHeaderName(s);
     let needsLower = false;
     for (let i = 0; i < len; i++) {
-      const c = s.charCodeAt(i);
+      const c = StrCharCodeAt.call(s, i);
       if (c >= 97 && c <= 122) continue;       // a-z
       if (c === 45) continue;                  // -
       if (c >= 48 && c <= 57) continue;        // 0-9
@@ -48,7 +53,7 @@ export function init(bridge, streamsInternal) {
       if (c === 95 || c === 46) continue;      // _ .
       return bridge.validateHeaderName(s);
     }
-    return needsLower ? s.toLowerCase() : s;
+    return needsLower ? StrToLowerCase.call(s) : s;
   }
 
   function normalizeHeaderValueFast(s) {
@@ -57,22 +62,22 @@ export function init(bridge, streamsInternal) {
     let start = 0;
     let end = len;
     while (start < end) {
-      const c = s.charCodeAt(start);
+      const c = StrCharCodeAt.call(s, start);
       if (c === 32 || c === 9 || c === 13 || c === 10) start++;
       else break;
     }
     while (end > start) {
-      const c = s.charCodeAt(end - 1);
+      const c = StrCharCodeAt.call(s, end - 1);
       if (c === 32 || c === 9 || c === 13 || c === 10) end--;
       else break;
     }
     for (let i = start; i < end; i++) {
-      const c = s.charCodeAt(i);
+      const c = StrCharCodeAt.call(s, i);
       if (c === 0 || c === 10 || c === 13 || c > 255) {
         return bridge.normalizeHeaderValue(s);
       }
     }
-    return start === 0 && end === len ? s : s.slice(start, end);
+    return start === 0 && end === len ? s : StrSlice.call(s, start, end);
   }
 
   class Headers {

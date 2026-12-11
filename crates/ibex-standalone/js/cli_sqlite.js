@@ -5,12 +5,16 @@ export function init(bridge, _handle) {
   const mods = globalThis.__ibex_node_modules;
   if (!bridge.sqliteOpen) return;
 
+  const ArrayIsArray = Array.isArray;
+  const ArrayBufferIsView = ArrayBuffer.isView;
+  const ObjectKeys = Object.keys;
+
   function isNamedObj(a0) {
     return (
       a0 !== null &&
       typeof a0 === "object" &&
-      !Array.isArray(a0) &&
-      !(a0 instanceof Uint8Array) &&
+      !ArrayIsArray(a0) &&
+      !ArrayBufferIsView(a0) &&
       !(a0 instanceof ArrayBuffer)
     );
   }
@@ -19,7 +23,8 @@ export function init(bridge, _handle) {
     constructor(db, sql, stmtId) {
       this._db = db;
       this._sql = String(sql);
-      this._stmtId = stmtId;
+      // When the per-connection cached statement table is full, `stmtId` is `null` and we pass `_sql` directly.
+      this._stmtId = stmtId === null || stmtId === undefined ? this._sql : stmtId;
     }
     get sourceSQL() {
       return this._sql;
@@ -31,9 +36,9 @@ export function init(bridge, _handle) {
       if (n === 0) return bridge.sqliteRun(id, this._stmtId, 0);
       if (n === 1) {
         if (isNamedObj(a0)) {
-          const keys = Object.keys(a0);
-          const vals = new Array(keys.length);
-          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          const keys = ObjectKeys(a0);
+          const vals = [];
+          for (let i = 0; i < keys.length; i++) vals.push(a0[keys[i]]);
           return bridge.sqliteRun(id, this._stmtId, 4, keys, vals);
         }
         return bridge.sqliteRun(id, this._stmtId, 1, a0);
@@ -45,8 +50,8 @@ export function init(bridge, _handle) {
       if (n === 6) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
       if (n === 7) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
       if (n === 8) return bridge.sqliteRun(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
-      const all = new Array(n);
-      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      const all = [];
+      for (let i = 0; i < n; i++) all.push(arguments[i]);
       return bridge.sqliteRun(id, this._stmtId, 3, null, all);
     }
     get(a0, a1, a2, a3, a4, a5, a6, a7) {
@@ -55,9 +60,9 @@ export function init(bridge, _handle) {
       if (n === 0) return bridge.sqliteGet(id, this._stmtId, 0);
       if (n === 1) {
         if (isNamedObj(a0)) {
-          const keys = Object.keys(a0);
-          const vals = new Array(keys.length);
-          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          const keys = ObjectKeys(a0);
+          const vals = [];
+          for (let i = 0; i < keys.length; i++) vals.push(a0[keys[i]]);
           return bridge.sqliteGet(id, this._stmtId, 4, keys, vals);
         }
         return bridge.sqliteGet(id, this._stmtId, 1, a0);
@@ -69,8 +74,8 @@ export function init(bridge, _handle) {
       if (n === 6) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
       if (n === 7) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
       if (n === 8) return bridge.sqliteGet(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
-      const all = new Array(n);
-      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      const all = [];
+      for (let i = 0; i < n; i++) all.push(arguments[i]);
       return bridge.sqliteGet(id, this._stmtId, 3, null, all);
     }
     all(a0, a1, a2, a3, a4, a5, a6, a7) {
@@ -79,9 +84,9 @@ export function init(bridge, _handle) {
       if (n === 0) return bridge.sqliteAll(id, this._stmtId, 0);
       if (n === 1) {
         if (isNamedObj(a0)) {
-          const keys = Object.keys(a0);
-          const vals = new Array(keys.length);
-          for (let i = 0; i < keys.length; i++) vals[i] = a0[keys[i]];
+          const keys = ObjectKeys(a0);
+          const vals = [];
+          for (let i = 0; i < keys.length; i++) vals.push(a0[keys[i]]);
           return bridge.sqliteAll(id, this._stmtId, 4, keys, vals);
         }
         return bridge.sqliteAll(id, this._stmtId, 1, a0);
@@ -93,8 +98,8 @@ export function init(bridge, _handle) {
       if (n === 6) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5);
       if (n === 7) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6);
       if (n === 8) return bridge.sqliteAll(id, this._stmtId, 2, a0, a1, a2, a3, a4, a5, a6, a7);
-      const all = new Array(n);
-      for (let i = 0; i < n; i++) all[i] = arguments[i];
+      const all = [];
+      for (let i = 0; i < n; i++) all.push(arguments[i]);
       return bridge.sqliteAll(id, this._stmtId, 3, null, all);
     }
     iterate(...args) {

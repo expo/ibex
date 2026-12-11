@@ -691,6 +691,16 @@ thread_local! {
     static HTTP_CONN_POOL: RefCell<ConnPool> = RefCell::new(ConnPool::default());
 }
 
+/// Clear thread-local HTTP keep-alive connection pool (called whenever the thread-local
+/// `LocalNetReactor` is torn down so dead `Http1Sender` handles from an old runtime are never reused).
+pub(crate) fn reset_http_conn_pool() {
+    let _ = HTTP_CONN_POOL.try_with(|p| {
+        if let Ok(mut pool) = p.try_borrow_mut() {
+            *pool = ConnPool::default();
+        }
+    });
+}
+
 fn pool_take(key: &PoolKey) -> Option<Http1Sender> {
     HTTP_CONN_POOL.with(|p| p.borrow_mut().take(key))
 }

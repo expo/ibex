@@ -126,6 +126,8 @@ pub struct CliHostHandle {
     root_idx: usize,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     http_server_root_idx: Option<usize>,
+    #[cfg(feature = "net")]
+    reactor_owner_id: u64,
     idle_since: Cell<Option<Instant>>,
     last_idle_ext_epoch: Cell<u64>,
 }
@@ -138,15 +140,21 @@ impl Drop for CliHostHandle {
             }
         });
         #[cfg(feature = "net")]
-        event_loop::reset_local_net_reactor();
+        event_loop::reset_local_net_reactor_for(Some(self.reactor_owner_id), false);
     }
 }
 
 impl CliHostHandle {
-    fn new(root_idx: usize, http_server_root_idx: Option<usize>) -> Self {
+    fn new(
+        root_idx: usize,
+        http_server_root_idx: Option<usize>,
+        #[cfg(feature = "net")] reactor_owner_id: u64,
+    ) -> Self {
         Self {
             root_idx,
             http_server_root_idx,
+            #[cfg(feature = "net")]
+            reactor_owner_id,
             idle_since: Cell::new(None),
             last_idle_ext_epoch: Cell::new(0),
         }
@@ -241,6 +249,8 @@ impl CliHostHandle {
                     self.idle_since.set(None);
                     self.dispatch_event(vm, ev)?;
                     vm.drain_microtasks()?;
+                    #[cfg(feature = "net")]
+                    event_loop::poll_local_net_ready();
                 }
             }
         }
@@ -352,6 +362,8 @@ impl CliHostHandle {
             progressed = true;
             self.dispatch_event(vm, ev)?;
             vm.drain_microtasks()?;
+            #[cfg(feature = "net")]
+            event_loop::poll_local_net_ready();
         }
 
         Ok(progressed)
@@ -441,6 +453,8 @@ fn attach_restored_cli_host_inner(
         el.reset();
         el.sender()
     });
+    #[cfg(feature = "net")]
+    let reactor_owner_id = event_loop::begin_reactor_owner();
     let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
         let h = ibex_vm::InterruptHandle::new();
         vm.set_interrupt_handle(Some(h.clone()));
@@ -489,7 +503,12 @@ fn attach_restored_cli_host_inner(
     vm.call_value(refresh_fn, Value::UNDEFINED, &[])
         .map_err(|exc| VmError::Thrown(vm.format_value(exc)))?;
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
+    Ok(CliHostHandle::new(
+        root_idx,
+        http_server_root_idx,
+        #[cfg(feature = "net")]
+        reactor_owner_id,
+    ))
 }
 
 fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
@@ -679,6 +698,8 @@ fn install_cli_host_inner(
         el.reset();
         el.sender()
     });
+    #[cfg(feature = "net")]
+    let reactor_owner_id = event_loop::begin_reactor_owner();
     let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
         let h = ibex_vm::InterruptHandle::new();
         vm.set_interrupt_handle(Some(h.clone()));
@@ -921,7 +942,12 @@ fn install_cli_host_inner(
         install_tui_global(vm, mod_id)?;
     }
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(root_idx, http_server_root_idx))
+    Ok(CliHostHandle::new(
+        root_idx,
+        http_server_root_idx,
+        #[cfg(feature = "net")]
+        reactor_owner_id,
+    ))
 }
 
 fn dispatch_cli_host(
@@ -1038,12 +1064,13 @@ pub(crate) fn alloc_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value
     Ok(Value::from_object(ta))
 }
 
-/// Zero-copy borrow of a `TypedArray` or `ArrayBuffer` byte slice directly from `vm.heap.ept`.
+/// Zero-copy borrow of a `TypedArray`, `DataView`, or `ArrayBuffer` byte slice directly from `vm.heap.ept`.
 ///
 /// Takes `&Vm` (immutable) so callers can hold multiple zero-copy byte borrows simultaneously
 /// while Rust's borrow checker statically forbids any GC allocation.
-/// Honors `FLAG_TA_AUTO_LEN` resizable views via `typed_array_effective_byte_len` and returns
-/// `Err(&'static str)` on detached buffers. Returns `Ok(None)` when `val` is not a buffer/view.
+/// Honors `FLAG_TA_AUTO_LEN` resizable views via `typed_array_effective_byte_len`, `DataView`
+/// offsets/lengths via `ibex_vm::dataview::try_dataview_parts`, and returns `Err(&'static str)`
+/// on detached/out-of-bounds buffers. Returns `Ok(None)` when `val` is not a buffer/view.
 ///
 /// @ref LLP 0031#contract-2--vm--gc-host-boundary--ownership-invariants-jit-safe — scoped raw buffer borrow
 pub(crate) fn try_borrow_raw_bytes(
@@ -1085,6 +1112,27 @@ pub(crate) fn try_borrow_raw_bytes(
                     ibex_heap::EPT_KIND_BUFFER,
                     0,
                     ab.header.extra as usize,
+                )
+            };
+            match slice {
+                Some(s) => Ok(Some(s)),
+                None => Err("Detached ArrayBuffer"),
+            }
+        }
+        Some(CellKind::Object) => {
+            if !ibex_vm::dataview::is_dataview(vm, val) {
+                return Ok(None);
+            }
+            let Some((ab_ptr, off, len)) = ibex_vm::dataview::try_dataview_parts(vm, val) else {
+                return Err("DataView is out of bounds for resized ArrayBuffer");
+            };
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+            let slice = unsafe {
+                vm.heap.ept.resolve_subslice(
+                    ab.ept_handle,
+                    ibex_heap::EPT_KIND_BUFFER,
+                    off,
+                    len,
                 )
             };
             match slice {

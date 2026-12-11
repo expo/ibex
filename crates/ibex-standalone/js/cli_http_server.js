@@ -8,6 +8,9 @@
 // @ref LLP 0019.002#43-outbound-streaming-backpressure-deadlock-free-non-blocking — non-blocking streaming pump
 
 export function init(host, requestMakeServerFn, responseTakeForServerFn) {
+  const AbortControllerCtor = globalThis.AbortController;
+  const DOMExceptionCtor = globalThis.DOMException;
+  const PromiseResolve = Promise.resolve.bind(Promise);
   const servers = new Map();       // serverId -> serverState
   const activeReqs = new Map();    // reqId -> { server, ac, reader, closed }
   const makeRequest = typeof requestMakeServerFn === "function"
@@ -126,19 +129,23 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
     if (typeof srv.errorFn === "function") {
       try {
         const errRes = srv.errorFn(err);
-        if (errRes && typeof errRes.then === "function") {
-          errRes.then(
-            (r) => {
-              try {
-                const p = dispatchResponseSyncOrAsync(reqId, state, r);
-                if (p) p.catch((e2) => sendFallback500(reqId, state, e2));
-              } catch (e2) {
-                sendFallback500(reqId, state, e2);
-              }
-            },
-            (e2) => sendFallback500(reqId, state, e2),
-          );
-          return;
+        if (errRes !== null && (typeof errRes === "object" || typeof errRes === "function")) {
+          const thenFn = errRes.then;
+          if (typeof thenFn === "function") {
+            // Assimilate arbitrary/nested thenables via standard Promise resolution.
+            PromiseResolve(errRes).then(
+              (r) => {
+                try {
+                  const p = dispatchResponseSyncOrAsync(reqId, state, r);
+                  if (p) p.catch((e2) => sendFallback500(reqId, state, e2));
+                } catch (e2) {
+                  sendFallback500(reqId, state, e2);
+                }
+              },
+              (e2) => sendFallback500(reqId, state, e2),
+            );
+            return;
+          }
         }
         const p = dispatchResponseSyncOrAsync(reqId, state, errRes);
         if (p) p.catch((e2) => sendFallback500(reqId, state, e2));
@@ -180,9 +187,9 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
     // disconnect semantics if `onHttpClientClosed` fires before `req.signal` is accessed!).
     const signalFactory = () => {
       if (state.ac === null) {
-        state.ac = new AbortController();
+        state.ac = new AbortControllerCtor();
         if (state.closed) {
-          try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
+          try { state.ac.abort(new DOMExceptionCtor("Client disconnected", "AbortError")); } catch (_) {}
         }
       }
       return state.ac.signal;
@@ -193,19 +200,23 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
 
     try {
       const resp = srv.fetchFn(req, srv.api);
-      if (resp && typeof resp.then === "function") {
-        resp.then(
-          (resolved) => {
-            try {
-              const p = dispatchResponseSyncOrAsync(reqId, state, resolved);
-              if (p) p.catch((e) => handleHandlerError(reqId, state, srv, e));
-            } catch (e) {
-              handleHandlerError(reqId, state, srv, e);
-            }
-          },
-          (err) => handleHandlerError(reqId, state, srv, err),
-        );
-        return;
+      if (resp !== null && (typeof resp === "object" || typeof resp === "function")) {
+        const thenFn = resp.then;
+        if (typeof thenFn === "function") {
+          // Assimilate arbitrary/nested thenables via standard Promise resolution.
+          PromiseResolve(resp).then(
+            (resolved) => {
+              try {
+                const p = dispatchResponseSyncOrAsync(reqId, state, resolved);
+                if (p) p.catch((e) => handleHandlerError(reqId, state, srv, e));
+              } catch (e) {
+                handleHandlerError(reqId, state, srv, e);
+              }
+            },
+            (err) => handleHandlerError(reqId, state, srv, err),
+          );
+          return;
+        }
       }
       const p = dispatchResponseSyncOrAsync(reqId, state, resp);
       if (p) p.catch((e) => handleHandlerError(reqId, state, srv, e));
@@ -219,7 +230,7 @@ export function init(host, requestMakeServerFn, responseTakeForServerFn) {
     if (!state || state.closed) return;
     state.closed = true;
     if (state.ac !== null) {
-      try { state.ac.abort(new DOMException("Client disconnected", "AbortError")); } catch (_) {}
+      try { state.ac.abort(new DOMExceptionCtor("Client disconnected", "AbortError")); } catch (_) {}
     }
     if (state.reader) {
       try { state.reader.cancel("client disconnected"); } catch (_) {}

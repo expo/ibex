@@ -844,7 +844,7 @@ pub fn make_server_request(
         scope.get(h_hdrs),
         scope.get(h_body),
         scope.get(h_sig),
-        Value::TRUE,
+        Value::FALSE,
     ];
     scope
         .vm()

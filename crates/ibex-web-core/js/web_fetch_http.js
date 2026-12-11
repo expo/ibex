@@ -9,10 +9,24 @@
 export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
+  const StrCharCodeAt = String.prototype.charCodeAt;
   const INTERNAL_CTOR = {};
 
   function isNullBodyStatusFast(status) {
-    return status === 101 || status === 204 || status === 205 || status === 304;
+    return status === 101 || status === 103 || status === 204 || status === 205 || status === 304;
+  }
+
+  // Returns true iff `s` is identical after UTF-8 encode + UTF-8 decode (no leading BOM U+FEFF
+  // and no UTF-16 surrogates in U+D800..=U+DFFF, preserving exact WHATWG Fetch `Response.text()`).
+  function isUtf8TextRoundtripIdentity(s) {
+    const len = s.length;
+    if (len === 0) return true;
+    if (StrCharCodeAt.call(s, 0) === 0xfeff) return false;
+    for (let i = 0; i < len; i++) {
+      const c = StrCharCodeAt.call(s, i);
+      if (c >= 0xd800 && c <= 0xdfff) return false;
+    }
+    return true;
   }
 
   function extractBody(object) {
@@ -371,7 +385,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       this.#rawText = null;
       this.#hadBody = extracted.stream !== null || extracted.bytes !== null;
       if (extracted.contentType !== null && !dataInternal.headersHasTrusted(this.#headers, "content-type")) {
-        dataInternal.headersAppendTrusted(this.#headers, "content-type", extracted.contentType);
+        // Blob.type may contain surrounding ASCII spaces; normalize via `headers.append` instead of trusted append.
+        this.#headers.append("content-type", extracted.contentType);
       }
     }
 
@@ -386,8 +401,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (this.#body === null && this.#hadBody) {
         if (this.#rawText !== null) {
           const u8 = UTF8_ENC.encode(this.#rawText);
-          this.#rawText = null;
           this.#body = streamsInternal.createReadableStreamFromBytes(u8);
+          this.#rawText = null;
         } else if (this.#rawBytes !== null) {
           this.#body = streamsInternal.createReadableStreamFromBytes(this.#rawBytes);
           this.#rawBytes = null;
@@ -464,7 +479,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         this.#bodyUsed = true;
         const txt = this.#rawText;
         this.#rawText = null;
-        return txt;
+        return isUtf8TextRoundtripIdentity(txt) ? txt : UTF8_DEC.decode(UTF8_ENC.encode(txt));
       }
       if (this.#body === null && this.#rawBytes !== null) {
         if (this.bodyUsed) throw new TypeError("Body has already been consumed");
@@ -571,8 +586,9 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     #getSignal() {
       if (this.#signal === null) {
         const f = this.#signalFactory;
+        const sig = f !== null ? f() : coreInternal.createAbortSignal(false, undefined);
+        this.#signal = sig;
         this.#signalFactory = null;
-        this.#signal = f !== null ? f() : coreInternal.createAbortSignal(false, undefined);
       }
       return this.#signal;
     }

@@ -41,45 +41,58 @@ pub type HostEventSender = Sender<HostEvent>;
 /// Thread-local single-threaded Tokio reactor (`current_thread` + `LocalSet`) owned by the VM
 /// thread when `#[cfg(feature = "net")]` is enabled (`LLP 0031` Phase 2A).
 ///
-/// Lazily constructed on first `fetch()` / `WebSocket` / `Ibex.serve()` call so non-network runs
-/// pay 0 ms startup and 0 threads!
+/// Wrapped in `Rc<LocalNetReactor>` so `poll_ready` / `wait_next` release the TLS `RefCell`
+/// borrow before polling futures — allowing tasks to re-entrantly call `spawn_local_net` without
+/// `RefCell` borrow panics.
+///
+/// Lazily constructed on first `fetch()` / `WebSocket` / `Ibex.serve()` call (or first `+net`
+/// `wait_next_bounded` park).
 #[cfg(feature = "net")]
 pub struct LocalNetReactor {
     /// Drop `local` BEFORE `rt`: dropping a `LocalSet` while Tokio's runtime context TLS is
     /// already torn down (during `std::process::exit`) would panic if `rt` dropped first!
-    local: Option<tokio::task::LocalSet>,
-    rt: Option<tokio::runtime::Runtime>,
+    local: std::cell::RefCell<Option<tokio::task::LocalSet>>,
+    rt: std::cell::RefCell<Option<tokio::runtime::Runtime>>,
+    owner_id: u64,
 }
 
 #[cfg(feature = "net")]
 impl Drop for LocalNetReactor {
     fn drop(&mut self) {
-        // Enter the runtime before dropping `LocalSet` so tasks see an active Tokio context,
-        // or skip if TLS is already tearing down via `std::process::exit`.
-        if let Some(rt) = self.rt.take() {
-            if let Some(local) = self.local.take() {
-                let _guard = rt.enter();
-                drop(local);
-            }
-            drop(rt);
-        } else {
-            // Shouldn't happen, but never panic during Drop.
-            let _ = self.local.take();
-        }
+        self.shutdown_inner(false);
     }
 }
 
 #[cfg(feature = "net")]
 impl LocalNetReactor {
-    pub fn new() -> Self {
+    fn shutdown_inner(&self, background: bool) {
+        if let Some(rt) = self.rt.borrow_mut().take() {
+            if let Some(local) = self.local.borrow_mut().take() {
+                let _guard = rt.enter();
+                drop(local);
+            }
+            if background {
+                // Non-blocking teardown for `process.exit()` so pending Tokio blocking jobs
+                // (e.g., DNS resolver threads) cannot stall process termination indefinitely!
+                rt.shutdown_background();
+            } else {
+                drop(rt);
+            }
+        } else {
+            let _ = self.local.borrow_mut().take();
+        }
+    }
+
+    pub fn new(owner_id: u64) -> Self {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
             .build()
             .expect("failed to build ibex-standalone local tokio current_thread runtime");
         Self {
-            local: Some(tokio::task::LocalSet::new()),
-            rt: Some(rt),
+            local: std::cell::RefCell::new(Some(tokio::task::LocalSet::new())),
+            rt: std::cell::RefCell::new(Some(rt)),
+            owner_id,
         }
     }
 
@@ -87,18 +100,28 @@ impl LocalNetReactor {
     where
         F: std::future::Future<Output = ()> + 'static,
     {
-        if let Some(local) = self.local.as_ref() {
+        if let Some(local) = self.local.borrow().as_ref() {
             local.spawn_local(fut);
         }
     }
 
     /// Non-blocking poll of ready Tokio I/O and local tasks (advances accept/read/write/backpressure
-    /// tasks on the VM thread without parking).
+    /// tasks on the VM thread without parking). Skips cleanly if already inside an outer Tokio
+    /// runtime context (avoiding nested `block_on` panics).
     pub fn poll_ready(&self) {
-        if let (Some(rt), Some(local)) = (self.rt.as_ref(), self.local.as_ref()) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return;
+        }
+        let rt_guard = self.rt.borrow();
+        let local_guard = self.local.borrow();
+        if let (Some(rt), Some(local)) = (rt_guard.as_ref(), local_guard.as_ref()) {
             rt.block_on(local.run_until(async {
-                tokio::task::yield_now().await;
-                tokio::task::yield_now().await;
+                // Bounded ready-task pump: up to 8 yields so multi-hop local loopback
+                // pipelines (fetch -> dial -> accept -> request -> respond -> flush) advance
+                // without starving `pump_once(vm, None)`.
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
             }));
         }
     }
@@ -110,9 +133,20 @@ impl LocalNetReactor {
         rx: &mut tokio_mpsc::UnboundedReceiver<HostEvent>,
         timeout: Duration,
     ) -> Option<HostEvent> {
-        let (Some(rt), Some(local)) = (self.rt.as_ref(), self.local.as_ref()) else {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return rx.try_recv().ok();
+        }
+        let rt_guard = self.rt.borrow();
+        let local_guard = self.local.borrow();
+        let (Some(rt), Some(local)) = (rt_guard.as_ref(), local_guard.as_ref()) else {
             return None;
         };
+        if timeout.is_zero() {
+            return rt.block_on(local.run_until(async {
+                tokio::task::yield_now().await;
+                rx.try_recv().ok()
+            }));
+        }
         rt.block_on(local.run_until(async {
             tokio::select! {
                 biased;
@@ -126,46 +160,98 @@ impl LocalNetReactor {
 #[cfg(feature = "net")]
 impl Default for LocalNetReactor {
     fn default() -> Self {
-        Self::new()
+        Self::new(0)
     }
 }
 
 #[cfg(feature = "net")]
 thread_local! {
-    static LOCAL_NET_REACTOR: std::cell::RefCell<Option<LocalNetReactor>> = const { std::cell::RefCell::new(None) };
+    static LOCAL_NET_REACTOR: std::cell::RefCell<Option<std::rc::Rc<LocalNetReactor>>> =
+        const { std::cell::RefCell::new(None) };
+    static CURRENT_REACTOR_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static NEXT_REACTOR_OWNER: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+/// Allocate and activate a fresh per-`CliHostHandle` owner token for this thread's reactor.
+#[cfg(feature = "net")]
+pub fn begin_reactor_owner() -> u64 {
+    let id = NEXT_REACTOR_OWNER.with(|n| {
+        let cur = n.get();
+        n.set(cur.wrapping_add(1).max(1));
+        cur
+    });
+    CURRENT_REACTOR_OWNER.with(|c| c.set(id));
+    id
+}
+
+#[cfg(feature = "net")]
+fn get_or_init_local_reactor() -> std::rc::Rc<LocalNetReactor> {
+    LOCAL_NET_REACTOR.with(|cell| {
+        let mut opt = cell.borrow_mut();
+        if let Some(rc) = opt.as_ref() {
+            return std::rc::Rc::clone(rc);
+        }
+        let owner = CURRENT_REACTOR_OWNER.with(|c| c.get());
+        let rc = std::rc::Rc::new(LocalNetReactor::new(owner));
+        *opt = Some(std::rc::Rc::clone(&rc));
+        rc
+    })
 }
 
 /// Spawn a `!Send`-capable async task onto the VM thread's lazy single-threaded Tokio `LocalSet`.
+/// Releases the TLS `RefCell` borrow before invoking `spawn_local`, so tasks polled inside
+/// `poll_ready`/`wait_next` can safely call `spawn_local_net` re-entrantly.
 #[cfg(feature = "net")]
 pub fn spawn_local_net<F>(fut: F)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
-    LOCAL_NET_REACTOR.with(|cell| {
-        let mut opt = cell.borrow_mut();
-        let reactor = opt.get_or_insert_with(LocalNetReactor::new);
-        reactor.spawn_local(fut);
-    });
+    let reactor = get_or_init_local_reactor();
+    reactor.spawn_local(fut);
 }
 
 /// Poll any ready local Tokio tasks on the VM thread without blocking (no-op if never started).
 #[cfg(feature = "net")]
 pub fn poll_local_net_ready() {
-    LOCAL_NET_REACTOR.with(|cell| {
-        if let Some(reactor) = cell.borrow().as_ref() {
-            reactor.poll_ready();
-        }
-    });
+    let reactor_opt = LOCAL_NET_REACTOR.with(|cell| cell.borrow().clone());
+    if let Some(reactor) = reactor_opt {
+        reactor.poll_ready();
+    }
 }
 
-/// Reset the VM thread's local Tokio reactor (drops pending tasks cleanly on VM reset).
+/// Reset the VM thread's local Tokio reactor and HTTP keep-alive pool.
+/// If `owner_filter` is `Some(id)`, tears down only if `id` is the active owner (so dropping an
+/// older `CliHostHandle` cannot cancel a newer VM's live network tasks on the same thread!).
+/// When `background` is `true` (used by `process.exit`), calls `Runtime::shutdown_background()`.
+#[cfg(feature = "net")]
+pub fn reset_local_net_reactor_for(owner_filter: Option<u64>, background: bool) {
+    let taken = LOCAL_NET_REACTOR
+        .try_with(|cell| {
+            let Ok(mut opt) = cell.try_borrow_mut() else {
+                return None;
+            };
+            if let Some(req_owner) = owner_filter
+                && let Some(rc) = opt.as_ref()
+                && rc.owner_id != req_owner
+            {
+                return None;
+            }
+            opt.take()
+        })
+        .ok()
+        .flatten();
+    if let Some(rc) = taken {
+        super::net_ops::reset_http_conn_pool();
+        rc.shutdown_inner(background);
+    } else if owner_filter.is_none() {
+        super::net_ops::reset_http_conn_pool();
+    }
+}
+
+/// Reset the VM thread's local Tokio reactor unconditionally (drops pending tasks cleanly on reset).
 #[cfg(feature = "net")]
 pub fn reset_local_net_reactor() {
-    let _ = LOCAL_NET_REACTOR.try_with(|cell| {
-        if let Ok(mut opt) = cell.try_borrow_mut() {
-            *opt = None;
-        }
-    });
+    reset_local_net_reactor_for(None, false);
 }
 
 /// Events delivered from background helper threads into the single-threaded VM turn loop.
@@ -531,11 +617,10 @@ impl EventLoop {
             if let Ok(ev) = self.rx.try_recv() {
                 return Some(ev);
             }
-            LOCAL_NET_REACTOR.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let reactor = opt.get_or_insert_with(LocalNetReactor::new);
-                reactor.wait_next(&mut self.rx, timeout)
-            })
+            // Clone `Rc` and release the TLS `RefCell` borrow BEFORE polling/parking so tasks can
+            // safely call `spawn_local_net` re-entrantly without panicking!
+            let reactor = get_or_init_local_reactor();
+            reactor.wait_next(&mut self.rx, timeout)
         }
         #[cfg(not(feature = "net"))]
         match self.rx.recv_timeout(timeout) {

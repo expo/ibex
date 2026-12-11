@@ -118,9 +118,11 @@ export function init(host, handle) {
     }
 
     // Streaming zero-copy Rust Hash & Hmac handles (`LLP 0031` Slice 1A):
-    // - 0 updates / 1 update uses direct one-shot `cryptoHash`/`cryptoHmac` with 0 handle table overhead.
-    // - 2+ updates upgrades lazily to an incremental Rust `StreamingHash`/`StreamingHmac` handle,
-    //   eliminating JS `Buffer.from` copies and `Buffer.concat` memory amplification.
+    // - Immutable JS strings defer Rust handle creation until a second update (0 handle overhead for
+    //   one-shot string hashing).
+    // - Mutable byte views (`Uint8Array`, `ArrayBuffer`, `DataView`) are consumed IMMEDIATELY into an
+    //   incremental Rust `StreamingHash`/`StreamingHmac` handle on `update()` / `new Hmac()` so
+    //   mutating or reusing the caller's buffer afterward NEVER corrupts the digest!
     class Hash {
       constructor(alg) {
         this._alg = String(alg).toLowerCase();
@@ -134,14 +136,24 @@ export function init(host, handle) {
         const chunk = toHostBytes(data, enc);
         if (this._id !== 0) {
           host.cryptoHashUpdate(this._id, chunk);
-        } else if (!this._hasFirst) {
+        } else if (!this._hasFirst && typeof chunk === "string") {
+          // Strings are immutable in JS: safe to hold for zero-handle one-shot digest().
           this._first = chunk;
           this._hasFirst = true;
         } else {
-          this._id = host.cryptoHashInit(this._alg);
-          host.cryptoHashUpdate(this._id, this._first);
+          const id = host.cryptoHashInit(this._alg);
+          try {
+            if (this._hasFirst) {
+              host.cryptoHashUpdate(id, this._first);
+            }
+            host.cryptoHashUpdate(id, chunk);
+          } catch (e) {
+            try { host.cryptoHashDigest(id); } catch (_) {}
+            throw e;
+          }
+          this._id = id;
           this._first = null;
-          host.cryptoHashUpdate(this._id, chunk);
+          this._hasFirst = false;
         }
         return this;
       }
@@ -156,6 +168,7 @@ export function init(host, handle) {
         } else {
           const first = this._hasFirst ? this._first : "";
           this._first = null;
+          this._hasFirst = false;
           raw = host.cryptoHash(this._alg, first);
         }
         const buf = new Buffer(raw.buffer, raw.byteOffset, raw.byteLength);
@@ -166,26 +179,43 @@ export function init(host, handle) {
     class Hmac {
       constructor(alg, key) {
         this._alg = String(alg).toLowerCase();
-        this._key = toHostBytes(key);
-        this._id = 0;
+        const k = toHostBytes(key);
+        this._done = false;
         this._first = null;
         this._hasFirst = false;
-        this._done = false;
+        if (typeof k === "string") {
+          // Immutable string key: defer Rust handle init unless mutable data or 2+ updates arrive.
+          this._key = k;
+          this._id = 0;
+        } else {
+          // Mutable key view: consume key into Rust immediately so later caller mutation cannot affect HMAC.
+          this._key = null;
+          this._id = host.cryptoHmacInit(this._alg, k);
+        }
       }
       update(data, enc) {
         if (this._done) throw new Error("Digest already called");
         const chunk = toHostBytes(data, enc);
         if (this._id !== 0) {
           host.cryptoHmacUpdate(this._id, chunk);
-        } else if (!this._hasFirst) {
+        } else if (!this._hasFirst && typeof chunk === "string") {
           this._first = chunk;
           this._hasFirst = true;
         } else {
-          this._id = host.cryptoHmacInit(this._alg, this._key);
+          const id = host.cryptoHmacInit(this._alg, this._key);
+          try {
+            if (this._hasFirst) {
+              host.cryptoHmacUpdate(id, this._first);
+            }
+            host.cryptoHmacUpdate(id, chunk);
+          } catch (e) {
+            try { host.cryptoHmacDigest(id); } catch (_) {}
+            throw e;
+          }
+          this._id = id;
           this._key = null;
-          host.cryptoHmacUpdate(this._id, this._first);
           this._first = null;
-          host.cryptoHmacUpdate(this._id, chunk);
+          this._hasFirst = false;
         }
         return this;
       }
@@ -201,6 +231,7 @@ export function init(host, handle) {
           const first = this._hasFirst ? this._first : "";
           const key = this._key;
           this._first = null;
+          this._hasFirst = false;
           this._key = null;
           raw = host.cryptoHmac(this._alg, key, first);
         }

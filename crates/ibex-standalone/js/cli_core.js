@@ -168,7 +168,7 @@ export function init(host) {
         encoding = byteOffset;
         byteOffset = 0;
       }
-      const rawOff = byteOffset === undefined ? 0 : byteOffset;
+      const rawOff = byteOffset === undefined ? 0 : Number(byteOffset);
       const off = rawOff < 0 ? Math.max(0, this.length + rawOff) : rawOff;
       if (typeof val === "number") return super.indexOf(val & 0xff, off);
       if (typeof val === "string") {

@@ -124,7 +124,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
             });
             #[cfg(feature = "net")]
-            crate::host::event_loop::reset_local_net_reactor();
+            crate::host::event_loop::reset_local_net_reactor_for(None, true);
             restore_tty_on_exit();
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();

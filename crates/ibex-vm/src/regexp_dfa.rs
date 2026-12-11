@@ -170,26 +170,41 @@ impl AsciiDfa {
             };
         }
         let nullable = self.is_accept(0);
+        let eof_nullable = self.is_accept_eof(0);
         let mut pos = start_pos;
         let mut failed_probe_budget = 64usize;
         while pos <= len {
             if !nullable && pos < len {
                 if let Some((b1, b2)) = self.first_simd && !self.bail_non_ascii {
+                    // Bound SIMD scan window strictly by remaining `steps_left` (16 bytes/step)
+                    // so fuel-limited callers never perform unbounded work before returning BudgetExceeded.
+                    let scan_cap = (*steps_left).saturating_mul(16).max(16);
+                    let scan_end = pos.saturating_add(scan_cap).min(len);
                     let found = if b1 == b2 {
-                        crate::simd::find_byte_simd(&hay[pos..], b1)
+                        crate::simd::find_byte_simd(&hay[pos..scan_end], b1)
                     } else {
-                        crate::simd::find_byte2_simd(&hay[pos..], b1, b2)
+                        crate::simd::find_byte2_simd(&hay[pos..scan_end], b1, b2)
                     };
                     match found {
                         Some(rel) => pos += rel,
+                        None if scan_end < len => {
+                            *steps_left = 0;
+                            return Some(Err(RegExpError::BudgetExceeded));
+                        }
                         None => {
-                            let tail_cost = ((len - start_pos) >> 4).max(1);
-                            if *steps_left < tail_cost {
-                                *steps_left = 0;
-                                return Some(Err(RegExpError::BudgetExceeded));
+                            if eof_nullable {
+                                // Pattern can match empty string at EOF (e.g., `/a|$/`): advance to `len`
+                                // instead of skipping the EOF check!
+                                pos = len;
+                            } else {
+                                let tail_cost = ((len - start_pos) >> 4).max(1);
+                                if *steps_left < tail_cost {
+                                    *steps_left = 0;
+                                    return Some(Err(RegExpError::BudgetExceeded));
+                                }
+                                *steps_left -= tail_cost;
+                                return Some(Ok(None));
                             }
-                            *steps_left -= tail_cost;
-                            return Some(Ok(None));
                         }
                     }
                 } else {
@@ -719,14 +734,17 @@ fn push_greedy_mask(nodes: &mut Vec<NfaNode>, mask: [u64; 2], min: usize) -> usi
 }
 
 /// Compact 24-byte outcome of `try_dfa_exec_latin1`: either a complete capture-free match span,
-/// a proven no-match/error, or a verified earliest candidate `start` for a capture-bearing pattern
-/// so the caller runs NFA `try_at(input, start)` on the **original unsliced input** (`LLP 0031` Fork 4).
+/// a proven no-match/error, a verified earliest candidate `start` for a capture-bearing pattern
+/// so the caller runs NFA `try_at(input, start)` on the **original unsliced input** (`LLP 0031` Fork 4),
+/// or `Fallback(used)` carrying the exact fuel already consumed before bailing (e.g. non-ASCII byte).
 pub(crate) enum DfaExecHint {
     MatchedSpan(usize, usize, usize),
     NoMatch(usize),
     Err(RegExpError, usize),
     /// Earliest matching `start` found by the capture-free DFA, plus DFA steps consumed.
     CandidateStart(usize, usize),
+    /// DFA bailed out (non-ASCII or repeated long failed probes); carries fuel already spent.
+    Fallback(usize),
 }
 
 /// Try `CompiledRegExp::dfa` on `RegExpInput::Latin1` for `exec_at_budgeted_with_scratch`.
@@ -746,7 +764,9 @@ pub(crate) fn try_dfa_exec_latin1(
     if dfa.has_captures {
         // Sound capture-bearing path (`LLP 0031` Fork 4):
         // Find exact earliest start (stop_on_first_accept = true) or prove no match in O(N).
-        let res = dfa.find_latin1(hay, start_index, sticky, false, &mut steps_left)?;
+        let Some(res) = dfa.find_latin1(hay, start_index, sticky, false, &mut steps_left) else {
+            return Some(DfaExecHint::Fallback(step_budget.saturating_sub(steps_left)));
+        };
         let used = step_budget.saturating_sub(steps_left);
         return match res {
             Ok(Some((start, _))) => Some(DfaExecHint::CandidateStart(start, used)),
@@ -754,7 +774,9 @@ pub(crate) fn try_dfa_exec_latin1(
             Err(e) => Some(DfaExecHint::Err(e, used)),
         };
     }
-    let res = dfa.find_latin1(hay, start_index, sticky, true, &mut steps_left)?;
+    let Some(res) = dfa.find_latin1(hay, start_index, sticky, true, &mut steps_left) else {
+        return Some(DfaExecHint::Fallback(step_budget.saturating_sub(steps_left)));
+    };
     let used = step_budget.saturating_sub(steps_left);
     match res {
         Ok(Some((start, end))) => Some(DfaExecHint::MatchedSpan(start, end, used)),
@@ -764,13 +786,15 @@ pub(crate) fn try_dfa_exec_latin1(
 }
 
 /// Try `CompiledRegExp::dfa` on `RegExpInput::Latin1` for `test_at_budgeted_with_scratch`.
+/// Handles BOTH capture-free patterns and capture-bearing patterns (including `/g`/`/y` via
+/// `CandidateStart`) in a single DFA pass without double-scanning or losing spent fuel!
 #[inline]
 pub(crate) fn try_dfa_test_latin1(
     c: &CompiledRegExp,
     input: crate::regexp::RegExpInput<'_>,
     start_index: usize,
     step_budget: usize,
-) -> Option<(Result<Option<usize>, RegExpError>, usize)> {
+) -> Option<DfaExecHint> {
     let dfa = c.dfa.as_ref()?;
     let crate::regexp::RegExpInput::Latin1(hay) = input else {
         return None;
@@ -778,14 +802,29 @@ pub(crate) fn try_dfa_test_latin1(
     let global = (c.flags & crate::regexp::FLAG_G) != 0;
     let sticky = (c.flags & crate::regexp::FLAG_Y) != 0;
     let need_exact = global || sticky;
-    if dfa.has_captures && need_exact {
-        // `/g` or `/y` `test()` needs exact `lastIndex = match.end`; let NFA compute exact end.
-        return None;
-    }
     let mut steps_left = step_budget;
-    let res = dfa.find_latin1(hay, start_index, sticky, need_exact, &mut steps_left)?;
+    if dfa.has_captures && need_exact {
+        // `/g` or `/y` `test()` needs exact `lastIndex = match.end`: find earliest candidate `start`
+        // once via DFA (or prove `NoMatch` in O(N)) and let NFA `try_at` compute exact `end`.
+        let Some(res) = dfa.find_latin1(hay, start_index, sticky, false, &mut steps_left) else {
+            return Some(DfaExecHint::Fallback(step_budget.saturating_sub(steps_left)));
+        };
+        let used = step_budget.saturating_sub(steps_left);
+        return match res {
+            Ok(Some((start, _))) => Some(DfaExecHint::CandidateStart(start, used)),
+            Ok(None) => Some(DfaExecHint::NoMatch(used)),
+            Err(e) => Some(DfaExecHint::Err(e, used)),
+        };
+    }
+    let Some(res) = dfa.find_latin1(hay, start_index, sticky, need_exact, &mut steps_left) else {
+        return Some(DfaExecHint::Fallback(step_budget.saturating_sub(steps_left)));
+    };
     let used = step_budget.saturating_sub(steps_left);
-    Some((res.map(|opt| opt.map(|(_, end)| end)), used))
+    match res {
+        Ok(Some((start, end))) => Some(DfaExecHint::MatchedSpan(start, end, used)),
+        Ok(None) => Some(DfaExecHint::NoMatch(used)),
+        Err(e) => Some(DfaExecHint::Err(e, used)),
+    }
 }
 
 /// Try `CompiledRegExp::dfa` on `RegExpInput::Latin1` for `exec_all_flat_budgeted_with_scratch`.
@@ -1006,6 +1045,8 @@ mod tests {
         let cases: &[(&str, &str, bool)] = &[
             (r"(a$)|(a)", "", true),
             (r"(a$)|(a)", "g", true),
+            (r"a|$", "", true),
+            (r"(a)|($)", "", true),
             (r"(a|ab)(b|)", "", true),
             (r"a(.*?)b", "", false), // MarkProgress/CheckProgress on lazy `*?` stays on NFA
             (r"a(.*?)b", "g", false),
@@ -1019,6 +1060,7 @@ mod tests {
             "",
             "a",
             "ab",
+            "bbb",
             "axbxb",
             "#a1b2c3",
             "#a1b2c",

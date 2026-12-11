@@ -255,6 +255,9 @@ impl CompiledRegExp {
                     steps_left = steps_left.saturating_sub(used);
                     dfa_candidate_start = Some(start);
                 }
+                crate::regexp_dfa::DfaExecHint::Fallback(used) => {
+                    steps_left = steps_left.saturating_sub(used);
+                }
             }
         }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
@@ -300,16 +303,8 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
-        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, steps_left) {
-            return (
-                r.0,
-                step_budget.saturating_sub(steps_left).saturating_add(r.1),
-            );
-        }
-        // For `/g`/`/y` `test()` on capture-bearing patterns, use DFA candidate start + unsliced `try_at`
-        // (and honor `Done(Ok(None) | Err(_))` immediately without re-scanning in NFA!).
         if let Some(hint) =
-            crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, steps_left)
+            crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, steps_left)
         {
             match hint {
                 crate::regexp_dfa::DfaExecHint::MatchedSpan(_, end, used) => {
@@ -339,6 +334,9 @@ impl CompiledRegExp {
                         Err(e) => Err(e),
                     };
                     return (res, step_budget.saturating_sub(steps_left));
+                }
+                crate::regexp_dfa::DfaExecHint::Fallback(used) => {
+                    steps_left = steps_left.saturating_sub(used);
                 }
             }
         }

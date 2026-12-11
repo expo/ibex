@@ -105,11 +105,87 @@ fn collect_readdir(
     Ok(())
 }
 
-/// Read a small regular file (<= 8 KiB) in 2 syscalls (`open` + `read` + `close`, skipping `fstat`
-/// and heap `Vec<u8>` allocation!). Returns `Ok(None)` if the file is > 8 KiB so caller falls back
-/// to `read_file_fast`.
 #[cfg(unix)]
-fn read_small_file_stack(path: &str) -> io::Result<Option<([u8; 8192], usize)>> {
+fn read_fd_into_vec_tail(fd: libc::c_int, initial: &[u8]) -> io::Result<Vec<u8>> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let st_ok = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0;
+    let remaining_hint = if st_ok {
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_size > initial.len() as libc::off_t
+        {
+            (st.st_size as usize).saturating_sub(initial.len())
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let mut buf = Vec::new();
+    let target_cap = initial.len().saturating_add(remaining_hint);
+    if target_cap > 0 {
+        buf.try_reserve_exact(target_cap)
+            .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory reading file"))?;
+    }
+    buf.extend_from_slice(initial);
+
+    // Read into spare capacity via raw `libc::read` and advance `len` strictly AFTER each read
+    // so `buf` never exposes uninitialized bytes as initialized.
+    if remaining_hint > 0 {
+        let mut to_read = remaining_hint;
+        while to_read > 0 {
+            let cur_len = buf.len();
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    buf.as_mut_ptr().add(cur_len) as *mut libc::c_void,
+                    to_read,
+                )
+            };
+            if n > 0 {
+                let n = n as usize;
+                // SAFETY: `libc::read` initialized `cur_len..cur_len + n` within reserved capacity.
+                unsafe { buf.set_len(cur_len + n) };
+                to_read -= n;
+            } else if n == 0 {
+                return Ok(buf);
+            } else {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // Drain to EOF (handles files that grew after `fstat`, FIFOs, `/proc/*`, and special files).
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+    Ok(buf)
+}
+
+/// Read a file on Unix in one `open`, using a caller-owned zero-heap-allocation 8 KiB stack buffer
+/// for small files and seamlessly continuing on the SAME open fd if the file/pipe exceeds 8 KiB
+/// (never closing and reopening, which would drop the first 8 KiB on FIFOs/pipes or race renames!).
+#[cfg(unix)]
+fn read_file_stack_or_heap(path: &str, stack_buf: &mut [u8; 8192]) -> io::Result<Result<usize, Vec<u8>>> {
     use std::ffi::CString;
     let Ok(c_path) = CString::new(path) else {
         return Err(io::Error::new(
@@ -121,162 +197,71 @@ fn read_small_file_stack(path: &str) -> io::Result<Option<([u8; 8192], usize)>> 
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut buf = [0u8; 8192];
     let mut off = 0usize;
-    loop {
+    let res = loop {
         let n = unsafe {
             libc::read(
                 fd,
-                buf.as_mut_ptr().add(off) as *mut libc::c_void,
-                buf.len() - off,
+                stack_buf.as_mut_ptr().add(off) as *mut libc::c_void,
+                stack_buf.len() - off,
             )
         };
         if n > 0 {
             off += n as usize;
-            if off == buf.len() {
-                // Might have more bytes; fall back cleanly to `read_file_fast`.
-                unsafe { libc::close(fd) };
-                return Ok(None);
+            if off == stack_buf.len() {
+                // Keep the SAME open fd and continue reading into a `Vec<u8>` seeded with `stack_buf`.
+                break read_fd_into_vec_tail(fd, stack_buf).map(Err);
             }
         } else if n == 0 {
-            unsafe { libc::close(fd) };
-            return Ok(Some((buf, off)));
+            break Ok(Ok(off));
         } else {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            unsafe { libc::close(fd) };
-            return Err(e);
+            break Err(e);
         }
-    }
+    };
+    unsafe { libc::close(fd) };
+    res
 }
 
-/// Fast exact-size file reader avoiding `fs::read`'s extra zero-fill & reallocs on large files.
+/// Fast exact-size file reader avoiding `fs::read`'s extra zero-fill & reallocs on large files
+/// while keeping every exposed byte strictly initialized.
 fn read_file_fast(path: &str) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::ffi::CString;
         let Ok(c_path) = CString::new(path) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains NUL byte",
+            ));
         };
         let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let st_ok = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0;
-        let len = if st_ok {
-            let st = unsafe { st.assume_init() };
-            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-                unsafe { libc::close(fd) };
-                return Err(io::Error::from_raw_os_error(libc::EISDIR));
-            }
-            if st.st_size > 0 { st.st_size as usize } else { 0 }
-        } else {
-            0
-        };
-        let res = if len > 0 {
-            let mut buf: Vec<u8> = Vec::with_capacity(len);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                buf.set_len(len);
-            }
-            let mut off = 0usize;
-            while off < len {
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        buf.as_mut_ptr().add(off) as *mut libc::c_void,
-                        len - off,
-                    )
-                };
-                if n > 0 {
-                    off += n as usize;
-                } else if n == 0 {
-                    break;
-                } else {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    unsafe { libc::close(fd) };
-                    return Err(e);
-                }
-            }
-            buf.truncate(off);
-            if off == len {
-                let mut extra = [0u8; 64];
-                loop {
-                    let n = unsafe {
-                        libc::read(fd, extra.as_mut_ptr() as *mut libc::c_void, extra.len())
-                    };
-                    if n > 0 {
-                        buf.extend_from_slice(&extra[..n as usize]);
-                    } else if n == 0 {
-                        break;
-                    } else {
-                        let e = io::Error::last_os_error();
-                        if e.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        unsafe { libc::close(fd) };
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(buf)
-        } else {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let n = unsafe {
-                    libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
-                };
-                if n > 0 {
-                    buf.extend_from_slice(&chunk[..n as usize]);
-                } else if n == 0 {
-                    break;
-                } else {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    unsafe { libc::close(fd) };
-                    return Err(e);
-                }
-            }
-            Ok(buf)
-        };
+        let res = read_fd_into_vec_tail(fd, &[]);
         unsafe { libc::close(fd) };
         res
     }
     #[cfg(not(unix))]
     {
         let mut f = File::open(path)?;
-        let len = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        let len = f
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0);
+        let mut buf = Vec::new();
         if len > 0 {
-            let mut buf = Vec::with_capacity(len);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                buf.set_len(len);
-            }
-            let mut off = 0usize;
-            while off < len {
-                match f.read(&mut buf[off..]) {
-                    Ok(0) => break,
-                    Ok(n) => off += n,
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            buf.truncate(off);
-            Ok(buf)
-        } else {
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
-            Ok(buf)
+            buf.try_reserve_exact(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "out of memory reading file"))?;
         }
+        f.read_to_end(&mut buf)?;
+        Ok(buf)
     }
 }
 
@@ -328,22 +313,29 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     Some(&path),
                 ));
             }
-            // Fast stack-buffer path for small files <= 16 KiB: zero heap `Vec<u8>` malloc/free!
+            // Fast single-open stack-buffer path for small files (< 8 KiB): zero heap `Vec<u8>`
+            // malloc/free, seamlessly continuing on the same fd if >= 8 KiB!
             #[cfg(unix)]
-            if let Some(bytes_len_and_buf) = read_small_file_stack(&path)
-                .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?
-            {
-                let (buf, n) = bytes_len_and_buf;
-                let slice = &buf[..n];
-                if ibex_vm::string::is_all_ascii(slice) {
-                    return vm
-                        .alloc_ascii_fast(slice)
-                        .map(Value::from_string)
-                        .map_err(|_| throw_io(vm, "Out of memory allocating string"));
+            let bytes = {
+                let mut stack_buf = [0u8; 8192];
+                match read_file_stack_or_heap(&path, &mut stack_buf)
+                    .map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?
+                {
+                    Ok(n) => {
+                        let slice = &stack_buf[..n];
+                        if ibex_vm::string::is_all_ascii(slice) {
+                            return vm
+                                .alloc_ascii_fast(slice)
+                                .map(Value::from_string)
+                                .map_err(|_| throw_io(vm, "Out of memory allocating string"));
+                        }
+                        let s = String::from_utf8_lossy(slice);
+                        return alloc_str_val(vm, &s);
+                    }
+                    Err(v) => v,
                 }
-                let s = String::from_utf8_lossy(slice);
-                return alloc_str_val(vm, &s);
-            }
+            };
+            #[cfg(not(unix))]
             let bytes =
                 read_file_fast(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             if ibex_vm::string::is_all_ascii(&bytes) {
@@ -363,28 +355,66 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         OP_FS_WRITE_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            // Write with `.truncate(false)` then `set_len(bytes.len())` so overwriting an existing
-            // file reuses allocated blocks on Linux ext4 (5-6x faster on large files, matching Bun).
-            let res = with_bytes(vm, data_val, |bytes| -> io::Result<()> {
+            // Open with `.truncate(false)` so overwriting a regular file reuses allocated blocks
+            // on Linux ext4 (~5-6x faster on large files, matching Bun), while guarding non-regular
+            // files (FIFOs, `/dev/null`, sockets) via `f.metadata()` and truncating cleanly on
+            // partial write errors so stale trailing bytes are never left behind.
+            let res = with_bytes(vm, data_val, |bytes| -> Result<(), (&'static str, io::Error)> {
                 let mut f = OpenOptions::new()
                     .write(true)
                     .create(true)
                     .truncate(false)
-                    .open(&path)?;
-                f.write_all(bytes)?;
-                f.set_len(bytes.len() as u64)
+                    .open(&path)
+                    .map_err(|e| ("open", e))?;
+                let meta = f.metadata().ok();
+                let is_reg = meta.as_ref().is_some_and(|m| m.is_file());
+                let old_len = meta.as_ref().map_or(0, |m| m.len());
+                let mut written = 0usize;
+                while written < bytes.len() {
+                    match f.write(&bytes[written..]) {
+                        Ok(0) => {
+                            if is_reg {
+                                let _ = f.set_len(written as u64);
+                            }
+                            return Err((
+                                "write",
+                                io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "failed to write whole buffer",
+                                ),
+                            ));
+                        }
+                        Ok(n) => written += n,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            if is_reg {
+                                let _ = f.set_len(written as u64);
+                            }
+                            return Err(("write", e));
+                        }
+                    }
+                }
+                if is_reg && old_len > bytes.len() as u64 {
+                    f.set_len(bytes.len() as u64)
+                        .map_err(|e| ("ftruncate", e))?;
+                }
+                Ok(())
             })?;
-            res.map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
+            res.map_err(|(sys, e)| throw_errno(vm, &e, sys, Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
         OP_FS_APPEND_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let data_val = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let res = with_bytes(vm, data_val, |bytes| -> io::Result<()> {
-                let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-                f.write_all(bytes)
+            let res = with_bytes(vm, data_val, |bytes| -> Result<(), (&'static str, io::Error)> {
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .map_err(|e| ("open", e))?;
+                f.write_all(bytes).map_err(|e| ("write", e))
             })?;
-            res.map_err(|e| throw_errno(vm, &e, "write", Some(&path)))?;
+            res.map_err(|(sys, e)| throw_errno(vm, &e, sys, Some(&path)))?;
             Ok(Value::UNDEFINED)
         }
         OP_FS_EXISTS => {

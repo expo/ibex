@@ -111,23 +111,34 @@ impl StreamingHmac {
 }
 
 thread_local! {
-    static HASH_HANDLES: RefCell<HashMap<u32, StreamingHash>> = RefCell::new(HashMap::new());
-    static HMAC_HANDLES: RefCell<HashMap<u32, StreamingHmac>> = RefCell::new(HashMap::new());
-    static NEXT_CRYPTO_ID: Cell<u32> = const { Cell::new(1) };
+    static HASH_HANDLES: RefCell<HashMap<u64, StreamingHash>> = RefCell::new(HashMap::new());
+    static HMAC_HANDLES: RefCell<HashMap<u64, StreamingHmac>> = RefCell::new(HashMap::new());
+    static NEXT_CRYPTO_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 pub fn reset_crypto_handles() {
     HASH_HANDLES.with(|m| m.borrow_mut().clear());
     HMAC_HANDLES.with(|m| m.borrow_mut().clear());
-    NEXT_CRYPTO_ID.with(|n| n.set(1));
+    // Do NOT reset NEXT_CRYPTO_ID back to 1 so stale handles from an earlier VM on the same
+    // thread can never alias a freshly created handle in a newer VM.
 }
 
-fn next_id() -> u32 {
+fn next_id() -> u64 {
     NEXT_CRYPTO_ID.with(|n| {
         let cur = n.get();
-        n.set(cur.wrapping_add(1).max(1));
+        // Stay within exact IEEE-754 safe integer range (`< 2^53`).
+        let next = if cur >= ((1u64 << 53) - 1) { 1 } else { cur + 1 };
+        n.set(next);
         cur
     })
+}
+
+fn crypto_id_arg(args: &[Value]) -> Option<u64> {
+    let f = args.first().and_then(|v| v.as_f64())?;
+    if !f.is_finite() || f < 1.0 || f > ((1u64 << 53) - 1) as f64 {
+        return None;
+    }
+    Some(f as u64)
 }
 
 fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
@@ -208,8 +219,11 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     Err(msg) => Err(throw_io(vm, msg)),
                 };
             }
-            let a = with_bytes(vm, a_v, |s| s.to_vec())?;
-            let eq = with_bytes(vm, b_v, |b| {
+            let mut scope = vm.root_scope();
+            let h_b = scope.root(b_v);
+            let a = with_bytes(scope.vm(), a_v, |s| s.to_vec())?;
+            let b_live = scope.get(h_b);
+            let eq = with_bytes(scope.vm(), b_live, |b| {
                 if a.len() != b.len() {
                     return Err("timingSafeEqual: length mismatch");
                 }
@@ -217,42 +231,52 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             })?;
             match eq {
                 Ok(v) => Ok(Value::from_bool(v)),
-                Err(msg) => Err(throw_io(vm, msg)),
+                Err(msg) => Err(throw_io(scope.vm(), msg)),
             }
         }
         OP_CRYPTO_HASH => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let alg_lc = alg.to_ascii_lowercase();
             let data_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let digest = with_bytes(vm, data_v, |data| match alg_lc.as_str() {
+            let mut scope = vm.root_scope();
+            let h_data = scope.root(data_v);
+            let alg = to_string_val(scope.vm(), args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            let alg_lc = alg.to_ascii_lowercase();
+            let data_live = scope.get(h_data);
+            let digest = with_bytes(scope.vm(), data_live, |data| match alg_lc.as_str() {
                 "sha1" | "sha-1" => Ok(Sha1::digest(data).to_vec()),
                 "sha256" | "sha-256" => Ok(Sha256::digest(data).to_vec()),
                 "sha384" | "sha-384" => Ok(Sha384::digest(data).to_vec()),
                 "sha512" | "sha-512" => Ok(Sha512::digest(data).to_vec()),
                 other => Err(format!("unsupported hash algorithm: {other}")),
             })?
-            .map_err(|e| throw_io(vm, &e))?;
-            alloc_u8_array(vm, digest)
+            .map_err(|e| throw_io(scope.vm(), &e))?;
+            alloc_u8_array(scope.vm(), digest)
         }
         OP_CRYPTO_HMAC => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let alg_lc = alg.to_ascii_lowercase();
             let key_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let data_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let mut h = with_bytes(vm, key_v, |key| StreamingHmac::new(&alg_lc, key))?
-                .map_err(|e| throw_io(vm, &e))?;
-            with_bytes(vm, data_v, |data| h.update(data))?;
-            alloc_u8_array(vm, h.finalize())
+            let mut scope = vm.root_scope();
+            let h_key = scope.root(key_v);
+            let h_data = scope.root(data_v);
+            let alg = to_string_val(scope.vm(), args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            let alg_lc = alg.to_ascii_lowercase();
+            let key_live = scope.get(h_key);
+            let mut h = with_bytes(scope.vm(), key_live, |key| StreamingHmac::new(&alg_lc, key))?
+                .map_err(|e| throw_io(scope.vm(), &e))?;
+            let data_live = scope.get(h_data);
+            with_bytes(scope.vm(), data_live, |data| h.update(data))?;
+            alloc_u8_array(scope.vm(), h.finalize())
         }
         OP_CRYPTO_HASH_INIT => {
             let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let h = StreamingHash::new(&alg.to_ascii_lowercase()).map_err(|e| throw_io(vm, &e))?;
             let id = next_id();
             HASH_HANDLES.with(|m| m.borrow_mut().insert(id, h));
-            Ok(Value::from_i32(id as i32))
+            Ok(Value::from_f64(id as f64))
         }
         OP_CRYPTO_HASH_UPDATE => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+            let Some(id) = crypto_id_arg(args) else {
+                return Err(throw_io(vm, "Digest already called"));
+            };
             let data_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let ok = with_bytes(vm, data_v, |data| {
                 HASH_HANDLES.with(|m| {
@@ -270,25 +294,30 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             Ok(Value::UNDEFINED)
         }
         OP_CRYPTO_HASH_DIGEST => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
-            let h = HASH_HANDLES.with(|m| m.borrow_mut().remove(&id));
+            let h = crypto_id_arg(args)
+                .and_then(|id| HASH_HANDLES.with(|m| m.borrow_mut().remove(&id)));
             let Some(h) = h else {
                 return Err(throw_io(vm, "Digest already called"));
             };
             alloc_u8_array(vm, h.finalize())
         }
         OP_CRYPTO_HMAC_INIT => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let alg_lc = alg.to_ascii_lowercase();
             let key_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let h = with_bytes(vm, key_v, |key| StreamingHmac::new(&alg_lc, key))?
-                .map_err(|e| throw_io(vm, &e))?;
+            let mut scope = vm.root_scope();
+            let h_key = scope.root(key_v);
+            let alg = to_string_val(scope.vm(), args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            let alg_lc = alg.to_ascii_lowercase();
+            let key_live = scope.get(h_key);
+            let h = with_bytes(scope.vm(), key_live, |key| StreamingHmac::new(&alg_lc, key))?
+                .map_err(|e| throw_io(scope.vm(), &e))?;
             let id = next_id();
             HMAC_HANDLES.with(|m| m.borrow_mut().insert(id, h));
-            Ok(Value::from_i32(id as i32))
+            Ok(Value::from_f64(id as f64))
         }
         OP_CRYPTO_HMAC_UPDATE => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+            let Some(id) = crypto_id_arg(args) else {
+                return Err(throw_io(vm, "Digest already called"));
+            };
             let data_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let ok = with_bytes(vm, data_v, |data| {
                 HMAC_HANDLES.with(|m| {
@@ -306,8 +335,8 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             Ok(Value::UNDEFINED)
         }
         OP_CRYPTO_HMAC_DIGEST => {
-            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
-            let h = HMAC_HANDLES.with(|m| m.borrow_mut().remove(&id));
+            let h = crypto_id_arg(args)
+                .and_then(|id| HMAC_HANDLES.with(|m| m.borrow_mut().remove(&id)));
             let Some(h) = h else {
                 return Err(throw_io(vm, "Digest already called"));
             };
@@ -331,10 +360,18 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             let iters = raw_iters as u32;
             let keylen = raw_keylen as usize;
-            let alg = to_string_val(vm, args.get(4).copied().unwrap_or(Value::UNDEFINED))?;
+            let mut scope = vm.root_scope();
+            let h_pass = scope.root(pass_v);
+            let h_salt = scope.root(salt_v);
+            let alg = to_string_val(scope.vm(), args.get(4).copied().unwrap_or(Value::UNDEFINED))?;
             let alg_lc = alg.to_ascii_lowercase();
+            let pass_live = scope.get(h_pass);
+            let salt_live = scope.get(h_salt);
             let mut out = vec![0u8; keylen];
-            let fast = match (try_borrow_raw_bytes(vm, pass_v), try_borrow_raw_bytes(vm, salt_v)) {
+            let fast = match (
+                try_borrow_raw_bytes(scope.vm_ref(), pass_live),
+                try_borrow_raw_bytes(scope.vm_ref(), salt_live),
+            ) {
                 (Ok(Some(pass)), Ok(Some(salt))) => {
                     Some(run_pbkdf2(&alg_lc, pass, salt, iters, &mut out))
                 }
@@ -344,38 +381,46 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let res: Result<(), String> = match fast {
                 Some(r) => r,
                 None => {
-                    let pass = with_bytes(vm, pass_v, |s| s.to_vec())?;
-                    with_bytes(vm, salt_v, |salt| {
+                    let pass = with_bytes(scope.vm(), pass_live, |s| s.to_vec())?;
+                    let salt_live2 = scope.get(h_salt);
+                    with_bytes(scope.vm(), salt_live2, |salt| {
                         run_pbkdf2(&alg_lc, &pass, salt, iters, &mut out)
                     })?
                 }
             };
-            res.map_err(|e| throw_io(vm, &e))?;
-            alloc_u8_array(vm, out)
+            res.map_err(|e| throw_io(scope.vm(), &e))?;
+            alloc_u8_array(scope.vm(), out)
         }
         OP_CRYPTO_HKDF => {
-            let alg = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            let ikm_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let salt_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+            let info_v = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+            let mut scope = vm.root_scope();
+            let h_ikm = scope.root(ikm_v);
+            let h_salt = scope.root(salt_v);
+            let h_info = scope.root(info_v);
+            let alg = to_string_val(scope.vm(), args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let alg_lc = alg.to_ascii_lowercase();
             let max_keylen: usize = match alg_lc.as_str() {
                 "sha1" | "sha-1" => 255 * 20,
                 "sha256" | "sha-256" => 255 * 32,
                 "sha384" | "sha-384" => 255 * 48,
                 "sha512" | "sha-512" => 255 * 64,
-                other => return Err(throw_io(vm, &format!("unsupported hkdf digest: {other}"))),
+                other => return Err(throw_io(scope.vm(), &format!("unsupported hkdf digest: {other}"))),
             };
             let raw_keylen = args.get(4).and_then(|v| v.as_f64()).unwrap_or(32.0);
             if !raw_keylen.is_finite() || raw_keylen < 0.0 || raw_keylen > max_keylen as f64 {
-                return Err(throw_io(vm, "hkdf: keylen out of RFC 5869 range"));
+                return Err(throw_io(scope.vm(), "hkdf: keylen out of RFC 5869 range"));
             }
             let keylen = raw_keylen as usize;
-            let ikm_v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let salt_v = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            let info_v = args.get(3).copied().unwrap_or(Value::UNDEFINED);
+            let ikm_live = scope.get(h_ikm);
+            let salt_live = scope.get(h_salt);
+            let info_live = scope.get(h_info);
             let mut out = vec![0u8; keylen];
             let fast = match (
-                try_borrow_raw_bytes(vm, ikm_v),
-                try_borrow_raw_bytes(vm, salt_v),
-                try_borrow_raw_bytes(vm, info_v),
+                try_borrow_raw_bytes(scope.vm_ref(), ikm_live),
+                try_borrow_raw_bytes(scope.vm_ref(), salt_live),
+                try_borrow_raw_bytes(scope.vm_ref(), info_live),
             ) {
                 (Ok(Some(ikm)), Ok(Some(salt)), Ok(Some(info))) => {
                     Some(Ok(run_hkdf(&alg_lc, ikm, salt, info, &mut out)))
@@ -385,17 +430,19 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             };
             let ok = match fast {
                 Some(Ok(b)) => b,
-                Some(Err(e)) => return Err(throw_io(vm, e)),
+                Some(Err(e)) => return Err(throw_io(scope.vm(), e)),
                 None => {
-                    let ikm = with_bytes(vm, ikm_v, |s| s.to_vec())?;
-                    let salt = with_bytes(vm, salt_v, |s| s.to_vec())?;
-                    with_bytes(vm, info_v, |info| run_hkdf(&alg_lc, &ikm, &salt, info, &mut out))?
+                    let ikm = with_bytes(scope.vm(), ikm_live, |s| s.to_vec())?;
+                    let salt_live2 = scope.get(h_salt);
+                    let salt = with_bytes(scope.vm(), salt_live2, |s| s.to_vec())?;
+                    let info_live2 = scope.get(h_info);
+                    with_bytes(scope.vm(), info_live2, |info| run_hkdf(&alg_lc, &ikm, &salt, info, &mut out))?
                 }
             };
             if !ok {
-                return Err(throw_io(vm, "hkdf expand failed"));
+                return Err(throw_io(scope.vm(), "hkdf expand failed"));
             }
-            alloc_u8_array(vm, out)
+            alloc_u8_array(scope.vm(), out)
         }
         _ => Ok(Value::UNDEFINED),
     }

@@ -258,13 +258,17 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
 
     // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml/PostCSS).
     // Include exact fixed length `(min_len, max_len)` in `aux` when derivable (`/^#[0-9a-fA-F]{6}$/`)
-    // so C fast path rejects wrong-length strings before calling Rust!
+    // and `!unicode` (under `/u`, astral code points occupy 2 UTF-16 code units).
     if c.anchored_start && !multiline && c.has_first_ascii_mask {
-        let aux = match extract_exact_anchored_len(&c.ops) {
-            Some((min_l, max_l)) if min_l >= 1 && max_l <= 255 => {
-                (min_l as u32) | ((max_l as u32) << 8)
+        let aux = if !unicode {
+            match extract_exact_anchored_len(&c.ops) {
+                Some((min_l, max_l)) if min_l >= 1 && max_l <= 255 => {
+                    (min_l as u32) | ((max_l as u32) << 8)
+                }
+                _ => 0,
             }
-            _ => 0,
+        } else {
+            0
         };
         return RegExpFastEntry {
             mask_lo: c.first_ascii_mask[0],
