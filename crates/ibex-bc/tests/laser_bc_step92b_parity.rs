@@ -677,3 +677,99 @@ fn step_111_structure_aware_10000_closure_graph_differential_fuzz() {
         "[Step 11.1 10,000-case closure-graph fuzz] BothAccept={both_accept} | BothReject={both_reject} | ExactKindChecked={kind_checked} | Mismatches=0 | Traps=0"
     );
 }
+
+#[test]
+fn step_120c_sparse_non_any_register_word_boundaries_63_64_127_128_191_192_255() {
+    // Laser LLP 0027.000 Step 12.0c: sparse `Mask256` `non_any` bitset boundary parity
+    // across all four 64-bit word transitions (`63/64`, `127/128`, `191/192`, `255`), exercising:
+    //  - unvisited leader sparse copy (`sparse_copy_word_to_leader`),
+    //  - visited leader union join (`dm | inc_word`, incl. Cell+Any -> Any clearing the bit, AND
+    //    ConstStr(s0)+ConstStr(s1) -> Any clearing the bit, AND Closure(mask1)+Closure(mask2)
+    //    keeping the bit set while changing the semantic slot!),
+    //  - `load_leader_state` clearing stale bits in high words (`w1`, `w2`, `w3`)!
+    let make_boundary_mod = |escape_high_reg: Option<u8>, clear_on_join: bool| {
+        let mut mb = ModuleBuilder::new();
+        let s_main = mb.intern_string("main");
+        let s_a = mb.intern_string("a");
+        let s_b = mb.intern_string("b");
+        let mut e = Emitter::new();
+
+        // Populate non-Any types (Cell, Object, ConstStr) straddling every 64-bit word boundary!
+        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        for &r in &[63u8, 64, 127, 128, 191, 192, 255] {
+            e.emit_u8_u8(Opcode::NewCell, r, 0);
+        }
+        e.emit_u8_u16(Opcode::LoadStr16, 62, s_a as u16);
+        e.emit_u8_u16(Opcode::LoadStr16, 129, s_a as u16);
+        e.emit_u8_u16(Opcode::LoadStr16, 190, s_a as u16);
+        e.emit_u8_u16(Opcode::LoadStr16, 254, s_a as u16);
+
+        let j_else = e.emit_jcond1(Opcode::JFalse, 0);
+        // Then-branch: optionally clobber high-word boundary cells to Any (or different ConstStr)
+        if clear_on_join {
+            for &r in &[64u8, 128, 192, 255] {
+                e.emit_u8_i8(Opcode::LoadI8, r, 2);
+            }
+            e.emit_u8_u16(Opcode::LoadStr16, 254, s_b as u16);
+        }
+        let j_join = e.emit_jmp(Opcode::Jmp);
+
+        let l_else = e.pos();
+        e.patch_i16(j_else.0, j_else.1, l_else);
+        // Else-branch: set an extra high-word Cell at 253 that does NOT exist in then-branch
+        e.emit_u8_u8(Opcode::NewCell, 253, 0);
+
+        let l_join = e.pos();
+        e.patch_i16(j_join.0, j_join.1, l_join);
+
+        // Post-join: LoadCell on surviving cells (63, 127, 191) and optionally on joined/clobbered reg!
+        e.emit_u8_u8(Opcode::LoadCell, 1, 63);
+        e.emit_u8_u8(Opcode::LoadCell, 2, 127);
+        e.emit_u8_u8(Opcode::LoadCell, 3, 191);
+        if let Some(bad_r) = escape_high_reg {
+            // Return a Cell (inst.cell_escape) OR LoadCell on a joined-to-Any reg (inst.cell_type)!
+            if clear_on_join {
+                e.emit_u8_u8(Opcode::LoadCell, 4, bad_r);
+                e.emit_u8(Opcode::Ret, 4);
+            } else {
+                e.emit_u8(Opcode::Ret, bad_r);
+            }
+        } else {
+            e.emit_u8(Opcode::Ret, 1);
+        }
+
+        mb.add_function(FuncBuild {
+            name_str: s_main,
+            num_regs: 256,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(0);
+        mb.finish()
+    };
+
+    // Valid high-word joins (both keeping and clearing bits across w0..w3)
+    assert_fn_parity_exact_kind(&make_boundary_mod(None, false), 0, "word_bounds_ok_keep");
+    assert_fn_parity_exact_kind(&make_boundary_mod(None, true), 0, "word_bounds_ok_clear");
+
+    // Cell escape at EVERY boundary register (63, 64, 127, 128, 191, 192, 255) -> inst.cell_escape!
+    for &r in &[63u8, 64, 127, 128, 191, 192, 255] {
+        assert_fn_parity_exact_kind(
+            &make_boundary_mod(Some(r), false),
+            0,
+            &format!("word_bounds_escape_r{r}"),
+        );
+    }
+    // LoadCell on registers joined Cell+Any -> Any across w1, w2, w3 (64, 128, 192, 255, 253) -> inst.cell_type!
+    for &r in &[64u8, 128, 192, 253, 255] {
+        assert_fn_parity_exact_kind(
+            &make_boundary_mod(Some(r), true),
+            0,
+            &format!("word_bounds_cleared_cell_r{r}"),
+        );
+    }
+}

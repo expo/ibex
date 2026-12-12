@@ -92,27 +92,27 @@ for cf in "$A1_DIR/std.utf8.c" "$A1_DIR/ascii_simd.c" "$A1_DIR/ibsl_v1.c"; do
   ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
 done
 
-# 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_types + ibc_cfg) if present.
+# 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_types + ibc_cfg + ibc_upvals) if present.
 if [[ "$HAS_A2" -eq 1 ]]; then
   A2_DIR="$TMP_OUT/a2"
   mkdir -p "$A2_DIR"
-  A2_JSON="$(run_laser build targets/target_a2_ibc/laser/ibc_cfg.lsr --std-dir std --release --lean --symbol-prefix ibex_bc_ --emit-abi "$A2_DIR" --json)"
+  A2_JSON="$(run_laser build targets/target_a2_ibc/laser/ibc_upvals.lsr --std-dir std --release --lean --symbol-prefix ibex_bc_ --emit-abi "$A2_DIR" --json)"
   echo "[sync-laser] A2 ibc_*: $A2_JSON"
   python3 - "$A2_JSON" <<'PY'
 import json, sys
 a2 = json.loads(sys.argv[1])
-assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 718, f"A2 Lean coverage regressed: {a2}"
+assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 750, f"A2 Lean coverage regressed: {a2}"
 assert a2["checks_emitted"] == 0, f"A2 checks_emitted must be 0: {a2}"
 print(f"[sync-laser] A2 Lean coverage verified: {a2['lean_approved']}/{a2['lean_total']}")
 PY
-  for cf in "$A2_DIR/std.utf8.c" "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_types.c" "$A2_DIR/ibc_cfg.c"; do
+  for cf in "$A2_DIR/std.utf8.c" "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_types.c" "$A2_DIR/ibc_cfg.c" "$A2_DIR/ibc_upvals.c"; do
     grep -q '^#include "laser_rt.h"$' "$cf" || { echo "error: missing #include \"laser_rt.h\" in $cf" >&2; exit 1; }
     ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
   done
   cmp -s "$A1_DIR/laser_rt.h" "$A2_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A2" >&2; exit 1; }
 fi
 
-# 4. Optionally build A3 (`ibex-vm`) if present on this branch.
+# 4. Optionally build A3 (`ibex-vm` dispatch inline header) + A4 (`ibex-vm` portable v128 SIMD) if present.
 if [[ "$HAS_A3" -eq 1 ]]; then
   A3_DIR="$TMP_OUT/a3"
   mkdir -p "$A3_DIR"
@@ -124,6 +124,18 @@ a3 = json.loads(sys.argv[1])
 assert a3["lean_approved"] == a3["lean_total"] and a3["lean_total"] >= 11, f"A3 Lean coverage regressed: {a3}"
 print(f"[sync-laser] A3 Lean coverage verified: {a3['lean_approved']}/{a3['lean_total']}")
 PY
+  A4_JSON="$(run_laser build targets/target_a4_vm_simd/laser/vm_simd.lsr --release --lean --symbol-prefix ibex_vm_simd_ --emit-abi "$A3_DIR" --json)"
+  echo "[sync-laser] A4 vm_simd: $A4_JSON"
+  python3 - "$A4_JSON" <<'PY'
+import json, sys
+a4 = json.loads(sys.argv[1])
+assert a4["lean_approved"] == a4["lean_total"] and a4["lean_total"] >= 115, f"A4 Lean coverage regressed: {a4}"
+assert a4["checks_emitted"] == 0, f"A4 checks_emitted must be 0: {a4}"
+print(f"[sync-laser] A4 Lean coverage verified: {a4['lean_approved']}/{a4['lean_total']}")
+PY
+  grep -q '^#include "laser_rt.h"$' "$A3_DIR/vm_simd.c" || { echo "error: missing #include \"laser_rt.h\" in vm_simd.c" >&2; exit 1; }
+  ! grep -q '^#define LASER_RT_H$' "$A3_DIR/vm_simd.c" || { echo "error: duplicated LASER_RT_H in vm_simd.c" >&2; exit 1; }
+  cmp -s "$A1_DIR/laser_rt.h" "$A3_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A4" >&2; exit 1; }
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
@@ -135,7 +147,13 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
       exit 1
     }
   fi
-  [[ "$HAS_A3" -eq 1 ]] && diff -u "$IBEX_ROOT/crates/ibex-vm/src/laser/dispatch_arith_laser.h" "$A3_DIR/dispatch_arith_laser.h"
+  if [[ "$HAS_A3" -eq 1 ]]; then
+    diff -ru "$IBEX_ROOT/crates/ibex-vm/src/laser" "$A3_DIR"
+    cmp -s "$IBEX_ROOT/crates/ibex-seam/src/laser/laser_rt.h" "$IBEX_ROOT/crates/ibex-vm/src/laser/laser_rt.h" || {
+      echo "error: ibex-seam/src/laser/laser_rt.h and ibex-vm/src/laser/laser_rt.h drifted!" >&2
+      exit 1
+    }
+  fi
   echo "[sync-laser] --check-only PASSED (100% byte-identical + laser_rt.h parity verified)"
   exit 0
 fi
@@ -150,7 +168,8 @@ if [[ "$HAS_A2" -eq 1 ]]; then
 fi
 if [[ "$HAS_A3" -eq 1 ]]; then
   mkdir -p "$IBEX_ROOT/crates/ibex-vm/src/laser"
-  cp "$A3_DIR/dispatch_arith_laser.h" "$IBEX_ROOT/crates/ibex-vm/src/laser/dispatch_arith_laser.h"
+  rm -f "$IBEX_ROOT/crates/ibex-vm/src/laser/"*
+  cp "$A3_DIR"/* "$IBEX_ROOT/crates/ibex-vm/src/laser/"
 fi
 
 echo "[sync-laser] synced Laser artifacts from laserc@$LASER_SHA successfully."

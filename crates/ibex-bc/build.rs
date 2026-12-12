@@ -9,6 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/laser/ibc_decode.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_types.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_cfg.c");
+    println!("cargo:rerun-if-changed=src/laser/ibc_upvals.c");
     println!("cargo:rerun-if-env-changed=CFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_FUZZING");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
@@ -57,7 +58,8 @@ fn main() {
             build
                 .file("src/laser/ibc_decode.c")
                 .file("src/laser/ibc_types.c")
-                .file("src/laser/ibc_cfg.c");
+                .file("src/laser/ibc_cfg.c")
+                .file("src/laser/ibc_upvals.c");
         }
         build
             .include("src/laser")

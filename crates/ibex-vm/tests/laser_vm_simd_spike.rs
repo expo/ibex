@@ -1,0 +1,663 @@
+#![cfg(all(feature = "laser-vm-simd", not(miri)))]
+//! Phase 12 Step 12.1 (`LLP 0027.000`): Exhaustive scalar-reference & `simd.rs` parity PLUS
+//! statistically rigorous paired benchmark spike (medians + IQR across `0 B..64 KiB` including
+//! `32..63 B` AVX2 crossover, no-match & early-match inputs, `16 B` vs `32 B` hybrid SWAR
+//! threshold, fixed FFI call latency, chunked `> 2 GiB` boundary verification, and end-to-end
+//! VM `JSON.stringify` / `String.indexOf` / `RegExp` / escaped `JSON.parse` workloads).
+
+use ibex_vm::laser_vm_simd;
+use ibex_vm::simd;
+use std::hint::black_box;
+use std::time::Instant;
+
+const U32_NOT_FOUND: u32 = 0xFFFF_FFFF;
+const CHUNK_2G: usize = 1 << 31;
+
+#[inline]
+fn hybrid_find_json_special(bytes: &[u8], thresh: usize) -> usize {
+    if bytes.len() < thresh {
+        return swar_find_json_special(bytes);
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let end = (off + CHUNK_2G).min(bytes.len());
+        let chunk = &bytes[off..end];
+        let rel = laser_vm_simd::find_json_special(chunk).expect("no-trap Lean kernel") as usize;
+        if rel < chunk.len() {
+            return off + rel;
+        }
+        off = end;
+    }
+    bytes.len()
+}
+
+#[inline]
+fn hybrid_is_ascii(bytes: &[u8], thresh: usize) -> bool {
+    if bytes.len() < thresh {
+        return swar_is_ascii(bytes);
+    }
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let end = (off + CHUNK_2G).min(bytes.len());
+        if !laser_vm_simd::is_ascii_simd(&bytes[off..end]).expect("no-trap Lean kernel") {
+            return false;
+        }
+        off = end;
+    }
+    true
+}
+
+#[inline]
+fn hybrid_find_byte(haystack: &[u8], needle: u8, thresh: usize) -> Option<usize> {
+    if haystack.len() < thresh {
+        return swar_find_byte(haystack, needle);
+    }
+    let mut off = 0usize;
+    while off < haystack.len() {
+        let end = (off + CHUNK_2G).min(haystack.len());
+        let rel = laser_vm_simd::find_byte(&haystack[off..end], needle).expect("no-trap Lean kernel");
+        if rel != U32_NOT_FOUND {
+            return Some(off + rel as usize);
+        }
+        off = end;
+    }
+    None
+}
+
+#[inline]
+fn hybrid_find_byte2(haystack: &[u8], b1: u8, b2: u8, thresh: usize) -> Option<usize> {
+    if haystack.len() < thresh {
+        return swar_find_byte2(haystack, b1, b2);
+    }
+    let mut off = 0usize;
+    while off < haystack.len() {
+        let end = (off + CHUNK_2G).min(haystack.len());
+        let rel = laser_vm_simd::find_byte2(&haystack[off..end], b1, b2).expect("no-trap Lean kernel");
+        if rel != U32_NOT_FOUND {
+            return Some(off + rel as usize);
+        }
+        off = end;
+    }
+    None
+}
+
+#[inline]
+fn hybrid_find_u16_le(bytes: &[u8], needle: u16, thresh_bytes: usize) -> Option<usize> {
+    if bytes.len() < thresh_bytes {
+        return swar_find_u16_le(bytes, needle);
+    }
+    let even_len = bytes.len() & !1usize;
+    let mut off = 0usize;
+    while off < even_len {
+        let end = (off + CHUNK_2G).min(even_len);
+        let rel = laser_vm_simd::find_u16_le(&bytes[off..end], needle as u32).expect("no-trap Lean kernel");
+        if rel != U32_NOT_FOUND {
+            return Some((off >> 1) + rel as usize);
+        }
+        off = end;
+    }
+    None
+}
+
+fn chunked_is_ascii_with_limit(bytes: &[u8], chunk_limit: usize) -> bool {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let end = (off + chunk_limit).min(bytes.len());
+        if !laser_vm_simd::is_ascii_simd(&bytes[off..end]).expect("no-trap Lean kernel") {
+            return false;
+        }
+        off = end;
+    }
+    true
+}
+
+#[inline]
+fn hybrid_find_u16_line_term_le(bytes: &[u8], thresh_bytes: usize) -> Option<usize> {
+    if bytes.len() < thresh_bytes {
+        return scalar_find_u16_line_term_le(bytes);
+    }
+    let even_len = bytes.len() & !1usize;
+    let mut off = 0usize;
+    while off < even_len {
+        let end = (off + CHUNK_2G).min(even_len);
+        let rel = laser_vm_simd::find_u16_line_term_le(&bytes[off..end]).expect("no-trap Lean kernel");
+        if rel != U32_NOT_FOUND {
+            return Some((off >> 1) + rel as usize);
+        }
+        off = end;
+    }
+    None
+}
+
+#[inline]
+fn hybrid_equal_u8_u16_le(one: &[u8], two_le: &[u8], thresh: usize) -> bool {
+    if two_le.len() != one.len() * 2 {
+        return false;
+    }
+    if one.len() < thresh {
+        return scalar_equal_u8_u16_le(one, two_le);
+    }
+    let max_one = CHUNK_2G >> 1;
+    let mut off = 0usize;
+    while off < one.len() {
+        let end = (off + max_one).min(one.len());
+        if !laser_vm_simd::equal_u8_u16_le(&one[off..end], &two_le[off * 2..end * 2])
+            .expect("no-trap Lean kernel")
+        {
+            return false;
+        }
+        off = end;
+    }
+    true
+}
+
+const LO_U8: u64 = 0x0101_0101_0101_0101;
+const HI_U8: u64 = 0x8080_8080_8080_8080;
+const LO_U16: u64 = 0x0001_0001_0001_0001;
+const HI_U16: u64 = 0x8000_8000_8000_8000;
+
+#[inline]
+fn swar_find_json_special(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+        let xq = w ^ 0x2222_2222_2222_2222;
+        let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+        let mask = lt20 | eq_q | eq_b;
+        if mask != 0 {
+            return i + (mask.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return i;
+        }
+        i += 1;
+    }
+    len
+}
+
+#[inline]
+fn swar_is_ascii(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len >= 8 {
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            if (w & HI_U8) != 0 {
+                return false;
+            }
+            i += 8;
+        }
+        if i < len && (u64::from_ne_bytes(bytes[len - 8..len].try_into().unwrap()) & HI_U8) != 0 {
+            return false;
+        }
+        return true;
+    }
+    if len >= 4 {
+        let a = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+        let b = u32::from_ne_bytes(bytes[len - 4..len].try_into().unwrap());
+        return ((a | b) & 0x8080_8080) == 0;
+    }
+    bytes.iter().all(|&b| (b & 0x80) == 0)
+}
+
+#[inline]
+fn swar_find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    let splat = u64::from_le_bytes([needle; 8]);
+    let mut i = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x = w ^ splat;
+        let m = x.wrapping_sub(LO_U8) & !x & HI_U8;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn swar_find_byte2(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    let len = haystack.len();
+    let s1 = u64::from_le_bytes([b1; 8]);
+    let s2 = u64::from_le_bytes([b2; 8]);
+    let mut i = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x1 = w ^ s1;
+        let m1 = x1.wrapping_sub(LO_U8) & !x1 & HI_U8;
+        let x2 = w ^ s2;
+        let m2 = x2.wrapping_sub(LO_U8) & !x2 & HI_U8;
+        let m = m1 | m2;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = haystack[i];
+        if b == b1 || b == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn swar_find_u16_le(bytes: &[u8], needle: u16) -> Option<usize> {
+    let units = bytes.len() / 2;
+    let splat = (needle as u64).wrapping_mul(LO_U16);
+    let mut i = 0;
+    while i + 4 <= units {
+        let off = i * 2;
+        let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let x = w ^ splat;
+        let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 4));
+        }
+        i += 4;
+    }
+    while i < units {
+        let off = i * 2;
+        if u16::from_le_bytes([bytes[off], bytes[off + 1]]) == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn scalar_find_u16_line_term_le(bytes: &[u8]) -> Option<usize> {
+    let units = bytes.len() / 2;
+    for i in 0..units {
+        let u = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]);
+        if u == 0x000A || u == 0x000D || u == 0x2028 || u == 0x2029 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline]
+fn scalar_equal_u8_u16_le(one: &[u8], two_le: &[u8]) -> bool {
+    for (i, &b) in one.iter().enumerate() {
+        let u = u16::from_le_bytes([two_le[i * 2], two_le[i * 2 + 1]]);
+        if (b as u16) != u {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn step_121_exhaustive_scalar_and_simd_rs_parity_including_odd_utf16le_and_multi_match() {
+    // 1. Odd-length UTF-16LE alignment edge case (Astra #1): 17-byte buffer where bytes [15, 16]
+    //    form a phantom code unit if an overlapping tail load started at byte 1 (`17 - 16 = 1`)!
+    let odd17 = [
+        0x41u8, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00,
+        0x41, 0x0A, 0x00,
+    ];
+    assert_eq!(simd::find_u16_le_bytes_simd(&odd17, 0x000A), None);
+    assert_eq!(hybrid_find_u16_le(&odd17, 0x000A, 0), None);
+    assert_eq!(simd::find_u16_line_term_le_bytes_simd(&odd17), None);
+    assert_eq!(hybrid_find_u16_line_term_le(&odd17, 0), None);
+    for &len in &[1usize, 3, 15, 17, 19, 31, 33, 63, 65, 97] {
+        let mut buf = vec![0x41u8; len];
+        for i in (1..len).step_by(2) {
+            buf[i] = 0x00;
+        }
+        if len >= 2 {
+            buf[len - 2] = 0x0A;
+            buf[len - 1] = 0x00;
+        }
+        assert_eq!(
+            hybrid_find_u16_le(&buf, 0x000A, 0),
+            simd::find_u16_le_bytes_simd(&buf, 0x000A),
+            "odd len={len} find_u16_le"
+        );
+        assert_eq!(
+            hybrid_find_u16_line_term_le(&buf, 0),
+            simd::find_u16_line_term_le_bytes_simd(&buf),
+            "odd len={len} find_u16_line_term_le"
+        );
+    }
+
+    // 2. Multi-match ordering inside 64B chunks (Astra #1): verify Laser ALWAYS returns FIRST match!
+    for first in 0..80 {
+        for second in [first + 1, first + 15, first + 16, first + 32, first + 48] {
+            let mut buf = vec![b'z'; 140];
+            buf[first] = b'\\';
+            buf[second] = b'"';
+            assert_eq!(hybrid_find_json_special(&buf, 0), first, "json {first}/{second}");
+            assert_eq!(hybrid_find_byte(&buf, b'\\', 0), Some(first), "byte {first}/{second}");
+            assert_eq!(hybrid_find_byte2(&buf, b'"', b'\\', 0), Some(first), "byte2 {first}/{second}");
+        }
+    }
+
+    // 3. Exhaustive alignments (0..32), lengths (0..97), and edge bytes across ALL 7 kernels!
+    let edge_bytes: &[u8] = &[0x00, 0x01, 0x0A, 0x0D, 0x1F, 0x20, 0x22, 0x5C, 0x7F, 0x80, 0xFE, 0xFF];
+    let mut backing = [b'a'; 256];
+    for align in 0..32 {
+        for &len in &[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 97] {
+            let s = &mut backing[align..align + len];
+            s.fill(b'x');
+            assert_eq!(hybrid_find_json_special(s, 0), simd::find_json_special(s));
+            assert_eq!(hybrid_is_ascii(s, 0), simd::is_ascii_simd(s));
+            assert_eq!(hybrid_find_byte(s, b'"', 0), simd::find_byte_simd(s, b'"'));
+            assert_eq!(hybrid_find_byte2(s, b'\n', b'\r', 0), simd::find_byte2_simd(s, b'\n', b'\r'));
+            for pos in [0, len / 3, len / 2, len.saturating_sub(1)] {
+                if pos < len {
+                    for &eb in edge_bytes {
+                        s[pos] = eb;
+                        assert_eq!(hybrid_find_json_special(s, 0), simd::find_json_special(s));
+                        assert_eq!(hybrid_is_ascii(s, 0), simd::is_ascii_simd(s));
+                        assert_eq!(hybrid_find_byte(s, eb, 0), simd::find_byte_simd(s, eb));
+                        assert_eq!(hybrid_find_byte2(s, b'\n', eb, 0), simd::find_byte2_simd(s, b'\n', eb));
+                        s[pos] = b'x';
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Exhaustive `equal_u8_u16_le` across alignments & lengths including high-byte diff & mismatch length!
+    assert!(hybrid_equal_u8_u16_le(&[], &[], 0));
+    assert!(!hybrid_equal_u8_u16_le(b"a", b"a", 0));
+    let mut b1 = [0u8; 200];
+    let mut b2 = [0u8; 400];
+    for align1 in [0usize, 1, 7, 15] {
+        for align2 in [0usize, 1, 2, 15] {
+            for &len in &[0usize, 1, 15, 16, 17, 31, 32, 33, 48, 64, 65, 97] {
+                let one = &mut b1[align1..align1 + len];
+                let two = &mut b2[align2..align2 + len * 2];
+                for i in 0..len {
+                    let v = ((i * 37 + 13) & 0xFF) as u8;
+                    one[i] = v;
+                    two[i * 2] = v;
+                    two[i * 2 + 1] = 0;
+                }
+                assert_eq!(hybrid_equal_u8_u16_le(one, two, 0), simd::equal_u8_u16_le_simd(one, two));
+                if len > 0 {
+                    for pos in [0, len / 2, len - 1] {
+                        two[pos * 2] ^= 1;
+                        assert!(!hybrid_equal_u8_u16_le(one, two, 0));
+                        two[pos * 2] ^= 1;
+                        two[pos * 2 + 1] = 1;
+                        assert!(!hybrid_equal_u8_u16_le(one, two, 0));
+                        two[pos * 2 + 1] = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Verify chunked multi-call boundary parity (`> 2 GiB` chunk loop logic) & `&[u16]` parity!
+    {
+        let mut big = vec![b'x'; 260];
+        assert!(chunked_is_ascii_with_limit(&big, 64));
+        assert!(chunked_is_ascii_with_limit(&big, 73));
+        for pos in [0, 63, 64, 65, 72, 73, 127, 128, 259] {
+            big[pos] = 0x80;
+            assert!(!chunked_is_ascii_with_limit(&big, 64), "chunk64 pos={pos}");
+            assert!(!chunked_is_ascii_with_limit(&big, 73), "chunk73 pos={pos}");
+            big[pos] = b'x';
+        }
+        #[cfg(target_endian = "little")]
+        {
+            let mut u16_buf = vec![0x0041u16; 70];
+            for pos in [0, 7, 8, 15, 16, 31, 32, 69] {
+                u16_buf[pos] = 0x2028;
+                let mut as_bytes = Vec::with_capacity(u16_buf.len() * 2);
+                for &u in &u16_buf {
+                    as_bytes.extend_from_slice(&u.to_le_bytes());
+                }
+                assert_eq!(
+                    hybrid_find_u16_le(&as_bytes, 0x2028, 0),
+                    simd::find_u16_simd(&u16_buf, 0x2028),
+                    "find_u16_simd pos={pos}"
+                );
+                u16_buf[pos] = 0x0041;
+            }
+        }
+    }
+}
+
+fn bench_ns_per_call<F: FnMut()>(iters: usize, mut f: F) -> f64 {
+    for _ in 0..(iters / 10).max(16) {
+        f();
+    }
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    t0.elapsed().as_nanos() as f64 / iters as f64
+}
+
+fn paired_median_iqr<R: FnMut(), L: FnMut()>(
+    trials: usize,
+    iters: usize,
+    mut rust_fn: R,
+    mut laser_fn: L,
+) -> (f64, f64, f64, f64) {
+    let mut rs = Vec::with_capacity(trials);
+    let mut ls = Vec::with_capacity(trials);
+    for t in 0..trials {
+        if t & 1 == 0 {
+            rs.push(bench_ns_per_call(iters, &mut rust_fn));
+            ls.push(bench_ns_per_call(iters, &mut laser_fn));
+        } else {
+            ls.push(bench_ns_per_call(iters, &mut laser_fn));
+            rs.push(bench_ns_per_call(iters, &mut rust_fn));
+        }
+    }
+    rs.sort_by(|a, b| a.total_cmp(b));
+    ls.sort_by(|a, b| a.total_cmp(b));
+    let r_med = rs[trials / 2];
+    let l_med = ls[trials / 2];
+    let r_iqr = rs[(trials * 3) / 4] - rs[trials / 4];
+    let l_iqr = ls[(trials * 3) / 4] - ls[trials / 4];
+    (r_med, l_med, r_iqr, l_iqr)
+}
+
+#[test]
+#[ignore = "Empirical Phase 12 Step 12.1 benchmark spike; run explicitly with --release -- --ignored --nocapture"]
+fn bench_step_121_avx2_vs_laser_v128_spike() {
+    let trials = 9usize;
+
+    let empty: &[u8] = &[];
+    let (r0, l0, _, _) = paired_median_iqr(
+        trials,
+        2_000_000,
+        || { black_box(simd::is_ascii_simd(black_box(empty))); },
+        || { black_box(laser_vm_simd::is_ascii_simd(black_box(empty)).unwrap()); },
+    );
+    eprintln!(
+        "\n[Fixed FFI call overhead (0 B)] Rust inline={r0:.2} ns | Laser C FFI={l0:.2} ns (delta={:+.2} ns)",
+        l0 - r0
+    );
+
+    let lens: &[usize] = &[8, 15, 16, 24, 32, 48, 63, 64, 128, 256, 1024, 4096, 16384, 65536];
+    let iters_for = |len: usize| -> usize {
+        if len <= 64 {
+            200_000
+        } else if len <= 1024 {
+            50_000
+        } else if len <= 16384 {
+            10_000
+        } else {
+            3_000
+        }
+    };
+
+    for &(label, mode) in &[
+        ("find_json_special (no-match, thr=16)", 0u8),
+        ("find_json_special (mid-match, thr=16)", 1u8),
+        ("find_byte (no-match, thr=16)", 4u8),
+        ("find_byte2 (no-match, thr=16)", 5u8),
+        ("find_u16_le (no-match, thr=16B)", 6u8),
+        ("find_u16_line_term_le (no-match, thr=16B)", 7u8),
+        ("equal_u8_u16_le (all-equal, thr=16)", 8u8),
+    ] {
+        eprintln!("\n=== {label} ===");
+        eprintln!(
+            "{:>7} | {:>10} | {:>10} | {:>8} | {:>9} | {:>13}",
+            "len", "Rust (ns)", "Laser (ns)", "Ratio", "Delta", "IQR (R/L)"
+        );
+        for &len in lens {
+            let iters = iters_for(len);
+            let mut buf = vec![b'a'; len];
+            if mode == 1 && len > 0 {
+                buf[len / 2] = b'"';
+            }
+            let mut two = vec![0u8; len * 2];
+            for i in 0..len {
+                two[i * 2] = buf[i];
+            }
+            let (rm, lm, riqr, liqr) = match mode {
+                0 | 1 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_json_special(black_box(&buf))); },
+                    || { black_box(hybrid_find_json_special(black_box(&buf), 16)); },
+                ),
+                4 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_byte_simd(black_box(&buf), b'Z')); },
+                    || { black_box(hybrid_find_byte(black_box(&buf), b'Z', 16)); },
+                ),
+                5 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_byte2_simd(black_box(&buf), b'\n', b'\r')); },
+                    || { black_box(hybrid_find_byte2(black_box(&buf), b'\n', b'\r', 16)); },
+                ),
+                6 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_u16_le_bytes_simd(black_box(&two), 0x2028)); },
+                    || { black_box(hybrid_find_u16_le(black_box(&two), 0x2028, 16)); },
+                ),
+                7 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_u16_line_term_le_bytes_simd(black_box(&two))); },
+                    || { black_box(hybrid_find_u16_line_term_le(black_box(&two), 16)); },
+                ),
+                _ => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::equal_u8_u16_le_simd(black_box(&buf), black_box(&two))); },
+                    || { black_box(hybrid_equal_u8_u16_le(black_box(&buf), black_box(&two), 16)); },
+                ),
+            };
+            eprintln!(
+                "{:>7} | {:>10.2} | {:>10.2} | {:>7.3}x | {:>+8.2}ns | {:>5.2}/{:<5.2}",
+                len,
+                rm,
+                lm,
+                lm / rm,
+                lm - rm,
+                riqr,
+                liqr
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "End-to-end VM JSON.stringify / String / RegExp / escaped JSON.parse timing for Phase 12.1"]
+fn bench_step_121_end_to_end_vm_workloads() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+
+    let workloads: &[(&str, &str)] = &[
+        (
+            "json_stringify_ascii_and_escaped",
+            r#"
+            "use strict";
+            const big = "abcdefghijklmnopqrstuvwxyz0123456789_".repeat(120);
+            const esc = ("hello \"world\" \\ line\n" + "abcdefghij".repeat(20)).repeat(20);
+            const obj = { a: big, b: esc, c: [big, esc, big], d: "short_key" };
+            let total = 0;
+            for (let i = 0; i < 400; i++) {
+                total += JSON.stringify(obj).length;
+            }
+            globalThis.__out = total;
+            "#,
+        ),
+        (
+            "string_indexof_and_regexp_scan",
+            r#"
+            "use strict";
+            const hay = "a".repeat(4000) + "needle\n" + "b".repeat(4000);
+            const re = /needle/m;
+            let hits = 0;
+            for (let i = 0; i < 2000; i++) {
+                hits += hay.indexOf("needle") + (re.test(hay) ? 1 : 0);
+            }
+            globalThis.__out = hits;
+            "#,
+        ),
+        (
+            "json_parse_escaped_strings",
+            r#"
+            "use strict";
+            const raw = JSON.stringify({
+                k1: "a".repeat(2000) + "\\\"quoted\\\"\n" + "b".repeat(2000),
+                k2: "short",
+                arr: ["x".repeat(500), "y".repeat(500) + "\t\n"],
+            });
+            let total = 0;
+            for (let i = 0; i < 600; i++) {
+                total += JSON.parse(raw).k1.length;
+            }
+            globalThis.__out = total;
+            "#,
+        ),
+    ];
+
+    for &(name, src) in workloads {
+        let ibc = compile_source(
+            src,
+            &CompileOptions {
+                filename: format!("{name}.js"),
+                is_typescript: false,
+                ..Default::default()
+            },
+        )
+        .expect("compile workload");
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let mut vm = Vm::new(VmConfig::default()).expect("Vm::new");
+            let t0 = Instant::now();
+            vm.run_module(ibc.clone()).expect("run_module");
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            black_box(vm.get_global("__out"));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "  [VM e2e {name:34}] median={:.2}ms (all={:?})",
+            times[2],
+            times.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>()
+        );
+    }
+}

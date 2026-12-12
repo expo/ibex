@@ -38,6 +38,9 @@ pub mod laser_verify {
         include!("laser/ibc_types.rs");
     }
     pub mod ibc_cfg {
+        include!("laser/ibc_upvals.rs");
+    }
+    pub mod ibc_cfg_core {
         include!("laser/ibc_cfg.rs");
     }
 

@@ -74,6 +74,11 @@ pub mod regexp_unicode;
 pub mod root;
 pub mod shape;
 pub mod simd;
+#[cfg(all(feature = "laser-vm-simd", not(miri)))]
+#[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
+pub mod laser_vm_simd {
+    include!("laser/vm_simd.rs");
+}
 pub mod slow;
 pub mod slow_stats;
 pub mod snapshot;

@@ -75,6 +75,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
     println!("cargo:rerun-if-changed=src/laser/dispatch_arith_laser.h");
+    println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
+    println!("cargo:rerun-if-changed=src/laser/vm_simd.c");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
     println!("cargo:rerun-if-env-changed=IBEX_PGO_GEN");
@@ -218,5 +221,22 @@ fn main() {
         build.file("src/dispatch_aot_helpers.c");
         configure_common(&mut build, "-O3");
         build.compile("ibex_dispatch");
+    }
+
+    // Optional Laser v2 portable `v128` SIMD kernels (`LLP 0027.000 Step 12.1`, `--symbol-prefix ibex_vm_simd_`).
+    // Skipped under Miri (`CARGO_CFG_MIRI`) so Miri CI runs strictly safe Rust SWAR!
+    if env::var_os("CARGO_CFG_MIRI").is_none()
+        && env::var_os("CARGO_FEATURE_LASER_VM_SIMD").is_some()
+    {
+        let mut simd_build = cc::Build::new();
+        simd_build.file("src/laser/vm_simd.c").include("src/laser");
+        configure_common(&mut simd_build, "-O3");
+        simd_build
+            .flag_if_supported("-std=c11")
+            .flag_if_supported("-fno-strict-aliasing")
+            .flag_if_supported("-fno-fast-math")
+            .flag_if_supported("-Wno-parentheses-equality")
+            .flag_if_supported("-Wno-unused-function");
+        simd_build.compile("ibex_vm_simd_laser");
     }
 }

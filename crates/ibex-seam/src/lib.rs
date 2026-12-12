@@ -199,14 +199,25 @@ fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> 
 /// NEON on aarch64, portable SWAR fallback) so Contract -> JS string checks stay inlined.
 #[inline]
 pub fn is_ascii_simd(bytes: &[u8]) -> bool {
-    #[cfg(feature = "laser-seam")]
+    #[cfg(all(feature = "laser-seam", not(miri)))]
     {
         if bytes.len() < 16 {
             return bytes.is_ascii();
         }
-        laser_ascii::is_ascii_simd(bytes).unwrap_or(false)
+        const CHUNK_2G: usize = 1usize << 31;
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let end = (off + CHUNK_2G).min(bytes.len());
+            match laser_ascii::is_ascii_simd(&bytes[off..end]) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => return bytes[off..].is_ascii(),
+            }
+            off = end;
+        }
+        true
     }
-    #[cfg(not(feature = "laser-seam"))]
+    #[cfg(not(all(feature = "laser-seam", not(miri))))]
     {
         is_ascii_simd_rust(bytes)
     }
