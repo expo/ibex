@@ -1,14 +1,9 @@
 #![cfg(feature = "laser-bc-verify")]
-//! Phase 8 Step 8.2: Exhaustive 256-opcode `OPCODE_SPECS` parity and per-function 3-way classified
-//! differential test suite for Laser A2 (`ibc_header` + `ibc_decode` + `ibc_cfg`, 346/346 Lean).
+//! Phase 8–11 (`LLP 0026.000 Step 11.1`): Exhaustive 256-opcode `OPCODE_SPECS` parity and
+//! zero-gap per-function differential test suite for Laser A2 (`718/718` Lean, `0` checks emitted).
 //!
-//! Enforces two non-vacuous gates:
-//! 1. **Zero silent intraprocedural accepts**: `0` `LaserUncheckedAccept` outside the explicitly
-//!    enumerated deferred Phase 9+ kinds (`manifest.*`, `inst.cap_*`, `inst.closure_uninit`,
-//!    `inst.upval` on `SetClosureUpval` `nuv`, and inter-procedural `UpvalDemands`
-//!    `inst.cell_type`/`inst.upval_type`/`inst.cell_escape`).
-//! 2. **Zero unexplained conservative rejects**: `0` unexplained `LaserConservativeReject` on
-//!    valid intraprocedural fixtures (with paired positive + negative tests for every repaired rule).
+//! Enforces ZERO deferred exceptions (`0` `LaserUncheckedAccept`, `0` `LaserConservativeReject`)
+//! AND exact Stage 2 `VerifyError.kind` equality on every rejecting fixture!
 
 use ibex_bc::format::{Emitter, ExceptionHandler, FuncBuild, ModuleBuilder};
 use ibex_bc::laser_verify;
@@ -180,30 +175,11 @@ fn step_82_exhaustive_256_opcode_specs_parity_against_laser_rom() {
     assert_eq!(laser_verify::lookup_opcode_desc(256).unwrap(), 0);
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum DiffOutcome {
-    BothAccept,
-    BothReject,
-    LaserConservativeReject,
-    LaserUncheckedAccept,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum DeferredGap {
-    /// Intraprocedural (Steps 8.2 + 9.2a) — MUST agree with Rust (0 silent accepts, 0 unexplained conservative rejects!).
-    None,
-    /// Deferred Phase 10 (`9.2b`): per-closure `cell_init` bitset (`inst.closure_uninit`).
-    ClosureUninit92b,
-    /// Deferred Phase 10 (`9.2b`): inter-procedural `UpvalDemands` (`GetUpval` + `LoadCell`/`StoreCell` or cross-fn cell/value demand).
-    InterprocUpvalDemands,
-}
-
 struct Case {
     name: &'static str,
     bytes: Vec<u8>,
     func_id: u32,
     expected_rust_err: Option<&'static str>,
-    deferred: DeferredGap,
 }
 
 fn build_1fn(num_regs: u16, num_upvalues: u16, code: Vec<u8>, handlers: Vec<ExceptionHandler>) -> Vec<u8> {
@@ -306,7 +282,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(128, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 1b. High register (> r63): r70 holds Cell -> LoadCell r71, r70; Ret r71 MUST accept!
@@ -321,7 +296,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(128, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 1c. Highest register r255 holds Cell -> Mov r254, r255; Ret r254 MUST reject!
@@ -336,7 +310,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(256, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 1d. High register r200 PutOwnBySlot on NewObject -> positive & negative!
@@ -351,7 +324,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(210, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -365,7 +337,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(210, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.object_type"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -405,7 +376,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_2fn(3, 0, code),
             func_id: 1,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 2b. IterNext fallthrough (`not done`) overwrites `dst` with JS value, while `done` returns r1 -> ACCEPT!
@@ -433,7 +403,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_2fn(3, 0, code),
             func_id: 1,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
 
@@ -471,7 +440,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 3b. PutById on normal object with Cell in unused r2 -> ACCEPT!
@@ -508,7 +476,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 3c. PutById does NOT clear Cell in r0? Already rejected above. What about PutById on Object preserving Object?
@@ -547,7 +514,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 3d. ArrayPush with Cell in r1 (arr) -> REJECT!
@@ -562,7 +528,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 3e. IncAndJLessN with Cell in r1 (RegInOut) -> REJECT!
@@ -579,7 +544,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 3f. IncDec (0xA3) with Cell in r2 -> REJECT, with int in r2 -> ACCEPT!
@@ -594,7 +558,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -608,7 +571,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
 
@@ -624,7 +586,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -638,7 +599,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 4b. Frame-window cell escape: Call (`base..base+2+argc`) -> neg & pos!
@@ -653,7 +613,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(5, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -667,7 +626,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(5, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 4c. CallBuiltin(415) (`CallSuperForward`, `0..num_regs`) -> neg & pos!
@@ -683,7 +641,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(4, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -699,7 +656,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(4, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     // 4d. Regular CallBuiltin arg window (`base..base+argc`) -> neg!
@@ -714,7 +670,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -744,7 +699,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             ),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // 5b. Exception-handler CFG edges: catch reads r1 that becomes Cell only AFTER Throw (`verify_tests.rs:1149`) -> REJECT!
@@ -774,7 +728,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             ),
             func_id: 0,
             expected_rust_err: Some("inst.cell_type"),
-            deferred: DeferredGap::None,
         });
     }
     // 5c. Exception-handler CFG edges: exc_reg overwrites Cell with caught JS exception -> Ret exc_reg ACCEPT!
@@ -804,7 +757,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             ),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
 
@@ -823,7 +775,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_type"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -836,7 +787,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_type"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -849,7 +799,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.closure_type"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -862,7 +811,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.object_type"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -874,7 +822,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(1, 1, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("func.entry_upvals"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -887,7 +834,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_2fn(2, 256, e.finish()),
             func_id: 1,
             expected_rust_err: Some("func.upvals"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -899,7 +845,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_2fn(16, 255, e.finish()),
             func_id: 1,
             expected_rust_err: Some("inst.upval"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -911,7 +856,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_2fn(255, 16, e.finish()),
             func_id: 1,
             expected_rust_err: Some("inst.reg"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -937,7 +881,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             ),
             func_id: 0,
             expected_rust_err: Some("func.exc"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -951,7 +894,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: b,
             func_id: 0,
             expected_rust_err: Some("func.code"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -973,7 +915,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: Some("func.name_str"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -987,7 +928,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.forbidden_builtin"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -1001,7 +941,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.object_type"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -1015,7 +954,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.object_type"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -1033,7 +971,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(1, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -1051,7 +988,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -1067,7 +1003,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(2, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
     }
     {
@@ -1083,7 +1018,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: build_1fn(3, 0, e.finish(), vec![]),
             func_id: 0,
             expected_rust_err: Some("inst.cell_escape"),
-            deferred: DeferredGap::None,
         });
     }
     // Valid NewClosure + SetClosureUpval inside try block (`verify_tests.rs:254`) on fn 1 (outer)!
@@ -1100,7 +1034,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: bytes.clone(),
             func_id: 1,
             expected_rust_err: None,
-            deferred: DeferredGap::None,
         });
         // Inner fn uses GetUpval + LoadCell -> deferred InterprocUpvalDemands conservative reject!
         cases.push(Case {
@@ -1108,7 +1041,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 0,
             expected_rust_err: None,
-            deferred: DeferredGap::InterprocUpvalDemands,
         });
     }
     // NewClosure allocates 0 slots for 1-upval target -> Stage 2a catches intraprocedurally!
@@ -1122,7 +1054,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.upval"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -1145,7 +1076,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.upval"),
-            deferred: DeferredGap::None,
         });
     }
     // Deferred 9.2b-1: Uninitialized closure escapes before cell upval 0 initialized
@@ -1159,7 +1089,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.closure_uninit"),
-            deferred: DeferredGap::ClosureUninit92b,
         });
     }
     // Deferred 9.2b-2: Inter-procedural UpvalDemands (`outer` passes int into `inner`'s cell upval 0)
@@ -1175,7 +1104,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.cell_type"),
-            deferred: DeferredGap::InterprocUpvalDemands,
         });
     }
     // Closed in Step 9.2a: CallBuiltin(405) HostCapResolve non-constant operand (now `DeferredGap::None`!)
@@ -1206,7 +1134,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: Some("inst.cap_operand"),
-            deferred: DeferredGap::None,
         });
     }
     // Closed in Step 9.2a: Stage 1 CapManifest bad UTF-8 (now `DeferredGap::None`!)
@@ -1233,7 +1160,6 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 0,
             expected_rust_err: Some("manifest.utf8"),
-            deferred: DeferredGap::None,
         });
     }
 
@@ -1242,10 +1168,7 @@ fn step_82_per_function_three_way_classified_differential_suite() {
     // =========================================================================
     let mut both_accept = 0usize;
     let mut both_reject = 0usize;
-    let mut conservative_deferred = 0usize;
-    let mut unchecked_deferred = 0usize;
-    let mut unexpected_unchecked: Vec<String> = Vec::new();
-    let mut unexpected_conservative: Vec<String> = Vec::new();
+    let mut mismatches: Vec<String> = Vec::new();
 
     for c in &cases {
         let rust_res = match verify_module_header(&c.bytes) {
@@ -1260,106 +1183,65 @@ fn step_82_per_function_three_way_classified_differential_suite() {
         );
 
         let laser_res = laser_verify::verify_function_full(&c.bytes, c.func_id);
-        // Zero traps AND zero resource exhaustion masquerading as semantic rejection!
-        if let Err(err) = laser_res {
-            match err {
-                laser_verify::ibc_cfg::LaserError::Fail(code) => {
-                    assert!(
-                        code != laser_verify::IBC_ERR_ARENA_OOM
-                            && code != laser_verify::IBC_ERR_FUNC_TOO_LARGE
-                            && code != laser_verify::IBC_ERR_CFG_FUEL_EXHAUSTED,
-                        "resource error Fail({code}) on {}",
-                        c.name
-                    );
-                }
-                other => panic!("TRAP on {}: {other:?}", c.name),
+        let laser_err_code = match laser_res {
+            Ok(_) => None,
+            Err(laser_verify::ibc_cfg::LaserError::Fail(code)) => {
+                assert!(
+                    code != laser_verify::IBC_ERR_ARENA_OOM
+                        && code != laser_verify::IBC_ERR_FUNC_TOO_LARGE
+                        && code != laser_verify::IBC_ERR_CFG_FUEL_EXHAUSTED,
+                    "resource error Fail({code}) on {}",
+                    c.name
+                );
+                Some(code)
             }
-        }
-        let outcome = match (rust_res.is_ok(), laser_res.is_ok()) {
-            (true, true) => DiffOutcome::BothAccept,
-            (false, false) => DiffOutcome::BothReject,
-            (true, false) => DiffOutcome::LaserConservativeReject,
-            (false, true) => DiffOutcome::LaserUncheckedAccept,
+            Err(other) => panic!("TRAP on {}: {other:?}", c.name),
         };
 
-        match outcome {
-            DiffOutcome::BothAccept => {
-                both_accept += 1;
-                assert_eq!(
-                    c.deferred,
-                    DeferredGap::None,
-                    "fixture {} marked deferred {:?} but agreed on accept",
-                    c.name,
-                    c.deferred
-                );
-            }
-            DiffOutcome::BothReject => {
+        match (rust_err_kind, laser_err_code) {
+            (None, None) => both_accept += 1,
+            (Some(rkind), Some(lcode)) => {
                 both_reject += 1;
-                assert_eq!(
-                    c.deferred,
-                    DeferredGap::None,
-                    "fixture {} marked deferred {:?} but agreed on reject",
-                    c.name,
-                    c.deferred
-                );
-            }
-            DiffOutcome::LaserConservativeReject => {
-                if c.deferred == DeferredGap::None {
-                    unexpected_conservative.push(format!(
-                        "{} (func {}): Rust Ok, Laser Err({:?})",
-                        c.name,
-                        c.func_id,
-                        laser_res.unwrap_err()
-                    ));
-                } else {
-                    conservative_deferred += 1;
-                }
-            }
-            DiffOutcome::LaserUncheckedAccept => {
-                let kind = rust_err_kind.unwrap_or("unknown");
-                if c.deferred == DeferredGap::None {
-                    unexpected_unchecked.push(format!(
-                        "{} (func {}): Rust Err({kind}), Laser Ok",
+                // Enforce exact Stage 2 `VerifyError.kind` parity on every Stage 2 rejection!
+                if rkind.starts_with("func.") || rkind.starts_with("inst.") {
+                    let lkind = laser_verify::stage2_err_kind(lcode);
+                    assert_eq!(
+                        lkind, rkind,
+                        "Stage 2 error-kind mismatch on {} (func {}): rust={rkind}, laser={lkind} (code={lcode})",
                         c.name, c.func_id
-                    ));
-                } else {
-                    // Verify deferred kind matches ONLY the 2 remaining Phase 10 (9.2b) kinds!
-                    let allowed = match c.deferred {
-                        DeferredGap::ClosureUninit92b => kind == "inst.closure_uninit",
-                        DeferredGap::InterprocUpvalDemands => {
-                            matches!(kind, "inst.cell_type" | "inst.upval_type" | "inst.cell_escape")
-                        }
-                        DeferredGap::None => false,
-                    };
-                    assert!(
-                        allowed,
-                        "fixture {} had Rust kind {kind} incompatible with deferred tag {:?}",
-                        c.name, c.deferred
                     );
-                    unchecked_deferred += 1;
                 }
+            }
+            (None, Some(lcode)) => {
+                mismatches.push(format!(
+                    "LaserConservativeReject on {} (func {}): Rust Ok, Laser Fail({lcode} = {})",
+                    c.name,
+                    c.func_id,
+                    laser_verify::stage2_err_kind(lcode)
+                ));
+            }
+            (Some(rkind), None) => {
+                mismatches.push(format!(
+                    "LaserUncheckedAccept on {} (func {}): Rust Err({rkind}), Laser Ok",
+                    c.name, c.func_id
+                ));
             }
         }
     }
 
     assert!(
-        unexpected_unchecked.is_empty(),
-        "HARD GATE 1 FAILED — unexplained LaserUncheckedAccept(s):\n{}",
-        unexpected_unchecked.join("\n")
+        mismatches.is_empty(),
+        "ZERO-GAP GATE FAILED ({} divergence(s)):
+{}",
+        mismatches.len(),
+        mismatches.join("\n")
     );
-    assert!(
-        unexpected_conservative.is_empty(),
-        "HARD GATE 2 FAILED — unexplained LaserConservativeReject(s):\n{}",
-        unexpected_conservative.join("\n")
-    );
-    assert!(both_accept >= 10, "expected >= 10 BothAccept fixtures, got {both_accept}");
-    assert!(both_reject >= 30, "expected >= 30 BothReject fixtures, got {both_reject}");
+    assert!(both_accept >= 13, "expected >= 13 BothAccept fixtures, got {both_accept}");
+    assert!(both_reject >= 45, "expected >= 45 BothReject fixtures, got {both_reject}");
     eprintln!(
-        "[Step 8.2 3-way differential] total={} | BothAccept={} | BothReject={} | DeferredConservative={} | DeferredUnchecked={} | UnexplainedUnchecked=0 | UnexplainedConservative=0",
+        "[Step 11.1 zero-gap differential] total={} | BothAccept={} | BothReject={} | Deferred=0 | Mismatches=0",
         cases.len(),
         both_accept,
         both_reject,
-        conservative_deferred,
-        unchecked_deferred,
     );
 }

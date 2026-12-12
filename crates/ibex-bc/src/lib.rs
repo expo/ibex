@@ -34,8 +34,60 @@ pub mod laser_verify {
     pub mod ibc_decode {
         include!("laser/ibc_decode.rs");
     }
+    pub mod ibc_types {
+        include!("laser/ibc_types.rs");
+    }
     pub mod ibc_cfg {
         include!("laser/ibc_cfg.rs");
+    }
+
+    /// Map a Laser Stage 2 `IbcErr` discriminant to the exact `VerifyError.kind` string used by
+    /// Rust `ibex-bc::verify` (`LLP 0026.000 Step 11.1`).
+    #[inline]
+    pub const fn stage2_err_kind(code: u32) -> &'static str {
+        use ibc_header::IbcErr;
+        match IbcErr::from_tag(code) {
+            Some(IbcErr::FuncId) => "func.id",
+            Some(IbcErr::FuncNameStr) => "func.name_str",
+            Some(IbcErr::FuncPkgStr) => "func.package_str",
+            Some(IbcErr::FuncRegs) => "func.regs",
+            Some(IbcErr::FuncParams) => "func.params",
+            Some(IbcErr::FuncUpvals) => "func.upvals",
+            Some(IbcErr::FuncEntryUpvals) => "func.entry_upvals",
+            Some(IbcErr::FuncCode) => "func.code",
+            Some(IbcErr::FuncEmpty) => "func.empty",
+            Some(IbcErr::InstOpcode) => "inst.opcode",
+            Some(IbcErr::InstTruncated) => "inst.truncated",
+            Some(IbcErr::InstReg) => "inst.reg",
+            Some(IbcErr::InstCallWindow) => "inst.call_window",
+            Some(IbcErr::InstBuiltinWindow) => "inst.builtin_window",
+            Some(IbcErr::InstConst) => "inst.const",
+            Some(IbcErr::InstStr) => "inst.str",
+            Some(IbcErr::InstObjTmpl) => "inst.obj_tmpl",
+            Some(IbcErr::InstArrTmpl) => "inst.arr_tmpl",
+            Some(IbcErr::InstFn) => "inst.fn",
+            Some(IbcErr::InstIc) => "inst.ic",
+            Some(IbcErr::InstUpval) => "inst.upval",
+            Some(IbcErr::InstImm) => "inst.imm",
+            Some(IbcErr::InstForbiddenBuiltin) => "inst.forbidden_builtin",
+            Some(IbcErr::FuncFallthrough) => "func.fallthrough",
+            Some(IbcErr::InstJumpTarget) => "inst.jump_target",
+            Some(IbcErr::FuncExc) => "func.exc",
+            Some(IbcErr::InstCellType) => "inst.cell_type",
+            Some(IbcErr::InstCellEscape) => "inst.cell_escape",
+            Some(IbcErr::InstUpvalType) => "inst.upval_type",
+            Some(IbcErr::InstClosureUninit) => "inst.closure_uninit",
+            Some(IbcErr::InstClosureType) => "inst.closure_type",
+            Some(IbcErr::InstObjectType) => "inst.object_type",
+            Some(IbcErr::CapOperand) => "inst.cap_operand",
+            Some(IbcErr::CapPackage) => "inst.cap_package",
+            Some(IbcErr::CapUndeclared) => "inst.cap_undeclared",
+            Some(IbcErr::CfgTypeConflict) => "cfg.type_conflict",
+            Some(IbcErr::ArenaOom) => "laser.arena_oom",
+            Some(IbcErr::FuncTooLarge) => "laser.func_too_large",
+            Some(IbcErr::CfgFuelExhausted) => "laser.cfg_fuel_exhausted",
+            _ => "stage1_or_unknown",
+        }
     }
 
     /// `IbcErr` resource-limit discriminants (derived directly from generated `IbcErr`, never hardcoded!).
@@ -43,7 +95,7 @@ pub mod laser_verify {
     pub const IBC_ERR_FUNC_TOO_LARGE: u32 = ibc_header::IbcErr::FuncTooLarge as u32;
     pub const IBC_ERR_CFG_FUEL_EXHAUSTED: u32 = ibc_header::IbcErr::CfgFuelExhausted as u32;
 
-    /// Run Laser A2's 5-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
+    /// Run Laser A2's 6-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
     pub fn verify_module_full(bytes: &[u8]) -> Result<u32, ibc_cfg::LaserError> {
         ibc_cfg::verify_ibc_module_full(bytes)
     }
@@ -718,8 +770,8 @@ mod tests {
         let v_ok_cl = verify_module_header(&b_ok_cl).unwrap();
         assert!(verify_function(&v_ok_cl, inner2 as u32).is_ok());
         assert!(verify_function(&v_ok_cl, outer2 as u32).is_ok());
-        // Conservative fail-closed rejection in intra-procedural A2 (documented adoption gap):
-        assert!(laser_verify::verify_module_full(&b_ok_cl).is_err());
+        // Step 11.1 (`9.2b`): Valid cell-capturing closure now ACCEPTED identically by BOTH Rust and Laser A2!
+        assert!(laser_verify::verify_module_full(&b_ok_cl).is_ok());
     }
 
     #[test]

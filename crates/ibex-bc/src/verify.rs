@@ -216,7 +216,13 @@ pub(crate) fn map_laser_stage1_err(code: u32) -> VerifyError {
             | IbcErr::CapPackage
             | IbcErr::CapUndeclared
             | IbcErr::FuncTooLarge
-            | IbcErr::CfgFuelExhausted,
+            | IbcErr::CfgFuelExhausted
+            | IbcErr::InstCellType
+            | IbcErr::InstCellEscape
+            | IbcErr::InstUpvalType
+            | IbcErr::InstClosureUninit
+            | IbcErr::InstClosureType
+            | IbcErr::InstObjectType,
         )
         | None => "header.unknown_err",
     };

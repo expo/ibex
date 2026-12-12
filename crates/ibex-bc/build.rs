@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/laser/ibc_manifest.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_header.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_decode.c");
+    println!("cargo:rerun-if-changed=src/laser/ibc_types.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_cfg.c");
     println!("cargo:rerun-if-env-changed=CFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_FUZZING");
@@ -55,6 +56,7 @@ fn main() {
         if verify_full {
             build
                 .file("src/laser/ibc_decode.c")
+                .file("src/laser/ibc_types.c")
                 .file("src/laser/ibc_cfg.c");
         }
         build

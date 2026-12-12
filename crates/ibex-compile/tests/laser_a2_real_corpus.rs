@@ -1,11 +1,7 @@
-//! Phase 9 Step 9.2a real compiled JS `.ibc` corpus differential verification & timing suite.
+//! Phase 11 Step 11.1 (`LLP 0026.000`): Real compiled JS `.ibc` corpus differential verification
+//! & paired release timing suite (`0` deferred gaps across ALL 17/17 functions including closures!).
 //!
-//! Compiles realistic JS programs via `ibex-compile` (classes, closures, loops, try/catch,
-//! object/array literal templates, strings, typed arrays, JSON/schema validation) and runs BOTH
-//! Rust `ibex_bc::verify` AND Laser A2 (`ibex_bc::laser_verify::verify_function_full`, 531/531 Lean)
-//! on every function of every compiled module (reporting max `leaders * regs` and wall timing).
-//!
-//! Run with: `cargo test -p ibex-compile --features ibex-bc/laser-bc-verify --test laser_a2_real_corpus -- --nocapture`
+//! Run with: `cargo test --release -p ibex-compile --features ibex-bc/laser-bc-verify --test laser_a2_real_corpus -- --nocapture`
 
 #[cfg(feature = "laser-bc-verify")]
 #[test]
@@ -127,7 +123,7 @@ fn step_92a_real_compiled_ibc_corpus_differential_and_timing() {
 
     let mut total_fns = 0usize;
     let mut both_accept = 0usize;
-    let mut deferred_cell_upval = 0usize;
+    let mut closure_fns = 0usize;
     let mut max_code_len = 0u32;
     let mut max_regs = 0u16;
 
@@ -136,38 +132,52 @@ fn step_92a_real_compiled_ibc_corpus_differential_and_timing() {
         for fid in 0..view.header.num_functions {
             total_fns += 1;
             let meta = view.function_meta(fid).unwrap();
+            if meta.num_upvalues > 0 {
+                closure_fns += 1;
+            }
             max_code_len = max_code_len.max(meta.code_len);
             max_regs = max_regs.max(meta.num_regs);
             verify_function(&view, fid)
                 .unwrap_or_else(|e| panic!("rust verify {name} fn {fid}: {e}"));
-            match ibex_bc::laser_verify::verify_function_full(bytes, fid) {
-                Ok(_) => both_accept += 1,
-                Err(err) => {
-                    // Only functions with `num_upvalues > 0` (Phase 10 9.2b inter-procedural `UpvalDemands`)
-                    // may conservatively fail `LoadCell`/`StoreCell` on `GetUpval`!
-                    assert!(
-                        meta.num_upvalues > 0,
-                        "UNEXPLAINED LaserConservativeReject on {name} fn {fid} (num_upvalues=0): {err:?}"
-                    );
-                    assert!(
-                        matches!(err, ibex_bc::laser_verify::ibc_cfg::LaserError::Fail(_)),
-                        "TRAP on {name} fn {fid}: {err:?}"
-                    );
-                    deferred_cell_upval += 1;
-                }
-            }
+            ibex_bc::laser_verify::verify_function_full(bytes, fid)
+                .unwrap_or_else(|err| panic!("Laser A2 rejected {name} fn {fid} (upvals={}): {err:?}", meta.num_upvalues));
+            both_accept += 1;
         }
+        // Full-module cached verification must also accept cleanly!
+        ibex_bc::laser_verify::verify_module_full(bytes)
+            .unwrap_or_else(|err| panic!("Laser A2 verify_module_full rejected {name}: {err:?}"));
     }
 
-    // Wall timing comparison over 500 full passes of all compiled modules (intraprocedural fns)
+    // Paired wall timing comparison over 500 full passes of ALL 17/17 compiled functions (including closures!)
+    for (name, bytes) in &modules {
+        let tm0 = Instant::now();
+        for _ in 0..500 {
+            let v = verify_module_header(bytes).unwrap();
+            let mut vc = ibex_bc::VerifyCache::new(v.header.num_functions as usize);
+            for fid in 0..v.header.num_functions {
+                ibex_bc::verify_function_cached(&v, fid, &mut vc).unwrap();
+            }
+        }
+        let rm = tm0.elapsed().as_secs_f64() * 1000.0;
+        let tm1 = Instant::now();
+        for _ in 0..500 {
+            ibex_bc::laser_verify::verify_module_full(bytes).unwrap();
+        }
+        let lm = tm1.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "  [mod {name:35}] fns={} 500x Rust={rm:.2}ms Laser={lm:.2}ms ({:.3}x)",
+            verify_module_header(bytes).unwrap().header.num_functions,
+            lm / rm
+        );
+    }
+
     let t0 = Instant::now();
     for _ in 0..500 {
         for (_, bytes) in &modules {
             let v = verify_module_header(bytes).unwrap();
+            let mut vc = ibex_bc::VerifyCache::new(v.header.num_functions as usize);
             for fid in 0..v.header.num_functions {
-                if v.function_meta(fid).unwrap().num_upvalues == 0 {
-                    verify_function(&v, fid).unwrap();
-                }
+                ibex_bc::verify_function_cached(&v, fid, &mut vc).unwrap();
             }
         }
     }
@@ -176,23 +186,19 @@ fn step_92a_real_compiled_ibc_corpus_differential_and_timing() {
     let t1 = Instant::now();
     for _ in 0..500 {
         for (_, bytes) in &modules {
-            let v = verify_module_header(bytes).unwrap();
-            for fid in 0..v.header.num_functions {
-                if v.function_meta(fid).unwrap().num_upvalues == 0 {
-                    ibex_bc::laser_verify::verify_function_full(bytes, fid).unwrap();
-                }
-            }
+            ibex_bc::laser_verify::verify_module_full(bytes).unwrap();
         }
     }
     let laser_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    assert!(both_accept >= 10, "expected >= 10 real compiled fns verified");
+    assert_eq!(both_accept, total_fns, "expected 100% BothAccept across all compiled fns");
+    assert!(closure_fns >= 2, "non-vacuous check: corpus must exercise real upvalue closures");
     eprintln!(
-        "[Step 9.2a real compiled .ibc corpus] modules={} | fns={} | BothAccept={} | Deferred92bCellUpval={} | UnexplainedConservative=0 | max_code_len={}B | max_regs={} | 500x Rust={:.2}ms Laser={:.2}ms ({:.3}x)",
+        "[Step 11.1 9.2b real compiled .ibc corpus] modules={} | fns={} (closures={}) | BothAccept={} | Deferred=0 | max_code_len={}B | max_regs={} | 500x Rust={:.2}ms Laser={:.2}ms ({:.3}x)",
         modules.len(),
         total_fns,
+        closure_fns,
         both_accept,
-        deferred_cell_upval,
         max_code_len,
         max_regs,
         rust_ms,

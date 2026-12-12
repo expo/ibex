@@ -92,7 +92,7 @@ for cf in "$A1_DIR/std.utf8.c" "$A1_DIR/ascii_simd.c" "$A1_DIR/ibsl_v1.c"; do
   ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
 done
 
-# 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_cfg) if present.
+# 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_types + ibc_cfg) if present.
 if [[ "$HAS_A2" -eq 1 ]]; then
   A2_DIR="$TMP_OUT/a2"
   mkdir -p "$A2_DIR"
@@ -101,11 +101,11 @@ if [[ "$HAS_A2" -eq 1 ]]; then
   python3 - "$A2_JSON" <<'PY'
 import json, sys
 a2 = json.loads(sys.argv[1])
-assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 558, f"A2 Lean coverage regressed: {a2}"
+assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 718, f"A2 Lean coverage regressed: {a2}"
 assert a2["checks_emitted"] == 0, f"A2 checks_emitted must be 0: {a2}"
 print(f"[sync-laser] A2 Lean coverage verified: {a2['lean_approved']}/{a2['lean_total']}")
 PY
-  for cf in "$A2_DIR/std.utf8.c" "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_cfg.c"; do
+  for cf in "$A2_DIR/std.utf8.c" "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_types.c" "$A2_DIR/ibc_cfg.c"; do
     grep -q '^#include "laser_rt.h"$' "$cf" || { echo "error: missing #include \"laser_rt.h\" in $cf" >&2; exit 1; }
     ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
   done
