@@ -583,6 +583,360 @@ fn bench_step_121_avx2_vs_laser_v128_spike() {
     }
 }
 
+#[inline]
+fn swar_scan_json_string_ascii(bytes: &[u8]) -> (usize, bool) {
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut hi_acc: u64 = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+        let xq = w ^ 0x2222_2222_2222_2222;
+        let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+        let mask = lt20 | eq_q | eq_b;
+        if mask != 0 {
+            let tz = mask.trailing_zeros() as usize >> 3;
+            let prefix_mask = if tz == 0 { 0u64 } else { u64::MAX >> (64 - tz * 8) };
+            let all_ascii = ((hi_acc | (w & prefix_mask)) & HI_U8) == 0;
+            return (i + tz, all_ascii);
+        }
+        hi_acc |= w;
+        i += 8;
+    }
+    let mut ascii = (hi_acc & HI_U8) == 0;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return (i, ascii);
+        }
+        if (b & 0x80) != 0 {
+            ascii = false;
+        }
+        i += 1;
+    }
+    (len, ascii)
+}
+
+/// Hybrid `scan_json_string_ascii` with `peel_bytes` safe-Rust `u64` SWAR prefix peel
+/// (Astra #2 + Neon #3: `json.rs:735` passes `&self.bytes[start..]`, the entire remaining document!)
+/// followed by `2 GiB`-chunked Lean-certified 64B-unrolled Laser `v128` kernel!
+#[inline]
+fn hybrid_scan_json_string_ascii(bytes: &[u8], peel_bytes: usize) -> (usize, bool) {
+    let len = bytes.len();
+    let peel = peel_bytes.min(len);
+    let mut i = 0usize;
+    let mut hi_acc: u64 = 0;
+    while i + 8 <= peel {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+        let xq = w ^ 0x2222_2222_2222_2222;
+        let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+        let mask = lt20 | eq_q | eq_b;
+        if mask != 0 {
+            let tz = mask.trailing_zeros() as usize >> 3;
+            let prefix_mask = if tz == 0 { 0u64 } else { u64::MAX >> (64 - tz * 8) };
+            let all_ascii = ((hi_acc | (w & prefix_mask)) & HI_U8) == 0;
+            return (i + tz, all_ascii);
+        }
+        hi_acc |= w;
+        i += 8;
+    }
+    let mut all_ascii = (hi_acc & HI_U8) == 0;
+    if len - i < 16 {
+        while i < len {
+            let b = bytes[i];
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                return (i, all_ascii);
+            }
+            if (b & 0x80) != 0 {
+                all_ascii = false;
+            }
+            i += 1;
+        }
+        return (len, all_ascii);
+    }
+    let mut off = i;
+    while off < len {
+        let end = (off + CHUNK_2G).min(len);
+        let chunk = &bytes[off..end];
+        let res = laser_vm_simd::scan_json_string_ascii(chunk).expect("no-trap Lean kernel");
+        all_ascii &= res.all_ascii != 0;
+        let rel = res.pos as usize;
+        if rel < chunk.len() {
+            return (off + rel, all_ascii);
+        }
+        off = end;
+    }
+    (len, all_ascii)
+}
+
+fn chunked_scan_json_with_limit(bytes: &[u8], chunk_limit: usize) -> (usize, bool) {
+    let mut off = 0usize;
+    let mut all_ascii = true;
+    while off < bytes.len() {
+        let end = (off + chunk_limit).min(bytes.len());
+        let chunk = &bytes[off..end];
+        let res = laser_vm_simd::scan_json_string_ascii(chunk).expect("no-trap Lean kernel");
+        all_ascii &= res.all_ascii != 0;
+        let rel = res.pos as usize;
+        if rel < chunk.len() {
+            return (off + rel, all_ascii);
+        }
+        off = end;
+    }
+    (bytes.len(), all_ascii)
+}
+
+fn chunked_equal_u8_u16_with_limit(one: &[u8], two_le: &[u8], max_one_chunk: usize) -> bool {
+    if two_le.len() != one.len().saturating_mul(2) {
+        return false;
+    }
+    let mut off = 0usize;
+    while off < one.len() {
+        let end = (off + max_one_chunk).min(one.len());
+        if !laser_vm_simd::equal_u8_u16_le(&one[off..end], &two_le[off * 2..end * 2])
+            .expect("no-trap Lean kernel")
+        {
+            return false;
+        }
+        off = end;
+    }
+    true
+}
+
+#[test]
+fn step_131b_scan_json_string_ascii_and_paired_chunking_exhaustive_parity() {
+    // Exhaustive alignments, lengths, non-ASCII before/after quote, and reduced-chunk boundaries!
+    let mut buf = [b'x'; 260];
+    for align in [0usize, 1, 7, 15, 16] {
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 48, 63, 64, 65, 80, 129] {
+            let s = &mut buf[align..align + len];
+            s.fill(b'a');
+            let want = swar_scan_json_string_ascii(s);
+            assert_eq!(hybrid_scan_json_string_ascii(s, 0), want, "no-special align={align} len={len}");
+            assert_eq!(hybrid_scan_json_string_ascii(s, 16), want, "peel16 align={align} len={len}");
+            assert_eq!(hybrid_scan_json_string_ascii(s, 32), want, "peel32 align={align} len={len}");
+            assert_eq!(chunked_scan_json_with_limit(s, 37), want, "chunk37 align={align} len={len}");
+            if len > 0 {
+                for pos in [0, 1, len / 3, len / 2, len - 1] {
+                    if pos < len {
+                        for &sp in &[0x00u8, 0x1F, b'"', b'\\'] {
+                            s[pos] = sp;
+                            let w = swar_scan_json_string_ascii(s);
+                            assert_eq!(hybrid_scan_json_string_ascii(s, 0), w);
+                            assert_eq!(hybrid_scan_json_string_ascii(s, 16), w);
+                            assert_eq!(chunked_scan_json_with_limit(s, 37), w);
+                            // Non-ASCII BEFORE special -> all_ascii = false!
+                            if pos > 0 {
+                                s[pos - 1] = 0xC3;
+                                let w2 = swar_scan_json_string_ascii(s);
+                                assert!(!w2.1);
+                                assert_eq!(hybrid_scan_json_string_ascii(s, 0), w2);
+                                assert_eq!(hybrid_scan_json_string_ascii(s, 16), w2);
+                                assert_eq!(chunked_scan_json_with_limit(s, 37), w2);
+                                s[pos - 1] = b'a';
+                            }
+                            // Non-ASCII AFTER special (even inside the same 16B vector!) -> all_ascii = true!
+                            if pos + 1 < len {
+                                s[pos + 1] = 0xFF;
+                                let w3 = swar_scan_json_string_ascii(s);
+                                assert!(w3.1);
+                                assert_eq!(hybrid_scan_json_string_ascii(s, 0), w3);
+                                assert_eq!(hybrid_scan_json_string_ascii(s, 16), w3);
+                                assert_eq!(chunked_scan_json_with_limit(s, 37), w3);
+                                s[pos + 1] = b'a';
+                            }
+                            s[pos] = b'a';
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Paired narrow/wide chunking parity for equal_u8_u16_le (1 GiB / 2 GiB logic exercised at 64B & 73B!)
+    let one: Vec<u8> = (0..260).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+    let mut two = vec![0u8; 520];
+    for (i, &b) in one.iter().enumerate() {
+        two[i * 2] = b;
+    }
+    assert!(chunked_equal_u8_u16_with_limit(&one, &two, 64));
+    assert!(chunked_equal_u8_u16_with_limit(&one, &two, 73));
+    for pos in [0, 63, 64, 72, 73, 128, 259] {
+        two[pos * 2 + 1] = 1;
+        assert!(!chunked_equal_u8_u16_with_limit(&one, &two, 64));
+        assert!(!chunked_equal_u8_u16_with_limit(&one, &two, 73));
+        two[pos * 2 + 1] = 0;
+    }
+}
+
+#[test]
+#[ignore = "Phase 13 Step 13.1b empirical spike: scan_json_string_ascii (distance-to-special in 16KiB doc!) & equal_u8_u16_le"]
+fn bench_step_131b_json_scan_and_equal_u8_u16_spike() {
+    let trials = 9usize;
+
+    // 1. Delimited JSON scanner inside a 16 KiB remaining-document buffer (`json.rs:735` reality!)
+    //    Compare incumbent Rust SSE2 (`ibex_vm::json::scan_json_string_ascii` via live JSON.parse or
+    //    direct SSE2 mirror) vs Hybrid Laser (peel=0, peel=16, peel=32)!
+    let doc_len = 16384usize;
+    let distances: &[usize] = &[0, 3, 7, 12, 15, 16, 20, 31, 32, 48, 64, 128, 256, 1024, 4096, 16383];
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    unsafe fn incumbent_scan_json_sse2(bytes: &[u8]) -> (usize, bool) {
+        use core::arch::x86_64::*;
+        let len = bytes.len();
+        let ptr = bytes.as_ptr();
+        unsafe {
+            let v_quote = _mm_set1_epi8(b'"' as i8);
+            let v_bslash = _mm_set1_epi8(b'\\' as i8);
+            let v_1f = _mm_set1_epi8(0x1f);
+            let mut i = 0usize;
+            let mut non_ascii = false;
+            while i + 16 <= len {
+                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
+                let lt20 = _mm_andnot_si128(
+                    _mm_cmpgt_epi8(v, v_1f),
+                    _mm_cmpgt_epi8(v, _mm_set1_epi8(-1)),
+                );
+                let special = _mm_or_si128(
+                    lt20,
+                    _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
+                );
+                let smask = _mm_movemask_epi8(special) as u32;
+                let himask = _mm_movemask_epi8(v) as u32;
+                if smask != 0 {
+                    let tz = smask.trailing_zeros();
+                    let before_mask = (1u32 << tz) - 1;
+                    return (i + tz as usize, !non_ascii && (himask & before_mask) == 0);
+                }
+                if himask != 0 {
+                    non_ascii = true;
+                }
+                i += 16;
+            }
+            let (tail_rel, tail_ascii) = swar_scan_json_string_ascii(&bytes[i..]);
+            (i + tail_rel, !non_ascii && tail_ascii)
+        }
+    }
+
+    for &(label, peel) in &[
+        ("scan_json_string_ascii (16KiB doc, peel=0, 16B-first)", 0usize),
+        ("scan_json_string_ascii (16KiB doc, peel=8B SWAR + 16B-first)", 8usize),
+        ("scan_json_string_ascii (16KiB doc, peel=16B SWAR + 16B-first)", 16usize),
+    ] {
+        eprintln!("\n=== {label} ===");
+        eprintln!("{:>7} | {:>10} | {:>10} | {:>8} | {:>9} | {:>13}", "dist", "Rust (ns)", "Laser (ns)", "Ratio", "Delta", "IQR (R/L)");
+        for &dist in distances {
+            let mut buf = vec![b'a'; doc_len];
+            buf[dist] = b'"';
+            let iters = if dist <= 64 { 200_000 } else if dist <= 1024 { 50_000 } else { 10_000 };
+            let (rm, lm, riqr, liqr) = paired_median_iqr(
+                trials,
+                iters,
+                || {
+                    #[cfg(target_arch = "x86_64")]
+                    black_box(unsafe { incumbent_scan_json_sse2(black_box(&buf)) });
+                    #[cfg(not(target_arch = "x86_64"))]
+                    black_box(swar_scan_json_string_ascii(black_box(&buf)));
+                },
+                || { black_box(hybrid_scan_json_string_ascii(black_box(&buf), peel)); },
+            );
+            eprintln!(
+                "{:>7} | {:>10.2} | {:>10.2} | {:>7.3}x | {:>+8.2}ns | {:>5.2}/{:<5.2}",
+                dist, rm, lm, lm / rm, lm - rm, riqr, liqr
+            );
+        }
+    }
+
+    // 2. Quick end-to-end `JSON.parse` baseline on BOTH short-value API arrays AND long-string payloads!
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+    for &(name, src) in &[
+        (
+            "json_parse_short_api_array",
+            r#"
+            "use strict";
+            const items = [];
+            for (let i = 0; i < 200; i++) {
+                items.push({ id: "usr_" + i, status: "active", role: "member", tag: "v1_ok" });
+            }
+            const raw = JSON.stringify(items);
+            let total = 0;
+            for (let r = 0; r < 150; r++) {
+                total += JSON.parse(raw).length;
+            }
+            globalThis.__out = total;
+            "#,
+        ),
+        (
+            "json_parse_medium_api_array",
+            r#"
+            "use strict";
+            const items = [];
+            for (let i = 0; i < 200; i++) {
+                items.push({
+                    uuid: "550e8400-e29b-41d4-a716-44665544" + String(i).padStart(4, "0"),
+                    email: "user_" + i + "@example-domain.org",
+                    ts: "2026-12-12T16:15:00.000Z",
+                });
+            }
+            const raw = JSON.stringify(items);
+            let total = 0;
+            for (let r = 0; r < 150; r++) {
+                total += JSON.parse(raw).length;
+            }
+            globalThis.__out = total;
+            "#,
+        ),
+        (
+            "json_parse_long_strings",
+            r#"
+            "use strict";
+            const raw = JSON.stringify({
+                s1: "abcdefghijklmnopqrstuvwxyz0123456789_".repeat(120),
+                s2: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".repeat(120),
+                s3: "hello_world_long_json_payload_value__".repeat(120),
+                s4: "utf8_caf\u00e9_".repeat(400),
+            });
+            let total = 0;
+            for (let r = 0; r < 600; r++) {
+                const o = JSON.parse(raw);
+                total += o.s1.length + o.s4.length;
+            }
+            globalThis.__out = total;
+            "#,
+        ),
+    ] {
+        let ibc = compile_source(
+            src,
+            &CompileOptions {
+                filename: format!("{name}.js"),
+                is_typescript: false,
+                ..Default::default()
+            },
+        )
+        .expect("compile");
+        let mut ts = Vec::new();
+        for _ in 0..7 {
+            let mut vm = Vm::new(VmConfig::default()).expect("Vm::new");
+            let t0 = Instant::now();
+            vm.run_module(ibc.clone()).expect("run");
+            ts.push(t0.elapsed().as_secs_f64() * 1000.0);
+            black_box(vm.get_global("__out"));
+        }
+        ts.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "  [JSON.parse e2e {name:28}] median={:.2}ms (all={:?})",
+            ts[3],
+            ts.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 #[ignore = "End-to-end VM JSON.stringify / String / RegExp / escaped JSON.parse timing for Phase 12.1"]
 fn bench_step_121_end_to_end_vm_workloads() {

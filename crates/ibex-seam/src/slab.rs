@@ -670,7 +670,7 @@ impl TypedSlab {
         }
         let pool = &raw[string_pool_offset..pool_end];
         if (flags & SLAB_FLAG_ASCII_ONLY) != 0 {
-            if !crate::is_ascii_simd_rust(pool) {
+            if !pool.is_ascii() {
                 return Err(SlabError::InvalidSlab(
                     "ASCII_ONLY slab contains non-ASCII byte",
                 ));

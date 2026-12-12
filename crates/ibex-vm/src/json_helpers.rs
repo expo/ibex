@@ -179,21 +179,65 @@ pub(super) fn store_inline_slot_deferred(
 
 /// Single-pass SIMD scan finding the first JSON special byte (`< 0x20`, `"`, `\`)
 /// while simultaneously tracking whether all preceding bytes are 7-bit ASCII (`< 0x80`).
+///
+/// Under default feature `laser-vm-simd` (and outside Miri), peels the first 8 bytes via inline
+/// 100%-safe Rust `u64` SWAR (so short string values inside large JSON documents avoid FFI) and
+/// delegates longer strings (chunked at `2 GiB`) to Laser v2's 100%-Lean-certified 16B-first +
+/// 64B-unrolled `v128` kernel (`ibex_vm_simd_scan_json_string_ascii`, 0 handwritten SIMD `unsafe`!).
 #[inline]
 pub(crate) fn scan_json_string_ascii(bytes: &[u8]) -> (usize, bool) {
-    #[cfg(target_arch = "x86_64")]
+    const LO_U8: u64 = 0x0101_0101_0101_0101;
+    const HI_U8: u64 = 0x8080_8080_8080_8080;
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if bytes.len() >= 16 {
-            return unsafe { scan_json_string_ascii_sse2(bytes) };
+        let len = bytes.len();
+        if len < 8 {
+            return scan_json_string_ascii_scalar(bytes);
         }
+        let w = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+        let xq = w ^ 0x2222_2222_2222_2222;
+        let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+        let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+        let mask = lt20 | eq_q | eq_b;
+        if mask != 0 {
+            let tz = mask.trailing_zeros() as usize >> 3;
+            let prefix_mask = if tz == 0 { 0u64 } else { u64::MAX >> (64 - tz * 8) };
+            return (tz, ((w & prefix_mask) & HI_U8) == 0);
+        }
+        let mut all_ascii = (w & HI_U8) == 0;
+        if len < 24 {
+            let (rel, tail_ascii) = scan_json_string_ascii_scalar(&bytes[8..]);
+            return (8 + rel, all_ascii && tail_ascii);
+        }
+        const CHUNK_2G: usize = 1usize << 31;
+        let mut off = 8usize;
+        while off < len {
+            let end = (off + CHUNK_2G).min(len);
+            let chunk = &bytes[off..end];
+            match crate::laser_vm_simd::scan_json_string_ascii(chunk) {
+                Ok(res) => {
+                    all_ascii &= res.all_ascii != 0;
+                    let rel = res.pos as usize;
+                    if rel < chunk.len() {
+                        return (off + rel, all_ascii);
+                    }
+                }
+                Err(_) => {
+                    let (rel, tail_ascii) = scan_json_string_ascii_scalar(&bytes[off..]);
+                    return (off + rel, all_ascii && tail_ascii);
+                }
+            }
+            off = end;
+        }
+        (len, all_ascii)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
-        if bytes.len() >= 16 {
-            return unsafe { scan_json_string_ascii_neon(bytes) };
-        }
+        let _ = (LO_U8, HI_U8);
+        scan_json_string_ascii_scalar(bytes)
     }
-    scan_json_string_ascii_scalar(bytes)
 }
 
 #[inline]
@@ -206,90 +250,6 @@ pub(super) fn scan_json_string_ascii_scalar(bytes: &[u8]) -> (usize, bool) {
         hi |= b;
     }
     (bytes.len(), (hi & 0x80) == 0)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn scan_json_string_ascii_sse2(bytes: &[u8]) -> (usize, bool) {
-    use core::arch::x86_64::*;
-    let len = bytes.len();
-    let ptr = bytes.as_ptr();
-    unsafe {
-        let v_quote = _mm_set1_epi8(b'"' as i8);
-        let v_bslash = _mm_set1_epi8(b'\\' as i8);
-        let v_1f = _mm_set1_epi8(0x1f);
-        let v_zero = _mm_setzero_si128();
-        let mut i = 0usize;
-        let mut non_ascii = false;
-        while i + 16 <= len {
-            let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-            let lt20 = _mm_andnot_si128(
-                _mm_cmpgt_epi8(v, v_1f),
-                _mm_cmpgt_epi8(v, _mm_set1_epi8(-1)),
-            );
-            // Unsigned `< 0x20`: signed byte in `[0, 0x1f]`
-            let _ = v_zero;
-            let special = _mm_or_si128(
-                lt20,
-                _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_bslash)),
-            );
-            let smask = _mm_movemask_epi8(special) as u32;
-            let himask = _mm_movemask_epi8(v) as u32;
-            if smask != 0 {
-                let tz = smask.trailing_zeros();
-                let before_mask = (1u32 << tz) - 1;
-                return (i + tz as usize, !non_ascii && (himask & before_mask) == 0);
-            }
-            if himask != 0 {
-                non_ascii = true;
-            }
-            i += 16;
-        }
-        let (tail_rel, tail_ascii) = scan_json_string_ascii_scalar(&bytes[i..]);
-        (i + tail_rel, !non_ascii && tail_ascii)
-    }
-}
-
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-#[inline]
-unsafe fn scan_json_string_ascii_neon(bytes: &[u8]) -> (usize, bool) {
-    use core::arch::aarch64::*;
-    let len = bytes.len();
-    let ptr = bytes.as_ptr();
-    unsafe {
-        let v20 = vdupq_n_u8(0x20);
-        let vquote = vdupq_n_u8(b'"');
-        let vbslash = vdupq_n_u8(b'\\');
-        let mut hi_acc = vdupq_n_u8(0);
-        let mut i = 0usize;
-        while i + 16 <= len {
-            let v = vld1q_u8(ptr.add(i));
-            let any = vorrq_u8(
-                vcltq_u8(v, v20),
-                vorrq_u8(vceqq_u8(v, vquote), vceqq_u8(v, vbslash)),
-            );
-            if vmaxvq_u8(any) != 0 {
-                let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(any), 4);
-                let bits = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
-                let tz = (bits.trailing_zeros() as usize) >> 2;
-                let mut ascii = (vmaxvq_u8(hi_acc) & 0x80) == 0;
-                if ascii {
-                    for k in 0..tz {
-                        if (*ptr.add(i + k) & 0x80) != 0 {
-                            ascii = false;
-                            break;
-                        }
-                    }
-                }
-                return (i + tz, ascii);
-            }
-            hi_acc = vorrq_u8(hi_acc, v);
-            i += 16;
-        }
-        let ascii_prefix = (vmaxvq_u8(hi_acc) & 0x80) == 0;
-        let (tail_rel, tail_ascii) = scan_json_string_ascii_scalar(&bytes[i..]);
-        (i + tail_rel, ascii_prefix && tail_ascii)
-    }
 }
 
 #[inline]
