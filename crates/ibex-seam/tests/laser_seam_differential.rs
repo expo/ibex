@@ -129,12 +129,30 @@ fn laser_seam_differential_ascii_and_ibsl_v1_oracle_and_rt_h_parity() {
             let sl = &mut buf[align..align + len];
             sl.fill(b'k');
             assert_eq!(is_ascii_simd(sl), sl.is_ascii(), "len={len} align={align}");
+            #[cfg(feature = "laser-seam")]
+            assert_eq!(
+                ibex_seam::laser_ascii::is_ascii_simd(sl).unwrap(),
+                sl.is_ascii(),
+                "direct laser_ascii len={len} align={align}"
+            );
             if len > 0 {
                 for &pos in &[0, len / 3, len / 2, len - 1] {
                     sl[pos] = 0x80;
                     assert_eq!(is_ascii_simd(sl), sl.is_ascii(), "non-ascii pos={pos} len={len}");
+                    #[cfg(feature = "laser-seam")]
+                    assert_eq!(
+                        ibex_seam::laser_ascii::is_ascii_simd(sl).unwrap(),
+                        sl.is_ascii(),
+                        "direct laser_ascii non-ascii pos={pos} len={len}"
+                    );
                     sl[pos] = 0xFF;
                     assert_eq!(is_ascii_simd(sl), sl.is_ascii(), "0xff pos={pos} len={len}");
+                    #[cfg(feature = "laser-seam")]
+                    assert_eq!(
+                        ibex_seam::laser_ascii::is_ascii_simd(sl).unwrap(),
+                        sl.is_ascii(),
+                        "direct laser_ascii 0xff pos={pos} len={len}"
+                    );
                     sl[pos] = b'k';
                 }
             }
@@ -290,7 +308,11 @@ fn bench_a1_seam_ascii_and_ibsl_v1() {
         });
     }
 
-    // Slabs: 100 rows ASCII_ONLY (~4 KiB pool) and 100 rows general UTF-8 (~4 KiB pool)
+    // Slabs: 4 text distributions (`LLP 0023.000 §1.2`):
+    // 1. ASCII_ONLY 4 KiB
+    // 2. ASCII-heavy UTF-8 4 KiB (ASCII_ONLY flag cleared)
+    // 3. Mixed multilingual UTF-8 4 KiB ("station_café_東京_payload_0001_🚆")
+    // 4. Pure multibyte CJK/emoji UTF-8 4 KiB (ZERO ASCII bytes!)
     let ascii_rows: Vec<(String, u64)> = (0..100)
         .map(|i| (format!("station_message_payload_number_{i:04}_ascii"), i as u64))
         .collect();
@@ -299,10 +321,15 @@ fn bench_a1_seam_ascii_and_ibsl_v1() {
         .map(|i| (format!("station_café_東京_payload_{i:04}_🚆"), i as u64))
         .collect();
     let utf8_refs: Vec<(&str, u64)> = utf8_rows.iter().map(|(s, n)| (s.as_str(), *n)).collect();
+    let pure_cjk_rows: Vec<(String, u64)> = (0..100)
+        .map(|_| ("東京大阪京都横浜名古屋🚆🚄🚇éüöñ".to_string(), 1u64))
+        .collect();
+    let pure_cjk_refs: Vec<(&str, u64)> = pure_cjk_rows.iter().map(|(s, n)| (s.as_str(), *n)).collect();
 
     let slab_ascii = SharedBytes::from_vec(build_valid_slab(&ascii_refs, true, false));
     let slab_utf8_ascii_bytes = SharedBytes::from_vec(build_valid_slab(&ascii_refs, false, false));
     let slab_utf8_multi = SharedBytes::from_vec(build_valid_slab(&utf8_refs, false, false));
+    let slab_utf8_pure_mb = SharedBytes::from_vec(build_valid_slab(&pure_cjk_refs, false, false));
 
     run_bench(label, rounds, "from_shared_bytes_ascii_4K", 50_000, || {
         let s = TypedSlab::from_shared_bytes(black_box(slab_ascii.clone()), usize::MAX).unwrap();
@@ -313,8 +340,13 @@ fn bench_a1_seam_ascii_and_ibsl_v1() {
             .unwrap();
         black_box(s.row_count());
     });
-    run_bench(label, rounds, "from_shared_bytes_utf8_uni4K", 20_000, || {
+    run_bench(label, rounds, "from_shared_bytes_utf8_mix4K", 20_000, || {
         let s = TypedSlab::from_shared_bytes(black_box(slab_utf8_multi.clone()), usize::MAX)
+            .unwrap();
+        black_box(s.row_count());
+    });
+    run_bench(label, rounds, "from_shared_bytes_utf8_cjk4K", 20_000, || {
+        let s = TypedSlab::from_shared_bytes(black_box(slab_utf8_pure_mb.clone()), usize::MAX)
             .unwrap();
         black_box(s.row_count());
     });
