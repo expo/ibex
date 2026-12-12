@@ -563,14 +563,27 @@ globalThis.benchMain = () => String(a) + String(b);
 "#
                 } else {
                     r#"
-export { default as raw } from "./data.json" with { type: "text" };
-import { default as parsed } from "./data.json" with { type: "json" };
-globalThis.benchMain = () => parsed.k;
+import { raw, parsed } from "./reexport.ts";
+globalThis.benchMain = () => parsed.k + "|" + raw;
 "#
                 };
                 return Ok(ResolvedModule {
-                    id: "pack://acme/app@1.0.0/reexport.ts".into(),
+                    id: "pack://acme/app@1.0.0/consumer.ts".into(),
                     source: src.into(),
+                    format: ModuleFormat::Esm,
+                    package_id: "app".into(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                });
+            }
+            if req.specifier == "./reexport.ts" {
+                return Ok(ResolvedModule {
+                    id: "pack://acme/app@1.0.0/reexport.ts".into(),
+                    source: r#"
+export { default as raw } from "./data.json" with { type: "text" };
+export { default as parsed } from "./data.json" with { type: "json" };
+"#
+                    .into(),
                     format: ModuleFormat::Esm,
                     package_id: "app".into(),
                     side_effects: true,
@@ -602,15 +615,15 @@ globalThis.benchMain = () => parsed.k;
     }
 
     let bytes = compile_with_resolver(
-        "pack://acme/app@1.0.0/reexport.ts",
+        "pack://acme/app@1.0.0/consumer.ts",
         &mut ReexportAndConflictResolver { conflict: false },
         &CompileOptions::default(),
     )
     .unwrap();
-    assert_eq!(run_ibc_in_oracle(&bytes), "reexported");
+    assert_eq!(run_ibc_in_oracle(&bytes), r#"reexported|{"k":"reexported"}"#);
 
     let err = compile_with_resolver(
-        "pack://acme/app@1.0.0/reexport.ts",
+        "pack://acme/app@1.0.0/consumer.ts",
         &mut ReexportAndConflictResolver { conflict: true },
         &CompileOptions::default(),
     )
@@ -745,10 +758,42 @@ fn classic_script_returns_trailing_expression_completion_value() {
     let script_bytes = compile_source("const x = 19; const y = 23; x + y;", &script_opts).unwrap();
     assert_eq!(run_entry(&script_bytes), "42");
 
-    // Trailing FunctionDeclaration and EmptyStatement preserve the last ExpressionStatement value.
+    // Trailing FunctionDeclaration and EmptyStatement preserve both the last
+    // ExpressionStatement value and ES2024 script-wide function hoisting.
     let trailing_decl =
         compile_source("const a = 40; a + 2;; function helper() {}", &script_opts).unwrap();
     assert_eq!(run_entry(&trailing_decl), "42");
+
+    let hoisted_call = compile_source(
+        "const run = helper; run(); function helper(){return 42;}",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&hoisted_call), "42");
+
+    let hoisted_override = compile_source(
+        "function f(){return 1;} globalThis.f(); function f(){return 2;}",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&hoisted_override), "2");
+
+    // Directive-only classic scripts return their trailing string literal.
+    let dir_only = compile_source("\"done\";", &script_opts).unwrap();
+    assert_eq!(run_entry(&dir_only), "done");
+
+    let strict_dir = compile_source("\"use strict\"; \"done\";", &script_opts).unwrap();
+    assert_eq!(run_entry(&strict_dir), "done");
+
+    let strict_dir_with_fn = compile_source(
+        "\"use strict\"; \"done\"; function helper(){return 1;}",
+        &script_opts,
+    )
+    .unwrap();
+    assert_eq!(run_entry(&strict_dir_with_fn), "done");
+
+    let strict_decl = compile_source("\"use strict\"; const x = 1;", &script_opts).unwrap();
+    assert_eq!(run_entry(&strict_decl), "undefined");
 
     let mod_opts = CompileOptions {
         is_script: false,

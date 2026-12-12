@@ -604,6 +604,29 @@ mod tests {
         assert_eq!(array::array_get(&vm, p_small, 0), vm.root_at(r_seed));
         assert_eq!(array::array_get(&vm, p_small, 255), vm.root_at(r_seed));
 
+        // Undersized SmallValueArray filled with a non-inline float (1.5) exercises
+        // the allocating `pack_small_value` path before fallback under GC stress.
+        let arr_box =
+            array::alloc_array(&mut vm, 4, ibex_heap::ElementsKind::PackedValues).unwrap();
+        let r_box = vm.push_root(Value::from_object(arr_box));
+        let box_ptr = vm.root_at(r_box).as_ptr().unwrap();
+        let seed_live = vm.root_at(r_seed);
+        array::array_set(&mut vm, box_ptr, 0, seed_live).unwrap();
+        let box_val = vm.root_at(r_box);
+        object::put_prop_with_ic(&mut vm, box_val, len_atom, Value::from_f64(256.0), None)
+            .unwrap();
+        let box_val = vm.root_at(r_box);
+        let fill_fn_box = object::get_prop_result(&mut vm, box_val, fill_atom, None).unwrap();
+        let box_val = vm.root_at(r_box);
+        let filled_box = vm
+            .call_value(fill_fn_box, box_val, &[Value::from_f64(1.5)])
+            .unwrap();
+        let p_box = filled_box.as_ptr().unwrap();
+        assert_eq!(array::array_len(&vm, p_box), 256);
+        assert_eq!(array::array_get(&vm, p_box, 0).as_f64(), Some(1.5));
+        assert_eq!(array::array_get(&vm, p_box, 127).as_f64(), Some(1.5));
+        assert_eq!(array::array_get(&vm, p_box, 255).as_f64(), Some(1.5));
+
         // String & NaN fill paths too.
         let arr2 = vm
             .construct_closure(arr_ctor, Value::UNDEFINED, &[Value::from_f64(4096.0)])

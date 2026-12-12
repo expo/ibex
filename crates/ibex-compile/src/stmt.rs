@@ -200,6 +200,49 @@ impl<'a> Lower<'_, '_, 'a> {
         self.statements_non_hoisted(statements)
     }
 
+    /// Lower a non-module top-level script body, preserving ES2024 script-wide
+    /// function hoisting and returning `false` when a trailing expression or
+    /// directive completion value was emitted via `Ret`.
+    pub fn lower_script_body(&mut self, program: &Program<'a>) -> Result<bool> {
+        if self.analysis.is_cjs || !program.source_type.is_script() {
+            self.statements(&program.body)?;
+            return Ok(true);
+        }
+        self.hoist_statements(&program.body)?;
+        let idx = program.body.iter().rposition(|s| {
+            !matches!(
+                s,
+                Statement::EmptyStatement(_) | Statement::FunctionDeclaration(_)
+            )
+        });
+        match idx {
+            Some(i) if matches!(program.body[i], Statement::ExpressionStatement(_)) => {
+                if let Statement::ExpressionStatement(e) = &program.body[i] {
+                    self.statements_non_hoisted(&program.body[..i])?;
+                    let val = self.expr(&e.expression)?;
+                    self.statements_non_hoisted(&program.body[i + 1..])?;
+                    self.emit(Opcode::Ret, &[val]);
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            None if !program.directives.is_empty() => {
+                // Directive-only classic script (e.g. `"done";` or `"use strict"; "done";`):
+                // Oxc stores string-literal prologue directives in `program.directives`.
+                self.statements_non_hoisted(&program.body)?;
+                let last = program.directives.last().unwrap();
+                let val = self.alloc()?;
+                self.string_wtf8(val, last.expression.value.as_bytes());
+                self.emit(Opcode::Ret, &[val]);
+                Ok(false)
+            }
+            _ => {
+                self.statements_non_hoisted(&program.body)?;
+                Ok(true)
+            }
+        }
+    }
+
     fn function_declaration(&mut self, function: &Function<'a>) -> Result<()> {
         let value = self.alloc()?;
         self.closure(
