@@ -162,6 +162,13 @@ unsafe extern "C" {
         ics: *mut Pic4,
         budget: u32,
     ) -> i32;
+    fn ibex_vm_laser_arith_dispatch_active() -> u32;
+}
+
+/// Returns true iff `dispatch.c` was compiled with `IBEX_LASER_ARITH_DISPATCH=1`
+/// (Laser A3 inline arithmetic/bitwise/comparison/`IncDec`/`IncAndJLessN8` handlers).
+pub fn laser_arith_dispatch_active() -> bool {
+    unsafe { ibex_vm_laser_arith_dispatch_active() != 0 }
 }
 
 pub struct Vm {

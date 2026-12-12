@@ -308,7 +308,7 @@ static inline bool laser_ranges_disjoint(
 #include <math.h>
 #endif
 static inline uint64_t laser_f64_to_bits(double v) {
-    if (v != v) return UINT64_C(0x7ff8000000000000);
+    if (LASER_UNLIKELY(v != v)) return UINT64_C(0x7ff8000000000000);
     uint64_t bits = 0u;
     memcpy(&bits, &v, sizeof(bits));
     return bits;
@@ -318,25 +318,64 @@ static inline double laser_f64_from_bits(uint64_t bits) {
     memcpy(&v, &bits, sizeof(v));
     return v;
 }
-#ifndef LASER_FREESTANDING
-/* ECMAScript ToInt32 (`ibex-vm/src/dispatch_abi.h` `js_to_i32` exact lockstep):
- * outline cold non-i32 `trunc`/`fmod` slow path so inlined dispatch loops stay compact & spill-free! */
-static LASER_NOINLINE int32_t laser_f64_to_js_i32_slow(double d) {
-    if (!isfinite(d) || d == 0.0) return 0;
-    double t = trunc(d);
-    double m = fmod(t, 4294967296.0);
-    if (m < 0.0) m += 4294967296.0;
-    uint32_t u = (uint32_t)m;
+/* Compile-time ARMv8.3-A FEAT_JSCVT (FJCVTZS) availability (`LLP 0024.000 Step 9.0`). */
+#if defined(__aarch64__) && !defined(__CPROVER__) && ( \
+    defined(__ARM_FEATURE_JCVT) || \
+    defined(__ARM_FEATURE_JSCVT) || \
+    (defined(__APPLE__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+#  define LASER_HAVE_JCVT 1
+#else
+#  define LASER_HAVE_JCVT 0
+#endif
+
+/* Pure-bit zero-libm ECMAScript ToInt32 (`ibex-vm/src/dispatch_abi.h` `js_to_i32` lockstep;
+ * active in hosted AND `LASER_FREESTANDING` / Wasm builds with zero `libm` dependency!). */
+#if !LASER_HAVE_JCVT
+static LASER_NOINLINE int32_t laser_f64_to_js_i32_slow(uint64_t bits) {
+    uint64_t abs_bits = bits & UINT64_C(0x7FFFFFFFFFFFFFFF);
+    uint32_t exp = (uint32_t)(abs_bits >> 52u);
+    /* For |d| >= 2^84 (exp >= 1023 + 84 = 1107), Inf, or NaN (exp == 2047), ToInt32 == 0. */
+    if (exp >= 1107u) return 0;
+    /* Caller guarantees abs_bits >= 0x43E0000000000000 (exp >= 1086, so 2^63 <= |d| < 2^84).
+     * Value is an exact integer: (2^52 + mantissa) * 2^(exp - 1075), and 2^52 * 2^(>=11) == 0 mod 2^32. */
+    uint32_t shift = exp - 1075u;
+    uint32_t u = ((uint32_t)bits) << shift;
+    if ((bits >> 63u) != 0u) u = 0u - u;
     int32_t out = 0;
     memcpy(&out, &u, sizeof(out));
     return out;
 }
+#endif
 static LASER_ALWAYS_INLINE int32_t laser_f64_to_js_i32(double d) {
-    if (LASER_LIKELY(d >= -2147483648.0 && d <= 2147483647.0)) {
-        return (int32_t)d;
+#if LASER_HAVE_JCVT
+#  if defined(__has_builtin)
+#    if __has_builtin(__builtin_arm_jcvt)
+    return __builtin_arm_jcvt(d);
+#    else
+    int32_t res = 0;
+    __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
+    return res;
+#    endif
+#  else
+    int32_t res = 0;
+    __asm__("fjcvtzs %w0, %d1" : "=r"(res) : "w"(d) : "cc");
+    return res;
+#  endif
+#else
+    uint64_t bits = 0u;
+    memcpy(&bits, &d, sizeof(bits));
+    uint64_t abs_bits = bits & UINT64_C(0x7FFFFFFFFFFFFFFF);
+    /* |d| < 2^63 (excludes NaN, +/-Inf, and +/-2^63): exact int64_t conversion + UB-free wrap! */
+    if (LASER_LIKELY(abs_bits < UINT64_C(0x43E0000000000000))) {
+        uint32_t u = (uint32_t)(uint64_t)(int64_t)d;
+        int32_t out = 0;
+        memcpy(&out, &u, sizeof(out));
+        return out;
     }
-    return laser_f64_to_js_i32_slow(d);
+    return laser_f64_to_js_i32_slow(bits);
+#endif
 }
+#ifndef LASER_FREESTANDING
 static inline double laser_f64_fmod(double a, double b) {
     return fmod(a, b);
 }

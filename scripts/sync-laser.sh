@@ -119,7 +119,7 @@ if [[ "$HAS_A3" -eq 1 ]]; then
   python3 - "$A3_JSON" <<'PY'
 import json, sys
 a3 = json.loads(sys.argv[1])
-assert a3["lean_approved"] == a3["lean_total"] and a3["lean_total"] >= 8, f"A3 Lean coverage regressed: {a3}"
+assert a3["lean_approved"] == a3["lean_total"] and a3["lean_total"] >= 11, f"A3 Lean coverage regressed: {a3}"
 print(f"[sync-laser] A3 Lean coverage verified: {a3['lean_approved']}/{a3['lean_total']}")
 PY
 fi
