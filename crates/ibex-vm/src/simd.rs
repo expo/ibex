@@ -15,21 +15,37 @@ const HI_U16: u64 = 0x8000_8000_8000_8000;
 #[inline]
 pub(crate) fn find_json_special_swar(bytes: &[u8]) -> usize {
     let len = bytes.len();
-    let mut i = 0;
-    while i + 8 <= len {
-        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        // Unsigned byte < 0x20: (b - 0x20) borrows only when b < 0x20, and !b has bit 7 set iff b < 0x80.
-        let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
-        let xq = w ^ 0x2222_2222_2222_2222;
-        let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
-        let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-        let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
-        let mask = lt20 | eq_q | eq_b;
-        if mask != 0 {
-            return i + (mask.trailing_zeros() as usize >> 3);
+    if len >= 8 {
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+            let xq = w ^ 0x2222_2222_2222_2222;
+            let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+            let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+            let mask = lt20 | eq_q | eq_b;
+            if mask != 0 {
+                return i + (mask.trailing_zeros() as usize >> 3);
+            }
+            i += 8;
         }
-        i += 8;
+        if i < len {
+            let tail = len - 8;
+            let w = u64::from_le_bytes(bytes[tail..len].try_into().unwrap());
+            let lt20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & HI_U8;
+            let xq = w ^ 0x2222_2222_2222_2222;
+            let eq_q = xq.wrapping_sub(LO_U8) & !xq & HI_U8;
+            let xb = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+            let eq_b = xb.wrapping_sub(LO_U8) & !xb & HI_U8;
+            let mask = lt20 | eq_q | eq_b;
+            if mask != 0 {
+                return tail + (mask.trailing_zeros() as usize >> 3);
+            }
+        }
+        return len;
     }
+    let mut i = 0;
     while i < len {
         let b = bytes[i];
         if b < 0x20 || b == b'"' || b == b'\\' {
@@ -76,17 +92,30 @@ pub(crate) fn is_ascii_swar(bytes: &[u8]) -> bool {
 #[inline]
 pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
     let len = haystack.len();
-    let splat = u64::from_le_bytes([needle; 8]);
-    let mut i = 0;
-    while i + 8 <= len {
-        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
-        let x = w ^ splat;
-        let m = x.wrapping_sub(LO_U8) & !x & HI_U8;
-        if m != 0 {
-            return Some(i + (m.trailing_zeros() as usize >> 3));
+    if len >= 8 {
+        let splat = u64::from_le_bytes([needle; 8]);
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U8) & !x & HI_U8;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() as usize >> 3));
+            }
+            i += 8;
         }
-        i += 8;
+        if i < len {
+            let tail = len - 8;
+            let w = u64::from_le_bytes(haystack[tail..len].try_into().unwrap());
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U8) & !x & HI_U8;
+            if m != 0 {
+                return Some(tail + (m.trailing_zeros() as usize >> 3));
+            }
+        }
+        return None;
     }
+    let mut i = 0;
     while i < len {
         if haystack[i] == needle {
             return Some(i);
@@ -99,21 +128,37 @@ pub(crate) fn find_byte_swar(haystack: &[u8], needle: u8) -> Option<usize> {
 #[inline]
 pub(crate) fn find_byte2_swar(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
     let len = haystack.len();
-    let s1 = u64::from_le_bytes([b1; 8]);
-    let s2 = u64::from_le_bytes([b2; 8]);
-    let mut i = 0;
-    while i + 8 <= len {
-        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
-        let x1 = w ^ s1;
-        let m1 = x1.wrapping_sub(LO_U8) & !x1 & HI_U8;
-        let x2 = w ^ s2;
-        let m2 = x2.wrapping_sub(LO_U8) & !x2 & HI_U8;
-        let m = m1 | m2;
-        if m != 0 {
-            return Some(i + (m.trailing_zeros() as usize >> 3));
+    if len >= 8 {
+        let s1 = u64::from_le_bytes([b1; 8]);
+        let s2 = u64::from_le_bytes([b2; 8]);
+        let mut i = 0;
+        while i + 8 <= len {
+            let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+            let x1 = w ^ s1;
+            let m1 = x1.wrapping_sub(LO_U8) & !x1 & HI_U8;
+            let x2 = w ^ s2;
+            let m2 = x2.wrapping_sub(LO_U8) & !x2 & HI_U8;
+            let m = m1 | m2;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() as usize >> 3));
+            }
+            i += 8;
         }
-        i += 8;
+        if i < len {
+            let tail = len - 8;
+            let w = u64::from_le_bytes(haystack[tail..len].try_into().unwrap());
+            let x1 = w ^ s1;
+            let m1 = x1.wrapping_sub(LO_U8) & !x1 & HI_U8;
+            let x2 = w ^ s2;
+            let m2 = x2.wrapping_sub(LO_U8) & !x2 & HI_U8;
+            let m = m1 | m2;
+            if m != 0 {
+                return Some(tail + (m.trailing_zeros() as usize >> 3));
+            }
+        }
+        return None;
     }
+    let mut i = 0;
     while i < len {
         let b = haystack[i];
         if b == b1 || b == b2 {
@@ -127,20 +172,36 @@ pub(crate) fn find_byte2_swar(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> 
 #[inline]
 pub(crate) fn find_u16_swar(haystack: &[u16], needle: u16) -> Option<usize> {
     let len = haystack.len();
-    let splat = (needle as u64).wrapping_mul(LO_U16);
-    let mut i = 0;
-    while i + 4 <= len {
-        let w = (haystack[i] as u64)
-            | ((haystack[i + 1] as u64) << 16)
-            | ((haystack[i + 2] as u64) << 32)
-            | ((haystack[i + 3] as u64) << 48);
-        let x = w ^ splat;
-        let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
-        if m != 0 {
-            return Some(i + (m.trailing_zeros() as usize >> 4));
+    if len >= 4 {
+        let splat = (needle as u64).wrapping_mul(LO_U16);
+        let mut i = 0;
+        while i + 4 <= len {
+            let w = (haystack[i] as u64)
+                | ((haystack[i + 1] as u64) << 16)
+                | ((haystack[i + 2] as u64) << 32)
+                | ((haystack[i + 3] as u64) << 48);
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() as usize >> 4));
+            }
+            i += 4;
         }
-        i += 4;
+        if i < len {
+            let tail = len - 4;
+            let w = (haystack[tail] as u64)
+                | ((haystack[tail + 1] as u64) << 16)
+                | ((haystack[tail + 2] as u64) << 32)
+                | ((haystack[tail + 3] as u64) << 48);
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
+            if m != 0 {
+                return Some(tail + (m.trailing_zeros() as usize >> 4));
+            }
+        }
+        return None;
     }
+    let mut i = 0;
     while i < len {
         if haystack[i] == needle {
             return Some(i);
@@ -151,20 +212,34 @@ pub(crate) fn find_u16_swar(haystack: &[u16], needle: u16) -> Option<usize> {
 }
 
 #[inline]
-fn find_u16_le_bytes_swar(bytes: &[u8], needle: u16) -> Option<usize> {
+pub(crate) fn find_u16_le_bytes_swar(bytes: &[u8], needle: u16) -> Option<usize> {
     let units = bytes.len() / 2;
-    let splat = (needle as u64).wrapping_mul(LO_U16);
-    let mut i = 0;
-    while i + 4 <= units {
-        let off = i * 2;
-        let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-        let x = w ^ splat;
-        let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
-        if m != 0 {
-            return Some(i + (m.trailing_zeros() as usize >> 4));
+    if units >= 4 {
+        let splat = (needle as u64).wrapping_mul(LO_U16);
+        let mut i = 0;
+        while i + 4 <= units {
+            let off = i * 2;
+            let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() as usize >> 4));
+            }
+            i += 4;
         }
-        i += 4;
+        if i < units {
+            let tail = units - 4;
+            let off = tail * 2;
+            let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let x = w ^ splat;
+            let m = x.wrapping_sub(LO_U16) & !x & HI_U16;
+            if m != 0 {
+                return Some(tail + (m.trailing_zeros() as usize >> 4));
+            }
+        }
+        return None;
     }
+    let mut i = 0;
     while i < units {
         let off = i * 2;
         if u16::from_le_bytes([bytes[off], bytes[off + 1]]) == needle {
@@ -176,8 +251,50 @@ fn find_u16_le_bytes_swar(bytes: &[u8], needle: u16) -> Option<usize> {
 }
 
 #[inline]
-fn find_u16_line_term_le_bytes_scalar(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_u16_line_term_le_bytes_scalar(bytes: &[u8]) -> Option<usize> {
     let units = bytes.len() / 2;
+    if units >= 4 {
+        const S_LF: u64 = 0x000A_000A_000A_000A;
+        const S_CR: u64 = 0x000D_000D_000D_000D;
+        const S_LS: u64 = 0x2028_2028_2028_2028;
+        const S_PS: u64 = 0x2029_2029_2029_2029;
+        let mut i = 0;
+        while i + 4 <= units {
+            let off = i * 2;
+            let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let x1 = w ^ S_LF;
+            let x2 = w ^ S_CR;
+            let x3 = w ^ S_LS;
+            let x4 = w ^ S_PS;
+            let m = ((x1.wrapping_sub(LO_U16) & !x1)
+                | (x2.wrapping_sub(LO_U16) & !x2)
+                | (x3.wrapping_sub(LO_U16) & !x3)
+                | (x4.wrapping_sub(LO_U16) & !x4))
+                & HI_U16;
+            if m != 0 {
+                return Some(i + (m.trailing_zeros() as usize >> 4));
+            }
+            i += 4;
+        }
+        if i < units {
+            let tail = units - 4;
+            let off = tail * 2;
+            let w = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            let x1 = w ^ S_LF;
+            let x2 = w ^ S_CR;
+            let x3 = w ^ S_LS;
+            let x4 = w ^ S_PS;
+            let m = ((x1.wrapping_sub(LO_U16) & !x1)
+                | (x2.wrapping_sub(LO_U16) & !x2)
+                | (x3.wrapping_sub(LO_U16) & !x3)
+                | (x4.wrapping_sub(LO_U16) & !x4))
+                & HI_U16;
+            if m != 0 {
+                return Some(tail + (m.trailing_zeros() as usize >> 4));
+            }
+        }
+        return None;
+    }
     let mut i = 0;
     while i < units {
         let off = i * 2;
@@ -191,332 +308,13 @@ fn find_u16_line_term_le_bytes_scalar(bytes: &[u8]) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// x86_64: unconditional SSE2 (baseline) + runtime-dispatched AVX2 (>= 32 B)
+// x86_64: unconditional SSE2 (retained for equal_u8_u16_le_simd only)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::*;
 
-    #[inline]
-    pub(crate) unsafe fn find_json_special_sse2(bytes: &[u8]) -> usize {
-        let len = bytes.len();
-        if len < 16 {
-            return super::find_json_special_swar(bytes);
-        }
-        unsafe {
-            let ptr = bytes.as_ptr();
-            let v1f = _mm_set1_epi8(0x1f);
-            let vquote = _mm_set1_epi8(b'"' as i8);
-            let vbslash = _mm_set1_epi8(b'\\' as i8);
-
-            let mut i = 0;
-            while i + 16 <= len {
-                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-                let lt20 = _mm_cmpeq_epi8(_mm_min_epu8(v, v1f), v);
-                let eq_q = _mm_cmpeq_epi8(v, vquote);
-                let eq_b = _mm_cmpeq_epi8(v, vbslash);
-                let any = _mm_or_si128(lt20, _mm_or_si128(eq_q, eq_b));
-                let mask = _mm_movemask_epi8(any) as u32;
-                if mask != 0 {
-                    return i + mask.trailing_zeros() as usize;
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let v = _mm_loadu_si128(ptr.add(tail) as *const __m128i);
-                let lt20 = _mm_cmpeq_epi8(_mm_min_epu8(v, v1f), v);
-                let eq_q = _mm_cmpeq_epi8(v, vquote);
-                let eq_b = _mm_cmpeq_epi8(v, vbslash);
-                let any = _mm_or_si128(lt20, _mm_or_si128(eq_q, eq_b));
-                let mask = _mm_movemask_epi8(any) as u32;
-                if mask != 0 {
-                    return tail + mask.trailing_zeros() as usize;
-                }
-            }
-            len
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn find_json_special_avx2(bytes: &[u8]) -> usize {
-        let len = bytes.len();
-        debug_assert!(len >= 32);
-        unsafe {
-            let ptr = bytes.as_ptr();
-            let v1f = _mm256_set1_epi8(0x1f);
-            let vquote = _mm256_set1_epi8(b'"' as i8);
-            let vbslash = _mm256_set1_epi8(b'\\' as i8);
-
-            let mut i = 0;
-            while i + 32 <= len {
-                let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(v, v1f), v);
-                let eq_q = _mm256_cmpeq_epi8(v, vquote);
-                let eq_b = _mm256_cmpeq_epi8(v, vbslash);
-                let any = _mm256_or_si256(lt20, _mm256_or_si256(eq_q, eq_b));
-                let mask = _mm256_movemask_epi8(any) as u32;
-                if mask != 0 {
-                    return i + mask.trailing_zeros() as usize;
-                }
-                i += 32;
-            }
-            if i < len {
-                let tail = len - 32;
-                let v = _mm256_loadu_si256(ptr.add(tail) as *const __m256i);
-                let lt20 = _mm256_cmpeq_epi8(_mm256_min_epu8(v, v1f), v);
-                let eq_q = _mm256_cmpeq_epi8(v, vquote);
-                let eq_b = _mm256_cmpeq_epi8(v, vbslash);
-                let any = _mm256_or_si256(lt20, _mm256_or_si256(eq_q, eq_b));
-                let mask = _mm256_movemask_epi8(any) as u32;
-                if mask != 0 {
-                    return tail + mask.trailing_zeros() as usize;
-                }
-            }
-            len
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_byte_sse2(haystack: &[u8], needle: u8) -> Option<usize> {
-        let len = haystack.len();
-        if len < 16 {
-            return super::find_byte_swar(haystack, needle);
-        }
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let vn = _mm_set1_epi8(needle as i8);
-            let mut i = 0;
-            while i + 16 <= len {
-                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let v = _mm_loadu_si128(ptr.add(tail) as *const __m128i);
-                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(tail + mask.trailing_zeros() as usize);
-                }
-            }
-            None
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn find_byte_avx2(haystack: &[u8], needle: u8) -> Option<usize> {
-        let len = haystack.len();
-        debug_assert!(len >= 32);
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let vn = _mm256_set1_epi8(needle as i8);
-            let mut i = 0;
-            while i + 32 <= len {
-                let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-                let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 32;
-            }
-            if i < len {
-                let tail = len - 32;
-                let v = _mm256_loadu_si256(ptr.add(tail) as *const __m256i);
-                let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(tail + mask.trailing_zeros() as usize);
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_byte2_sse2(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
-        let len = haystack.len();
-        if len < 16 {
-            return super::find_byte2_swar(haystack, b1, b2);
-        }
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let v1 = _mm_set1_epi8(b1 as i8);
-            let v2 = _mm_set1_epi8(b2 as i8);
-            let mut i = 0;
-            while i + 16 <= len {
-                let v = _mm_loadu_si128(ptr.add(i) as *const __m128i);
-                let eq = _mm_or_si128(_mm_cmpeq_epi8(v, v1), _mm_cmpeq_epi8(v, v2));
-                let mask = _mm_movemask_epi8(eq) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let v = _mm_loadu_si128(ptr.add(tail) as *const __m128i);
-                let eq = _mm_or_si128(_mm_cmpeq_epi8(v, v1), _mm_cmpeq_epi8(v, v2));
-                let mask = _mm_movemask_epi8(eq) as u32;
-                if mask != 0 {
-                    return Some(tail + mask.trailing_zeros() as usize);
-                }
-            }
-            None
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn find_byte2_avx2(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
-        let len = haystack.len();
-        debug_assert!(len >= 32);
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let v1 = _mm256_set1_epi8(b1 as i8);
-            let v2 = _mm256_set1_epi8(b2 as i8);
-            let mut i = 0;
-            while i + 32 <= len {
-                let v = _mm256_loadu_si256(ptr.add(i) as *const __m256i);
-                let eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, v1), _mm256_cmpeq_epi8(v, v2));
-                let mask = _mm256_movemask_epi8(eq) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 32;
-            }
-            if i < len {
-                let tail = len - 32;
-                let v = _mm256_loadu_si256(ptr.add(tail) as *const __m256i);
-                let eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, v1), _mm256_cmpeq_epi8(v, v2));
-                let mask = _mm256_movemask_epi8(eq) as u32;
-                if mask != 0 {
-                    return Some(tail + mask.trailing_zeros() as usize);
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_u16_ptr_sse2(ptr: *const u8, units: usize, needle: u16) -> Option<usize> {
-        debug_assert!(units >= 8);
-        unsafe {
-            let vn = _mm_set1_epi16(needle as i16);
-            let mut i = 0;
-            while i + 8 <= units {
-                let v = _mm_loadu_si128(ptr.add(i * 2) as *const __m128i);
-                let mask = _mm_movemask_epi8(_mm_cmpeq_epi16(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(i + (mask.trailing_zeros() as usize >> 1));
-                }
-                i += 8;
-            }
-            if i < units {
-                let tail = units - 8;
-                let v = _mm_loadu_si128(ptr.add(tail * 2) as *const __m128i);
-                let mask = _mm_movemask_epi8(_mm_cmpeq_epi16(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(tail + (mask.trailing_zeros() as usize >> 1));
-                }
-            }
-            None
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn find_u16_ptr_avx2(ptr: *const u8, units: usize, needle: u16) -> Option<usize> {
-        debug_assert!(units >= 16);
-        unsafe {
-            let vn = _mm256_set1_epi16(needle as i16);
-            let mut i = 0;
-            while i + 16 <= units {
-                let v = _mm256_loadu_si256(ptr.add(i * 2) as *const __m256i);
-                let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(i + (mask.trailing_zeros() as usize >> 1));
-                }
-                i += 16;
-            }
-            if i < units {
-                let tail = units - 16;
-                let v = _mm256_loadu_si256(ptr.add(tail * 2) as *const __m256i);
-                let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, vn)) as u32;
-                if mask != 0 {
-                    return Some(tail + (mask.trailing_zeros() as usize >> 1));
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_u16_line_term_sse2(ptr: *const u8, units: usize) -> Option<usize> {
-        debug_assert!(units >= 8);
-        unsafe {
-            let v_lf = _mm_set1_epi16(0x000A);
-            let v_cr = _mm_set1_epi16(0x000D);
-            let v_ls = _mm_set1_epi16(0x2028);
-            let v_ps = _mm_set1_epi16(0x2029);
-            let mut i = 0;
-            while i + 8 <= units {
-                let v = _mm_loadu_si128(ptr.add(i * 2) as *const __m128i);
-                let m1 = _mm_or_si128(_mm_cmpeq_epi16(v, v_lf), _mm_cmpeq_epi16(v, v_cr));
-                let m2 = _mm_or_si128(_mm_cmpeq_epi16(v, v_ls), _mm_cmpeq_epi16(v, v_ps));
-                let mask = _mm_movemask_epi8(_mm_or_si128(m1, m2)) as u32;
-                if mask != 0 {
-                    return Some(i + (mask.trailing_zeros() as usize >> 1));
-                }
-                i += 8;
-            }
-            if i < units {
-                let tail = units - 8;
-                let v = _mm_loadu_si128(ptr.add(tail * 2) as *const __m128i);
-                let m1 = _mm_or_si128(_mm_cmpeq_epi16(v, v_lf), _mm_cmpeq_epi16(v, v_cr));
-                let m2 = _mm_or_si128(_mm_cmpeq_epi16(v, v_ls), _mm_cmpeq_epi16(v, v_ps));
-                let mask = _mm_movemask_epi8(_mm_or_si128(m1, m2)) as u32;
-                if mask != 0 {
-                    return Some(tail + (mask.trailing_zeros() as usize >> 1));
-                }
-            }
-            None
-        }
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn find_u16_line_term_avx2(ptr: *const u8, units: usize) -> Option<usize> {
-        debug_assert!(units >= 16);
-        unsafe {
-            let v_lf = _mm256_set1_epi16(0x000A);
-            let v_cr = _mm256_set1_epi16(0x000D);
-            let v_ls = _mm256_set1_epi16(0x2028);
-            let v_ps = _mm256_set1_epi16(0x2029);
-            let mut i = 0;
-            while i + 16 <= units {
-                let v = _mm256_loadu_si256(ptr.add(i * 2) as *const __m256i);
-                let m1 = _mm256_or_si256(_mm256_cmpeq_epi16(v, v_lf), _mm256_cmpeq_epi16(v, v_cr));
-                let m2 = _mm256_or_si256(_mm256_cmpeq_epi16(v, v_ls), _mm256_cmpeq_epi16(v, v_ps));
-                let mask = _mm256_movemask_epi8(_mm256_or_si256(m1, m2)) as u32;
-                if mask != 0 {
-                    return Some(i + (mask.trailing_zeros() as usize >> 1));
-                }
-                i += 16;
-            }
-            if i < units {
-                let tail = units - 16;
-                let v = _mm256_loadu_si256(ptr.add(tail * 2) as *const __m256i);
-                let m1 = _mm256_or_si256(_mm256_cmpeq_epi16(v, v_lf), _mm256_cmpeq_epi16(v, v_cr));
-                let m2 = _mm256_or_si256(_mm256_cmpeq_epi16(v, v_ls), _mm256_cmpeq_epi16(v, v_ps));
-                let mask = _mm256_movemask_epi8(_mm256_or_si256(m1, m2)) as u32;
-                if mask != 0 {
-                    return Some(tail + (mask.trailing_zeros() as usize >> 1));
-                }
-            }
-            None
-        }
-    }
     #[inline]
     pub(crate) unsafe fn equal_u8_u16_le_sse2(one: &[u8], two_le: &[u8]) -> bool {
         let len = one.len();
@@ -556,186 +354,13 @@ mod x86 {
 }
 
 // ---------------------------------------------------------------------------
-// aarch64: unconditional NEON (baseline)
+// aarch64: unconditional NEON (retained for equal_u8_u16_le_simd only)
 // ---------------------------------------------------------------------------
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon {
     use core::arch::aarch64::*;
 
-    #[inline(always)]
-    unsafe fn first_nonzero_u8(v: uint8x16_t) -> usize {
-        unsafe {
-            let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(v), 4);
-            let bits = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
-            (bits.trailing_zeros() as usize) >> 2
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn first_nonzero_u16(v: uint16x8_t) -> usize {
-        unsafe {
-            let bytes = vmovn_u16(v);
-            let bits = vget_lane_u64(vreinterpret_u64_u8(bytes), 0);
-            (bits.trailing_zeros() as usize) >> 3
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_json_special_neon(bytes: &[u8]) -> usize {
-        let len = bytes.len();
-        if len < 16 {
-            return super::find_json_special_swar(bytes);
-        }
-        unsafe {
-            let ptr = bytes.as_ptr();
-            let v20 = vdupq_n_u8(0x20);
-            let vquote = vdupq_n_u8(b'"');
-            let vbslash = vdupq_n_u8(b'\\');
-            let mut i = 0;
-            while i + 16 <= len {
-                let v = vld1q_u8(ptr.add(i));
-                let any = vorrq_u8(
-                    vcltq_u8(v, v20),
-                    vorrq_u8(vceqq_u8(v, vquote), vceqq_u8(v, vbslash)),
-                );
-                if vmaxvq_u8(any) != 0 {
-                    return i + first_nonzero_u8(any);
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let v = vld1q_u8(ptr.add(tail));
-                let any = vorrq_u8(
-                    vcltq_u8(v, v20),
-                    vorrq_u8(vceqq_u8(v, vquote), vceqq_u8(v, vbslash)),
-                );
-                if vmaxvq_u8(any) != 0 {
-                    return tail + first_nonzero_u8(any);
-                }
-            }
-            len
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
-        let len = haystack.len();
-        if len < 16 {
-            return super::find_byte_swar(haystack, needle);
-        }
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let vn = vdupq_n_u8(needle);
-            let mut i = 0;
-            while i + 16 <= len {
-                let eq = vceqq_u8(vld1q_u8(ptr.add(i)), vn);
-                if vmaxvq_u8(eq) != 0 {
-                    return Some(i + first_nonzero_u8(eq));
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let eq = vceqq_u8(vld1q_u8(ptr.add(tail)), vn);
-                if vmaxvq_u8(eq) != 0 {
-                    return Some(tail + first_nonzero_u8(eq));
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_byte2_neon(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
-        let len = haystack.len();
-        if len < 16 {
-            return super::find_byte2_swar(haystack, b1, b2);
-        }
-        unsafe {
-            let ptr = haystack.as_ptr();
-            let v1 = vdupq_n_u8(b1);
-            let v2 = vdupq_n_u8(b2);
-            let mut i = 0;
-            while i + 16 <= len {
-                let v = vld1q_u8(ptr.add(i));
-                let eq = vorrq_u8(vceqq_u8(v, v1), vceqq_u8(v, v2));
-                if vmaxvq_u8(eq) != 0 {
-                    return Some(i + first_nonzero_u8(eq));
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let v = vld1q_u8(ptr.add(tail));
-                let eq = vorrq_u8(vceqq_u8(v, v1), vceqq_u8(v, v2));
-                if vmaxvq_u8(eq) != 0 {
-                    return Some(tail + first_nonzero_u8(eq));
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_u16_ptr_neon(ptr: *const u8, units: usize, needle: u16) -> Option<usize> {
-        debug_assert!(units >= 8);
-        unsafe {
-            let vn = vdupq_n_u16(needle);
-            let mut i = 0;
-            while i + 8 <= units {
-                let v = vreinterpretq_u16_u8(vld1q_u8(ptr.add(i * 2)));
-                let eq = vceqq_u16(v, vn);
-                if vmaxvq_u16(eq) != 0 {
-                    return Some(i + first_nonzero_u16(eq));
-                }
-                i += 8;
-            }
-            if i < units {
-                let tail = units - 8;
-                let v = vreinterpretq_u16_u8(vld1q_u8(ptr.add(tail * 2)));
-                let eq = vceqq_u16(v, vn);
-                if vmaxvq_u16(eq) != 0 {
-                    return Some(tail + first_nonzero_u16(eq));
-                }
-            }
-            None
-        }
-    }
-
-    #[inline]
-    pub(crate) unsafe fn find_u16_line_term_neon(ptr: *const u8, units: usize) -> Option<usize> {
-        debug_assert!(units >= 8);
-        unsafe {
-            let v_lf = vdupq_n_u16(0x000A);
-            let v_cr = vdupq_n_u16(0x000D);
-            let v_ls = vdupq_n_u16(0x2028);
-            let v_ps = vdupq_n_u16(0x2029);
-            let mut i = 0;
-            while i + 8 <= units {
-                let v = vreinterpretq_u16_u8(vld1q_u8(ptr.add(i * 2)));
-                let m1 = vorrq_u16(vceqq_u16(v, v_lf), vceqq_u16(v, v_cr));
-                let m2 = vorrq_u16(vceqq_u16(v, v_ls), vceqq_u16(v, v_ps));
-                let any = vorrq_u16(m1, m2);
-                if vmaxvq_u16(any) != 0 {
-                    return Some(i + first_nonzero_u16(any));
-                }
-                i += 8;
-            }
-            if i < units {
-                let tail = units - 8;
-                let v = vreinterpretq_u16_u8(vld1q_u8(ptr.add(tail * 2)));
-                let m1 = vorrq_u16(vceqq_u16(v, v_lf), vceqq_u16(v, v_cr));
-                let m2 = vorrq_u16(vceqq_u16(v, v_ls), vceqq_u16(v, v_ps));
-                let any = vorrq_u16(m1, m2);
-                if vmaxvq_u16(any) != 0 {
-                    return Some(tail + first_nonzero_u16(any));
-                }
-            }
-            None
-        }
-    }
     #[inline]
     pub(crate) unsafe fn equal_u8_u16_le_neon(one: &[u8], two_le: &[u8]) -> bool {
         let len = one.len();
@@ -779,23 +404,18 @@ mod neon {
 
 /// Find the index of the first byte in `bytes` that is `< 0x20`, `b'"'`, or `b'\\'`.
 /// Returns `bytes.len()` if no such byte is present.
+///
+/// Under default feature `laser-vm-simd` (outside Miri), runs inline 100%-safe Rust SWAR for
+/// `< 32 B` and delegates `>= 32 B` (`2 GiB`-chunked) to Laser v2's 100%-Lean-certified Two-TU
+/// `v256` kernel (`ibex_vm_simd_avx2_find_json_special` behind `is_x86_feature_detected!("avx2")`
+/// on x86_64, `ibex_vm_simd_find_json_special` SSE2/NEON baseline otherwise).
 #[inline]
 pub fn find_json_special(bytes: &[u8]) -> usize {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_json_special_avx2(bytes) };
-        }
-        unsafe { x86::find_json_special_sse2(bytes) }
+        crate::laser_vm_simd_dispatch::find_json_special(bytes, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        unsafe { neon::find_json_special_neon(bytes) }
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
         find_json_special_swar(bytes)
     }
@@ -835,76 +455,57 @@ pub fn is_ascii_simd(bytes: &[u8]) -> bool {
 }
 
 /// Vectorized `memchr`: returns the first index in `haystack` equal to `needle`.
+///
+/// Under default feature `laser-vm-simd` (outside Miri), runs safe inline SWAR for `< 32 B` and
+/// Laser v2's 100%-Lean-certified Two-TU `v256` kernel for `>= 32 B` (`2 GiB`-chunked).
 #[inline]
 pub fn find_byte_simd(haystack: &[u8], needle: u8) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_byte_avx2(haystack, needle) };
-        }
-        unsafe { x86::find_byte_sse2(haystack, needle) }
+        crate::laser_vm_simd_dispatch::find_byte(haystack, needle, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        unsafe { neon::find_byte_neon(haystack, needle) }
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
         find_byte_swar(haystack, needle)
     }
 }
 
 /// Vectorized two-byte search: returns the first index in `haystack` equal to `b1` or `b2`.
+///
+/// Under default feature `laser-vm-simd` (outside Miri), runs safe inline SWAR for `< 32 B` and
+/// Laser v2's 100%-Lean-certified Two-TU `v256` kernel for `>= 32 B` (`2 GiB`-chunked).
 #[inline]
 pub fn find_byte2_simd(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if haystack.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_byte2_avx2(haystack, b1, b2) };
-        }
-        unsafe { x86::find_byte2_sse2(haystack, b1, b2) }
+        crate::laser_vm_simd_dispatch::find_byte2(haystack, b1, b2, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        unsafe { neon::find_byte2_neon(haystack, b1, b2) }
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
         find_byte2_swar(haystack, b1, b2)
     }
 }
 
 /// Vectorized 16-bit code-unit search: returns the first index in `haystack` equal to `needle`.
+///
+/// Under default feature `laser-vm-simd` on little-endian targets (outside Miri), runs safe inline
+/// SWAR for `< 16` units (`< 32 B`) and delegates `>= 16` units (`2 GiB`-chunked) via one audited
+/// byte-view cast to Laser v2's 100%-Lean-certified Two-TU `v256` UTF-16LE kernel.
 #[inline]
 pub fn find_u16_simd(haystack: &[u16], needle: u16) -> Option<usize> {
-    let units = haystack.len();
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", target_endian = "little", not(miri)))]
     {
-        if units >= 16 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_u16_ptr_avx2(haystack.as_ptr() as *const u8, units, needle) };
+        if haystack.len() < 16 {
+            return find_u16_swar(haystack, needle);
         }
-        if units >= 8 {
-            return unsafe { x86::find_u16_ptr_sse2(haystack.as_ptr() as *const u8, units, needle) };
-        }
-        find_u16_swar(haystack, needle)
+        // SAFETY: `haystack` is a valid initialized `&[u16]` slice (size <= isize::MAX bytes),
+        // `u8` has alignment 1, and on little-endian targets its byte representation is UTF-16LE.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(haystack.as_ptr().cast::<u8>(), core::mem::size_of_val(haystack))
+        };
+        crate::laser_vm_simd_dispatch::find_u16_le(bytes, needle, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if units >= 8 {
-            return unsafe { neon::find_u16_ptr_neon(haystack.as_ptr() as *const u8, units, needle) };
-        }
-        find_u16_swar(haystack, needle)
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", target_endian = "little", not(miri))))]
     {
         find_u16_swar(haystack, needle)
     }
@@ -914,28 +515,11 @@ pub fn find_u16_simd(haystack: &[u16], needle: u16) -> Option<usize> {
 /// Returns the `u16` code-unit index (`0..bytes.len() / 2`).
 #[inline]
 pub fn find_u16_le_bytes_simd(bytes: &[u8], needle: u16) -> Option<usize> {
-    let units = bytes.len() / 2;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if units >= 16 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_u16_ptr_avx2(bytes.as_ptr(), units, needle) };
-        }
-        if units >= 8 {
-            return unsafe { x86::find_u16_ptr_sse2(bytes.as_ptr(), units, needle) };
-        }
-        find_u16_le_bytes_swar(bytes, needle)
+        crate::laser_vm_simd_dispatch::find_u16_le(bytes, needle, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if units >= 8 {
-            return unsafe { neon::find_u16_ptr_neon(bytes.as_ptr(), units, needle) };
-        }
-        find_u16_le_bytes_swar(bytes, needle)
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
         find_u16_le_bytes_swar(bytes, needle)
     }
@@ -945,28 +529,11 @@ pub fn find_u16_le_bytes_simd(bytes: &[u8], needle: u16) -> Option<usize> {
 /// inside raw UTF-16LE `bytes`. Returns the `u16` code-unit index.
 #[inline]
 pub fn find_u16_line_term_le_bytes_simd(bytes: &[u8]) -> Option<usize> {
-    let units = bytes.len() / 2;
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if units >= 16 && std::arch::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::find_u16_line_term_avx2(bytes.as_ptr(), units) };
-        }
-        if units >= 8 {
-            return unsafe { x86::find_u16_line_term_sse2(bytes.as_ptr(), units) };
-        }
-        find_u16_line_term_le_bytes_scalar(bytes)
+        crate::laser_vm_simd_dispatch::find_u16_line_term_le(bytes, 32, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if units >= 8 {
-            return unsafe { neon::find_u16_line_term_neon(bytes.as_ptr(), units) };
-        }
-        find_u16_line_term_le_bytes_scalar(bytes)
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
         find_u16_line_term_le_bytes_scalar(bytes)
     }
@@ -1120,8 +687,11 @@ mod tests {
                 slice.fill(b'x');
                 assert_eq!(find_json_special(slice), len);
                 assert_eq!(find_json_special_swar(slice), len);
-                #[cfg(target_arch = "x86_64")]
-                assert_eq!(unsafe { x86::find_json_special_sse2(slice) }, len);
+                #[cfg(all(feature = "laser-vm-simd", not(miri)))]
+                assert_eq!(
+                    crate::laser_vm_simd_dispatch::find_json_special(slice, 32, true),
+                    len
+                );
 
                 // Place high bytes (0x80..=0xff) — must NOT trigger!
                 for &hi in &[0x7fu8, 0x80, 0xa0, 0xc3, 0xfe, 0xff] {
@@ -1146,11 +716,11 @@ mod tests {
                             expected,
                             "swar align={align} len={len} pos={pos} byte=0x{eb:02x}"
                         );
-                        #[cfg(target_arch = "x86_64")]
+                        #[cfg(all(feature = "laser-vm-simd", not(miri)))]
                         assert_eq!(
-                            unsafe { x86::find_json_special_sse2(slice) },
+                            crate::laser_vm_simd_dispatch::find_json_special(slice, 32, true),
                             expected,
-                            "sse2 align={align} len={len} pos={pos} byte=0x{eb:02x}"
+                            "baseline align={align} len={len} pos={pos} byte=0x{eb:02x}"
                         );
                         slice[pos] = b'a';
                     }
@@ -1224,8 +794,11 @@ mod tests {
                         slice[pos] = needle;
                         assert_eq!(find_byte_simd(slice, needle), Some(pos));
                         assert_eq!(find_byte_swar(slice, needle), Some(pos));
-                        #[cfg(target_arch = "x86_64")]
-                        assert_eq!(unsafe { x86::find_byte_sse2(slice, needle) }, Some(pos));
+                        #[cfg(all(feature = "laser-vm-simd", not(miri)))]
+                        assert_eq!(
+                            crate::laser_vm_simd_dispatch::find_byte(slice, needle, 32, true),
+                            Some(pos)
+                        );
                         slice[pos] = 0x41;
                     }
                 }
@@ -1269,10 +842,16 @@ mod tests {
                             Some(pos),
                             "swar align={align} len={len} pos={pos} needle=0x{needle:04x}"
                         );
-                        #[cfg(target_arch = "x86_64")]
+                        #[cfg(all(feature = "laser-vm-simd", target_endian = "little", not(miri)))]
                         if len >= 8 {
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts(
+                                    slice.as_ptr().cast::<u8>(),
+                                    core::mem::size_of_val(slice),
+                                )
+                            };
                             assert_eq!(
-                                unsafe { x86::find_u16_ptr_sse2(slice.as_ptr() as *const u8, len, needle) },
+                                crate::laser_vm_simd_dispatch::find_u16_le(bytes, needle, 32, true),
                                 Some(pos)
                             );
                         }

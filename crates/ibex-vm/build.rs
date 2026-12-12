@@ -77,6 +77,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/laser/dispatch_arith_laser.h");
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
     println!("cargo:rerun-if-changed=src/laser/vm_simd.c");
+    println!("cargo:rerun-if-changed=src/laser/vm_simd_avx2.c");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
     println!("cargo:rerun-if-changed=../ibex-bc/src/spec.rs");
     println!("cargo:rerun-if-changed=../ibex-bc/src/opcode.rs");
@@ -223,7 +224,8 @@ fn main() {
         build.compile("ibex_dispatch");
     }
 
-    // Optional Laser v2 portable `v128` SIMD kernels (`LLP 0027.000 Step 12.1`, `--symbol-prefix ibex_vm_simd_`).
+    // Optional Laser v2 portable `v128`/`v256` SIMD kernels (`--symbol-prefix ibex_vm_simd_`, plus
+    // Two-TU x86_64 AVX2 companion `vm_simd_avx2.c` compiled with `-mavx2` / `/arch:AVX2`!).
     // Skipped under Miri (`CARGO_CFG_MIRI`) so Miri CI runs strictly safe Rust SWAR!
     if env::var_os("CARGO_CFG_MIRI").is_none()
         && env::var_os("CARGO_FEATURE_LASER_VM_SIMD").is_some()
@@ -238,5 +240,25 @@ fn main() {
             .flag_if_supported("-Wno-parentheses-equality")
             .flag_if_supported("-Wno-unused-function");
         simd_build.compile("ibex_vm_simd_laser");
+
+        if target_arch == "x86_64" {
+            let mut avx2_build = cc::Build::new();
+            avx2_build
+                .file("src/laser/vm_simd_avx2.c")
+                .include("src/laser");
+            configure_common(&mut avx2_build, "-O3");
+            avx2_build
+                .flag_if_supported("-std=c11")
+                .flag_if_supported("-fno-strict-aliasing")
+                .flag_if_supported("-fno-fast-math")
+                .flag_if_supported("-Wno-parentheses-equality")
+                .flag_if_supported("-Wno-unused-function");
+            if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+                avx2_build.flag("/arch:AVX2");
+            } else {
+                avx2_build.flag("-mavx2");
+            }
+            avx2_build.compile("ibex_vm_simd_avx2_laser");
+        }
     }
 }

@@ -1015,3 +1015,151 @@ fn bench_step_121_end_to_end_vm_workloads() {
         );
     }
 }
+
+/// Phase 15 Step 15.2 empirical Two-TU AVX2 + baseline SSE2 benchmark spike across all 5 search
+/// kernel families (`0..64 KiB`, `16, 24, 31, 32, 48, 63, 64, 96, 128, 160, 256, 1024..65536 B`,
+/// no-match, mid-match, and early-match, testing both `< 16 B` and `< 32 B` SWAR thresholds!).
+#[test]
+#[ignore = "Phase 15 Step 15.2 Two-TU AVX2 + forced-SSE2 spike; run with taskset -c 2 cargo test --release -p ibex-vm --test laser_vm_simd_spike bench_step_152 -- --ignored --nocapture"]
+fn bench_step_152_v256_two_tu_avx2_and_sse2_spike() {
+    use ibex_vm::laser_vm_simd_dispatch as disp;
+
+    let trials = 15usize;
+    let lens: &[usize] = &[8, 15, 16, 24, 31, 32, 48, 63, 64, 96, 128, 160, 256, 1024, 4096, 16384, 65536];
+    let iters_for = |len: usize| -> usize {
+        if len <= 64 {
+            200_000
+        } else if len <= 256 {
+            100_000
+        } else if len <= 1024 {
+            50_000
+        } else if len <= 16384 {
+            10_000
+        } else {
+            3_000
+        }
+    };
+
+    eprintln!("\n[Step 15.2 host AVX2 detected = {}]", disp::has_avx2());
+
+    // 1. Verify exact parity between AVX2 Two-TU, baseline SSE2 Two-TU, and incumbent simd.rs across
+    //    all boundaries (0..260), alignments (0..64), early/mid/last/multi matches, and odd UTF-16LE!
+    for len in 0..=260usize {
+        let mut buf = vec![b'a'; len];
+        assert_eq!(disp::find_json_special(&buf, 16, false), simd::find_json_special(&buf));
+        assert_eq!(disp::find_json_special(&buf, 16, true), simd::find_json_special(&buf));
+        assert_eq!(disp::find_byte(&buf, b'Z', 16, false), simd::find_byte_simd(&buf, b'Z'));
+        assert_eq!(disp::find_byte(&buf, b'Z', 16, true), simd::find_byte_simd(&buf, b'Z'));
+        assert_eq!(disp::find_byte2(&buf, b'\n', b'\r', 16, false), simd::find_byte2_simd(&buf, b'\n', b'\r'));
+        assert_eq!(disp::find_byte2(&buf, b'\n', b'\r', 16, true), simd::find_byte2_simd(&buf, b'\n', b'\r'));
+        assert_eq!(disp::find_u16_le(&buf, 0x2028, 16, false), simd::find_u16_le_bytes_simd(&buf, 0x2028));
+        assert_eq!(disp::find_u16_le(&buf, 0x2028, 16, true), simd::find_u16_le_bytes_simd(&buf, 0x2028));
+        assert_eq!(disp::find_u16_line_term_le(&buf, 16, false), simd::find_u16_line_term_le_bytes_simd(&buf));
+        assert_eq!(disp::find_u16_line_term_le(&buf, 16, true), simd::find_u16_line_term_le_bytes_simd(&buf));
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                buf[pos] = b'"';
+                assert_eq!(disp::find_json_special(&buf, 16, false), pos, "json len={len} pos={pos}");
+                assert_eq!(disp::find_json_special(&buf, 16, true), pos, "json sse2 len={len} pos={pos}");
+                buf[pos] = b'Z';
+                assert_eq!(disp::find_byte(&buf, b'Z', 16, false), Some(pos));
+                assert_eq!(disp::find_byte(&buf, b'Z', 16, true), Some(pos));
+                buf[pos] = b'\r';
+                assert_eq!(disp::find_byte2(&buf, b'\n', b'\r', 16, false), Some(pos));
+                assert_eq!(disp::find_byte2(&buf, b'\n', b'\r', 16, true), Some(pos));
+                buf[pos] = b'a';
+            }
+            if len >= 2 {
+                let units = len / 2;
+                for u in [0, units / 2, units - 1] {
+                    buf[u * 2] = 0x28;
+                    buf[u * 2 + 1] = 0x20;
+                    assert_eq!(disp::find_u16_le(&buf, 0x2028, 16, false), Some(u));
+                    assert_eq!(disp::find_u16_le(&buf, 0x2028, 16, true), Some(u));
+                    assert_eq!(disp::find_u16_line_term_le(&buf, 16, false), Some(u));
+                    assert_eq!(disp::find_u16_line_term_le(&buf, 16, true), Some(u));
+                    buf[u * 2] = b'a';
+                    buf[u * 2 + 1] = b'a';
+                }
+            }
+        }
+    }
+    eprintln!("[Step 15.2 parity across 0..=260 B (AVX2 + SSE2 + odd UTF-16LE) PASSED]");
+
+    // 2. AVX2 Two-TU vs incumbent AVX2/SSE2 (plus forced-SSE2 baseline guard at 64..65536 B!)
+    for &(label, mode, thr, force_sse2) in &[
+        ("find_json_special (no-match, AVX2, thr=32)", 0u8, 32usize, false),
+        ("find_json_special (mid-match, AVX2, thr=32)", 1u8, 32usize, false),
+        ("find_json_special (early@12B, AVX2, thr=32)", 2u8, 32usize, false),
+        ("find_byte (no-match, AVX2, thr=32)", 3u8, 32usize, false),
+        ("find_byte2 (no-match, AVX2, thr=32)", 4u8, 32usize, false),
+        ("find_u16_le (no-match, AVX2, thr=32B)", 5u8, 32usize, false),
+        ("find_u16_line_term_le (no-match, AVX2, thr=32B)", 6u8, 32usize, false),
+        ("find_byte (no-match, SSE2-baseline vs AVX2, thr=32)", 3u8, 32usize, true),
+        ("find_u16_le (no-match, SSE2-baseline vs AVX2, thr=32B)", 5u8, 32usize, true),
+    ] {
+        eprintln!("\n=== {label} ===");
+        eprintln!(
+            "{:>7} | {:>10} | {:>10} | {:>8} | {:>9} | {:>13}",
+            "len", "Rust (ns)", "Laser (ns)", "Ratio", "Delta", "IQR (R/L)"
+        );
+        for &len in lens {
+            if force_sse2 && len < 64 {
+                continue;
+            }
+            let iters = iters_for(len);
+            let mut buf = vec![b'a'; len];
+            if mode == 1 && len > 0 {
+                buf[len / 2] = b'"';
+            } else if mode == 2 && len > 12 {
+                buf[12] = b'"';
+            }
+            let mut two = vec![0u8; len * 2];
+            for i in 0..len {
+                two[i * 2] = buf[i];
+            }
+            let (rm, lm, riqr, liqr) = match mode {
+                0..=2 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_json_special(black_box(&buf))); },
+                    || { black_box(disp::find_json_special(black_box(&buf), thr, force_sse2)); },
+                ),
+                3 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_byte_simd(black_box(&buf), b'Z')); },
+                    || { black_box(disp::find_byte(black_box(&buf), b'Z', thr, force_sse2)); },
+                ),
+                4 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_byte2_simd(black_box(&buf), b'\n', b'\r')); },
+                    || { black_box(disp::find_byte2(black_box(&buf), b'\n', b'\r', thr, force_sse2)); },
+                ),
+                5 => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_u16_le_bytes_simd(black_box(&two), 0x2028)); },
+                    || { black_box(disp::find_u16_le(black_box(&two), 0x2028, thr, force_sse2)); },
+                ),
+                _ => paired_median_iqr(
+                    trials,
+                    iters,
+                    || { black_box(simd::find_u16_line_term_le_bytes_simd(black_box(&two))); },
+                    || { black_box(disp::find_u16_line_term_le(black_box(&two), thr, force_sse2)); },
+                ),
+            };
+            eprintln!(
+                "{:>7} | {:>10.2} | {:>10.2} | {:>7.3}x | {:>+8.2}ns | {:>5.2}/{:<5.2}",
+                len,
+                rm,
+                lm,
+                lm / rm,
+                lm - rm,
+                riqr,
+                liqr
+            );
+        }
+    }
+}

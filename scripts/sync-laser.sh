@@ -129,13 +129,29 @@ PY
   python3 - "$A4_JSON" <<'PY'
 import json, sys
 a4 = json.loads(sys.argv[1])
-assert a4["lean_approved"] == a4["lean_total"] and a4["lean_total"] >= 145, f"A4 Lean coverage regressed: {a4}"
+assert a4["lean_approved"] == a4["lean_total"] and a4["lean_total"] >= 155, f"A4 Lean coverage regressed: {a4}"
 assert a4["checks_emitted"] == 0, f"A4 checks_emitted must be 0: {a4}"
 print(f"[sync-laser] A4 Lean coverage verified: {a4['lean_approved']}/{a4['lean_total']}")
 PY
   grep -q '^#include "laser_rt.h"$' "$A3_DIR/vm_simd.c" || { echo "error: missing #include \"laser_rt.h\" in vm_simd.c" >&2; exit 1; }
   ! grep -q '^#define LASER_RT_H$' "$A3_DIR/vm_simd.c" || { echo "error: duplicated LASER_RT_H in vm_simd.c" >&2; exit 1; }
   cmp -s "$A1_DIR/laser_rt.h" "$A3_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A4" >&2; exit 1; }
+  # Emit dedicated Two-TU AVX2 companion (`ibex_vm_simd_avx2_*`), compiled with `-mavx2` ONLY on x86_64!
+  A4_AVX2_DIR="$TMP_OUT/a4_avx2"
+  mkdir -p "$A4_AVX2_DIR"
+  A4_AVX2_JSON="$(run_laser build targets/target_a4_vm_simd/laser/vm_simd.lsr --release --lean --symbol-prefix ibex_vm_simd_avx2_ --emit-abi "$A4_AVX2_DIR" --json)"
+  echo "[sync-laser] A4 vm_simd_avx2: $A4_AVX2_JSON"
+  python3 - "$A4_AVX2_JSON" <<'PY'
+import json, sys
+a4 = json.loads(sys.argv[1])
+assert a4["lean_approved"] == a4["lean_total"] and a4["lean_total"] >= 155, f"A4 AVX2 Lean coverage regressed: {a4}"
+assert a4["checks_emitted"] == 0, f"A4 AVX2 checks_emitted must be 0: {a4}"
+print(f"[sync-laser] A4 AVX2 Lean coverage verified: {a4['lean_approved']}/{a4['lean_total']}")
+PY
+  cmp -s "$A1_DIR/laser_rt.h" "$A4_AVX2_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A4 AVX2" >&2; exit 1; }
+  cp "$A4_AVX2_DIR/vm_simd.c" "$A3_DIR/vm_simd_avx2.c"
+  cp "$A4_AVX2_DIR/vm_simd.h" "$A3_DIR/vm_simd_avx2.h"
+  cp "$A4_AVX2_DIR/vm_simd.rs" "$A3_DIR/vm_simd_avx2.rs"
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then

@@ -79,6 +79,272 @@ pub mod simd;
 pub mod laser_vm_simd {
     include!("laser/vm_simd.rs");
 }
+// Private x86_64 Two-TU AVX2 companion (`ibex_vm_simd_avx2_*`, compiled with `-mavx2` / `/arch:AVX2`).
+// Must ONLY be invoked behind `std::arch::is_x86_feature_detected!("avx2")`!
+#[cfg(all(target_arch = "x86_64", feature = "laser-vm-simd", not(miri)))]
+#[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
+pub(crate) mod laser_vm_simd_avx2 {
+    include!("laser/vm_simd_avx2.rs");
+}
+/// Safe, feature-gated runtime dispatch helpers for Phase 15 Two-TU AVX2 testing & benchmarking.
+/// Never invokes `laser_vm_simd_avx2` unless `std::arch::is_x86_feature_detected!("avx2")` is true!
+#[cfg(all(feature = "laser-vm-simd", not(miri)))]
+pub mod laser_vm_simd_dispatch {
+    const CHUNK_2G: usize = 1usize << 31; // even-aligned 2 GiB chunk (<= i32::MAX + 1 < u32::MAX)
+
+    #[inline]
+    pub fn has_avx2() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn find_json_special(bytes: &[u8], swar_thresh: usize, force_baseline: bool) -> usize {
+        if bytes.len() < swar_thresh {
+            return crate::simd::find_json_special_swar(bytes);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !force_baseline && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = force_baseline;
+        if bytes.len() <= CHUNK_2G {
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_json_special(bytes).ok()
+            } else {
+                crate::laser_vm_simd::find_json_special(bytes).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_json_special(bytes).ok();
+            return match res {
+                Some(p) => p as usize,
+                None => crate::simd::find_json_special_swar(bytes),
+            };
+        }
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let end = (off + CHUNK_2G).min(bytes.len());
+            let chunk = &bytes[off..end];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_json_special(chunk).ok()
+            } else {
+                crate::laser_vm_simd::find_json_special(chunk).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_json_special(chunk).ok();
+            let rel = match res {
+                Some(p) => p as usize,
+                None => return off + crate::simd::find_json_special_swar(&bytes[off..]),
+            };
+            if rel < chunk.len() {
+                return off + rel;
+            }
+            off = end;
+        }
+        bytes.len()
+    }
+
+    #[inline]
+    pub fn find_byte(haystack: &[u8], needle: u8, swar_thresh: usize, force_baseline: bool) -> Option<usize> {
+        if haystack.len() < swar_thresh {
+            return crate::simd::find_byte_swar(haystack, needle);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !force_baseline && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = force_baseline;
+        if haystack.len() <= CHUNK_2G {
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_byte(haystack, needle).ok()
+            } else {
+                crate::laser_vm_simd::find_byte(haystack, needle).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_byte(haystack, needle).ok();
+            return match res {
+                Some(u32::MAX) => None,
+                Some(rel) => Some(rel as usize),
+                None => crate::simd::find_byte_swar(haystack, needle),
+            };
+        }
+        let mut off = 0usize;
+        while off < haystack.len() {
+            let end = (off + CHUNK_2G).min(haystack.len());
+            let chunk = &haystack[off..end];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_byte(chunk, needle).ok()
+            } else {
+                crate::laser_vm_simd::find_byte(chunk, needle).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_byte(chunk, needle).ok();
+            match res {
+                Some(u32::MAX) => {}
+                Some(rel) => return Some(off + rel as usize),
+                None => return crate::simd::find_byte_swar(&haystack[off..], needle).map(|r| off + r),
+            }
+            off = end;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_byte2(haystack: &[u8], b1: u8, b2: u8, swar_thresh: usize, force_baseline: bool) -> Option<usize> {
+        if haystack.len() < swar_thresh {
+            return crate::simd::find_byte2_swar(haystack, b1, b2);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !force_baseline && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = force_baseline;
+        if haystack.len() <= CHUNK_2G {
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_byte2(haystack, b1, b2).ok()
+            } else {
+                crate::laser_vm_simd::find_byte2(haystack, b1, b2).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_byte2(haystack, b1, b2).ok();
+            return match res {
+                Some(u32::MAX) => None,
+                Some(rel) => Some(rel as usize),
+                None => crate::simd::find_byte2_swar(haystack, b1, b2),
+            };
+        }
+        let mut off = 0usize;
+        while off < haystack.len() {
+            let end = (off + CHUNK_2G).min(haystack.len());
+            let chunk = &haystack[off..end];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_byte2(chunk, b1, b2).ok()
+            } else {
+                crate::laser_vm_simd::find_byte2(chunk, b1, b2).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_byte2(chunk, b1, b2).ok();
+            match res {
+                Some(u32::MAX) => {}
+                Some(rel) => return Some(off + rel as usize),
+                None => return crate::simd::find_byte2_swar(&haystack[off..], b1, b2).map(|r| off + r),
+            }
+            off = end;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_u16_le(bytes: &[u8], needle: u16, swar_thresh_bytes: usize, force_baseline: bool) -> Option<usize> {
+        let even_len = bytes.len() & !1usize;
+        if even_len < swar_thresh_bytes {
+            return crate::simd::find_u16_le_bytes_swar(&bytes[..even_len], needle);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !force_baseline && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = force_baseline;
+        if even_len <= CHUNK_2G {
+            let slice = &bytes[..even_len];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_u16_le(slice, needle as u32).ok()
+            } else {
+                crate::laser_vm_simd::find_u16_le(slice, needle as u32).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_u16_le(slice, needle as u32).ok();
+            return match res {
+                Some(u32::MAX) => None,
+                Some(rel_u16) => Some(rel_u16 as usize),
+                None => crate::simd::find_u16_le_bytes_swar(slice, needle),
+            };
+        }
+        let mut off = 0usize;
+        while off < even_len {
+            let end = (off + CHUNK_2G).min(even_len);
+            let chunk = &bytes[off..end];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_u16_le(chunk, needle as u32).ok()
+            } else {
+                crate::laser_vm_simd::find_u16_le(chunk, needle as u32).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_u16_le(chunk, needle as u32).ok();
+            match res {
+                Some(u32::MAX) => {}
+                Some(rel_u16) => return Some((off >> 1) + rel_u16 as usize),
+                None => {
+                    return crate::simd::find_u16_le_bytes_swar(&bytes[off..even_len], needle)
+                        .map(|r| (off >> 1) + r);
+                }
+            }
+            off = end;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_u16_line_term_le(bytes: &[u8], swar_thresh_bytes: usize, force_baseline: bool) -> Option<usize> {
+        let even_len = bytes.len() & !1usize;
+        if even_len < swar_thresh_bytes {
+            return crate::simd::find_u16_line_term_le_bytes_scalar(&bytes[..even_len]);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = !force_baseline && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = force_baseline;
+        if even_len <= CHUNK_2G {
+            let slice = &bytes[..even_len];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_u16_line_term_le(slice).ok()
+            } else {
+                crate::laser_vm_simd::find_u16_line_term_le(slice).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_u16_line_term_le(slice).ok();
+            return match res {
+                Some(u32::MAX) => None,
+                Some(rel_u16) => Some(rel_u16 as usize),
+                None => crate::simd::find_u16_line_term_le_bytes_scalar(slice),
+            };
+        }
+        let mut off = 0usize;
+        while off < even_len {
+            let end = (off + CHUNK_2G).min(even_len);
+            let chunk = &bytes[off..end];
+            #[cfg(target_arch = "x86_64")]
+            let res = if use_avx2 {
+                crate::laser_vm_simd_avx2::find_u16_line_term_le(chunk).ok()
+            } else {
+                crate::laser_vm_simd::find_u16_line_term_le(chunk).ok()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let res = crate::laser_vm_simd::find_u16_line_term_le(chunk).ok();
+            match res {
+                Some(u32::MAX) => {}
+                Some(rel_u16) => return Some((off >> 1) + rel_u16 as usize),
+                None => {
+                    return crate::simd::find_u16_line_term_le_bytes_scalar(&bytes[off..even_len])
+                        .map(|r| (off >> 1) + r);
+                }
+            }
+            off = end;
+        }
+        None
+    }
+}
 pub mod slow;
 pub mod slow_stats;
 pub mod snapshot;
