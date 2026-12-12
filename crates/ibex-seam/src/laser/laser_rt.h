@@ -671,6 +671,12 @@ static LASER_ALWAYS_INLINE LaserV256 laser_v256_le_u8(LaserV256 a, LaserV256 b) 
 static LASER_ALWAYS_INLINE bool laser_v256_all_ascii(LaserV256 v) {
     return _mm256_movemask_epi8(v) == 0;
 }
+static LASER_ALWAYS_INLINE bool laser_v256_all_highbit(LaserV256 v) {
+    return (uint32_t)_mm256_movemask_epi8(v) == 0xFFFFFFFFu;
+}
+static LASER_ALWAYS_INLINE LaserV256 laser_v256_zext_u8_u16(LaserV128 v) {
+    return _mm256_cvtepu8_epi16(v);
+}
 static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
     uint32_t m = (uint32_t)_mm256_movemask_epi8(v);
     return m == 0u ? 32u : laser_ctz32(m);
@@ -711,6 +717,15 @@ static LASER_ALWAYS_INLINE LaserV256 laser_v256_le_u8(LaserV256 a, LaserV256 b) 
 }
 static LASER_ALWAYS_INLINE bool laser_v256_all_ascii(LaserV256 v) {
     return laser_v128_all_ascii(laser_v128_or(v.lo, v.hi));
+}
+static LASER_ALWAYS_INLINE bool laser_v256_all_highbit(LaserV256 v) {
+    return laser_v128_all_highbit(laser_v128_and(v.lo, v.hi));
+}
+static LASER_ALWAYS_INLINE LaserV256 laser_v256_zext_u8_u16(LaserV128 v) {
+    LaserV256 r;
+    r.lo = laser_v128_zext_lo_u8_u16(v);
+    r.hi = laser_v128_zext_hi_u8_u16(v);
+    return r;
 }
 static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
     if (!laser_v128_all_ascii(v.lo)) return laser_v128_first_msb_u8(v.lo);
@@ -776,6 +791,22 @@ static LASER_ALWAYS_INLINE bool laser_v256_all_ascii(LaserV256 v) {
     uint8_t acc = 0u;
     for (uint32_t i = 0u; i < 32u; i++) acc = (uint8_t)(acc | v.b[i]);
     return (acc & 0x80u) == 0u;
+}
+static LASER_ALWAYS_INLINE bool laser_v256_all_highbit(LaserV256 v) {
+    uint8_t acc = 0xFFu;
+    for (uint32_t i = 0u; i < 32u; i++) acc = (uint8_t)(acc & v.b[i]);
+    return (acc & 0x80u) != 0u;
+}
+static LASER_ALWAYS_INLINE LaserV256 laser_v256_zext_u8_u16(LaserV128 v) {
+    /* Extract bytes via memcpy so -DLASER_FORCE_SCALAR_V256 works even without LASER_FORCE_SCALAR_V128! */
+    uint8_t src[16];
+    memcpy(src, &v, 16u);
+    LaserV256 r;
+    for (uint32_t i = 0u; i < 16u; i++) {
+        r.b[i * 2u] = src[i];
+        r.b[i * 2u + 1u] = 0u;
+    }
+    return r;
 }
 static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
     for (uint32_t i = 0u; i < 32u; i++) {

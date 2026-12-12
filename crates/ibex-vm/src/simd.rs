@@ -307,95 +307,105 @@ pub(crate) fn find_u16_line_term_le_bytes_scalar(bytes: &[u8]) -> Option<usize> 
     None
 }
 
-// ---------------------------------------------------------------------------
-// x86_64: unconditional SSE2 (retained for equal_u8_u16_le_simd only)
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use core::arch::x86_64::*;
-
-    #[inline]
-    pub(crate) unsafe fn equal_u8_u16_le_sse2(one: &[u8], two_le: &[u8]) -> bool {
-        let len = one.len();
-        debug_assert_eq!(two_le.len(), len * 2);
-        unsafe {
-            let p1 = one.as_ptr();
-            let p2 = two_le.as_ptr();
-            let zero = _mm_setzero_si128();
-            let mut i = 0;
-            while i + 16 <= len {
-                let b = _mm_loadu_si128(p1.add(i) as *const __m128i);
-                let lo = _mm_unpacklo_epi8(b, zero);
-                let hi = _mm_unpackhi_epi8(b, zero);
-                let u_lo = _mm_loadu_si128(p2.add(i * 2) as *const __m128i);
-                let u_hi = _mm_loadu_si128(p2.add(i * 2 + 16) as *const __m128i);
-                let eq = _mm_and_si128(_mm_cmpeq_epi16(lo, u_lo), _mm_cmpeq_epi16(hi, u_hi));
-                if _mm_movemask_epi8(eq) != 0xFFFF {
-                    return false;
-                }
-                i += 16;
-            }
-            if i < len {
-                let tail = len - 16;
-                let b = _mm_loadu_si128(p1.add(tail) as *const __m128i);
-                let lo = _mm_unpacklo_epi8(b, zero);
-                let hi = _mm_unpackhi_epi8(b, zero);
-                let u_lo = _mm_loadu_si128(p2.add(tail * 2) as *const __m128i);
-                let u_hi = _mm_loadu_si128(p2.add(tail * 2 + 16) as *const __m128i);
-                let eq = _mm_and_si128(_mm_cmpeq_epi16(lo, u_lo), _mm_cmpeq_epi16(hi, u_hi));
-                if _mm_movemask_epi8(eq) != 0xFFFF {
-                    return false;
-                }
-            }
-            true
-        }
-    }
+/// Widen 4 Latin-1 bytes packed in a little-endian `u32` into 4 little-endian `u16` code units
+/// packed in a `u64` (`[b0, b1, b2, b3] -> [b0, 0, b1, 0, b2, 0, b3, 0]`).
+#[inline(always)]
+fn widen_4_u8_to_u16_le(w: u32) -> u64 {
+    let x = w as u64;
+    let x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
+    (x | (x << 8)) & 0x00FF_00FF_00FF_00FF
 }
 
-// ---------------------------------------------------------------------------
-// aarch64: unconditional NEON (retained for equal_u8_u16_le_simd only)
-// ---------------------------------------------------------------------------
+/// 100%-safe 16-char block comparator (`[u8; 16]` vs `[u8; 32]` UTF-16LE).
+/// Compiles directly to `punpcklbw`/`punpckhbw` + `pcmpeqb` + `pand` + `pmovmskb` on x86-64 SSE2
+/// and `uxtl`/`cmeq` on AArch64 NEON with zero panic paths and zero `unsafe`.
+#[inline(always)]
+fn eq_u8_u16_le_16(a: &[u8; 16], b: &[u8; 32]) -> bool {
+    let mut diff = 0u16;
+    for k in 0..16 {
+        let u = u16::from_le_bytes([b[k * 2], b[k * 2 + 1]]);
+        diff |= (a[k] as u16) ^ u;
+    }
+    diff == 0
+}
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-mod neon {
-    use core::arch::aarch64::*;
-
-    #[inline]
-    pub(crate) unsafe fn equal_u8_u16_le_neon(one: &[u8], two_le: &[u8]) -> bool {
-        let len = one.len();
-        debug_assert_eq!(two_le.len(), len * 2);
-        unsafe {
-            let p1 = one.as_ptr();
-            let p2 = two_le.as_ptr();
-            let mut i = 0;
-            while i + 16 <= len {
-                let b = vld1q_u8(p1.add(i));
-                let lo = vmovl_u8(vget_low_u8(b));
-                let hi = vmovl_u8(vget_high_u8(b));
-                let u_lo = vreinterpretq_u16_u8(vld1q_u8(p2.add(i * 2)));
-                let u_hi = vreinterpretq_u16_u8(vld1q_u8(p2.add(i * 2 + 16)));
-                let eq = vandq_u16(vceqq_u16(lo, u_lo), vceqq_u16(hi, u_hi));
-                if vminvq_u16(eq) != 0xFFFF {
-                    return false;
-                }
-                i += 16;
+/// 100%-safe inline cross-width equality between Latin-1 `one` and UTF-16LE `two_le`.
+/// Uses unrolled `as_chunks::<32>()` / `as_chunks::<64>()` + `as_chunks::<16>()` + overlapping
+/// 16-char tail (compiles to 2x SSE2 `punpcklbw`/`punpckhbw`/`pcmpeqb`/`pand`/`pmovmskb` on
+/// x86-64 and 2x NEON on AArch64 with ZERO `unsafe`, ZERO stack push, and ZERO panic paths!),
+/// `u64` SWAR for `4..15` chars, and scalar for `< 4` chars.
+#[inline(always)]
+pub(crate) fn equal_u8_u16_le_swar(one: &[u8], two_le: &[u8]) -> bool {
+    let len = one.len();
+    if two_le.len() != len.wrapping_mul(2) {
+        return false;
+    }
+    if len >= 16 {
+        let (c1, r1) = one.as_chunks::<32>();
+        let (c2, r2) = two_le.as_chunks::<64>();
+        for (a, b) in c1.iter().zip(c2.iter()) {
+            let a0: &[u8; 16] = a[0..16].try_into().unwrap();
+            let a1: &[u8; 16] = a[16..32].try_into().unwrap();
+            let b0: &[u8; 32] = b[0..32].try_into().unwrap();
+            let b1: &[u8; 32] = b[32..64].try_into().unwrap();
+            if !(eq_u8_u16_le_16(a0, b0) & eq_u8_u16_le_16(a1, b1)) {
+                return false;
             }
-            if i < len {
-                let tail = len - 16;
-                let b = vld1q_u8(p1.add(tail));
-                let lo = vmovl_u8(vget_low_u8(b));
-                let hi = vmovl_u8(vget_high_u8(b));
-                let u_lo = vreinterpretq_u16_u8(vld1q_u8(p2.add(tail * 2)));
-                let u_hi = vreinterpretq_u16_u8(vld1q_u8(p2.add(tail * 2 + 16)));
-                let eq = vandq_u16(vceqq_u16(lo, u_lo), vceqq_u16(hi, u_hi));
-                if vminvq_u16(eq) != 0xFFFF {
-                    return false;
-                }
+        }
+        let (c1_16, r1_16) = r1.as_chunks::<16>();
+        let (c2_16, _) = r2.as_chunks::<32>();
+        for (a, b) in c1_16.iter().zip(c2_16.iter()) {
+            if !eq_u8_u16_le_16(a, b) {
+                return false;
             }
-            true
+        }
+        if !r1_16.is_empty() {
+            let tail = len - 16;
+            let a: &[u8; 16] = one[tail..].try_into().unwrap();
+            let b: &[u8; 32] = two_le[tail * 2..].try_into().unwrap();
+            return eq_u8_u16_le_16(a, b);
+        }
+        return true;
+    }
+    if len >= 8 {
+        let w0 = u32::from_le_bytes(one[0..4].try_into().unwrap());
+        let w1 = u32::from_le_bytes(one[4..8].try_into().unwrap());
+        let u0 = u64::from_le_bytes(two_le[0..8].try_into().unwrap());
+        let u1 = u64::from_le_bytes(two_le[8..16].try_into().unwrap());
+        if ((widen_4_u8_to_u16_le(w0) ^ u0) | (widen_4_u8_to_u16_le(w1) ^ u1)) != 0 {
+            return false;
+        }
+        if len > 8 {
+            let tail = len - 8;
+            let w0 = u32::from_le_bytes(one[tail..tail + 4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(one[tail + 4..len].try_into().unwrap());
+            let u0 = u64::from_le_bytes(two_le[tail * 2..tail * 2 + 8].try_into().unwrap());
+            let u1 = u64::from_le_bytes(two_le[tail * 2 + 8..tail * 2 + 16].try_into().unwrap());
+            return ((widen_4_u8_to_u16_le(w0) ^ u0) | (widen_4_u8_to_u16_le(w1) ^ u1)) == 0;
+        }
+        return true;
+    }
+    if len >= 4 {
+        let w0 = u32::from_le_bytes(one[0..4].try_into().unwrap());
+        let u0 = u64::from_le_bytes(two_le[0..8].try_into().unwrap());
+        if widen_4_u8_to_u16_le(w0) != u0 {
+            return false;
+        }
+        if len > 4 {
+            let tail = len - 4;
+            let w1 = u32::from_le_bytes(one[tail..len].try_into().unwrap());
+            let u1 = u64::from_le_bytes(two_le[tail * 2..tail * 2 + 8].try_into().unwrap());
+            return widen_4_u8_to_u16_le(w1) == u1;
+        }
+        return true;
+    }
+    for (i, &b) in one.iter().enumerate() {
+        let u = u16::from_le_bytes([two_le[i * 2], two_le[i * 2 + 1]]);
+        if (b as u16) != u {
+            return false;
         }
     }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -541,30 +551,21 @@ pub fn find_u16_line_term_le_bytes_simd(bytes: &[u8]) -> Option<usize> {
 
 /// Vectorized cross-width equality between a 1-byte Latin-1/ASCII slice `one`
 /// and a little-endian UTF-16 byte slice `two_le` (`two_le.len() == one.len() * 2`).
+///
+/// Under default feature `laser-vm-simd` (outside Miri), runs 100%-safe inline `as_chunks::<32>()`
+/// / `as_chunks::<16>()` + `u64` SWAR for `< 256` chars (and non-AVX2/AArch64 targets, compiling
+/// to zero-`unsafe` SSE2/NEON) and delegates `>= 256` chars on x86-64 AVX2 (`1 GiB`-chunked) to
+/// Laser v2's 100%-Lean-certified AVX2 `vpmovzxbw` kernel (`ibex_vm_simd_avx2_equal_u8_u16_le`).
 #[inline]
 pub fn equal_u8_u16_le_simd(one: &[u8], two_le: &[u8]) -> bool {
-    if two_le.len() != one.len() * 2 {
-        return false;
-    }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "laser-vm-simd", not(miri)))]
     {
-        if one.len() >= 16 {
-            return unsafe { x86::equal_u8_u16_le_sse2(one, two_le) };
-        }
+        crate::laser_vm_simd_dispatch::equal_u8_u16_le(one, two_le, 256, false)
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(not(all(feature = "laser-vm-simd", not(miri))))]
     {
-        if one.len() >= 16 {
-            return unsafe { neon::equal_u8_u16_le_neon(one, two_le) };
-        }
+        equal_u8_u16_le_swar(one, two_le)
     }
-    for (i, &b) in one.iter().enumerate() {
-        let u = u16::from_le_bytes([two_le[i * 2], two_le[i * 2 + 1]]);
-        if (b as u16) != u {
-            return false;
-        }
-    }
-    true
 }
 
 // ---------------------------------------------------------------------------

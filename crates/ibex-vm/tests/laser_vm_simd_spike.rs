@@ -1163,3 +1163,253 @@ fn bench_step_152_v256_two_tu_avx2_and_sse2_spike() {
         }
     }
 }
+
+/// Phase 16 Step 16.1: Exhaustive parity (0..=260 chars, every mismatch position, nonzero UTF-16
+/// high bytes, unaligned slices, length mismatches, AND parameterized paired-chunk boundary tests!)
+/// plus pinned-CPU paired microbenchmarks across `T in {16, 32, 64}` (AVX2 + forced-SSE2 vs
+/// incumbent `simd::equal_u8_u16_le_simd`) and end-to-end mixed-width `String` equality (`===` /
+/// `startsWith` on Latin-1 vs UTF-16 two-byte strings).
+#[test]
+fn step_161_equal_u8_u16_le_exhaustive_parity_and_chunk_boundaries() {
+    use ibex_vm::laser_vm_simd_dispatch as disp;
+
+    // Length mismatches & empty
+    assert!(disp::equal_u8_u16_le(&[], &[], 32, false));
+    assert!(disp::equal_u8_u16_le(&[], &[], 32, true));
+    assert!(!disp::equal_u8_u16_le(b"a", b"a", 32, false));
+    assert!(!disp::equal_u8_u16_le(b"a", b"a\x00\x00", 32, false));
+    assert!(!disp::equal_u8_u16_le(b"", b"\x00", 32, false));
+
+    // Exhaustive lengths 0..=260 (specifically covering the Astra 33..47 + 32k & 64k regions!)
+    // across all unaligned offsets and every single low-byte & high-byte mismatch position!
+    for len in 0..=260usize {
+        let mut one_backing = vec![0u8; len + 17];
+        let mut two_backing = vec![0u8; len * 2 + 35];
+        let a1 = len % 17;
+        let a2 = (len * 3) % 35;
+        let one = &mut one_backing[a1..a1 + len];
+        let two = &mut two_backing[a2..a2 + len * 2];
+        for i in 0..len {
+            let b = ((i.wrapping_mul(37).wrapping_add(11)) & 0xFF) as u8;
+            one[i] = b;
+            two[i * 2] = b;
+            two[i * 2 + 1] = 0;
+        }
+        for &thr in &[16usize, 32, 64] {
+            assert!(disp::equal_u8_u16_le(one, two, thr, false), "avx2 eq len={len} thr={thr}");
+            assert!(disp::equal_u8_u16_le(one, two, thr, true), "sse2 eq len={len} thr={thr}");
+        }
+        let positions: Vec<usize> = if len <= 100 {
+            (0..len).collect()
+        } else {
+            vec![0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 79, 80, len / 2, len - 17, len - 16, len - 1]
+                .into_iter()
+                .filter(|&p| p < len)
+                .collect()
+        };
+        for pos in positions {
+            two[pos * 2] ^= 1;
+            for &thr in &[16usize, 32, 64] {
+                assert!(!disp::equal_u8_u16_le(one, two, thr, false), "avx2 lo len={len} pos={pos} thr={thr}");
+                assert!(!disp::equal_u8_u16_le(one, two, thr, true), "sse2 lo len={len} pos={pos} thr={thr}");
+            }
+            two[pos * 2] ^= 1;
+            two[pos * 2 + 1] = 1;
+            for &thr in &[16usize, 32, 64] {
+                assert!(!disp::equal_u8_u16_le(one, two, thr, false), "avx2 hi len={len} pos={pos} thr={thr}");
+                assert!(!disp::equal_u8_u16_le(one, two, thr, true), "sse2 hi len={len} pos={pos} thr={thr}");
+            }
+            two[pos * 2 + 1] = 0;
+        }
+    }
+
+    // Parameterized paired-chunk boundary verification (exact chunk-1, chunk, chunk+1, last)!
+    for &chunk_limit in &[17usize, 32, 64, 97] {
+        let len = chunk_limit * 3 + 19;
+        let one: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+        let mut two = vec![0u8; len * 2];
+        for i in 0..len {
+            two[i * 2] = one[i];
+        }
+        assert!(disp::equal_u8_u16_le_with_chunk_limit(&one, &two, 16, false, chunk_limit));
+        assert!(disp::equal_u8_u16_le_with_chunk_limit(&one, &two, 16, true, chunk_limit));
+        for pos in [
+            0,
+            chunk_limit - 1,
+            chunk_limit,
+            chunk_limit + 1,
+            chunk_limit * 2 - 1,
+            chunk_limit * 2,
+            len - 1,
+        ] {
+            two[pos * 2] ^= 0x80;
+            assert!(
+                !disp::equal_u8_u16_le_with_chunk_limit(&one, &two, 16, false, chunk_limit),
+                "chunk avx2 lo limit={chunk_limit} pos={pos}"
+            );
+            assert!(
+                !disp::equal_u8_u16_le_with_chunk_limit(&one, &two, 16, true, chunk_limit),
+                "chunk sse2 lo limit={chunk_limit} pos={pos}"
+            );
+            two[pos * 2] ^= 0x80;
+
+            two[pos * 2 + 1] = 0x04;
+            assert!(
+                !disp::equal_u8_u16_le_with_chunk_limit(&one, &two, 16, false, chunk_limit),
+                "chunk avx2 hi limit={chunk_limit} pos={pos}"
+            );
+            two[pos * 2 + 1] = 0;
+        }
+    }
+}
+
+#[test]
+#[ignore = "Phase 16 Step 16.1 pinned-CPU equal_u8_u16_le micro + e2e spike; run with taskset -c 2 cargo test --release -p ibex-vm --test laser_vm_simd_spike bench_step_161 -- --ignored --nocapture"]
+fn bench_step_161_equal_u8_u16_le_avx2_and_sse2_spike() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::laser_vm_simd_dispatch as disp;
+    use ibex_vm::{Vm, VmConfig};
+
+    let trials = 15usize;
+    let lens: &[usize] = &[
+        0, 4, 8, 12, 15, 16, 20, 24, 31, 32, 33, 47, 48, 63, 64, 80, 96, 128, 160, 256, 1024, 4096,
+        16384, 65536,
+    ];
+    let iters_for = |len: usize| -> usize {
+        if len <= 64 {
+            200_000
+        } else if len <= 256 {
+            100_000
+        } else if len <= 1024 {
+            50_000
+        } else if len <= 16384 {
+            10_000
+        } else {
+            3_000
+        }
+    };
+
+    eprintln!("\n[Step 16.1 host AVX2 detected = {}]", disp::has_avx2());
+
+    for &(label, diff_mode, thr, force_sse2) in &[
+        ("equal_u8_u16_le (all-equal, AVX2, T=128)", 0u8, 128usize, false),
+        ("equal_u8_u16_le (all-equal, AVX2, T=256)", 0u8, 256usize, false),
+        ("equal_u8_u16_le (mid-diff, AVX2, T=256)", 1u8, 256usize, false),
+        ("equal_u8_u16_le (early-diff@12, AVX2, T=256)", 2u8, 256usize, false),
+        ("equal_u8_u16_le (all-equal, safe inline as_chunks vs SSE2, T=usize::MAX)", 0u8, usize::MAX, false),
+    ] {
+        eprintln!("\n=== {label} ===");
+        eprintln!(
+            "{:>7} | {:>10} | {:>10} | {:>8} | {:>9} | {:>13}",
+            "chars", "Rust (ns)", "Laser (ns)", "Ratio", "Delta", "IQR (R/L)"
+        );
+        for &len in lens {
+            let iters = iters_for(len);
+            let one: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+            let mut two = vec![0u8; len * 2];
+            for i in 0..len {
+                two[i * 2] = one[i];
+            }
+            if diff_mode == 1 && len > 0 {
+                two[(len / 2) * 2] ^= 1;
+            } else if diff_mode == 2 && len > 12 {
+                two[12 * 2] ^= 1;
+            }
+            let (rm, lm, riqr, liqr) = paired_median_iqr(
+                trials,
+                iters,
+                || {
+                    black_box(simd::equal_u8_u16_le_simd(black_box(&one), black_box(&two)));
+                },
+                || {
+                    black_box(disp::equal_u8_u16_le(
+                        black_box(&one),
+                        black_box(&two),
+                        thr,
+                        force_sse2,
+                    ));
+                },
+            );
+            eprintln!(
+                "{:>7} | {:>10.2} | {:>10.2} | {:>7.3}x | {:>+8.2}ns | {:>5.2}/{:<5.2}",
+                len,
+                rm,
+                lm,
+                lm / rm,
+                lm - rm,
+                riqr,
+                liqr
+            );
+        }
+    }
+
+    // End-to-end mixed-width JS String equality benchmark (`String` slice of UTF-16 string carrying
+    // pure ASCII characters compared via `===` and `startsWith` against 1-byte Latin-1 string!).
+    let workloads: &[(&str, &str)] = &[
+        (
+            "mixed_width_str_eq_short_24",
+            r#"
+            "use strict";
+            const one = "abcdefghijklmnopqrstuvwx";
+            const two = ("\u2603" + one).slice(1);
+            let hits = 0;
+            for (let i = 0; i < 400000; i++) {
+                if (one === two) hits++;
+            }
+            globalThis.__out = hits;
+            "#,
+        ),
+        (
+            "mixed_width_str_eq_long_4096",
+            r#"
+            "use strict";
+            const one = "abcdefgh".repeat(512);
+            const two = ("\u2603" + one).slice(1);
+            let hits = 0;
+            for (let i = 0; i < 60000; i++) {
+                if (one === two) hits++;
+            }
+            globalThis.__out = hits;
+            "#,
+        ),
+        (
+            "mixed_width_starts_with_1024",
+            r#"
+            "use strict";
+            const hay = "\u2603" + "0123456789abcdef".repeat(64) + "tail";
+            const needle = "0123456789abcdef".repeat(64);
+            let hits = 0;
+            for (let i = 0; i < 80000; i++) {
+                if (hay.startsWith(needle, 1)) hits++;
+            }
+            globalThis.__out = hits;
+            "#,
+        ),
+    ];
+    eprintln!("\n=== End-to-End Mixed-Width JS String Equality ===");
+    for &(name, src) in workloads {
+        let ibc = compile_source(
+            src,
+            &CompileOptions {
+                filename: format!("{name}.js"),
+                is_typescript: false,
+                ..Default::default()
+            },
+        )
+        .expect("compile mixed-width workload");
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let mut vm = Vm::new(VmConfig::default()).expect("Vm::new");
+            let t0 = Instant::now();
+            vm.run_module(ibc.clone()).expect("run_module");
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            black_box(vm.get_global("__out"));
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "  [VM e2e {name:34}] median={:.2}ms (all={:?})",
+            times[3],
+            times.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>()
+        );
+    }
+}
