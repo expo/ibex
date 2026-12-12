@@ -1361,7 +1361,19 @@ impl Vm {
 
     /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
     pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        match self.run_module_stepped(ibc_bytes)? {
+        let outcome = self.run_module_stepped(ibc_bytes)?;
+        self.finish_run_module_outcome(outcome)
+    }
+
+    /// Load and execute a pre-verified [`crate::VerifiedModule`]'s entry function,
+    /// skipping redundant bytecode verification while enforcing all per-VM admission gates.
+    pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
+        let outcome = self.run_verified_module_stepped(module)?;
+        self.finish_run_module_outcome(outcome)
+    }
+
+    fn finish_run_module_outcome(&mut self, outcome: RunOutcome) -> Result<Value, VmError> {
+        match outcome {
             RunOutcome::Completed(v) => Ok(v),
             RunOutcome::OutOfFuel => {
                 if self.last_stop_context.is_none() {

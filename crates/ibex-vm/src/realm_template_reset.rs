@@ -360,9 +360,13 @@ impl Vm {
                     obj_tmpls,
                     arr_tmpls,
                     arr_tmpl_doubles: arr_doubles,
-                    verify_cache: ibex_bc::VerifyCache::new(verified.len()),
+                    verify_cache: ibex_bc::VerifyCache::new(if tm.preverified {
+                        0
+                    } else {
+                        verified.len()
+                    }),
                     verified,
-                    preverified: false,
+                    preverified: tm.preverified,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
                 });

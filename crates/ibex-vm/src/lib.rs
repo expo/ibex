@@ -89,6 +89,7 @@ pub mod typed_array_es2024;
 pub mod typed_array_methods;
 #[cfg(feature = "shared-memory")]
 pub mod typed_array_shared;
+pub mod verified_module;
 pub mod verify_hooks;
 pub mod vm;
 pub mod weakref;
@@ -118,6 +119,7 @@ pub use ibex_heap::HeapStats;
 pub use inspect_fmt::{InspectFormatOptions, format_console_args, format_inspect, summarize_value_shape};
 pub use interrupt::{InterruptHandle, InterruptKind, PauseReason};
 pub use realm_template::RealmTemplate;
+pub use verified_module::VerifiedModule;
 pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{
     restore_snapshot, restore_snapshot_with_caps, save_snapshot, save_snapshot_with_prelude_caps,
