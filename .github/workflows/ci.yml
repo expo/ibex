@@ -36,6 +36,7 @@ jobs:
       - name: Workspace tests --all-features (excluding Lean oracle & JVM)
         run: |
           cargo test --workspace --all-features -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
+          cargo test -p ibex-seam --no-default-features
 
       - name: Security, containment & verification suites under IBEX_GC_STRESS=1
         env:

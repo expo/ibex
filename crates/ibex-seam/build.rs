@@ -1,15 +1,49 @@
+use std::env;
+use std::process::Command;
+
 fn main() {
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
     println!("cargo:rerun-if-changed=src/laser/ascii_simd.c");
     println!("cargo:rerun-if-changed=src/laser/ibsl_v1.c");
-    if std::env::var_os("CARGO_FEATURE_LASER_SEAM").is_some() {
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_FUZZING");
+
+    if env::var_os("CARGO_FEATURE_LASER_SEAM").is_some() {
         let mut build = cc::Build::new();
+        let is_fuzzing = env::var_os("CARGO_CFG_FUZZING").is_some();
+        let target_triple = env::var("TARGET").unwrap_or_default();
+        let target_cc_var = format!("CC_{}", target_triple.replace('-', "_"));
+        let explicit_cc = env::var(&target_cc_var).or_else(|_| env::var("CC")).ok();
+
+        if is_fuzzing && explicit_cc.is_none() {
+            // GCC rejects `-fsanitize=fuzzer-no-link`; select clang under `cargo-fuzz` so libFuzzer
+            // gets full edge-coverage instrumentation + ASan inside `ascii_simd.c` & `ibsl_v1.c`!
+            let has_clang = Command::new("clang")
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if has_clang {
+                build.compiler("clang");
+            }
+        }
+
+        let opt_level = env::var("OPT_LEVEL").unwrap_or_else(|_| "3".to_string());
+        let opt_flag = match opt_level.as_str() {
+            "0" => "-O0",
+            "1" => "-O1",
+            "2" => "-O2",
+            "s" => "-Os",
+            "z" => "-Oz",
+            _ => "-O3",
+        };
+
         build
             .file("src/laser/ascii_simd.c")
             .file("src/laser/ibsl_v1.c")
             .include("src/laser")
             .flag_if_supported("-std=c11")
-            .flag_if_supported("-O3")
+            .flag_if_supported(opt_flag)
             .flag_if_supported("-fno-strict-aliasing")
             .flag_if_supported("-ffp-contract=off")
             .flag_if_supported("-fno-fast-math")
@@ -21,6 +55,12 @@ fn main() {
             .flag_if_supported("-Wno-parentheses-equality")
             .flag_if_supported("-Wno-unused-function")
             .flag_if_supported("-Wno-unused-parameter");
+
+        if is_fuzzing {
+            build.flag("-fsanitize=fuzzer-no-link,address");
+            build.flag("-fno-omit-frame-pointer");
+        }
+
         build.compile("ibex_seam_laser");
     }
 }

@@ -201,6 +201,9 @@ fn alloc_nursery_fast(vm: &mut Vm, size: usize) -> Result<HeapPtr32, SeamError> 
 pub fn is_ascii_simd(bytes: &[u8]) -> bool {
     #[cfg(feature = "laser-seam")]
     {
+        if bytes.len() < 16 {
+            return bytes.is_ascii();
+        }
         laser_ascii::is_ascii_simd(bytes).unwrap_or(false)
     }
     #[cfg(not(feature = "laser-seam"))]
