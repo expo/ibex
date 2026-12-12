@@ -148,9 +148,10 @@ fn step_92a_real_compiled_ibc_corpus_differential_and_timing() {
             .unwrap_or_else(|err| panic!("Laser A2 verify_module_full rejected {name}: {err:?}"));
     }
 
-    // Paired wall timing comparison over 500 full passes of ALL 17/17 compiled functions (including closures!)
-    for (name, bytes) in &modules {
-        let tm0 = Instant::now();
+    // Paired wall timing comparison with warmup + 5 alternating Rust/Laser / Laser/Rust rounds
+    // (medians reported per module and combined, eliminating cold turbo-ramp and order bias!).
+    let run_rust_mod = |bytes: &[u8]| {
+        let t = Instant::now();
         for _ in 0..500 {
             let v = verify_module_header(bytes).unwrap();
             let mut vc = ibex_bc::VerifyCache::new(v.header.num_functions as usize);
@@ -158,38 +159,82 @@ fn step_92a_real_compiled_ibc_corpus_differential_and_timing() {
                 ibex_bc::verify_function_cached(&v, fid, &mut vc).unwrap();
             }
         }
-        let rm = tm0.elapsed().as_secs_f64() * 1000.0;
-        let tm1 = Instant::now();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let run_laser_mod = |bytes: &[u8]| {
+        let t = Instant::now();
         for _ in 0..500 {
             ibex_bc::laser_verify::verify_module_full(bytes).unwrap();
         }
-        let lm = tm1.elapsed().as_secs_f64() * 1000.0;
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+
+    // Warmup both implementations once on the full corpus.
+    for (_, bytes) in &modules {
+        let _ = run_rust_mod(bytes);
+        let _ = run_laser_mod(bytes);
+    }
+
+    for (name, bytes) in &modules {
+        let mut r_samples = Vec::with_capacity(5);
+        let mut l_samples = Vec::with_capacity(5);
+        for round in 0..5 {
+            if round % 2 == 0 {
+                r_samples.push(run_rust_mod(bytes));
+                l_samples.push(run_laser_mod(bytes));
+            } else {
+                l_samples.push(run_laser_mod(bytes));
+                r_samples.push(run_rust_mod(bytes));
+            }
+        }
+        let rm = median(r_samples);
+        let lm = median(l_samples);
         eprintln!(
-            "  [mod {name:35}] fns={} 500x Rust={rm:.2}ms Laser={lm:.2}ms ({:.3}x)",
+            "  [mod {name:35}] fns={} 500x med Rust={rm:.2}ms Laser={lm:.2}ms ({:.3}x)",
             verify_module_header(bytes).unwrap().header.num_functions,
             lm / rm
         );
     }
 
-    let t0 = Instant::now();
-    for _ in 0..500 {
-        for (_, bytes) in &modules {
-            let v = verify_module_header(bytes).unwrap();
-            let mut vc = ibex_bc::VerifyCache::new(v.header.num_functions as usize);
-            for fid in 0..v.header.num_functions {
-                ibex_bc::verify_function_cached(&v, fid, &mut vc).unwrap();
+    let mut comb_r = Vec::with_capacity(5);
+    let mut comb_l = Vec::with_capacity(5);
+    for round in 0..5 {
+        let run_all_r = || {
+            let t0 = Instant::now();
+            for _ in 0..500 {
+                for (_, bytes) in &modules {
+                    let v = verify_module_header(bytes).unwrap();
+                    let mut vc = ibex_bc::VerifyCache::new(v.header.num_functions as usize);
+                    for fid in 0..v.header.num_functions {
+                        ibex_bc::verify_function_cached(&v, fid, &mut vc).unwrap();
+                    }
+                }
             }
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let run_all_l = || {
+            let t1 = Instant::now();
+            for _ in 0..500 {
+                for (_, bytes) in &modules {
+                    ibex_bc::laser_verify::verify_module_full(bytes).unwrap();
+                }
+            }
+            t1.elapsed().as_secs_f64() * 1000.0
+        };
+        if round % 2 == 0 {
+            comb_r.push(run_all_r());
+            comb_l.push(run_all_l());
+        } else {
+            comb_l.push(run_all_l());
+            comb_r.push(run_all_r());
         }
     }
-    let rust_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    let t1 = Instant::now();
-    for _ in 0..500 {
-        for (_, bytes) in &modules {
-            ibex_bc::laser_verify::verify_module_full(bytes).unwrap();
-        }
-    }
-    let laser_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let rust_ms = median(comb_r);
+    let laser_ms = median(comb_l);
 
     assert_eq!(both_accept, total_fns, "expected 100% BothAccept across all compiled fns");
     assert!(closure_fns >= 2, "non-vacuous check: corpus must exercise real upvalue closures");

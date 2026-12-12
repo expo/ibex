@@ -782,6 +782,105 @@ static LASER_ALWAYS_INLINE void laser_arena_drop(LaserArena *a) {
     a->bytes_used = 0u;
 }
 
+/* Reset `len = 0` while preserving allocated capacity (`LLP 0029.000` Step 14.0b). */
+static LASER_ALWAYS_INLINE void laser_arena_clear(LaserArena *a) {
+    if (LASER_UNLIKELY(a->len > 0u && a->desc.drop_fn != NULL)) {
+        uint8_t *base = laser_arena_buf(a);
+        uint32_t stride = laser_arena_stride(a->desc);
+        for (uint32_t i = 0u; i < a->len; i++) {
+            a->desc.drop_fn(base + (size_t)i * (size_t)stride);
+        }
+    }
+    a->len = 0u;
+}
+
+/* Prepare buffer for destructive fill of `n` elements of size `sz` (`LLP 0029.000` Step 14.0b).
+ * Enforces `INT32_MAX`, `n * sz` overflow, and unified `bytes_budget` BEFORE checking SBO `cap`,
+ * never copies dead prior elements, and leaves `a` 100% untouched on any failure. */
+static LASER_NOINLINE bool laser_arena_fill_grow(LaserArena *a, uint32_t n, uint32_t sz, size_t need_bytes) {
+    uint8_t *next = (uint8_t *)malloc(need_bytes);
+    if (next == NULL) return false;
+    if (a->desc.drop_fn != NULL && a->len > 0u) {
+        uint8_t *old_base = laser_arena_buf(a);
+        for (uint32_t i = 0u; i < a->len; i++) {
+            a->desc.drop_fn(old_base + (size_t)i * (size_t)sz);
+        }
+    }
+    if (a->data != NULL) {
+        free(a->data);
+    }
+    a->data = next;
+    a->cap = n;
+    a->bytes_used = need_bytes;
+    a->len = n;
+    return true;
+}
+
+static LASER_ALWAYS_INLINE bool laser_arena_fill_prepare(LaserArena *a, uint32_t n, uint32_t sz) {
+    if (LASER_UNLIKELY(n > (uint32_t)INT32_MAX)) return false;
+    size_t need_bytes = 0u;
+    if (LASER_UNLIKELY(!laser_mul_size_ok((size_t)n, (size_t)sz, &need_bytes))) return false;
+    if (LASER_UNLIKELY(a->bytes_budget != 0u && need_bytes > a->bytes_budget)) return false;
+    if (n == 0u) {
+        laser_arena_clear(a);
+        return true;
+    }
+    if (LASER_UNLIKELY(n > a->cap)) {
+        return laser_arena_fill_grow(a, n, sz, need_bytes);
+    }
+    if (LASER_UNLIKELY(a->len > 0u && a->desc.drop_fn != NULL)) {
+        uint8_t *base = laser_arena_buf(a);
+        for (uint32_t i = 0u; i < a->len; i++) {
+            a->desc.drop_fn(base + (size_t)i * (size_t)sz);
+        }
+    }
+    a->len = n;
+    return true;
+}
+
+static LASER_ALWAYS_INLINE bool laser_arena_fill_u8(LaserArena *a, uint32_t n, uint8_t v) {
+    if (LASER_UNLIKELY(!laser_arena_fill_prepare(a, n, 1u))) return false;
+    if (n > 0u) {
+        memset(laser_arena_buf(a), (int)v, (size_t)n);
+    }
+    return true;
+}
+
+static LASER_ALWAYS_INLINE bool laser_arena_fill_u32(LaserArena *a, uint32_t n, uint32_t v) {
+    if (LASER_UNLIKELY(!laser_arena_fill_prepare(a, n, 4u))) return false;
+    if (n > 0u) {
+        uint8_t *base = laser_arena_buf(a);
+        if (v == 0u) {
+            memset(base, 0, (size_t)n * 4u);
+        } else if (v == 0xFFFFFFFFu) {
+            memset(base, 0xFF, (size_t)n * 4u);
+        } else {
+            for (uint32_t i = 0u; i < n; i++) {
+                memcpy(base + (size_t)i * 4u, &v, 4u);
+            }
+        }
+    }
+    return true;
+}
+
+static LASER_ALWAYS_INLINE bool laser_arena_fill_sized(LaserArena *a, uint32_t n, const void *elem, uint32_t sz) {
+    if (LASER_UNLIKELY(!laser_arena_fill_prepare(a, n, sz))) return false;
+    if (n > 0u) {
+        uint8_t *base = laser_arena_buf(a);
+        const uint8_t *eb = (const uint8_t *)elem;
+        uint8_t acc = 0u;
+        for (uint32_t k = 0u; k < sz; k++) acc = (uint8_t)(acc | eb[k]);
+        if (acc == 0u) {
+            memset(base, 0, (size_t)n * (size_t)sz);
+        } else {
+            for (uint32_t i = 0u; i < n; i++) {
+                memcpy(base + (size_t)i * (size_t)sz, elem, (size_t)sz);
+            }
+        }
+    }
+    return true;
+}
+
 /* Generational Handle `(idx: u32, gen: u32)` & single-compiled layout-passed Pool[T]. */
 typedef struct {
     uint32_t idx;
