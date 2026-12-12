@@ -16,6 +16,9 @@ pub mod verify_core;
 #[cfg(feature = "laser-bc-verify")]
 #[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
 pub mod laser_verify {
+    pub mod ibc_manifest {
+        include!("laser/ibc_manifest.rs");
+    }
     pub mod ibc_header {
         include!("laser/ibc_header.rs");
     }
@@ -26,7 +29,12 @@ pub mod laser_verify {
         include!("laser/ibc_cfg.rs");
     }
 
-    /// Run Laser A2's 3-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
+    /// `IbcErr` resource-limit discriminants (distinct from semantic rejections!).
+    pub const IBC_ERR_ARENA_OOM: u32 = 49;
+    pub const IBC_ERR_FUNC_TOO_LARGE: u32 = 60;
+    pub const IBC_ERR_CFG_FUEL_EXHAUSTED: u32 = 61;
+
+    /// Run Laser A2's 4-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
     pub fn verify_module_full(bytes: &[u8]) -> Result<u32, ibc_cfg::LaserError> {
         ibc_cfg::verify_ibc_module_full(bytes)
     }
@@ -60,6 +68,7 @@ pub mod laser_verify {
             exc_off: hdr.exc_off,
             num_exc: hdr.num_exc,
             funcs_end: hdr.funcs_end,
+            cap_manifest_off: hdr.cap_manifest_off,
         };
         ibc_cfg::verify_function_stage2b(bytes, &cfg_hdr, func_id)
     }
