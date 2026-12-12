@@ -241,6 +241,7 @@ jobs:
       - name: Workspace tests (excluding Lean oracle & JVM)
         run: |
           cargo test --workspace -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
+          cargo test -p ibex-vm --features laser-arith-dispatch --test laser_arith_dispatch_parity
 
       - name: Build release CLI, compiler, agent worker & AOT runtime
         run: |

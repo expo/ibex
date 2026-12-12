@@ -1174,3 +1174,11 @@ int32_t ibex_aot_compact_construct(
     *out_ret = ibex_slow_construct(vm, cv, args, argc);
     return vm->status;
 }
+
+uint32_t ibex_vm_laser_arith_dispatch_active(void) {
+#ifdef IBEX_LASER_ARITH_DISPATCH
+    return 1u;
+#else
+    return 0u;
+#endif
+}
