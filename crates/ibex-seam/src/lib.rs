@@ -205,27 +205,33 @@ pub fn is_ascii_simd(bytes: &[u8]) -> bool {
     }
     #[cfg(not(feature = "laser-seam"))]
     {
-        let len = bytes.len();
-        #[cfg(target_arch = "x86_64")]
-        {
-            if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-                return unsafe { is_ascii_avx2(bytes) };
-            }
-            if len >= 16 {
-                return unsafe { is_ascii_sse2(bytes) };
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            if len >= 16 {
-                return unsafe { is_ascii_neon(bytes) };
-            }
-        }
-        is_ascii_swar(bytes)
+        is_ascii_simd_rust(bytes)
     }
 }
 
-#[cfg_attr(feature = "laser-seam", allow(dead_code))]
+#[cfg(any(test, not(feature = "laser-seam")))]
+#[inline]
+pub(crate) fn is_ascii_simd_rust(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { is_ascii_avx2(bytes) };
+        }
+        if len >= 16 {
+            return unsafe { is_ascii_sse2(bytes) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            return unsafe { is_ascii_neon(bytes) };
+        }
+    }
+    is_ascii_swar(bytes)
+}
+
+#[cfg(any(test, not(feature = "laser-seam")))]
 #[inline]
 fn is_ascii_swar(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -259,8 +265,7 @@ fn is_ascii_swar(bytes: &[u8]) -> bool {
     true
 }
 
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(feature = "laser-seam", allow(dead_code))]
+#[cfg(all(target_arch = "x86_64", any(test, not(feature = "laser-seam"))))]
 #[inline]
 unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
@@ -285,8 +290,7 @@ unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(feature = "laser-seam", allow(dead_code))]
+#[cfg(all(target_arch = "x86_64", any(test, not(feature = "laser-seam"))))]
 #[target_feature(enable = "avx2")]
 unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
@@ -311,8 +315,7 @@ unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[cfg_attr(feature = "laser-seam", allow(dead_code))]
+#[cfg(all(target_arch = "aarch64", any(test, not(feature = "laser-seam"))))]
 #[inline]
 unsafe fn is_ascii_neon(bytes: &[u8]) -> bool {
     use core::arch::aarch64::*;
@@ -1337,23 +1340,51 @@ mod tests {
 
     #[test]
     fn seam_is_ascii_simd_handles_all_lengths_and_alignments() {
-        assert!(is_ascii_simd(b""));
+        assert_eq!(is_ascii_simd(b""), is_ascii_simd_rust(b""));
         let mut backing = [b'z'; 160];
         for align in 0..32 {
             for len in 0..=72 {
                 let slice = &mut backing[align..align + len];
                 slice.fill(0x7f);
                 assert!(is_ascii_simd(slice));
+                assert!(is_ascii_simd_rust(slice));
                 assert!(is_ascii_swar(slice));
                 if len > 0 {
                     for pos in [0, len / 2, len - 1] {
                         slice[pos] = 0x80;
                         assert!(!is_ascii_simd(slice));
+                        assert!(!is_ascii_simd_rust(slice));
                         assert!(!is_ascii_swar(slice));
                         slice[pos] = 0x7f;
                     }
                 }
             }
         }
+    }
+
+    #[cfg(feature = "laser-seam")]
+    #[test]
+    fn laser_seam_matches_in_crate_rust_slab_and_ascii_oracles() {
+        use crate::slab::{SlabFieldKind, StringOffsetMode, TypedSlab, TypedSlabBuilder, TypedSlabSchema};
+        let schema = TypedSlabSchema::new(
+            77,
+            vec![("msg".into(), SlabFieldKind::Str, false)],
+        )
+        .unwrap();
+        let mut b = TypedSlabBuilder::new(&schema, 9, 2, StringOffsetMode::Utf8Bytes, 64 * 1024);
+        b.begin_row(1, 1, 0).unwrap();
+        b.set_str(0, "ascii_row").unwrap();
+        b.finish_row().unwrap();
+        b.begin_row(2, 1, 0).unwrap();
+        b.set_str(0, "café_row_🚆").unwrap();
+        b.finish_row().unwrap();
+        let bytes = b.finish().unwrap().as_shared_bytes().clone();
+        let s_laser = TypedSlab::from_shared_bytes(bytes.clone(), usize::MAX).unwrap();
+        let s_rust = TypedSlab::from_shared_bytes_rust(bytes, usize::MAX).unwrap();
+        assert_eq!(s_laser.schema_id(), s_rust.schema_id());
+        assert_eq!(s_laser.slab_id(), s_rust.slab_id());
+        assert_eq!(s_laser.row_count(), s_rust.row_count());
+        assert_eq!(s_laser.row_stride(), s_rust.row_stride());
+        assert_eq!(s_laser.flags(), s_rust.flags());
     }
 }

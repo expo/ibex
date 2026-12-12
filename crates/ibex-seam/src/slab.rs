@@ -535,10 +535,82 @@ impl TypedSlab {
             });
         }
         #[cfg(feature = "laser-seam")]
-        if let Ok(limit_u32) = u32::try_from(max_bytes)
-            && crate::laser_ibsl::validate_ibsl_v1(raw, limit_u32).is_err()
         {
-            return Err(SlabError::InvalidSlab("laser IBSL v1 validation failed"));
+            Self::from_shared_bytes_laser(bytes, max_bytes)
+        }
+        #[cfg(not(feature = "laser-seam"))]
+        {
+            Self::from_shared_bytes_rust(bytes, max_bytes)
+        }
+    }
+
+    #[cfg(feature = "laser-seam")]
+    fn from_shared_bytes_laser(bytes: SharedBytes, max_bytes: usize) -> Result<Self, SlabError> {
+        let raw = bytes.as_slice();
+        if raw.len() > u32::MAX as usize {
+            return Err(SlabError::InvalidSlab("slab exceeds 4 GiB IBSL v1 limit"));
+        }
+        let limit_u32 = max_bytes.min(u32::MAX as usize) as u32;
+        let hdr = match crate::laser_ibsl::validate_ibsl_v1(raw, limit_u32) {
+            Ok(h) => h,
+            Err(crate::laser_ibsl::LaserError::Fail(code)) => {
+                return Err(match code {
+                    0 => SlabError::BudgetExceeded {
+                        bytes: raw.len(),
+                        limit: max_bytes,
+                    },
+                    1 => SlabError::InvalidSlab("buffer shorter than 64-byte header"),
+                    2 => SlabError::InvalidSlab("bad magic"),
+                    3 => SlabError::InvalidSlab("unsupported slab version"),
+                    4 => SlabError::InvalidSlab("total_bytes mismatch"),
+                    5 => SlabError::InvalidSlab("row_stride not a positive multiple of 8"),
+                    6 => SlabError::InvalidSlab("section offset not 8-byte aligned"),
+                    7 => SlabError::InvalidSlab("section size overflow"),
+                    8 => SlabError::InvalidSlab("overlapping or out-of-bounds sections"),
+                    9 => SlabError::InvalidSlab("ASCII_ONLY slab contains non-ASCII byte"),
+                    10 => SlabError::InvalidSlab("string pool is not valid UTF-8"),
+                    _ => SlabError::InvalidSlab("laser IBSL v1 validation failed"),
+                });
+            }
+            // Lean certifies all interior traps unreachable; still map fail-closed with zero panics!
+            Err(
+                crate::laser_ibsl::LaserError::BoundsTrap
+                | crate::laser_ibsl::LaserError::OverflowTrap
+                | crate::laser_ibsl::LaserError::DivZeroTrap
+                | crate::laser_ibsl::LaserError::ContractViolation
+                | crate::laser_ibsl::LaserError::FuelExhausted
+                | crate::laser_ibsl::LaserError::UnknownStatus(_),
+            ) => {
+                return Err(SlabError::InvalidSlab("laser IBSL v1 runtime trap"));
+            }
+        };
+        Ok(Self {
+            bytes,
+            schema_id: hdr.schema_id,
+            slab_id: hdr.slab_id,
+            row_count: hdr.row_count,
+            row_stride: hdr.row_stride,
+            flags: hdr.flags,
+            dir_offset: hdr.dir_offset as usize,
+            rows_offset: hdr.rows_offset as usize,
+            string_pool_offset: hdr.string_pool_offset as usize,
+            string_pool_len: hdr.string_pool_len as usize,
+            string_pool_utf16_len: hdr.string_pool_utf16_len,
+        })
+    }
+
+    #[cfg(any(test, not(feature = "laser-seam")))]
+    #[allow(dead_code)]
+    pub(crate) fn from_shared_bytes_rust(
+        bytes: SharedBytes,
+        max_bytes: usize,
+    ) -> Result<Self, SlabError> {
+        let raw = bytes.as_slice();
+        if raw.len() > max_bytes {
+            return Err(SlabError::BudgetExceeded {
+                bytes: raw.len(),
+                limit: max_bytes,
+            });
         }
         if raw.len() < SLAB_HEADER_BYTES {
             return Err(SlabError::InvalidSlab("buffer shorter than 64-byte header"));
@@ -598,7 +670,7 @@ impl TypedSlab {
         }
         let pool = &raw[string_pool_offset..pool_end];
         if (flags & SLAB_FLAG_ASCII_ONLY) != 0 {
-            if !is_ascii_simd(pool) {
+            if !crate::is_ascii_simd_rust(pool) {
                 return Err(SlabError::InvalidSlab(
                     "ASCII_ONLY slab contains non-ASCII byte",
                 ));
