@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
-laser-bc-verify = []
+default = ["laser-bc-stage1"]
+laser-bc-stage1 = []
+laser-bc-verify = ["laser-bc-stage1"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }

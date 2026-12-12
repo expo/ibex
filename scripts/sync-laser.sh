@@ -73,37 +73,39 @@ run_laser() {
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "$TMP_OUT"' EXIT
 
-# 2. Build A1 (`ibex-seam`: ascii_simd + ibsl_v1), verify 67/67 Lean coverage + deduped laser_rt.h!
+# 2. Build A1 (`ibex-seam`: std.utf8 + ascii_simd + ibsl_v1), verify 95/95 Lean coverage + deduped laser_rt.h!
 A1_DIR="$TMP_OUT/a1"
 mkdir -p "$A1_DIR"
-A1_JSON="$(run_laser build targets/target_a1_seam/laser/ibsl_v1.lsr --release --lean --emit-abi "$A1_DIR" --json)"
-echo "[sync-laser] A1 seam (ascii_simd + ibsl_v1): $A1_JSON"
+A1_JSON="$(run_laser build targets/target_a1_seam/laser/ibsl_v1.lsr --std-dir std --release --lean --symbol-prefix ibex_seam_ --emit-abi "$A1_DIR" --json)"
+echo "[sync-laser] A1 seam (std.utf8 + ascii_simd + ibsl_v1): $A1_JSON"
 
 python3 - "$A1_JSON" <<'PY'
 import json, sys
 a1 = json.loads(sys.argv[1])
-assert a1["lean_approved"] == a1["lean_total"] and a1["lean_total"] >= 67, f"A1 Lean coverage regressed: {a1}"
+assert a1["lean_approved"] == a1["lean_total"] and a1["lean_total"] >= 95, f"A1 Lean coverage regressed: {a1}"
+assert a1["checks_emitted"] == 0, f"A1 checks_emitted must be 0: {a1}"
 print(f"[sync-laser] A1 Lean coverage verified: {a1['lean_approved']}/{a1['lean_total']}")
 PY
 
-for cf in "$A1_DIR/ascii_simd.c" "$A1_DIR/ibsl_v1.c"; do
+for cf in "$A1_DIR/std.utf8.c" "$A1_DIR/ascii_simd.c" "$A1_DIR/ibsl_v1.c"; do
   grep -q '^#include "laser_rt.h"$' "$cf" || { echo "error: missing #include \"laser_rt.h\" in $cf" >&2; exit 1; }
   ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
 done
 
-# 3. Optionally build A2 (`ibex-bc`) if present on this branch.
+# 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_cfg) if present.
 if [[ "$HAS_A2" -eq 1 ]]; then
   A2_DIR="$TMP_OUT/a2"
   mkdir -p "$A2_DIR"
-  A2_JSON="$(run_laser build targets/target_a2_ibc/laser/ibc_cfg.lsr --release --lean --emit-abi "$A2_DIR" --json)"
+  A2_JSON="$(run_laser build targets/target_a2_ibc/laser/ibc_cfg.lsr --std-dir std --release --lean --symbol-prefix ibex_bc_ --emit-abi "$A2_DIR" --json)"
   echo "[sync-laser] A2 ibc_*: $A2_JSON"
   python3 - "$A2_JSON" <<'PY'
 import json, sys
 a2 = json.loads(sys.argv[1])
-assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 531, f"A2 Lean coverage regressed: {a2}"
+assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 558, f"A2 Lean coverage regressed: {a2}"
+assert a2["checks_emitted"] == 0, f"A2 checks_emitted must be 0: {a2}"
 print(f"[sync-laser] A2 Lean coverage verified: {a2['lean_approved']}/{a2['lean_total']}")
 PY
-  for cf in "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_cfg.c"; do
+  for cf in "$A2_DIR/std.utf8.c" "$A2_DIR/ibc_manifest.c" "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_cfg.c"; do
     grep -q '^#include "laser_rt.h"$' "$cf" || { echo "error: missing #include \"laser_rt.h\" in $cf" >&2; exit 1; }
     ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
   done
@@ -139,9 +141,11 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 mkdir -p "$IBEX_ROOT/crates/ibex-seam/src/laser"
+rm -f "$IBEX_ROOT/crates/ibex-seam/src/laser/"*
 cp "$A1_DIR"/* "$IBEX_ROOT/crates/ibex-seam/src/laser/"
 if [[ "$HAS_A2" -eq 1 ]]; then
   mkdir -p "$IBEX_ROOT/crates/ibex-bc/src/laser"
+  rm -f "$IBEX_ROOT/crates/ibex-bc/src/laser/"*
   cp "$A2_DIR"/* "$IBEX_ROOT/crates/ibex-bc/src/laser/"
 fi
 if [[ "$HAS_A3" -eq 1 ]]; then
