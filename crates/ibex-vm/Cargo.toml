@@ -19,7 +19,7 @@ ibex-intl = { path = "../ibex-intl", optional = true }
 
 [build-dependencies]
 cc = "1"
-ibex-bc = { path = "../ibex-bc" }
+ibex-bc = { path = "../ibex-bc", default-features = false }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }

@@ -3,10 +3,16 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
+    println!("cargo:rerun-if-changed=src/laser/std.utf8.c");
     println!("cargo:rerun-if-changed=src/laser/ascii_simd.c");
     println!("cargo:rerun-if-changed=src/laser/ibsl_v1.c");
     println!("cargo:rerun-if-env-changed=CFLAGS");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_FUZZING");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_MIRI");
+
+    if env::var_os("CARGO_CFG_MIRI").is_some() {
+        return;
+    }
 
     if env::var_os("CARGO_FEATURE_LASER_SEAM").is_some() {
         let mut build = cc::Build::new();
@@ -39,6 +45,7 @@ fn main() {
         };
 
         build
+            .file("src/laser/std.utf8.c")
             .file("src/laser/ascii_simd.c")
             .file("src/laser/ibsl_v1.c")
             .include("src/laser")

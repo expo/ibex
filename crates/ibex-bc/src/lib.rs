@@ -13,15 +13,24 @@ mod pack_meta;
 pub mod spec;
 pub mod verify;
 pub mod verify_core;
-#[cfg(feature = "laser-bc-verify")]
+#[cfg(all(feature = "laser-bc-stage1", not(miri)))]
 #[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
-pub mod laser_verify {
+pub mod laser_stage1 {
+    pub mod std_utf8 {
+        include!("laser/std.utf8.rs");
+    }
     pub mod ibc_manifest {
         include!("laser/ibc_manifest.rs");
     }
     pub mod ibc_header {
         include!("laser/ibc_header.rs");
     }
+}
+
+#[cfg(all(feature = "laser-bc-verify", not(miri)))]
+#[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
+pub mod laser_verify {
+    pub use crate::laser_stage1::{ibc_header, ibc_manifest, std_utf8};
     pub mod ibc_decode {
         include!("laser/ibc_decode.rs");
     }
@@ -29,12 +38,12 @@ pub mod laser_verify {
         include!("laser/ibc_cfg.rs");
     }
 
-    /// `IbcErr` resource-limit discriminants (distinct from semantic rejections!).
-    pub const IBC_ERR_ARENA_OOM: u32 = 49;
-    pub const IBC_ERR_FUNC_TOO_LARGE: u32 = 60;
-    pub const IBC_ERR_CFG_FUEL_EXHAUSTED: u32 = 61;
+    /// `IbcErr` resource-limit discriminants (derived directly from generated `IbcErr`, never hardcoded!).
+    pub const IBC_ERR_ARENA_OOM: u32 = ibc_header::IbcErr::ArenaOom as u32;
+    pub const IBC_ERR_FUNC_TOO_LARGE: u32 = ibc_header::IbcErr::FuncTooLarge as u32;
+    pub const IBC_ERR_CFG_FUEL_EXHAUSTED: u32 = ibc_header::IbcErr::CfgFuelExhausted as u32;
 
-    /// Run Laser A2's 4-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
+    /// Run Laser A2's 5-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
     pub fn verify_module_full(bytes: &[u8]) -> Result<u32, ibc_cfg::LaserError> {
         ibc_cfg::verify_ibc_module_full(bytes)
     }
@@ -79,6 +88,13 @@ pub mod laser_verify {
     }
 }
 
+/// Returns `true` when `verify_module_header` routes through Laser Stage 1 (`ibc_header` +
+/// `ibc_manifest` + `std.utf8`, with Verus `verify_core::check_table_range` post-check).
+#[inline]
+pub const fn laser_bc_stage1_active() -> bool {
+    cfg!(all(feature = "laser-bc-stage1", not(miri)))
+}
+
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
@@ -99,7 +115,10 @@ pub use spec::{OPCODE_SPECS, OpcodeFlags, OpcodeSpec, OperandKind, OperandSpec};
 pub use verify::{
     UpvalDemands, VerifyCache, VerifyError, is_allowed_call_builtin, verify_function,
     verify_function_cached, verify_function_demands_cached, verify_module_header,
+    verify_module_header_rust,
 };
+#[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+pub use verify::verify_module_header_laser;
 
 #[cfg(test)]
 mod tests {
@@ -701,5 +720,65 @@ mod tests {
         assert!(verify_function(&v_ok_cl, outer2 as u32).is_ok());
         // Conservative fail-closed rejection in intra-procedural A2 (documented adoption gap):
         assert!(laser_verify::verify_module_full(&b_ok_cl).is_err());
+    }
+
+    #[test]
+    fn step_102_stage1_activation_and_width_mapping_probe() {
+        #[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+        {
+            assert!(laser_bc_stage1_active());
+            // Verify pure helper maps HeaderOverflow according to pointer width and handles unknown tags.
+            let ov_err = verify::map_laser_stage1_err(laser_stage1::ibc_header::IbcErr::HeaderOverflow as u32);
+            let expected_ov = if cfg!(target_pointer_width = "64") {
+                "header.bounds"
+            } else {
+                "header.overflow"
+            };
+            assert_eq!(ov_err.kind, expected_ov);
+            assert_eq!(
+                verify::map_laser_stage1_err(laser_stage1::ibc_header::IbcErr::DebugFlags as u32).kind,
+                "debug.flags"
+            );
+            assert_eq!(
+                verify::map_laser_stage1_err(laser_stage1::ibc_header::IbcErr::ManifestTruncated as u32).kind,
+                "manifest.truncated"
+            );
+            assert_eq!(
+                verify::map_laser_stage1_err(laser_stage1::ibc_header::IbcErr::ObjTmplKey as u32).kind,
+                "obj_tmpls.key"
+            );
+            assert_eq!(verify::map_laser_stage1_err(9999).kind, "header.unknown_err");
+            // Verify >u32::MAX slice-length predicate routes to Rust fallback rather than trapping.
+            assert!(!verify::laser_stage1_len_fits_u32(u32::MAX as usize + 1));
+            assert!(verify::laser_stage1_len_fits_u32(u32::MAX as usize));
+        }
+        #[cfg(not(all(feature = "laser-bc-stage1", not(miri))))]
+        {
+            assert!(!laser_bc_stage1_active());
+        }
+
+        let mut mb = ModuleBuilder::new();
+        let sn = mb.intern_string("probe");
+        mb.add_function(FuncBuild {
+            name_str: sn,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        let bytes = mb.finish();
+        let v_act = verify_module_header(&bytes).expect("active Stage 1 accept");
+        let v_rust = verify_module_header_rust(&bytes).expect("rust Stage 1 accept");
+        assert_eq!(v_act.header, v_rust.header);
+
+        // Huge `num_strings` triggering u32 mul overflow in Laser -> must match target-width Rust error!
+        let mut huge = bytes.clone();
+        huge[20..24].copy_from_slice(&0x5000_0000u32.to_le_bytes());
+        let e_act = verify_module_header(&huge).err().expect("active reject");
+        let e_rust = verify_module_header_rust(&huge).err().expect("rust reject");
+        assert_eq!(e_act.kind, e_rust.kind);
     }
 }

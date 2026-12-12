@@ -48,7 +48,184 @@ impl core::fmt::Display for VerifyError {
 impl std::error::Error for VerifyError {}
 
 /// Stage 1: O(1) eager header and section bounds verification at module load.
+///
+/// When compiled with `laser-bc-stage1` (and outside Miri), delegates Stage 1 structural header,
+/// string-pool, exception-table, function-table, debug-table, `CapManifest`, and SLP template
+/// verification to the Lean-certified Laser Stage 1 kernel (`ibc_header` + `ibc_manifest` +
+/// `std.utf8`), followed by the Verus-verified `verify_core::check_table_range` conjunction on
+/// `consts` and `code` (exact conjunction: rejects if either fails; preserves first-error
+/// precedence on rejection). Under `--no-default-features` or Miri, runs the pure-Rust oracle
+/// [`verify_module_header_rust`].
 pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
+    #[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+    {
+        verify_module_header_laser(bytes)
+    }
+    #[cfg(not(all(feature = "laser-bc-stage1", not(miri))))]
+    {
+        verify_module_header_rust(bytes)
+    }
+}
+
+/// Returns `true` when `len` fits in Laser's `u32` slice length (`len <= u32::MAX`).
+#[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+#[inline]
+pub(crate) const fn laser_stage1_len_fits_u32(len: usize) -> bool {
+    len <= u32::MAX as usize
+}
+
+/// Laser Stage 1 `.ibc` header & section verifier (`ibc_header` + `ibc_manifest` + `std.utf8`,
+/// 100% Lean-certified no-trap IR, `0` checks emitted) with post-`Ok` Verus `check_table_range`
+/// conjunction on `consts` and `code` and graceful Rust fallback for slices exceeding `u32::MAX`.
+#[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+pub fn verify_module_header_laser(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
+    use crate::laser_stage1::ibc_header::{self, LaserError};
+
+    // Laser slices are `u32`-indexed; delegate >4 GiB buffers directly to the Rust oracle rather
+    // than trapping on `len > u32::MAX` (`LLP 0025.000 Step 10.2`).
+    if !laser_stage1_len_fits_u32(bytes.len()) {
+        return verify_module_header_rust(bytes);
+    }
+
+    match ibc_header::verify_ibc_header(bytes) {
+        Ok(h) => {
+            let header = IbcHeader {
+                magic: IBC_MAGIC,
+                version: IBC_VERSION,
+                flags: h.flags as u16,
+                num_functions: h.num_functions,
+                entry_func: h.entry_func,
+                strings_off: h.strings_off,
+                num_strings: h.num_strings,
+                consts_off: h.consts_off,
+                num_consts: h.num_consts,
+                obj_tmpls_off: h.obj_tmpls_off,
+                num_obj_tmpls: h.num_obj_tmpls,
+                arr_tmpls_off: h.arr_tmpls_off,
+                num_arr_tmpls: h.num_arr_tmpls,
+                funcs_off: h.funcs_off,
+                code_off: h.code_off,
+                code_len: h.code_len,
+                exc_off: h.exc_off,
+                num_exc: h.num_exc,
+            };
+            // Retain the Verus-verified `verify_core::check_table_range` proof gate on `consts` &
+            // `code` post-`Ok(hdr)` (exact conjunction: reject if either fails, while preserving
+            // Laser's first-error precedence!).
+            check_range(
+                bytes.len(),
+                header.consts_off,
+                header.num_consts,
+                8,
+                "consts",
+            )?;
+            check_range(bytes.len(), header.code_off, header.code_len, 1, "code")?;
+            Ok(ModuleView { bytes, header })
+        }
+        Err(LaserError::Fail(code)) => Err(map_laser_stage1_err(code)),
+        Err(trap) => Err(VerifyError::new(
+            "header.laser_trap",
+            format!("unexpected Laser Stage 1 trap: {trap:?}"),
+        )),
+    }
+}
+
+/// Pure helper mapping Laser Stage 1 `IbcErr` discriminant `code` to the exact `VerifyError.kind`
+/// string produced by [`verify_module_header_rust`].
+///
+/// Exhaustively matches every `IbcErr` variant via generated `IbcErr::from_tag(code)` so adding
+/// any new variant in `ibc_header.lsr` is a compile-time error until mapped here!
+#[cfg(all(feature = "laser-bc-stage1", not(miri)))]
+#[inline]
+pub(crate) fn map_laser_stage1_err(code: u32) -> VerifyError {
+    use crate::laser_stage1::ibc_header::IbcErr;
+
+    // On 64-bit targets, Rust's `usize::checked_mul(stride <= 28)` on `u32` counts never overflows
+    // `usize` and instead fails the `end > bytes.len()` bounds check (`"header.bounds"`).
+    // On 32-bit targets, `u32 * stride` overflows `usize` (`"header.overflow"`).
+    let overflow_kind = if cfg!(target_pointer_width = "64") {
+        "header.bounds"
+    } else {
+        "header.overflow"
+    };
+
+    let kind: &'static str = match IbcErr::from_tag(code) {
+        Some(IbcErr::HeaderTruncated) => "header.truncated",
+        Some(IbcErr::HeaderMagic) => "header.magic",
+        Some(IbcErr::HeaderVersion) => "header.version",
+        Some(IbcErr::HeaderFlags) => "header.flags",
+        Some(IbcErr::HeaderEntry) => "header.entry",
+        Some(IbcErr::HeaderPoolLimit) => "header.pool_limit",
+        Some(IbcErr::HeaderOverflow) => overflow_kind,
+        Some(IbcErr::HeaderBounds) => "header.bounds",
+        Some(IbcErr::StringsEntry) => "strings.entry",
+        Some(IbcErr::StringsUtf16Align) => "strings.utf16_align",
+        Some(IbcErr::ExcFuncId) => "exc.func_id",
+        Some(IbcErr::ExcOrder) => "exc.order",
+        Some(IbcErr::ExcDecode) => "exc.decode",
+        Some(IbcErr::ExcCount) => "exc.count",
+        Some(IbcErr::ExcReg) => "exc.reg",
+        Some(IbcErr::ExcOverflow) => "exc.overflow",
+        Some(IbcErr::ExcTotal) => "exc.total",
+        Some(IbcErr::FuncsOverflowIdx) => "funcs.overflow_idx",
+        Some(IbcErr::DebugTruncated) => "debug.truncated",
+        Some(IbcErr::DebugBounds) => "debug.bounds",
+        Some(IbcErr::DebugFlags) => "debug.flags",
+        Some(IbcErr::DebugSourceFile) => "debug.source_file",
+        Some(IbcErr::DebugFuncSourceFile) => "debug.func_source_file",
+        Some(IbcErr::ManifestTruncated) => "manifest.truncated",
+        Some(IbcErr::ManifestBounds) => "manifest.bounds",
+        Some(IbcErr::ManifestProfile) => "manifest.profile",
+        Some(IbcErr::ManifestUtf8) => "manifest.utf8",
+        Some(IbcErr::ObjTmplEntry) => "obj_tmpls.entry",
+        Some(IbcErr::ObjTmplKey) => "obj_tmpls.key",
+        Some(IbcErr::ObjTmplStr) => "obj_tmpls.str",
+        Some(IbcErr::ArrTmplEntry) => "arr_tmpls.entry",
+        Some(IbcErr::ArrTmplStr) => "arr_tmpls.str",
+        // Stage 2 variants (not produced by `verify_ibc_header`, explicitly enumerated for exhaustiveness):
+        Some(
+            IbcErr::FuncId
+            | IbcErr::FuncNameStr
+            | IbcErr::FuncPkgStr
+            | IbcErr::FuncRegs
+            | IbcErr::FuncParams
+            | IbcErr::FuncUpvals
+            | IbcErr::FuncEntryUpvals
+            | IbcErr::FuncCode
+            | IbcErr::FuncEmpty
+            | IbcErr::InstOpcode
+            | IbcErr::InstTruncated
+            | IbcErr::InstReg
+            | IbcErr::InstCallWindow
+            | IbcErr::InstBuiltinWindow
+            | IbcErr::InstConst
+            | IbcErr::InstStr
+            | IbcErr::InstObjTmpl
+            | IbcErr::InstArrTmpl
+            | IbcErr::InstFn
+            | IbcErr::InstIc
+            | IbcErr::InstUpval
+            | IbcErr::InstImm
+            | IbcErr::InstForbiddenBuiltin
+            | IbcErr::FuncFallthrough
+            | IbcErr::InstJumpTarget
+            | IbcErr::FuncExc
+            | IbcErr::CfgTypeConflict
+            | IbcErr::ArenaOom
+            | IbcErr::CapOperand
+            | IbcErr::CapPackage
+            | IbcErr::CapUndeclared
+            | IbcErr::FuncTooLarge
+            | IbcErr::CfgFuelExhausted,
+        )
+        | None => "header.unknown_err",
+    };
+    VerifyError::new(kind, format!("laser stage1 rejected ({kind}, code={code})"))
+}
+
+/// Independent pure-Rust Stage 1 `.ibc` header verifier (active under `--no-default-features`,
+/// Miri, >4 GiB slices, and as the reference oracle in differential parity tests).
+pub fn verify_module_header_rust(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError> {
     if bytes.len() < HEADER_SIZE {
         return Err(VerifyError::new(
             "header.truncated",
