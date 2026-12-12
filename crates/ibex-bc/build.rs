@@ -1,11 +1,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
+    println!("cargo:rerun-if-changed=src/laser/ibc_manifest.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_header.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_decode.c");
     println!("cargo:rerun-if-changed=src/laser/ibc_cfg.c");
     if std::env::var_os("CARGO_FEATURE_LASER_BC_VERIFY").is_some() {
         let mut build = cc::Build::new();
         build
+            .file("src/laser/ibc_manifest.c")
             .file("src/laser/ibc_header.c")
             .file("src/laser/ibc_decode.c")
             .file("src/laser/ibc_cfg.c")

@@ -190,15 +190,11 @@ enum DiffOutcome {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum DeferredGap {
-    /// Intraprocedural — MUST agree with Rust (0 silent accepts, 0 unexplained conservative rejects!).
+    /// Intraprocedural (Steps 8.2 + 9.2a) — MUST agree with Rust (0 silent accepts, 0 unexplained conservative rejects!).
     None,
-    /// Deferred Phase 9+: Stage 1 `CapManifest` / SLP template validation (`manifest.*`).
-    Stage1Manifest,
-    /// Deferred Phase 9+: `CallBuiltin(405)` `ConstStr` capability validation (`inst.cap_*`).
-    CapResolve405,
-    /// Deferred Phase 9+: per-closure `nuv` / `cell_init` tracking (`inst.closure_uninit`, `SetClosureUpval` `inst.upval`).
-    ClosureInitOrNuv,
-    /// Deferred Phase 9+: inter-procedural `UpvalDemands` (`GetUpval` + `LoadCell`/`StoreCell` or cross-fn cell/value demand).
+    /// Deferred Phase 10 (`9.2b`): per-closure `cell_init` bitset (`inst.closure_uninit`).
+    ClosureUninit92b,
+    /// Deferred Phase 10 (`9.2b`): inter-procedural `UpvalDemands` (`GetUpval` + `LoadCell`/`StoreCell` or cross-fn cell/value demand).
     InterprocUpvalDemands,
 }
 
@@ -1131,10 +1127,11 @@ fn step_82_per_function_three_way_classified_differential_suite() {
     }
 
     // =========================================================================
-    // C. EXPLICITLY ENUMERATED DEFERRED PHASE 9+ CASES (classified honestly!)
+    // C. EXPLICITLY ENUMERATED DEFERRED PHASE 10 (`9.2b`) CASES (ONLY 2 KINDS REMAIN!)
+    //    Stage 1 CapManifest, CallBuiltin(405), and SetClosureUpval `nuv` were CLOSED in Step 9.2a!
     // =========================================================================
 
-    // Deferred 1: SetClosureUpval slot >= nuv (needs per-closure nuv tracking)
+    // Closed in Step 9.2a: SetClosureUpval slot >= nuv (now `DeferredGap::None`!)
     {
         let bytes = build_closure_pair(|em, inner| {
             em.emit_u8_i8(Opcode::LoadI8, 0, 1);
@@ -1144,14 +1141,14 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             em.emit_u8(Opcode::Ret, 2);
         });
         cases.push(Case {
-            name: "deferred_set_closure_upval_slot_oob",
+            name: "s92a_set_closure_upval_slot_oob",
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.upval"),
-            deferred: DeferredGap::ClosureInitOrNuv,
+            deferred: DeferredGap::None,
         });
     }
-    // Deferred 2: Uninitialized closure escapes before cell upval 0 initialized
+    // Deferred 9.2b-1: Uninitialized closure escapes before cell upval 0 initialized
     {
         let bytes = build_closure_pair(|em, inner| {
             em.emit_u8_u16_u8(Opcode::NewClosure, 0, inner, 1);
@@ -1162,10 +1159,10 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             bytes,
             func_id: 1,
             expected_rust_err: Some("inst.closure_uninit"),
-            deferred: DeferredGap::ClosureInitOrNuv,
+            deferred: DeferredGap::ClosureUninit92b,
         });
     }
-    // Deferred 3: Inter-procedural UpvalDemands (`outer` passes int into `inner`'s cell upval 0)
+    // Deferred 9.2b-2: Inter-procedural UpvalDemands (`outer` passes int into `inner`'s cell upval 0)
     {
         let bytes = build_closure_pair(|em, inner| {
             em.emit_u8_i8(Opcode::LoadI8, 0, 99);
@@ -1181,7 +1178,7 @@ fn step_82_per_function_three_way_classified_differential_suite() {
             deferred: DeferredGap::InterprocUpvalDemands,
         });
     }
-    // Deferred 4: CallBuiltin(405) HostCapResolve non-constant operand (`inst.cap_operand`)
+    // Closed in Step 9.2a: CallBuiltin(405) HostCapResolve non-constant operand (now `DeferredGap::None`!)
     {
         let mut mb = ModuleBuilder::new();
         let name = mb.intern_string("dyn_cap");
@@ -1205,14 +1202,14 @@ fn step_82_per_function_three_way_classified_differential_suite() {
         mb.set_cap_manifest(man);
         mb.set_entry(fid as u32);
         cases.push(Case {
-            name: "deferred_cap_resolve_405_non_const",
+            name: "s92a_cap_resolve_405_non_const",
             bytes: mb.finish(),
             func_id: 0,
             expected_rust_err: Some("inst.cap_operand"),
-            deferred: DeferredGap::CapResolve405,
+            deferred: DeferredGap::None,
         });
     }
-    // Deferred 5: Stage 1 CapManifest bad UTF-8 (`manifest.utf8`)
+    // Closed in Step 9.2a: Stage 1 CapManifest bad UTF-8 (now `DeferredGap::None`!)
     {
         let mut mb = ModuleBuilder::new();
         let name = mb.intern_string("m");
@@ -1232,11 +1229,11 @@ fn step_82_per_function_three_way_classified_differential_suite() {
         let last = bytes.len() - 1;
         bytes[last] = 0xFF;
         cases.push(Case {
-            name: "deferred_stage1_manifest_utf8",
+            name: "s92a_stage1_manifest_utf8",
             bytes,
             func_id: 0,
             expected_rust_err: Some("manifest.utf8"),
-            deferred: DeferredGap::Stage1Manifest,
+            deferred: DeferredGap::None,
         });
     }
 
@@ -1263,6 +1260,21 @@ fn step_82_per_function_three_way_classified_differential_suite() {
         );
 
         let laser_res = laser_verify::verify_function_full(&c.bytes, c.func_id);
+        // Zero traps AND zero resource exhaustion masquerading as semantic rejection!
+        if let Err(err) = laser_res {
+            match err {
+                laser_verify::ibc_cfg::LaserError::Fail(code) => {
+                    assert!(
+                        code != laser_verify::IBC_ERR_ARENA_OOM
+                            && code != laser_verify::IBC_ERR_FUNC_TOO_LARGE
+                            && code != laser_verify::IBC_ERR_CFG_FUEL_EXHAUSTED,
+                        "resource error Fail({code}) on {}",
+                        c.name
+                    );
+                }
+                other => panic!("TRAP on {}: {other:?}", c.name),
+            }
+        }
         let outcome = match (rust_res.is_ok(), laser_res.is_ok()) {
             (true, true) => DiffOutcome::BothAccept,
             (false, false) => DiffOutcome::BothReject,
@@ -1311,13 +1323,9 @@ fn step_82_per_function_three_way_classified_differential_suite() {
                         c.name, c.func_id
                     ));
                 } else {
-                    // Verify deferred kind matches the enumerated Phase 9+ allowlist!
+                    // Verify deferred kind matches ONLY the 2 remaining Phase 10 (9.2b) kinds!
                     let allowed = match c.deferred {
-                        DeferredGap::Stage1Manifest => kind.starts_with("manifest."),
-                        DeferredGap::CapResolve405 => kind.starts_with("inst.cap_"),
-                        DeferredGap::ClosureInitOrNuv => {
-                            kind == "inst.closure_uninit" || kind == "inst.upval"
-                        }
+                        DeferredGap::ClosureUninit92b => kind == "inst.closure_uninit",
                         DeferredGap::InterprocUpvalDemands => {
                             matches!(kind, "inst.cell_type" | "inst.upval_type" | "inst.cell_escape")
                         }
