@@ -14,7 +14,7 @@ pub mod spec;
 pub mod verify;
 pub mod verify_core;
 #[cfg(feature = "laser-bc-verify")]
-#[allow(dead_code, unused_imports)]
+#[allow(dead_code, unused_imports, clippy::missing_safety_doc)]
 pub mod laser_verify {
     pub mod ibc_header {
         include!("laser/ibc_header.rs");
@@ -29,6 +29,44 @@ pub mod laser_verify {
     /// Run Laser A2's 3-module verified `.ibc` v2 module verifier (Stage 1 + Stage 2a + Stage 2b).
     pub fn verify_module_full(bytes: &[u8]) -> Result<u32, ibc_cfg::LaserError> {
         ibc_cfg::verify_ibc_module_full(bytes)
+    }
+
+    /// Run Laser A2's per-function Stage 1 + Stage 2a + Stage 2b verifier on `func_id`.
+    pub fn verify_function_full(bytes: &[u8], func_id: u32) -> Result<u32, ibc_cfg::LaserError> {
+        let hdr = ibc_header::verify_ibc_header(bytes).map_err(|e| match e {
+            ibc_header::LaserError::BoundsTrap => ibc_cfg::LaserError::BoundsTrap,
+            ibc_header::LaserError::OverflowTrap => ibc_cfg::LaserError::OverflowTrap,
+            ibc_header::LaserError::DivZeroTrap => ibc_cfg::LaserError::DivZeroTrap,
+            ibc_header::LaserError::ContractViolation => ibc_cfg::LaserError::ContractViolation,
+            ibc_header::LaserError::FuelExhausted => ibc_cfg::LaserError::FuelExhausted,
+            ibc_header::LaserError::Fail(code) => ibc_cfg::LaserError::Fail(code),
+            ibc_header::LaserError::UnknownStatus(s) => ibc_cfg::LaserError::UnknownStatus(s),
+        })?;
+        let cfg_hdr = ibc_cfg::IbcHeaderView {
+            flags: hdr.flags,
+            num_functions: hdr.num_functions,
+            entry_func: hdr.entry_func,
+            strings_off: hdr.strings_off,
+            num_strings: hdr.num_strings,
+            consts_off: hdr.consts_off,
+            num_consts: hdr.num_consts,
+            obj_tmpls_off: hdr.obj_tmpls_off,
+            num_obj_tmpls: hdr.num_obj_tmpls,
+            arr_tmpls_off: hdr.arr_tmpls_off,
+            num_arr_tmpls: hdr.num_arr_tmpls,
+            funcs_off: hdr.funcs_off,
+            code_off: hdr.code_off,
+            code_len: hdr.code_len,
+            exc_off: hdr.exc_off,
+            num_exc: hdr.num_exc,
+            funcs_end: hdr.funcs_end,
+        };
+        ibc_cfg::verify_function_stage2b(bytes, &cfg_hdr, func_id)
+    }
+
+    /// Look up the packed 32-bit descriptor word for opcode byte `op` in Laser A2's `OPCODE_ROM`.
+    pub fn lookup_opcode_desc(op: u32) -> Result<u32, ibc_decode::LaserError> {
+        ibc_decode::lookup_opcode_desc(op)
     }
 }
 

@@ -100,7 +100,7 @@ if [[ "$HAS_A2" -eq 1 ]]; then
   python3 - "$A2_JSON" <<'PY'
 import json, sys
 a2 = json.loads(sys.argv[1])
-assert a2["lean_approved"] >= 251 and a2["lean_total"] >= 252, f"A2 Lean coverage regressed: {a2}"
+assert a2["lean_approved"] == a2["lean_total"] and a2["lean_total"] >= 346, f"A2 Lean coverage regressed: {a2}"
 print(f"[sync-laser] A2 Lean coverage verified: {a2['lean_approved']}/{a2['lean_total']}")
 PY
   for cf in "$A2_DIR/ibc_header.c" "$A2_DIR/ibc_decode.c" "$A2_DIR/ibc_cfg.c"; do
