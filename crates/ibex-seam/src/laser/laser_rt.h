@@ -493,6 +493,9 @@ static LASER_ALWAYS_INLINE uint32_t laser_v128_first_msb_u8(LaserV128 v) {
     uint32_t m = (uint32_t)_mm_movemask_epi8(v);
     return m == 0u ? 16u : laser_ctz32(m);
 }
+static LASER_ALWAYS_INLINE uint32_t laser_v128_movemask_msb(LaserV128 v) {
+    return (uint32_t)_mm_movemask_epi8(v);
+}
 #elif !defined(LASER_FORCE_SCALAR_V128) && (defined(__ARM_NEON) || defined(__aarch64__)) && \
       (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 #include <arm_neon.h>
@@ -542,6 +545,17 @@ static LASER_ALWAYS_INLINE uint32_t laser_v128_first_msb_u8(LaserV128 v) {
     uint8x8_t nibbles = vshrn_n_u16(vreinterpretq_u16_u8(msb), 4);
     uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
     return bits == 0u ? 16u : (laser_ctz64(bits) >> 2u);
+}
+static LASER_ALWAYS_INLINE uint32_t laser_v128_movemask_msb(LaserV128 v) {
+    static const uint8_t bit_weights[16] = {
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u,
+        1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u
+    };
+    uint8x16_t msb = vcltzq_s8(vreinterpretq_s8_u8(v));
+    uint8x16_t masked = vandq_u8(msb, vld1q_u8(bit_weights));
+    uint32_t lo = (uint32_t)vaddv_u8(vget_low_u8(masked));
+    uint32_t hi = (uint32_t)vaddv_u8(vget_high_u8(masked));
+    return lo | (hi << 8u);
 }
 #else
 typedef struct { uint8_t b[16]; } LaserV128;
@@ -631,6 +645,13 @@ static LASER_ALWAYS_INLINE uint32_t laser_v128_first_msb_u8(LaserV128 v) {
     }
     return 16u;
 }
+static LASER_ALWAYS_INLINE uint32_t laser_v128_movemask_msb(LaserV128 v) {
+    uint32_t m = 0u;
+    for (uint32_t i = 0u; i < 16u; i++) {
+        if ((v.b[i] & 0x80u) != 0u) m |= (1u << i);
+    }
+    return m;
+}
 #endif
 
 /* Portable 256-bit SIMD primitives (`LLP 0030.000` Step 15.1 — Two-TU AVX2 Hybrid):
@@ -681,6 +702,9 @@ static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
     uint32_t m = (uint32_t)_mm256_movemask_epi8(v);
     return m == 0u ? 32u : laser_ctz32(m);
 }
+static LASER_ALWAYS_INLINE uint32_t laser_v256_movemask_msb(LaserV256 v) {
+    return (uint32_t)_mm256_movemask_epi8(v);
+}
 #elif !defined(LASER_FORCE_SCALAR_V256)
 typedef struct { LaserV128 lo; LaserV128 hi; } LaserV256;
 static LASER_ALWAYS_INLINE LaserV256 laser_v256_zero(void) {
@@ -730,6 +754,9 @@ static LASER_ALWAYS_INLINE LaserV256 laser_v256_zext_u8_u16(LaserV128 v) {
 static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
     if (!laser_v128_all_ascii(v.lo)) return laser_v128_first_msb_u8(v.lo);
     return 16u + laser_v128_first_msb_u8(v.hi);
+}
+static LASER_ALWAYS_INLINE uint32_t laser_v256_movemask_msb(LaserV256 v) {
+    return laser_v128_movemask_msb(v.lo) | (laser_v128_movemask_msb(v.hi) << 16u);
 }
 #else
 typedef struct { uint8_t b[32]; } LaserV256;
@@ -813,6 +840,13 @@ static LASER_ALWAYS_INLINE uint32_t laser_v256_first_msb_u8(LaserV256 v) {
         if ((v.b[i] & 0x80u) != 0u) return i;
     }
     return 32u;
+}
+static LASER_ALWAYS_INLINE uint32_t laser_v256_movemask_msb(LaserV256 v) {
+    uint32_t m = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if ((v.b[i] & 0x80u) != 0u) m |= (1u << i);
+    }
+    return m;
 }
 #endif
 

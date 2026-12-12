@@ -92,6 +92,18 @@ for cf in "$A1_DIR/std.utf8.c" "$A1_DIR/ascii_simd.c" "$A1_DIR/ibsl_v1.c"; do
   ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
 done
 
+# Helper: verify every generated .c/.h/.rs banner carries Lean-certified provenance and never UNVERIFIED --tier1-only!
+verify_lean_provenance_dir() {
+  local dir="$1"
+  for gf in "$dir"/*.c "$dir"/*.h "$dir"/*.rs; do
+    [[ -e "$gf" ]] || continue
+    [[ "$(basename "$gf")" == "laser_rt.h" ]] && continue
+    head -n 5 "$gf" | grep -q 'Lean-certified' || { echo "error: missing Lean-certified provenance banner in $gf" >&2; exit 1; }
+    ! head -n 5 "$gf" | grep -q 'UNVERIFIED' || { echo "error: UNVERIFIED --tier1-only provenance forbidden in $gf" >&2; exit 1; }
+  done
+}
+verify_lean_provenance_dir "$A1_DIR"
+
 # 3. Optionally build A2 (`ibex-bc`: std.utf8 + ibc_manifest + ibc_header + ibc_decode + ibc_types + ibc_cfg + ibc_upvals) if present.
 if [[ "$HAS_A2" -eq 1 ]]; then
   A2_DIR="$TMP_OUT/a2"
@@ -110,6 +122,7 @@ PY
     ! grep -q '^#define LASER_RT_H$' "$cf" || { echo "error: duplicated LASER_RT_H in $cf" >&2; exit 1; }
   done
   cmp -s "$A1_DIR/laser_rt.h" "$A2_DIR/laser_rt.h" || { echo "error: generated laser_rt.h differs between A1 and A2" >&2; exit 1; }
+  verify_lean_provenance_dir "$A2_DIR"
 fi
 
 # 4. Optionally build A3 (`ibex-vm` dispatch inline header) + A4 (`ibex-vm` portable v128 SIMD) if present.
@@ -152,6 +165,7 @@ PY
   cp "$A4_AVX2_DIR/vm_simd.c" "$A3_DIR/vm_simd_avx2.c"
   cp "$A4_AVX2_DIR/vm_simd.h" "$A3_DIR/vm_simd_avx2.h"
   cp "$A4_AVX2_DIR/vm_simd.rs" "$A3_DIR/vm_simd_avx2.rs"
+  verify_lean_provenance_dir "$A3_DIR"
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
