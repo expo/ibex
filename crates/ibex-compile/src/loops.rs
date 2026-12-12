@@ -622,8 +622,20 @@ impl<'a> Lower<'_, '_, 'a> {
                 _ => None,
             };
             if let Some(opcode) = opcode {
-                let a = self.expr(&test.left)?;
-                let b = self.expr(&test.right)?;
+                let (a, b, spill_mark) =
+                    if self.is_resumable() && crate::resumable::expr_suspends(&test.right) {
+                        let spill_mark = self.spill_mark();
+                        let a_tmp = self.expr(&test.left)?;
+                        let a_slot = self.spill(a_tmp)?;
+                        let b = self.expr(&test.right)?;
+                        let a = self.alloc()?;
+                        self.load_spill(a, a_slot)?;
+                        (a, b, Some(spill_mark))
+                    } else {
+                        let a = self.expr(&test.left)?;
+                        let b = self.expr(&test.right)?;
+                        (a, b, None)
+                    };
                 let regs = if matches!(test.operator.as_str(), ">" | ">=") {
                     [b, a]
                 } else {
@@ -638,6 +650,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.ir.branch(opcode, &regs, skip);
                     self.ir.jump(target);
                     self.ir.bind(skip);
+                }
+                if let Some(mark) = spill_mark {
+                    self.release_spill(mark);
                 }
                 return Ok(());
             }

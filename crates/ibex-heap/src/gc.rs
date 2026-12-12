@@ -458,6 +458,33 @@ impl Heap {
         unsafe { self.cage.base_ptr().add(ptr.raw() as usize) }
     }
 
+    /// Bounds-, alignment-, and header-checked pointer lookup for safe host inspection APIs.
+    #[inline]
+    pub fn try_ptr_to_raw_with_nursery(&self, ptr: HeapPtr32, live_nursery_ptr: u32) -> Option<(*const u8, usize)> {
+        let off = ptr.raw();
+        if self.corrupt || ptr.is_null() || (off & 7) != 0 {
+            return None;
+        }
+        let nursery_lim = live_nursery_ptr.max(self.nursery_ptr).min(self.nursery_end);
+        let old_start = self.active_old_start();
+        let region_end = if off >= 8 && off < self.template_ptr {
+            self.template_ptr
+        } else if off >= self.nursery_start && off < nursery_lim {
+            nursery_lim
+        } else if off >= old_start && off < self.old_ptr {
+            self.old_ptr
+        } else {
+            return None;
+        };
+        let rem = (region_end - off) as usize;
+        if rem < core::mem::size_of::<CellHeader>() {
+            return None;
+        }
+        let raw = unsafe { self.cage.base_ptr().add(off as usize) };
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        ((hdr.meta & 0xFF) != POISON_BYTE as u32 && !hdr.is_forwarded()).then_some((raw, rem))
+    }
+
     /// Bytes currently charged to opt-in `SharedArrayBuffer` (`SharedAtomic`) payloads.
     #[inline(always)]
     pub fn shared_atomic_bytes(&self) -> usize {
