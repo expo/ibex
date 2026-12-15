@@ -213,6 +213,8 @@ impl Gen<'_> {
         args: &[Opnd],
         atom: Option<u32>,
     ) -> Option<(String, Ty)> {
+        // Take it before any return: a later call must not see this call's callee.
+        let pre_fid = self.pre_fid.take();
         let cands: Vec<u32> = atom
             .and_then(|a| self.model.key_fns.get(&self.model.canon(a)))
             .map(|s| s.iter().copied().collect())
@@ -221,7 +223,7 @@ impl Gen<'_> {
             self.bail();
             return None;
         }
-        let fid = match self.pre_fid.take() {
+        let fid = match pre_fid {
             Some(fid) => fid,
             None => {
                 let fid = self.fresh(Store::V);

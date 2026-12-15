@@ -1218,3 +1218,27 @@ fn region_entries_box_results_by_type() {
         &["ETAG_BOOL | (uint64_t)(r != 0)", "*out_ret = f64_to_u64(r)"],
     );
 }
+
+// @ref LLP 0033#4-the-region-compiler — a call that bails at compile time keeps its callee to itself
+#[test]
+fn region_calls_do_not_reuse_the_callee_of_an_unsupported_call() {
+    check_program(
+        r#"
+        var two = { run: function(n) { return n * 2; } }, three = { run: function(n) { return n * 3; } };
+        function pick(o, list, limit) {
+            var sum = 0;
+            for (var i = 0; i < list.length; i++) {
+                if (i > limit) return o.missing(i);
+                var item = list[i], run = item.run;
+                sum += run(i);
+            }
+            return sum;
+        }
+        var list = [two, three, two, three, three], out = 0;
+        for (var k = 0; k < 400; k++) out += pick(two, list, 9);
+        print(out);
+        "#,
+        // The stale callee was uninitialized, so only optimized builds printed a wrong sum.
+        &["= spec_fid(cx, x0_r"],
+    );
+}
