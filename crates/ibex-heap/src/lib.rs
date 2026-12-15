@@ -38,7 +38,7 @@ pub use cell::{
     closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
-    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
+    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, GcProfile, Heap, HeapLayout, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
 pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
@@ -100,6 +100,7 @@ mod tests {
     #[test]
     fn pretenured_groups_require_survival_and_respect_the_cap() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        heap.set_gc_profile(GcProfile::Throughput);
         heap.gc_stress = false;
         let mut roots = VecRoots(Vec::new());
         assert!(heap.try_pretenure_group(1024).is_none());
@@ -143,6 +144,7 @@ mod tests {
     #[test]
     fn busy_majors_keep_the_retired_semi_space_until_majors_slow_down() {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        heap.set_gc_profile(GcProfile::Throughput);
         heap.retire_old_space(heap.old_b_start, 4096);
         assert_eq!(heap.retained_old, None);
         heap.retire_old_space(heap.old_a_start, 4096);
@@ -1461,6 +1463,7 @@ mod tests {
         }
 
         let mut heap = Heap::new(16 * 1024 * 1024).unwrap();
+        heap.set_gc_profile(GcProfile::Throughput);
         heap.gc_stress = false;
         let mut roots = ShapeRoots {
             vals: Vec::new(),
@@ -1530,6 +1533,7 @@ mod tests {
     #[test]
     fn adaptive_nursery_grows_on_transient_workloads_and_resets_on_high_survival() {
         let mut heap = Heap::new(128 * 1024 * 1024).unwrap();
+        heap.set_gc_profile(GcProfile::Throughput);
         heap.gc_stress = false;
         let mut roots = VecRoots(Vec::new());
         let init_cap = heap.nursery_alloc_end - heap.nursery_start;
@@ -1583,6 +1587,7 @@ mod tests {
         }
 
         let mut heap = Heap::new(64 * 1024 * 1024).unwrap();
+        heap.set_gc_profile(GcProfile::Throughput);
         heap.gc_stress = false;
         let mut roots = ShapeRoots { vals: Vec::new(), shapes: Vec::new() };
 

@@ -13,6 +13,9 @@ impl Heap {
     /// must initialize the whole group before GC and exclude young edges.
     /// @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — unified charge and generations
     pub fn try_pretenure_group(&mut self, size: u32) -> Option<HeapPtr32> {
+        if self.gc_profile != GcProfile::Throughput {
+            return None;
+        }
         // Sampling survival again means sending two nurseries of long-lived groups through
         // minor collections. One sample that promoted most of the nursery pays for a few
         // grants; the next major collection ends them at the latest.
@@ -44,7 +47,8 @@ impl Heap {
     ///
     /// @ref LLP 0024#6-gc-page-retention-2026-12-12 — retain the retired semi-space between busy majors
     pub(crate) fn retire_old_space(&mut self, start: u32, len: u32) {
-        let busy = self.last_major_end.is_some_and(|t| t.elapsed() < RETAIN_OLD_WINDOW);
+        let busy = self.gc_profile == GcProfile::Throughput
+            && self.last_major_end.is_some_and(|t| t.elapsed() < RETAIN_OLD_WINDOW);
         self.last_major_end = Some(Instant::now());
         self.retained_old = (busy && len > 0).then_some((start, len));
         if !busy && len > 0 {

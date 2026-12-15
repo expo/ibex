@@ -191,7 +191,10 @@ fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
     let mut print_fuel = false;
     let mut print_stats = false;
     let mut step_fuel: Option<u64> = None;
-    let mut cfg = VmConfig::default();
+    let mut cfg = VmConfig {
+        gc_profile: ibex_heap::GcProfile::Throughput,
+        ..VmConfig::default()
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

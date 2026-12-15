@@ -44,6 +44,17 @@ pub const MIN_EXTERNAL_GC_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const RETAIN_OLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 const POISON_BYTE: u8 = 0xDE;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GcProfile {
+    /// Conservative RSS for interpreter, embedding, multi-isolate hosts, and `--aot-size`:
+    /// fixed 4 MiB nursery, immediate `madvise(DONTNEED)`, no pretenuring or parallel GC pool.
+    #[default]
+    Compact,
+    /// High-throughput profile for standalone AOT speed binaries: adaptive nursery (up to 64 MiB),
+    /// `RETAIN_OLD_WINDOW` semi-space retention, pretenure credit, and parallel STW major GC.
+    Throughput,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct OutOfMemory;
 
@@ -139,6 +150,8 @@ pub struct Heap {
     pub(crate) evac_fault: Option<EvacFault>,
     /// Debug stress mode: collect on every allocation check.
     pub gc_stress: bool,
+    /// GC policy profile (checked only at init and during GC pauses, never on the fast alloc path).
+    pub gc_profile: GcProfile,
     pub minor_gcs: u64,
     pub(crate) pretenure_credit: u32,
     /// Charged bytes left by the last major GC.
@@ -261,6 +274,7 @@ impl Heap {
             #[cfg(test)]
             evac_fault: None,
             gc_stress,
+            gc_profile: GcProfile::Compact,
             minor_gcs: 0,
             pretenure_credit: 0,
             charged_after_major: 0,
@@ -394,6 +408,18 @@ impl Heap {
     /// Latch an uncatchable consistent-heap OOM for this turn (safe to inspect and reset from template).
     /// Leaves `nursery_ptr` intact as the true allocation watermark; `Vm::sync_state_from_heap`
     /// clamps `VmState.nursery_end = nursery_ptr` so inline C allocators miss immediately.
+    /// Select the GC policy profile (`Compact` default for low RSS, `Throughput` for speed AOT).
+    pub fn set_gc_profile(&mut self, profile: GcProfile) {
+        self.gc_profile = profile;
+        if profile == GcProfile::Compact {
+            let max_cap = self.nursery_end - self.nursery_start;
+            self.nursery_alloc_end = self.nursery_start + DEFAULT_NURSERY_BYTES.min(max_cap);
+            self.low_survival_streak = 0;
+            self.pretenure_credit = 0;
+            self.pretenure_renew = (0, 0);
+        }
+    }
+
     pub fn latch_oom(&mut self) {
         self.oom_latched = true;
     }
@@ -746,7 +772,8 @@ impl Heap {
         // the nursery did, a minor only delays the major, and promotes whatever dead old cells
         // still reference. Skip it if half a heap of allocation since the last major pays for one.
         // @ref LLP 0024#31-splay-collections-2026-12-15 — amortized bound on the early major
-        if !self.gc_stress
+        if self.gc_profile == GcProfile::Throughput
+            && !self.gc_stress
             && (self.nursery_ptr as usize) + aligned <= (self.nursery_alloc_end as usize)
             && self.charged_bytes().saturating_sub(self.charged_after_major) >= self.max_heap_bytes / 2
         {
@@ -991,7 +1018,7 @@ impl Heap {
         self.ept.clear_borrowed_arena();
         // Resample survival only when the nursery actually saw the workload (not while
         // `try_pretenure_group` bypassed the nursery with long-lived groups).
-        if !self.pretenured_since_minor {
+        if self.gc_profile == GcProfile::Throughput && !self.pretenured_since_minor {
             let promoted = self.old_ptr - scan_start;
             let capacity = self.nursery_alloc_end - self.nursery_start;
             let max_cap = self.nursery_end - self.nursery_start;
@@ -1163,10 +1190,12 @@ impl Heap {
         let mut weak_refs: Vec<u32> = Vec::new();
         let mut scan = to_start;
         let from_bytes = prev_old_ptr.saturating_sub(from_start);
-        if !self.try_scan_major_parallel(
-            &mut scan, to_start, to_end, from_bytes, &mut seen_shapes, roots,
-            &mut weak_cells, if clear_weak_refs { Some(&mut weak_refs) } else { None }, &mut status,
-        ) {
+        if self.gc_profile != GcProfile::Throughput
+            || !self.try_scan_major_parallel(
+                &mut scan, to_start, to_end, from_bytes, &mut seen_shapes, roots,
+                &mut weak_cells, if clear_weak_refs { Some(&mut weak_refs) } else { None }, &mut status,
+            )
+        {
             self.scan_cheney::<true>(
                 &mut scan,
                 &mut weak_cells,

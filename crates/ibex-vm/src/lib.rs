@@ -486,6 +486,7 @@ pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{
     restore_snapshot, restore_snapshot_with_caps, save_snapshot, save_snapshot_with_prelude_caps,
 };
+pub use ibex_heap::GcProfile;
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};
 
 #[cfg(test)]

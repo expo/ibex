@@ -295,8 +295,9 @@ impl Vm {
         cfg: VmConfig,
         subsystems: crate::subsystems::SubsystemHooks,
     ) -> Result<Self, VmError> {
-        let heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
+        let mut heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
+        heap.set_gc_profile(cfg.gc_profile);
         // @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed reg_stack, frames & VmCaches slab
         // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
         let mut reg_stack: Box<[Value]> =

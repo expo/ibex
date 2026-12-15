@@ -160,6 +160,7 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
 
     let cfg = VmConfig {
         lockdown: false,
+        gc_profile: ibex_vm::GcProfile::Throughput,
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {

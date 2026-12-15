@@ -56,6 +56,9 @@ pub struct VmConfig {
     /// Minimum `bound_callbacks` count before `alloc_gc` proactively triggers major GC compaction
     /// (default `16_384`; raise for high-throughput async hosts that run explicit off-path GC).
     pub callback_gc_threshold: usize,
+    /// GC policy profile (`Compact` default for low RSS in interpreter/embedding/multi-isolate
+    /// hosts; `Throughput` enabled by standalone AOT speed entrypoints).
+    pub gc_profile: ibex_heap::GcProfile,
 }
 
 impl Default for VmConfig {
@@ -71,6 +74,7 @@ impl Default for VmConfig {
             external_natives: Vec::new(),
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
+            gc_profile: ibex_heap::GcProfile::Compact,
         }
     }
 }
