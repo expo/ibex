@@ -964,7 +964,7 @@ pub struct VmState {
     pub rest_cache: *mut ObjectRestEntry,
     /// 64-entry direct-mapped C cache for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
     pub gen_proto_cache: *mut GenProtoEntry,
-    /// 16-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
+    /// 64-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
     pub instanceof_cache: *const InstanceOfEntry,
     /// Cached `Map.prototype` shape ID + inline slot for live `Map.prototype.set` check (`LLP 0007.027`).
     pub map_proto_shape: u32,

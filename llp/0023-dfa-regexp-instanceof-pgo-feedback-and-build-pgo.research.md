@@ -15,16 +15,16 @@
 ### 1.1 Zero-FFI `inline_truthy` (`crates/ibex-vm/src/dispatch_abi.h`)
 In `ibex3`'s NaN-boxing layout, all `PTAG_OBJECT` values (`>= PTAG_OBJECT`) are truthy, and among pointer tags below `PTAG_OBJECT` only `PTAG_STRING` (empty vs non-empty length check) and `PTAG_BIGINT` (`0n` vs non-zero) can be falsy. `inline_truthy` now returns `1u` directly for `v >= PTAG_OBJECT` and for any non-BigInt pointer tag, calling `ibex_slow_to_bool` strictly for `PTAG_BIGINT`.
 
-### 1.2 16-Entry Shape-Keyed `InstanceOfCache`
-Added a 16-entry `InstanceOfEntry` table (`VmState::instanceof_cache`, `sizeof(InstanceOfEntry) == 16`, bumping `IBEX_AOT_ABI_VERSION` from `2` to `3`) shared by both the C interpreter (`OP_INSTANCE_OF` in `dispatch_call.inc.c`) and AOT (`DecodedOp::InstanceOf` in `crates/ibex-aot/src/emit.rs`), implemented in `ibex_rt_instanceof_fast` (`crates/ibex-vm/src/dispatch_fast_w21.c`) and populated on fallback in `es2024_instanceof` (`crates/ibex-vm/src/object_es2024.rs`).
+### 1.2 Shape-Keyed `InstanceOfCache`
+The original 16-entry table (ABI v3) now has 64 entries of 16 bytes each. Both C readers use `instanceof_entry` to match the Rust writer’s shape hash and mask (`INSTANCEOF_CACHE_LEN - 1`). The table is shared by both the C interpreter (`OP_INSTANCE_OF` in `dispatch_call.inc.c`) and AOT (`DecodedOp::InstanceOf` in `crates/ibex-aot/src/emit.rs`), implemented in `ibex_rt_instanceof_fast` (`crates/ibex-vm/src/dispatch_fast_w21.c`) and populated on fallback in `es2024_instanceof` (`crates/ibex-vm/src/object_es2024.rs`).
 
 Soundness invariants enforced by `ibex_rt_instanceof_fast`:
-- Accepts `CELL_CLOSURE` or non-`BoundCallback` (`bid != 160u`) `CELL_NATIVE_FN` whose `proto == vm->function_proto` and whose own-properties shape and `proto_epoch` match the cached entry (so any `Symbol.hasInstance` override or prototype mutation invalidates immediately).
+- Accepts `CELL_CLOSURE` or non-`BoundCallback` (`bid != 160u`) `CELL_NATIVE_FN` whose `rhs_proto`, own-properties shape and `proto_epoch` match the cached entry (so any `Symbol.hasInstance` override or prototype mutation invalidates immediately).
 - Checks `(lhs & PTAG_MASK) != PTAG_OBJECT` **before** reading `rhs.prototype`, preserving ES2024 evaluation order (`null instanceof C` returns `false` without invoking a `.prototype` getter).
-- Reads live `rhs.prototype` from `props_off + 16 + proto_slot * 4` on every hit (so dynamic `C.prototype = newProto` reassignments stay sound without invalidating the shape entry).
+- For object inputs, reads live `rhs.prototype` from the inline or bounds-checked overflow slot on every hit (so dynamic `C.prototype = newProto` reassignments stay sound without invalidating the shape entry).
 - Walks up to 8 prototype hops in C and bails to `ibex_slow_instanceof` on deeper chains or any `CELL_PROXY` along the chain.
 - Cleared via `caches_dirty & 2048` in `reset_from_template` and `clear_ephemeral_caches`.
-- Non-OOL AOT `DecodedOp::InstanceOf` sites also read `InstanceOfEntry` inline via `aot_instanceof_direct` (`crates/ibex-vm/src/dispatch_aot_inline.h`, `LLP 0004#inline-direct-instanceof-probe-2026-12-14`) for `CELL_CLOSURE` constructors (primitive `lhs` plus an unroll-disabled 8-hop prototype walk over `CELL_OBJECT` and the offset-8 prototype cell kinds), keeping the exact same shape/epoch/slot guards in lockstep with `ibex_rt_instanceof_fast` and `record_instanceof_cache`.
+- Non-OOL AOT `DecodedOp::InstanceOf` sites also read `InstanceOfEntry` inline via `aot_instanceof_direct` (`crates/ibex-vm/src/dispatch_aot_inline.h`, `LLP 0004#inline-direct-instanceof-probe-2026-12-14`) for `CELL_CLOSURE` constructors (primitive `lhs` plus an unroll-disabled 8-hop prototype walk over `CELL_OBJECT` and the offset-8 prototype cell kinds), using the same shape and epoch checks. Inline AOT requires `vm->function_proto` and an inline slot. Other cases fall through to `ibex_rt_instanceof_fast`.
 
 ---
 
