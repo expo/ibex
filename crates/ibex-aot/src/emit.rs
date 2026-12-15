@@ -202,7 +202,8 @@ impl EmitCtx<'_> {
     /// Store `val` into the SmallValue slot `slot_off` bytes into the heap cell held in `cell`.
     #[allow(clippy::too_many_arguments)]
     fn store_slot(&self, out: &mut String, inst_idx: usize, pc: usize, live: RegSet, cell: u8, slot_off: usize, val: u8) {
-        let _ = write!(out, "    if (__builtin_expect(!aot_store_slot(vm, cage, (uint32_t)r{cell}, {slot_off}u, r{val}), 0)) {{ ");
+        let store = if self.use_ool_helpers { "ibex_aot_store_slot" } else { "aot_store_slot" };
+        let _ = write!(out, "    if (__builtin_expect(!{store}(vm, cage, (uint32_t)r{cell}, {slot_off}u, r{val}), 0)) {{ ");
         self.spill_regs(out, live);
         let site = call_site(pc, 0, cell, slot_off);
         let _ = write!(out, " int32_t _cst = ibex_aot_store_slot_slow(vm, fp, {site}, r{val}); ");

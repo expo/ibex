@@ -656,13 +656,13 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 #endif
 /* JIT code decodes only the five singleton immediates, so its slots keep boxed fractions. */
 #if !defined(IBEX_INTERPRETER_NO_FRAC_PACK) && !defined(IBEX_JIT)
-        /* An exact multiple of 2^-28 below one has at least 25 low
-           mantissa bits clear. Exclude signed zero before conversion. */
-        if ((v & 0x1ffffffu) == 0 && v < UINT64_C(0x3ff0000000000000)) {
-            double scaled = d * 0x1p28;
-            uint32_t n = (uint32_t)scaled;
-            if (n && (double)n == scaled) {
-                *out_sv = (n << 3) | 0x80000007u;
+        /* For 0 < d < 1, adding 2^24 rounds d to a multiple of 2^-28 and leaves that
+           multiple in the low mantissa bits. */
+        if (v - 1u < UINT64_C(0x3fefffffffffffff)) {
+            double t = d + 0x1p24;
+            uint32_t n = (uint32_t)f64_to_u64(t) << 3;
+            if (n && t - 0x1p24 == d) {
+                *out_sv = n | 0x80000007u;
                 return 1;
             }
         }

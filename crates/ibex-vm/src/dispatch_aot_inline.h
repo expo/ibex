@@ -104,7 +104,6 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
         memcpy(&d, cage + (sv & ~STAG_MASK) + OFF_BD_VALUE, 8);
         return f64_to_u64(d);
     }
-    if (sv_is_fraction(sv)) return f64_to_u64(sv_fraction(sv));
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
 
