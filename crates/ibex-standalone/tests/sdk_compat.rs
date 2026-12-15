@@ -398,13 +398,17 @@ setTimeout(() => {
   spawnSync("/bin/kill", ["-WINCH", String(process.pid)]);
 }, 20);
 
-setTimeout(() => {
+// Starting /bin/kill can take longer than any fixed delay on a busy machine.
+const deadline = Date.now() + 10000;
+const poll = setInterval(() => {
+  if (winchEvents === 0 && Date.now() < deadline) return;
+  clearInterval(poll);
   console.log(JSON.stringify({
     resizeEvents,
     winchEvents,
     hasWinSize: winSize.length === 2 && winSize[0] > 0 && winSize[1] > 0,
   }));
-}, 120);
+}, 20);
 "#,
     )
     .unwrap();
