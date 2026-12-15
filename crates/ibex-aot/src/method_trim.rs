@@ -89,13 +89,18 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, f: &FuncAnalysis, dst: u8) -> Option<Strin
         return None;
     };
     let LoadZero(z) = op(10) else { return None };
-    let Gt {
-        dst: flag,
-        a: u,
-        b: v,
-    } = op(11)
-    else {
-        return None;
+    let gt_flag = match (op(11), op(12)) {
+        (Gt { dst: flag, a: u, b: v }, JFalse { cond, target })
+            if (m, z) == (u, v) && cond == flag && target == f.insts[18].pc =>
+        {
+            Some(flag)
+        }
+        (JLess { a: u, b: v, target: body }, Jmp { target: exit } | Jmp32 { target: exit })
+            if (z, m) == (u, v) && body == f.insts[13].pc && exit == f.insts[18].pc =>
+        {
+            None
+        }
+        _ => return None,
     };
     let GetById {
         obj: t,
@@ -134,12 +139,10 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, f: &FuncAnalysis, dst: u8) -> Option<Strin
         || [field, count, key].iter().any(|&k| k != atom)
         || (s, g) != (a, b)
         || (n, new) != (old, val)
-        || (m, z) != (u, v)
         || i != src
         || (array, at) != (data, index)
         || (value, sentinel) != (x, y)
         || !matches!(op(5),Jmp{target}|Jmp32{target} if target==f.insts[9].pc)
-        || !matches!(op(12),JFalse{cond,target} if cond==flag && target==f.insts[18].pc)
         || !matches!(op(17),JTrue{cond,target} if cond==eq && target==f.insts[6].pc)
         || !matches!(op(18), RetUndef)
     {
@@ -149,7 +152,8 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, f: &FuncAnalysis, dst: u8) -> Option<Strin
         || s == g
         || m == z
         || [s, g, sentinel].iter().any(|&r| [this, array].contains(&r))
-        || [n, new, m, z, flag, i, at, value, eq]
+        || gt_flag.is_some_and(|flag| [this, array, sentinel].contains(&flag))
+        || [n, new, m, z, i, at, value, eq]
             .iter()
             .any(|&r| [this, array, sentinel].contains(&r))
     {

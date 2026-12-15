@@ -541,10 +541,13 @@ pub fn emit_function(
         let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
             top_test: Some(TopTest::Cell { .. }), ..
         }));
+        // Multi-array affine loops handle captured cell bounds directly with
+        // hoisted chunk guards; let them take priority over single-array TypedNumericLoop.
+        let affine_wins = captured && crate::loop_opt_affine::detect(fa, inst_idx).is_some();
         let emit_loop = |out: &mut String, cl| {
             emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
         };
-        if let Some(cl) = counted && captured {
+        if let Some(cl) = counted && captured && !affine_wins {
             emit_loop(out, cl);
         }
         if fa.label_pcs.contains(&pc) {
@@ -554,7 +557,7 @@ pub fn emit_function(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
-        if let Some(cl) = counted {
+        if let Some(cl) = counted && !affine_wins {
             if !captured {
                 emit_loop(out, cl);
             }
