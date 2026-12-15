@@ -452,6 +452,39 @@ fn inlining_keeps_argument_order_and_rejects_replaced_bindings() {
 }
 
 #[test]
+fn generic_for_enters_through_its_condition_and_repeats_with_one_branch() {
+    let bytes = compile("function visit(keep, emit) { for (let i=0; keep(i); i++) emit(i); }");
+    let body = code(&bytes, "visit");
+    let jumps: Vec<_> = ibex_bc::decode_all(&body)
+        .unwrap()
+        .into_iter()
+        .filter_map(|inst| {
+            inst.op.jump_target().map(|target| (canonical_op(inst.opcode), inst.pc, target))
+        })
+        .collect();
+    assert!(matches!(
+        jumps.as_slice(),
+        [(Opcode::Jmp, entry, test), (Opcode::JTrue, branch, body)]
+            if entry < body && body < test && test < branch
+    ));
+}
+
+#[test]
+fn generic_for_comparisons_keep_a_header_for_jit_scans() {
+    let bytes = compile(
+        "function walk(items, visit) { for (let i=0; i<items.size(); ++i) visit(i); }
+         function drain(input, visit) { for (; input.length !== 0;) visit(input.pop()); }",
+    );
+    for (name, test) in [("walk", Opcode::CallProp0), ("drain", Opcode::GetLength)] {
+        let insts = ibex_bc::decode_all(&code(&bytes, name)).unwrap();
+        let back = insts.iter().find(|i| i.op.jump_target().is_some_and(|t| t < i.pc)).unwrap();
+        assert_eq!(canonical_op(back.opcode), Opcode::Jmp);
+        let head = insts.iter().find(|i| Some(i.pc) == back.op.jump_target()).unwrap();
+        assert_eq!(canonical_op(head.opcode), test);
+    }
+}
+
+#[test]
 fn dead_initialization_and_moves_fold_into_the_destination() {
     let bytes = compile("function f(){let x=0;return x;}");
     let f = code(&bytes, "f");
@@ -839,6 +872,30 @@ fn resumable_states_wider_than_i8_keep_their_full_number() {
     assert!(ops.contains(&Opcode::JStrictEqI8));
     assert!(ops.contains(&Opcode::JStrictEq));
     crate::es2024_tests::check_bytes(&bytes, "129");
+}
+
+#[test]
+fn async_steps_take_the_raw_value_and_only_read_the_resume_cell() {
+    let source = "async function copy(x){const v = await x; return v;}";
+    let bytes = compile(source);
+    assert!(!opcodes(&bytes).iter().any(|&op| canonical_op(op) == Opcode::NewObjectWithBuffer));
+    let bytes = compile(&format!("{source} async function* items(){{yield await copy(1);}}"));
+    for name in ["<async_step>", "<async_gen_step>"] {
+        let step = code(&bytes, name);
+        assert!(count(&step, Opcode::LoadCell) > 0);
+        assert_eq!(count(&step, Opcode::GetById), 0);
+    }
+}
+
+#[test]
+fn async_generator_dispatches_wide_await_and_yield_states() {
+    let source = format!(
+        "async function* items(){{{}yield 8;return 9;}}
+         async function benchMain(){{const it=items();return (await it.next()).value+(await it.next()).value;}}",
+        "await 0;".repeat(128),
+    );
+    let bytes = compile(&source);
+    crate::es2024_tests::check_bytes(&bytes, "17");
 }
 
 #[test]
