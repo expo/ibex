@@ -10,7 +10,7 @@ use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host, proc_ops::restore_tty_on_exit,
 };
 use ibex_standalone::trailer::{
-    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SQLITE, FLAG_WEB_FETCH,
+    FLAG_AOT_SIZE, FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SQLITE, FLAG_WEB_FETCH,
 };
 use ibex_vm::abi::{IBEX_AOT_ABI_VERSION, IbexAotFn};
 use ibex_vm::aot_rt::fnv1a64;
@@ -160,7 +160,11 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
 
     let cfg = VmConfig {
         lockdown: false,
-        gc_profile: ibex_vm::GcProfile::Throughput,
+        gc_profile: if (flags & FLAG_AOT_SIZE) != 0 {
+            ibex_vm::GcProfile::Compact
+        } else {
+            ibex_vm::GcProfile::Throughput
+        },
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {

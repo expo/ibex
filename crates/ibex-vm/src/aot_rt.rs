@@ -188,10 +188,7 @@ fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
     let mut print_fuel = false;
     let mut print_stats = false;
     let mut step_fuel: Option<u64> = None;
-    let mut cfg = VmConfig {
-        gc_profile: ibex_heap::GcProfile::Throughput,
-        ..VmConfig::default()
-    };
+    let mut cfg = VmConfig::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -279,6 +276,7 @@ pub unsafe extern "C" fn ibex_aot_main(
             num_fns,
             core::ptr::null(),
             crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput,
             true,
         )
     }
@@ -306,6 +304,7 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
             num_fns,
             stubs_ptr,
             crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput,
             true,
         )
     }
@@ -313,7 +312,7 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
 
 /// Trimmed C-ABI entry point linked into `--aot-size` native binaries with an explicit
 /// [`crate::subsystems::SubsystemHooks`] table so `ld -dead_strip` / `--gc-sections` drops
-/// unreachable ES2024 subsystems from a single `libibex_aot_rt.a`.
+/// unreachable ES2024 subsystems from a single `libibex_aot_rt.a`. Size builds also use the compact GC profile.
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_aot_main_trimmed(
     ibc_ptr: *const u8,
@@ -339,6 +338,7 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
             num_fns,
             core::ptr::null(),
             hooks,
+            ibex_heap::GcProfile::Compact,
             false,
         )
     }
@@ -354,6 +354,7 @@ unsafe fn aot_main_impl(
     num_fns: usize,
     stubs_ptr: *const *const core::ffi::c_void,
     subsystems: crate::subsystems::SubsystemHooks,
+    gc_profile: ibex_heap::GcProfile,
     include_stats: bool,
 ) -> i32 {
     if ibc_ptr.is_null() || ibc_len == 0 {
@@ -368,7 +369,7 @@ unsafe fn aot_main_impl(
     };
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match parse_aot_cli_args(&raw_args) {
+    let mut cli = match parse_aot_cli_args(&raw_args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ibex3-aot: {e}");
@@ -376,6 +377,7 @@ unsafe fn aot_main_impl(
         }
     };
 
+    cli.cfg.gc_profile = gc_profile;
     let mut vm = match Vm::new_with_subsystems(cli.cfg, subsystems) {
         Ok(v) => v,
         Err(e) => {

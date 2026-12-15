@@ -22,7 +22,7 @@ use ibex_standalone::cli_host::{
 use ibex_standalone::native_resolver::{CompiledIbxLeaf, IbxLinkMode, compile_inline_source};
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::trailer::{
-    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
+    FLAG_AOT_SIZE, FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
     append_payload_with_vfs,
 };
 use ibex_standalone::vfs::EmbeddedVfs;
@@ -1009,6 +1009,9 @@ fn execute_build(opts: BuildOpts) -> i32 {
         }
         if chosen_profile == StubProfile::Sqlite {
             flags |= FLAG_SQLITE;
+        }
+        if opts.aot_size {
+            flags |= FLAG_AOT_SIZE;
         }
         let aot_opts = CompileAotOptions {
             rt_lib_path: Some(rt_lib.clone()),
