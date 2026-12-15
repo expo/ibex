@@ -248,6 +248,9 @@ static TY_COLD void ty_newshape(VmState *vm, unsigned c, uint32_t pv) {
     uint8_t slots[TY_NF];
     if (cap > 32u || (sh && ibex_aot_ty_layout(vm, sh, &ty_f[ty_fo[c]], ty_base[c], slots) != ty_base[c])) sh = 0;
     for (unsigned j = 0; sh && j < ty_base[c]; j++) if (slots[j] != j) sh = 0;
+    /* Checks among several classes must recognize the instances `ty_new` makes. */
+    if (sh && !(TY_FIXED >> c & 1u)) { if (!ty_shape_entry(vm, c, sh)) sh = 0; }
+    else if (sh && ty_s[c] == TY_NONE) ty_s[c] = ((uint64_t)sh << 32) | (cap << 16) | CELL_OBJECT;
     ty_cs[c] = sh; ty_cp[c] = pv; ty_cc[c] = cap;
 }
 /* Allocate an instance of class c in the nursery with its constructor's final shape; the

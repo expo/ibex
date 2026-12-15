@@ -1283,3 +1283,22 @@ fn only_functions_that_allocate_get_a_region() {
     assert!(!has_region("list[i]"));
     assert!(has_region("next(list[i])"));
 }
+
+// @ref LLP 0024#12-typed-tier-allocation-2026-12-13 — a fresh instance must be told apart from another class
+#[test]
+fn typed_reads_tell_a_fresh_instance_from_another_class() {
+    check_program(
+        r#"
+        function First(a, b) { this.y = b; this.x = 0; }
+        First.prototype.z = 4;
+        function Second(a) { this.x = a; }
+        Second.prototype.x = 3;
+        var kept = new First(3, 1);
+        function last(n) { var o = new Second(1); for (var i = 0; i < n; i++) o = new First(0, i); return o.x; }
+        var out = [];
+        for (var k = 0; k < 8; k++) out.push(last(3), last(0));
+        print(out.join());
+        "#,
+        &["TY_ROOT_"],
+    );
+}

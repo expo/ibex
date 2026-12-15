@@ -214,6 +214,7 @@ fn llp0026_003_leaf_cache_hit_reorder_invalidate_corrupt_and_no_cache() {
 
 /// Peak RSS of a successful run. Linux reports the parent's peak for a spawned child.
 #[cfg(target_os = "macos")]
+#[allow(clippy::zombie_processes)] // wait4 reaps it
 fn peak_rss(bin: &Path) -> i64 {
     let child = Command::new(bin).stdout(std::process::Stdio::null()).spawn().unwrap();
     let mut status = 0;

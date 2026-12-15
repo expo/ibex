@@ -112,7 +112,9 @@ impl<'a> Plan<'_, 'a> {
             cands
         };
         let m = match facts.get(&reg).copied() {
-            Some(m) if (m & NULLISH) == 0 && (m & cands) == m && m != 0 => return Some(m),
+            // `pick` takes the last of several classes unchecked, and an allocation alone does not
+            // make its class recognizable. Only a single class needs no check here.
+            Some(m) if (m & NULLISH) == 0 && (m & cands) == m && m.count_ones() == 1 => return Some(m),
             Some(m) if (m & !NULLISH) & cands == 0 => return None,
             Some(m) if (m & NULLISH) != 0 && (m & !NULLISH).count_ones() == 1 && ((m & !NULLISH) & cands) == (m & !NULLISH) && self.fixed((m & !NULLISH).trailing_zeros() as usize) => {
                 let nul = m & NULLISH;

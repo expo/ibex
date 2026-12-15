@@ -338,6 +338,7 @@ fn call_leaf_loop_direct_method_arity_and_step_fuel_parity() {
 
 /// Peak RSS of a successful run. Linux reports the parent's peak for a spawned child.
 #[cfg(target_os = "macos")]
+#[allow(clippy::zombie_processes)] // wait4 reaps it
 fn peak_rss(cmd: &mut Command) -> i64 {
     let child = cmd.stdout(std::process::Stdio::null()).spawn().unwrap();
     let mut status = 0;
