@@ -587,15 +587,13 @@ pub fn alloc_utf16_string(
 /// `out` must point to 32 initialized writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_format_decimal(n: f64, out: *mut u8) -> u32 {
-    use std::io::Write;
     if !(1e-6..1e21).contains(&n.abs()) {
         return 0;
     }
-    let mut dst = unsafe { std::slice::from_raw_parts_mut(out, 32) };
-    if write!(dst, "{n}").is_err() {
-        return 0;
-    }
-    (32 - dst.len()) as u32
+    const { assert!(size_of::<zmij_ecma::Buffer>() <= 32 && align_of::<zmij_ecma::Buffer>() == 1) };
+    // SAFETY: `out` covers a whole `Buffer`, which is a byte array filled from its start.
+    let text = unsafe { &mut *out.cast::<zmij_ecma::Buffer>() }.format_finite(n);
+    text.len() as u32
 }
 
 /// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20).

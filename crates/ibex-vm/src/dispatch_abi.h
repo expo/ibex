@@ -638,6 +638,7 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
             }
         }
 #endif
+#ifndef IBEX_INTERPRETER_NO_FRAC_PACK
         /* An exact multiple of 2^-28 below one has at least 25 low
            mantissa bits clear. Exclude signed zero before conversion. */
         if ((v & 0x1ffffffu) == 0 && v < UINT64_C(0x3ff0000000000000)) {
@@ -648,6 +649,7 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
                 return 1;
             }
         }
+#endif
         return 0;
     }
     uint64_t ptag = v & PTAG_MASK;

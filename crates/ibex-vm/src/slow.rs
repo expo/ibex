@@ -135,7 +135,7 @@ pub unsafe extern "C" fn ibex_aot_reserve_group(state: *mut VmState, size: u32) 
         return 0;
     };
     let remaining = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
-    vm.state.nursery_end = vm.state.nursery_end.min(
+    vm.state.nursery_end = vm.heap.nursery_alloc_end.min(
         vm.state.nursery_ptr.saturating_add(remaining.min(u32::MAX as usize) as u32),
     );
     start.raw()

@@ -530,3 +530,11 @@ On the macOS ARM64 VM, four interleaved runs per engine (IB, BI, BI, IB) produce
 | Crypto | 130312 | 128216.5 | 101.63% |
 
 A separate ABBA ABBA comparison with merge b8d74dc measured +9.11% for NavierStokes, +1.69% for RayTrace, +0.60% for Richards and +0.89% for RegExp. The RegExp ranges overlapped.
+
+## 31. Splay collections (2026-12-15)
+
+On Apple M5 Pro, Splay trailed Bun AOT by ~3% even after recovering Crypto and NavierStokes:
+
+- **`ibex_format_decimal` uses `zmij_ecma`.** Replacing `core::fmt` in `ibex_format_decimal` aligned rounding with the rest of the VM and added +2.5% on Splay.
+- **Amortized early major & pretenuring nursery growth.** When the heap budget runs out before the nursery fills and at least half a heap has been allocated since the last major GC, running a major directly avoids promoting dead young nodes kept alive by dead old containers; growing the nursery to 16 MiB while long-lived groups bypass it keeps survival sampling at 4 MiB while cutting Splay minor GC time from ~98 ms to ~20 ms.
+- **Non-AOT parity.** Requiring `promoted >= 48 KiB` before adaptive nursery growth prevents unnecessary RSS inflation on low-promotion interpreter workloads, and guarding fraction `SmallValue` packing out of `dispatch.c` (`IBEX_INTERPRETER_NO_FRAC_PACK`) keeps interpreter `RayTrace` at `main` speed.

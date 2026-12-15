@@ -30,6 +30,12 @@ impl Heap {
         let start = self.alloc_old_raw(size as usize)?;
         self.pretenure_credit -= size;
         self.pretenured_since_minor = true;
+        // Only the small containers of the groups still fill the nursery, and a minor promotes the
+        // dead ones too while older dead containers reference them. Let them wait for the major.
+        // @ref LLP 0024#31-splay-collections-2026-12-15 — grow after the survival sample
+        self.nursery_alloc_end = self.nursery_alloc_end.max(
+            self.nursery_start + PRETENURING_NURSERY_BYTES.min(self.nursery_end - self.nursery_start),
+        );
         Some(start)
     }
 

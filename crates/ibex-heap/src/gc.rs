@@ -30,6 +30,11 @@ use std::time::Instant;
 pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const TEMPLATE_END: u32 = 64 * 1024;
 pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
+/// Nursery size while long-lived groups bypass it. Survival is still sampled at the default size.
+pub(crate) const PRETENURING_NURSERY_BYTES: u32 = 16 * 1024 * 1024;
+/// Minors that copy less than this cost next to nothing. Growing the nursery for them would only
+/// raise RSS and push allocation out of the L2 cache.
+pub(crate) const NURSERY_GROWTH_MIN_PROMOTED: u32 = 48 * 1024;
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 /// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
 /// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
@@ -136,6 +141,8 @@ pub struct Heap {
     pub gc_stress: bool,
     pub minor_gcs: u64,
     pub(crate) pretenure_credit: u32,
+    /// Charged bytes left by the last major GC.
+    charged_after_major: usize,
     pub(crate) pretenured_since_minor: bool,
     /// Size of the last credit grant and how many more times it may be renewed without a
     /// new nursery sample.
@@ -256,6 +263,7 @@ impl Heap {
             gc_stress,
             minor_gcs: 0,
             pretenure_credit: 0,
+            charged_after_major: 0,
             pretenured_since_minor: false,
             pretenure_renew: (0, 0),
             last_major_end: None,
@@ -734,8 +742,18 @@ impl Heap {
         {
             return Ok(p);
         }
-        // Trigger minor GC (evacuates nursery into old gen).
-        self.collect_minor(roots)?;
+        // Trigger minor GC (evacuates nursery into old gen). When the heap budget ran out before
+        // the nursery did, a minor only delays the major, and promotes whatever dead old cells
+        // still reference. Skip it if half a heap of allocation since the last major pays for one.
+        // @ref LLP 0024#31-splay-collections-2026-12-15 — amortized bound on the early major
+        if !self.gc_stress
+            && (self.nursery_ptr as usize) + aligned <= (self.nursery_alloc_end as usize)
+            && self.charged_bytes().saturating_sub(self.charged_after_major) >= self.max_heap_bytes / 2
+        {
+            self.collect_major(roots)?;
+        } else {
+            self.collect_minor(roots)?;
+        }
         if (self.nursery_ptr as usize) + aligned <= (self.nursery_alloc_end as usize)
             && self.charged_bytes() + aligned <= self.max_heap_bytes
         {
@@ -979,7 +997,9 @@ impl Heap {
             let max_cap = self.nursery_end - self.nursery_start;
             let base_cap = DEFAULT_NURSERY_BYTES.min(max_cap);
             if promoted < capacity / 8 && capacity < max_cap {
-                self.low_survival_streak = self.low_survival_streak.saturating_add(1);
+                if promoted >= NURSERY_GROWTH_MIN_PROMOTED {
+                    self.low_survival_streak = self.low_survival_streak.saturating_add(1);
+                }
                 if self.low_survival_streak >= 3 {
                     self.nursery_alloc_end = self.nursery_start + capacity.saturating_mul(2).min(max_cap);
                     self.low_survival_streak = 0;
@@ -1396,6 +1416,7 @@ impl Heap {
             self.nursery_hwm = self.nursery_start;
         }
 
+        self.charged_after_major = self.charged_bytes();
         self.pretenure_credit = 0;
         self.pretenure_renew = (0, 0);
         self.pretenured_since_minor = false;

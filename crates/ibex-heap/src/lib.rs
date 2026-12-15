@@ -1536,9 +1536,26 @@ mod tests {
         assert_eq!(init_cap, DEFAULT_NURSERY_BYTES);
         assert!(heap.nursery_end - heap.nursery_start > init_cap);
 
-        // 3 consecutive low-survival minor GCs grow the active nursery limit.
+        // 3 near-empty minors (< NURSERY_GROWTH_MIN_PROMOTED) must keep default nursery size.
         for _ in 0..3 {
             heap.collect_minor(&mut roots).unwrap();
+        }
+        assert_eq!(heap.nursery_alloc_end - heap.nursery_start, init_cap);
+
+        // 3 consecutive low-survival minor GCs that promote >= NURSERY_GROWTH_MIN_PROMOTED grow it.
+        let keep_len = (gc::NURSERY_GROWTH_MIN_PROMOTED as usize / 8) + 64;
+        for _ in 0..3 {
+            let p = heap
+                .alloc_gc(crate::cell::double_array_size(keep_len as u32), &mut roots)
+                .unwrap();
+            unsafe {
+                let da = heap.ptr_to_raw(p) as *mut crate::cell::DoubleArrayCell;
+                (*da).header = CellHeader::new(CellKind::DoubleArray, 0, 0, keep_len as u32);
+                (*da).len = keep_len as u32;
+            }
+            roots.0.push(Value::from_object(p));
+            heap.collect_minor(&mut roots).unwrap();
+            roots.0.clear();
         }
         let grown = heap.nursery_alloc_end - heap.nursery_start;
         assert_eq!(grown, init_cap * 2, "3 low-survival minors must double active nursery");

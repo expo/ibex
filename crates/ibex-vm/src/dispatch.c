@@ -11,6 +11,7 @@
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — threaded dispatch & 4-entry PICs
  */
 
+#define IBEX_INTERPRETER_NO_FRAC_PACK 1
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include "ibex_isa_gen.h"
