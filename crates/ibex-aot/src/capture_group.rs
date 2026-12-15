@@ -336,7 +336,7 @@ pub(crate) fn pair_helper(
 // loop exit. No successor can subsequently read the elided arguments object.
 fn emit_short_fold(out: &mut String, ctx: &EmitCtx<'_>) -> Option<usize> {
     let f = ctx.fa;
-    if f.insts.len() != 21
+    if f.insts.len() != 20
         || ctx.frame_backed
         || f.meta.flags != ibex_bc::FUNC_FLAG_NEEDS_ARGC
         || f.meta.num_params != 0
@@ -344,19 +344,13 @@ fn emit_short_fold(out: &mut String, ctx: &EmitCtx<'_>) -> Option<usize> {
     {
         return None;
     }
-    let ops: [_; 21] = std::array::from_fn(|i| f.insts[i].op);
+    let ops: [_; 20] = std::array::from_fn(|i| f.insts[i].op);
     let [
         NewRestArray {
             dst: rest,
             start: 0,
         },
-        Mov { dst: tmp, src },
-        CallBuiltin {
-            bid: 502,
-            base,
-            argc: 1,
-            dst: array,
-        },
+        Mov { dst: array, src },
         GetLength { dst: n, obj: o },
         JStrictNeqI8 {
             a,
@@ -417,13 +411,12 @@ fn emit_short_fold(out: &mut String, ctx: &EmitCtx<'_>) -> Option<usize> {
         return None;
     };
     if rest != src
-        || tmp != base
         || n != a
         || z != zr
-        || go != f.insts[7].pc
-        || body != f.insts[15].pc
-        || done != f.insts[20].pc
-        || back != f.insts[12].pc
+        || go != f.insts[6].pc
+        || body != f.insts[14].pc
+        || done != f.insts[19].pc
+        || back != f.insts[11].pc
         || [o, o1, o2, o3, o4] != [array; 5]
         || n1 != l1
         || k != key1
@@ -451,5 +444,5 @@ fn emit_short_fold(out: &mut String, ctx: &EmitCtx<'_>) -> Option<usize> {
         r{callee}=fn; r{item}=fp->regs[0]; r{acc}=fp->regs[1]; r{index}=0;
         goto fold_call;
     }} while(0);").ok()?;
-    Some(17)
+    Some(16)
 }

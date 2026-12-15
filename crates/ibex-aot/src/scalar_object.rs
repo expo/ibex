@@ -297,9 +297,6 @@ pub(crate) fn at(ctx: &EmitCtx<'_>, idx: usize) -> Option<(String, usize)> {
     if ctx.hints.factories.is_empty() {
         return None;
     }
-    if fa.has_loops && !ctx.frame_backed && matches!(fa.insts[idx].op,CallProp1{..}) {
-        return record_region::filter(ctx,idx);
-    }
     if !ctx.frame_backed
         && (matches!(fa.insts[idx].op, GetGlobalById { .. })
             || (fa.has_loops

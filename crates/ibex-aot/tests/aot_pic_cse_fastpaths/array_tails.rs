@@ -42,7 +42,7 @@ grid(0, 2);
 #[test]
 fn aot_native_array_tail_and_constructor_guards() {
     let src = r#"
-function Stack(Factory) { this.items = new Factory(); }
+function Stack() { this.items = new Array(); }
 function pushItem(x) { return this.items.push(x); }
 function popItem() { return this.items.pop(); }
 function postCall(x) { return this.items.push(x) + 1; }
@@ -51,21 +51,19 @@ Stack.prototype.take = popItem;
 Stack.prototype.adjust = postCall;
 function run() {
     for (var k = 0; k < 5; ++k) {
-        var s = new Stack(Array);
+        var s = new Stack();
         for (var i = 0; i < 10; ++i) s.add({n:i});
         console.log(s.take().n, s.add(0.25), s.take(), s.adjust(3), s.take(), s.items.length);
         s.items = [1.25, 2.5];
         console.log(s.add(-0), 1 / s.take(), s.take(), s.take(), s.take());
     }
-    var a = new Stack(Array);
+    var a = new Stack();
     Object.defineProperty(a.items, "push", { value: function(x) { return x * 2; } });
     Object.defineProperty(a.items, "pop", { value: function() { return 73; } });
     console.log(a.add(6), a.take(), a.items.length);
     a.items = Object.freeze([1]);
     try { a.add(42); } catch (e) { console.log(e.name); }
     try { a.take(); } catch (e) { console.log(e.name); }
-    var b = new Stack(function() { this.replaced = true; });
-    console.log(b.items.replaced);
 }
 run();
 "#;

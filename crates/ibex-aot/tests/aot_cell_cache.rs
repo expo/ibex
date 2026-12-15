@@ -330,21 +330,21 @@ print(testBranchAndNonNumeric());
 
     let mix_body = fn_body(&c_src, find_fn_id(&ibc, "bitmixStep"));
     assert!(mix_body.contains("_uv_c"), "expected cached cell local in bitmixStep");
-    assert_eq!(mix_body.matches("ibex_aot_store_slot(").count(), 1, "expected 5/6 stores elided");
+    assert_eq!(mix_body.matches("aot_store_slot(").count(), 1, "expected 5/6 stores elided");
     assert_eq!(mix_body.matches("OFF_UPVAL_VALUE").count(), 2, "only initial loads touch heap");
 
     let xor_body = fn_body(&c_src, find_fn_id(&ibc, "xorStep"));
     assert!(!xor_body.contains("_uv_c"), "Elide-only stores must not declare unused _uv_c locals");
-    assert_eq!(xor_body.matches("ibex_aot_store_slot(").count(), 1, "expected 2/3 stores elided");
+    assert_eq!(xor_body.matches("aot_store_slot(").count(), 1, "expected 2/3 stores elided");
 
     let dual_body = fn_body(&c_src, find_fn_id(&ibc, "dualStep"));
     assert!(dual_body.contains("_uv_c"), "expected forwarding across other-cell load in dualStep");
-    assert_eq!(dual_body.matches("ibex_aot_store_slot(").count(), 3, "keep StoreCell across alias");
+    assert_eq!(dual_body.matches("aot_store_slot(").count(), 3, "keep StoreCell across alias");
 
     let inc_fid = find_fn_id(&ibc, "incdecStep");
     assert!(fn_contains_opcode(&ibc, inc_fid, Opcode::IncDec), "expected Opcode::IncDec");
     let inc_body = fn_body(&c_src, inc_fid);
-    assert_eq!(inc_body.matches("ibex_aot_store_slot(").count(), 1, "DSE across IncDec");
+    assert_eq!(inc_body.matches("aot_store_slot(").count(), 1, "DSE across IncDec");
     assert!(!inc_body.contains("ibex_slow_inc_dec("), "known-num IncDec avoids slow path");
 
     build_and_verify_ubsan(&ibc, "js_parity", &[1, 7, 23]);
@@ -609,7 +609,7 @@ fn cell_cache_raw_bytecode_aliasing_labels_iter_next_and_ieee754() {
         ("chk_ieee_fwd", f_ieee, 1, true),
     ] {
         let body = fn_body(&c_src, fid);
-        assert_eq!(body.matches("ibex_aot_store_slot(").count(), expected_stores, "{name} stores");
+        assert_eq!(body.matches("aot_store_slot(").count(), expected_stores, "{name} stores");
         assert_eq!(body.contains("_uv_c"), expect_uv, "{name} _uv_c");
     }
     assert!(

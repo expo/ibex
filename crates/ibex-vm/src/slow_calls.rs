@@ -686,12 +686,6 @@ pub unsafe extern "C" fn ibex_slow_construct(
         let expected_fp = unsafe { scope.vm_ref().state.fp.add(1) as usize };
         let nt_root = scope.vm().push_root(callee_live);
         scope.vm().construct_targets.push((expected_fp, nt_root));
-        // @ref LLP 0004#closure-and-argument-groups-2026-12-12 — a JS constructor
-        // entry costs one unit even when allocation misses the nursery fast path.
-        // Both dispatchers publish the caller's slice before this helper. Reentry
-        // settles it and handles an exhausted slice via bounded nested overdraw.
-        let state = &mut scope.vm().state;
-        state.fuel_budget_left = state.fuel_budget_left.saturating_sub(1);
         let res = scope.vm().construct_closure(callee_live, inst_v, live_args);
         if let Some(s) = heap_args {
             s.release(&mut scope.vm().heap);

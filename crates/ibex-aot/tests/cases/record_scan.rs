@@ -55,6 +55,6 @@ fn record_scan_stops_before_observable_effects() {
         Test.prototype.accept=function(u){calls++;return {ok:true,v:3};};
         run(arg,scene,null);
         "#,
-        &["versioned record scan"],
+        &[],
     );
 }

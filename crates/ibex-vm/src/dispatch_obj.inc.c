@@ -406,7 +406,11 @@
                     if (ibex_try_array_push_empty_sv(vm, cage, arr_off, ar, meta, vv)) {
                         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
                     }
-                } else if (st_off != 0u && ek != 0u) {
+                } else if (st_off != 0u && ek != 0u
+#ifdef IBEX_JIT
+                           && ek <= 2u /* Shared integer literals detach in array_set. */
+#endif
+                ) {
                     uint8_t *sva = cage + st_off;
                     uint32_t cap; memcpy(&cap, sva + 4, 4);
                     if (__builtin_expect(len < cap, 1)) {
@@ -541,9 +545,9 @@
         uint64_t v = regs[ip[1]];
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
             const uint8_t *next = ip + OP_LEN_REQUIRE_OBJECT;
-#ifdef IBEX_JIT
-            next = unpack_fields(vm, cage, ics, regs, next, ip[1]);
-#endif
+            if (*next == OP_GET_BY_ID8 && next[2] == ip[1]) {
+                next = unpack_fields(cage, ics, regs, next, ip[1]);
+            }
             NEXT_AT(next);
         }
         PREP_SLOW();

@@ -168,15 +168,7 @@ fn calculation(
 }
 
 pub(super) fn at(ctx: &EmitCtx<'_>, start: usize) -> Option<(String, usize)> {
-    region(ctx, ctx.fa, start, None)
-}
-
-fn region(
-    ctx: &EmitCtx<'_>,
-    f: &FuncAnalysis,
-    start: usize,
-    filter: Option<Filter>,
-) -> Option<(String, usize)> {
+    let f = ctx.fa;
     if ctx.frame_backed || f.meta.num_regs > 48 {
         return None;
     }
@@ -186,11 +178,6 @@ fn region(
         .iter()
         .take(9)
         .position(|i| matches!(i.op, GetGlobalById { .. }))?;
-    // A caller-side filter starts immediately after the validated store.
-    // Only the counted loop validates instructions before the global load.
-    if filter.is_some() && begin != 0 {
-        return None;
-    }
     let site = code
         .iter()
         .take(begin + 10)
@@ -277,14 +264,6 @@ fn region(
     {
         return None;
     }
-    if let Some(plan) = &filter
-        && (defs.contains(plan.result)
-            || defs.contains(plan.this)
-            || defs.contains(0)
-            || external.iter().any(|&(r, _, _)| r != 0 && r != plan.this))
-    {
-        return None;
-    }
     let live = f.live_after[start + site + 4];
     if defs.iter().any(|r| r != d1 && r != d2 && live.contains(r)) {
         return None;
@@ -330,11 +309,7 @@ fn region(
             Some((layout, math))
         })?;
     let prefix = ctx.prefix;
-    let mut out = if let Some(ref plan) = filter {
-        plan.header(ctx, f)?
-    } else {
-        String::new()
-    };
+    let mut out = String::new();
     writeln!(
         out,
         "    do {{ /* bound numeric record region */
@@ -349,29 +324,15 @@ fn region(
     writeln!(out,"        if ({prefix}_forward(vm,cage,chain[{}],args,{width},-1,&shape)!=2 ||
             (shape>>32)!={}u || !aot_loop_method(vm,cage,&ics[{method_ic}],(uint32_t)shape,&fn,&holder)) break;",n-3,layout.id).ok()?;
     guard_closure(&mut out, "fn", prefix, read.fn_id);
-    let scan_this = filter
-        .as_ref()
-        .and_then(|p| p.scan.as_ref().map(|_| p.this));
-    for varying in [false, true] {
-        if varying {
-            if scan_this.is_none() {
-                break;
-            }
-            out.push_str("        for(;;) {\n");
-        }
-        for (i, &(r, slot, _)) in external.iter().enumerate() {
-            if (Some(r) == scan_this) != varying {
-                continue;
-            }
-            writeln!(out,"        uint64_t rec{i},h{i},val{i}; double in{i}[{width}];
+    for (i, &(r, slot, _)) in external.iter().enumerate() {
+        writeln!(out,"        uint64_t rec{i},h{i},val{i}; double in{i}[{width}];
         if(!aot_scalar_object(cage,r{r},&ics[{slot}],&rec{i})) break;
         uint8_t *o{i}=cage+(uint32_t)rec{i};
         memcpy(&h{i},o{i},8);
         if((uint8_t)h{i}!=CELL_OBJECT || (h{i}>>32)!=(uint32_t)shape || (uint16_t)(h{i}>>16)<{width}u) break;").ok()?;
-            for j in 0..width {
-                writeln!(out,"        if(!aot_scalar_value(cage,rd_u32(o{i}+OFF_OBJ_SLOTS+4u*{j}),&val{i},1)) break;
+        for j in 0..width {
+            writeln!(out,"        if(!aot_scalar_value(cage,rd_u32(o{i}+OFF_OBJ_SLOTS+4u*{j}),&val{i},1)) break;
         in{i}[{j}]=u64_to_f64(val{i});").ok()?;
-            }
         }
     }
     writeln!(
@@ -381,11 +342,6 @@ fn region(
     .ok()?;
     for j in 0..ctx.cse.num_slots {
         writeln!(out, "        _cse_hdr_{j}=0;").ok()?;
-    }
-    if let Some(plan) = filter {
-        out.push_str(&math);
-        plan.finish(&mut out, f, site + 5 + start, d1, d2)?;
-        return Some((out, 0));
     }
     if looping {
         counted(
@@ -590,378 +546,4 @@ fn counted(
     )
     .ok()?;
     Some(())
-}
-
-// @ref LLP 0004#property-loops-2026-12-12 — a filter can discard a private
-// result on its negative edge if both the producer and consumer agree on
-// the flag, and the result is dead there. The positive path remains intact.
-struct Filter {
-    recv: u8,
-    arg: u8,
-    ic: u8,
-    flag: u16,
-    exit: usize,
-    this: u8,
-    result: u8,
-    ctor_slots: usize,
-    first_put: u8,
-    scan: Option<Scan>,
-}
-
-// @ref LLP 0004#property-loops-2026-12-12 — a contiguous run of discarded
-// results has no effects. A positive result or a guard miss ends the run
-// before the candidate. Ordinary bytecode performs the final increment.
-struct Scan {
-    index: u8,
-    owner: u8,
-    list_ic: u8,
-    exclude: u8,
-}
-
-fn scan(f: &FuncAnalysis, idx: usize, recv: u8, arg: u8, exit: usize) -> Option<Scan> {
-    let code = f.insts.get(idx.checked_sub(8)?..idx)?;
-    let GetById {
-        obj: owner,
-        dst: list,
-        atom,
-        ic: list_ic,
-    } = code[0].op
-    else {
-        return None;
-    };
-    let GetLength { dst: len, obj } = code[1].op else {
-        return None;
-    };
-    let JLess {
-        a: index,
-        b,
-        target,
-    } = code[2].op
-    else {
-        return None;
-    };
-    let GetById {
-        dst: array,
-        obj: base,
-        atom: key,
-        ..
-    } = code[4].op
-    else {
-        return None;
-    };
-    let Neq {
-        dst: check,
-        a,
-        b: exclude,
-    } = code[6].op
-    else {
-        return None;
-    };
-    let tail = *f.pc_to_idx.get(&exit)?;
-    if !f.handlers.is_empty()
-        || obj != list
-        || b != len
-        || target != code[4].pc
-        || !matches!(code[3].op, Jmp { .. } | Jmp32 { .. })
-        || owner != base
-        || atom != key
-        || !matches!(code[5].op,GetByVal{dst,obj,key} if dst==recv && obj==array && key==index)
-        || a != recv
-        || !matches!(code[7].op,JFalse{cond,target} if cond==check && target==exit)
-        || !matches!(f.insts[tail].op,AddI8N{dst,src,imm:1} if dst==index && src==index)
-        || !matches!(f.insts.get(tail+1)?.op,Jmp{target}|Jmp32{target} if target==code[0].pc)
-        || [arg, owner, exclude].contains(&index)
-        || [list, len, array, recv, check]
-            .iter()
-            .any(|&r| [arg, owner, exclude, index].contains(&r) || f.live_in[tail].contains(r))
-        || check == recv
-    {
-        return None;
-    }
-    Some(Scan {
-        index,
-        owner,
-        list_ic,
-        exclude,
-    })
-}
-
-pub(super) fn filter(ctx: &EmitCtx<'_>, idx: usize) -> Option<(String, usize)> {
-    let caller = ctx.fa;
-    let [call, get, branch] = caller.insts.get(idx..idx + 3)? else {
-        return None;
-    };
-    let CallProp1 {
-        obj: recv,
-        a0: arg,
-        atom,
-        ic,
-        dst: result,
-    } = call.op
-    else {
-        return None;
-    };
-    let GetById {
-        obj,
-        dst,
-        atom: flag,
-        ..
-    } = get.op
-    else {
-        return None;
-    };
-    let JFalse { cond, target: exit } = branch.op else {
-        return None;
-    };
-    let live = caller.live_in[*caller.pc_to_idx.get(&exit)?];
-    if obj != result
-        || dst != cond
-        || exit <= branch.pc
-        || live.contains(result)
-        || live.contains(dst)
-        || caller.label_pcs.contains(&get.pc)
-        || caller.label_pcs.contains(&branch.pc)
-    {
-        return None;
-    }
-    ctx.hints
-        .analyses
-        .iter()
-        .flatten()
-        .filter(|f| {
-            ctx.hints.compiled_fns.contains(&f.fn_id)
-                && f.meta.name_str == u32::from(atom)
-                && f.meta.flags == 0
-                && f.handlers.is_empty()
-                && f.meta.num_params == 1
-                && f.meta.num_regs <= 24
-        })
-        .find_map(|f| {
-            let LoadThis(this) = f.insts.first()?.op else {
-                return None;
-            };
-            let j = f
-                .insts
-                .iter()
-                .take(11)
-                .position(|op| matches!(op.op, Construct { argc: 0, .. }))?;
-            let Construct {
-                base, dst: record, ..
-            } = f.insts[j].op
-            else {
-                return None;
-            };
-            let LoadUndef(tmp) = f.insts.get(j.checked_sub(1)?)?.op else {
-                return None;
-            };
-            let (keys, first, _, last) = path(f.insts.get(1..j - 1)?)?;
-            let PutById {
-                obj,
-                val,
-                ic: first_put,
-                ..
-            } = f.insts.get(j + 1)?.op
-            else {
-                return None;
-            };
-            if first != 0
-                || last != base
-                || tmp == base
-                || obj != record
-                || val != this
-                || record == this
-                || record == 0
-                || this == 0
-                || f.insts[1..j].iter().any(|op| {
-                    let d = op_use_def(op.op, f.meta.num_regs).1;
-                    d.contains(0) || d.contains(this)
-                })
-            {
-                return None;
-            }
-            region(
-                ctx,
-                f,
-                j + 2,
-                Some(Filter {
-                    recv,
-                    arg,
-                    ic,
-                    flag,
-                    exit,
-                    this,
-                    result: record,
-                    ctor_slots: keys.len(),
-                    first_put,
-                    scan: scan(caller, idx, recv, arg, exit),
-                }),
-            )
-        })
-}
-
-impl Filter {
-    fn header(&self, ctx: &EmitCtx<'_>, f: &FuncAnalysis) -> Option<String> {
-        let Self {
-            recv,
-            arg,
-            ic,
-            this,
-            ctor_slots: n,
-            first_put,
-            ..
-        } = *self;
-        let id = f.fn_id;
-        let prefix = ctx.prefix;
-        let mut out=format!("    do {{ /* inline record filter */
-        uint32_t cv;
-        if(vm->gc_stress || budget<=10u || vm->fuel_remaining_u64!=UINT64_MAX ||
-            vm->aot_depth>=59u || vm->frames_end-fp<=5 ||
-            vm->reg_stack_end-(fp->regs+fp->num_regs)<120 ||
-            (r{recv}&PTAG_MASK)!=PTAG_OBJECT || !aot_proto_method(vm,cage,(uint32_t)r{recv},&ics[{ic}],&cv))break;
-        uint64_t method=PTAG_OBJECT|cv, receiver=r{recv}, argument=r{arg};
-");
-        guard_closure(&mut out, "method", prefix, id);
-        if let Some(Scan {
-            index,
-            owner,
-            list_ic,
-            exclude,
-        }) = &self.scan
-        {
-            writeln!(
-                out,
-                "        /* versioned record scan */
-        uint64_t rejected=0,omit=r{exclude},source=r{owner};
-        double cursor=u64_to_f64(r{index});
-        const Pic4 *list_cache=&ics[{list_ic}];
-        const uint8_t *items=NULL;
-        uint32_t limit=0;"
-            )
-            .ok()?;
-        }
-        writeln!(out,"        {{
-        const Pic4 *ics=vm->funcs[{id}].ics;
-        uint64_t r0=argument,r{this}=receiver,ctor[{n}],record;
-        if(!ics || !{prefix}_factory_path(vm,cage,ics,{n},ctor) ||
-            {prefix}_forward(vm,cage,ctor[{n}-1],NULL,0,-2,&record)!=4)break;
-        const PicEntry *put=ics[{first_put}].entries;
-        if(put->shape_id!=(uint32_t)record || !put->aux_u32 ||
-            put->kind_epoch!=(PIC_ADD_INLINE|(vm->proto_epoch<<8)) || put->slot>=(record>>32))break;").ok()?;
-        Some(out)
-    }
-    fn finish(
-        &self,
-        out: &mut String,
-        f: &FuncAnalysis,
-        start: usize,
-        d1: u8,
-        d2: u8,
-    ) -> Option<()> {
-        let this = self.this;
-        let mut vars = RegSet::EMPTY;
-        vars.insert(d1);
-        vars.insert(d2);
-        writeln!(out, "        double z[24]; z[{d1}]=first;z[{d2}]=second;").ok()?;
-        for (i, inst) in f.insts.iter().enumerate().skip(start).take(16) {
-            let dst = match inst.op {
-                GetById { dst, obj, ic, .. } if obj == this || obj == 0 => {
-                    writeln!(out,"        uint64_t num{i};if(!aot_scalar_read(cage,r{obj},&ics[{ic}],&num{i},1))break; z[{dst}]=u64_to_f64(num{i});").ok()?;
-                    dst
-                }
-                LoadZero(dst) => {
-                    writeln!(out, "        z[{dst}]=0;").ok()?;
-                    dst
-                }
-                Gt { dst, a, b } if vars.contains(a) && vars.contains(b) => {
-                    let JFalse { cond, target } = f.insts.get(i + 1)?.op else {
-                        return None;
-                    };
-                    let j = *f.pc_to_idx.get(&target)?;
-                    let LoadFalse(v) = f.insts.get(j)?.op else {
-                        return None;
-                    };
-                    let PutById { obj, val, atom, ic } = f.insts.get(j + 1)?.op else {
-                        return None;
-                    };
-                    if dst == self.result
-                        || cond != dst
-                        || obj != self.result
-                        || obj == v
-                        || val != v
-                        || atom != self.flag
-                        || !matches!(f.insts.get(j+2)?.op,Ret(r) if r==obj)
-                    {
-                        return None;
-                    }
-                    writeln!(out,"        if(z[{a}]>z[{b}])break;
-        const PicEntry *flag=ics[{ic}].entries;
-        if(flag->shape_id!=put->aux_u32 || !flag->aux_u32 || flag->kind_epoch!=(PIC_ADD_INLINE|(vm->proto_epoch<<8)) || flag->slot>=(record>>32))break;
-").ok()?;
-                    if let Some(Scan { index, .. }) = &self.scan {
-                        writeln!(
-                            out,
-                            "        budget-=rejected?11u:10u;
-        if(!rejected) {{
-            rejected=1;
-            uint64_t list;
-            if(!(cursor>=0 && cursor<2147483647.0) || (uint32_t)cursor!=cursor ||
-               !aot_scalar_object(cage,source,list_cache,&list))break;
-            const uint8_t *arr=cage+(uint32_t)list;
-            uint32_t meta=rd_u32(arr);
-            if((meta&(255u|FLAG_ARRAY_HAS_INDEX_PROPS))!=CELL_ARRAY || !(meta>>16))break;
-            limit=rd_u32(arr+4);
-            uint32_t storage=rd_u32(arr+OFF_ARR_STORAGE);
-            if(!storage)break;
-            uint32_t count=rd_u32(cage+storage+OFF_SVA_LEN);
-            if(count<limit)limit=count;
-            items=cage+storage+OFF_SVA_SLOTS;
-        }}else ++rejected;
-        cursor+=1;
-        if(budget<=11u || cursor>=limit || cursor>2147483647.0)break;
-        uint32_t sv=rd_u32(items+(size_t)cursor*4u);
-        if((sv&STAG_MASK)!=STAG_OBJECT || omit==(PTAG_OBJECT|sv) ||
-            ((omit&PTAG_MASK)!=PTAG_OBJECT && omit!=ETAG_NULL && omit!=ETAG_UNDEFINED))break;
-        const uint8_t *next=cage+sv;
-        if(*next!=CELL_OBJECT || rd_u32(next+4)!=rd_u32(cage+(uint32_t)receiver+4))break;
-        r{this}=PTAG_OBJECT|sv;
-        }}
-    }} while(0);
-    }}
-    if(rejected){{
-        if(rejected>1)r{index}=f64_to_u64(u64_to_f64(r{index})+(double)(rejected-1));
-        goto L_pc_{};
-    }}
-    }} while(0);",
-                            self.exit
-                        )
-                        .ok()?;
-                    } else {
-                        writeln!(
-                            out,
-                            "        budget-=10u;goto L_pc_{};
-    }} while(0);
-    }}
-    }} while(0);",
-                            self.exit
-                        )
-                        .ok()?;
-                    }
-                    return Some(());
-                }
-                _ => {
-                    let (d, a, b, sign) = arithmetic(inst.op)?;
-                    if !vars.contains(a) || !vars.contains(b) {
-                        return None;
-                    }
-                    writeln!(out, "        z[{d}]=z[{a}]{sign}z[{b}];").ok()?;
-                    d
-                }
-            };
-            if [0, this, self.result].contains(&dst) {
-                return None;
-            }
-            vars.insert(dst);
-        }
-        None
-    }
 }

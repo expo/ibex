@@ -334,6 +334,10 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     } else {
         out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
+    // Typed functions declare every register in three forms and use the ones they need.
+    for unused in ["parameter", "variable", "but-set-variable", "label"] {
+        let _ = writeln!(out, "#pragma GCC diagnostic ignored \"-Wunused-{unused}\"");
+    }
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers

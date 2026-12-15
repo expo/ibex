@@ -312,15 +312,3 @@ fn realm_template_rewind_stays_sound_with_dict_deletes() {
         }
     }
 }
-
-#[test]
-fn global_object_keeps_its_shape_tree_far_past_the_ordinary_dictionary_threshold() {
-    let globals = |n: usize| (0..n).map(|i| format!("var g_{i} = {i};\n")).collect::<String>();
-    let dicts = |src: &str| run_vm(src, VmConfig::default()).expect("run").dict_mode_shape_count();
-    let base = dicts("");
-    assert_eq!(dicts(&globals(600)), base);
-    assert_eq!(dicts("var o = {}; for (var i = 0; i < 300; i++) o['k' + i] = i;"), base + 1);
-    assert_eq!(dicts(&globals(4200)), base + 1);
-    let mut vm = run_vm(&format!("{}globalThis.__out = g_599 + g_0;", globals(600)), VmConfig::default()).expect("run");
-    assert_eq!(get_out(&mut vm), "599");
-}

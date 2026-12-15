@@ -1100,9 +1100,9 @@ print(cap(pdA, pdB, 0, 0, 1));
         );
     }
     assert!(
-        !report.functions.iter().any(|f| f.name == "capturedLoop"
+        report.functions.iter().any(|f| f.name == "capturedLoop"
             && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")),
-        "captured-cell bound must not match affine_array"
+        "a captured bound takes the hoisted chunk guards of loop_opt_multi"
     );
     let (expected, fuel) = run_interpreted(&ibc);
     let dir = TempDir::new("affine");

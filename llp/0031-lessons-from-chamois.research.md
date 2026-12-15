@@ -14,7 +14,7 @@ Which differences in [Chamois](https://github.com/tsapeta/chamois/tree/de271d8ed
 
 ## Outcome
 
-For the complete program see [the decisions and remaining gaps](#what-remains-worth-borrowing).
+For the complete program see [the decisions and remaining gaps](#what-remains-worth-borrowing). The December 15 follow-up kept seven extensions across [inputs, Math and bounds](#record-sources-and-loop-bounds) and [wider loops, branches, headers and neighbors](#wider-and-conditional-record-loops). The [older-record experiment](0031.030-tenured-record-updates.rfc.md#assessment) regressed integer loops and was withdrawn.
 
 Keep the bounded representation transition and the captured-limit AOT specialization. The important interaction is that the hottest sweep can use an unboxed loop only once both operands are dense numeric buffers. Changing just the compiler left the original program near baseline. This is a win for numerical JS on Linux. The canonical applications did not contain that hot loop. See the [measurements](#release-results) for the evidence and the adverse case.
 
@@ -413,11 +413,92 @@ We excluded a compound filter from timing comparisons. With the same points and 
 
 The vehicle, shop, logs, feed, pipeline and dashboard executables were byte-identical before and after. No new path fired there. The evidence supports a benefit for these loops on this host. It does not establish an application or phone speedup.
 
+## Record sources and loop bounds
+
+**Keep [flexible Math](0031.023-flexible-record-math.rfc.md#assessment), [another read source](0031.024-record-inputs.rfc.md#assessment) and [numeric bounds](0031.025-counted-record-bounds.rfc.md#assessment).** All three feed the same row planner. Setting a bound, extracting a local or using a second guarded call can otherwise lose the whole optimization.
+
+We refreshed the [previous comparison](#math-and-conditional-updates-on-records) against 28806d1. The final branch also includes unrelated SSA and benchmark changes through 9d2134f. We used the same release runtime archive, 11 alternating pairs per CPU and the same checksums and fuel requirements. We compared separately built stages byte for byte and reran changed binaries. The fixed-input runs on CPU 6 initially overlapped host load. The table uses the full repeat on that CPU after load subsided. Median elapsed times in ms follow. Savings are paired medians. Text growth is in bytes.
+
+| Program | CPU 6 | CPU 10 | Time saved | Text growth |
+|---|---:|---:|---:|---:|
+| Two absolute differences | 40 → 4 | 39 → 4 | 89.7–90.0% | 4,672 |
+| Distance using locals | 28 → 5 | 28 → 5 | 81.5–82.1% | 2,432 |
+| Update then length | 74 → 17 | 73 → 16 | 77.3–78.1% | 8,384 |
+| Floor both coordinates | 68 → 19 | 67 → 19 | 71.6–72.1% | 9,344 |
+| Coefficient object | 63 → 11 | 64 → 12 | 81.2–82.3% | 6,720 |
+| Second array | 60 → 17 | 60 → 16 | 72.1–72.9% | 7,296 |
+| Cached length | 52 → 15 | 52 → 15 | 71.2–72.5% | 6,144 |
+| Explicit limit | 51 → 15 | 51 → 15 | 70.6–72.0% | 7,104 |
+| Prefix of 1,536 | 38 → 11 | 39 → 11 | 71.1–71.8% | 7,104 |
+| Cached integer update | 35 → 13 | 35 → 13 | 62.9% | 6,144 |
+| Cached length, coefficients and floor | 53 → 16 | 55 → 16 | 70.4–70.9% | 8,640 |
+| Distance between arrays | 81 → 9 | 73 → 8 | 88.9% | 3,456 |
+
+Use [the mixed point harness](#measurement). For differences sum `Math.abs(p.x-350)+Math.abs(p.y-250)`. For distance declare dx = p.x − 300 and dy = p.y − 100 and sum the square roots of their squared lengths. After updating both coordinates sum lengths instead of x + y in the third case. For the fourth apply floor to each incremented coordinate.
+
+In the coefficient test multiply x by 0.25 and add 5, multiply y by 0.75 and add 7, loading all four values from one argument object. For a second array use increments a = (j % 7) × 0.125 and b = (j % 5) × 0.25. For the distance between arrays use x − a and y − b. For the combined case use cached length with `p.x = Math.floor(p.x + c.ox)` and `p.y += c.oy`. Keep the original coordinate sum for all updates. Compare cached and parameter bounds to the same direct-length body.
+
+[Regression tests](../crates/ibex-aot/tests/aot_direct_call/records.rs) compare sanitized AOT and interpreter output, exceptions, pauses and fuel. We also built a separate observer that printed active frames, PCs, raw registers and watched fields at each pause. On 18 rows including a repeated receiver, three passes and the [previous step sizes](0031.021-record-math.rfc.md#assessment), all 3,110 stops across 11 programs matched scalar AOT. A 64 KiB nursery forced 87 minor collections on paired updates, 114 for coefficients and 86 each for update then length and cached updates in both builds over 111 passes after warmup. Output and fuel matched.
+
+In 12 rotating rounds on CPU 8, Node agreed with both Ibex builds and Chamois 0.3.0 AOT on the following checksums. The table gives median elapsed ms.
+
+| Program | Before | After | Chamois |
+|---|---:|---:|---:|
+| Two absolute differences | 40 | 4 | 5 |
+| Distance using locals | 27 | 5 | 6 |
+| Update then length | 74 | 17 | 16 |
+| Coefficient object | 64 | 12 | 12 |
+| Second array | 60 | 17 | 13.5 |
+| Cached length | 51 | 14 | 11 |
+| Explicit limit | 50 | 14 | 11 |
+| Prefix of 1,536 | 38 | 11 | 8 |
+| Pairwise distances, 64 points | 43 | 6 | 7.5 |
+
+In a separate 11-pair comparison over 2,300 passes the coefficient loop took 1.08–1.11× the time with scalars cached by hand. Cached and explicit bounds took 1.06–1.09× the direct-length time. Distance using locals took 0.93× the inline time. One long boolean-coefficient control on CPU 10 slowed 15.9%. A 21-pair repeat measured 2.4% on each CPU. The vehicle, shop, logs, feed, pipeline and dashboard binaries were unchanged. Gains remain specific to matching workloads.
+
+## Wider and conditional record loops
+
+**Keep [wider rows](0031.026-record-width.rfc.md#assessment), [structured conditional writes](0031.027-guarded-record-arms.rfc.md#assessment), [two header forms](0031.028-record-header-variants.rfc.md#assessment) and [neighbor reads](0031.029-adjacent-record-reads.rfc.md#assessment).** The [Chamois object-loop pass](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/ObjLoopOpt.swift) motivated this final coverage check. Ibex still requires exact state at every fuel boundary. The [record planner](../crates/ibex-aot/src/record_loop.rs) now lives separately from the [chunk selector](../crates/ibex-aot/src/loop_fast.rs).
+
+Baseline 949c155 includes the preceding three RFCs. Each primary case missed that compiler's planner or completed zero optimized rows. Use the same runtime archive for both compilers. The time columns give median elapsed ms in 12 rotating rounds on Linux x86-64 CPU 8. Node agreed with both Ibex builds and Chamois 0.3.0 on every warmup and timed checksum. The host frequency varied substantially between workloads. Compare programs within rows. Savings are independent medians of 11 alternating pairwise elapsed reductions on each of CPUs 6 and 10, with exactly equal fuel and output. We reused stage measurements only for byte-identical binaries. Text is combined executable growth in bytes.
+
+| Program | Baseline | Revised | Chamois | Paired savings | Text |
+|---|---:|---:|---:|---:|---:|
+| Three coordinates | 118.5 | 27.5 | 24 | 78.8–79.5% | 8,384 |
+| Three integer coordinates | 77.5 | 30 | 36 | 58.2–59.8% | 8,384 |
+| Four coordinates | 209.5 | 43 | 41 | 77.7–78.7% | 10,752 |
+| Three absolute differences | 61 | 5 | 6 | 92.1–92.4% | 6,912 |
+| Frozen point lengths | 69.5 | 8 | 12 | 89.0–89.8% | 0 |
+| Captured array | 57 | 15 | 12 | 76.7–76.9% | 6,528 |
+| Literal bound | 99.5 | 25 | 21 | 74.6–75.4% | 6,464 |
+| Two conditional writes | 42 | 11 | 9 | 77.4–77.8% | 7,488 |
+| Conditional floor | 40 | 13 | 11 | 71.8–72.4% | 5,888 |
+| Two predicates | 62 | 13 | 14 | 77.9–79.8% | 4,544 |
+| Same-field alternatives | 36.5 | 9 | 8 | 75.0–75.0% | 3,968 |
+| Previous point distance | 73 | 12 | 19.5 | 87.2–87.8% | 3,072 |
+| Next point distance | 107 | 15 | 25 | 86.8–86.9% | 3,712 |
+| Previous point absolute differences | 55 | 7 | 9 | 87.1–87.3% | 5,440 |
+| Threshold pair | 81 | 21 | 17 | 73.8–74.7% | 7,232 |
+| Change dx as well | 91.5 | 23 | 20.5 | 76.4–77.2% | 7,936 |
+| Previous point differences | 44.5 | 7 | 48 | 81.7–82.4% | 1,792 |
+
+Use the [mixed point harness](#measurement) for 2,048 rows, one warmup pass and 850 timed passes. For three coordinates add z = j × 0.125 and dz = 0.75, and for integers use j for each coordinate and 1, 2, 3 for increments. For four add z and w = j × 0.375 and reuse dx and dy. Sum every updated value. For the other three-write case increment dx by dy after moving x and y. For three differences use x − 300, y − 150 and dx − 1. Freeze each point before the length test. Capture the array directly or use a literal 2,048 for the ordinary two-coordinate update.
+
+For the conditional pair alternate dx between ±0.25 and update when it is positive. In the threshold case use ordinary points and x > 350. For conditional floor replace x by floor(x + dx) under that threshold. For the conjunction require y < 400 too and add dx. For alternatives add dx above the threshold, subtract otherwise and sum x. For neighbor tests begin at one and read i − 1, or append the origin, cache length minus one and read i + 1. Sum Euclidean distances, absolute coordinate differences or plain differences in order.
+
+At 128 rows and 13,600 timed passes the 14 primary cases saved at least 58% in the separate 11-pair repeat. Adjust the thresholds to 20 and 24 and the literal length to 128. Replacing a Math method and using nonnumeric inputs still exercised fallback. The six application controls had no eligible loops and all six binaries were byte-identical. These are gains on matching numeric workloads. They do not establish a mobile or application-wide speedup.
+
+[Committed tests](../crates/ibex-aot/tests/aot_direct_call/records.rs) compare the interpreter with UBSan AOT under ten fuel settings including GC stress. An independent instrumented UBSan run matched the previous compiler on 3,915 pauses over the 14 primary programs, checking active frames, PCs, raw registers, watched x, y, dx and z fields, output and fuel. Three additional cold or rare pairs and both one-sided alternatives matched another 1,390 pauses. The [original step sizes](0031.021-record-math.rfc.md#assessment) and 18-row alias setup are unchanged. Under 64 KiB nursery pressure, 111 measured passes after warmup matched output and fuel with 18 minor collections for conditional pairs, 2 for floor, 6 for conjunction, 16 for alternatives and 86 for literal updates. The first test of 65,536 rows showed a different bottleneck when freshly boxed writes go to older records.
+
 ## What remains worth borrowing
 
 An earlier recheck against main at 98e4bf4 includes the independently landed [numeric store work](0024.003-aot-ool-decoupling-text-trimming-and-wide-arity-leaves.rfc.md#51-design). The [mixed point update](0031.010-numeric-field-updates.rfc.md#assessment) took 59 ms on 0f8a96a, 53 ms with this combined revision and 12 ms on Chamois. Medians cover 12 rotating rounds on CPU 8 with identical checksums. There is no new arithmetic guard in this loop. These results do not isolate the effect of the store work.
 
-The guarded loops and temporary ownership of record cells address the numeric gaps from that recheck. Further work needs an application profile or another specific workload.
+### Stopping point on 2026-12-15
+
+I rechecked [the upstream AOT passes](https://github.com/tsapeta/chamois/tree/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT) against the completed trials. The remaining differences do not justify another compiler or runtime change on the current evidence. Chamois still led on several write-heavy shapes. Ibex led on neighboring reads, three absolute differences and frozen lengths. None of the last seven changes affected the six application binaries.
+
+The remaining large-array loss is real. The [guarded barrier trial](0031.030-tenured-record-updates.rfc.md#assessment) saved 26–42% on unconditional fractional updates to 65,536 records. The most promising revision still slowed 2,048-row integer controls by 5.1–7.6% on both CPUs. Keep the original fallback. For temporary allocation, a separate 12-round comparison created a local point with the updated x and y each iteration and added those fields to the sum. Node agreed with both builds and Chamois. Ibex took 10.5 ms and Chamois 76.5 ms on that input. This is weak justification for new speculative allocation machinery. The next useful signal would be a profile showing repeated loss of number storage or a hot allocation that survives existing optimizations.
 
 | Area | Evidence or decision |
 |---|---|
@@ -425,5 +506,5 @@ The guarded loops and temporary ownership of record cells address the numeric ga
 | Arrays, JSON and startup | Keep [the original JSON and reduction work](0008-chamois-inspired-fast-paths.rfc.md), [numeric storage and loop guards](#release-results) and [callback changes](#array-callback-results). Reopen cold cache deferral or a larger key predictor only on a measurable boot or collision cost. |
 | Checkpoints and branches | [The agent trials](#checkpoints-and-array-follow-ups) favor reusing a semi-space and restoring once. A different memory mapping needs a real fork workload that amortizes it. [Literal comparison and record trials](#dispatch-and-record-updates) separate wins from proposals that missed their gates. |
 | AOT loops | [Typed transforms](#typed-array-transform-trials) and [store conversion](#conversion-experiments) pay on arithmetic kernels. More index shapes require an actual hot loop. Chamois [rolls back private allocations in speculative loops](https://github.com/tsapeta/chamois/blob/d2b7a09e40c19888160169d3307c89390911aacad90709e0cb438e2b9ce1d098/Sources/ChamoisAOT/AllocLoopOpt.swift#L5-L24). Extending Ibex's existing leaf rollback to whole iterations needs an allocation-heavy application and proof that no published mutation or pause can be lost. |
-| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments), [short-lived number storage](#reusing-numeric-record-storage), and [Math and conditional record loops](#math-and-conditional-updates-on-records). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
+| Numeric calls and records | Keep the [loop specializations](#two-guarded-loop-experiments), [short-lived number storage](#reusing-numeric-record-storage), [Math and conditional record loops](#math-and-conditional-updates-on-records), [broader record inputs and bounds](#record-sources-and-loop-bounds) and [wider and conditional rows](#wider-and-conditional-record-loops). Investigate a longer ownership lifetime only if an application repeatedly loses reuse at refills or copies. Chamois still leads on mixed points. |
 | Platform integration | A separate JSI compatibility layer falls outside [the project scope](../rules/NOT-DOING.md). No mobile performance conclusion follows from the Linux data. |

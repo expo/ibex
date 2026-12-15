@@ -889,10 +889,10 @@ pub(super) fn emit_call(
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
     let _ = write!(out, "              ");
-    // Copy short argument lists directly from C locals. The callee roots
-    // them before any safepoint. Larger lists use the caller register file.
+    // Copy short argument lists directly from C locals so dead args skip
+    // caller fp->regs spill/reload; frame-backed regs already live in fp->regs.
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — spill only values live after the call
-    let direct_args = argc <= 8 || (!ctx.frame_backed && argc <= 16);
+    let direct_args = argc <= 3 || (!ctx.frame_backed && argc <= 16);
     ctx.spill(out, if direct_args { live_after } else { live_in }, pc);
     out.push('\n');
     if direct_args {

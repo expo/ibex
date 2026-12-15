@@ -136,9 +136,17 @@ fn emit_entry(out: &mut String, g: &Gen<'_>, fn_id: u32, cid: u32) {
     let _ = writeln!(out, "    if (__builtin_expect(s_bail > 64u && s_bail > (s_ok >> 3), 0)) return 0;");
     let _ = writeln!(out, "    if (vm->gc_stress || vm->fuel_budget_left < 2u || vm->aot_depth >= IBEX_AOT_MAX_DEPTH) return 0;");
     let _ = writeln!(out, "    SpecCx cx; if (!spec_cx_init(&cx, vm)) return 0;");
-    let _ = writeln!(out, "    uint32_t np0 = vm->nursery_ptr; uint64_t r = 0;");
-    let _ = writeln!(out, "    if ({p}_sc{cid}(&cx{args}, &r) && {p}_spec_mat(&cx, r, &r) && {p}_spec_commit(&cx, 0) && spec_fuel_commit(vm, cx.fuel)) {{");
-    let _ = writeln!(out, "        {p}_spec_commit(&cx, 1); s_ok++; *out_ret = r; return 1;");
+    let _ = writeln!(out, "    uint32_t np0 = vm->nursery_ptr;");
+    // A clone returns numbers and booleans unboxed.
+    let store = g.ret_store(cid);
+    let (ok, boxed) = match store {
+        ty::Store::D => (String::new(), "f64_to_u64(r)"),
+        ty::Store::B => (String::new(), "ETAG_BOOL | (uint64_t)(r != 0)"),
+        _ => (format!(" && {p}_spec_mat(&cx, r, &r)"), "r"),
+    };
+    let _ = writeln!(out, "    {} r = 0;", region::ctype(store));
+    let _ = writeln!(out, "    if ({p}_sc{cid}(&cx{args}, &r){ok} && {p}_spec_commit(&cx, 0) && spec_fuel_commit(vm, cx.fuel)) {{");
+    let _ = writeln!(out, "        {p}_spec_commit(&cx, 1); s_ok++; *out_ret = {boxed}; return 1;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "#ifdef IBEX_SPEC_TRACE\n    if (s_bail == 64u) fprintf(stderr, \"entry {fn_id} disabled: ok %u\\n\", s_ok);\n#endif");
     let _ = writeln!(out, "    vm->nursery_ptr = np0; s_bail++; return 0;");

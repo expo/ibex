@@ -454,6 +454,10 @@ uint32_t ibex_slow_lt(VmState *vm, uint64_t a, uint64_t b) { return g_slow_lt(vm
 double ibex_slow_to_number(VmState *vm, uint64_t v) { return g_slow_to_number(vm, v); }
 uint32_t ibex_slow_strict_eq(VmState *vm, uint64_t a, uint64_t b) { return g_slow_strict_eq(vm, a, b); }
 uint32_t ibex_slow_to_bool(VmState *vm, uint64_t v) { return g_slow_to_bool(vm, v); }
+/* Referenced by the typed tier, which this module never enters. */
+uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) { (void)vm; (void)sids; (void)n; return 0; }
+int32_t ibex_aot_resume_interpreted(VmState *vm, CallFrame *entry, uint64_t *out) { (void)vm; (void)entry; (void)out; __builtin_trap(); }
+uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) { return unpack_sv(cage, sv); }
 uint64_t ibex_slow_load_str(VmState *vm, uint32_t sid) { return g_slow_load_str(vm, sid); }
 
 void real_aot_bind_rt(

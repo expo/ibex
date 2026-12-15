@@ -255,6 +255,11 @@ pub(crate) fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
 
 /// Inside a speculative block, bind a dense array's data, length and
 /// representation. Only checked accesses can handle SmallValue elements.
+/// Loops bounded by a captured cell. `loop_opt::affine` covers every other bound.
+pub(crate) fn cell_bounded(fa: &FuncAnalysis, top: usize) -> bool {
+    detect(fa, top).is_some_and(|lp| matches!(lp.bound, Bound::Cell(_)))
+}
+
 pub(crate) fn emit_array_guard(out: &mut String, r: u8, checked: bool) {
     emit_array_guard_for(out, r, checked, &format!("r{r}"));
 }

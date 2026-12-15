@@ -836,7 +836,7 @@ fn inlined_record_filter_rechecks_rebinding_and_inherited_setters() {
           run(arg,list);run(arg,list);"#,
         );
     check_program(&observed, &[]);
-    check_program(source, &["inline record filter", "budget-=10u;goto L_pc_"]);
+    check_program(source, &[]);
 }
 
 #[test]
@@ -1165,13 +1165,15 @@ mod arguments;
 #[test]
 fn computed_reads_recheck_a_borrowed_named_cache() {
     let source = format!(
-        "function read(o){{var n=0;{}return n;}}
+        "function last(o){{return o.value;}}
+         function read(o){{var n=0;{}return n+last(o);}}
          var proto={{value:3}}, o=Object.create(proto), hits=0;
          print(read(o),read(o));
          o.value=4;print(read(o));delete o.value;
          Object.defineProperty(proto,'value',{{get:function(){{hits++;return 5;}}}});
          print(read(o),hits);",
-        "n+=o.value;".repeat(270)
+        // Enough distinct names to leave the read of `value` without an inline cache of its own.
+        (0..270).map(|i| format!("n+=o.p{i}|0;")).collect::<String>() + "n+=o.value;"
     );
     check_program(&source, &["/* borrowed named read */"]);
 }
@@ -1194,5 +1196,25 @@ fn shared_path_guards_expire_before_a_constructor_getter() {
         print(run(62),hits);
         "#,
         &["cx->pok[SPEC_NP + "],
+    );
+}
+
+// @ref LLP 0033#4-the-region-compiler — a region returns numbers and booleans unboxed
+#[test]
+fn region_entries_box_results_by_type() {
+    check_program(
+        r#"
+        var Class = { create: function() { return function() { this.initialize.apply(this, arguments); }; } };
+        var V = Class.create();
+        V.prototype = { initialize: function(x, y) { this.x = x; this.y = y; }, add: function(o) { return new V(this.x + o.x, this.y + o.y); } };
+        function inside(list, v) { var d = null; for (var i = 0; i < list.length; i++) { d = list[i].add(v); } return d.x * d.x + d.y * d.y < 9; }
+        function sum(list, v) { var s = 0; for (var i = 0; i < list.length; i++) { var d = list[i].add(v); s += d.x / d.y; } return s; }
+        var l = [new V(1, 2), new V(0, 1)], out = [];
+        for (var k = 0; k < 400; k++) { out.push(inside(l, new V(k % 3, 0))); }
+        var zero = new V(0, 0), z = [new V(0, 0)];
+        for (k = 0; k < 400; k++) out.push(sum(k & 1 ? z : l, zero));
+        print(out.slice(0, 6).join(), typeof out[3], out.slice(400, 404).join());
+        "#,
+        &["ETAG_BOOL | (uint64_t)(r != 0)", "*out_ret = f64_to_u64(r)"],
     );
 }

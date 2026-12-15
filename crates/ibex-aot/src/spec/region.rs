@@ -233,7 +233,7 @@ pub(crate) struct Gen<'m> {
     pub clone_bodies: Vec<String>,
 }
 
-fn ctype(s: Store) -> &'static str {
+pub(super) fn ctype(s: Store) -> &'static str {
     match s {
         Store::D => "double",
         Store::B => "int",
@@ -251,6 +251,11 @@ fn var(fk: u32, r: &str, s: Store) -> String {
 }
 
 impl<'m> Gen<'m> {
+    /// Representation in which clone `cid` writes its result.
+    pub(super) fn ret_store(&self, cid: u32) -> Store {
+        self.prev.clone_rets.get(&cid).map_or(Store::V, Ty::store)
+    }
+
     pub(crate) fn new(model: &'m Model, view: &'m ModuleView<'m>, prefix: &str) -> Gen<'m> {
         let mut g = Gen {
             model,
