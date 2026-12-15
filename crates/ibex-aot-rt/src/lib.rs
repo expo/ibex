@@ -105,6 +105,7 @@ unsafe impl Sync for Anchor {}
 #[allow(dead_code)]
 static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_write_barrier as *const ()),
+    Anchor(slow::ibex_aot_refill_fuel as *const ()),
     Anchor(slow::ibex_slow_budget as *const ()),
     Anchor(slow::ibex_slow_load_str as *const ()),
     Anchor(slow::ibex_slow_add as *const ()),
@@ -155,5 +156,12 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(slow::ibex_aot_resume_interpreted as *const ()),
+    Anchor(slow::ibex_aot_own_slot as *const ()),
+    Anchor(slow::ibex_aot_ty_layout as *const ()),
+    Anchor(slow::ibex_aot_ty_atoms as *const ()),
+    Anchor(slow::ibex_aot_ty_child as *const ()),
+    Anchor(slow::ibex_aot_ty_addable as *const ()),
+    Anchor(slow::ibex_aot_ty_fix_varargs as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];

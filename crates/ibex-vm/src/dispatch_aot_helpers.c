@@ -770,6 +770,15 @@ int ibex_aot_compact_get_by_val(
                 memcpy(&op, o + 12, 4);
                 if (op == 0u) { *out_val = ETAG_UNDEFINED; return 1; }
             }
+        } else if ((m & 0xffu) == CELL_REGEXP) {
+            uint32_t proto, props;
+            memcpy(&proto, o + 8, 4);
+            memcpy(&props, o + 24, 4);
+            if (!props && proto == vm->regexp_proto) {
+                const ByValEntry *be = inline_by_val_lookup_2way(vm, (uint8_t *)cage, vm->by_val_get,
+                                                                  SYNTH_SHAPE_REGEXP, (uint32_t)kv);
+                if (be) return inline_by_val_get_read(cage, o, 0u, be, out_val);
+            }
         } else if ((m & 0xffu) == CELL_ARRAY) {
             uint32_t idx;
             if (parse_ascii_arr_idx(vm, cage, kv, &idx)) {
@@ -841,6 +850,42 @@ int ibex_aot_compact_get_by_val(
     return 0;
 }
 
+/* @ref LLP 0004#settled-decisions-post-blind-panel — recover packed numeric storage after new Array(n)
+ * Retry on a subsequent boundary write if the nursery was full at initialization.
+ * The pad word on array backing stores records a failed scan so repeatedly updating
+ * a mixed array never rescans it. The unpublished nursery tail is scratch. */
+static __attribute__((noinline)) void aot_try_pack_filled_array(
+    VmState *vm, uint8_t *cage, uint32_t off, uint32_t meta, uint32_t st, uint32_t len
+) {
+    if (len < 16u || len > 65536u || vm->gc_stress) return;
+    uint32_t props, sl, scanned;
+    memcpy(&props, cage + off + OFF_ARR_PROPS, 4);
+    memcpy(&sl, cage + st + OFF_SVA_LEN, 4);
+    memcpy(&scanned, cage + st + OFF_SVA_PAD, 4);
+    if (props || sl != len || scanned) return;
+    uint32_t dst = vm->nursery_ptr, size = OFF_DA_ELEMS + len * 8u;
+    if (size > vm->nursery_size / 4u || dst > vm->nursery_end || size > vm->nursery_end - dst) return;
+    for (uint32_t i = 0; i < len; ++i) {
+        uint32_t sv;
+        memcpy(&sv, cage + st + OFF_SVA_SLOTS + (size_t)i * 4u, 4);
+        if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE && !sv_is_fraction(sv)) {
+            scanned = 1u;
+            memcpy(cage + st + OFF_SVA_PAD, &scanned, 4);
+            return;
+        }
+        uint64_t bits = unpack_sv(cage, sv);
+        memcpy(cage + dst + OFF_DA_ELEMS + (size_t)i * 8u, &bits, 8);
+    }
+    uint64_t header = CELL_DOUBLE_ARRAY | ((uint64_t)len << 32), count = len;
+    memcpy(cage + dst, &header, 8);
+    memcpy(cage + dst + OFF_DA_LEN, &count, 8);
+    vm->nursery_ptr = dst + size;
+    meta &= 0xffffu;
+    memcpy(cage + off, &meta, 4);
+    memcpy(cage + off + OFF_ARR_STORAGE, &dst, 4);
+    check_write_barrier(vm, cage, off, dst);
+}
+
 int ibex_aot_compact_put_by_val(
     VmState *vm,
     uint8_t *cage,
@@ -871,7 +916,11 @@ int ibex_aot_compact_put_by_val(
                                 return 1;
                             }
                         } else if (ek == 1u || ek == 2u) {
-                            if (inline_arr_sv_put_fast(vm, cage, o, ek, st, idx, vv)) return 1;
+                            if (inline_arr_sv_put_fast(vm, cage, o, ek, st, idx, vv)) {
+                                if (__builtin_expect(ek == 2u && (idx == 0u || idx + 1u == len) && vv < FIRST_TAG_BITS, 0))
+                                    aot_try_pack_filled_array(vm, cage, (uint32_t)ov, m, st, len);
+                                return 1;
+                            }
                         }
                     }
                 } else if (k == CELL_ARRAY && idx == len && (m & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u) {
@@ -1051,6 +1100,7 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 if (ibex_try_call_dataview_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
             } else if (nbid != BID_INVOKE_EXTERNAL_NATIVE && argc <= 3u) {
                 if (ibex_try_call_native_fast(vm, cage, nbid, tv, ap, argc, out_ret)) return DISPATCH_OK;
+
             }
         }
     }
@@ -1087,6 +1137,38 @@ int32_t ibex_aot_compact_call_reg_noleaf(
 ) {
     if (__builtin_expect(AOT_SITE_X(site) > 2u, 0)) __builtin_trap();
     return aot_compact_call_finish(vm, fp, cv, tv, a0, a1, NULL, site, 1, out_ret);
+}
+
+/* @ref LLP 0004#settled-decisions-post-blind-panel — only a dead normal
+ * result can use this entry. On a miss run the ordinary call exactly once. */
+extern int ibex_lookup_regexp_effect(VmState *, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t *);
+extern void ibex_save_regexp_effect(VmState *, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t);
+int32_t ibex_aot_compact_call_reg_unused(
+    VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1,
+    uint64_t site, uint64_t *out_ret
+) {
+    if (__builtin_expect(AOT_SITE_X(site) > 2u, 0)) __builtin_trap();
+    if (!vm->gc_stress && vm->fuel_remaining_u64 == UINT64_MAX && (cv & PTAG_MASK) == PTAG_OBJECT) {
+        uint64_t h; memcpy(&h, vm->cage_base + (uint32_t)cv, 8);
+        uint32_t bid = (uint32_t)(h >> 32);
+        if ((uint8_t)h == CELL_NATIVE_FN &&
+            ((AOT_SITE_X(site) == 1u && (bid == BID_REGEXP_EXEC || bid == BID_STRING_SPLIT || bid == BID_STRING_MATCH))
+            || (AOT_SITE_X(site) == 2u && bid == BID_STRING_REPLACE && (a1 & PTAG_MASK) == PTAG_STRING))) {
+            uint64_t rx = bid == BID_REGEXP_EXEC ? tv : a0;
+            uint64_t text = bid == BID_REGEXP_EXEC ? a0 : tv;
+            uint64_t token;
+            int hit = ibex_lookup_regexp_effect(vm, rx, text, bid, (uint32_t)a1, &token);
+            if (hit > 0) { *out_ret = ETAG_UNDEFINED; return DISPATCH_OK; }
+            if (hit < 0) {
+                uint64_t start = vm->fuel_spent;
+                int32_t status = ibex_aot_compact_call_reg_noleaf(vm,fp,cv,tv,a0,a1,site,out_ret);
+                if (status == DISPATCH_OK && vm->fuel_spent != UINT64_MAX)
+                    ibex_save_regexp_effect(vm, rx, text, bid, token, vm->fuel_spent - start);
+                return status;
+            }
+        }
+    }
+    return ibex_aot_compact_call_reg_noleaf(vm,fp,cv,tv,a0,a1,site,out_ret);
 }
 
 int32_t ibex_aot_compact_get_id_slow(

@@ -462,6 +462,7 @@ impl Vm {
                 slow_new_obj_cnt,
                 slow_call_cnt,
                 slow_budget_cnt,
+                spec_pics,
                 slow_stats: _host_preserved_slow_stats,
                 pause_pending,
                 nested_overdraw_used,
@@ -491,6 +492,7 @@ impl Vm {
                 regexp_lit_cache,
                 regexp_lit_cache_gc,
                 last_template_id,
+                regexp_effects,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
                 join: _join_cleared,
@@ -640,6 +642,7 @@ impl Vm {
             *slow_new_obj_cnt = 0;
             *slow_call_cnt = 0;
             *slow_budget_cnt = 0;
+            spec_pics.clear();
             *pause_pending = false;
             *nested_overdraw_used = 0;
             *nested_rust_depth = 0;
@@ -656,6 +659,7 @@ impl Vm {
             *promise_then_slot = u32::MAX;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
+            *regexp_effects = Default::default();
             if let Some(s) = regexp_scratch.as_mut() {
                 s.reset_for_reuse();
             }

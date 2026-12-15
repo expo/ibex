@@ -8,6 +8,36 @@
 #ifndef IBEX_DISPATCH_AOT_INLINE_H
 #define IBEX_DISPATCH_AOT_INLINE_H
 
+extern uint32_t ibex_aot_reserve_group(VmState *, uint32_t);
+
+/* @ref LLP 0004#closure-and-argument-groups-2026-12-12 — a direct
+ * instance needs only the live constructor slot and one prototype hop.
+ * The shared cache certifies ordinary @@hasInstance, not the slot value. */
+IBEX_ALWAYS_INLINE int aot_instanceof_direct(
+    const VmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs, uint32_t *out
+) {
+    if ((rhs & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *cl = cage + (uint32_t)rhs;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_CL_PROTO) != vm->function_proto) return 0;
+    uint32_t props = rd_u32(cl + OFF_CL_PROPS);
+    if (!props) return 0;
+    const uint8_t *p = cage + props;
+    uint32_t shape = rd_u32(p + OFF_HDR_EXTRA);
+    const InstanceOfEntry *e = &vm->instanceof_cache[(shape * 2654435761u) & 15u];
+    if (*p != CELL_OBJECT || !shape || e->rhs_props_shape != shape ||
+        e->proto_epoch != vm->proto_epoch || e->proto_slot >= (rd_u32(p) >> 16)) return 0;
+    if ((lhs & PTAG_MASK) != PTAG_OBJECT) {
+        *out = 0;
+        return 1;
+    }
+    const uint8_t *o = cage + (uint32_t)lhs;
+    uint32_t proto = rd_u32(p + OFF_OBJ_SLOTS + 4u * e->proto_slot);
+    if (*o != CELL_OBJECT || (proto & STAG_MASK) != STAG_OBJECT ||
+        rd_u32(o + OFF_OBJ_PROTO) != (proto & ~STAG_MASK)) return 0;
+    *out = 1;
+    return 1;
+}
+
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
  * arithmetic, let the CPU speculate through chains of property loads. */
 IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
@@ -21,6 +51,19 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     if (__builtin_expect(tag == STAG_OBJECT, 1)) return PTAG_OBJECT | (uint64_t)sv;
     /* A clear bit 1 now means STAG_STRING or STAG_CELL. */
     if ((sv & 2u) == 0u) return (tag == STAG_STRING ? PTAG_STRING : PTAG_CELL) | (uint64_t)(sv & ~7u);
+    /* undefined, null, false and true (SV_UNDEFINED..SV_TRUE) are common field values. */
+    if (tag == STAG_IMMEDIATE && sv - SV_UNDEFINED <= SV_TRUE - SV_UNDEFINED) {
+        uint32_t imm = sv >> 3, t = imm == 4u;
+        return FIRST_TAG_BITS + ((uint64_t)(imm - t) << 47) + t;
+    }
+    /* @ref LLP 0004#property-loops-2026-12-12 — keep numeric field reads
+     * inline, including the canonical NaN required by register values. */
+    if (tag == STAG_BOXED_DOUBLE) {
+        double d;
+        memcpy(&d, cage + (sv & ~STAG_MASK) + OFF_BD_VALUE, 8);
+        return f64_to_u64(d);
+    }
+    if (sv_is_fraction(sv)) return f64_to_u64(sv_fraction(sv));
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
 
@@ -42,39 +85,75 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
         if (v > ETAG_FALSE) return ibex_aot_store_slot(vm, cage, off, slot_off, v);
         sv = ((uint32_t)((v - FIRST_TAG_BITS) >> 47) << 3) | STAG_IMMEDIATE;
     } else if (!pack_sv_noalloc(v, &sv)) {
+        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + SIZE_BOXED_DOUBLE_CELL <= vm->nursery_end, 1)) {
+            uint32_t bo = vm->nursery_ptr;
+            vm->nursery_ptr = bo + SIZE_BOXED_DOUBLE_CELL;
+            uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
+            memcpy(cage + bo, &hdr64, 8);
+            memcpy(cage + bo + OFF_BD_VALUE, &v, 8);
+            sv = bo | STAG_BOXED_DOUBLE;
+            memcpy(cage + off + slot_off, &sv, 4);
+            if (__builtin_expect(off - vm->nursery_start >= vm->nursery_size && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
+                ibex_slow_write_barrier(vm, off);
+            }
+            return 1;
+        }
         return ibex_aot_store_slot(vm, cage, off, slot_off, v);
     }
     memcpy(cage + off + slot_off, &sv, 4);
     return 1;
 }
 
-/* ibex_aot_get_callee with a prototype method from any PIC entry inline. */
+/* Only current own data slots can be reused by an integer predicate. */
+IBEX_ALWAYS_INLINE int aot_read_smi(const uint8_t *cage, uint32_t obj, const Pic4 *pic, int32_t *out) {
+    const uint8_t *p = cage + obj;
+    const PicEntry *e = pic->entries;
+    uint64_t h; memcpy(&h,p,8);
+    if ((uint8_t)h != CELL_OBJECT || !e->shape_id || e->shape_id != h>>32) return 0;
+    uint32_t cap=(uint16_t)(h>>16), slot=e->slot, sv;
+    if ((e->kind_epoch&255u)==PIC_OWN_OVERFLOW) slot+=cap;
+    else if ((e->kind_epoch&255u)!=PIC_OWN_INLINE || slot>=cap) return 0;
+    if (!inline_read_own_sv(cage,p,cap,slot,&sv) || (sv&STAG_MASK)!=STAG_SMI) return 0;
+    *out=(int32_t)sv >> 3;
+    return 1;
+}
+
+/* @ref LLP 0004#bounded-prototype-method-chains-2026-12-12 — a prototype
+ * slot may move to another backing array, so always read the live holder. */
+IBEX_ALWAYS_INLINE int aot_proto_method(const VmState *vm, const uint8_t *cage,
+        uint32_t obj, const Pic4 *pic, uint32_t *out) {
+    uint64_t hdr;
+    memcpy(&hdr, cage + obj, 8);
+    if ((uint8_t)hdr != CELL_OBJECT) return 0;
+    const PicEntry *e = pic->entries;
+    uint32_t shape = (uint32_t)(hdr >> 32);
+    if (e->shape_id != shape) {
+        if (e[1].shape_id == shape) e++;
+        else if (e[2].shape_id == shape) e += 2;
+        else if (e[3].shape_id == shape) e += 3;
+        else return 0;
+    }
+    uint32_t sv, epoch = vm->proto_epoch << 8;
+    if (e->kind_epoch == (epoch | PIC_PROTO_INLINE)) {
+        sv = rd_u32(cage + e->aux_u32 + OFF_OBJ_SLOTS + (size_t)e->slot * 4u);
+    } else if (e->kind_epoch == (epoch | PIC_PROTO_OVERFLOW)) {
+        uint32_t ov = rd_u32(cage + e->aux_u32 + OFF_OBJ_OVERFLOW);
+        if (!ov || e->slot >= rd_u32(cage + ov + OFF_SVA_LEN)) return 0;
+        sv = rd_u32(cage + ov + OFF_SVA_SLOTS + (size_t)e->slot * 4u);
+    } else return 0;
+    if ((sv & STAG_MASK) != STAG_OBJECT) return 0;
+    *out = sv;
+    return 1;
+}
+
 IBEX_ALWAYS_INLINE int aot_get_callee(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t ov,
-    uint16_t atom_id,
-    const Pic4 *pic,
-    uint64_t *out_val
+    const VmState *vm, const uint8_t *cage, uint64_t ov, uint16_t atom_id,
+    const Pic4 *pic, uint64_t *out_val
 ) {
-    if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        const PicEntry *e = pic->entries;
-        uint64_t hdr;
-        memcpy(&hdr, cage + (uint32_t)ov, 8);
-        if (__builtin_expect((uint8_t)hdr == CELL_OBJECT, 1)) {
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
-            while (e->shape_id != (uint32_t)(hdr >> 32) && ++e != pic->entries + 4) {}
-            if (__builtin_expect(e != pic->entries + 4 && e->kind_epoch == (PIC_PROTO_INLINE | (vm->proto_epoch << 8)), 1)) {
-                uint32_t sv;
-                memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + (size_t)e->slot * 4u, 4);
-                if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
-                    *out_val = PTAG_OBJECT | (uint64_t)sv;
-                    return 1;
-                }
-            }
-        }
+    uint32_t sv;
+    if ((ov & PTAG_MASK) == PTAG_OBJECT && aot_proto_method(vm, cage, (uint32_t)ov, pic, &sv)) {
+        *out_val = PTAG_OBJECT | sv;
+        return 1;
     }
     return ibex_aot_get_callee(vm, cage, ov, atom_id, pic, out_val);
 }
@@ -95,6 +174,107 @@ IBEX_ALWAYS_INLINE double aot_fmod(double da, double db) {
         }
     }
     return fmod(da, db);
+}
+
+/* @ref LLP 0004#settled-decisions-post-blind-panel — hoist only data reads for a stable receiver shape */
+IBEX_ALWAYS_INLINE int aot_loop_method(const VmState *vm, const uint8_t *cage, const Pic4 *pic,
+                                       uint32_t shape, uint64_t *cv, uint32_t *holder) {
+    for (unsigned i = 0; i < 4; ++i) {
+        const PicEntry *e = &pic->entries[i];
+        if (e->shape_id != shape) continue;
+        if (e->kind_epoch != (PIC_PROTO_INLINE | (vm->proto_epoch << 8))) return 0;
+        uint32_t sv;
+        *holder = e->aux_u32;
+        memcpy(&sv, cage + *holder + OFF_OBJ_SLOTS + (size_t)e->slot * 4u, 4);
+        if ((sv & STAG_MASK) != STAG_OBJECT) return 0;
+        *cv = PTAG_OBJECT | (uint64_t)sv;
+        return 1;
+    }
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE uint32_t aot_loop_slot(const Pic4 *pic, uint32_t shape) {
+    for (unsigned i = 0; i < 4; ++i) {
+        const PicEntry *e = &pic->entries[i];
+        if (e->shape_id == shape && (e->kind_epoch & 255u) == PIC_OWN_INLINE) return e->slot;
+    }
+    return UINT32_MAX;
+}
+
+IBEX_ALWAYS_INLINE int aot_loop_constant(const VmState *vm, const uint8_t *cage,
+                                         const Pic4 *global, const Pic4 *field,
+                                         uint32_t *owner, uint32_t *key) {
+    const uint8_t *g = cage + vm->global_obj;
+    uint64_t h, value;
+    memcpy(&h, g, 8);
+    const PicEntry *e = global->entries;
+    if (!e->shape_id || e->shape_id != (uint32_t)(h >> 32)) return 0;
+    uint32_t cap = (uint16_t)(h >> 16), slot = e->slot;
+    if ((e->kind_epoch & 255u) == PIC_OWN_OVERFLOW) slot += cap;
+    else if ((e->kind_epoch & 255u) != PIC_OWN_INLINE || slot >= cap) return 0;
+    if (!inline_read_own_slot(cage, g, cap, slot, &value) || (value & PTAG_MASK) != PTAG_OBJECT) return 0;
+    *owner = (uint32_t)value;
+    memcpy(&h, cage + *owner, 8);
+    if ((uint8_t)h != CELL_OBJECT || !(h >> 32)) return 0;
+    slot = aot_loop_slot(field, (uint32_t)(h >> 32));
+    if (slot >= (uint16_t)(h >> 16)) return 0;
+    memcpy(key, cage + *owner + OFF_OBJ_SLOTS + 4u * slot, 4);
+    return (*key & STAG_MASK) == STAG_SMI;
+}
+
+/* @ref LLP 0004#settled-decisions-post-blind-panel — guarded array tail calls in speculative leaves
+ * These wrappers may only return after a successful mutation. Validate the
+ * live prototype slot as well as the epoch: a method may have been replaced
+ * without changing the holder's shape. */
+IBEX_ALWAYS_INLINE int aot_array_tail(
+    VmState *vm, uint8_t *cage, const Pic4 *pic, uint64_t receiver,
+    uint32_t bid, uint64_t value, uint64_t *result
+) {
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || vm->proto_epoch != vm->array_push_clean_epoch) return 0;
+    uint8_t *arr = cage + (uint32_t)receiver;
+    uint32_t meta, proto, props, len;
+    memcpy(&meta, arr, 4);
+    if ((meta & (0xffffu & ~FLAG_REMEMBERED)) != CELL_ARRAY || (meta >> 16) > 1u) return 0;
+    memcpy(&proto, arr + OFF_ARR_PROTO, 4);
+    memcpy(&props, arr + OFF_ARR_PROPS, 4);
+    const PicEntry *entry = pic->entries;
+    if (proto != vm->array_proto || props || entry->shape_id != SYNTH_SHAPE_ARRAY
+        || entry->kind_epoch != (PIC_PROTO_INLINE | (vm->proto_epoch << 8))) return 0;
+    uint32_t sv;
+    memcpy(&sv, cage + entry->aux_u32 + OFF_OBJ_SLOTS + (size_t)entry->slot * 4u, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT) return 0;
+    uint64_t fn;
+    memcpy(&fn, cage + (sv & ~7u), 8);
+    if ((uint8_t)fn != CELL_NATIVE_FN || (uint32_t)(fn >> 32) != bid) return 0;
+    memcpy(&len, arr + OFF_HDR_EXTRA, 4);
+    if (bid == BID_ARRAY_PUSH) {
+        if (!ibex_aot_try_array_push(vm, cage, receiver, value)) return 0;
+        *result = f64_to_u64((double)(len + 1u));
+        return 1;
+    }
+    if (bid != BID_ARRAY_POP || !len) return 0;
+    uint32_t st, count;
+    memcpy(&st, arr + OFF_ARR_STORAGE, 4);
+    if (!st) return 0;
+    uint8_t *storage = cage + st;
+    memcpy(&count, storage + OFF_SVA_LEN, 4);
+    if (count != len) return 0;
+    --len;
+    if ((meta >> 16) == 1u) {
+        uint8_t *slot = storage + OFF_SVA_SLOTS + (size_t)len * 4u;
+        memcpy(&sv, slot, 4);
+        if (sv == SV_EMPTY) return 0;
+        *result = aot_unpack_sv(cage, sv);
+        uint32_t empty = SV_EMPTY;
+        memcpy(slot, &empty, 4);
+    } else {
+        double d;
+        memcpy(&d, storage + OFF_DA_ELEMS + (size_t)len * 8u, 8);
+        *result = f64_to_u64(d);
+    }
+    memcpy(storage + OFF_SVA_LEN, &len, 4);
+    memcpy(arr + OFF_HDR_EXTRA, &len, 4);
+    return 1;
 }
 
 /* The headers above inline these for the interpreter, where each has a handful of users. */

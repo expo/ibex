@@ -66,6 +66,7 @@ pub mod realm_template;
 pub mod regexp;
 pub(crate) mod regexp_dfa;
 pub mod regexp_es2024;
+mod regexp_effect;
 pub mod regexp_exec;
 mod regexp_exec_fast;
 mod regexp_fast;
@@ -433,6 +434,7 @@ pub mod laser_vm_simd_dispatch {
 }
 pub mod slow;
 pub mod slow_stats;
+pub mod spec_rt;
 pub mod snapshot;
 pub mod stack_trace;
 pub mod string;

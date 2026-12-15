@@ -910,6 +910,7 @@ static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
 }
 
 /* C nursery fast path for String(x) (BuiltinId 60, non-construct call). */
+extern uint32_t ibex_format_decimal(double n, uint8_t *out);
 static inline int inline_try_string_ctor_fast(
     VmState *vm,
     uint8_t *cage,
@@ -930,7 +931,7 @@ static inline int inline_try_string_ctor_fast(
     uint64_t a0 = args[0];
     if ((a0 & PTAG_MASK) == PTAG_STRING) { *out_res = a0; return 1; }
     if (vm->gc_stress) return 0;
-    uint8_t buf[12];
+    uint8_t buf[32] = {0};
     const uint8_t *src = NULL;
     uint32_t len = 0u;
     if (a0 < FIRST_TAG_BITS) {
@@ -946,6 +947,7 @@ static inline int inline_try_string_ctor_fast(
                 src = buf;
             }
         }
+        if (!src && (len = ibex_format_decimal(d, buf)) != 0u) src = buf;
     } else if (a0 == ETAG_TRUE) { src = (const uint8_t *)"true"; len = 4u; }
     else if (a0 == ETAG_FALSE) { src = (const uint8_t *)"false"; len = 5u; }
     else if (a0 == ETAG_NULL) { src = (const uint8_t *)"null"; len = 4u; }

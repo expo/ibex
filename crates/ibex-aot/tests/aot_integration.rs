@@ -1068,3 +1068,116 @@ fn captured_limit_loops_preserve_results_and_fuel() {
         assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
     }
 }
+
+
+#[test]
+fn aot_tiled_stencil_preserves_neighbours_and_fuel() {
+    let dir = TempDir::new("stencil");
+    let src = r#"
+        function sweep(x, rhs, w, h, stride, scale, weight) {
+            for (var y = 1; y <= h; y++) {
+                var north = (y-1)*stride;
+                var pos = y*stride;
+                var south = (y+1)*stride;
+                var left = x[pos];
+                ++pos;
+                for (var i = 1; i <= w; i++)
+                    left = x[pos] = (rhs[pos] - weight * (left + x[++pos] - x[++north] + x[++south])) * scale;
+            }
+        }
+        function check(w, h, stride, alias, short, scale) {
+            var n = (h + 2) * stride - short;
+            var a = new Array(n), b = new Array(n);
+            for (var p = 0; p < n; ++p) {
+                a[p] = (p * 19 % 67) - 17.25;
+                b[p] = (p * 11 % 29) + 0.125;
+            }
+            sweep(a, alias ? a : b, w, h, stride, scale, w === 9 ? 1 : 0.5);
+            if (w === 128) console.log(a[stride+1],a[8*stride+w],a[h*stride+w]);
+            else console.log(a.join(','));
+        }
+        // Sweep across slice boundaries and a partial tail.
+        check(128, 37, 130, false, 0, 0.125);
+        check(9, 19, 12, false, 0, 0.25);
+        check(7, 14, 9, false, 0, 0.125);
+        check(7, 16, 9, true, 0, 0.125);
+        check(5, 11, 5, false, 0, 0.25);
+        check(5, 8, 7, false, 2, 0.25);
+        check(6, 8, 8, false, 0, -0);
+        check(6, 8, 8, false, 0, 0/0);
+        check(3, 10, 5, false, 0, "0.5");
+        check(0, 12, 4, false, 0, 1);
+    "#;
+    let ibc = compile_js(src);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("tiled numeric stencil"));
+    assert!(code.contains("ibex_aot_cross_slice(vm, (uint32_t)(_charge - budget))"));
+    // A diagonal dependency would read a different value after interchange.
+    let diagonal = compile_js(&src.replace("(y-1)*stride", "(y-1)*stride + 1"));
+    assert!(!ibex_aot::emit_c_module(&diagonal).unwrap().contains("tiled numeric stencil"));
+    let (expected, fuel) = run_interpreted(&ibc);
+    let bin = dir.path().join("stencil");
+    compile_aot_binary(&ibc, &bin, &CompileAotOptions {
+        rt_lib_path: Some(ensure_aot_rt_lib()),
+        ubsan: true,
+        ..Default::default()
+    }).unwrap();
+    for step in [None, Some("83"), Some("3")] {
+        let mut cmd = Command::new(&bin);
+        if let Some(step) = step {
+            cmd.args(["--step-fuel", step]).env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn offline_clang_profile_round_trip_preserves_output_and_fuel() {
+    use ibex_aot::ClangProfile;
+    let ibc = compile_js(
+        "function step(n){var x=0;while(n>0){x+=n&7;n--;}return x;} print(step(201));",
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("offline profile");
+    let raw = dir.path().join("training.profraw");
+    let data = dir.path().join("training.profdata");
+    let binary = dir.path().join("module");
+    let build = |mode| {
+        compile_aot_binary(
+            &ibc,
+            &binary,
+            &CompileAotOptions {
+                rt_lib_path: Some(ensure_aot_rt_lib()),
+                clang_profile: Some(mode),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    build(ClangProfile::Generate);
+    assert!(!raw.exists());
+    let training = Command::new(&binary)
+        .env("LLVM_PROFILE_FILE", &raw)
+        .output()
+        .unwrap();
+    assert!(training.status.success());
+    assert_eq!(String::from_utf8_lossy(&training.stdout).trim(), expected);
+    let merge = Command::new("xcrun")
+        .args(["llvm-profdata", "merge"])
+        .arg(&raw)
+        .arg("-o")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(merge.status.success(), "{}", String::from_utf8_lossy(&merge.stderr));
+    build(ClangProfile::Use(data));
+    let out = Command::new(&binary).arg("--print-fuel").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    assert_eq!(parse_fuel_from_stderr(&String::from_utf8_lossy(&out.stderr)).0, fuel);
+}

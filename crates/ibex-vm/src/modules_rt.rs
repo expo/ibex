@@ -634,7 +634,9 @@ impl Vm {
         };
         let mut shape_id = self.shapes.root_shape_id();
         let slot_count = entries.len() as u16;
-        let inline_cap = slot_count.max(4);
+        // Keep `{}` at 4 inline slots for subsequent property additions, but pack 1-2 field
+        // object literals tightly into 2 inline slots (24 bytes instead of 32 bytes).
+        let inline_cap = if slot_count == 0 { 4 } else { (slot_count + 1) & !1 };
         let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
         let saved = self.roots.handles.len();
         for (str_id, lit) in entries {

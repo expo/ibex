@@ -75,7 +75,11 @@ function detectEngines() {
   }
   if (bunBin && existsSync(bunBin)) {
     engines.bun = { bin: bunBin };
-    engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    // Older Bun releases only package JS and run it through JSC.
+    const help = spawnSync(bunBin, ['build', '--help'], { encoding: 'utf8' });
+    if (help.status === 0 && /^\s*--aot\s/m.test(help.stdout)) {
+      engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    }
   }
   if (nodeBin && existsSync(nodeBin)) {
     engines.node = { bin: nodeBin };
@@ -268,8 +272,8 @@ function main() {
         artifactBytes = statSync(shBin).size;
       } else if (eng === 'bun-aot') {
         const bunOut = join(workDir, `${w.id}.bun-aot`);
-        const c = spawnSync(e.compiler, ['build', '--compile', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
-        if (c.status !== 0) throw new Error(`bun build --compile failed on ${w.id}: ${c.stderr}`);
+        const c = spawnSync(e.compiler, ['build', '--compile', '--aot', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`bun build --compile --aot failed on ${w.id}: ${c.stderr}`);
         runCmd = bunOut;
         runArgs = [];
         artifactBytes = statSync(bunOut).size;

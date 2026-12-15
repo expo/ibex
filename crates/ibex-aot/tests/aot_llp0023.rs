@@ -187,6 +187,22 @@ const d2 = new Dyn();
 dynRes += (d2 instanceof Dyn) ? "1" : "0";
 out.push("dyn=" + dynRes);
 
+// Constructors sharing an own-properties shape can have different prototypes.
+// The same branch must observe both a swapped RHS and a changed LHS chain.
+function Sibling() {}
+function direct(value, ctor) {
+  if (value instanceof ctor) return 1;
+  return 0;
+}
+let sibling = new Sibling();
+let shared = 0;
+for (let i = 0; i < 10; ++i) {
+  shared += direct(d2, Dyn) + direct(sibling, Dyn);
+  shared += direct(d2, Sibling) + direct(sibling, Sibling);
+}
+Object.setPrototypeOf(sibling, Dyn.prototype);
+out.push("shared=" + shared + ":" + direct(sibling, Dyn) + ":" + direct(sibling, Sibling));
+
 // Symbol.hasInstance override must invalidate cache and run custom hook.
 function Custom() {}
 const cu = new Custom();
@@ -227,6 +243,7 @@ console.log(out.join("|"));
     assert!(interp_out.contains("chain=160"), "got: {interp_out}");
     assert!(interp_out.contains("prim=0:0"), "got: {interp_out}");
     assert!(interp_out.contains("dyn=1111111100001"), "got: {interp_out}");
+    assert!(interp_out.contains("shared=20:1:0"), "got: {interp_out}");
     assert!(interp_out.contains("sym=8:2:2"), "got: {interp_out}");
     assert!(interp_out.contains("proxy=true:false:true"), "got: {interp_out}");
     assert!(interp_out.contains("bound=8"), "got: {interp_out}");

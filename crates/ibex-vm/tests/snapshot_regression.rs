@@ -69,6 +69,8 @@ fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals
     let r_cfg = vm.push_root(Value::from_object(cfg_obj));
     let k_ver = vm.roots.atoms.intern("schemaVersion");
     object::put_own_prop_unchecked(&mut vm, cfg_obj, k_ver, Value::from_f64(7.0)).unwrap();
+    let fraction = vm.roots.atoms.intern("fraction");
+    object::put_own_prop_unchecked(&mut vm, cfg_obj, fraction, Value::from_f64(0.875)).unwrap();
     let cfg_live = vm.root_at(r_cfg);
     vm.set_global("cfg", cfg_live).unwrap();
     vm.pop_roots(r_cfg);
@@ -112,6 +114,12 @@ fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals
     assert_eq!(
         object::get_prop_by_atom(&mut vm2, cfg2, k_ver2).as_f64(),
         Some(7.0)
+    );
+
+    let fraction = vm2.roots.atoms.lookup("fraction").unwrap();
+    assert_eq!(
+        object::get_prop_by_atom(&mut vm2, cfg2, fraction).as_f64(),
+        Some(0.875)
     );
 
     let pat2 = vm2.get_global("pat");

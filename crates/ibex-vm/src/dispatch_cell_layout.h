@@ -44,6 +44,41 @@
  * GC Cell Field Byte Offsets (lockstep with `crates/ibex-heap/src/cell.rs`)
  * ============================================================================ */
 
+/* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
+#define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
+#define FIRST_TAG_BITS      UINT64_C(0xfff9000000000000)
+#define ETAG_EMPTY          UINT64_C(0xfff9000000000000)
+#define ETAG_UNDEFINED      UINT64_C(0xfff9800000000000)
+#define ETAG_NULL           UINT64_C(0xfffa000000000000)
+#define ETAG_BOOL           UINT64_C(0xfffa800000000000)
+#define ETAG_FALSE          (ETAG_BOOL)
+#define ETAG_TRUE           (ETAG_BOOL | UINT64_C(1))
+#define ETAG_SYMBOL         UINT64_C(0xfffb000000000000)
+#define ETAG_HOST_CAP       UINT64_C(0xfffb800000000000)
+#define ETAG_MASK           UINT64_C(0xffff800000000000)
+
+#define PTAG_STRING         UINT64_C(0xfffc000000000000)
+#define PTAG_BIGINT         UINT64_C(0xfffd000000000000)
+#define PTAG_OBJECT         UINT64_C(0xfffe000000000000)
+#define PTAG_CELL           UINT64_C(0xffff000000000000)
+#define PTAG_MASK           UINT64_C(0xffff000000000000)
+
+#define STAG_MASK           7u
+#define STAG_OBJECT         0u
+#define STAG_STRING         1u
+#define STAG_BIGINT         2u
+#define STAG_BOXED_DOUBLE   3u
+#define STAG_SMI            4u
+#define STAG_CELL           5u
+#define STAG_SYM_OR_CAP     6u
+#define STAG_IMMEDIATE      7u
+
+#define SV_EMPTY            7u
+#define SV_UNDEFINED        ((1u << 3) | 7u)
+#define SV_NULL             ((2u << 3) | 7u)
+#define SV_FALSE            ((3u << 3) | 7u)
+#define SV_TRUE             ((4u << 3) | 7u)
+
 /* CellKind (exact lockstep with crates/ibex-heap/src/cell.rs) */
 #define CELL_BOXED_DOUBLE   1u
 #define CELL_OBJECT         2u

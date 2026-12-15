@@ -45,6 +45,10 @@ Instead of linking a multi-megabyte C++ regex engine (ICU/RE2/PCRE2) that would 
   - **ReDoS / budget safety:** Backtracking loop decrements a step counter, enforces an explicit backtrack-stack frame cap charged against realm memory, guards zero-width loops via ES `AdvanceStringIndex`, and cooperatively polls VM fuel so pathological regexes abort cleanly with `BudgetExceeded`.
   - **Binary size impact:** ~35–50 KB stripped (keeping `ibex3` well under **800 KB** total!).
 
+The per-realm AOT effect cache admits plain native RegExp receivers and tenured string identities after 1,024 eligible calls. It uses four ways per set and charges up to 1/128 of the heap limit, capped at 65,536 entries. Keys include the compiled program (pattern and flags), operation and either the effective exec start or the tenured replacement string identity. Each entry holds the final small-integer lastIndex and the successful runtime charge. A major collection invalidates all entries before reuse. Admission rejects calls spanning a collection. Realm reset drops the table. These weak keys retain no JS objects.
+
+The actual native callee must match. String methods also require the clean intrinsic prototype epoch, and split checks the constructor and species. Replacement callbacks, sticky replacement, non-global match, frozen receivers and overrides fall back. Finite fuel and GC stress bypass replay. Separately, the existing 256-entry constructor table uses four ways to reduce collisions between regularly spaced literal strings. Computed reads on plain RegExp objects may reuse a prototype data slot from the existing by-value cache under its normal epoch and receiver guards.
+
 ## 3. Compiler Lowering for Full ES2024 + TypeScript (`ibex-compile`)
 
 Build cleanly on the existing `ibex-compile` CFG/IR and `generator.rs` state-machine lowering:
@@ -75,6 +79,7 @@ Because `ibex-heap` stores every in-cage pointer as a relocatable 32-bit byte of
   1. Verify header + checksum.
   2. Allocate a fresh `Cage`, `memcpy` the template + compacted old-gen bytes directly at their exact `offset32` addresses (**zero in-cage pointer patching!**), restore live `externals`, and run a linear pass over `[old_start, old_ptr)` to **rebind raw host `data_ptr` fields** on `StringExternalCell`, `ArrayBufferCell`, `TypedArrayCell` (`buf.data_ptr + byte_offset`), and external `BigIntCell` limbs from their restored `ext_id`s!
   3. Restore `ShapeTable`, `AtomTable`, `Intrinsics`, recompile `RegExp` entries, and set `nursery_ptr = nursery_start`.
+  - The slot validator accepts the canonical immediate fractions from LLP 0001 §3.1. The image layout is unchanged. Earlier readers reject an image containing the extended payloads during validation. Older images remain readable.
   - Cold startup from a pre-warmed launch snapshot skips intrinsic bootstrap and top-level module init entirely!
 
 ## 6. Verification & Gates

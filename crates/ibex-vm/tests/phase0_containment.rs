@@ -265,12 +265,15 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
     }
 
     // (c) Repeated backtracking RegExp preempted cleanly via charge_runtime_fuel deadline check
+    // Each call stays below the regexp step cap, so only the deadline can stop the loop. With a
+    // longer input the first call hits the cap and throws a RangeError whenever it runs faster
+    // than the deadline, as release builds do.
     {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let ibc = compile_js(
             r#"
             const re = /(a+)+b/;
-            const s = "aaaaaaaaaaaaaaaaaaaaaac";
+            const s = "aaaaaaaaaaaaaaaac";
             let hits = 0;
             for (let i = 0; i < 100000; i++) {
                 if (re.test(s)) hits++;

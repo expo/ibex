@@ -222,7 +222,8 @@ pub fn put_prop_with_ic(
             let inline_cap = hdr.aux() as u32;
             let is_proto = vm.shapes.is_proto(shape_id);
             if !vm.shapes.is_dict(shape_id)
-                && let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, PROP_DEFAULT)
+                && let Some((new_shape, slot)) =
+                    vm.shapes.transition_add_within(shape_id, atom, PROP_DEFAULT, vm.dict_limit(ptr))
             {
                 let saved = vm.push_root(receiver);
                 write_own_slot(vm, ptr, slot, val)

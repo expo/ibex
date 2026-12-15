@@ -23,7 +23,9 @@ use ibex_heap::{
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
 pub use crate::aot_rt::{
-    ibex_aot_dispatch_interpreted, ibex_slow_find_handler_in_frame, ibex_slow_stack_overflow,
+    ibex_aot_dispatch_interpreted, ibex_aot_own_slot, ibex_aot_resume_interpreted, ibex_aot_ty_addable, ibex_aot_ty_atoms, ibex_aot_ty_child,
+    ibex_aot_ty_fix_varargs, ibex_aot_ty_layout, ibex_slow_find_handler_in_frame,
+    ibex_slow_stack_overflow,
 };
 
 /// RAII boundary guard returned by `vm_from_state` across all C→Rust slow paths (`LLP 0028.002` §2.1).
@@ -119,6 +121,77 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
     } else if vm.heap.is_poisoned() {
         vm.state.status = DISPATCH_OOM;
     }
+}
+
+// @ref LLP 0004#recursive-object-literals-2026-12-12 — no collection or callbacks
+// between reserving an old group and initializing its last cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_reserve_group(state: *mut VmState, size: u32) -> u32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    if !vm.can_nursery_bump() {
+        return 0;
+    }
+    let Some(start) = vm.heap.try_pretenure_group(size) else {
+        return 0;
+    };
+    let remaining = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+    vm.state.nursery_end = vm.state.nursery_end.min(
+        vm.state.nursery_ptr.saturating_add(remaining.min(u32::MAX as usize) as u32),
+    );
+    start.raw()
+}
+
+// @ref LLP 0004#settled-decisions-post-blind-panel — replenish a bounded
+// transaction only when the slice boundary has no observable effects.
+// The caller has staged all writes and charged exactly one slice crossing.
+// Never allocate, poll, or touch heap state here: C holds raw cage pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_cross_slice(state: *mut VmState, excess: u32) -> u32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        || excess >= DEFAULT_FUEL_SLICE
+        || vm.profiler.is_some()
+        || vm.interrupt_handle.is_some()
+        || vm.deadline.is_some()
+        || vm.overdraw_slice_active
+    {
+        return 0;
+    }
+    vm.slow_budget_cnt += 1;
+    vm.state.fuel_spent = vm
+        .state
+        .fuel_spent
+        .saturating_add(vm.state.fuel_slice_granted as u64);
+    vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+    DEFAULT_FUEL_SLICE - excess
+}
+
+/// Top up an active fuel slice before a bounded acyclic step in typed AOT code so inner calls
+/// decrement `budget` without per-call slice-boundary branches.
+/// Returns a fresh budget `> need` when unlimited fuel is active and no deadline/profiler/interrupt
+/// requires exact per-call stops; returns `0` otherwise so the caller deopts cleanly without
+/// losing fuel accounting or counting a type miss.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_refill_fuel(
+    state: *mut VmState,
+    budget: u32,
+    need: u32,
+) -> u32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        || need >= DEFAULT_FUEL_SLICE
+        || vm.profiler.is_some()
+        || vm.interrupt_handle.is_some()
+        || vm.overdraw_slice_active
+        || vm.check_deadline()
+    {
+        return 0;
+    }
+    vm.slow_budget_cnt += 1;
+    let spent = vm.state.fuel_slice_granted.saturating_sub(budget);
+    vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(spent as u64);
+    vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+    DEFAULT_FUEL_SLICE
 }
 
 #[unsafe(no_mangle)]
@@ -907,13 +980,24 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
         if key.is_symbol() && let Some(r) = crate::object_fast::fast_get_by_val_symbol(vm, obj, ptr, hdr, key) { return r; }
         if key.is_number() && let Some(r) = crate::modules_rt::fast_get_by_val_i16(vm, obj, ptr, hdr, key) { return r; }
         match hdr.kind() {
-            Some(CellKind::Object) if key.is_string() => {
-                let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
+            Some(CellKind::Object | CellKind::RegExp) if key.is_string() => {
+                let sh = if hdr.kind() == Some(CellKind::RegExp) {
+                    crate::abi::SYNTH_SHAPE_REGEXP
+                } else {
+                    hdr.extra
+                };
+                let (key_ptr, epoch_before) = (key.as_ptr().unwrap(), vm.shapes.proto_epoch);
+                let before = (vm.heap.minor_gcs, vm.heap.major_gcs);
                 let atom = crate::collections::prop_key_to_atom(vm, key);
-                if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() { vm.state.status = DISPATCH_OOM; return Value::UNDEFINED.raw(); }
+                if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+                    vm.state.status = DISPATCH_OOM;
+                    return Value::UNDEFINED.raw();
+                }
                 let mut tmp = Pic4::default();
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
-                if vm.shapes.proto_epoch == epoch_before {
+                if vm.shapes.proto_epoch == epoch_before
+                    && before == (vm.heap.minor_gcs, vm.heap.major_gcs)
+                {
                     crate::pic_cache::record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
                 }
                 return res.raw();

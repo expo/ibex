@@ -856,11 +856,18 @@ pub(crate) fn record_regexp_ctor_cache(
     compiled_id: u32,
     flags: u32,
 ) {
-    let h = ((pat_ptr.raw() >> 3).wrapping_mul(2654435761)
-        ^ (flags_ptr.raw() >> 3).wrapping_mul(40503))
-        & 255;
+    // Four ways per set. Mix high bits so equally spaced literals don't
+    // evict each other. Keep in sync with regexp_ctor_lookup in dispatch_coll.c.
+    let hash = (pat_ptr.raw() >> 3).wrapping_mul(2654435761)
+        ^ (flags_ptr.raw() >> 3).wrapping_mul(40503);
+    let base = (hash >> 24) as usize & 252;
+    let group = &mut vm.caches.regexp_ctor_cache[base..base + 4];
+    let way = group.iter()
+        .position(|e| e.pat_str == pat_ptr.raw() && e.flags_str == flags_ptr.raw())
+        .or_else(|| group.iter().position(|e| e.pat_str == 0))
+        .unwrap_or(hash as usize & 3);
     vm.caches_dirty |= 32;
-    vm.caches.regexp_ctor_cache[h as usize] = crate::abi::RegExpCtorEntry {
+    group[way] = crate::abi::RegExpCtorEntry {
         pat_str: pat_ptr.raw(),
         flags_str: flags_ptr.raw(),
         src_str: src_ptr.raw(),

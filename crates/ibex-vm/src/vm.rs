@@ -222,6 +222,8 @@ pub struct Vm {
     pub slow_new_obj_cnt: u64,
     pub slow_call_cnt: u64,
     pub slow_budget_cnt: u64,
+    /// Per-module PIC arrays owned by AOT speculative regions (`spec_rt`).
+    pub spec_pics: Vec<(u32, Box<[crate::abi::Pic4]>)>,
     pub slow_stats: crate::slow_stats::SlowStats,
     pub pause_pending: bool,
     pub nested_overdraw_used: u64,
@@ -251,6 +253,7 @@ pub struct Vm {
     pub(crate) regexp_lit_cache: Box<[(u32, u32, u32, u32); 64]>,
     pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
+    pub(crate) regexp_effects: crate::regexp_effect::Cache,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
     pub(crate) join: crate::array_generic::JoinState,
@@ -309,7 +312,8 @@ impl Vm {
             unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
-        let nursery_end = heap.nursery_end;
+        let nursery_end = heap.nursery_alloc_end;
+        let nursery_size = heap.nursery_end - nursery_start;
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
@@ -325,7 +329,7 @@ impl Vm {
             nursery_ptr,
             nursery_start,
             nursery_end,
-            nursery_size: nursery_end - nursery_start,
+            nursery_size,
             fp: frames.as_mut_ptr(),
             frames_base: frames.as_mut_ptr(),
             frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
@@ -502,6 +506,7 @@ impl Vm {
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
             slow_budget_cnt: 0,
+            spec_pics: Vec::new(),
             slow_stats: crate::slow_stats::SlowStats::from_env(),
             pause_pending: false,
             nested_overdraw_used: 0,
@@ -531,6 +536,7 @@ impl Vm {
             regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
+            regexp_effects: Default::default(),
             regexp_scratch: None,
             external_natives: cfg
                 .external_natives
@@ -789,7 +795,7 @@ impl Vm {
             self.state.nursery_end = self.heap.nursery_ptr;
         } else {
             let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
-            self.state.nursery_end = self.heap.nursery_end.min(
+            self.state.nursery_end = self.heap.nursery_alloc_end.min(
                 self.heap.nursery_ptr.saturating_add(rem.min(u32::MAX as usize) as u32),
             );
         }
@@ -869,6 +875,15 @@ impl Vm {
     /// Invalidate cached entries for an in-place mutated dictionary shape `shape_id` without
     /// bumping `proto_epoch` (preserving unrelated PICs and `RealmTemplate` O(Δ) rewind).
     #[inline]
+    /// The property count at which `obj` gives up its shape tree for a dictionary.
+    pub(crate) fn dict_limit(&self, obj: HeapPtr32) -> u32 {
+        if obj == self.roots.intrinsics.global_obj {
+            crate::shape::GLOBAL_DICT_PROPERTY_THRESHOLD
+        } else {
+            crate::shape::DICT_PROPERTY_THRESHOLD
+        }
+    }
+
     pub(crate) fn invalidate_dict_caches_for_shape(&mut self, shape_id: u32) {
         let dirty = self.caches_dirty;
         if (dirty & 1) != 0 {

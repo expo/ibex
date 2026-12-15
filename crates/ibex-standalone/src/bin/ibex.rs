@@ -1018,6 +1018,7 @@ fn execute_build(opts: BuildOpts) -> i32 {
             target_cpu: opts.target_cpu.clone(),
             optimize_size: opts.aot_size,
             no_cache: opts.no_cache,
+            clang_profile: None,
         };
         let sel_opts = StandaloneAotSelectOpts {
             leaves_only: opts.aot_leaves_only,

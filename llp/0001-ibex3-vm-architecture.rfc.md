@@ -93,9 +93,9 @@ and sample counts.
 
 **Heap slot value (`SmallValue`, 32-bit, from Phase 1):**
 - Object property slots, `PackedValues`/`HoleyValues` array slots, and closure environment cells store 32-bit `SmallValue` (matching Hermes's `HermesValue32` default on 64-bit):
-  - Low 3 tag bits (free because all heap cells are 8-byte aligned): `Object`, `String`, `BigInt`, `BoxedDouble`, `SmallInt` (signed 29-bit integer, `[-2^28, 2^28 - 1]`), `Symbol`, `BoolAndUndefined`, `EmptyAndNull` (plus `HostCap` via extended tag).
-  - Unpacking `SmallValue → Value` on read is branch-free/1-branch for pointers, Smis, and immediates; `BoxedDouble` loads the 8-byte `f64` from the cage.
-  - Storing a non-Smi `f64` into a `SmallValue` slot allocates a 16-byte `BoxedDouble` in the bump nursery — therefore **every heap store (`PutById`, `PutByVal`, `PutEnv`) is designed as a GC safepoint from Phase 1** (preventing a Phase 2 rewrite!).
+  - Low three bits distinguish object, string, bigint, boxed double, signed 29-bit integer, cell, symbol or host capability, and immediate. Immediate payloads 0 through 4 encode empty, undefined, null, false and true.
+  - Exact binary fractions `n / 2^28` with `0 < n < 2^28` fit in a non-pointer immediate `0x80000007 | (n << 3)`. The marker with zero numerator is invalid. Encoding requires exact equality after scaling. This preserves a single encoding for positive zero and leaves negative zero boxed.
+  - Storing any other non-Smi number allocates a 16-byte `BoxedDouble` in the nursery. Every heap store remains a possible GC safepoint.
   - Numeric arrays (`PackedDouble`) store raw unboxed `f64`s directly in their backing buffer so numeric loops never allocate `BoxedDouble`s.
 
 ### 3.2 iOS-safe heap cage and stop-the-world generational GC

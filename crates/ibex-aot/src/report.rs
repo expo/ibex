@@ -57,7 +57,7 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
         let is_fast_leaf = aot_compiled && fa.is_fast_leaf;
         let is_pure_numeric_leaf = aot_compiled && loop_opt_call::is_pure_numeric_leaf(&fa);
         let is_numeric_twin = aot_compiled && direct_call::analyze_numeric_twin(&fa).is_some();
-        let counted_loops: Vec<AotLoopEntry> = fa
+        let mut counted_loops: Vec<AotLoopEntry> = fa
             .counted_loops
             .iter()
             .map(|(&pc, cl)| {
@@ -72,6 +72,27 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 AotLoopEntry { pc, kind }
             })
             .collect();
+        if fa.has_loops {
+            for &pc in &fa.label_pcs {
+                if !fa.counted_loops.contains_key(&pc)
+                    && let Some(&top) = fa.pc_to_idx.get(&pc)
+                {
+                    let kind = if crate::loop_opt_grid::detect(&fa, top).is_some() {
+                        "tiled_stencil"
+                    } else if crate::loop_opt_affine::detect(&fa, top).is_some() {
+                        "affine_array"
+                    } else if crate::loop_opt_indexed::detect(&fa, top).is_some() {
+                        "indexed_array"
+                    } else if crate::loop_opt_strided::detect(&fa, top).is_some() {
+                        "strided_array"
+                    } else {
+                        continue;
+                    };
+                    counted_loops.push(AotLoopEntry { pc, kind });
+                }
+            }
+            counted_loops.sort_by_key(|lp| lp.pc);
+        }
 
         let mut missed_reasons = Vec::new();
         if !aot_compiled {

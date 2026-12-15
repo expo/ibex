@@ -580,6 +580,24 @@ pub fn alloc_utf16_string(
     alloc_utf16_raw_bytes(heap, raw_bytes, roots)
 }
 
+/// Write the fixed-point range of Number::toString into a caller-owned buffer.
+/// Outside this range the ordinary path applies JS exponent formatting.
+///
+/// # Safety
+/// `out` must point to 32 initialized writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_format_decimal(n: f64, out: *mut u8) -> u32 {
+    use std::io::Write;
+    if !(1e-6..1e21).contains(&n.abs()) {
+        return 0;
+    }
+    let mut dst = unsafe { std::slice::from_raw_parts_mut(out, 32) };
+    if write!(dst, "{n}").is_err() {
+        return 0;
+    }
+    (32 - dst.len()) as u32
+}
+
 /// Format an `f64` following ECMAScript `Number::toString(x, 10)` rules (ECMA-262 §6.1.6.1.20).
 pub fn js_f64_to_string(n: f64) -> String {
     zmij_ecma::Buffer::new().format(n).to_owned()
@@ -1307,6 +1325,19 @@ mod tests {
 
     #[test]
     fn ecmascript_number_to_string_formatting_and_keys() {
+        let mut buf = [0u8; 32];
+        for edge in [0.0f64, 1e-6, 1.0, 1e15, 1e21, f64::INFINITY] {
+            for bits in edge.to_bits().saturating_sub(2)..=edge.to_bits() + 2 {
+                for n in [f64::from_bits(bits), -f64::from_bits(bits)] {
+                    let len = unsafe { ibex_format_decimal(n, buf.as_mut_ptr()) } as usize;
+                    if (1e-6..1e21).contains(&n.abs()) {
+                        assert_eq!(&buf[..len], js_f64_to_string(n).as_bytes());
+                    } else {
+                        assert_eq!(len, 0);
+                    }
+                }
+            }
+        }
         // Boundary exponents, signs, and shortest round-tripping values (Issue 8).
         assert_eq!(js_f64_to_string(1e21), "1e+21");
         assert_eq!(js_f64_to_string(-1e21), "-1e+21");

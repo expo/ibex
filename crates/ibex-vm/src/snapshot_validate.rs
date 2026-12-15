@@ -240,7 +240,7 @@ fn validate_small_value_with(
             }
             Ok(())
         }
-        STAG_IMMEDIATE if (sv.0 >> 3) <= 4 => Ok(()),
+        STAG_IMMEDIATE if sv.is_canonical() => Ok(()),
         STAG_IMMEDIATE => Err(verr("invalid IBS0 immediate SmallValue")),
         STAG_OBJECT => {
             if !host_slots.is_null() && ptr == host_slots {

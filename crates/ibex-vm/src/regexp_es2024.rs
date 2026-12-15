@@ -555,7 +555,7 @@ pub fn builtin_regexp_symbol_replace(
 
 /// True when `rx` is a plain RegExp whose constructor & `RegExp[Symbol.species]` are unmodified,
 /// permitting 1-pass Latin-1 splitting without constructing a temporary sticky splitter clone.
-fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
+pub(crate) fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
     if !is_plain_fast_regexp_replace(vm, rx) {
         return None;
     }

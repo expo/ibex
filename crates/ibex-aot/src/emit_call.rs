@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "method_wrapper.rs"]
+pub(crate) mod method_wrapper;
+
 /// Resolve an offline PGO monomorphic callee `fn_id` for a call instruction at `(pc, len)`.
 pub(super) fn resolve_pgo_call_hint(ctx: &EmitCtx<'_>, pc: usize, len: usize) -> Option<u32> {
     ctx.feedback
@@ -29,7 +32,10 @@ pub(super) fn resolve_call_hint_with_pgo(
 #[allow(clippy::too_many_arguments)]
 /// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
 pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
-    let start = inst_idx.saturating_sub(16);
+    // A closure call can be separated from its definition by one store
+    // per capture, or by the moves preparing a wide argument list.
+    let window = if ctx.fa.meta.num_upvalues != 0 { 32 } else { 16 };
+    let start = inst_idx.saturating_sub(window);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
         match prev.op {
@@ -77,6 +83,13 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
             break;
         }
     }
+    // A control-flow join can hide the original GetUpvals. This is only
+    // a prediction. Dispatch still checks the module, id and native entry.
+    if let DecodedOp::GetUpvals { dst, start, count } = ctx.fa.insts.first()?.op
+        && let Some(offset) = reg.checked_sub(dst).filter(|&j| j < count)
+    {
+        return ctx.hints.upval_fn_hints.get(&(ctx.fa.fn_id, start.checked_add(offset)?)).copied();
+    }
     None
 }
 
@@ -117,17 +130,33 @@ fn emit_compact_call_site(
     let prefix = ctx.prefix;
     let argc = arg_exprs.len();
     let arg = |i: usize| arg_exprs.get(i).map_or("ETAG_UNDEFINED", String::as_str);
-    let hint_leaf = hint.filter(|id| argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
-    let pre_spill = hint_leaf.is_some() || !ctx.frame_backed;
+    // PGO or named callees win. For anonymous methods, keep at most two
+    // guarded leaves per site so large class hierarchies stay compact.
+    let candidates = match (hint, ctx.fa.insts[inst_idx].op) {
+        (None, DecodedOp::CallProp0 { atom, .. }
+            | DecodedOp::CallProp1 { atom, .. }
+            | DecodedOp::CallProp2 { atom, .. }) => ctx.hints.method_targets.get(&atom)
+            .filter(|ids| ids.len() <= 2).map(Vec::as_slice).unwrap_or_default(),
+        _ => hint.as_slice(),
+    };
+    let mut leaves = candidates.iter()
+        .filter(|id| argc <= 3 && ctx.hints.dispatch_leaf_set.contains(*id)).peekable();
+    let has_leaf = leaves.peek().is_some();
+    let pre_spill = has_leaf || !ctx.frame_backed;
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
         let _ = writeln!(out, "      int _fl_hit = 0;");
     }
-    if let Some(lid) = hint_leaf {
+    if has_leaf {
         let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & ((_cv & PTAG_MASK) == PTAG_OBJECT), 1)) {{");
-        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8); uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
-        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && (uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid}, 1)) {{");
-        let _ = write!(out, "              if (__builtin_expect({prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {}, {}, {}, &_cret), 1)) {{ --budget; _fl_hit = 1;", arg(0), arg(1), arg(2));
+        let _ = writeln!(out, "          const uint8_t *_fcl = cage + (uint32_t)_cv; uint64_t _fcw; memcpy(&_fcw, _fcl, 8);");
+        let _ = writeln!(out, "          if (__builtin_expect((uint8_t)_fcw == CELL_CLOSURE && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 1)) {{");
+        let _ = writeln!(out, "              uint32_t _fcm; memcpy(&_fcm, _fcl + 20, 4);");
+        for lid in leaves {
+            let _ = writeln!(out, "              if ((uint32_t)(_fcw >> 32) == {lid}u && _fcm == vm->cur_module_id && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid})");
+            let _ = writeln!(out, "                  _fl_hit = {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {}, {}, {}, &_cret);", arg(0), arg(1), arg(2));
+        }
+        let _ = write!(out, "              if (__builtin_expect(_fl_hit, 1)) {{ --budget;");
         emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
         emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
@@ -146,21 +175,27 @@ fn emit_compact_call_site(
         let _ = writeln!(out, " }}");
     }
     if pre_spill {
-        let _ = write!(out, "      if (__builtin_expect(!_fl_hit, {})) ", u8::from(hint_leaf.is_none()));
+        let _ = write!(out, "      if (__builtin_expect(!_fl_hit, {})) ", u8::from(!has_leaf));
     } else {
         out.push_str("      ");
     }
     out.push_str("{ ");
     spill_call_regs(out, ctx, inst_idx, live_after);
     let site = call_site(pc, len, dst, argc);
-    let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
+    let skip_leaf_wrap = hint.is_some() && !has_leaf;
     if argc <= 2 {
-        let callee_fn = if skip_leaf_wrap {
-            "ibex_aot_compact_call_reg_noleaf".to_string()
+        // live_after is the spill set and excludes the new definition even
+        // when used. Only the normal successor can prove the result dead.
+        let unused = argc > 0 && !has_leaf && ctx.fa.live_in.get(inst_idx + 1)
+            .is_some_and(|next| !next.contains(dst));
+        let helper = if unused {
+            "ibex_aot_compact_call_reg_unused".to_owned()
+        } else if skip_leaf_wrap {
+            "ibex_aot_compact_call_reg_noleaf".to_owned()
         } else {
             format!("{prefix}_compact_call_reg")
         };
-        let _ = write!(out, " int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
+        let _ = write!(out, " int32_t _cst = {helper}(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
     } else {
         let callee_fn = if skip_leaf_wrap {
             "ibex_aot_compact_call_noleaf".to_string()
@@ -217,6 +252,7 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
+    let word_call = crate::loop_opt_affine::word_call::emit(out, ctx, argc, base, dst);
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
     let use_inline_fl = !hint_is_non_leaf
@@ -264,10 +300,10 @@ pub(super) fn emit_call(
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
     let _ = write!(out, "              ");
-    // Copy short argument lists directly from C locals so dead args skip
-    // caller fp->regs spill/reload; frame-backed regs already live in fp->regs.
+    // Copy short argument lists directly from C locals. The callee roots
+    // them before any safepoint. Larger lists use the caller register file.
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — spill only values live after the call
-    let direct_args = argc <= 3 || (!ctx.frame_backed && argc <= 16);
+    let direct_args = argc <= 8 || (!ctx.frame_backed && argc <= 16);
     ctx.spill(out, if direct_args { live_after } else { live_in }, pc);
     out.push('\n');
     if direct_args {
@@ -313,7 +349,7 @@ pub(super) fn emit_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
+    if word_call || (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
@@ -367,8 +403,22 @@ pub(super) fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if ctx.compact_calls && argc <= 4 {
+    let factory = crate::scalar_object::factory_call(ctx, inst_idx, dst, args);
+    if factory.is_some() || (ctx.compact_calls && argc <= 4 && !(hint.is_some() && recursive_builder(ctx))) {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
+        let inline = factory.or_else(|| method_wrapper::at_site(ctx, inst_idx, dst, args));
+        if let Some(code) = &inline {
+            out.push_str("    { int _wrapped = 0;\n");
+            if matches!(ctx.fa.insts[inst_idx].op, DecodedOp::CallThis1 { .. } | DecodedOp::CallThis2 { .. }) {
+                let _ = writeln!(out, "      uint64_t _cp_cv = {callee_expr}, _cp_ov = {this_expr};");
+            }
+            out.push_str(code);
+            out.push_str("      if (_wrapped) {");
+            emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+            emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
+            out.push_str(" } else {\n");
+        }
         emit_compact_call_site(
             out,
             ctx,
@@ -382,6 +432,7 @@ pub(super) fn emit_direct_call(
             live_after,
             hint,
         );
+        if inline.is_some() { out.push_str("      } }\n"); }
         return;
     }
     let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = {callee_expr}, _tv = {this_expr};");
@@ -392,10 +443,38 @@ pub(super) fn emit_direct_call(
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
+    let hint_trav = if argc == 1 && !ctx.frame_backed {
+        hint.and_then(|id| ctx.hints.fast_traversals.get(&id).map(|&sp| (id, sp)))
+    } else {
+        None
+    };
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
     let use_inline_fl = !hint_is_non_leaf && !fast_leaves.is_empty() && fast_leaves.len() <= 2;
     let use_dispatch_fl = !hint_is_non_leaf && !use_inline_fl && ctx.has_dispatch_leaves;
-    if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
+    let has_fast_call = hint_trav.is_some() || hint_leaf.is_some() || use_inline_fl || use_dispatch_fl;
+    if let Some((tid, tspace)) = hint_trav {
+        let a0 = format!("r{}", args[0]);
+        let call_len = post_pc - pc;
+        let _ = writeln!(out, "              if (__builtin_expect(_cfid == {tid}u && vm->funcs[{tid}u].aot_fn == {prefix}_fn_{tid} && (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= {tspace}u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH), 1)) {{");
+        let _ = writeln!(out, "                  int _fe = {prefix}_fe_{tid}(vm, cage, _tv, {a0}, &budget);");
+        let _ = writeln!(out, "                  if (__builtin_expect(_fe == 1, 1)) {{ r{dst} = ETAG_UNDEFINED; _called = 1; }}");
+        let _ = writeln!(out, "                  else if (__builtin_expect(_fe == 2, 0)) {{");
+        let _ = write!(out, "                      ");
+        ctx.spill(out, live_after, pc);
+        out.push('\n');
+        let _ = writeln!(out, "                      uint64_t _cret = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "                      int32_t _cst = {prefix}_fe_resume_{tid}(vm, fp, _cv, _tv, fm->code + {post_pc}u, {dst}u, {call_len}u, &_cret);");
+        let _ = writeln!(out, "                      if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
+        let _ = writeln!(out, "                      budget = vm->fuel_budget_left; vm->fp = fp;");
+        let _ = writeln!(out, "                      if (__builtin_expect(_cst != DISPATCH_OK, 0)) AOT_EXIT(_cst, {pc}u);");
+        let _ = write!(out, "                      ");
+        ctx.reload(out, live_after);
+        out.push('\n');
+        let _ = writeln!(out, "                      r{dst} = _cret; _called = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
+    } else if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
@@ -434,6 +513,10 @@ pub(super) fn emit_direct_call(
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
+    let base_case = hint.and_then(|id| null_base_case(ctx, id, args, dst));
+    if let Some(code) = &base_case {
+        out.push_str(code);
+    }
     let _ = write!(out, "              ");
     ctx.spill(out, live_after, pc);
     out.push('\n');
@@ -473,8 +556,11 @@ pub(super) fn emit_direct_call(
     ctx.reload(out, live_after);
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    if base_case.is_some() {
+        out.push_str("              }\n");
+    }
     let _ = writeln!(out, "              }}");
-    if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
+    if has_fast_call {
         let _ = writeln!(out, "              }}");
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
@@ -542,7 +628,10 @@ fn resolve_ctor_hint_with_pgo(
     {
         return Some(cid);
     }
-    let start = inst_idx.saturating_sub(16);
+    // A closure call can be separated from its definition by one store
+    // per capture, or by the moves preparing a wide argument list.
+    let window = if ctx.fa.meta.num_upvalues != 0 { 32 } else { 16 };
+    let start = inst_idx.saturating_sub(window);
     for i in (start..inst_idx).rev() {
         let prev = &ctx.fa.insts[i];
         match prev.op {
@@ -607,6 +696,14 @@ pub(super) fn emit_call_prop(
         .map(|se| se.raw);
     let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
+    }).or_else(|| {
+        let ids = ctx.hints.method_targets.get(&atom)?;
+        let mut candidates = ids.iter().copied().filter(|id| {
+            ctx.hints.analyses[*id as usize].as_ref().is_some_and(|fa|
+                usize::from(fa.meta.num_params) == argc)
+        });
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     });
     let fb_cold = matches!(
         ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic)),
@@ -696,7 +793,16 @@ pub(super) fn emit_call_prop(
     out.push('\n');
     let _ = writeln!(out, "      }}");
 
+    let chain = crate::method_chain::at_site(ctx, atom, dst, args);
+    if let Some(code) = &chain {
+        out.push_str(code);
+        emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
+        emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
+        out.push_str(" } else {\n");
+    }
     emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
+    if chain.is_some() { out.push_str("    }\n"); }
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
         let _ = writeln!(out, "      }} }}");
@@ -743,9 +849,21 @@ pub(super) fn emit_construct(
         && !ctx.use_ool_helpers
         && argc <= 4
         && ctor_hint.is_some();
-    let emit_fast = inline_fast_ctor || inline_direct_ctor;
+    // A branch may enter the second construction directly. Keep the
+    // single-object fast path there even in a compact recursive function.
+    let pair = argc == 2 && ctx.hints.has_pair && !inline_fast_ctor && !inline_direct_ctor
+        && (ctx.large_unselected || [inst_idx.wrapping_sub(1), inst_idx + 1].iter().any(|&i| {
+            ctx.fa.insts.get(i).is_some_and(|ins| matches!(ins.op, DecodedOp::Construct { argc: 2, .. }))
+        }));
+    let emit_fast = inline_fast_ctor || inline_direct_ctor || pair;
 
-    if inline_fast_ctor {
+    if pair {
+        let a = usize::from(base) + 2;
+        let b = a + 1;
+        let _=writeln!(out,"      if (budget>1u && vm->aot_depth<IBEX_AOT_MAX_DEPTH && fp+1<vm->frames_end &&
+          vm->reg_stack_end-(fp->regs+fp->num_regs)>=24 &&
+          {prefix}_pair(vm,cage,_cv,r{a},r{b},&_cret)) {{ --budget; }} else {{");
+    } else if inline_fast_ctor {
         let kid = ctor_hint.unwrap();
         let arg = |i: u8| {
             if i < argc {
@@ -822,4 +940,61 @@ pub(super) fn emit_construct(
     emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
     emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
     let _ = writeln!(out, " r{dst} = _cret; }}");
+}
+
+// @ref LLP 0004#closure-and-argument-groups-2026-12-12 — keep small recursive
+// builders on direct calls and inline global loads even in a large script.
+pub(crate) fn recursive_builder(ctx: &EmitCtx<'_>) -> bool {
+    ctx.large_unselected
+        && !ctx.frame_backed
+        && ctx.fa.insts.len() <= 40
+        && ctx
+            .fa
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, DecodedOp::Construct { .. }))
+        && ctx.fa.insts.iter().enumerate().any(|(i, inst)| {
+            let callee = match inst.op {
+                DecodedOp::Call1 { callee, .. } | DecodedOp::Call2 { callee, .. } => callee,
+                _ => return false,
+            };
+            resolve_call_hint(ctx, i, callee) == Some(ctx.fa.fn_id)
+        })
+}
+
+// A call on a list terminator need not spill the caller or initialize a
+// callee frame. Only forward jumps after the null test may precede return.
+// @ref LLP 0004#closure-and-argument-groups-2026-12-12 — guard the function
+// identity and retain normal frame construction at a fuel boundary.
+fn null_base_case(ctx: &EmitCtx<'_>, id: u32, args: &[u8], dst: u8) -> Option<String> {
+    use DecodedOp::*;
+    let f = ctx.hints.analyses.get(id as usize)?.as_ref()?;
+    if f.meta.flags != 0 || !f.handlers.is_empty() || f.meta.num_params as usize != args.len() {
+        return None;
+    }
+    let LoadNull(z) = f.insts.first()?.op else { return None };
+    let JStrictNeq { a, b, target } = f.insts.get(1)?.op else { return None };
+    if z != b || z == a || target <= f.insts[1].pc {
+        return None;
+    }
+    let input = args.get(a as usize)?;
+    let mut i = 2;
+    let mut result = a;
+    if let LoadNull(r) = f.insts.get(i)?.op {
+        result = r;
+        i += 1;
+    }
+    if let Jmp { target } = f.insts.get(i)?.op {
+        if target <= f.insts[i].pc {
+            return None;
+        }
+        i = *f.pc_to_idx.get(&target)?;
+    }
+    if !matches!(f.insts.get(i)?.op, Ret(r) if r == result) {
+        return None;
+    }
+    let prefix = ctx.prefix;
+    Some(format!("              if (r{input} == ETAG_NULL && _cfid == {id}u && _cfm->aot_fn == {prefix}_fn_{id} && budget > 1u && !vm->gc_stress) {{ /* inline null base case */
+                  --budget; r{dst} = ETAG_NULL; _called = 1;
+              }} else {{\n"))
 }

@@ -419,7 +419,8 @@ pub fn put_own_prop_with_attrs(
         vm.note_dict_shape_growth_no_gc();
         return Ok(());
     }
-    if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
+    let limit = vm.dict_limit(obj_ptr);
+    if let Some((new_shape, slot)) = vm.shapes.transition_add_within(shape_id, atom, attrs, limit) {
         let mut scope = vm.root_scope();
         let h_obj = scope.root(Value::from_object(obj_ptr));
         write_own_slot(scope.vm(), obj_ptr, slot, val)?;

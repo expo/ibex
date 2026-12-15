@@ -146,6 +146,9 @@ pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
 pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
+/// The global object holds every top-level declaration of a script, and a dictionary shape
+/// sends each read of one through the shared hash caches.
+pub const GLOBAL_DICT_PROPERTY_THRESHOLD: u32 = 4096;
 
 /// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;
@@ -739,6 +742,12 @@ impl ShapeTable {
     /// Transition from `parent_id` by adding property `key` with `attrs`.
     /// Returns `(new_shape_id, assigned_slot)` or `None` if exceeding dictionary threshold.
     pub fn transition_add(&mut self, parent_id: u32, key: u32, attrs: u8) -> Option<(u32, u32)> {
+        self.transition_add_within(parent_id, key, attrs, DICT_PROPERTY_THRESHOLD)
+    }
+
+    /// [`Self::transition_add`] for an object that turns into a dictionary at `limit` properties.
+    /// @ref LLP 0024#8-dictionary-mode-globals-2026-12-13 — the global object stays on shapes longer
+    pub fn transition_add_within(&mut self, parent_id: u32, key: u32, attrs: u8, limit: u32) -> Option<(u32, u32)> {
         // Check existing transition edge first.
         for &(k, a, child) in self.shapes[parent_id as usize].transitions.as_slice() {
             if k == key && a == attrs {
@@ -747,7 +756,7 @@ impl ShapeTable {
             }
         }
         let parent_count = self.shapes[parent_id as usize].prop_count;
-        if parent_count >= DICT_PROPERTY_THRESHOLD {
+        if parent_count >= limit {
             return None;
         }
         let mut parent_flags = self.shapes[parent_id as usize].flags;

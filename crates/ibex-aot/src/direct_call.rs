@@ -18,8 +18,252 @@
 use crate::analyze::{DecodedOp, FuncAnalysis, RegSet};
 use crate::loop_opt::emit_unboxed_body;
 use ibex_bc::ModuleView;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+
+impl crate::PreparedModule<'_> {
+    pub(super) fn call_hints(
+        &self,
+        selective_mode: bool,
+        word_calls: Vec<u32>,
+        fast_traversals: BTreeMap<u32, usize>,
+        use_spec: bool,
+    ) -> crate::emit::ModuleCallHints<'_> {
+        crate::emit::ModuleCallHints {
+            word_calls,
+            fast_traversals,
+            has_pair: self.dispatch_ctors.iter().any(|&id| self.analyses[id as usize].as_ref().is_some_and(crate::capture_group::pair)),
+            factories: crate::scalar_object::targets(&self.analyses),
+            analyses: &self.analyses,
+            method_targets: &self.method_targets,
+            compiled_fns: &self.compiled_fns,
+            dispatch_leaf_set: &self.dispatch_leaf_set,
+            dispatch_ctor_set: &self.dispatch_ctor_set,
+            unique_fn_by_name: &self.unique_fn_by_name,
+            unique_ctor_by_name: &self.unique_ctor_by_name,
+            upval_fn_hints: &self.upval_fn_hints,
+            num_leaves: &self.num_leaves,
+            numeric_twins: &self.numeric_twins,
+            selective_mode,
+            spec_entries: use_spec.then(|| self.spec.as_ref().map(|s| &s.entries)).flatten(),
+        }
+    }
+}
+
+/// Collect method candidates and module-local `GetUpval` -> `callee_fn_id` hints,
+/// including assignments in script bodies skipped for native compilation.
+pub(super) fn infer_call_hints(
+    view: &ModuleView<'_>,
+    nf: u32,
+    analyses: &[Option<FuncAnalysis>],
+    compiled_fns: &BTreeSet<u32>,
+    method_targets_out: &mut BTreeMap<u16, Vec<u32>>,
+) -> BTreeMap<(u32, u8), u32> {
+    let mut hints = BTreeMap::new();
+    if compiled_fns.is_empty() {
+        return hints;
+    }
+    let is_callable_hint = |cid: u32| -> bool {
+        compiled_fns.contains(&cid)
+            && view
+                .function_meta(cid)
+                .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
+    };
+    let mut extra_fas: Vec<FuncAnalysis> = Vec::new();
+    for id in 0..nf {
+        if analyses[id as usize].is_none()
+            && let Ok(fa) = crate::analyze::analyze_function(view, id)
+        {
+            extra_fas.push(fa);
+        }
+    }
+    let sources = analyses.iter().flatten().chain(extra_fas.iter());
+    *method_targets_out = method_targets(sources.clone(), is_callable_hint);
+    for _pass in 0..3 {
+        let prev_len = hints.len();
+        for fa in sources.clone() {
+            let mut reg_cl: [Option<u32>; 256] = [None; 256];
+            let mut reg_box_fn: [Option<u32>; 256] = [None; 256];
+            let mut set_uvs: Vec<(u32, u8, u8)> = Vec::new();
+            let mut prev_zero: Option<u8> = None;
+            for inst in &fa.insts {
+                match inst.op {
+                    DecodedOp::LoadZero(d) => {
+                        reg_cl[d as usize] = None;
+                        reg_box_fn[d as usize] = None;
+                        prev_zero = Some(d);
+                        continue;
+                    }
+                    DecodedOp::NewClosure { dst, fn_id, .. } => {
+                        reg_cl[dst as usize] = Some(u32::from(fn_id));
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::NewClosure1 { dst, fn_id, uv } => {
+                        let target_fid = u32::from(fn_id);
+                        reg_cl[dst as usize] = Some(target_fid);
+                        reg_box_fn[dst as usize] = None;
+                        if let Some(cid) = reg_cl[uv as usize].or(reg_box_fn[uv as usize]) {
+                            if is_callable_hint(cid) {
+                                hints.entry((target_fid, 0)).or_insert(cid);
+                            }
+                        } else {
+                            set_uvs.push((target_fid, 0, uv));
+                        }
+                    }
+                    DecodedOp::GetUpval { dst, idx } => {
+                        let h = hints.get(&(fa.fn_id, idx)).copied();
+                        reg_cl[dst as usize] = h;
+                        reg_box_fn[dst as usize] = h;
+                    }
+                    DecodedOp::GetUpvals { dst, start, count } => {
+                        for i in 0..count {
+                            let d = dst as usize + i as usize;
+                            if let (true, Some(u_idx)) = (d < 256, start.checked_add(i)) {
+                                let h = hints.get(&(fa.fn_id, u_idx)).copied();
+                                reg_cl[d] = h;
+                                reg_box_fn[d] = h;
+                            }
+                        }
+                    }
+                    DecodedOp::NewCell { dst, src } => {
+                        reg_cl[dst as usize] = None;
+                        reg_box_fn[dst as usize] = reg_cl[src as usize];
+                    }
+                    DecodedOp::StoreCell { cell, val } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[cell as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::LoadCell { dst, cell } => {
+                        reg_cl[dst as usize] = reg_box_fn[cell as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::PutByIdx { obj, val, idx: 0 } => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::PutByVal { obj, key, val } if prev_zero == Some(key) => {
+                        if let Some(cid) = reg_cl[val as usize] {
+                            reg_box_fn[obj as usize] = Some(cid);
+                        }
+                    }
+                    DecodedOp::GetByIdx { dst, obj, idx: 0 } => {
+                        reg_cl[dst as usize] = reg_box_fn[obj as usize];
+                        reg_box_fn[dst as usize] = None;
+                    }
+                    DecodedOp::Mov { dst, src } => {
+                        reg_cl[dst as usize] = reg_cl[src as usize];
+                        reg_box_fn[dst as usize] = reg_box_fn[src as usize];
+                    }
+                    DecodedOp::SetClosureUpval { cl, idx, val } => {
+                        if let Some(target_fid) = reg_cl[cl as usize] {
+                            if let Some(cid) = reg_cl[val as usize].or(reg_box_fn[val as usize]) {
+                                if is_callable_hint(cid) {
+                                    hints.entry((target_fid, idx)).or_insert(cid);
+                                }
+                            } else {
+                                set_uvs.push((target_fid, idx, val));
+                            }
+                        }
+                    }
+                    op => {
+                        let (_, defs) = crate::analyze::op_use_def(op, fa.meta.num_regs);
+                        for r in defs.iter() {
+                            reg_cl[r as usize] = None;
+                            reg_box_fn[r as usize] = None;
+                        }
+                    }
+                }
+                prev_zero = None;
+            }
+            for (target_fid, idx, val_reg) in set_uvs {
+                if let Some(cid) = reg_box_fn[val_reg as usize]
+                    && is_callable_hint(cid)
+                {
+                    hints.entry((target_fid, idx)).or_insert(cid);
+                }
+            }
+        }
+        if hints.len() == prev_len {
+            break;
+        }
+    }
+    hints
+}
+
+/// Infer candidates for `obj.method = function (...) { ... }`, including
+/// the LoadStr/PutByVal form emitted after running out of inline caches.
+/// These hints never replace property lookup or the runtime target guards.
+/// @ref LLP 0004#settled-decisions-post-blind-panel — guarded direct calls
+pub(crate) fn method_targets<'a>(
+    sources: impl Iterator<Item = &'a FuncAnalysis>,
+    callable: impl Fn(u32) -> bool,
+) -> BTreeMap<u16, Vec<u32>> {
+    use DecodedOp::*;
+    let mut targets = BTreeMap::<u16, Vec<u32>>::new();
+    for fa in sources {
+        let mut globals = BTreeMap::new();
+        for (i, inst) in fa.insts.iter().enumerate() {
+            // A prototype installation can copy an earlier global declaration.
+            // These are hints only, including when a global was reassigned.
+            if let LoadStr { dst: reg, sid } = inst.op
+                && let Some(PutByVal { val, key, .. }) = fa.insts.get(i + 1).map(|ins| ins.op)
+                && key == reg
+                && reg != val
+                && sid <= u32::from(u16::MAX)
+                && let Some(prev) = i.checked_sub(1).map(|j| fa.insts[j].op)
+            {
+                let name = match prev {
+                    GetGlobalById { dst, atom, .. } if dst == val => Some(u32::from(atom)),
+                    GetByVal { dst, obj, key }
+                        if dst == val
+                            && i >= 3
+                            && matches!(fa.insts[i-3].op,LoadGlobal(r) if r==obj) =>
+                    {
+                        match fa.insts[i - 2].op {
+                            LoadStr { dst, sid } if dst == key && dst != obj => Some(sid),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(&id) = name.and_then(|k| globals.get(&k)) {
+                    targets.entry(sid as u16).or_default().push(id);
+                }
+            }
+            let (NewClosure { dst, fn_id, .. } | NewClosure1 { dst, fn_id, .. }) = inst.op else {
+                continue;
+            };
+            let atom = match fa.insts.get(i + 1).map(|ins| ins.op) {
+                Some(PutGlobalById { val, atom, .. }) if val == dst => {
+                    if callable(u32::from(fn_id)) {
+                        globals.insert(u32::from(atom), u32::from(fn_id));
+                    }
+                    continue;
+                }
+                Some(PutById { val, atom, .. }) if val == dst => atom,
+                Some(LoadStr { dst: reg, sid })
+                    if reg != dst
+                        && sid <= u32::from(u16::MAX)
+                        && matches!(fa.insts.get(i + 2).map(|ins| ins.op),
+                        Some(PutByVal { val, key, .. }) if key == reg && val == dst) =>
+                {
+                    sid as u16
+                }
+                _ => continue,
+            };
+            if callable(u32::from(fn_id)) {
+                targets.entry(atom).or_default().push(u32::from(fn_id));
+            }
+        }
+    }
+    for ids in targets.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    targets
+}
 
 const MAX_TWIN_PARAMS: u16 = 4;
 const MAX_TWIN_REGS: u16 = 24;

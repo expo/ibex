@@ -122,7 +122,7 @@ pub open spec fn sv_tag_spec(raw: u32) -> u32 {
 }
 
 pub open spec fn sv_is_canonical_spec(raw: u32) -> bool {
-    sv_tag_spec(raw) != STAG_IMMEDIATE || (raw >> 3u32) <= 4u32
+    sv_tag_spec(raw) != STAG_IMMEDIATE || (raw >> 3u32) <= 4u32 || raw > 0x8000_0007u32
 }
 
 pub open spec fn sv_is_pointer_spec(raw: u32) -> bool {
@@ -401,7 +401,7 @@ pub const fn sv_tag(raw: u32) -> u32 {
 ))]
 #[inline(always)]
 pub const fn sv_is_canonical(raw: u32) -> bool {
-    sv_tag(raw) != STAG_IMMEDIATE || (raw >> 3) <= 4
+    sv_tag(raw) != STAG_IMMEDIATE || (raw >> 3) <= 4 || raw > 0x8000_0007
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(raw =>

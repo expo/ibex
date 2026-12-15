@@ -35,6 +35,8 @@ pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 /// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
 /// stop-the-world major GC sweeps on transient 64 KiB HTTP chunks during live JSON/Markdown work.
 pub const MIN_EXTERNAL_GC_BYTES: usize = 2 * 1024 * 1024;
+/// Majors closer together than this keep the retired old semi-space committed.
+pub(crate) const RETAIN_OLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 const POISON_BYTE: u8 = 0xDE;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -80,6 +82,10 @@ pub struct Heap {
     pub template_ptr: u32,
     pub nursery_start: u32,
     pub nursery_end: u32,
+    /// Active nursery allocation limit (`<= nursery_end`), adapted between 4 MiB and `nursery_end - nursery_start`.
+    pub nursery_alloc_end: u32,
+    /// Consecutive low-survival minor GCs (grows `nursery_alloc_end` only on sustained transient workloads).
+    low_survival_streak: u8,
     pub nursery_ptr: u32,
     /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
     pub(crate) nursery_hwm: u32,
@@ -129,6 +135,14 @@ pub struct Heap {
     /// Debug stress mode: collect on every allocation check.
     pub gc_stress: bool,
     pub minor_gcs: u64,
+    pub(crate) pretenure_credit: u32,
+    pub(crate) pretenured_since_minor: bool,
+    /// Size of the last credit grant and how many more times it may be renewed without a
+    /// new nursery sample.
+    pub(crate) pretenure_renew: (u32, u8),
+    /// End of the last major GC and the from-space range it kept committed for reuse.
+    pub(crate) last_major_end: Option<Instant>,
+    pub(crate) retained_old: Option<(u32, u32)>,
     pub major_gcs: u64,
     minor_telemetry: PauseTelemetry,
     major_telemetry: PauseTelemetry,
@@ -155,7 +169,11 @@ impl Heap {
         if max_heap_bytes > (u32::MAX as usize) {
             return Err("max_heap_bytes exceeds 32-bit offset space");
         }
-        let nursery_size = DEFAULT_NURSERY_BYTES.min((max_heap_bytes / 8) as u32) & !4095;
+        let nursery_size = if max_heap_bytes > 32 * 1024 * 1024 {
+            ((max_heap_bytes / 8) as u32).clamp(DEFAULT_NURSERY_BYTES, 64 * 1024 * 1024)
+        } else {
+            DEFAULT_NURSERY_BYTES.min((max_heap_bytes / 8) as u32)
+        } & !4095;
         let nursery_start = TEMPLATE_END;
         let nursery_end = nursery_start
             .checked_add(nursery_size)
@@ -204,6 +222,8 @@ impl Heap {
             template_ptr: 8, // offset 0 reserved as HeapPtr32::NULL sentinel
             nursery_start: layout.nursery_start,
             nursery_end: layout.nursery_end,
+            nursery_alloc_end: layout.nursery_start + DEFAULT_NURSERY_BYTES.min(layout.nursery_end - layout.nursery_start),
+            low_survival_streak: 0,
             nursery_ptr: layout.nursery_start,
             nursery_hwm: layout.nursery_start,
             old_a_start: layout.old_a_start,
@@ -235,6 +255,11 @@ impl Heap {
             evac_fault: None,
             gc_stress,
             minor_gcs: 0,
+            pretenure_credit: 0,
+            pretenured_since_minor: false,
+            pretenure_renew: (0, 0),
+            last_major_end: None,
+            retained_old: None,
             major_gcs: 0,
             minor_telemetry: PauseTelemetry::default(),
             major_telemetry: PauseTelemetry::default(),
@@ -369,6 +394,7 @@ impl Heap {
     pub fn poison(&mut self) {
         self.corrupt = true;
         // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
+        self.nursery_alloc_end = self.nursery_end;
         self.nursery_ptr = self.nursery_end;
         let old_start = self.active_old_start();
         self.live_cells.get_mut().reset_all(self.nursery_start, old_start);
@@ -581,7 +607,7 @@ impl Heap {
         }
         let size = align8(size) as u32;
         let next = self.nursery_ptr.checked_add(size)?;
-        if next <= self.nursery_end
+        if next <= self.nursery_alloc_end
             && self.charged_bytes().saturating_add(size as usize) <= self.max_heap_bytes
         {
             let off = self.nursery_ptr;
@@ -594,7 +620,7 @@ impl Heap {
     }
 
     /// Allocate directly in old gen (used during GC evacuation or for cells > nursery size).
-    fn alloc_old_raw(&mut self, size: usize) -> Option<HeapPtr32> {
+    pub(crate) fn alloc_old_raw(&mut self, size: usize) -> Option<HeapPtr32> {
         let size = align8(size) as u32;
         let next = self.old_ptr.checked_add(size)?;
         if next <= self.old_limit {
@@ -679,7 +705,7 @@ impl Heap {
             return Err(OutOfMemory);
         }
         let aligned = align8(size);
-        let nursery_size = (self.nursery_end - self.nursery_start) as usize;
+        let nursery_size = (self.nursery_alloc_end - self.nursery_start) as usize;
         if aligned > self.max_heap_bytes {
             self.latch_oom();
             return Err(OutOfMemory);
@@ -710,7 +736,7 @@ impl Heap {
         }
         // Trigger minor GC (evacuates nursery into old gen).
         self.collect_minor(roots)?;
-        if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
+        if (self.nursery_ptr as usize) + aligned <= (self.nursery_alloc_end as usize)
             && self.charged_bytes() + aligned <= self.max_heap_bytes
         {
             let off = self.nursery_ptr;
@@ -720,7 +746,7 @@ impl Heap {
         }
         // Still over budget -> run major compacting GC.
         self.collect_major(roots)?;
-        if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
+        if (self.nursery_ptr as usize) + aligned <= (self.nursery_alloc_end as usize)
             && self.charged_bytes() + aligned <= self.max_heap_bytes
         {
             let off = self.nursery_ptr;
@@ -945,7 +971,38 @@ impl Heap {
             self.remembered_charged_bytes = 0;
         }
         self.ept.clear_borrowed_arena();
+        // Resample survival only when the nursery actually saw the workload (not while
+        // `try_pretenure_group` bypassed the nursery with long-lived groups).
+        if !self.pretenured_since_minor {
+            let promoted = self.old_ptr - scan_start;
+            let capacity = self.nursery_alloc_end - self.nursery_start;
+            let max_cap = self.nursery_end - self.nursery_start;
+            let base_cap = DEFAULT_NURSERY_BYTES.min(max_cap);
+            if promoted < capacity / 8 && capacity < max_cap {
+                self.low_survival_streak = self.low_survival_streak.saturating_add(1);
+                if self.low_survival_streak >= 3 {
+                    self.nursery_alloc_end = self.nursery_start + capacity.saturating_mul(2).min(max_cap);
+                    self.low_survival_streak = 0;
+                }
+            } else {
+                self.low_survival_streak = 0;
+                if promoted >= capacity / 2 {
+                    self.nursery_alloc_end = self.nursery_start + base_cap;
+                }
+            }
+            self.pretenure_credit = if promoted >= capacity / 2 {
+                let volumes = if promoted >= capacity - capacity / 8 { 32 } else { 8 };
+                capacity.saturating_mul(volumes).min(self.old_space_size / 4)
+            } else {
+                0
+            };
+            self.pretenure_renew = (self.pretenure_credit, 3);
+        } else {
+            self.low_survival_streak = 0;
+        }
+        self.pretenured_since_minor = false;
         self.minor_gcs += 1;
+        self.release_retained_old();
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1046,6 +1103,7 @@ impl Heap {
         }
 
         let mut status = GC_STATUS_OK;
+        let to_end = to_start + self.old_space_size;
         let base = self.cage.base_ptr();
         let mut seen_shapes = [0u64; 16];
         roots.begin_major_gc();
@@ -1084,16 +1142,22 @@ impl Heap {
         let mut weak_cells: Vec<u32> = Vec::new();
         let mut weak_refs: Vec<u32> = Vec::new();
         let mut scan = to_start;
-        self.scan_cheney::<true>(
-            &mut scan,
-            &mut weak_cells,
-            Some(MajorScanCtx {
-                seen_shapes: &mut seen_shapes,
-                roots,
-                weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
-            }),
-            &mut status,
-        );
+        let from_bytes = prev_old_ptr.saturating_sub(from_start);
+        if !self.try_scan_major_parallel(
+            &mut scan, to_start, to_end, from_bytes, &mut seen_shapes, roots,
+            &mut weak_cells, if clear_weak_refs { Some(&mut weak_refs) } else { None }, &mut status,
+        ) {
+            self.scan_cheney::<true>(
+                &mut scan,
+                &mut weak_cells,
+                Some(MajorScanCtx {
+                    seen_shapes: &mut seen_shapes,
+                    roots,
+                    weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                }),
+                &mut status,
+            );
+        }
 
         // True ephemeron fixpoint convergence loop for WeakMap / WeakSet before advising from-space!
         if status == GC_STATUS_OK && !weak_cells.is_empty() {
@@ -1319,22 +1383,24 @@ impl Heap {
             self.poison_range(self.nursery_start, old_nursery_ptr);
             self.nursery_hwm = self.nursery_start;
         } else {
-            if prev_old_ptr > from_start {
-                self.cage
-                    .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
-            }
+            self.retire_old_space(from_start, prev_old_ptr - from_start);
             let nursery_len = self
                 .nursery_hwm
                 .saturating_sub(self.nursery_start)
                 .min(self.nursery_end.saturating_sub(self.nursery_start))
                 as usize;
-            if nursery_len >= 256 * 1024 {
+            if self.retained_old.is_none() && nursery_len >= 256 * 1024 {
                 self.cage
                     .advise_dontneed(self.nursery_start as usize, nursery_len);
             }
             self.nursery_hwm = self.nursery_start;
         }
 
+        self.pretenure_credit = 0;
+        self.pretenure_renew = (0, 0);
+        self.pretenured_since_minor = false;
+        self.low_survival_streak = 0;
+        self.nursery_alloc_end = self.nursery_start + DEFAULT_NURSERY_BYTES.min(self.nursery_end - self.nursery_start);
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1381,6 +1447,8 @@ impl Heap {
 pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 
 
+#[path = "gc_parallel.rs"]
+mod gc_parallel;
 #[path = "gc_snapshot.rs"]
 mod gc_snapshot;
 use gc_snapshot::{MajorEvac, MajorScanCtx, MinorEvac, record_live_shape};

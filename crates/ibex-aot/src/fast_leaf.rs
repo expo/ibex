@@ -11,6 +11,9 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative AOT leaf inlining
 
+#[path = "leaf_predicate.rs"]
+mod leaf_predicate;
+
 use crate::analyze::{DecodedOp, FuncAnalysis, op_use_def};
 use crate::loop_opt::canonical_f64_bits;
 use ibex_bc::ModuleView;
@@ -99,6 +102,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Le { .. }
         | DecodedOp::Gt { .. }
         | DecodedOp::Ge { .. }
+        | DecodedOp::GetGlobalById { .. }
         | DecodedOp::GetById { .. }
         | DecodedOp::PutById { .. }
         | DecodedOp::GetByVal { .. }
@@ -252,11 +256,42 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     true
 }
 
+/// A wrapper can commit a native push/pop as its last operation. Guard the
+/// actual builtin at runtime, since the spelling alone proves nothing.
+/// @ref LLP 0004#settled-decisions-post-blind-panel — zero-frame native calls have no additional fuel charge
+pub(crate) fn is_array_tail_leaf(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    use DecodedOp::*;
+    if !fa.handlers.is_empty()
+        || fa.meta.num_params > 3
+        || fa.meta.num_regs > MAX_FAST_LEAF_REGS
+        || fa.meta.code_len > MAX_FAST_LEAF_CODE_LEN
+        || fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC
+            | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) != 0
+    {
+        return false;
+    }
+    let [prefix @ .., call, ret] = fa.insts.as_slice() else {
+        return false;
+    };
+    if !matches!(ret.op, Ret(_) | RetUndef)
+        || !prefix.iter().all(|i| matches!(i.op, LoadThis(_) | Mov { .. } | GetById { .. }))
+    {
+        return false;
+    }
+    let (atom, name): (_, &[u8]) = match call.op {
+        CallProp0 { atom, .. } => (atom, b"pop"),
+        CallProp1 { atom, .. } => (atom, b"push"),
+        _ => return false,
+    };
+    view.string_entry(u32::from(atom)).is_some_and(|s| !s.is_two_byte && s.raw == name)
+}
+
 /// Returns `true` when `fa` is eligible for zero-frame speculative constructor emission (`fast_ctor`).
 ///
 /// Exactness invariant:
-/// - Loop-free, call-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
-///   whose deterministic fuel cost is strictly `1` (the `Construct` entry itself).
+/// - Loop-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
+///   without nested JS calls. A guarded zero-argument Array intrinsic can allocate
+///   without changing the exact fuel cost of `1` (the outer `Construct` entry).
 /// - Requires either `FUNC_FLAG_CLASS_CTOR` or a `LoadThis` + `PutById` pattern so plain non-ctor
 ///   helper functions never inflate the per-module ctor table.
 /// - Rejects constructors with more than 12 `PutById`s onto fresh objects (the nursery `ObjectCell`
@@ -312,7 +347,9 @@ pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
         }
     };
     for (idx, inst) in fa.insts.iter().enumerate() {
-        if !is_fast_leaf_op(&inst.op, inst.pc) {
+        if !is_fast_leaf_op(&inst.op, inst.pc)
+            && !matches!(inst.op, DecodedOp::Construct { argc: 0, .. })
+        {
             return false;
         }
         if !reachable[idx] {
@@ -436,7 +473,7 @@ pub fn is_always_inline_leaf(fa: &FuncAnalysis) -> bool {
         .iter()
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
     let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    fa.meta.code_len <= 24 && !has_new_obj && !has_put
+    (fa.meta.code_len <= 24 && !has_new_obj && !has_put) || leaf_predicate::lower(fa).is_some()
 }
 
 /// through to the standard `CallFrame` path.
@@ -473,7 +510,8 @@ fn emit_fast_leaf_inner(
         .iter()
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
     let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    let has_alloc = has_new_obj || has_put;
+    let has_alloc = has_new_obj || has_put
+        || fa.insts.iter().any(|i| matches!(i.op, DecodedOp::Construct { .. } | DecodedOp::CallProp1 { .. }));
     let always_inline = !is_ctor && is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
@@ -498,6 +536,11 @@ fn emit_fast_leaf_inner(
             out,
             "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2;"
         );
+    }
+    if !is_ctor && let Some(predicate) = leaf_predicate::lower(fa) {
+        out.push_str(&predicate);
+        out.push_str("}\n");
+        return;
     }
     if has_alloc {
         let _ = writeln!(out, "    uint32_t _fl_np0 = vm->nursery_ptr;");
@@ -860,6 +903,16 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "      else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t){idx}u * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }} }}");
             }
 
+            // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — own data only, bail on getters and missing globals
+            DecodedOp::GetGlobalById { dst, ic, .. } => {
+                let _ = writeln!(out, "    {{ const uint8_t *_g = cage + vm->global_obj; uint64_t _h; memcpy(&_h, _g, 8);");
+                let _ = writeln!(out, "      const PicEntry *_e = &ics[{ic}u].entries[0]; uint32_t _cap = (uint32_t)_h >> 16;");
+                let _ = writeln!(out, "      if (__builtin_expect(!_e->shape_id || _e->shape_id != (uint32_t)(_h >> 32), 0)) FL_BAIL();");
+                let _ = writeln!(out, "      uint32_t _k = _e->kind_epoch & 0xffu, _slot = _e->slot;");
+                let _ = writeln!(out, "      if (_k == PIC_OWN_OVERFLOW) _slot += _cap; else if (_k != PIC_OWN_INLINE || _slot >= _cap) FL_BAIL();");
+                let _ = writeln!(out, "      if (!inline_read_own_slot(cage, _g, _cap, _slot, &r{dst})) FL_BAIL(); }}");
+            }
+
             DecodedOp::GetById { dst, obj, ic, .. } => {
                 let cse_id = if let Some(&existing) = cached_objs.get(&obj) {
                     existing
@@ -887,13 +940,13 @@ fn emit_fast_leaf_inner(
                     }
                     id
                 };
-                emit_fl_pic_load(out, dst, ic, cse_id);
+                emit_fl_pic_load(out, dst, ic, cse_id, first_field_use(fa, pc, dst));
             }
 
             DecodedOp::PutById { obj, val, ic, .. } => {
                 let _ = writeln!(out, "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "    {{ uint32_t _poff = (uint32_t)r{obj}; uint8_t *_po = cage + _poff; uint64_t _phdr; memcpy(&_phdr, _po, 8);");
-                let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & (0xffu | FLAG_FROZEN)) != CELL_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      uint32_t _psh = (uint32_t)(_phdr >> 32), _pic_ic = ((uint32_t)_phdr) >> 16; const Pic4 *_ppic = &ics[{ic}u];");
                 let _ = writeln!(out, "      int _pdone = 0;");
                 if is_ctor {
@@ -940,6 +993,19 @@ fn emit_fast_leaf_inner(
                 cached_objs.clear();
             }
 
+            DecodedOp::Construct { dst, base, argc: 0 } => {
+                // The Array intrinsic allocates only in the unpublished nursery.
+                // Roll it back with the receiver on any later constructor miss.
+                let _ = writeln!(out, "    if (r{base} != (PTAG_OBJECT | (uint64_t)vm->array_ctor) || !inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r{dst})) FL_BAIL();");
+            }
+            DecodedOp::CallProp0 { dst, obj, ic, .. }
+            | DecodedOp::CallProp1 { dst, obj, ic, .. } => {
+                let (bid, arg) = match inst.op {
+                    DecodedOp::CallProp1 { a0, .. } => ("BID_ARRAY_PUSH", format!("r{a0}")),
+                    _ => ("BID_ARRAY_POP", "ETAG_UNDEFINED".to_owned()),
+                };
+                let _ = writeln!(out, "    if (!aot_array_tail(vm, cage, &ics[{ic}u], r{obj}, {bid}, {arg}, &r{dst})) FL_BAIL();");
+            }
             DecodedOp::CallBuiltin { dst, bid: 550, base, argc: 2 } => {
                 let b1 = base + 1;
                 emit_fl_bin_arith(out, dst, base, b1, "+");
@@ -1131,34 +1197,93 @@ fn emit_fl_jstrict(out: &mut String, a: u8, b: u8, target: usize, negate: bool) 
     let _ = writeln!(out, "      if ({cond}) goto L_fl_pc_{target}; }}");
 }
 
-fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
-    let _ = writeln!(out, "    {{ const Pic4 *_pic = &ics[{ic}u];");
-    let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _fsh_{cse_id} && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _fic_{cse_id}, 1)) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[1].shape_id == _fsh_{cse_id} && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[2].shape_id == _fsh_{cse_id} && (_pic->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[2].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[2].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else if (_pic->entries[3].shape_id == _fsh_{cse_id} && (_pic->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[3].slot < _fic_{cse_id}) {{");
-    let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{cse_id} + 16 + (size_t)_pic->entries[3].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
-    let _ = writeln!(out, "      }} else {{");
-    let _ = writeln!(out, "          int _hit = 0;");
-    let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
-    let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _fsh_{cse_id}) {{");
-    let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
-    let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{");
-    let _ = writeln!(out, "                      uint32_t _rsl = (_kd == PIC_OWN_INLINE) ? _pic->entries[_k].slot : (_pic->entries[_k].aux_u32 + _pic->entries[_k].slot);");
-    let _ = writeln!(out, "                      uint64_t _ov_val; if (inline_read_own_slot(cage, _fo_{cse_id}, _fic_{cse_id}, _rsl, &_ov_val)) {{ r{dst} = _ov_val; _hit = 1; }}");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
-    let _ = writeln!(out, "                      r{dst} = ETAG_UNDEFINED; _hit = 1;");
-    let _ = writeln!(out, "                  }}");
-    let _ = writeln!(out, "                  break;");
-    let _ = writeln!(out, "              }}");
-    let _ = writeln!(out, "          }}");
-    let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
-    let _ = writeln!(out, "      }} }}");
+// A leaf already bails on non-numeric arithmetic or a non-object receiver.
+// Use that same guard at unpack time. No type information crosses a branch.
+fn first_field_use(fa: &FuncAnalysis, pc: usize, dst: u8) -> Option<DecodedOp> {
+    let start = fa.pc_to_idx[&pc] + 1;
+    for inst in &fa.insts[start..] {
+        if fa.label_pcs.contains(&inst.pc) || inst.op.jump_target().is_some() {
+            break;
+        }
+        let (uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        if uses.contains(dst) {
+            return Some(inst.op);
+        }
+        if defs.contains(dst) {
+            break;
+        }
+    }
+    None
+}
+
+// @ref LLP 0004#settled-decisions-post-blind-panel — speculative PIC load, no mutation before bailout
+fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, c: usize, consumer: Option<DecodedOp>) {
+    use DecodedOp::*;
+
+    let _ = writeln!(
+        out,
+        "    {{ const PicEntry *_fe = ics[{ic}u].entries;
+      if (__builtin_expect(_fe->shape_id != _fsh_{c}, 0)) {{
+          if (_fe[1].shape_id == _fsh_{c}) _fe++;
+          else if (_fe[2].shape_id == _fsh_{c}) _fe += 2;
+          else if (_fe[3].shape_id == _fsh_{c}) _fe += 3;
+          else FL_BAIL();
+      }}
+      uint32_t _ke = _fe->kind_epoch, _kd = _ke & 0xffu, _slot = _fe->slot, _sv;
+      if (__builtin_expect(_kd == PIC_OWN_INLINE && _slot < _fic_{c}, 1)) {{
+          memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_slot * 4u, 4);
+      }} else if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{
+          if (_kd == PIC_OWN_OVERFLOW) _slot += _fe->aux_u32;
+          if (!inline_read_own_sv(cage, _fo_{c}, _fic_{c}, _slot, &_sv)) FL_BAIL();
+      }} else if ((_ke >> 8) != (vm->proto_epoch & 0x00ffffffu)) FL_BAIL();
+      else if (_kd == PIC_PROTO_INLINE) {{
+          memcpy(&_sv, cage + _fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)_slot * 4u, 4);
+      }} else if (_kd == PIC_ABSENT) _sv = SV_UNDEFINED;
+      else FL_BAIL();"
+    );
+    match consumer {
+        Some(
+            GetById { obj, .. } | GetByVal { obj, .. } | GetByIdx { obj, .. } | PutById { obj, .. },
+        ) if obj == dst => {
+            let _ = writeln!(
+                out,
+                "      if (__builtin_expect((_sv & STAG_MASK) != STAG_OBJECT, 0)) FL_BAIL();"
+            );
+            let _ = writeln!(out, "      r{dst} = PTAG_OBJECT | (uint64_t)_sv;");
+        }
+        Some(
+            Eq { .. }
+            | Neq { .. }
+            | Lt { .. }
+            | Le { .. }
+            | Gt { .. }
+            | Ge { .. }
+            | Add { .. }
+            | AddN { .. }
+            | Sub { .. }
+            | SubN { .. }
+            | Mul { .. }
+            | MulN { .. }
+            | Div { .. }
+            | DivN { .. }
+            | Neg { .. }
+            | Mod { .. },
+        ) => {
+            let _ = writeln!(
+                out,
+                "      if (__builtin_expect((_sv & STAG_MASK) == STAG_SMI, 1)) r{dst} = f64_to_u64((double)((int32_t)_sv >> 3));"
+            );
+            let _ = writeln!(
+                out,
+                "      else if ((_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ double _d; memcpy(&_d, cage + (_sv & ~STAG_MASK) + 8, 8); r{dst} = f64_to_u64(_d); }}"
+            );
+            let _ = writeln!(out, "      else FL_BAIL();");
+        }
+        _ => {
+            let _ = writeln!(out, "      r{dst} = unpack_sv(cage, _sv);");
+        }
+    }
+    out.push_str("    }\n");
 }
 
 #[cfg(test)]
