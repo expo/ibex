@@ -112,6 +112,7 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 counted_loops.push(AotLoopEntry { pc: chunk.pc, kind: chunk.kind });
             }
         }
+        counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
 
         let mut missed_reasons = Vec::new();
         if !aot_compiled {

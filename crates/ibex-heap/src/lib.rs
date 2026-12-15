@@ -1463,3 +1463,6 @@ mod tests {
         assert!(heap.restore_snapshot_regions(&tpl, false, &old, Vec::new()).is_err());
     }
 }
+
+#[cfg(test)]
+mod live_cell_index_tests;

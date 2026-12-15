@@ -5,6 +5,35 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — AOT verification gates
 
+#[test]
+fn compact_native_call_preserves_last_use_operands_on_resume() {
+    // Ten sites select compact lowering. Extra arguments exercise the array
+    // ABI alongside the register ABI. lastIndex detects skipped or repeated calls.
+    let source = format!(
+        "function scan(re, a) {{ {} print(re.lastIndex); }} scan(/a/g, ['aaaaaaaaaaaaaaa']);",
+        "re.exec(a[0]); re.exec(a[0], 1, 2);".repeat(5)
+    );
+    let ibc = compile_js(&source);
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected, "10");
+    let dir = TempDir::new("compact_resume");
+    let bin = compile_resume_binary(&ibc, &dir);
+    for step in 1..=fuel + 1 {
+        let out = Command::new(&bin)
+            .args(["--step-fuel", &step.to_string(), "--print-fuel"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "step={step}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        let (spent, pauses) = parse_fuel_from_stderr(&err);
+        assert_eq!(spent, fuel, "step={step}");
+        if step < fuel {
+            assert!(pauses.unwrap() > 0);
+        }
+    }
+}
+
 #[path = "aot_integration_opt/fast_leaf_fields.rs"]
 mod fast_leaf_fields;
 
