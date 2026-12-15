@@ -97,7 +97,7 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
         let affine = crate::loop_opt::affine::plan_affine_loops(fa);
         for &pc in &fa.label_pcs {
             if let Some(&top) = fa.pc_to_idx.get(&pc)
-                && (affine.contains_key(&top) || crate::loop_opt_multi::cell_bounded(fa, top))
+                && (affine.contains_key(&top) || crate::loop_opt_multi::applies(fa, top))
                 && !counted_loops.iter().any(|lp| lp.pc == pc && lp.kind == "tiled_stencil")
             {
                 counted_loops.push(AotLoopEntry { pc, kind: "affine_array" });

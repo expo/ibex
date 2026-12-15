@@ -51,7 +51,7 @@ impl Heap {
         self.last_major_end = Some(Instant::now());
         self.retained_old = (busy && len > 0).then_some((start, len));
         if !busy && len > 0 {
-            self.cage.advise_dontneed(start as usize, len as usize);
+            self.cage.release_old(start, start + len);
         }
     }
 
@@ -60,7 +60,7 @@ impl Heap {
         if self.last_major_end.is_none_or(|t| t.elapsed() >= layout::RETAIN_OLD_WINDOW)
             && let Some((start, len)) = self.retained_old.take()
         {
-            self.cage.advise_dontneed(start as usize, len as usize);
+            self.cage.release_old(start, start + len);
         }
     }
 

@@ -549,3 +549,18 @@ Main gained an opt-in SSA JIT, in-place updates of private number boxes (LLP 003
 - **Nursery size.** `Heap::nursery_end` is again the allocation limit, as on main, and `old_a_start` ends the reservation. `GcProfile::Throughput` is chosen at construction because it needs a larger reservation; the compact profile keeps main's geometry.
 
 Where both sides had the same optimization, the branch now uses main's: the cell cache, direct `instanceof`, constructor arrays, first-use field loads, the RegExp constructor cache and the limit on global declarations.
+
+Two matchers depended on bytecode that main's compiler no longer emits. The versioned record traversal now tracks known nulls across branches (EarleyBoyer had fallen to 40% of its score together with the enlarged `instanceof` cache, whose old mask typed code still used), and the record filter is gone because nothing reached it. `loop_opt_multi` keeps captured bounds and loops with products; main's affine pass takes the rest.
+
+Four interleaved runs per engine (IB, BI, BI, IB) on the macOS ARM64 VM, release AOT, 512 MiB heap, lockdown off, no PGO, against Bun 1.5.0-canary.1+11f320e47 `build --compile --aot`. The geometric mean is 111.3% and no sample ranges overlap.
+
+| Benchmark | Ibex median | Bun median | Ibex / Bun |
+|---|---:|---:|---:|
+| NavierStokes | 209318 | 158565.5 | 132.0% |
+| DeltaBlue | 19660.5 | 17091.5 | 115.0% |
+| RegExp | 41429 | 36448.5 | 113.7% |
+| EarleyBoyer | 154754.5 | 143464.5 | 107.9% |
+| Richards | 121289 | 112663 | 107.7% |
+| Splay | 115892.5 | 107980 | 107.3% |
+| RayTrace | 403479 | 381649 | 105.7% |
+| Crypto | 131229.5 | 126692 | 103.6% |

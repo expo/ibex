@@ -435,7 +435,8 @@ pub(super) fn emit_function_inner(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
-    let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
+    let mut affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
+    affine_plan.retain(|&top, _| !crate::loop_opt_multi::applies(fa, top));
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
@@ -503,7 +504,7 @@ pub(super) fn emit_function_inner(
         }));
         // Multi-array affine loops handle captured cell bounds directly with
         // hoisted chunk guards; let them take priority over single-array TypedNumericLoop.
-        let affine_wins = captured && crate::loop_opt_multi::cell_bounded(fa, inst_idx);
+        let affine_wins = captured && crate::loop_opt_multi::applies(fa, inst_idx);
         let mut emit_loop = |out: &mut String, cl| {
             emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
         };
@@ -541,7 +542,7 @@ pub(super) fn emit_function_inner(
             crate::loop_opt_fill::emit_copy(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit(out, &ctx, inst_idx);
             crate::loop_opt_grid::emit_grid_loop(out, &ctx, inst_idx);
-            if crate::loop_opt_multi::cell_bounded(fa, inst_idx) {
+            if crate::loop_opt_multi::applies(fa, inst_idx) {
                 crate::loop_opt_multi::emit_affine_loop(out, &ctx, inst_idx);
             }
             crate::loop_opt_indexed::emit_indexed_loop(out, &ctx, inst_idx);

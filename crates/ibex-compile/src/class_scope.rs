@@ -1045,6 +1045,8 @@ pub(crate) fn compute_fn_flags(
         | Unit::GenReturn
         | Unit::GenThrow
         | Unit::AsyncRun
+        | Unit::AsyncTailExecutor(_)
+        | Unit::AsyncTailResolve(_)
         | Unit::AsyncExecutor
         | Unit::AsyncStep
         | Unit::AsyncFulfilled
@@ -1052,7 +1054,6 @@ pub(crate) fn compute_fn_flags(
         | Unit::AsyncGenNext
         | Unit::AsyncGenReturn
         | Unit::AsyncGenThrow
-        | Unit::AsyncGenRun
         | Unit::AsyncGenExecutor
         | Unit::AsyncGenStep
         | Unit::ModuleExportGetter(_) => {

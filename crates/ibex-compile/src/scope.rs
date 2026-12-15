@@ -51,8 +51,6 @@ pub(crate) struct AsyncGenHelpers {
     pub next: u16,
     pub ret: u16,
     pub throw: u16,
-    #[allow(dead_code)]
-    pub run: u16,
     pub executor: u16,
     pub step: u16,
 }
@@ -178,6 +176,8 @@ pub(crate) enum Unit<'a> {
     GenReturn,
     GenThrow,
     AsyncRun,
+    AsyncTailExecutor(u16),
+    AsyncTailResolve(u16),
     AsyncExecutor,
     AsyncStep,
     AsyncFulfilled,
@@ -185,7 +185,6 @@ pub(crate) enum Unit<'a> {
     AsyncGenNext,
     AsyncGenReturn,
     AsyncGenThrow,
-    AsyncGenRun,
     AsyncGenExecutor,
     AsyncGenStep,
     ModuleExportGetter(u16),
@@ -260,6 +259,8 @@ impl<'a> Unit<'a> {
             Self::GenReturn => "return",
             Self::GenThrow => "throw",
             Self::AsyncRun => "<async_run>",
+            Self::AsyncTailExecutor(_) => "<async_tail_executor>",
+            Self::AsyncTailResolve(_) => "<async_tail_resolve>",
             Self::AsyncExecutor => "<async_executor>",
             Self::AsyncStep => "<async_step>",
             Self::AsyncFulfilled => "<async_fulfilled>",
@@ -267,7 +268,6 @@ impl<'a> Unit<'a> {
             Self::AsyncGenNext => "next",
             Self::AsyncGenReturn => "return",
             Self::AsyncGenThrow => "throw",
-            Self::AsyncGenRun => "<async_gen_run>",
             Self::AsyncGenExecutor => "<async_gen_executor>",
             Self::AsyncGenStep => "<async_gen_step>",
             Self::ModuleExportGetter(_) => "<export_get>",
@@ -283,11 +283,12 @@ impl<'a> Unit<'a> {
             Self::IterSelf => Some((0, 0)),
             Self::GenReturn | Self::GenThrow => Some((1, 1)),
             Self::AsyncRun => Some((1, 0)),
+            Self::AsyncTailExecutor(_) => Some((2, 1)),
+            Self::AsyncTailResolve(_) => Some((1, 2)),
             Self::AsyncExecutor => Some((2, 2)),
             Self::AsyncStep => Some((2, 5)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
-            Self::AsyncGenRun => Some((3, 0)),
             Self::AsyncGenExecutor => Some((2, 3)),
             Self::AsyncGenStep => Some((2, 3)),
             _ => None,
@@ -348,6 +349,7 @@ pub(crate) struct Analysis<'a> {
     pub fns_raw_arguments: FxHashSet<u16>,
     pub fn_arguments_target: FxHashMap<u16, u16>,
     pub resumable: FxHashMap<u16, ResumableInfo>,
+    pub tail_executors: FxHashMap<u16, u16>,
     pub resumable_boxed_lets: FxHashSet<SymbolId>,
     pub array_boxed_cells: FxHashSet<SymbolId>,
     pub array_boxed_synths: FxHashSet<SynthId>,
@@ -527,6 +529,7 @@ impl<'a> Analysis<'a> {
             fns_raw_arguments: FxHashSet::default(),
             fn_arguments_target: FxHashMap::default(),
             resumable: FxHashMap::default(),
+            tail_executors: FxHashMap::default(),
             resumable_boxed_lets: FxHashSet::default(),
             array_boxed_cells: FxHashSet::default(),
             array_boxed_synths: FxHashSet::default(),
@@ -1221,7 +1224,9 @@ impl<'a> Analysis<'a> {
     }
 
     pub fn unit_name(&self, id: u16) -> &str {
-        if let Unit::ResumableDriver(outer) = self.functions[id as usize] {
+        if let Unit::ResumableDriver(outer) | Unit::AsyncTailResolve(outer) =
+            self.functions[id as usize]
+        {
             return self.unit_name(outer);
         }
         if let Some(name) = self.fn_names.get(&id) {
