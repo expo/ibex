@@ -1,6 +1,7 @@
 # AOT charges 2 fuel units less than the interpreter for f.call(this) on a method read from the prototype
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** The Rust fallback for .call and bound functions now charges the same call tick as the C forwarders
 **Systems:** AOT, VM
 **Author:** Krzysztof Magiera
 **Date:** 2026-12-13

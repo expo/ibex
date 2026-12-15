@@ -353,9 +353,31 @@ unsafe fn rooted_native(
                         .vm()
                         .make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
-                    scope
-                        .vm()
-                        .dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
+                    let vm = scope.vm();
+                    let target = match bid {
+                        BuiltinId::FunctionCall => live_this,
+                        BuiltinId::BoundCallback => match vm.roots.bound_callbacks.get(bound_cap as usize) {
+                            Some(crate::callbacks::BoundCallback::BoundFn { target, .. }) => *target,
+                            _ => Value::UNDEFINED,
+                        },
+                        _ => Value::UNDEFINED,
+                    };
+                    let enters_closure = target.is_object()
+                        && target.as_ptr().is_some_and(|p| {
+                            unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) }.kind() == Some(CellKind::Closure)
+                        });
+                    let res = vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap);
+                    // @ref LLP 0001#8 — the C forwarders charge the frame entry. Charge a declined
+                    // call once it is over, so the target never runs twice.
+                    if enters_closure
+                        && !vm.budget_exhausted()
+                        && !vm.memory_exhausted()
+                        && vm.charge_synchronous_fuel(1).is_err()
+                    {
+                        Err(Value::UNDEFINED)
+                    } else {
+                        res
+                    }
                 }
             }
             Some(CellKind::Proxy) => {

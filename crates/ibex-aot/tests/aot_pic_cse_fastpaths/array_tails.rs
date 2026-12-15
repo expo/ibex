@@ -130,7 +130,7 @@ Tree.prototype.insert = function (k) {
   this.root = n;
   this.size = this.size + 1;
   const f = this.m11;
-  return f() + this.size + (this.root.left === null ? 0 : this.root.left.k);
+  return f.call(this) + this.size + (this.root.left === null ? 0 : this.root.left.k);
 };
 const t = new Tree();
 let s = 0;
