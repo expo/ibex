@@ -57,6 +57,37 @@ pub(super) fn check_bytes(bytes: &[u8], expected: &str) {
 }
 
 #[test]
+fn async_without_suspension_keeps_captures_and_rejects_synchronous_throws() {
+    check(
+        r#"async function choose(x) {
+            let n = 1;
+            function read() { return x + ++n; }
+            if (x > 0) return read;
+            if (x < 0) return;
+        }
+        function benchMain() {
+            let log = '';
+            const read = async o => o.value;
+            choose(2).then(f => { log += f() + f(); });
+            choose(0).then(v => { log += v === undefined ? 'u' : 'x'; });
+            choose(-1).then(v => { log += v === undefined ? 'b' : 'x'; });
+            read({ get value() { log += 'g'; throw 7; } }).catch(e => { log += e; });
+            log += 's';
+            return Promise.resolve().then(() => log);
+        }"#,
+        "gs9ub7",
+    );
+    check(
+        r#"async function pick() {
+            const read = () => this.base + arguments[1];
+            return read();
+        }
+        function benchMain() { return {base: 5, pick}.pick(1, 7); }"#,
+        "12",
+    );
+}
+
+#[test]
 fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
     check(
         r#"async function copy(p) { return await p; }
@@ -90,6 +121,43 @@ fn terminal_await_queues_one_reaction_and_keeps_a_fresh_result() {
             return q.catch(x => x);
         }"#,
         "23",
+    );
+}
+
+#[test]
+fn terminal_await_keeps_early_completion_and_rejection_order() {
+    check(
+        r#"async function take(o) {
+            if (!o) return;
+            if (o.ready) return o.value;
+            return await o.read();
+        }
+        function benchMain() {
+            let log = '';
+            const p = Promise.resolve(7);
+            const q = take({ read() { log += 'r'; return p; } });
+            q.then(x => { log += x; });
+            take({ ready: true, value: 3 }).then(x => { log += x; });
+            take(null).then(x => { log += x === undefined ? 'u' : 'x'; });
+            take({ ready: true, get value() { throw 4; } }).catch(x => { log += x; });
+            return Promise.resolve().then(() => { log += 'a'; })
+                .then(() => log + (p === q));
+        }"#,
+        "r3u4a7false",
+    );
+    check(
+        r#"const choose = async (x, f) => {
+            const load = () => x + 1;
+            if (x) { if (x > 0) return load(); throw 6; }
+            return await f(load);
+        };
+        async function benchMain() {
+            const a = await choose(2);
+            const b = await choose(-1).catch(e => e);
+            const c = await choose(0, load => Promise.resolve(load()));
+            return a * 100 + b * 10 + c;
+        }"#,
+        "361",
     );
 }
 
