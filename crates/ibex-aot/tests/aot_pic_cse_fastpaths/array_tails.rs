@@ -99,7 +99,7 @@ console.log(s);
 "#;
     let c_src = verify_aot_parity("pic_proto_default_add", src, 17);
     assert!(c_src.contains("PIC_PROTO_INLINE && (_ke >> 8)"));
-    assert!(c_src.contains("_sl < _ic && aot_store_slot("));
+    assert!(c_src.contains("_sl < _ic && ibex_aot_store_slot("));
 }
 
 #[test]
