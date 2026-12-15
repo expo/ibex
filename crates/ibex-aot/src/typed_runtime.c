@@ -630,7 +630,7 @@ static TY_COLD int ty_check_inst(VmState *vm, unsigned c) {
     uint32_t props = rd_u32(cl + OFF_CL_PROPS);
     if (!props) return 0;
     uint32_t shape = rd_u32(cage + props + OFF_HDR_EXTRA);
-    const InstanceOfEntry *e = &vm->instanceof_cache[(shape * 2654435761u) & 15u];
+    const InstanceOfEntry *e = instanceof_entry(vm, shape);
     if (rd_u32(cl + OFF_CL_PROTO) != vm->function_proto || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch) return 0;
     ty_iok[c] = 1u;
     return 1;
@@ -657,7 +657,7 @@ static TY_COLD uint32_t ty_inst_dyn(VmState *vm, const uint8_t *cage, uint32_t v
     if (!props) return 2u;
     const uint8_t *p = cage + props;
     uint32_t shape = rd_u32(p + OFF_HDR_EXTRA);
-    const InstanceOfEntry *e = &vm->instanceof_cache[(shape * 2654435761u) & 15u];
+    const InstanceOfEntry *e = instanceof_entry(vm, shape);
     if (*p != CELL_OBJECT || !shape || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch || e->proto_slot >= (rd_u32(p) >> 16)) return 2u;
     if ((v & STAG_MASK) != STAG_OBJECT || !v) return 0u;
     uint32_t proto = rd_u32(p + OFF_OBJ_SLOTS + 4u * e->proto_slot);

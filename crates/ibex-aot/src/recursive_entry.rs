@@ -74,7 +74,7 @@ fn record_region(
     start: usize,
     primitive_reject: bool,
 ) -> Option<String> {
-    use crate::analyze::op_use_def;
+    use crate::analyze::{RegSet, op_use_def};
     use std::collections::{BTreeMap, BTreeSet};
 
     let f = ctx.fa;
@@ -88,6 +88,7 @@ fn record_region(
     let mut joins = BTreeSet::new();
     let mut loads = 0;
     let mut returns = 0;
+    let mut nulls = RegSet::EMPTY;
     for _ in 0..32 {
         let Some(i) = reachable.pop_first() else {
             break;
@@ -96,6 +97,7 @@ fn record_region(
         let pc = inst.pc;
         if joins.contains(&pc) {
             writeln!(body, "record_{pc}: ;").ok()?;
+            nulls = RegSet::EMPTY;
         }
         match inst.op {
             GetById { dst, obj, atom, ic } if obj == x || obj == y => {
@@ -132,8 +134,7 @@ fn record_region(
             | JStrictNeq { a, b, .. } => {
                 // Raw identity works for pairs of object references.
                 // A comparison with null needs no other type proof.
-                if !matches!(f.insts[i-1].op, LoadNull(r) if (r==a || r==b) && !joins.contains(&pc))
-                {
+                if !nulls.contains(a) && !nulls.contains(b) {
                     writeln!(body, "            if ((v[{a}]|v[{b}])&7u) break;").ok()?;
                 }
                 let op = if matches!(inst.op, StrictEq { .. } | JStrictEq { .. }) {
@@ -179,6 +180,10 @@ fn record_region(
         let written = op_use_def(inst.op, f.meta.num_regs).1;
         if written.contains(x) || written.contains(y) {
             return None;
+        }
+        nulls = nulls.difference(written);
+        if let LoadNull(dst) = inst.op {
+            nulls.insert(dst);
         }
         reachable.insert(i + 1);
     }

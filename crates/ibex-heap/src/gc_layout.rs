@@ -104,6 +104,16 @@ impl super::Heap {
         Ok(heap)
     }
 
+    /// A major starts a new survival sample at the default nursery size.
+    pub(super) fn reset_survival(&mut self) {
+        self.charged_after_major = self.charged_bytes();
+        self.pretenure_credit = 0;
+        self.pretenure_renew = (0, 0);
+        self.pretenured_since_minor = false;
+        self.low_survival_streak = 0;
+        self.nursery_end = self.old_a_start.min(self.nursery_start + super::DEFAULT_NURSERY_BYTES);
+    }
+
     /// Adapt the nursery and the pretenuring credit to what a finished minor promoted.
     pub(super) fn resample_survival(&mut self, scan_start: u32) {
         // Resample survival only when the nursery actually saw the workload (not while
@@ -137,6 +147,7 @@ impl super::Heap {
         } else {
             self.low_survival_streak = 0;
         }
+        self.pretenured_since_minor = false;
     }
 }
 
@@ -146,8 +157,11 @@ impl super::Heap {
     /// The caller must use the same layout for snapshot validation and construction.
     pub fn growable_layout(max_heap_bytes: usize) -> Result<HeapLayout, &'static str> {
         let mut layout = Self::compute_layout(max_heap_bytes)?;
-        const EXTRA: u32 = 7 * super::DEFAULT_NURSERY_BYTES;
-        if layout.old_space_size > super::GROWTH_FLOOR && layout.cage_len <= (u32::MAX - EXTRA) as usize {
+        // Keep the widened nursery within one eighth of the heap cap.
+        // The separate old-generation collection target need not be active.
+        const WIDE: u32 = 8 * super::DEFAULT_NURSERY_BYTES;
+        const EXTRA: u32 = WIDE - super::DEFAULT_NURSERY_BYTES;
+        if WIDE <= layout.old_space_size / 8 && layout.cage_len <= (u32::MAX - EXTRA) as usize {
             // Both starts are below cage_len. No page is touched by the reservation.
             layout.old_a_start += EXTRA;
             layout.old_b_start += EXTRA;
@@ -163,7 +177,7 @@ impl super::Heap {
 
     /// @ref LLP 0029#3.5 — sample only completed, almost full minor collections.
     pub(super) fn consider_nursery_growth(&mut self, previous_top: u32, scan_start: u32) {
-        if self.nursery_end == self.old_a_start {
+        if self.gc_profile == GcProfile::Throughput || self.nursery_end == self.old_a_start {
             return;
         }
         let used = previous_top - self.nursery_start;

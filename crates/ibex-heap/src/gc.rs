@@ -82,7 +82,7 @@ pub struct Heap {
     pub template_ptr: u32,
     pub nursery_start: u32,
     pub nursery_end: u32,
-    /// Consecutive low-survival minor GCs (grows `nursery_end` only on sustained transient workloads).
+    /// Consecutive minor GCs that promoted little.
     low_survival_streak: u8,
     pub nursery_ptr: u32,
     /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
@@ -149,8 +149,7 @@ pub struct Heap {
     /// Charged bytes left by the last major GC.
     charged_after_major: usize,
     pub(crate) pretenured_since_minor: bool,
-    /// Size of the last credit grant and how many more times it may be renewed without a
-    /// new nursery sample.
+    /// Size of the last credit grant and how often it may be renewed without a new sample.
     pub(crate) pretenure_renew: (u32, u8),
     /// End of the last major GC and the from-space range it kept committed for reuse.
     pub(crate) last_major_end: Option<Instant>,
@@ -405,21 +404,30 @@ impl Heap {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prefault_range(&self) -> Option<usize> {
+        let length = (self.old_a_start - TEMPLATE_END) as usize + 2 * 1024 * 1024;
+        (!self.cage.is_hardened_va() && self.nursery_start == TEMPLATE_END
+            && self.nursery_end == TEMPLATE_END + DEFAULT_NURSERY_BYTES
+            && self.old_space_size >= 2 * 1024 * 1024
+            && TEMPLATE_END as usize + length <= self.cage.len()).then_some(length)
+    }
+
+    /// @ref LLP 0029#3.5 — batch ordinary faults even on a fragmented host.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub fn prefault_base_pages(&self) {
+        if self.prefault_range().is_some() {
+            self.cage.suppress_hints();
+            self.prefault_old.set(true);
+        }
+    }
+
     /// Prefer large pages for the reserved nursery and the first 2 MiB of promotions.
     /// Call before the first allocation. Unsupported advice leaves normal paging in place.
     /// @ref LLP 0001#3.2 — heap geometry and physical page use are independent
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn prefer_huge_pages(&self) {
-        const PROMOTIONS: u32 = 2 * 1024 * 1024;
-        let length = (self.old_a_start - TEMPLATE_END) as usize + PROMOTIONS as usize;
-        if self.cage.is_hardened_va()
-            || self.nursery_start != TEMPLATE_END
-            || self.nursery_end != TEMPLATE_END + DEFAULT_NURSERY_BYTES
-            || self.old_space_size < PROMOTIONS
-            || TEMPLATE_END as usize + length > self.cage.len()
-        {
-            return;
-        }
+        let Some(length) = self.prefault_range() else { return };
         self.prefault_old.set(true);
         // SAFETY: Both ends are page aligned and inside the owned anonymous
         // mapping. This changes neither permissions nor the contents.
@@ -1053,13 +1061,10 @@ impl Heap {
         }
         self.ept.clear_borrowed_arena();
         self.resample_survival(scan_start);
-        self.pretenured_since_minor = false;
         self.minor_gcs += 1;
         self.release_retained_old();
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        if self.gc_profile == GcProfile::Compact {
-            self.consider_nursery_growth(old_nursery_ptr, scan_start);
-        }
+        self.consider_nursery_growth(old_nursery_ptr, scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1455,13 +1460,8 @@ impl Heap {
             self.nursery_hwm = self.nursery_start;
         }
 
-        self.charged_after_major = self.charged_bytes();
-        self.pretenure_credit = 0;
-        self.pretenure_renew = (0, 0);
-        self.pretenured_since_minor = false;
-        self.low_survival_streak = 0;
         // Release the high-water mark using the previous full extent before shrinking.
-        self.nursery_end = self.old_a_start.min(self.nursery_start + DEFAULT_NURSERY_BYTES);
+        self.reset_survival();
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);

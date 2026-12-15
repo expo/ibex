@@ -481,6 +481,10 @@ extern IbexAotFn ibex_slow_jit_osr(VmState *vm, CallFrame *fp, uint32_t osr_pc) 
 #endif
 extern int32_t ibex_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const IbexAotFn *fns_ptr, size_t num_fns);
 
+/* One probe for every reader: the table size is `INSTANCEOF_CACHE_LEN` in abi.rs. */
+IBEX_ALWAYS_INLINE const InstanceOfEntry *instanceof_entry(const VmState *vm, uint32_t shape) {
+    return &vm->instanceof_cache[(shape * 2654435761u) & 63u];
+}
 IBEX_ALWAYS_INLINE uint16_t rd_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 IBEX_ALWAYS_INLINE int16_t rd_i16(const uint8_t *p) { int16_t v; memcpy(&v, p, 2); return v; }
 IBEX_ALWAYS_INLINE uint32_t rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }

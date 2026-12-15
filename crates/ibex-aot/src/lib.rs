@@ -291,8 +291,8 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             }
         }
     }
-    let mut method_targets = std::collections::BTreeMap::new();
-    let upval_fn_hints = direct_call::infer_call_hints(&view, nf, &analyses, &compiled_fns, &mut method_targets);
+    let method_targets = direct_call::infer_method_targets(&view, nf, &analyses, &compiled_fns);
+    let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled) } else { None };
     Ok(PreparedModule {
         view,

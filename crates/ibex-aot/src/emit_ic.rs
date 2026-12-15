@@ -577,7 +577,7 @@ pub(crate) fn emit_get_global_by_id(
     let _ = writeln!(out, "          if (_kd == PIC_OWN_OVERFLOW) {{ uint32_t _ov, _ovl; memcpy(&_ov, _g + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (_ov != 0u && _sl < _ovl) {{ memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }}");
     let _ = writeln!(out, "          if (0) {{ L_sv_{inst_idx}: r{dst} = unpack_sv(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "      }} else if (__builtin_expect(_pic->entries[3].shape_id != 0u, 0)) {{");
-    let own = if (ctx.large_unselected || ctx.frame_backed) && !crate::emit::emit_call::recursive_builder(ctx) {
+    let own = if (ctx.large_unselected || ctx.frame_backed) && !crate::emit::emit_call::call_targets::recursive_builder(ctx) {
         String::new()
     } else {
         format!("{prefix}_global_own_get(vm,cage,_g,_sh,_gic,{atom}u,&_mv) || ")
