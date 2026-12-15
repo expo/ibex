@@ -747,3 +747,23 @@ fn boxed_array_overwrites_across_snapshot_and_gc() {
     }
     assert_eq!(fuels[0], fuels[1]);
 }
+
+// @ref LLP 0031.000#transition — growth past the end is not a demotion, and inline fractions are numbers.
+#[test]
+fn array_grown_from_the_end_packs_after_overwrites() {
+    use ibex_compile::{CompileOptions, compile_source};
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let src = r#"
+        const a = globalThis.buf = [1.5];
+        for (let i = 127; i >= 0; --i) a[i] = 0;
+        for (let k = 0; k < 2; ++k) for (let i = 0; i < 128; ++i) a[i] = i + 0.25;
+        for (let i = 0; i < 128; ++i) if (a[i] !== i + 0.25) throw "lost entry";
+    "#;
+    vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+    let ptr = vm.get_global("buf").as_ptr().unwrap();
+    // SAFETY: the global roots the array and no allocation occurs during this read.
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    assert_eq!(hdr.aux(), ElementsKind::PackedDouble as u16);
+}

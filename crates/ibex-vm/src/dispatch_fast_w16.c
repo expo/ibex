@@ -44,7 +44,7 @@ static void maybe_pack_doubles(VmState *vm, uint8_t *cage, uint8_t *obj, uint8_t
     for (uint32_t i = len; i-- > 0;) {
         uint32_t sv;
         memcpy(&sv, sva + 16 + 4u * i, 4);
-        if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE) return;
+        if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE && !sv_is_fraction(sv)) return;
         uint64_t bits = unpack_sv(cage, sv);
         memcpy(dst + 16 + 8u * i, &bits, 8);
     }
@@ -67,7 +67,7 @@ int ibex_sample_array_store(VmState *vm, uint8_t *cage, uint8_t *obj, uint32_t s
     uint8_t *sva = cage + st;
     memcpy(sva + 16 + (size_t)idx * 4u, &sv, 4);
     check_write_barrier(vm, cage, st, sv);
-    if ((sv & STAG_MASK) == STAG_BOXED_DOUBLE) {
+    if ((sv & STAG_MASK) == STAG_BOXED_DOUBLE || sv_is_fraction(sv)) {
         uint32_t len;
         memcpy(&len, sva + 8, 4);
         maybe_pack_doubles(vm, cage, obj, sva, len);

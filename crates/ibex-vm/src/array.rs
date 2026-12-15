@@ -286,7 +286,7 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
                         .extra as usize
                 }
             };
-            array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap))?;
+            array_transition_double_to_values(vm, arr_ptr, ElementsKind::HoleyValues, len.min(cap), true)?;
         }
         vm.root_at(saved).as_ptr().unwrap()
     };
@@ -371,6 +371,7 @@ fn array_transition_double_to_values(
     arr_ptr: HeapPtr32,
     new_kind: ElementsKind,
     min_cap: usize,
+    spent: bool,
 ) -> Result<(), OutOfMemory> {
     let mut scope = vm.root_scope();
     let vm = scope.vm();
@@ -393,7 +394,7 @@ fn array_transition_double_to_values(
         (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
         (*dst).len = old_len as u32;
         // @ref LLP 0031.000#transition — do not repeatedly promote a demoted backing.
-        (*dst).pad = u32::MAX;
+        (*dst).pad = if spent { u32::MAX } else { 0 };
         let dst_elems = core::slice::from_raw_parts_mut(
             dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
             cap as usize,
@@ -507,7 +508,10 @@ pub fn array_set(
             };
             let is_sparse = idx >= cap_now && is_sparse_index(idx, cap_now);
             let target_cap = if is_sparse { cap_now } else { idx + 1 };
-            array_transition_double_to_values(vm, arr_ptr, new_kind, target_cap)?;
+            // A number stored past the end is growth, like the fresh backing below. Filling
+            // from the end (`while (--i >= 0) a[i] = 0`) is dense again after the last store.
+            let spent = idx <= cur_len || !val.is_number();
+            array_transition_double_to_values(vm, arr_ptr, new_kind, target_cap, spent)?;
         }
     }
 
@@ -654,6 +658,7 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) -> Result
                 arr_ptr,
                 ElementsKind::HoleyValues,
                 old_len as usize,
+                true,
             );
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             vm.pop_roots(saved);

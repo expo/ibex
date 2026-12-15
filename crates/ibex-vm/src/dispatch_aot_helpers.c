@@ -862,14 +862,15 @@ static __attribute__((noinline)) void aot_try_pack_filled_array(
     memcpy(&props, cage + off + OFF_ARR_PROPS, 4);
     memcpy(&sl, cage + st + OFF_SVA_LEN, 4);
     memcpy(&scanned, cage + st + OFF_SVA_PAD, 4);
-    if (props || sl != len || scanned) return;
+    /* Smaller values are maybe_pack_doubles' sample count, not a failed proof. */
+    if (props || sl != len || scanned == UINT32_MAX) return;
     uint32_t dst = vm->nursery_ptr, size = OFF_DA_ELEMS + len * 8u;
     if (size > vm->nursery_size / 4u || dst > vm->nursery_end || size > vm->nursery_end - dst) return;
     for (uint32_t i = 0; i < len; ++i) {
         uint32_t sv;
         memcpy(&sv, cage + st + OFF_SVA_SLOTS + (size_t)i * 4u, 4);
         if ((sv & STAG_MASK) != STAG_SMI && (sv & STAG_MASK) != STAG_BOXED_DOUBLE && !sv_is_fraction(sv)) {
-            scanned = 1u;
+            scanned = UINT32_MAX;
             memcpy(cage + st + OFF_SVA_PAD, &scanned, 4);
             return;
         }
