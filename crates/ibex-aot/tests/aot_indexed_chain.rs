@@ -1225,14 +1225,16 @@ fn region_calls_do_not_reuse_the_callee_of_an_unsupported_call() {
     check_program(
         r#"
         var two = { run: function(n) { return n * 2; } }, three = { run: function(n) { return n * 3; } };
+        function Sum() { this.value = 0; }
+        Sum.prototype.unit = 1;
         function pick(o, list, limit) {
-            var sum = 0;
+            var sum = new Sum();
             for (var i = 0; i < list.length; i++) {
                 if (i > limit) return o.missing(i);
                 var item = list[i], run = item.run;
-                sum += run(i);
+                sum.value += run(i);
             }
-            return sum;
+            return sum.value;
         }
         var list = [two, three, two, three, three], out = 0;
         for (var k = 0; k < 400; k++) out += pick(two, list, 9);
@@ -1241,4 +1243,43 @@ fn region_calls_do_not_reuse_the_callee_of_an_unsupported_call() {
         // The stale callee was uninitialized, so only optimized builds printed a wrong sum.
         &["= spec_fid(cx, x0_r"],
     );
+}
+
+// @ref LLP 0033#4-the-region-compiler — an unsupported `new` must not fall into the next block
+#[test]
+fn region_stops_at_an_unsupported_constructor() {
+    check_program(
+        r#"
+        function Sum() { this.value = 1; }
+        function pick(list, make) {
+            var s = 5;
+            for (var i = 0; i < list.length; i++) {
+                if (make) s = new Sum();
+                if (list[i] > 100) return s;
+            }
+            return s;
+        }
+        var total = 0;
+        for (var k = 0; k < 300; k++) { var r = pick([1, 2, 3], k & 1); total += typeof r === "object" ? r.value : 10; }
+        print(total);
+        "#,
+        &[],
+    );
+}
+
+// @ref LLP 0033#4-the-region-compiler — regions pay off by removing allocations
+#[test]
+fn only_functions_that_allocate_get_a_region() {
+    let has_region = |read: &str| {
+        let source = format!(
+            "function Pair(a, b) {{ this.a = a; this.b = b; }} Pair.prototype.c = 0;
+            function next(p) {{ return new Pair(p.a + 1, p.b); }}
+            function sum(list) {{ var s = 0; for (var i = 0; i < list.length; i++) s += {read}.a; return s; }}
+            print(sum([{{ a: 1, b: 2 }}]));"
+        );
+        let ibc = compile_source(&source, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+        emit_c_module(&ibc).unwrap().contains("int ibex_aot_spec_entry_3(")
+    };
+    assert!(!has_region("list[i]"));
+    assert!(has_region("next(list[i])"));
 }

@@ -292,6 +292,7 @@ impl<'m> Gen<'m> {
             DecodedOp::Construct { dst, base, argc } => {
                 let args: Vec<(String, Ty)> = (0..argc).map(|k| self.rd(f, st, base + 2 + k)).collect();
                 let Some((e, t)) = self.construct(f, pc, st, base, &args) else { return false };
+                self.clone_allocs.insert(self.cur_clone);
                 self.set_reg(f, st, dst, &e, t);
             }
             DecodedOp::Throw(_) | DecodedOp::ThrowError { .. } => {

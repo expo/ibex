@@ -39,8 +39,8 @@ fn root_candidates(model: &model::Model, view: &ModuleView<'_>, compiled: &[bool
         {
             continue;
         }
-        // Entries cost a context setup: worth it only where the region removes allocations or
-        // runs a loop (tiny call-only wrappers are faster as generic code).
+        // Entries cost a context setup: only a `new` or a loop can be worth it (tiny call-only
+        // wrappers are faster as generic code). `build` then drops loops that never allocate.
         let n = fa.insts.len();
         let busy = fa.insts.iter().enumerate().any(|(i, inst)| {
             matches!(inst.op, D::Construct { .. })
@@ -77,11 +77,13 @@ pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool]) -> O
     if cands.is_empty() {
         return None;
     }
-    // First compile every candidate, then keep the roots that do not bail on their own effects.
+    // First compile every candidate, then keep the roots that do not bail on their own effects
+    // and remove allocations: a loop that only reads the heap is faster as generic code.
     let eligible: Vec<u32> = {
         let mut g = Gen::new(&model, view, prefix);
         let clones = run_passes(&mut g, &cands)?;
-        cands.iter().zip(&clones).filter(|(_, c)| g.clone_effects[**c as usize] == 0).map(|(r, _)| *r).collect()
+        let allocs = g.allocating_clones();
+        cands.iter().zip(&clones).filter(|(_, c)| g.clone_effects[**c as usize] == 0 && allocs.contains(c)).map(|(r, _)| *r).collect()
     };
     if eligible.is_empty() {
         return None;

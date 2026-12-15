@@ -97,8 +97,10 @@ into the join's merge site the same way, so one heap return path (`return scene.
 does not send every local of the class to the arena. Escapes seen in a pass that discovered a new
 merge site are retried: that pass's joins mixed sites the merge has not renamed yet.
 
-Entries are generated only for functions that allocate or loop and whose own frame performs no
-write the region cannot defer; small call-only wrappers stay generic. `IBEX_AOT_NO_SPEC=1`
+Entries are generated only for functions that create objects, directly or in an inlined or cloned
+callee, and whose own frame performs no write the region cannot defer. Small call-only wrappers
+stay generic, and so do loops that only read the heap: a region made such a loop about 1.6 times
+slower. `IBEX_AOT_NO_SPEC=1`
 turns the tier off for comparison.
 
 Each region invocation keeps a validity byte for each path and each compiled clone in the same table. A clone with at least four required paths marks its group valid only after all guards succeed. A deferred store that invalidates paths clears the group bytes alongside the individual bytes. Conditional paths remain lazy. A clone whose reads are invariant may refer directly to the shared value after checking its validity. Other clones copy the value into a temporary before a later write can invalidate it.

@@ -43,6 +43,7 @@ impl<'m> Gen<'m> {
                 c
             }
         };
+        self.clone_calls.insert((self.cur_clone, cid));
         self.field_reads += 1;
         let ckey = self.frame_key(u32::MAX, cid as usize, fn_id);
         let mut call = format!("{}_sc{cid}(cx", self.prefix);

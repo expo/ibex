@@ -231,6 +231,9 @@ pub(crate) struct Gen<'m> {
     /// Root effect bails per clone (root clones are entries).
     pub clone_effects: Vec<u32>,
     pub clone_bodies: Vec<String>,
+    /// Clones that contain a `new`, and (caller, callee) pairs of clones.
+    clone_allocs: BTreeSet<u32>,
+    clone_calls: BTreeSet<(u32, u32)>,
 }
 
 pub(super) fn ctype(s: Store) -> &'static str {
@@ -327,9 +330,23 @@ impl<'m> Gen<'m> {
             used_rets: HashMap::new(),
             clone_effects: Vec::new(),
             clone_bodies: Vec::new(),
+            clone_allocs: BTreeSet::new(),
+            clone_calls: BTreeSet::new(),
         };
         g.setup_snaps();
         g
+    }
+
+    /// Clones that create objects themselves or through a clone they call.
+    pub(crate) fn allocating_clones(&self) -> BTreeSet<u32> {
+        let mut all = self.clone_allocs.clone();
+        loop {
+            let callers: Vec<u32> = self.clone_calls.iter().filter(|(a, b)| all.contains(b) && !all.contains(a)).map(|c| c.0).collect();
+            if callers.is_empty() {
+                return all;
+            }
+            all.extend(callers);
+        }
     }
 
     /// Clone used as the entry of root `fn_id` (all parameters are heap values).
@@ -387,6 +404,8 @@ impl<'m> Gen<'m> {
         self.read_absent.clear();
         self.clone_bodies.clear();
         self.clone_effects.clear();
+        self.clone_allocs.clear();
+        self.clone_calls.clear();
         let mut i = 0;
         while i < self.clones.len() {
             self.emit_clone(i as u32);
@@ -1098,6 +1117,8 @@ impl<'m> Gen<'m> {
                 self.emit(&format!("/* f{} {}: {:?} */", f.fn_id, pc, inst.op));
             }
             if !self.lower(f, fa, idx, st, clone) {
+                // Unsupported cases may stop without a jump. Never run into the next label.
+                self.bail();
                 cur = None;
             }
         }
