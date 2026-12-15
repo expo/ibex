@@ -7,7 +7,7 @@
 //! region-local object, and anything the region cannot do without side effects or without
 //! a guess it can check becomes `goto L_bail`: the generic code then re-runs the whole call.
 //!
-//! @ref LLP 0031#4-the-region-compiler — multi-pass emission and bail-by-re-execution
+//! @ref LLP 0033#4-the-region-compiler — multi-pass emission and bail-by-re-execution
 
 use super::model::{AVal, Model};
 use super::ty::{Hint, NO_GRP, Store, Ty, conv};
@@ -1233,7 +1233,7 @@ impl<'m> Gen<'m> {
             }
         }
         // Heap parameters keep their value for this frame instance: cache loads from them.
-        // @ref LLP 0031#4-the-region-compiler — per-frame invariant loads
+        // @ref LLP 0033#4-the-region-compiler — per-frame invariant loads
         let slots = std::iter::once(nregs).chain(0..nparams.min(args.len()));
         for (k, slot) in slots.enumerate().take(64) {
             if st[slot] == Ty::Heap(Hint::None) {

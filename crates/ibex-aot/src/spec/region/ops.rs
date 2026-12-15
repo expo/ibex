@@ -1,6 +1,6 @@
 //! Instruction lowering for speculative regions: values, property access, stores, `new`.
 //!
-//! @ref LLP 0031#4-the-region-compiler — instruction lowering
+//! @ref LLP 0033#4-the-region-compiler — instruction lowering
 
 use super::*;
 
@@ -259,7 +259,7 @@ impl<'m> Gen<'m> {
                     // Heap arrays do not change inside a region either: memoize by (array, index).
                     let m = self.memo();
                     if self.snaps_on() {
-                        // Elements may be scene objects: convert them to snapshots (LLP 0031 §5).
+                        // Elements may be scene objects: convert them to snapshots (LLP 0033 §5).
                         self.emit(&format!("if (__builtin_expect(!{}_idx_snap(cx, {e}, {ke}, {m}u, &{r}), 0)) SPEC_BAIL;", self.prefix));
                         self.set_reg(f, st, dst, &r, Ty::Val);
                         return true;
@@ -393,7 +393,7 @@ impl<'m> Gen<'m> {
             return format!("cx->pv[{n}]");
         }
         if self.local_paths {
-            // @ref LLP 0031#4-the-region-compiler — read the shared memo
+            // @ref LLP 0033#4-the-region-compiler — read the shared memo
             // only after its guard succeeds, including on cold branches.
             self.emit(&format!(
                 "if (__builtin_expect(!cx->pok[{n}], 0)) {{ uint64_t _v; if (!{}_sp{n}(cx, &_v)) SPEC_BAIL; }}",
@@ -422,7 +422,7 @@ impl<'m> Gen<'m> {
 
     /// A fresh heap read memo site: the heap is invariant during a region, so reads are memoized
     /// per site by object for the whole region invocation.
-    /// @ref LLP 0031#3-pure-regions-bail-by-re-execution — memo valid for one entry's epoch
+    /// @ref LLP 0033#3-pure-regions-bail-by-re-execution — memo valid for one entry's epoch
     pub(super) fn memo(&mut self) -> u32 {
         self.memos += 1;
         self.memos - 1
@@ -845,7 +845,7 @@ impl<'m> Gen<'m> {
         let p = &self.prefix;
         // Fields the constructor stores before reading any field are present from birth: their
         // stores need no presence update.
-        // @ref LLP 0031#4-the-region-compiler — presence at allocation
+        // @ref LLP 0033#4-the-region-compiler — presence at allocation
         let born = self.born_present.get(&site).copied().unwrap_or(0);
         self.emit(&format!(
             "{o} = spec_new(cx, {cls}u, {p}_SPEC_NF{cls}, (uint32_t){pv}, (uint32_t){ce}); if (__builtin_expect(!{o}, 0)) SPEC_BAIL;"

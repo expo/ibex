@@ -3,7 +3,7 @@
 //! A region never runs getters, never allocates in the cage and never writes the heap, so it
 //! can bail out at any point and let the generic AOT code re-execute the call from scratch.
 //!
-//! @ref LLP 0031#3-pure-regions-bail-by-re-execution — lookups that cannot run JS or allocate
+//! @ref LLP 0033#3-pure-regions-bail-by-re-execution — lookups that cannot run JS or allocate
 
 #![allow(clippy::missing_safety_doc)]
 

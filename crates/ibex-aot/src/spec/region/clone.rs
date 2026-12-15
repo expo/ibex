@@ -1,7 +1,7 @@
 //! Calls lowered as typed clones: one C function per (callee, parameter types), local objects
 //! passed and returned by value.
 //!
-//! @ref LLP 0031#4-the-region-compiler — typed clones
+//! @ref LLP 0033#4-the-region-compiler — typed clones
 
 use super::*;
 

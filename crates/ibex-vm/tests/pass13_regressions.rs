@@ -246,6 +246,31 @@ fn a3_instanceof_cache_respects_has_instance_and_prototype_accessors_and_proxies
 }
 
 #[test]
+fn regexp_split_observes_species_after_warmup_and_converts_numeric_limits() {
+    let out = run_js_with_cfg(
+        r#"
+        function split() { return "a b".split(/\s+/).join("|"); }
+        split();
+        let hits = 0;
+        Object.defineProperty(RegExp, Symbol.species, {
+            configurable: true, get() { hits++; return RegExp; }
+        });
+        print([split(), split(), hits].join(";"));
+        "#,
+        VmConfig { lockdown: false, ..VmConfig::default() },
+    );
+    assert_eq!(out, "a|b;a|b;2");
+    let out = run_js_with_cfg(
+        r#"
+        const re = /(b)/;
+        print(["abc".split(re, -1), "abc".split(re, 4294967297), "abc".split(/b/y)].map(x => x.join("|")).join(";"));
+        "#,
+        VmConfig::default(),
+    );
+    assert_eq!(out, "a|b|c;a;a|c");
+}
+
+#[test]
 fn a4_regexp_split_respects_deleted_species_and_reparented_regexp_ctor() {
     let out = run_js_with_cfg(
         r#"
@@ -273,6 +298,31 @@ fn a4_regexp_split_respects_deleted_species_and_reparented_regexp_ctor() {
         },
     );
     assert_eq!(out, "a|b|c:1");
+}
+
+#[test]
+fn a4_regexp_split_guards_do_not_invoke_getters_or_bypass_overrides() {
+    let out = run_js_with_cfg(
+        r#"
+        const re = /[,;]+/;
+        "a,b".split(re);
+        const split = RegExp.prototype[Symbol.split];
+        RegExp.prototype[Symbol.split] = () => "custom";
+        print("a,b".split(re));
+        RegExp.prototype[Symbol.split] = split;
+        let calls = 0;
+        Object.defineProperty(RegExp, Symbol.species, {
+            get() { calls++; return RegExp; },
+        });
+        print("a,b".split(re).join("|"));
+        print(calls);
+        "#,
+        VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        },
+    );
+    assert_eq!(out, "custom\na|b\n1");
 }
 
 #[test]

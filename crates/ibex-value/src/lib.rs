@@ -3,7 +3,10 @@
 //! @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — register & heap value layouts
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 1 bit-level disjointness
 
+mod number;
 pub mod value_core;
+
+pub use number::{js_f64_to_exponential, js_f64_to_string};
 
 pub use crate::value_core::{
     CANONICAL_NAN_BITS, ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL,
@@ -462,7 +465,7 @@ impl SmallValue {
             let n = v.as_f64_unchecked();
             if let Some(sv) = Self::try_from_f64_smi(n) {
                 Ok(sv)
-            } else if n > 0.0 && n < 1.0 {
+            } else if cfg!(not(feature = "boxed-fractions")) && n > 0.0 && n < 1.0 {
                 let scaled = n * 268_435_456.0;
                 let bits = scaled as u32;
                 if f64::from(bits) == scaled {
@@ -570,6 +573,7 @@ mod tests {
         assert_eq!(Value::from_object(HeapPtr32::new(32)).as_ptr(), Some(HeapPtr32::new(32)));
     }
 
+    #[cfg(not(feature = "boxed-fractions"))]
     #[test]
     fn exact_binary_fractions_in_immediate_slots() {
         for n in [1u32, 3, 0x07ff_ffff, 0x0800_0000, 0x0fff_ffff] {

@@ -28,7 +28,7 @@ mod literal;
 pub mod loop_opt;
 pub mod loop_opt_call;
 pub mod loop_opt_int;
-mod loop_opt_affine;
+mod loop_opt_multi;
 mod loop_opt_batch;
 mod loop_opt_decode;
 mod loop_opt_encode;
@@ -72,15 +72,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Embedded `dispatch_cell_layout.h` shared verbatim with `ibex-vm` (`LLP 0028.000`).
 pub const DISPATCH_CELL_LAYOUT_H: &str = include_str!("../../ibex-vm/src/dispatch_cell_layout.h");
+/// JIT layouts must precede the ABI when a standalone C unit defines IBEX_JIT.
+const DISPATCH_JIT_CACHE_H: &str = include_str!("../../ibex-vm/src/dispatch_jit_cache.h");
 /// Embedded `dispatch_abi.h` shared verbatim with `ibex-vm`.
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
 /// Embedded inline fast-path helpers (`CapFastEntry` + `DataView`) shared verbatim with `ibex-vm`.
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
+const DISPATCH_CTOR_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_ctor_inline.h");
 const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-/// @ref LLP 0004#settled-decisions-post-blind-panel — packed 8-arg compact_call_reg ABI (v7)
-pub const IBEX_AOT_ABI_VERSION: u32 = 8;
+/// @ref LLP 0024#32-merging-main-with-the-runtime-jit-2026-12-15 — v10 adds unit fractions in slots and the typed-tier entry points
+pub const IBEX_AOT_ABI_VERSION: u32 = 10;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -190,7 +193,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
                 }
-                if fast_leaf::is_fast_ctor_candidate(&fa) {
+                if fast_leaf::is_fast_ctor_candidate_in(&view, &fa) {
                     fast_ctors.push(id);
                 }
                 if loop_opt_call::is_pure_numeric_leaf(&fa) {
@@ -316,15 +319,20 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     if embed_abi_header {
         out.push_str(DISPATCH_CELL_LAYOUT_H);
-        out.push('\n');
+        // @ref LLP 0032.002#2.4 — retain a self-contained ABI in both modes.
+        out.push_str("\n#ifdef IBEX_JIT\n");
+        out.push_str(DISPATCH_JIT_CACHE_H);
+        out.push_str("\n#endif\n");
         out.push_str(DISPATCH_ABI_H);
         out.push('\n');
         out.push_str(DISPATCH_FAST_INLINE_H);
         out.push('\n');
+        out.push_str(DISPATCH_CTOR_INLINE_H);
+        out.push('\n');
         out.push_str(DISPATCH_AOT_INLINE_H);
         out.push('\n');
     } else {
-        out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
+        out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
@@ -515,21 +523,22 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix);
     method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
-    let word_calls = loop_opt_affine::word_call::helpers(&mut out, &prep.view, &prep.analyses, prefix);
-    let call_hints = prep.call_hints(selective_mode, word_calls, fast_traversals, true);
+    let word_calls = loop_opt_multi::word_call::helpers(&mut out, &prep.view, &prep.analyses, prefix);
+    let call_hints = prep.call_hints(selective_mode);
+    let plan = prep.plan(&call_hints, word_calls, fast_traversals, true);
     let active_fb = opts
         .pgo_feedback
         .as_deref()
         .filter(|fb| fb.matches_hash(prep.hash));
     for fa in prep.analyses.iter().flatten() {
-        emit::emit_function(
+        emit::emit_function_inner(
             &mut out,
             &prep.view,
             fa,
             prefix,
             &prep.inline_leaves,
             has_dispatch_leaves,
-            &call_hints,
+            &plan,
             active_fb,
         );
     }
@@ -875,7 +884,7 @@ fn compile_aot_sharded(
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix);
     method_chain::helpers(&mut hdr, &prep.method_targets, &prep.analyses, prefix, &prep.view);
-    let word_calls = loop_opt_affine::word_call::helpers(&mut hdr, &prep.view, &prep.analyses, prefix);
+    let word_calls = loop_opt_multi::word_call::helpers(&mut hdr, &prep.view, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
 
@@ -932,7 +941,8 @@ fn compile_aot_sharded(
     }
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let call_hints = prep.call_hints(selective_mode, word_calls, fast_traversals, false);
+    let call_hints = prep.call_hints(selective_mode);
+    let plan = prep.plan(&call_hints, word_calls, fast_traversals, false);
     let active_fb = emit_opts
         .pgo_feedback
         .as_deref()
@@ -950,14 +960,14 @@ fn compile_aot_sharded(
             }
         }
         for fa in fns {
-            emit::emit_function(
+            emit::emit_function_inner(
                 &mut sc,
                 &prep.view,
                 fa,
                 prefix,
                 &prep.inline_leaves,
                 has_dispatch_leaves,
-                &call_hints,
+                &plan,
                 active_fb,
             );
         }
@@ -1252,108 +1262,4 @@ pub fn compile_selective_aot_binary_with_emit(
 }
 
 #[cfg(test)]
-mod aot_inline_and_selective_tests {
-    use super::*;
-
-    #[test]
-    fn get_upval_load_cell_and_unpack_sv_are_always_inlined() {
-        // Large loopless closure body (>512B bytecode -> triggers `use_ool_helpers = true`)
-        // reading a mutable captured variable (`GetUpval` + `LoadCell`).
-        let mut src = String::from("let captured = 1;\nfunction big(o) {\n  let s = captured;\n");
-        for i in 0..40 {
-            src.push_str(&format!("  s += o.p{i} + captured;\n"));
-        }
-        src.push_str("  return s;\n}\ncaptured = 2;\nbig({");
-        for i in 0..40 {
-            src.push_str(&format!("p{i}:{i},"));
-        }
-        src.push_str("});\n");
-
-        let ibc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default())
-            .expect("compile_source failed");
-        let c_src = emit_c_module_with_options(&ibc, &EmitOptions::default())
-            .expect("emit_c_module_with_options failed");
-        let body_start = c_src
-            .find("IBEX_AOT_FN_LINK int32_t ")
-            .or_else(|| c_src.find("IBEX_AOT_FN_LINK __attribute__"))
-            .expect("expected at least one emitted AOT function");
-        let bodies = &c_src[body_start..];
-        assert!(
-            !bodies.contains("#define unpack_sv "),
-            "unpack_sv must remain inline, never redirected to OOL helper"
-        );
-        assert!(
-            !bodies.contains("_ool_get_upval("),
-            "GetUpval must always emit inline memcpy + unpack_sv"
-        );
-        assert!(
-            !bodies.contains("_ool_load_cell("),
-            "LoadCell must always emit inline memcpy + unpack_sv"
-        );
-    }
-
-    #[test]
-    fn selective_aot_keeps_inline_pics_on_loopless_hot_fns_in_large_modules() {
-        // Build a large module (>96 functions, >128B hot fn) so full-module AOT triggers
-        // `large_unselected` compact_ics, while selective AOT (`compile_mask: Some(...)`) keeps
-        // inline GetById PICs on selected loopless hot fns.
-        let mut src = String::new();
-        for i in 0..100 {
-            src.push_str(&format!("function pad{i}(x) {{ return x + {i}; }}\n"));
-        }
-        src.push_str("function hotRead(o) {\n  let s = o.a;\n");
-        for i in 0..24 {
-            src.push_str(&format!("  s += o.p{i};\n"));
-        }
-        src.push_str("  return s;\n}\nhotRead({ a: 1 });\n");
-
-        let ibc = ibex_compile::compile_source(&src, &ibex_compile::CompileOptions::default())
-            .expect("compile_source failed");
-        let view = ibex_bc::verify_module_header(&ibc).expect("verify header");
-        assert!(view.header.num_functions > 96);
-
-        let hot_id = (0..view.header.num_functions)
-            .find(|&id| {
-                view.function_meta(id)
-                    .and_then(|m| view.string_entry(m.name_str))
-                    .is_some_and(|se| !se.is_two_byte && se.raw == b"hotRead")
-            })
-            .expect("hotRead fn_id");
-        assert!(view.function_meta(hot_id).unwrap().code_len > 128);
-
-        let mut mask = vec![false; view.header.num_functions as usize];
-        mask[hot_id as usize] = true;
-
-        let full_c = emit_c_module_with_options(&ibc, &EmitOptions::default()).expect("full emit");
-        let sel_c = emit_c_module_with_options(
-            &ibc,
-            &EmitOptions { compile_mask: Some(mask), ..EmitOptions::default() },
-        )
-        .expect("selective emit");
-
-        let extract_fn = |c: &str| -> String {
-            let sig = format!(
-                "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{hot_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
-            );
-            let start = c.find(&sig).expect("fn body");
-            let rest = &c[start..];
-            let body = &rest[sig.len()..];
-            let end = body
-                .find("\nIBEX_AOT_FN_LINK ")
-                .or_else(|| body.find("\nstatic const IbexAotFn "))
-                .map_or(rest.len(), |i| sig.len() + i);
-            rest[..end].to_string()
-        };
-
-        let full_body = extract_fn(&full_c);
-        let sel_body = extract_fn(&sel_c);
-        assert!(
-            full_body.contains("#define inline_truthy") && !full_body.contains("_cse_hdr_0"),
-            "full-module AOT should still use compact_ics/OOL on unselected fns when num_functions > 96 and code_len > 128"
-        );
-        assert!(
-            !sel_body.contains("#define inline_truthy") && sel_body.contains("_cse_hdr_0"),
-            "selective AOT must NOT force compact_ics/OOL on selected loopless hot fns"
-        );
-    }
-}
+mod aot_inline_and_selective_tests;

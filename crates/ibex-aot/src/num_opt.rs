@@ -21,6 +21,62 @@ impl KnownNumPlan {
     }
 }
 
+/// Open a guarded block and leave its fallback to the ordinary instruction emitter.
+/// @ref LLP 0031.015#guard — only primitive Number pairs can skip boxing between operations.
+pub(crate) fn emit_numeric_run(out: &mut String, ctx: &EmitCtx<'_>, start: usize) -> Option<usize> {
+    use DecodedOp::*;
+    let fa = ctx.fa;
+    let arithmetic = |op| matches!(op, Add { .. } | Sub { .. } | Mul { .. } | Div { .. });
+    let call = |op| matches!(op, Call1 { .. } | CallThis1 { .. });
+    if !arithmetic(fa.insts[start].op) || (start > 0 && arithmetic(fa.insts[start - 1].op)) {
+        return None;
+    }
+    let len = fa.insts[start..]
+        .iter()
+        .take(17)
+        .take_while(|inst| arithmetic(inst.op))
+        .count();
+    let end = start + len;
+    if !(5..=16).contains(&len)
+        || !((start > 0 && call(fa.insts[start - 1].op))
+            || fa.insts.get(end).is_some_and(|inst| call(inst.op)))
+    {
+        return None;
+    }
+    let body = &fa.insts[start..end];
+    let mut inputs = RegSet::EMPTY;
+    let mut written = RegSet::EMPTY;
+    for inst in body {
+        let (reads, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        inputs.union_with(reads.difference(written));
+        written.union_with(defs);
+    }
+    if inputs.difference(ctx.num_plan.known_in[start]).is_empty() {
+        return None;
+    }
+    let guards = inputs
+        .iter()
+        .map(|r| format!("(r{r} < FIRST_TAG_BITS)"))
+        .collect::<Vec<_>>();
+    let _ = writeln!(
+        out,
+        "    if (__builtin_expect({}, 1)) {{ /* numeric run */",
+        guards.join(" & ")
+    );
+    for r in inputs.iter() {
+        let _ = writeln!(out, "        double _d{r} = u64_to_f64(r{r});");
+    }
+    for r in written.difference(inputs).iter() {
+        let _ = writeln!(out, "        double _d{r};");
+    }
+    crate::loop_opt::emit_unboxed_body(out, ctx.view, body, None, "        ");
+    for r in written.iter() {
+        let _ = writeln!(out, "        r{r} = f64_to_u64(_d{r});");
+    }
+    out.push_str("    } else {\n");
+    Some(end)
+}
+
 fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
     let (_, defs) = op_use_def(op, num_regs);
     let mut out = in_set.difference(defs);
@@ -49,6 +105,7 @@ fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
         DecodedOp::Mov { dst, src }
         | DecodedOp::Neg { dst, src }
         | DecodedOp::BitNot { dst, src }
+        | DecodedOp::IncDec { dst, old: src, .. }
             if in_set.contains(src) =>
         {
             out.insert(dst);
@@ -149,6 +206,158 @@ pub(crate) fn plan_known_num(fa: &FuncAnalysis) -> KnownNumPlan {
     }
 
     KnownNumPlan { known_in }
+}
+
+/// Per-instruction action for `StoreCell` in [`CellCachePlan`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CellStoreAction {
+    /// Emit `StoreCell` normally.
+    Keep,
+    /// Emit `StoreCell` normally and cache its proven-numeric value in `_uv_c{cell}` for
+    /// subsequent forwarded `LoadCell`s in the same basic block.
+    CacheAndKeep,
+    /// Elide a dead `StoreCell` overwritten later in the same pure numeric basic block,
+    /// caching its proven-numeric value in `_uv_c{cell}` for intervening forwarded `LoadCell`s.
+    CacheAndElide,
+    /// Elide a dead `StoreCell` overwritten later in the same pure numeric basic block with
+    /// no intervening loads.
+    Elide,
+}
+
+/// Basic-block `UpvalCell` dead-store elimination and store-to-load value forwarding for
+/// proven-numeric sequences.
+///
+/// @ref LLP 0007.007#11-sound-forward-known-number-dataflow-knownnumplan-in-cratesibex-aotsrcnum_optrs — basic-block UpvalCell forwarding and dead-store elimination
+pub(crate) struct CellCachePlan {
+    pub store_action: Vec<CellStoreAction>,
+    pub forwarded_load: Vec<bool>,
+    pub cached_cells: BTreeSet<u8>,
+}
+
+/// Plan basic-block `UpvalCell` dead-store elimination and store-to-load forwarding for
+/// straight-line pure numeric blocks, refining `num_plan` with newly proven numeric loads.
+pub(crate) fn plan_cell_cache(
+    fa: &FuncAnalysis,
+    num_plan: &mut KnownNumPlan,
+    frame_backed: bool,
+) -> CellCachePlan {
+    let n = fa.insts.len();
+    let mut plan = CellCachePlan {
+        store_action: vec![CellStoreAction::Keep; n],
+        forwarded_load: vec![false; n],
+        cached_cells: BTreeSet::new(),
+    };
+    // Skip `frame_backed` functions (>48 regs / >64 labels) to avoid extra C locals under
+    // high register pressure.
+    if frame_backed {
+        return plan;
+    }
+    let mut i = 0;
+    while i < n {
+        let DecodedOp::StoreCell { cell, val } = fa.insts[i].op else {
+            i += 1;
+            continue;
+        };
+        if !num_plan.is_num(i, val) {
+            i += 1;
+            continue;
+        }
+        let mut cur_num = num_plan.known_in[i];
+        let mut forwarded_any = false;
+        let mut saw_other_load_cell = false;
+        let mut matched_end = None;
+        let mut stop_j = i + 1;
+        for j in (i + 1)..n {
+            stop_j = j;
+            if fa.label_pcs.contains(&fa.insts[j].pc) {
+                break;
+            }
+            num_plan.known_in[j] = num_plan.known_in[j].union(cur_num);
+            match fa.insts[j].op {
+                DecodedOp::StoreCell { cell: c2, .. } if c2 == cell => {
+                    if !saw_other_load_cell {
+                        matched_end = Some(j);
+                    }
+                    break;
+                }
+                DecodedOp::LoadCell { dst, cell: c2 } if c2 == cell && dst != cell => {
+                    plan.forwarded_load[j] = true;
+                    forwarded_any = true;
+                    cur_num.insert(dst);
+                }
+                DecodedOp::LoadCell { dst, cell: c2 } if c2 != cell && dst != cell => {
+                    // Another cell register may alias `cell`: it cannot mutate `cell`, so
+                    // forwarding stays sound if the store is kept, but `StoreCell` at `i`
+                    // must NOT be elided.
+                    saw_other_load_cell = true;
+                    cur_num.remove(dst);
+                }
+                DecodedOp::LoadZero(dst)
+                | DecodedOp::LoadI8 { dst, .. }
+                | DecodedOp::LoadI32 { dst, .. }
+                | DecodedOp::LoadConstF64 { dst, .. }
+                    if dst != cell =>
+                {
+                    cur_num.insert(dst);
+                }
+                DecodedOp::Mov { dst, src } if dst != cell => {
+                    if cur_num.contains(src) {
+                        cur_num.insert(dst);
+                    } else {
+                        cur_num.remove(dst);
+                    }
+                }
+                DecodedOp::AddI8N { dst, src, .. }
+                | DecodedOp::BitAndI8N { dst, src, .. }
+                | DecodedOp::BitAndU16N { dst, src, .. }
+                | DecodedOp::ShlI8 { dst, src, .. }
+                | DecodedOp::ShrI8 { dst, src, .. }
+                | DecodedOp::UShrI8 { dst, src, .. }
+                | DecodedOp::Neg { dst, src }
+                | DecodedOp::BitNot { dst, src }
+                | DecodedOp::IncDec { dst, old: src, .. }
+                    if dst != cell && cur_num.contains(src) =>
+                {
+                    cur_num.insert(dst);
+                }
+                DecodedOp::Add { dst, a, b }
+                | DecodedOp::AddN { dst, a, b }
+                | DecodedOp::Sub { dst, a, b }
+                | DecodedOp::SubN { dst, a, b }
+                | DecodedOp::Mul { dst, a, b }
+                | DecodedOp::MulN { dst, a, b }
+                | DecodedOp::Div { dst, a, b }
+                | DecodedOp::DivN { dst, a, b }
+                | DecodedOp::Mod { dst, a, b }
+                | DecodedOp::BitAnd { dst, a, b }
+                | DecodedOp::BitOr { dst, a, b }
+                | DecodedOp::BitXor { dst, a, b }
+                | DecodedOp::Shl { dst, a, b }
+                | DecodedOp::Shr { dst, a, b }
+                | DecodedOp::UShr { dst, a, b }
+                    if dst != cell && cur_num.contains(a) && cur_num.contains(b) =>
+                {
+                    cur_num.insert(dst);
+                }
+                _ => break,
+            }
+            stop_j = j + 1;
+        }
+        if matched_end.is_some() {
+            plan.store_action[i] = if forwarded_any {
+                CellStoreAction::CacheAndElide
+            } else {
+                CellStoreAction::Elide
+            };
+        } else if forwarded_any {
+            plan.store_action[i] = CellStoreAction::CacheAndKeep;
+        }
+        if forwarded_any {
+            plan.cached_cells.insert(cell);
+        }
+        i = matched_end.unwrap_or(stop_j);
+    }
+    plan
 }
 
 /// One natural loop with hoisted `GetGlobalById` slots (`_glicm_ok_{id}` bitmask + `_glicm_v_{id}_{k}`).

@@ -252,7 +252,7 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let word_call = crate::loop_opt_affine::word_call::emit(out, ctx, argc, base, dst);
+    let word_call = crate::loop_opt_multi::word_call::emit(out, ctx, argc, base, dst);
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
     let use_inline_fl = !hint_is_non_leaf
@@ -367,6 +367,9 @@ pub(super) fn emit_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -578,6 +581,9 @@ pub(super) fn emit_direct_call(
             "_na"
         };
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
+        if argc == 2 {
+            let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
+        }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -694,6 +700,14 @@ pub(super) fn emit_call_prop(
         .string_entry(u32::from(atom))
         .filter(|se| !se.is_two_byte)
         .map(|se| se.raw);
+    if ctx.view.string_entry(atom.into()).is_some_and(|s| {
+        if s.is_two_byte { s.raw == b"f\0i\0l\0l\0" } else { s.raw == b"fill" }
+    }) {
+        let arg = |i| args.get(i).map_or_else(|| "ETAG_UNDEFINED".to_owned(), |reg| format!("r{reg}"));
+        let _ = write!(out, "    if (__builtin_expect(ibex_may_defer_fill_lookup(vm, r{obj}), 0)) {{ ");
+        ctx.spill(out, live_in, pc);
+        let _ = writeln!(out, " if (ibex_defer_fill_lookup(vm, r{obj}, {}, {}, {argc}u)) return vm->status; }}", arg(0), arg(1));
+    }
     let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
     }).or_else(|| {
@@ -931,7 +945,12 @@ pub(super) fn emit_construct(
     let _ = write!(out, "      ");
     spill_call_regs(out, ctx, inst_idx, if argc <= 8 { live_after } else { live_in });
     let site = call_site(pc, len, dst, argc as usize);
-    let _ = write!(out, " int32_t _cst = {prefix}_compact_construct_fast(vm, fp, _cv, {args}, {site}, &_cret); ");
+    let ctor_helper = if inline_fast_ctor {
+        "ibex_aot_compact_construct".to_owned()
+    } else {
+        format!("{prefix}_compact_construct_fast")
+    };
+    let _ = write!(out, " int32_t _cst = {ctor_helper}(vm, fp, _cv, {args}, {site}, &_cret); ");
     ctx.check_call(out, inst_idx, pc, live_after);
     if emit_fast {
         let _ = writeln!(out, "\n      }}");

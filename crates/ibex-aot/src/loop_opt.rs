@@ -733,7 +733,15 @@ fn analyze_typed_numeric_loop(
 }
 
 
+#[path = "loop_opt_cursors.rs"]
+pub(crate) mod affine;
 #[path = "loop_opt_emit.rs"]
 mod loop_opt_emit;
+/// Local C definitions emitted immediately before their owning function.
+pub(crate) struct LoopHelpers {
+    pub fn_id: u32,
+    pub code: String,
+}
+
 pub use loop_opt_emit::{canonical_f64_bits, emit_counted_loop};
-pub(crate) use loop_opt_emit::{emit_live_spill_line, emit_unboxed_body};
+pub(crate) use loop_opt_emit::{emit_counted_loop_with_helpers, emit_live_spill_line, emit_unboxed_body};

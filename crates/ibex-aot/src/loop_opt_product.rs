@@ -70,7 +70,7 @@ impl Poly {
     }
 }
 
-pub(in crate::loop_opt_affine) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: RegSet) -> Option<String> {
+pub(in crate::loop_opt_multi) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: RegSet) -> Option<String> {
     let mut carried = saved.iter();
     let carry = carried.next()?;
     if carried.next().is_some() {

@@ -2,12 +2,13 @@
 //!
 //! Generates `static __attribute__((always_inline)) inline int {prefix}_fast_leaf_{fn_id}(...)`
 //! for small, loop-free, exception-free leaf functions (including arithmetic, bitwise ops,
-//! upvalue/cell reads, forward branches, comparisons, read-only `GetById` PIC hits, and
-//! bump-allocated nursery objects/closures initialized solely via `PutOwnBySlot` on fresh
-//! allocations). On any non-fast operand, PIC miss, or nursery/GC-stress fallback, `FL_BAIL()`
-//! rolls back `vm->nursery_ptr` to its entry watermark and returns `0` with ZERO observable
-//! side effects (never mutating pre-existing heap cells, `budget`, or `vm` state), allowing
-//! the caller to fall through seamlessly to the exact standard `CallFrame` path.
+//! upvalue/cell reads, forward branches, comparisons, read-only `GetById`/`GetGlobalById` PIC
+//! hits, and rollback-safe unpublished-nursery allocations: `NewObjectWithBuffer`, all-numeric
+//! `NewArrayWithBuffer`, and guarded zero-argument built-in `Array()`).
+//! On any non-fast operand, PIC miss, or nursery/GC-stress fallback, `FL_BAIL()` rolls back
+//! `vm->nursery_ptr` to its entry watermark and returns `0` with ZERO observable side effects
+//! (never mutating pre-existing heap cells, `budget`, or `vm` state), allowing the caller to
+//! fall through seamlessly to the exact standard `CallFrame` path.
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative AOT leaf inlining
 
@@ -19,6 +20,7 @@ use crate::loop_opt::canonical_f64_bits;
 use ibex_bc::ModuleView;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+#[cfg(test)] #[path = "fast_leaf_tests.rs"] mod extra_tests;
 
 /// Maximum bytecode byte length for a speculative fast-leaf function.
 pub const MAX_FAST_LEAF_CODE_LEN: u32 = 220;
@@ -132,6 +134,77 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
     }
 }
 
+// Mirrors ibex-vm/src/modules_rt.rs::ensure_arr_template (len <= 16, all F64).
+fn is_fast_numeric_array_template(view: &ModuleView<'_>, tid: u16) -> bool {
+    view.arr_template_bounded(tid, 16)
+        .is_some_and(|e| e.iter().all(|c| matches!(c, ibex_bc::LiteralConst::F64(_))))
+}
+
+fn is_global_array_zero_arg_alloc(view: &ModuleView<'_>, fa: &FuncAnalysis, idx: usize) -> bool {
+    let mut reg = match fa.insts[idx].op {
+        DecodedOp::Construct { base, argc: 0, .. } => base,
+        DecodedOp::Call0 { callee, .. } => callee,
+        _ => return false,
+    };
+    let mut i = idx;
+    while i > 0 {
+        if fa.label_pcs.contains(&fa.insts[i].pc) { return false; }
+        i -= 1;
+        let op = fa.insts[i].op;
+        if op.jump_target().is_some() { return false; }
+        match op {
+            DecodedOp::GetGlobalById { dst: gdst, atom, .. } if gdst == reg => {
+                return view.string_entry(u32::from(atom)).is_some_and(|se| !se.is_two_byte && se.raw == b"Array");
+            }
+            DecodedOp::Mov { dst: mdst, src } if mdst == reg => reg = src,
+            _ if op_use_def(op, fa.meta.num_regs).1.contains(reg) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when the entry basic block unavoidably feeds `LoadStr` into numeric-only `Add`.
+fn has_guaranteed_string_add_bail(fa: &FuncAnalysis) -> bool {
+    let mut str_mask: u32 = 0;
+    for inst in &fa.insts {
+        if fa.label_pcs.contains(&inst.pc) || inst.op.jump_target().is_some() { return false; }
+        match inst.op {
+            DecodedOp::LoadStr { dst, .. } if dst < 24 => str_mask |= 1u32 << dst,
+            DecodedOp::Mov { dst, src } if dst < 24 && src < 24 => {
+                if (str_mask & (1u32 << src)) != 0 { str_mask |= 1u32 << dst; } else { str_mask &= !(1u32 << dst); }
+            }
+            DecodedOp::Add { a, b, .. } if a < 24 && b < 24 && (str_mask & ((1u32 << a) | (1u32 << b))) != 0 => return true,
+            op => for r in op_use_def(op, fa.meta.num_regs).1.iter() { if r < 24 { str_mask &= !(1u32 << r); } },
+        }
+    }
+    false
+}
+
+fn is_fast_leaf_op_in_func(view: Option<&ModuleView<'_>>, fa: &FuncAnalysis, idx: usize) -> bool {
+    let inst = &fa.insts[idx];
+    if is_fast_leaf_op(&inst.op, inst.pc) {
+        return true;
+    }
+    let Some(view) = view else { return false; };
+    match inst.op {
+        DecodedOp::NewArrayWithBuffer { tid, .. } => is_fast_numeric_array_template(view, tid),
+        _ => is_global_array_zero_arg_alloc(view, fa, idx),
+    }
+}
+
+fn op_allocates_in_fast_leaf(op: &DecodedOp) -> bool {
+    matches!(
+        op,
+        DecodedOp::NewObjectWithBuffer { .. }
+            | DecodedOp::NewArrayWithBuffer { .. }
+            | DecodedOp::PutById { .. }
+            | DecodedOp::PutOwnBySlot { .. }
+            | DecodedOp::Construct { .. }
+            | DecodedOp::Call0 { .. }
+    )
+}
+
 /// Ops that can NEVER execute `FL_BAIL()`, safe to run after a committed `PutById`.
 fn is_infallible_post_mutation_op(op: &DecodedOp) -> bool {
     matches!(
@@ -155,13 +228,14 @@ fn is_infallible_post_mutation_op(op: &DecodedOp) -> bool {
 
 /// Returns `true` when `fa` is eligible for speculative zero-frame fast-leaf emission.
 ///
-/// Exactness invariant: every eligible function is loop-free, call-free, and handler-free,
-/// so its exact deterministic fuel cost is strictly `1` (the call entry itself).
+/// Exactness invariant: every eligible function is loop-free, handler-free, and has no nested JS
+/// calls (a guarded zero-argument built-in `Array()` allocation and literal nursery allocations
+/// charge 0 extra fuel), so its exact deterministic fuel cost is strictly `1` (the call entry).
 /// Pre-existing heap mutation (`PutById`) is permitted at most once per execution path and
 /// ONLY as a tail-commit point after which every reachable op is strictly infallible (no
 /// `FL_BAIL()` is reachable after any heap write commits). `PutOwnBySlot` is only permitted
 /// on nursery objects freshly allocated in the same straight-line block and rolled back on bailout.
-pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
+pub fn is_fast_leaf_candidate(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
         || (fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC)) != 0
@@ -169,6 +243,7 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS
         || fa.meta.num_params > 3
+        || has_guaranteed_string_add_bail(fa)
     {
         return false;
     }
@@ -182,7 +257,7 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
         if fa.label_pcs.contains(&inst.pc) {
             fresh_mask = 0;
         }
-        if !is_fast_leaf_op(&inst.op, inst.pc) {
+        if !is_fast_leaf_op_in_func(Some(view), fa, idx) {
             return false;
         }
         let cur_mut = mutated_before[idx];
@@ -290,19 +365,29 @@ pub(crate) fn is_array_tail_leaf(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bo
 ///
 /// Exactness invariant:
 /// - Loop-free, handler-free, non-derived constructible function (`<= 4` params, `<= 24` regs)
-///   without nested JS calls. A guarded zero-argument Array intrinsic can allocate
-///   without changing the exact fuel cost of `1` (the outer `Construct` entry).
+///   without nested JS calls. Rollback-safe unpublished-nursery allocations (`NewObjectWithBuffer`,
+///   numeric `NewArrayWithBuffer`, and guarded zero-argument built-in `Array()`) preserve the exact
+///   deterministic fuel cost of `1` (the outer `Construct` entry).
 /// - Requires either `FUNC_FLAG_CLASS_CTOR` or a `LoadThis` + `PutById` pattern so plain non-ctor
 ///   helper functions never inflate the per-module ctor table.
 /// - Rejects constructors with more than 12 `PutById`s onto fresh objects (the nursery `ObjectCell`
 ///   has 12 inline slots; a 13th field would unconditionally bail and waste allocation + rollback).
 /// - `PutById` onto a register proven by forward-CFG intersection to hold freshly bump-allocated
-///   nursery `this` or `NewObjectWithBuffer` is rollback-safe via `vm->nursery_ptr = _np0` on
-///   `FL_BAIL()` (inline-slot `PIC_OWN_INLINE` / `PIC_ADD_INLINE` only; zero card-table writes).
+///   nursery `this` or `NewObjectWithBuffer` is rollback-safe via `vm->nursery_ptr = _fl_np0`
+///   (and caller `_np0`) on `FL_BAIL()` (inline-slot `PIC_OWN_INLINE` / `PIC_ADD_INLINE` only;
+///   zero card-table writes).
 /// - Any `PutById` onto a non-fresh object is still restricted to a tail-commit point.
 ///
 /// @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative zero-frame fast_ctor inlining
 pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
+    is_fast_ctor_candidate_inner(None, fa)
+}
+
+pub fn is_fast_ctor_candidate_in(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    is_fast_ctor_candidate_inner(Some(view), fa)
+}
+
+fn is_fast_ctor_candidate_inner(view: Option<&ModuleView<'_>>, fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
         || (fa.meta.flags & FAST_CTOR_DISQUALIFY_FLAGS) != 0
@@ -310,6 +395,7 @@ pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS
         || fa.meta.num_params > 4
+        || has_guaranteed_string_add_bail(fa)
     {
         return false;
     }
@@ -347,9 +433,7 @@ pub fn is_fast_ctor_candidate(fa: &FuncAnalysis) -> bool {
         }
     };
     for (idx, inst) in fa.insts.iter().enumerate() {
-        if !is_fast_leaf_op(&inst.op, inst.pc)
-            && !matches!(inst.op, DecodedOp::Construct { argc: 0, .. })
-        {
+        if !is_fast_leaf_op_in_func(view, fa, idx) {
             return false;
         }
         if !reachable[idx] {
@@ -468,12 +552,11 @@ fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
 /// True iff `fa` is emitted with `IBEX_AOT_FL_INLINE` (`static always_inline`), making it safe
 /// to define in a shared multi-shard header without duplicate strong symbols.
 pub fn is_always_inline_leaf(fa: &FuncAnalysis) -> bool {
-    let has_new_obj = fa
-        .insts
-        .iter()
-        .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    (fa.meta.code_len <= 24 && !has_new_obj && !has_put) || leaf_predicate::lower(fa).is_some()
+    (fa.meta.code_len <= 24
+        && !fa.insts.iter().any(|i| {
+            op_allocates_in_fast_leaf(&i.op) || matches!(i.op, DecodedOp::GetGlobalById { .. })
+        }))
+        || leaf_predicate::lower(fa).is_some()
 }
 
 /// through to the standard `CallFrame` path.
@@ -505,13 +588,10 @@ fn emit_fast_leaf_inner(
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
-    let has_new_obj = fa
+    let has_alloc = fa
         .insts
         .iter()
-        .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
-    let has_alloc = has_new_obj || has_put
-        || fa.insts.iter().any(|i| matches!(i.op, DecodedOp::Construct { .. } | DecodedOp::CallProp1 { .. }));
+        .any(|i| op_allocates_in_fast_leaf(&i.op) || matches!(i.op, DecodedOp::CallProp1 { .. }));
     let always_inline = !is_ctor && is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
@@ -859,6 +939,10 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "    }} else FL_BAIL();");
             }
 
+            DecodedOp::NewArrayWithBuffer { dst, tid } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!inline_new_array_buf_fast(vm, cage, {tid}u, &r{dst}), 0)) FL_BAIL();");
+            }
+
             DecodedOp::NewObjectWithBuffer { dst, tid } => {
                 let _ = writeln!(out, "    {{ ObjTmplEntry *_te = &vm->obj_tmpls[{tid}u];");
                 let _ = writeln!(out, "      if (__builtin_expect(vm->gc_stress || !_te->ready || (uint64_t)vm->nursery_ptr + (uint64_t)_te->alloc_bytes > (uint64_t)vm->nursery_end, 0)) FL_BAIL();");
@@ -903,13 +987,18 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "      else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t){idx}u * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }} }}");
             }
 
-            // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — own data only, bail on getters and missing globals
-            DecodedOp::GetGlobalById { dst, ic, .. } => {
+            // @ref LLP 0007.005#1-inline-getglobalbyid-cap_fast_f64_val_14-and-top-level-math-unary-fast-path — own data only (monomorphic PIC + dict mega_get), bail on getters and missing globals
+            DecodedOp::GetGlobalById { dst, atom, ic } => {
                 let _ = writeln!(out, "    {{ const uint8_t *_g = cage + vm->global_obj; uint64_t _h; memcpy(&_h, _g, 8);");
-                let _ = writeln!(out, "      const PicEntry *_e = &ics[{ic}u].entries[0]; uint32_t _cap = (uint32_t)_h >> 16;");
-                let _ = writeln!(out, "      if (__builtin_expect(!_e->shape_id || _e->shape_id != (uint32_t)(_h >> 32), 0)) FL_BAIL();");
-                let _ = writeln!(out, "      uint32_t _k = _e->kind_epoch & 0xffu, _slot = _e->slot;");
-                let _ = writeln!(out, "      if (_k == PIC_OWN_OVERFLOW) _slot += _cap; else if (_k != PIC_OWN_INLINE || _slot >= _cap) FL_BAIL();");
+                let _ = writeln!(out, "      const PicEntry *_e = ics[{ic}u].entries; uint32_t _cap = (uint32_t)_h >> 16, _gsh = (uint32_t)(_h >> 32), _k, _slot, _aux;");
+                let _ = writeln!(out, "      if (__builtin_expect(_e[0].shape_id && _e[0].shape_id == _gsh, 1)) {{ _k = _e[0].kind_epoch & 0xffu; _slot = _e[0].slot; _aux = _e[0].aux_u32; }}");
+                let _ = writeln!(out, "      else if (__builtin_expect(_e[3].shape_id != 0u, 0)) {{ uint32_t _mk = (vm->cur_module_id << 16) | (uint32_t){atom}u;");
+                let _ = writeln!(out, "          const MegaGetEntry *_me = &vm->mega_get[((_gsh * 2654435761u) ^ (_mk * 40503u)) & 4094u];");
+                let _ = writeln!(out, "          if (_me->shape_id != _gsh || _me->mod_key != _mk) _me++;");
+                let _ = writeln!(out, "          if (__builtin_expect(_me->shape_id != _gsh || _me->mod_key != _mk, 0)) FL_BAIL();");
+                let _ = writeln!(out, "          _k = _me->kind_epoch & 0xffu; _slot = _me->slot; _aux = _me->aux_u32; }} else FL_BAIL();");
+                let _ = writeln!(out, "      if (_k == PIC_OWN_OVERFLOW && _aux == _cap && _slot <= UINT32_MAX - _cap) _slot += _cap;");
+                let _ = writeln!(out, "      else if (_k != PIC_OWN_INLINE || _slot >= _cap) FL_BAIL();");
                 let _ = writeln!(out, "      if (!inline_read_own_slot(cage, _g, _cap, _slot, &r{dst})) FL_BAIL(); }}");
             }
 
@@ -993,11 +1082,12 @@ fn emit_fast_leaf_inner(
                 cached_objs.clear();
             }
 
-            DecodedOp::Construct { dst, base, argc: 0 } => {
-                // The Array intrinsic allocates only in the unpublished nursery.
-                // Roll it back with the receiver on any later constructor miss.
-                let _ = writeln!(out, "    if (r{base} != (PTAG_OBJECT | (uint64_t)vm->array_ctor) || !inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r{dst})) FL_BAIL();");
+            DecodedOp::Construct { dst, base, argc: 0 }
+            | DecodedOp::Call0 { dst, callee: base } => {
+                // @ref LLP 0004#settled-decisions-post-blind-panel — rollback-safe zero-arg built-in Array() nursery alloc
+                let _ = writeln!(out, "    if (__builtin_expect(r{base} != (PTAG_OBJECT | (uint64_t)vm->array_ctor) || !inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r{dst}), 0)) FL_BAIL();");
             }
+
             DecodedOp::CallProp0 { dst, obj, ic, .. }
             | DecodedOp::CallProp1 { dst, obj, ic, .. } => {
                 let (bid, arg) = match inst.op {
@@ -1198,92 +1288,149 @@ fn emit_fl_jstrict(out: &mut String, a: u8, b: u8, target: usize, negate: bool) 
 }
 
 // A leaf already bails on non-numeric arithmetic or a non-object receiver.
-// Use that same guard at unpack time. No type information crosses a branch.
+// Use that same guard at unpack time without crossing a label, unrelated branch, return, or overwrite.
 fn first_field_use(fa: &FuncAnalysis, pc: usize, dst: u8) -> Option<DecodedOp> {
     let start = fa.pc_to_idx[&pc] + 1;
     for inst in &fa.insts[start..] {
-        if fa.label_pcs.contains(&inst.pc) || inst.op.jump_target().is_some() {
+        if fa.label_pcs.contains(&inst.pc) {
             break;
         }
         let (uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
         if uses.contains(dst) {
             return Some(inst.op);
         }
-        if defs.contains(dst) {
+        if defs.contains(dst)
+            || inst.op.jump_target().is_some()
+            || matches!(inst.op, DecodedOp::Ret(_) | DecodedOp::RetUndef)
+        {
             break;
         }
     }
     None
 }
 
-// @ref LLP 0004#settled-decisions-post-blind-panel — speculative PIC load, no mutation before bailout
+// @ref LLP 0004#implementation-status-2026-12-02 — speculative PIC load specialized by first straight-line use
 fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, c: usize, consumer: Option<DecodedOp>) {
     use DecodedOp::*;
 
-    let _ = writeln!(
-        out,
-        "    {{ const PicEntry *_fe = ics[{ic}u].entries;
-      if (__builtin_expect(_fe->shape_id != _fsh_{c}, 0)) {{
-          if (_fe[1].shape_id == _fsh_{c}) _fe++;
-          else if (_fe[2].shape_id == _fsh_{c}) _fe += 2;
-          else if (_fe[3].shape_id == _fsh_{c}) _fe += 3;
-          else FL_BAIL();
-      }}
-      uint32_t _ke = _fe->kind_epoch, _kd = _ke & 0xffu, _slot = _fe->slot, _sv;
-      if (__builtin_expect(_kd == PIC_OWN_INLINE && _slot < _fic_{c}, 1)) {{
-          memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_slot * 4u, 4);
-      }} else if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{
-          if (_kd == PIC_OWN_OVERFLOW) _slot += _fe->aux_u32;
-          if (!inline_read_own_sv(cage, _fo_{c}, _fic_{c}, _slot, &_sv)) FL_BAIL();
-      }} else if ((_ke >> 8) != (vm->proto_epoch & 0x00ffffffu)) FL_BAIL();
-      else if (_kd == PIC_PROTO_INLINE) {{
-          memcpy(&_sv, cage + _fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)_slot * 4u, 4);
-      }} else if (_kd == PIC_ABSENT) _sv = SV_UNDEFINED;
-      else FL_BAIL();"
-    );
-    match consumer {
+    // Keep `is_obj` and `is_num` strictly in lockstep with fast-leaf emitters that unconditionally
+    // `FL_BAIL()` on non-object receivers or non-numeric (`>= FIRST_TAG_BITS`) operands; adding a
+    // broader fast path (e.g. string receivers or non-numeric arithmetic) to any listed op requires
+    // removing it here to avoid spurious bailouts.
+    let is_obj = matches!(
+        consumer,
         Some(
-            GetById { obj, .. } | GetByVal { obj, .. } | GetByIdx { obj, .. } | PutById { obj, .. },
-        ) if obj == dst => {
+            GetById { obj, .. }
+                | GetByVal { obj, .. }
+                | GetByIdx { obj, .. }
+                | PutById { obj, .. }
+        ) if obj == dst
+    );
+    let is_num = !is_obj
+        && matches!(
+            consumer,
+            Some(
+                Eq { .. }
+                    | Neq { .. }
+                    | Lt { .. }
+                    | Le { .. }
+                    | Gt { .. }
+                    | Ge { .. }
+                    | JLess { .. }
+                    | JLessN { .. }
+                    | JLeN { .. }
+                    | Add { .. }
+                    | AddN { .. }
+                    | Sub { .. }
+                    | SubN { .. }
+                    | Mul { .. }
+                    | MulN { .. }
+                    | Div { .. }
+                    | DivN { .. }
+                    | Neg { .. }
+                    | Mod { .. }
+                    | AddI8N { .. }
+                    | IncDec { .. }
+                    | BitAnd { .. }
+                    | BitOr { .. }
+                    | BitXor { .. }
+                    | BitNot { .. }
+                    | Shl { .. }
+                    | Shr { .. }
+                    | UShr { .. }
+                    | BitAndI8N { .. }
+                    | BitAndU16N { .. }
+                    | ShlI8 { .. }
+                    | ShrI8 { .. }
+                    | UShrI8 { .. }
+                    | CallBuiltin { bid: 550, argc: 2, .. }
+            )
+        )
+        || (!is_obj && matches!(consumer, Some(GetByVal { key, .. }) if key == dst));
+
+    if is_obj || is_num {
+        // `aot_fl_pic_probe_sv` returns `SV_EMPTY` (`STAG_IMMEDIATE`) on miss, which the tag
+        // guard below rejects into `FL_BAIL()` without a separate sentinel branch.
+        let _ = writeln!(
+            out,
+            "    {{ const PicEntry *_fe = ics[{ic}u].entries;\n\
+      uint32_t _sv;\n\
+      if (__builtin_expect(_fe->shape_id == _fsh_{c} && (_fe->kind_epoch & 0xffu) == PIC_OWN_INLINE && _fe->slot < _fic_{c}, 1)) {{\n\
+          memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_fe->slot * 4u, 4);\n\
+      }} else {{ _sv = aot_fl_pic_probe_sv(vm, cage, _fe, _fo_{c}, _fsh_{c}, _fic_{c}); }}"
+        );
+        if is_obj {
             let _ = writeln!(
                 out,
                 "      if (__builtin_expect((_sv & STAG_MASK) != STAG_OBJECT, 0)) FL_BAIL();"
             );
             let _ = writeln!(out, "      r{dst} = PTAG_OBJECT | (uint64_t)_sv;");
-        }
-        Some(
-            Eq { .. }
-            | Neq { .. }
-            | Lt { .. }
-            | Le { .. }
-            | Gt { .. }
-            | Ge { .. }
-            | Add { .. }
-            | AddN { .. }
-            | Sub { .. }
-            | SubN { .. }
-            | Mul { .. }
-            | MulN { .. }
-            | Div { .. }
-            | DivN { .. }
-            | Neg { .. }
-            | Mod { .. },
-        ) => {
+        } else {
             let _ = writeln!(
                 out,
                 "      if (__builtin_expect((_sv & STAG_MASK) == STAG_SMI, 1)) r{dst} = f64_to_u64((double)((int32_t)_sv >> 3));"
             );
             let _ = writeln!(
                 out,
-                "      else if ((_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ double _d; memcpy(&_d, cage + (_sv & ~STAG_MASK) + 8, 8); r{dst} = f64_to_u64(_d); }}"
+                "      else if ((_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ double _d; memcpy(&_d, cage + (_sv & ~STAG_MASK) + OFF_BD_VALUE, 8); r{dst} = f64_to_u64(_d); }}"
             );
+            let _ = writeln!(out, "      else if (sv_is_fraction(_sv)) r{dst} = f64_to_u64(sv_fraction(_sv));");
             let _ = writeln!(out, "      else FL_BAIL();");
         }
-        _ => {
-            let _ = writeln!(out, "      r{dst} = unpack_sv(cage, _sv);");
-        }
+        out.push_str("    }\n");
+    } else {
+        // Generic consumers use 4 direct inline `PIC_OWN_INLINE` arms with `unpack_sv` plus an
+        // inline fallback loop (never outlining secondary probes to a `noinline` helper or merging
+        // into an unrolled probe, which causes extra callee-saved spills on monomorphic generic
+        // leaves or call overhead on polymorphic ones).
+        let _ = writeln!(out, "    {{ const Pic4 *_pic = &ics[{ic}u];");
+        let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _fsh_{c} && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _fic_{c}, 1)) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[1].shape_id == _fsh_{c} && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[2].shape_id == _fsh_{c} && (_pic->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[2].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[2].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else if (_pic->entries[3].shape_id == _fsh_{c} && (_pic->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[3].slot < _fic_{c}) {{");
+        let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _fo_{c} + OFF_OBJ_SLOTS + (size_t)_pic->entries[3].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv);");
+        let _ = writeln!(out, "      }} else {{");
+        let _ = writeln!(out, "          int _hit = 0;");
+        let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
+        let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _fsh_{c}) {{");
+        let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
+        let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{");
+        let _ = writeln!(out, "                      uint32_t _rsl = (_kd == PIC_OWN_INLINE) ? _pic->entries[_k].slot : (_pic->entries[_k].aux_u32 + _pic->entries[_k].slot);");
+        let _ = writeln!(out, "                      uint64_t _ov_val; if (inline_read_own_slot(cage, _fo_{c}, _fic_{c}, _rsl, &_ov_val)) {{ r{dst} = _ov_val; _hit = 1; }}");
+        let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+        let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + OFF_OBJ_SLOTS + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+        let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
+        let _ = writeln!(out, "                      r{dst} = ETAG_UNDEFINED; _hit = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "                  break;");
+        let _ = writeln!(out, "              }}");
+        let _ = writeln!(out, "          }}");
+        let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
+        let _ = writeln!(out, "      }} }}");
     }
-    out.push_str("    }\n");
 }
 
 #[cfg(test)]

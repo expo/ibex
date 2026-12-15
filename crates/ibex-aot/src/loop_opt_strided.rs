@@ -183,7 +183,7 @@ pub(crate) fn emit_strided_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize)
     );
     out.push_str("        if (_count >= budget) _count = budget - 1u;\n");
     for r in plan.arrays.iter() {
-        crate::loop_opt_affine::emit_array_guard(out, r, false);
+        crate::loop_opt_multi::emit_array_guard(out, r, false);
     }
     for r in plan.written.iter() {
         let _ = writeln!(out, "        double _d{r};");

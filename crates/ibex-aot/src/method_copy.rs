@@ -247,6 +247,7 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, fa: &FuncAnalysis, site: u8, cost: usize) 
     let cost = cost + 3;
     let mut setup = format!(
         "        do {{ /* copy through field accessors */
+        vm->record_box_floor = 0u; /* @ref LLP 0031.020#revised-ownership-boundary — raw slots are copied below */
         if (_i >= _len) break;
         uint32_t _first, _shape;
         memcpy(&_first, cage + _st + 16 + (size_t)_i * 4u, 4);

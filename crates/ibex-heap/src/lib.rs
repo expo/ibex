@@ -30,7 +30,7 @@ pub use cell::{
     FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_CELL_IS_PROTO, FLAG_COW, FLAG_DATAVIEW,
     FLAG_EXTERNAL,
     FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
-    FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG,
+    FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NF_BOUND_PTR, FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG,
     FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN, FLAG_TA_CUSTOM_PROTO,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
     SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
@@ -46,11 +46,12 @@ pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell
 #[cfg(test)]
 mod tests {
     mod cheney;
+    mod throughput;
 
     use super::*;
     use ibex_value::{HeapPtr32, SmallValue, Value};
 
-    struct VecRoots(Vec<Value>);
+    pub(super) struct VecRoots(pub(super) Vec<Value>);
     impl RootVisitor for VecRoots {
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             for v in &mut self.0 {
@@ -98,60 +99,15 @@ mod tests {
     }
 
     #[test]
-    fn pretenured_groups_require_survival_and_respect_the_cap() {
-        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
-        heap.set_gc_profile(GcProfile::Throughput);
-        heap.gc_stress = false;
-        let mut roots = VecRoots(Vec::new());
-        assert!(heap.try_pretenure_group(1024).is_none());
-        let init = |heap: &Heap, ptr, bytes| unsafe {
-            let p = heap.ptr_to_raw(ptr) as *mut DoubleArrayCell;
-            p.write(DoubleArrayCell {
-                header: CellHeader::new(CellKind::DoubleArray, 0, 0, (bytes - 16u32) / 8),
-                len: 0,
-                pad: 0,
-            });
-        };
-        let half = (heap.nursery_end - heap.nursery_start) / 2;
-        let p = heap.try_alloc_nursery(half as usize).unwrap();
-        init(&heap, p, half);
-        roots.0.push(Value::from_cell(p));
-        heap.collect_minor(&mut roots).unwrap();
-        let before = heap.charged_bytes();
-        let limit = (heap.max_heap_bytes / 4) as u32;
-        assert!(heap.try_pretenure_group(limit + 8).is_none());
-        let charge = heap.max_heap_bytes - before - 512;
-        heap.charge_aux(charge).unwrap();
-        assert!(heap.try_pretenure_group(1024).is_none());
-        heap.release_aux(charge);
-        let group = heap.try_pretenure_group(1024).unwrap();
-        assert!(!heap.is_nursery(group));
-        init(&heap, group, 1024);
-        roots.0.push(Value::from_cell(group));
-        assert_eq!(heap.charged_bytes(), before + 1024);
-        // An exhausted credit renews three times without a new nursery sample, then stops.
-        for _ in 0..3 {
-            heap.pretenure_credit = 0;
-            let g = heap.try_pretenure_group(1024).unwrap();
-            init(&heap, g, 1024);
-        }
-        heap.pretenure_credit = 0;
-        assert!(heap.try_pretenure_group(1024).is_none());
-        heap.collect_major(&mut roots).unwrap();
-        assert!(heap.try_pretenure_group(1024).is_none());
-    }
-
-    #[test]
     fn busy_majors_keep_the_retired_semi_space_until_majors_slow_down() {
-        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
-        heap.set_gc_profile(GcProfile::Throughput);
+        let mut heap = Heap::new_with_profile(8 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
         heap.retire_old_space(heap.old_b_start, 4096);
         assert_eq!(heap.retained_old, None);
         heap.retire_old_space(heap.old_a_start, 4096);
         assert_eq!(heap.retained_old, Some((heap.old_a_start, 4096)));
         heap.release_retained_old();
         assert!(heap.retained_old.is_some());
-        heap.last_major_end = Some(std::time::Instant::now() - gc::RETAIN_OLD_WINDOW);
+        heap.last_major_end = Some(std::time::Instant::now() - gc::layout::RETAIN_OLD_WINDOW);
         heap.release_retained_old();
         assert_eq!(heap.retained_old, None);
     }
@@ -198,6 +154,263 @@ mod tests {
             let bd_ptr = (*slots.add(1)).as_ptr().unwrap();
             let bd_cell = &*(heap.ptr_to_raw(bd_ptr) as *const BoxedDoubleCell);
             assert_eq!(bd_cell.value, 3.5);
+        }
+    }
+
+    #[test]
+    fn minor_scan_steps_over_unused_capacity_before_an_aliased_child() {
+        for kind in [CellKind::SmallValueArray, CellKind::DictStorage] {
+            for fail in [false, true] {
+                let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+                let stress = heap.gc_stress;
+                heap.gc_stress = false;
+                let storage = heap.try_alloc_nursery(sv_array_size(13)).unwrap();
+                let obj = heap.try_alloc_nursery(object_size(2)).unwrap();
+                let child = heap.try_alloc_nursery(core::mem::size_of::<BoxedDoubleCell>()).unwrap();
+                unsafe {
+                    let p = heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+                    *p = SmallValueArrayCell {
+                        header: CellHeader::new(kind, 0, 0, 13),
+                        len: 1,
+                        pad: 0,
+                    };
+                    *p.add(1).cast::<[SmallValue; 13]>() = [SmallValue::EMPTY; 13];
+                    *p.add(1).cast::<SmallValue>() = SmallValue::from_object(obj);
+                    let q = heap.ptr_to_raw(obj).cast::<ObjectCell>();
+                    *q = ObjectCell {
+                        header: CellHeader::new(CellKind::Object, FLAG_NON_EXTENSIBLE, 2, 17),
+                        overflow: HeapPtr32::NULL,
+                        proto: HeapPtr32::NULL,
+                    };
+                    *q.add(1).cast::<[SmallValue; 2]>() = [SmallValue::from_boxed_double(child); 2];
+                    *heap.ptr_to_raw(child).cast::<BoxedDoubleCell>() = BoxedDoubleCell {
+                        header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                        value: -1.25,
+                    };
+                }
+                heap.gc_stress = stress;
+                if fail {
+                    heap.evac_fault = Some(gc::EvacFault::OnceAfter(2));
+                }
+                let mut roots = VecRoots(vec![Value::from_cell(storage), Value::from_object(obj)]);
+                heap.collect_minor(&mut roots).unwrap();
+                assert_eq!(heap.major_gcs, u64::from(fail));
+                let moved = roots.0[1].as_ptr().unwrap();
+                unsafe {
+                    let p = heap.ptr_to_raw(roots.0[0].as_ptr().unwrap()).cast::<SmallValueArrayCell>();
+                    assert_eq!((*p.add(1).cast::<SmallValue>()).as_ptr(), Some(moved));
+                    let q = heap.ptr_to_raw(moved).cast::<ObjectCell>();
+                    let [a, b] = *q.add(1).cast::<[SmallValue; 2]>();
+                    assert_eq!(a, b);
+                    let next = a.as_ptr().unwrap();
+                    assert_ne!(next, child);
+                    assert_eq!((*heap.ptr_to_raw(next).cast::<BoxedDoubleCell>()).value, -1.25);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_containers_preserve_aliases_during_minor_gc_and_oom_recovery() {
+        for escalate in [false, true] {
+            let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+            let stress = heap.gc_stress;
+            heap.gc_stress = false;
+            let mut roots = VecRoots(Vec::new());
+            let record = heap.alloc_gc(object_size(1), &mut roots).unwrap();
+            let array = heap.alloc_gc(core::mem::size_of::<ArrayCell>(), &mut roots).unwrap();
+            // The one-slot record and the array refer to each other.
+            unsafe {
+                let p = heap.ptr_to_raw(record).cast::<ObjectCell>();
+                *p = ObjectCell {
+                    header: CellHeader::new(CellKind::Object, FLAG_OBJ_NON_CONFIG, 1, 21),
+                    overflow: HeapPtr32::NULL,
+                    proto: HeapPtr32::NULL,
+                };
+                *p.add(1).cast::<SmallValue>() = SmallValue::from_object(array);
+                *heap.ptr_to_raw(array).cast::<ArrayCell>() = ArrayCell {
+                    header: CellHeader::new(CellKind::Array, 0, ElementsKind::PackedValues as u16, 0),
+                    proto: HeapPtr32::NULL,
+                    storage: HeapPtr32::NULL,
+                    props: record,
+                    shape_id: 7,
+                };
+            }
+            heap.gc_stress = stress;
+            roots.0.extend([array, record, array].map(Value::from_object));
+            if escalate {
+                heap.evac_fault = Some(gc::EvacFault::OnceAfter(1));
+            }
+            heap.collect_minor(&mut roots).unwrap();
+            assert_eq!(heap.major_gcs, u64::from(escalate));
+            assert_eq!(roots.0[0], roots.0[2]);
+            let array = roots.0[0].as_ptr().unwrap();
+            let record = roots.0[1].as_ptr().unwrap();
+            unsafe {
+                let a = &*heap.ptr_to_raw(array).cast::<ArrayCell>();
+                assert_eq!((a.props, a.shape_id), (record, 7));
+                let p = heap.ptr_to_raw(record).cast::<ObjectCell>();
+                assert_eq!((*p).header.extra, 21);
+                assert_ne!((*p).header.flags() & FLAG_OBJ_NON_CONFIG, 0);
+                assert_eq!((*p.add(1).cast::<SmallValue>()).as_ptr(), Some(array));
+            }
+        }
+    }
+
+    #[test]
+    fn weak_storage_defers_evacuation_but_relocates_its_initialized_slots() {
+        struct Rewrite(usize);
+        impl SlotVisitor for Rewrite {
+            fn visit_ptr(&mut self, _: &mut HeapPtr32) {}
+            fn visit_small_value(&mut self, slot: &mut SmallValue) {
+                self.0 += 1;
+                *slot = SmallValue::UNDEFINED;
+            }
+        }
+
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        heap.gc_stress = false;
+        let size = sv_array_size(17);
+        let storage = heap.try_alloc_nursery(size).unwrap();
+        let mut rewrite = Rewrite(0);
+        // SAFETY: the allocation has the full reserved capacity, including the unused tail.
+        unsafe {
+            let p = heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+            *p = SmallValueArrayCell {
+                header: CellHeader::new(CellKind::SmallValueArray, FLAG_WEAK_ENTRIES, 0, 17),
+                len: 9,
+                pad: 0,
+            };
+            let original = SmallValue::from_object(storage);
+            *p.add(1).cast::<[SmallValue; 17]>() = [original; 17];
+            let base = heap.cage_base();
+            assert_eq!(gc_telemetry::scan_cell_pointers_with(base, storage, &mut rewrite), size);
+            assert_eq!(rewrite.0, 0);
+            let _ = gc_telemetry::scan_cell_slots::<false, true, _>(base, storage, &mut rewrite);
+            assert_eq!(rewrite.0, 9);
+            let slots = &*p.add(1).cast::<[SmallValue; 17]>();
+            assert_eq!(slots[..9], [SmallValue::UNDEFINED; 9]);
+            assert_eq!(slots[9..], [original; 8]);
+        }
+    }
+
+    #[test]
+    fn integer_runs_and_mixed_storage_keep_every_reference_and_custom_visit() {
+        struct Count(usize);
+        impl SlotVisitor for Count {
+            fn visit_ptr(&mut self, _: &mut HeapPtr32) {}
+            fn visit_small_value(&mut self, _: &mut SmallValue) {
+                self.0 += 1;
+            }
+        }
+
+        for index in 8..19 {
+            let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+            let stress = heap.gc_stress;
+            heap.gc_stress = false;
+            let storage = heap.try_alloc_nursery(sv_array_size(19)).unwrap();
+            let child = heap.try_alloc_nursery(object_size(0)).unwrap();
+            heap.gc_stress = stress;
+            let mut count = Count(0);
+            let mut expected = [SmallValue::UNDEFINED; 19];
+            for (i, value) in expected.iter_mut().enumerate() {
+                *value = SmallValue::from_smi(i as i32 - 9).unwrap();
+            }
+            expected[index] = SmallValue::from_object(child);
+            unsafe {
+                *heap.ptr_to_raw(child).cast::<ObjectCell>() = ObjectCell {
+                    header: CellHeader::new(CellKind::Object, 0, 0, 7),
+                    proto: HeapPtr32::NULL,
+                    overflow: HeapPtr32::NULL,
+                };
+                let p = heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+                *p = SmallValueArrayCell {
+                    header: CellHeader::new(CellKind::SmallValueArray, 0, 0, 19),
+                    len: 19,
+                    pad: 0,
+                };
+                *p.add(1).cast::<[SmallValue; 19]>() = expected;
+                scan_cell_pointers(heap.cage_base(), storage, &mut count);
+            }
+            assert_eq!(count.0, 19);
+
+            let mut roots = VecRoots(vec![Value::from_cell(storage)]);
+            for major in [false, true] {
+                if major {
+                    heap.collect_major(&mut roots).unwrap();
+                } else {
+                    heap.collect_minor(&mut roots).unwrap();
+                }
+                let moved = roots.0[0].as_ptr().unwrap();
+                let p = heap.ptr_to_raw(moved).cast::<SmallValueArrayCell>();
+                let actual = unsafe { *p.add(1).cast::<[SmallValue; 19]>() };
+                assert_ne!(actual[index], expected[index]);
+                let next = actual[index].as_ptr().unwrap();
+                assert_eq!(unsafe { (*heap.ptr_to_raw(next).cast::<CellHeader>()).extra }, 7);
+                expected[index] = SmallValue::from_object(next);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn record_and_storage_preserve_trailing_fields_and_aliases() {
+        for cap in 1u16..=7 {
+            for fail in [false, true] {
+                let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+                let stress = heap.gc_stress;
+                heap.gc_stress = false;
+                let mut roots = VecRoots(Vec::new());
+                let n = 2 * u32::from(cap);
+                let record = heap.alloc_gc(object_size(cap), &mut roots).unwrap();
+                let storage = heap.alloc_gc(sv_array_size(n), &mut roots).unwrap();
+                unsafe {
+                    let p = heap.ptr_to_raw(record).cast::<ObjectCell>();
+                    *p = ObjectCell {
+                        header: CellHeader::new(CellKind::Object, FLAG_NON_EXTENSIBLE, cap, 88),
+                        overflow: storage,
+                        proto: HeapPtr32::NULL,
+                    };
+                    let slots = p.add(1).cast::<SmallValue>();
+                    for i in 0..usize::from(cap) {
+                        *slots.add(i) = SmallValue::from_object(record);
+                    }
+                    let a = heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+                    *a = SmallValueArrayCell {
+                        header: CellHeader::new(CellKind::SmallValueArray, 0, 0, n),
+                        len: n,
+                        pad: 0,
+                    };
+                    let data = a.add(1).cast::<SmallValue>();
+                    for i in 0..n as usize {
+                        *data.add(i) = SmallValue::from_object(record);
+                    }
+                }
+                heap.gc_stress = stress;
+                roots.0.extend([Value::from_object(record); 2]);
+                if fail {
+                    heap.evac_fault = Some(gc::EvacFault::OnceAfter(1));
+                }
+                heap.collect_minor(&mut roots).unwrap();
+                assert_eq!(heap.major_gcs, u64::from(fail));
+                assert_eq!(roots.0[0], roots.0[1]);
+                let moved = roots.0[0].as_ptr().unwrap();
+                assert_ne!(moved, record);
+                unsafe {
+                    let p = heap.ptr_to_raw(moved).cast::<ObjectCell>();
+                    assert_eq!((*p).header.aux(), cap);
+                    assert_eq!((*p).header.extra, 88);
+                    assert_ne!((*p).header.flags() & FLAG_NON_EXTENSIBLE, 0);
+                    assert_ne!((*p).overflow, storage);
+                    let a = heap.ptr_to_raw((*p).overflow).cast::<SmallValueArrayCell>();
+                    assert_eq!(((*a).header.extra, (*a).len), (n, n));
+                    for (data, len) in [(p.add(1).cast::<SmallValue>(), u32::from(cap)), (a.add(1).cast(), n)] {
+                        for i in 0..len as usize {
+                            assert_eq!((*data.add(i)).as_ptr(), Some(moved));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -966,16 +1179,23 @@ mod tests {
 
         // Dirty > 512 KiB of the nursery, collect minor (so nursery_ptr resets to 0 while
         // nursery_hwm still tracks the dirty pages!), then collect major twice so old_a is live.
-        for _ in 0..64 {
-            let s = heap.alloc_gc(12 * 1024, &mut roots).unwrap();
-            unsafe {
-                let p = heap.ptr_to_raw(s) as *mut StringInlineCell;
-                (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, (12 * 1024 - 16) as u32);
-                (*p).hash = 0;
-                (*p).byte_len = (12 * 1024 - 16) as u32;
+        fn dirty_nursery(heap: &mut Heap) {
+            // @ref LLP 0026.001#2.3 — fill one nursery before the explicit collection.
+            let stress = heap.gc_stress;
+            heap.gc_stress = false;
+            for _ in 0..64 {
+                let s = heap.try_alloc_nursery(12 * 1024).unwrap();
+                unsafe {
+                    let p = heap.ptr_to_raw(s) as *mut StringInlineCell;
+                    (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, (12 * 1024 - 16) as u32);
+                    (*p).hash = 0;
+                    (*p).byte_len = (12 * 1024 - 16) as u32;
+                }
             }
+            heap.gc_stress = stress;
+            assert!(heap.nursery_dirty_bytes() >= 512 * 1024);
         }
-        assert!(heap.nursery_dirty_bytes() >= 512 * 1024);
+        dirty_nursery(&mut heap);
         heap.collect_minor(&mut roots).unwrap();
         assert!(
             heap.nursery_dirty_bytes() >= 512 * 1024,
@@ -984,15 +1204,7 @@ mod tests {
         heap.collect_major(&mut roots).unwrap();
         assert_eq!(heap.nursery_dirty_bytes(), 0);
         // Dirty again and major-GC back into old_a (`old_in_b == false`).
-        for _ in 0..64 {
-            let s = heap.alloc_gc(12 * 1024, &mut roots).unwrap();
-            unsafe {
-                let p = heap.ptr_to_raw(s) as *mut StringInlineCell;
-                (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, (12 * 1024 - 16) as u32);
-                (*p).hash = 0;
-                (*p).byte_len = (12 * 1024 - 16) as u32;
-            }
-        }
+        dirty_nursery(&mut heap);
         heap.collect_major(&mut roots).unwrap();
         assert!(!heap.old_in_b, "expected to-space back in old_a");
         assert_eq!(heap.nursery_dirty_bytes(), 0);
@@ -1005,11 +1217,130 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn growth_target_changes_only_allocation_collections_and_resets_after_restore() {
+        const MIB: usize = 1 << 20;
+        let mut small = Heap::new(64 * MIB).unwrap();
+        small.enable_old_growth_gc();
+        assert_eq!(small.old_gc_target, 0);
+        small.gc_stress = false;
+        small.try_alloc_old(16).unwrap();
+        assert_eq!(small.old_reserved, 0);
+
+        // The large heap reserves address space. Force the boundary down to
+        // one small cell so the test touches only a nursery and its survivors.
+        let mut heap = Heap::new(768 * MIB).unwrap();
+        assert_eq!(heap.old_gc_target, 0);
+        heap.enable_old_growth_gc();
+        let floor = heap.old_gc_target;
+        assert_eq!(floor, 640 * MIB as u32);
+        heap.gc_stress = false;
+        heap.old_gc_target = 16;
+        let old = heap.try_alloc_old(16).unwrap();
+        assert_eq!(heap.old_reserved, 16);
+        // SAFETY: the aligned reservation is exactly a boxed double.
+        unsafe {
+            heap.ptr_to_raw(old).cast::<BoxedDoubleCell>().write(BoxedDoubleCell {
+                header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                value: 42.5,
+            });
+        }
+        let mut roots = VecRoots(vec![Value::from_cell(old)]);
+        heap.collect_minor(&mut roots).unwrap();
+        assert_eq!(heap.major_gcs, 0);
+        assert_eq!(roots.0[0].as_ptr(), Some(old));
+        let capacity = (heap.nursery_end - heap.nursery_start) as usize;
+        let dead = heap.try_alloc_nursery(capacity).unwrap();
+        // SAFETY: reserve the whole nursery for one unreachable inline string.
+        let len = (capacity - core::mem::size_of::<StringInlineCell>()) as u32;
+        unsafe {
+            heap.ptr_to_raw(dead).cast::<StringInlineCell>().write(StringInlineCell {
+                header: CellHeader::new(CellKind::StringInline, 0, 0, len),
+                hash: 0,
+                byte_len: len,
+            });
+        }
+        heap.alloc_gc(16, &mut roots).unwrap();
+        assert_eq!(heap.major_gcs, 1);
+        assert_eq!(heap.old_gc_target, floor);
+        assert_eq!(heap.old_reserved, 0);
+        let moved = roots.0[0].as_ptr().unwrap();
+        assert_ne!(moved, old);
+        // SAFETY: the collector updated the live root above.
+        assert_eq!(unsafe { (*heap.ptr_to_raw(moved).cast::<BoxedDoubleCell>()).value }, 42.5);
+        let tpl = heap.template_snapshot().to_vec();
+        let (_, in_b, live) = heap.old_space_snapshot();
+        let bytes = live.to_vec();
+        // Model a large compacted image with a raw reservation. No tracer
+        // reads the span before restore replaces it with the saved image.
+        let large = 350 * MIB;
+        heap.try_alloc_old(large - bytes.len()).unwrap();
+        heap.enable_old_growth_gc();
+        assert_eq!(heap.old_gc_target, 2 * large as u32);
+        assert_eq!(heap.major_gcs, 1);
+        heap.try_alloc_old(16).unwrap();
+        assert_eq!(heap.old_reserved, 16);
+        heap.restore_snapshot_regions(&tpl, in_b, &bytes, vec![]).unwrap();
+        assert_eq!(heap.old_gc_target, floor);
+        assert_eq!(heap.old_reserved, 0);
+        assert_eq!(heap.max_heap_bytes, 768 * MIB);
+        assert_eq!(heap.old_space_snapshot().2, bytes);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn prefault_batches_preserve_old_space_across_promotions_and_flips() {
+        let mut heap = Heap::new(64 * 1024 * 1024).unwrap();
+        assert!(!heap.prefault_old.get());
+        heap.prefer_huge_pages();
+        assert!(heap.prefault_old.get());
+        heap.gc_stress = false;
+        let mut roots = VecRoots(Vec::new());
+        const SIZE: usize = 12 * 1024;
+        const LEN: u32 = (SIZE - 16) as u32;
+        let initial = heap.charged_bytes();
+        // Cross several large-page boundaries before each semispace flip.
+        for n in 0..1792 {
+            let ptr = heap.alloc_gc(SIZE, &mut roots).unwrap();
+            // SAFETY: a fresh SIZE-byte allocation holds the header and LEN bytes.
+            unsafe {
+                let p = heap.ptr_to_raw(ptr);
+                let cell = &mut *p.cast::<StringInlineCell>();
+                cell.header = CellHeader::new(CellKind::StringInline, 0, 0, LEN);
+                cell.hash = 0;
+                cell.byte_len = LEN;
+                p.add(16).write_bytes(n as u8, LEN as usize);
+            }
+            roots.0.push(Value::from_string(ptr));
+        }
+        heap.collect_minor(&mut roots).unwrap();
+        for _ in 0..2 {
+            heap.collect_major(&mut roots).unwrap();
+            assert_eq!(heap.charged_bytes(), initial + roots.0.len() * SIZE);
+            for (n, v) in roots.0.iter().enumerate() {
+                let p = heap.ptr_to_raw(v.as_ptr().unwrap());
+                // SAFETY: each promoted root still contains the original inline bytes.
+                assert_eq!(unsafe { *p.add(SIZE - 1) }, n as u8);
+            }
+        }
+    }
+
     #[test]
     fn llp0028_001_compute_layout_matches_heap_and_rejects_overflow() {
         for req in [1024usize, 4 * 1024 * 1024, 16 * 1024 * 1024, 64 * 1024 * 1024] {
             let layout = Heap::compute_layout(req).unwrap();
             let heap = Heap::new(req).unwrap();
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let charged = heap.charged_bytes();
+                heap.prefer_huge_pages();
+                assert_eq!(heap.prefault_old.get(), layout.nursery_end - layout.nursery_start == DEFAULT_NURSERY_BYTES);
+                assert_eq!(heap.old_ptr, layout.old_start_for(false));
+                assert_eq!(heap.charged_bytes(), charged);
+                assert_eq!(heap.nursery_ptr, layout.nursery_start);
+                assert_eq!(heap.nursery_dirty_bytes(), 0);
+            }
             assert_eq!(heap.max_heap_bytes, layout.max_heap_bytes);
             assert_eq!(heap.nursery_start, layout.nursery_start);
             assert_eq!(heap.nursery_end, layout.nursery_end);
@@ -1025,10 +1356,13 @@ mod tests {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
 
+        // Keep the entire chain young and its raw offsets stable until the test's minor GC.
+        let stress = heap.gc_stress;
+        heap.gc_stress = false;
         // Allocate a chain k0 -> k1 -> k2 -> k3 in reverse insertion order inside a WeakMap.
         let mut keys = Vec::new();
         for i in 0..4 {
-            let k = heap.alloc_gc(object_size(0), &mut roots).unwrap();
+            let k = heap.try_alloc_nursery(object_size(0)).unwrap();
             unsafe {
                 let obj = heap.ptr_to_raw(k) as *mut ObjectCell;
                 (*obj).header = CellHeader::new(CellKind::Object, 0, 0, i as u32 + 1);
@@ -1040,7 +1374,7 @@ mod tests {
         // Only k0 is strongly rooted; k1..k3 survive exclusively through ephemeron fixpoint!
         roots.0.push(Value::from_object(keys[0]));
 
-        let entries = heap.alloc_gc(sv_array_size(6), &mut roots).unwrap();
+        let entries = heap.try_alloc_nursery(sv_array_size(6)).unwrap();
         unsafe {
             let p = heap.ptr_to_raw(entries);
             let sva = p as *mut SmallValueArrayCell;
@@ -1056,7 +1390,7 @@ mod tests {
             *slots.add(4) = SmallValue::from_object(keys[0]);
             *slots.add(5) = SmallValue::from_object(keys[1]);
         }
-        let wm = heap.alloc_gc(core::mem::size_of::<CollectionCell>(), &mut roots).unwrap();
+        let wm = heap.try_alloc_nursery(core::mem::size_of::<CollectionCell>()).unwrap();
         unsafe {
             let c = heap.ptr_to_raw(wm) as *mut CollectionCell;
             (*c).header = CellHeader::new(CellKind::WeakMap, 0, 0, 3);
@@ -1068,6 +1402,7 @@ mod tests {
         }
         roots.0.push(Value::from_object(wm));
 
+        heap.gc_stress = stress;
         heap.collect_minor(&mut roots).unwrap();
         heap.collect_major(&mut roots).unwrap();
 
@@ -1091,40 +1426,30 @@ mod tests {
         let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
         let mut roots = VecRoots(Vec::new());
 
-        // 1. Owned ArrayBuffer
+        // Reused nursery storage may contain the collector's poison pattern.
+        let mut add_buffer = |heap: &mut Heap, ext_id, ept_handle, len| {
+            let ab = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
+            unsafe {
+                heap.ptr_to_raw(ab).cast::<ArrayBufferCell>().write(ArrayBufferCell {
+                    header: CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, len),
+                    ext_id,
+                    proto: HeapPtr32::NULL,
+                    ept_handle,
+                    ept_pad: 0,
+                    props: HeapPtr32::NULL,
+                    pad: 0,
+                });
+            }
+            roots.0.push(Value::from_object(ab));
+        };
         let (ext_rw, h_rw) = heap
             .alloc_external(vec![1u8; 32 * 1024].into_boxed_slice(), EPT_KIND_BUFFER)
             .unwrap();
-        let ab_rw = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
-        unsafe {
-            let p = heap.ptr_to_raw(ab_rw) as *mut ArrayBufferCell;
-            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32 * 1024);
-            (*p).ext_id = ext_rw;
-            (*p).ept_handle = h_rw;
-        }
-        roots.0.push(Value::from_object(ab_rw));
-
-        // 2. Read-only shared ArrayBuffer (`EPT_KIND_BUFFER_RO`)
+        add_buffer(&mut heap, ext_rw, h_rw, 32 * 1024);
         let shared: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![2u8; 4096]);
         let (ext_ro, h_ro) = heap.alloc_external_shared(shared).unwrap();
-        let ab_ro = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
-        unsafe {
-            let p = heap.ptr_to_raw(ab_ro) as *mut ArrayBufferCell;
-            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 4096);
-            (*p).ext_id = ext_ro;
-            (*p).ept_handle = h_ro;
-        }
-        roots.0.push(Value::from_object(ab_ro));
-
-        // 3. Detached ArrayBuffer (`ept_handle == 0`)
-        let ab_det = heap.alloc_gc(core::mem::size_of::<ArrayBufferCell>(), &mut roots).unwrap();
-        unsafe {
-            let p = heap.ptr_to_raw(ab_det) as *mut ArrayBufferCell;
-            (*p).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 0);
-            (*p).ext_id = 0;
-            (*p).ept_handle = 0;
-        }
-        roots.0.push(Value::from_object(ab_det));
+        add_buffer(&mut heap, ext_ro, h_ro, 4096);
+        add_buffer(&mut heap, 0, 0, 0); // detached
 
         heap.collect_major(&mut roots).unwrap();
         assert_eq!(heap.external_bytes(), 32 * 1024);
@@ -1136,589 +1461,5 @@ mod tests {
         let tpl = [0u8; 13];
         let old = [0u8; 16];
         assert!(heap.restore_snapshot_regions(&tpl, false, &old, Vec::new()).is_err());
-    }
-
-    #[test]
-    fn validate_live_cell_rejects_forged_interior_headers_and_stale_pointers() {
-        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
-        let mut roots = VecRoots(Vec::new());
-
-        // Allocate a live `StringInlineCell` with a 64-byte payload and plant a forged,
-        // 8-byte-aligned `StringInlineCell` header inside its payload bytes.
-        let outer_len = 64usize;
-        let outer = heap.alloc_gc(string_inline_size(outer_len), &mut roots).unwrap();
-        unsafe {
-            let p = heap.ptr_to_raw(outer) as *mut StringInlineCell;
-            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, outer_len as u32);
-            (*p).hash = 0;
-            (*p).byte_len = outer_len as u32;
-            let payload = (p as *mut u8).add(core::mem::size_of::<StringInlineCell>());
-            core::ptr::write_bytes(payload, b'x', outer_len);
-            // Plant a valid-looking StringInlineCell header at +16 (8-byte aligned interior offset).
-            let forged = payload as *mut StringInlineCell;
-            (*forged).header = CellHeader::new(CellKind::StringInline, 0, 0, 4);
-            (*forged).hash = 0;
-            (*forged).byte_len = 4;
-            core::ptr::copy_nonoverlapping(b"fake".as_ptr(), payload.add(16), 4);
-        }
-        let interior = HeapPtr32::new(outer.raw() + 16);
-
-        // Live boundary succeeds; forged interior header, unaligned, null, and OOB fail closed.
-        let (raw, sz) = heap
-            .validate_live_cell_with_nursery(outer, heap.nursery_ptr)
-            .expect("outer live cell must validate");
-        assert_eq!(raw, heap.ptr_to_raw(outer) as *const u8);
-        assert_eq!(sz, string_inline_size(outer_len));
-        assert!(heap.validate_live_cell_with_nursery(interior, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(HeapPtr32::NULL, heap.nursery_ptr).is_none());
-        let unaligned_ptr: HeapPtr32 = unsafe { core::mem::transmute(outer.raw() + 4) };
-        assert!(
-            heap.validate_live_cell_with_nursery(unaligned_ptr, heap.nursery_ptr)
-                .is_none()
-        );
-        assert!(
-            heap.validate_live_cell_with_nursery(
-                HeapPtr32::new(heap.nursery_ptr),
-                heap.nursery_ptr,
-            )
-            .is_none()
-        );
-
-        // Simulate a live C-side bump-allocated cell above `heap.nursery_ptr`.
-        let c_off = heap.nursery_ptr;
-        let c_ptr = HeapPtr32::new(c_off);
-        let c_sz = string_inline_size(3) as u32;
-        unsafe {
-            let p = heap.cage_base().add(c_off as usize) as *mut StringInlineCell;
-            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, 3);
-            (*p).hash = 0;
-            (*p).byte_len = 3;
-            core::ptr::copy_nonoverlapping(b"abc".as_ptr(), (p as *mut u8).add(16), 3);
-        }
-        assert!(heap.validate_live_cell_with_nursery(c_ptr, c_off).is_none());
-        assert!(heap.validate_live_cell_with_nursery(c_ptr, c_off + c_sz).is_some());
-
-        // Promote `outer` to old space via minor GC, then flip semi-spaces via major GC.
-        roots.0.push(Value::from_string(outer));
-        heap.collect_minor(&mut roots).unwrap();
-        let old1 = roots.0[0].as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(outer, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(old1, heap.nursery_ptr).is_some());
-        assert!(
-            heap.validate_live_cell_with_nursery(
-                HeapPtr32::new(old1.raw() + 16),
-                heap.nursery_ptr,
-            )
-            .is_none()
-        );
-
-        heap.collect_major(&mut roots).unwrap();
-        let old2 = roots.0[0].as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(old1, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(old2, heap.nursery_ptr).is_some());
-
-        // Poisoned heap rejects all cells.
-        heap.poison();
-        assert!(heap.validate_live_cell_with_nursery(old2, heap.nursery_ptr).is_none());
-
-        // `checked_cell_byte_size` rejects truncated, forwarded, and poisoned/unknown headers.
-        let trunc = [0u8; 4];
-        assert!(unsafe { checked_cell_byte_size(trunc.as_ptr(), trunc.len()) }.is_none());
-        let mut bad_hdr = CellHeader::new(CellKind::BoxedDouble, FLAG_FORWARDED, 0, 0);
-        assert!(
-            unsafe { checked_cell_byte_size(&bad_hdr as *const CellHeader as *const u8, 16) }
-                .is_none()
-        );
-        bad_hdr = CellHeader { meta: 0xDE, extra: 0 };
-        assert!(
-            unsafe { checked_cell_byte_size(&bad_hdr as *const CellHeader as *const u8, 16) }
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn live_cell_index_o1_on_50k_cells_and_sound_across_gc_rewind_corrupt_and_restore() {
-        use crate::live_cell_index::ActiveRegion;
-        use ibex_value::Value;
-
-        fn init_inline_str(heap: &Heap, ptr: HeapPtr32, bytes: &[u8]) {
-            unsafe {
-                let p = heap.ptr_to_raw(ptr) as *mut StringInlineCell;
-                (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, bytes.len() as u32);
-                (*p).hash = 0;
-                (*p).byte_len = bytes.len() as u32;
-                let payload = (p as *mut u8).add(core::mem::size_of::<StringInlineCell>());
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), payload, bytes.len());
-            }
-        }
-
-        // 32 MiB cage holds 55k+ live cells comfortably across nursery & both old semi-spaces.
-        let mut heap = Heap::new(32 * 1024 * 1024).unwrap();
-        let mut roots = VecRoots(Vec::new());
-
-        // 1. Allocate a template cell and validate it twice (2nd hit must do zero extra walks).
-        let tmpl = heap.alloc_template(string_inline_size(4)).unwrap();
-        init_inline_str(&heap, tmpl, b"tmpl");
-        assert!(heap.validate_live_cell_with_nursery(tmpl, heap.nursery_ptr).is_some());
-        let tmpl_steps = heap.live_cells.borrow().walk_steps(ActiveRegion::Template);
-        assert_eq!(tmpl_steps, 1);
-        assert!(heap.validate_live_cell_with_nursery(tmpl, heap.nursery_ptr).is_some());
-        assert_eq!(heap.live_cells.borrow().walk_steps(ActiveRegion::Template), tmpl_steps);
-
-        // 2. Allocate 50,000 live strings + 1 wide string with a forged interior header, then
-        //    promote all 50,001 into old-gen via minor GC.
-        const INITIAL_CELLS: usize = 50_000;
-        roots.0.reserve(INITIAL_CELLS + 1_001);
-        for _ in 0..INITIAL_CELLS {
-            let p = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-            init_inline_str(&heap, p, b"abcdefgh");
-            roots.0.push(Value::from_string(p));
-        }
-        let forged_host_len = 48usize;
-        let forged_host = heap.alloc_gc(string_inline_size(forged_host_len), &mut roots).unwrap();
-        unsafe {
-            let p = heap.ptr_to_raw(forged_host) as *mut StringInlineCell;
-            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, forged_host_len as u32);
-            (*p).hash = 0;
-            (*p).byte_len = forged_host_len as u32;
-            let payload = (p as *mut u8).add(core::mem::size_of::<StringInlineCell>());
-            core::ptr::write_bytes(payload, b'z', forged_host_len);
-            let fake = payload as *mut StringInlineCell;
-            (*fake).header = CellHeader::new(CellKind::StringInline, 0, 0, 4);
-            (*fake).hash = 0;
-            (*fake).byte_len = 4;
-            core::ptr::copy_nonoverlapping(b"fake".as_ptr(), payload.add(16), 4);
-        }
-        roots.0.push(Value::from_string(forged_host));
-        heap.collect_minor(&mut roots).unwrap();
-
-        let first_old = roots.0[0].as_ptr().unwrap();
-        let mid_old = roots.0[INITIAL_CELLS / 2].as_ptr().unwrap();
-        let last_old = roots.0[INITIAL_CELLS].as_ptr().unwrap();
-        let forged_interior = HeapPtr32::new(last_old.raw() + 16);
-
-        // First lookup of the tail cell walks all 50,001 old-gen cells once.
-        let (last_raw, last_sz) = heap
-            .validate_live_cell_with_nursery(last_old, heap.nursery_ptr)
-            .expect("tail old-gen cell must validate");
-        assert_eq!(last_raw, heap.ptr_to_raw(last_old) as *const u8);
-        assert_eq!(last_sz, string_inline_size(forged_host_len));
-        let steps_after_prime = heap.live_cells.borrow().walk_steps(ActiveRegion::Old);
-        assert_eq!(steps_after_prime, (INITIAL_CELLS + 1) as u64);
-
-        // 50,001 more lookups (every live cell + repeated tail + forged interior) must do ZERO
-        // additional frontier walks (exact O(1)).
-        for v in &roots.0 {
-            let p = v.as_ptr().unwrap();
-            assert!(heap.validate_live_cell_with_nursery(p, heap.nursery_ptr).is_some());
-        }
-        for _ in 0..1_000 {
-            assert!(heap.validate_live_cell_with_nursery(last_old, heap.nursery_ptr).is_some());
-            assert!(heap.validate_live_cell_with_nursery(mid_old, heap.nursery_ptr).is_some());
-            assert!(heap.validate_live_cell_with_nursery(first_old, heap.nursery_ptr).is_some());
-            assert!(heap.validate_live_cell_with_nursery(forged_interior, heap.nursery_ptr).is_none());
-        }
-        assert_eq!(
-            heap.live_cells.borrow().walk_steps(ActiveRegion::Old),
-            steps_after_prime,
-            "indexed lookups must perform zero extra cell walks"
-        );
-
-        // 3. Second minor GC promotes 1,000 more nursery cells into old-gen: old-gen bitmap stays
-        //    warm so only the 1,000 newly promoted cells are walked!
-        const WAVE2_CELLS: usize = 1_000;
-        for _ in 0..WAVE2_CELLS {
-            let p = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-            init_inline_str(&heap, p, b"wave2str");
-            roots.0.push(Value::from_string(p));
-        }
-        let wave2_nursery_stale = roots.0.last().unwrap().as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(wave2_nursery_stale, heap.nursery_ptr).is_some());
-        let nursery_steps = heap.live_cells.borrow().walk_steps(ActiveRegion::Nursery);
-        assert_eq!(nursery_steps, WAVE2_CELLS as u64);
-        assert!(heap.validate_live_cell_with_nursery(wave2_nursery_stale, heap.nursery_ptr).is_some());
-        assert_eq!(heap.live_cells.borrow().walk_steps(ActiveRegion::Nursery), nursery_steps);
-        heap.collect_minor(&mut roots).unwrap();
-        // Old nursery pointer is invalid after minor GC.
-        assert!(heap.validate_live_cell_with_nursery(wave2_nursery_stale, heap.nursery_ptr).is_none());
-        let wave2_tail_old = roots.0.last().unwrap().as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(wave2_tail_old, heap.nursery_ptr).is_some());
-        assert_eq!(
-            heap.live_cells.borrow().walk_steps(ActiveRegion::Old) - steps_after_prime,
-            WAVE2_CELLS as u64,
-            "minor GC should keep existing old-gen bitmap warm and walk only newly promoted cells"
-        );
-
-        // 4. Snapshot export/restore resets all region bitmaps cleanly.
-        let tmpl_snap = heap.template_snapshot().to_vec();
-        let (_old_start_snap, old_in_b_snap, old_snap_ref) = heap.old_space_snapshot();
-        let old_snap = old_snap_ref.to_vec();
-
-        // 5. In-place header corruption after indexing is caught in O(1) by header re-verification.
-        let mid_raw = heap.ptr_to_raw(mid_old) as *mut CellHeader;
-        let saved_hdr = unsafe { *mid_raw };
-        unsafe {
-            (*mid_raw).meta |= FLAG_FORWARDED;
-        }
-        assert!(heap.validate_live_cell_with_nursery(mid_old, heap.nursery_ptr).is_none());
-        unsafe {
-            *mid_raw = saved_hdr;
-        }
-        assert!(heap.validate_live_cell_with_nursery(mid_old, heap.nursery_ptr).is_some());
-
-        // 6. Speculative nursery rewind + re-allocation at a shifted boundary resets stale bits.
-        let n0 = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-        init_inline_str(&heap, n0, b"first123");
-        let n1 = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-        init_inline_str(&heap, n1, b"second12");
-        assert!(heap.validate_live_cell_with_nursery(n1, heap.nursery_ptr).is_some());
-        // Simulate speculative rollback back to `n0`, then write one wide 48-byte cell spanning `n1`.
-        heap.nursery_ptr = n0.raw();
-        assert!(heap.validate_live_cell_with_nursery(n1, heap.nursery_ptr).is_none());
-        let wide = heap.alloc_gc(string_inline_size(48), &mut roots).unwrap();
-        assert_eq!(wide, n0);
-        init_inline_str(&heap, wide, &[b'w'; 48]);
-        // Plant a valid forged StringInlineCell right at the stale `n1` offset inside `wide`
-        // so rejection proves the stale bitmap bit was genuinely cleared, not merely header failure.
-        unsafe {
-            let fake = heap.cage_base().add(n1.raw() as usize) as *mut StringInlineCell;
-            (*fake).header = CellHeader::new(CellKind::StringInline, 0, 0, 4);
-            (*fake).hash = 0;
-            (*fake).byte_len = 4;
-            core::ptr::copy_nonoverlapping(b"fake".as_ptr(), (fake as *mut u8).add(16), 4);
-        }
-        assert!(heap.validate_live_cell_with_nursery(wide, heap.nursery_ptr).is_some());
-        assert!(
-            heap.validate_live_cell_with_nursery(n1, heap.nursery_ptr).is_none(),
-            "stale pre-rewind cell boundary now inside wide cell must be rejected"
-        );
-
-        // 7. Corrupt predecessor halts frontier advance without invalidating earlier cells.
-        let bad_cell = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-        let after_bad = heap.alloc_gc(string_inline_size(8), &mut roots).unwrap();
-        init_inline_str(&heap, after_bad, b"afterbad");
-        let bad_raw = unsafe { heap.cage_base().add(bad_cell.raw() as usize) };
-        unsafe {
-            *(bad_raw as *mut CellHeader) = CellHeader { meta: 0xDE, extra: 0 };
-        }
-        assert!(heap.validate_live_cell_with_nursery(wide, heap.nursery_ptr).is_some());
-        assert!(heap.validate_live_cell_with_nursery(bad_cell, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(after_bad, heap.nursery_ptr).is_none());
-        // Repair `bad_cell` before major GC.
-        unsafe {
-            let p = bad_raw as *mut StringInlineCell;
-            (*p).header = CellHeader::new(CellKind::StringInline, 0, 0, 8);
-            (*p).hash = 0;
-            (*p).byte_len = 8;
-            core::ptr::copy_nonoverlapping(
-                b"repaired".as_ptr(),
-                bad_raw.add(core::mem::size_of::<StringInlineCell>()),
-                8,
-            );
-        }
-        assert!(heap.validate_live_cell_with_nursery(after_bad, heap.nursery_ptr).is_some());
-
-        // 8. Major GC flips semi-spaces and invalidates retired old-space pointers; a second
-        //    major GC flips back and cleanly resets the reused semi-space bitmap.
-        heap.collect_major(&mut roots).unwrap();
-        assert!(heap.validate_live_cell_with_nursery(last_old, heap.nursery_ptr).is_none());
-        let major1_last = roots.0[INITIAL_CELLS].as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(major1_last, heap.nursery_ptr).is_some());
-        assert!(
-            heap.validate_live_cell_with_nursery(
-                HeapPtr32::new(major1_last.raw() + 16),
-                heap.nursery_ptr,
-            )
-            .is_none()
-        );
-        heap.collect_major(&mut roots).unwrap();
-        let major2_last = roots.0[INITIAL_CELLS].as_ptr().unwrap();
-        assert!(heap.validate_live_cell_with_nursery(major1_last, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(major2_last, heap.nursery_ptr).is_some());
-
-        // 9. Restoring the snapshot resets all region bitmaps and restores exact old boundaries.
-        heap.restore_snapshot_regions(&tmpl_snap, old_in_b_snap, &old_snap, Vec::new())
-            .unwrap();
-        assert!(heap.validate_live_cell_with_nursery(tmpl, heap.nursery_ptr).is_some());
-        assert!(heap.validate_live_cell_with_nursery(last_old, heap.nursery_ptr).is_some());
-        assert!(heap.validate_live_cell_with_nursery(forged_interior, heap.nursery_ptr).is_none());
-        assert!(heap.validate_live_cell_with_nursery(wide, heap.nursery_ptr).is_none());
-    }
-
-    #[test]
-    fn pretenure_credit_survives_transient_minor_gc_and_major_reports_all_live_shapes() {
-        struct ShapeRoots {
-            vals: Vec<Value>,
-            shapes: Vec<u32>,
-        }
-        impl RootVisitor for ShapeRoots {
-            fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
-                for val in &mut self.vals {
-                    visitor.visit_value(val);
-                }
-            }
-            fn on_live_object_shape(&mut self, shape_id: u32) {
-                self.shapes.push(shape_id);
-            }
-        }
-
-        let mut heap = Heap::new(16 * 1024 * 1024).unwrap();
-        heap.set_gc_profile(GcProfile::Throughput);
-        heap.gc_stress = false;
-        let mut roots = ShapeRoots {
-            vals: Vec::new(),
-            shapes: Vec::new(),
-        };
-
-        // Fill > half the nursery with rooted objects of shapes 5 (repeated), 700, and 1500 (>= 1024)
-        // so the first minor GC grants pretenure_credit.
-        let nursery_bytes = (heap.nursery_end - heap.nursery_start) as usize;
-        let count = (nursery_bytes / 2) / object_size(0) + 64;
-        for i in 0..count {
-            let p = heap.alloc_gc(object_size(0), &mut roots).unwrap();
-            let sid = match i {
-                0 => 700,
-                1 => 1500,
-                _ => 5,
-            };
-            unsafe {
-                let obj = heap.ptr_to_raw(p) as *mut ObjectCell;
-                (*obj).header = CellHeader::new(CellKind::Object, 0, 0, sid);
-                (*obj).overflow = HeapPtr32::NULL;
-                (*obj).proto = HeapPtr32::NULL;
-            }
-            roots.vals.push(Value::from_object(p));
-        }
-        heap.collect_minor(&mut roots).unwrap();
-        let credit_after_first = heap.pretenure_credit;
-        assert!(credit_after_first > 0, "high-survival minor GC must grant pretenure_credit");
-
-        // Pretenure a group directly in old-gen, then run a minor GC whose nursery holds only
-        // short-lived garbage: pretenure_credit must be preserved (no oscillation to 0).
-        let grp = heap.try_pretenure_group(4096).expect("pretenure group should succeed");
-        unsafe {
-            let s = heap.ptr_to_raw(grp) as *mut StringInlineCell;
-            (*s).header = CellHeader::new(CellKind::StringInline, 0, 0, 4096 - 16);
-            (*s).hash = 0;
-            (*s).byte_len = 4096 - 16;
-        }
-        let junk = heap.alloc_gc(object_size(0), &mut roots).unwrap();
-        unsafe {
-            let obj = heap.ptr_to_raw(junk) as *mut ObjectCell;
-            (*obj).header = CellHeader::new(CellKind::Object, 0, 0, 9);
-            (*obj).overflow = HeapPtr32::NULL;
-            (*obj).proto = HeapPtr32::NULL;
-        }
-        heap.collect_minor(&mut roots).unwrap();
-        assert!(
-            heap.pretenure_credit > 0,
-            "minor GC after pretenuring must not wipe pretenure_credit"
-        );
-
-        // Major GC must reset pretenure_credit to 0 and report every distinct live shape
-        // (deduping repeated shape 5 while still reporting shapes >= 1024).
-        roots.shapes.clear();
-        heap.collect_major(&mut roots).unwrap();
-        assert_eq!(heap.pretenure_credit, 0, "major GC must clear pretenure_credit");
-        assert!(roots.shapes.contains(&5));
-        assert!(roots.shapes.contains(&700));
-        assert!(roots.shapes.contains(&1500));
-        assert_eq!(
-            roots.shapes.iter().filter(|&&s| s == 5).count(),
-            1,
-            "shape 5 (< 1024) must be deduplicated in scan_major_cheney"
-        );
-    }
-
-    #[test]
-    fn adaptive_nursery_grows_on_transient_workloads_and_resets_on_high_survival() {
-        let mut heap = Heap::new(128 * 1024 * 1024).unwrap();
-        heap.set_gc_profile(GcProfile::Throughput);
-        heap.gc_stress = false;
-        let mut roots = VecRoots(Vec::new());
-        let init_cap = heap.nursery_alloc_end - heap.nursery_start;
-        assert_eq!(init_cap, DEFAULT_NURSERY_BYTES);
-        assert!(heap.nursery_end - heap.nursery_start > init_cap);
-
-        // 3 near-empty minors (< NURSERY_GROWTH_MIN_PROMOTED) must keep default nursery size.
-        for _ in 0..3 {
-            heap.collect_minor(&mut roots).unwrap();
-        }
-        assert_eq!(heap.nursery_alloc_end - heap.nursery_start, init_cap);
-
-        // 3 consecutive low-survival minor GCs that promote >= NURSERY_GROWTH_MIN_PROMOTED grow it.
-        let keep_len = (gc::NURSERY_GROWTH_MIN_PROMOTED as usize / 8) + 64;
-        for _ in 0..3 {
-            let p = heap
-                .alloc_gc(crate::cell::double_array_size(keep_len as u32), &mut roots)
-                .unwrap();
-            unsafe {
-                let da = heap.ptr_to_raw(p) as *mut crate::cell::DoubleArrayCell;
-                (*da).header = CellHeader::new(CellKind::DoubleArray, 0, 0, keep_len as u32);
-                (*da).len = keep_len as u32;
-            }
-            roots.0.push(Value::from_object(p));
-            heap.collect_minor(&mut roots).unwrap();
-            roots.0.clear();
-        }
-        let grown = heap.nursery_alloc_end - heap.nursery_start;
-        assert_eq!(grown, init_cap * 2, "3 low-survival minors must double active nursery");
-
-        // Major GC resets the active nursery limit back to DEFAULT_NURSERY_BYTES.
-        heap.collect_major(&mut roots).unwrap();
-        assert_eq!(heap.nursery_alloc_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
-    }
-
-    #[test]
-    fn parallel_major_gc_preserves_large_graph_shapes_externals_and_ephemerons() {
-        struct ShapeRoots {
-            vals: Vec<Value>,
-            shapes: Vec<u32>,
-        }
-        impl RootVisitor for ShapeRoots {
-            fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
-                for val in &mut self.vals {
-                    v.visit_value(val);
-                }
-            }
-            fn on_live_object_shape(&mut self, shape_id: u32) {
-                self.shapes.push(shape_id);
-            }
-        }
-
-        let mut heap = Heap::new(64 * 1024 * 1024).unwrap();
-        heap.set_gc_profile(GcProfile::Throughput);
-        heap.gc_stress = false;
-        let mut roots = ShapeRoots { vals: Vec::new(), shapes: Vec::new() };
-
-        // Allocate >9 MiB in old-gen so parallel major GC activates (>= 8 MiB from-space):
-        // a binary tree of 4,095 ObjectCells, each pointing to a 2 KiB DoubleArray leaf +
-        // a StringInline leaf, plus an external StringExternal and a WeakMap ephemeron.
-        let n_nodes = 4095usize;
-        let arr_ptr = heap.alloc_old_raw(sv_array_size(n_nodes as u32)).unwrap();
-        unsafe {
-            let a = heap.ptr_to_raw(arr_ptr) as *mut SmallValueArrayCell;
-            (*a).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, n_nodes as u32);
-            (*a).len = n_nodes as u32;
-            (*a).pad = 0;
-        }
-        let mut node_ptrs = Vec::with_capacity(n_nodes);
-        for i in 0..n_nodes {
-            let obj = heap.alloc_old_raw(object_size(4)).unwrap();
-            let da = heap.alloc_old_raw(double_array_size(256)).unwrap();
-            let st = heap.alloc_old_raw(string_inline_size(16)).unwrap();
-            unsafe {
-                let d = heap.ptr_to_raw(da) as *mut DoubleArrayCell;
-                (*d).header = CellHeader::new(CellKind::DoubleArray, 0, 0, 256);
-                (*d).len = 256;
-                (*d).pad = 0;
-                *(heap.ptr_to_raw(da).add(16) as *mut f64) = i as f64;
-
-                let s = heap.ptr_to_raw(st) as *mut StringInlineCell;
-                (*s).header = CellHeader::new(CellKind::StringInline, 0, 0, 8);
-                (*s).hash = i as u32;
-                (*s).byte_len = 8;
-
-                let shape = if i == 0 { 1501 } else if (i & 1) == 0 { 42 } else { 77 };
-                let o = heap.ptr_to_raw(obj) as *mut ObjectCell;
-                (*o).header = CellHeader::new(CellKind::Object, 0, 4, shape);
-                (*o).overflow = HeapPtr32::NULL;
-                (*o).proto = HeapPtr32::NULL;
-                let slots = heap.ptr_to_raw(obj).add(16) as *mut SmallValue;
-                *slots.add(0) = SmallValue::from_cell(da);
-                *slots.add(1) = SmallValue::from_string(st);
-                *slots.add(2) = SmallValue::NULL;
-                *slots.add(3) = SmallValue::NULL;
-            }
-            node_ptrs.push(obj);
-        }
-        // Link nodes into a binary tree and also populate the root array.
-        unsafe {
-            let elems = heap.ptr_to_raw(arr_ptr).add(16) as *mut SmallValue;
-            for i in 0..n_nodes {
-                *elems.add(i) = SmallValue::from_cell(node_ptrs[i]);
-                let slots = heap.ptr_to_raw(node_ptrs[i]).add(16) as *mut SmallValue;
-                if 2 * i + 1 < n_nodes {
-                    *slots.add(2) = SmallValue::from_cell(node_ptrs[2 * i + 1]);
-                }
-                if 2 * i + 2 < n_nodes {
-                    *slots.add(3) = SmallValue::from_cell(node_ptrs[2 * i + 2]);
-                }
-            }
-        }
-        // External payload cell linked from node 0's overflow slot.
-        let (ext_id, ept_handle) = heap
-            .alloc_external(vec![0x5Au8; 20_000].into_boxed_slice(), EPT_KIND_STRING)
-            .unwrap();
-        let ext_cell = heap.alloc_old_raw(core::mem::size_of::<StringExternalCell>()).unwrap();
-        unsafe {
-            let sc = heap.ptr_to_raw(ext_cell) as *mut StringExternalCell;
-            (*sc).header = CellHeader::new(CellKind::StringExternal, FLAG_EXTERNAL, 0, 20_000);
-            (*sc).hash = 123;
-            (*sc).ext_id = ext_id;
-            (*sc).ept_handle = ept_handle;
-            (*sc).ept_pad = 0;
-            (*sc).byte_len = 20_000;
-            (*sc).pad = 0;
-        }
-        // WeakMap keeping a live value via live key node_ptrs[10], plus a dead key entry.
-        let dead_key = heap.alloc_old_raw(object_size(0)).unwrap();
-        let live_val = heap.alloc_old_raw(object_size(0)).unwrap();
-        unsafe {
-            for (ptr, sh) in [(dead_key, 999u32), (live_val, 888u32)] {
-                let o = heap.ptr_to_raw(ptr) as *mut ObjectCell;
-                (*o).header = CellHeader::new(CellKind::Object, 0, 0, sh);
-                (*o).overflow = HeapPtr32::NULL;
-                (*o).proto = HeapPtr32::NULL;
-            }
-        }
-        let wm_entries = heap.alloc_old_raw(sv_array_size(4)).unwrap();
-        unsafe {
-            let a = heap.ptr_to_raw(wm_entries) as *mut SmallValueArrayCell;
-            (*a).header = CellHeader::new(CellKind::SmallValueArray, FLAG_WEAK_ENTRIES, 0, 4);
-            (*a).len = 4;
-            (*a).pad = 0;
-            let s = heap.ptr_to_raw(wm_entries).add(16) as *mut SmallValue;
-            *s.add(0) = SmallValue::from_cell(node_ptrs[10]);
-            *s.add(1) = SmallValue::from_cell(live_val);
-            *s.add(2) = SmallValue::from_cell(dead_key);
-            *s.add(3) = SmallValue::from_smi(77).unwrap();
-        }
-        let wm = heap.alloc_old_raw(core::mem::size_of::<CollectionCell>()).unwrap();
-        unsafe {
-            let c = heap.ptr_to_raw(wm) as *mut CollectionCell;
-            (*c).header = CellHeader::new(CellKind::WeakMap, 0, 1, 2);
-            (*c).proto = HeapPtr32::NULL;
-            (*c).entries = wm_entries;
-            (*c).props = HeapPtr32::NULL;
-            (*c).clear_epoch = 0;
-            (*c).hash_table = HeapPtr32::NULL;
-            (*c).pad = 0;
-        }
-
-        roots.vals.push(Value::from_cell(node_ptrs[0]));
-        roots.vals.push(Value::from_string(ext_cell));
-        roots.vals.push(Value::from_cell(wm));
-
-        // Run two consecutive major GCs (flipping old A <-> old B); debug_assertions also runs
-        // `verify_post_major_heap()` which linearly walks every cell including LAB fillers!
-        for _ in 0..2 {
-            roots.shapes.clear();
-            heap.collect_major(&mut roots).unwrap();
-            assert!(roots.shapes.contains(&42));
-            assert!(roots.shapes.contains(&77));
-            assert!(roots.shapes.contains(&1501));
-            assert!(roots.shapes.contains(&888), "ephemeron value must survive");
-            assert!(!roots.shapes.contains(&999), "dead WeakMap key must be collected");
-            assert_eq!(heap.external_bytes(), 20_000, "live external must survive parallel GC");
-            // Verify root tree integrity and leaf double values.
-            let root_obj = roots.vals[0].as_ptr().unwrap();
-            let slots0 = unsafe { heap.ptr_to_raw(root_obj).add(16) as *const SmallValue };
-            let child1 = unsafe { (*slots0.add(2)).as_ptr().unwrap() };
-            let slots1 = unsafe { heap.ptr_to_raw(child1).add(16) as *const SmallValue };
-            let da1 = unsafe { (*slots1.add(0)).as_ptr().unwrap() };
-            let v1 = unsafe { *(heap.ptr_to_raw(da1).add(16) as *const f64) };
-            assert_eq!(v1, 1.0);
-        }
     }
 }

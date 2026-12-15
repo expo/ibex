@@ -5,7 +5,7 @@
 //! once setup is done. The model is only a source of hints: every fact a region relies on is
 //! re-checked at run time, so a wrong hint costs a bail-out, never a wrong result.
 //!
-//! @ref LLP 0031#2-hints-from-a-closed-world-model — hints, not proofs
+//! @ref LLP 0033#2-hints-from-a-closed-world-model — hints, not proofs
 
 use crate::analyze::{DecodedOp, FuncAnalysis, analyze_function, op_use_def};
 use ibex_bc::{LiteralConst, ModuleView};

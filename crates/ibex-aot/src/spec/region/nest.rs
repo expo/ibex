@@ -7,7 +7,7 @@
 //! (or copied from) is frozen: a field write to a frozen site, or its escape, makes that field
 //! fall back to ordinary storage from the next pass on.
 //!
-//! @ref LLP 0031#4-the-region-compiler — nested value fields
+//! @ref LLP 0033#4-the-region-compiler — nested value fields
 
 use super::*;
 

@@ -207,15 +207,25 @@ pub(crate) fn builtin_number_to_fixed(vm: &mut Vm, this: Value, arg0: Value) -> 
         return Ok(Value::from_string(sp));
     }
     let d = f as usize;
-    let s = if x == 0.0 {
-        if d == 0 {
-            "0".to_owned()
-        } else {
-            format!("0.{}", "0".repeat(d))
-        }
-    } else {
-        format!("{x:.d$}")
-    };
+    // Normalize negative zero. Negative nonzero inputs keep their sign even
+    // when rounding produces zero.
+    let x = if x == 0.0 { 0.0 } else { x };
+    let mut s = format!("{x:.d$}");
+    // @ref LLP 0007.019#25-high-frequency-c-builtins--op_add-str--i32-dispatch_fast_w16c-dispatch_nativec-dispatch_arithincc — exact toFixed ties
+    // Rust rounds ties to even. ES chooses the larger unsigned integer at
+    // an exact tie. If |x| = odd * 2^e, scaling by 10^d gives a half-integer
+    // exactly when e + d == -1. Since 5^d is 1 mod 4, odd mod 4 tells which
+    // way Rust rounded. A downward tie ends in an even digit, so no carry.
+    let bits = x.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let significand = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+    let zeros = significand.trailing_zeros();
+    if exponent != 0 && exponent - 1023 - 52 + zeros as i32 + d as i32 == -1
+        && (significand >> zeros) & 3 == 1
+    {
+        let last = s.pop().unwrap() as u8;
+        s.push(char::from(last + 1));
+    }
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))
 }
@@ -507,11 +517,12 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
         if length > u32::MAX as u64 {
             return Err(scope.vm().make_range_error("Invalid array length"));
         }
-        let arr = crate::array::alloc_array(
-            scope.vm(),
-            (length as usize).min(64),
-            ibex_heap::ElementsKind::HoleyValues,
-        )
+        let ek = if length == 0 {
+            ibex_heap::ElementsKind::PackedValues
+        } else {
+            ibex_heap::ElementsKind::HoleyValues
+        };
+        let arr = crate::array::alloc_array(scope.vm(), (length as usize).min(64), ek)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         crate::array::array_set_length(scope.vm(), arr, length as u32)
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -766,6 +777,14 @@ pub(crate) fn builtin_array_from_es2024(
     let has_map = !map_fn.is_undefined();
     if has_map && !crate::proxy::is_callable(vm, map_fn) {
         return Err(vm.make_type_error("Array.from mapFn is not a function"));
+    }
+    if !has_map {
+        if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
+            crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
+        }
+        if let Some(res) = crate::array::try_array_from_collection_iter(vm, this_val, items) {
+            return res;
+        }
     }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(this_val);
@@ -1311,7 +1330,8 @@ pub(crate) fn cache_ctor_proto_shape_impl(
     }
 }
 
-/// Record `PIC_OWN_GETTER` or `PIC_PROTO_GETTER` when an accessor's getter is a JS `ClosureCell`.
+/// Record a cacheable accessor. Return true only if the caller requested
+/// a deferred closure and will enter the getter through its ordinary call path.
 #[inline]
 pub(crate) fn try_record_getter_pic(
     vm: &mut Vm,
@@ -1320,27 +1340,30 @@ pub(crate) fn try_record_getter_pic(
     slot: u32,
     slot_val: Value,
     pic: Option<&mut crate::abi::Pic4>,
-) {
-    let Some(p) = pic else { return };
+    deferred: Option<&mut u64>,
+) -> bool {
+    let Some(p) = pic else { return false };
     if receiver_shape == 0
         || !vm.shapes.is_valid_id(receiver_shape)
         || vm.shapes.is_dict(receiver_shape)
         || !slot_val.is_cell()
     {
-        return;
+        return false;
     }
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
     // @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — cache both Closure and NativeFn getters
-    let is_fast_getter = getter.is_object()
-        && unsafe {
-            matches!(
-                (*(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader))
-                    .kind(),
-                Some(ibex_heap::CellKind::Closure | ibex_heap::CellKind::NativeFn)
-            )
-        };
-    if !is_fast_getter && !getter.is_undefined() {
-        return;
+    let getter_kind = if getter.is_object() {
+        // SAFETY: the live accessor pair holds the getter. Recording the
+        // entry cannot allocate or collect before dispatch receives it.
+        let ptr = vm.heap.ptr_to_raw(getter.as_ptr().unwrap());
+        unsafe { (*ptr.cast::<ibex_heap::CellHeader>()).kind() }
+    } else {
+        None
+    };
+    if !matches!(getter_kind, Some(ibex_heap::CellKind::Closure | ibex_heap::CellKind::NativeFn))
+        && !getter.is_undefined()
+    {
+        return false;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
         Some(h) => {
@@ -1358,6 +1381,11 @@ pub(crate) fn try_record_getter_pic(
     };
     crate::fast_paths_w18::note_pic_entry(vm, entry);
     crate::object::insert_pic(p, entry);
+    if let Some(out) = deferred && getter_kind == Some(ibex_heap::CellKind::Closure) {
+        *out = getter.raw();
+        return true;
+    }
+    false
 }
 
 /// Cache `(shape_id, inline_slot)` for own non-accessor `.length` on `ObjectCell` (e.g. `arguments`).

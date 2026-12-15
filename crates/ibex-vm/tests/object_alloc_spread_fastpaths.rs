@@ -579,6 +579,65 @@ fn array_callbacks_preserve_positions_mutation_and_fuel() {
 }
 
 #[test]
+fn reverse_array_search_charges_by_steps_taken() {
+    // At length 2050 the third visited index is 2047. The bulk charge belongs
+    // to the 1024th visit even when the callback stops the search early.
+    let ibc = compile_js(r#"
+        const input = [];
+        for (let i = 0; i < 2050; i++) input.push(i);
+        let visits = 0, stop = 0;
+        function matchAt(value) { return ++visits === stop; }
+        matchAt(0);
+        for (stop = 1023; stop <= 1024; stop++) {
+            visits = 0;
+            print(input.findLast(matchAt) + " " + visits);
+        }
+    "#);
+    let unlimited = run_vm(&ibc, false, false);
+    assert_eq!(unlimited.0, "1027 1023\n1026 1024");
+    assert_eq!(unlimited, run_vm_stepped(&ibc, 1_000_000, false));
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn array_callback_frame_is_published_during_jit_compilation() {
+    let ibc = compile_js(r#"
+        const items = [], element = {}, receiver = {};
+        for (let i = 0; i < 32; i++) items.push(element);
+        function check(x, i, a) {
+            if (x !== element || a !== items || this !== receiver) throw Error("callback arguments");
+            return false;
+        }
+        check.call(receiver, element, -1, items);
+        items.findLast(check, receiver);
+    "#);
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // This trampoline admits the ordinary nursery. Trigger a moving collection
+    // inside its compile hook instead of routing the whole call through Rust.
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.jit_hotness_threshold = 3;
+    vm.slow_stats.detail = true;
+    let collected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = collected.clone();
+    vm.jit_compile_hook = Some(Box::new(move |vm, module, function| {
+        let code = vm.modules[module as usize].funcs[function as usize].code;
+        if vm.state.fp == vm.state.entry_fp && vm.state.cur_ip == code {
+            let before = vm.heap.minor_gcs;
+            while vm.heap.minor_gcs == before {
+                vm.alloc_ascii(&[b'a'; 4096]).ok()?;
+            }
+            observed.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    }));
+    vm.run_module(ibc).unwrap();
+    assert!(collected.load(std::sync::atomic::Ordering::Relaxed));
+    let builtin = ibex_vm::builtin_ids::BuiltinId::ArrayFindLast as u32;
+    assert!(!vm.slow_stats.native_bids.contains_key(&builtin));
+}
+
+#[test]
 fn array_callbacks_reload_roots_across_growth_and_collection() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.slow_stats.detail = true;
@@ -716,33 +775,39 @@ fn array_callbacks_abort_when_the_loop_charge_exceeds_the_overdraw_cap() {
 
 #[test]
 fn array_fill_accumulates_grants_before_the_first_write() {
-    let mut vm = Vm::new(VmConfig {
-        fuel_budget: 1000,
-        nested_overdraw_cap: 0,
-        ..VmConfig::default()
-    })
-    .unwrap();
-    let ibc = compile_js(
-        r#"
-        globalThis.done = 0;
-        const a = new Array(300000).fill(7);
-        globalThis.done = a[299999];
-        "#,
-    );
-    assert!(matches!(
-        vm.run_module_stepped(ibc),
-        Ok(RunOutcome::OutOfFuel)
-    ));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
-    assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
-    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
-    assert!(matches!(
-        vm.resume_with_fuel(74_000),
-        Ok(RunOutcome::Completed(_))
-    ));
-    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
-    assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
+    // Fused one/two-argument lookup, a previously evaluated computed method, and a
+    // contiguous register call all accumulate without borrowing.
+    for call in [
+        "a.fill(7)",
+        "a.fill(7, 0)",
+        "let k = 'fill'; a[k](7)",
+        "a.fill(7, 0, 300000)",
+    ] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1000,
+            nested_overdraw_cap: 0,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let src = format!(
+            "globalThis.done = 0; const a = new Array(300000); {call}; globalThis.done = a[299999];"
+        );
+        let ibc = compile_js(&src);
+        assert!(matches!(
+            vm.run_module_stepped(ibc),
+            Ok(RunOutcome::OutOfFuel)
+        ));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1000, 0));
+        assert_eq!(vm.get_global("done").as_f64(), Some(0.0));
+        assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1001, 0));
+        assert!(matches!(
+            vm.resume_with_fuel(74_000),
+            Ok(RunOutcome::Completed(_))
+        ));
+        assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 75_000));
+        assert_eq!(vm.get_global("done").as_f64(), Some(7.0));
+    }
 }
 
 #[test]
@@ -772,6 +837,16 @@ fn array_fill_preserves_total_fuel_and_side_effects() {
         "#,
             "1,42",
         ),
+        (
+            r#"
+            let calls = 0;
+            const args = { [Symbol.iterator]() { ++calls; return [42][Symbol.iterator](); } };
+            const a = new Array(8192);
+            const r = a.fill(...args);
+            print(calls, r === a, a[8191]);
+            "#,
+            "1 true 42",
+        ),
     ] {
         let ibc = compile_js(src);
         let answer = run_vm(&ibc, false, true);
@@ -779,6 +854,71 @@ fn array_fill_preserves_total_fuel_and_side_effects() {
         for step in [1, 1000, 2048, 4019, 4096, 8192] {
             assert_eq!(run_vm_stepped(&ibc, step, true), answer, "step {step}");
         }
+    }
+}
+
+#[test]
+fn array_fill_rechecks_the_fused_property_in_a_locked_realm() {
+    // At native entry the receiver already has the clean intrinsic prototype. The original
+    // instruction still names "once", whose getter removed itself from this receiver's chain.
+    let source = r#"
+        const a = new Array(8192);
+        const ap = Array.prototype;
+        const holder = Object.create(ap);
+        let reads = 0;
+        Object.defineProperty(holder, "once", { get() {
+            ++reads;
+            Object.setPrototypeOf(a, ap);
+            return ap.fill;
+        } });
+        Object.setPrototypeOf(a, holder);
+        const r = a.once(71);
+        print(r === a, reads, a[0], a[8191]);
+    "#;
+    for method in ["once", "fill"] {
+        let ibc = compile_js(&source.replace("once", method));
+        let expected = run_vm(&ibc, false, true);
+        assert_eq!(expected, ("true 1 71 71".into(), 2048));
+        assert_eq!(run_vm_stepped(&ibc, 53, true), expected);
+    }
+}
+
+#[test]
+fn array_fill_host_edit_observes_the_suspended_instruction_boundary() {
+    // With an inherited getter, the lookup and invocation have already committed at pause.
+    // With a plain array, pause precedes lookup, so the host can select a new method.
+    let src = r#"
+        globalThis.a = new Array(8192);
+        globalThis.alt = Object.create(Array.prototype);
+        globalThis.reads = 0;
+        globalThis.later = 0;
+        Object.defineProperty(alt, "fill", { value() { ++later; return this; } });
+        const holder = Object.create(Array.prototype);
+        Object.defineProperty(holder, "fill", { get() {
+            ++reads;
+            Object.setPrototypeOf(a, Array.prototype);
+            return Array.prototype.fill;
+        } });
+        INSTALL
+        const result = a.fill(71);
+        globalThis.same = result === a;
+        globalThis.last = a[8191];
+    "#;
+    for getter in [true, false] {
+        let install = if getter { "Object.setPrototypeOf(a, holder);" } else { "" };
+        let mut vm = Vm::new(VmConfig { fuel_budget: 1000, ..VmConfig::default() }).unwrap();
+        let run = vm.run_module_stepped(compile_js(&src.replace("INSTALL", install))).unwrap();
+        assert!(matches!(run, RunOutcome::OutOfFuel));
+        assert_eq!(vm.get_global("reads").as_f64(), Some(if getter { 1.0 } else { 0.0 }));
+        assert_eq!(vm.fuel_spent(), if getter { 2048 } else { 0 });
+        let a = vm.get_global("a").as_ptr().unwrap();
+        let alt = vm.get_global("alt").as_ptr().unwrap();
+        ibex_vm::object::set_prototype_of(&mut vm, a, alt).unwrap();
+        assert!(matches!(vm.resume_with_fuel(4096), Ok(RunOutcome::Completed(_))));
+        assert_eq!(vm.get_global("same"), ibex_value::Value::TRUE);
+        assert_eq!(vm.get_global("later").as_f64(), Some(if getter { 0.0 } else { 1.0 }));
+        assert_eq!(vm.get_global("last").as_f64(), if getter { Some(71.0) } else { None });
+        assert_eq!(vm.fuel_spent(), if getter { 2048 } else { 1 });
     }
 }
 
@@ -866,4 +1006,330 @@ fn loaded_module_returns_to_the_host_for_unpaid_fill_debt() {
     ));
     assert_eq!(vm.fuel_spent(), spent);
     assert_eq!(vm.get_global("reads").as_f64(), Some(1.0));
+}
+
+#[test]
+fn regexp_ctor_cache_four_way_parity_gc_and_low_misses() {
+    // 72 regularly-spaced route literals (exec + test) + 12 patterns x 6 flag combinations
+    // plus nursery allocations that trigger minor GCs while tenured literals stay cached.
+    let mut src = String::from("\"use strict\";\nfunction matchStrided(p) {\n");
+    for i in 0..72 {
+        src.push_str(&format!(
+            "  if (/^\\/v1\\/r{i:02}\\/[a-z]/.exec(p) !== null) return {};\n",
+            i + 1
+        ));
+    }
+    src.push_str(
+        r#"  return 0;
+}
+function testFastLits(s) {
+  let n = 0;
+  if (/[0-9]/.test(s)) n += 1;
+  if (/[A-Z]/.test(s)) n += 2;
+  if (/^[a-z0-9\/_]+$/.test(s)) n += 4;
+  if (/z/.test(s)) n += 8;
+  return n;
+}
+function scanFlags(s) {
+  let n = 0;
+"#,
+    );
+    let flags = ["", "i", "g", "m", "gi", "gm"];
+    for i in 0..12 {
+        for (fi, flg) in flags.iter().enumerate() {
+            src.push_str(&format!(
+                "  if (/tok{i:02}_[a-z]+/{flg}.exec(s) !== null) n += {};\n",
+                i + fi + 1
+            ));
+        }
+    }
+    src.push_str(
+        r#"  return n;
+}
+let total = 0;
+let junk = [];
+for (let r = 0; r < 72; r++) {
+  const path = "/v1/r" + String(r).padStart(2, "0") + "/abc";
+  total += matchStrided(path);
+  total += testFastLits(path);
+  total += scanFlags("TOK00_a tok05_b TOK11_z");
+  // Call RegExp(...) without `new` so nursery pattern/flag strings also enter
+  // regexp_ctor_cache across minor GCs alongside tenured literals.
+  const dyn = RegExp("tok0" + String(r % 4) + "_[a-z]+", (r & 4) ? "i" : "g");
+  if (dyn.test("TOK00_a")) total += 1;
+  for (let k = 0; k < 800; k++) junk.push({ r, k, t: "tmp_" + r + "_" + k });
+  if (junk.length > 2048) junk = [];
+}
+print(total);
+"#,
+    );
+    let ibc = compile_js(&src);
+    let mut vm = Vm::new(VmConfig::default()).expect("Vm::new failed");
+    // Explicitly disable GC stress on the miss-count VM (env IBEX_GC_STRESS=1 disables
+    // the C fast path in dispatch_coll.c); GC-stress parity is verified separately below.
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    vm.slow_stats.detail = true;
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf2 = buf.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        let mut g = buf2.lock().unwrap();
+        g.push_str(s);
+        g.push('\n');
+    }));
+    vm.run_module(ibc.clone()).expect("run_module failed");
+    let expected = buf.lock().unwrap().trim().to_owned();
+    assert_eq!(expected, "9261", "unexpected RegExp match checksum");
+    assert!(
+        vm.heap.minor_gcs >= 1,
+        "test must trigger at least one minor GC to exercise per-way nursery clearing"
+    );
+
+    // Verify Rust record_regexp_ctor_cache and C regexp_ctor_lookup stay in lockstep on
+    // both BID_REGEXP_CTOR (170) and BID_REGEXP_LIT_TEST (410) slow-path calls:
+    // ~148 unique literals + 72 dynamic nursery RegExp(...) calls across ~8,100 lookups
+    // (288 RegExpLitTest calls on 4 fast literals -> 4..8 cold/post-GC slow calls).
+    let ctor_slow = vm.slow_stats.builtin_ids.get(&170).copied().unwrap_or(0);
+    let lit_test_slow = vm.slow_stats.builtin_ids.get(&410).copied().unwrap_or(0);
+    assert!(
+        ctor_slow > 0 && ctor_slow < 900,
+        "unexpected BID_REGEXP_CTOR (170) slow-path calls: {ctor_slow}"
+    );
+    assert!(
+        lit_test_slow > 0 && lit_test_slow < 50,
+        "unexpected BID_REGEXP_LIT_TEST (410) slow-path calls: {lit_test_slow}"
+    );
+
+    // Also verify GC stress & stepped fuel output parity (RegExpLitTest intentionally
+    // falls back under finite fuel in dispatch_coll.c, so stepped fuel differs by regex steps).
+    assert_parity_gc_and_fuel(&src, &expected, true, false, false);
+    let (out_step, _) = run_vm_stepped(&ibc, 53, true);
+    assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
+}
+
+#[test]
+fn array_join_observes_each_element_once_across_small_grants() {
+    let ibc = compile_js(
+        r#"
+        let log = "";
+        const item = { toString() { log += "i"; return "B"; } };
+        const sep = { toString() { log += "s"; return "/"; } };
+        const receiver = {
+            length: 2049,
+            get 0() { log += "g"; return item; },
+            get 1023() { log += "x"; return new Array(1025).join(""); },
+            get 2048() { log += "z"; return "Z"; }
+        };
+        print(Array.prototype.join.call(receiver, sep).length);
+        const dense = new Array(1024).fill("a");
+        print(dense.join("-").length);
+        dense[1023] = item;
+        print(dense.join("").length);
+        print(["ab".repeat(4096), null].join(sep).length);
+        const locale = { toLocaleString() { log += "l"; return "X"; } };
+        print(Array.prototype.toLocaleString.call({ length: 1025, 0: locale }).length);
+        try {
+            Array.prototype.join.call({ length: 1025, get 1023() { log += "t"; throw 4; } });
+        } catch (e) { log += e; } finally { log += "f"; }
+        print(log);
+        "#,
+    );
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "2050\n2047\n1024\n8193\n1025\nsgixzislt4f");
+    assert_eq!(run_vm(&ibc, true, true), expected);
+    for step in [1, 3, 1023, 1024, 8192] {
+        assert_eq!(run_vm_stepped(&ibc, step, true), expected, "step {step}");
+    }
+}
+
+#[test]
+fn array_join_refunds_unused_sentinels_and_enforces_the_debt_limit() {
+    // One 1024-unit charge followed by 1024 zero-unit polls. The return
+    // reservation must not multiply with the number of appended pieces.
+    let ibc = compile_js("globalThis.len = new Array(2047).join(',').length;");
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1023,
+        nested_overdraw_cap: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.run_module_stepped(ibc.clone()),
+        Ok(RunOutcome::OutOfFuel)
+    ));
+    assert_eq!(vm.get_global("len").as_f64(), Some(2046.0));
+    assert_eq!((vm.fuel_spent(), vm.nested_overdraw_used), (1024, 1));
+    assert!(matches!(vm.resume_with_fuel(1), Ok(RunOutcome::OutOfFuel)));
+    assert_eq!((vm.fuel_remaining(), vm.nested_overdraw_used), (0, 0));
+    assert!(matches!(
+        vm.resume_with_fuel(1),
+        Ok(RunOutcome::Completed(_))
+    ));
+    assert_eq!((vm.fuel_remaining(), vm.fuel_spent()), (1, 1024));
+
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1022,
+        nested_overdraw_cap: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.run_module_stepped(ibc),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(
+        vm.last_stop_context().unwrap().reason,
+        ibex_vm::diagnostics::StopReason::NestedOverdraw
+    );
+    assert!(vm.resume_with_fuel(4096).is_err());
+    assert!(vm.get_global("len").is_undefined());
+}
+
+#[test]
+fn array_join_respects_strict_fuel_and_host_preemption() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(compile_js("globalThis.a = new Array(1025);"))
+        .unwrap();
+    let a = vm.get_global("a");
+    vm.set_fuel_budget(1023);
+    assert!(ibex_vm::array_generic::builtin_array_join(&mut vm, a, &[]).is_err());
+    assert_eq!((vm.fuel_remaining(), vm.nested_overdraw_used), (0, 0));
+
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let polls = std::cell::Cell::new(0);
+    vm.set_preempt_check(Some(Box::new(move || {
+        polls.set(polls.get() + 1);
+        polls.get() > 150
+    })));
+    let ibc = compile_js("globalThis.len = new Array(1025).join(',').length;");
+    assert!(matches!(
+        vm.run_module_stepped(ibc),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert!(vm.timed_out());
+    assert!(vm.resume_with_fuel(4096).is_err());
+    assert!(vm.get_global("len").is_undefined());
+}
+
+#[test]
+fn array_traversals_keep_getters_mutations_and_totals_across_resumes() {
+    for method in [
+        "shift()",
+        "unshift(2)",
+        "slice()",
+        "splice(0,1025)",
+        "splice(1,0,5)",
+        "indexOf(7)",
+        "includes(7)",
+        "reverse()",
+        "toReversed()",
+        "lastIndexOf(7)",
+    ] {
+        let ibc = compile_js(&format!(
+            r#"
+            let gets=0, sets=0;
+            const a = new Array(2051);
+            Object.defineProperty(a,0,{{
+                get(){{ ++gets; return 1; }}, set(x){{ ++sets; }}, configurable:true
+            }});
+            a[1024] = 4;
+            a[2050] = 8;
+            const r = a.{method};
+            print([gets,sets,a.length,a[1],a[1024],a[2050],Array.isArray(r)?r.length:r].join("|"));
+        "#
+        ));
+        let expected = run_vm(&ibc, false, true);
+        assert!(expected.1 >= 1024, "{method}");
+        assert_eq!(run_vm(&ibc, true, true), expected, "{method}");
+        for step in [3, 1023, 4096] {
+            assert_eq!(
+                run_vm_stepped(&ibc, step, true),
+                expected,
+                "{method} {step}"
+            );
+        }
+    }
+    let ibc = compile_js(
+        r#"
+        const a=new Array(2048).fill("x");
+        const b=a.slice();
+        print(a.shift()+":"+a.length+":"+b.length);
+    "#,
+    );
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "x:2047:2048");
+    assert_eq!(run_vm_stepped(&ibc, 1, true), expected);
+}
+
+#[test]
+fn array_traversal_one_shot_refusal_cannot_be_resumed() {
+    let ibc = compile_js("globalThis.after = new Array(1025).join(',').length;");
+    let verified = ibex_vm::VerifiedModule::from_bytes(ibc.clone()).unwrap();
+    for entry in 0..3 {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 3,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let result = match entry {
+            0 => vm.run_module(ibc.clone()),
+            1 => vm.run_verified_module(&verified),
+            _ => vm.run_aot_module(
+                ibc.clone(),
+                ibex_vm::aot_rt::fnv1a64(&ibc),
+                ibex_vm::abi::IBEX_AOT_ABI_VERSION,
+                &vec![None; verified.num_functions()],
+            ),
+        };
+        assert!(matches!(result, Err(ibex_vm::VmError::BudgetExceeded)));
+        assert_eq!(
+            vm.last_stop_context().unwrap().reason,
+            ibex_vm::diagnostics::StopReason::OutOfFuel
+        );
+        assert!(vm.get_global("after").is_undefined());
+        assert!(vm.resume_with_fuel(4096).is_err());
+        vm.set_fuel_budget(3);
+        assert!(matches!(
+            vm.run_module_stepped(ibc.clone()),
+            Ok(RunOutcome::OutOfFuel)
+        ));
+        assert_eq!(vm.get_global("after").as_f64(), Some(1024.0));
+        assert!(matches!(
+            vm.resume_with_fuel(1022),
+            Ok(RunOutcome::Completed(_))
+        ));
+    }
+}
+
+#[test]
+fn array_traversal_accounts_for_the_outer_backedge_after_borrowing() {
+    let ibc = compile_js("new Array(2047).join(','); for(let i=0;i<2;++i) globalThis.i=i;");
+    for loaded in [false, true] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1023,
+            nested_overdraw_cap: 1,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        let first = if loaded {
+            vm.load_module(ibc.clone()).unwrap();
+            vm.run_loaded_module_stepped()
+        } else {
+            vm.run_module_stepped(ibc.clone())
+        };
+        assert!(matches!(first, Ok(RunOutcome::OutOfFuel)));
+        // One unit paid for the join, one for the backedge that reached dispatch.
+        assert_eq!((vm.fuel_spent(), vm.nested_overdraw_used), (1025, 2));
+        assert!(matches!(vm.resume_with_fuel(2), Ok(RunOutcome::OutOfFuel)));
+        assert_eq!(vm.nested_overdraw_used, 0);
+        assert!(matches!(
+            vm.resume_with_fuel(1),
+            Ok(RunOutcome::Completed(_))
+        ));
+        assert_eq!((vm.fuel_spent(), vm.fuel_remaining()), (1025, 1));
+    }
 }

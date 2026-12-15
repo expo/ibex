@@ -2,7 +2,7 @@
 //! become C, `fn.apply(this, arguments)` forwards the inline frame's arguments, and calls on
 //! unknown receivers switch over the closures the module stores under that property name.
 //!
-//! @ref LLP 0031#4-the-region-compiler — call lowering
+//! @ref LLP 0033#4-the-region-compiler — call lowering
 
 use super::region::{Expect, Frame, Gen};
 use super::ty::{Hint, NO_GRP, Store, Ty, conv};

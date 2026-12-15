@@ -5,7 +5,7 @@
 
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::emit::EmitCtx;
-use crate::loop_opt_affine::emit_array_guard;
+use crate::loop_opt_multi::emit_array_guard;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

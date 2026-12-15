@@ -21,11 +21,12 @@ use crate::emit_ic::{
     GetByIdCsePlan, emit_array_push, emit_dense_array_load, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
     emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
 };
-use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
+use crate::loop_opt::{canonical_f64_bits, emit_counted_loop_with_helpers};
 use crate::num_opt::{
-    GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls, emit_glicm_entry_reset,
-    emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict, emit_num_binop,
-    emit_rel_cmp, emit_strict_eq, plan_global_licm, plan_known_num,
+    CellCachePlan, CellStoreAction, GlobalLicmPlan, KnownNumPlan, emit_abs_eq, emit_glicm_decls,
+    emit_glicm_entry_reset, emit_glicm_invalidate, emit_glicm_preheader, emit_jcmp, emit_jstrict,
+    emit_num_binop, emit_rel_cmp, emit_strict_eq, plan_cell_cache, plan_global_licm,
+    plan_known_num,
 };
 use crate::ta_opt::{
     TaOptPlan, emit_ta_decls, emit_ta_entry_reset, emit_ta_invalidate, emit_ta_preheader,
@@ -50,24 +51,40 @@ const SCALAR_PROMOTE_MAX_REGS: usize = 48;
 /// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize, _keep: RegSet, _prefix: &str) {}
 
+#[path = "loop_fast.rs"]
+pub(crate) mod loop_fast;
+
 pub struct ModuleCallHints<'a> {
-    pub word_calls: Vec<u32>,
-    pub fast_traversals: BTreeMap<u32, usize>,
-    pub has_pair: bool,
-    pub factories: BTreeMap<u32, Vec<u32>>,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
-    pub analyses: &'a [Option<FuncAnalysis>],
-    pub method_targets: &'a BTreeMap<u16, Vec<u32>>,
     pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
     pub unique_ctor_by_name: &'a BTreeMap<&'a [u8], u32>,
     pub upval_fn_hints: &'a BTreeMap<(u32, u8), u32>,
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
     pub selective_mode: bool,
+}
+
+/// The public hints plus the module-wide facts behind the call specializations.
+pub(crate) struct ModulePlan<'a> {
+    pub base: &'a ModuleCallHints<'a>,
+    pub module: Option<&'a crate::PreparedModule<'a>>,
+    pub analyses: &'a [Option<FuncAnalysis>],
+    pub method_targets: &'a BTreeMap<u16, Vec<u32>>,
+    pub word_calls: Vec<u32>,
+    pub fast_traversals: BTreeMap<u32, usize>,
+    pub has_pair: bool,
+    pub factories: BTreeMap<u32, Vec<u32>>,
     /// Functions with a speculative region entry (`spec`).
     pub spec_entries: Option<&'a BTreeSet<u32>>,
+}
+
+impl<'a> std::ops::Deref for ModulePlan<'a> {
+    type Target = ModuleCallHints<'a>;
+    fn deref(&self) -> &Self::Target {
+        self.base
+    }
 }
 
 pub(crate) struct EmitCtx<'a> {
@@ -76,7 +93,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) prefix: &'a str,
     pub(crate) fast_leaves: &'a [u32],
     pub(crate) has_dispatch_leaves: bool,
-    pub(crate) hints: &'a ModuleCallHints<'a>,
+    pub(crate) hints: &'a ModulePlan<'a>,
     pub(crate) feedback: Option<&'a crate::pgo_feedback::PgoFeedback>,
     pub(crate) frame_backed: bool,
     pub(crate) large_unselected: bool,
@@ -230,118 +247,6 @@ impl EmitCtx<'_> {
     }
 }
 
-/// Basic-block UpvalCell dead-store elimination & load forwarding for pure numeric sequences.
-pub(crate) struct CellCachePlan {
-    pub elided_store: Vec<Option<u8>>,
-    pub forwarded_load: Vec<Option<u8>>,
-    pub cached_cells: BTreeSet<u8>,
-}
-
-fn plan_cell_cache(fa: &FuncAnalysis, num_plan: &mut KnownNumPlan, frame_backed: bool) -> CellCachePlan {
-    let n = fa.insts.len();
-    let mut plan = CellCachePlan {
-        elided_store: vec![None; n],
-        forwarded_load: vec![None; n],
-        cached_cells: BTreeSet::new(),
-    };
-    if frame_backed || n < 3 {
-        return plan;
-    }
-    let mut i = 0;
-    while i < n {
-        let DecodedOp::StoreCell { cell, val } = fa.insts[i].op else {
-            i += 1;
-            continue;
-        };
-        if !num_plan.is_num(i, val) {
-            i += 1;
-            continue;
-        }
-        let mut cur_num = num_plan.known_in[i];
-        let mut pending_loads = Vec::new();
-        let mut extra_in = Vec::new();
-        let mut matched_end = None;
-        for j in (i + 1)..n {
-            if fa.label_pcs.contains(&fa.insts[j].pc) {
-                break;
-            }
-            cur_num = cur_num.union(num_plan.known_in[j]);
-            extra_in.push((j, cur_num));
-            match fa.insts[j].op {
-                DecodedOp::StoreCell { cell: c2, .. } if c2 == cell => {
-                    matched_end = Some(j);
-                    break;
-                }
-                DecodedOp::LoadCell { dst, cell: c2 } if c2 == cell && dst != cell => {
-                    pending_loads.push(j);
-                    cur_num.insert(dst);
-                }
-                DecodedOp::LoadZero(dst)
-                | DecodedOp::LoadI8 { dst, .. }
-                | DecodedOp::LoadI32 { dst, .. }
-                | DecodedOp::LoadConstF64 { dst, .. }
-                    if dst != cell =>
-                {
-                    cur_num.insert(dst);
-                }
-                DecodedOp::Mov { dst, src } if dst != cell => {
-                    if cur_num.contains(src) {
-                        cur_num.insert(dst);
-                    } else {
-                        cur_num.remove(dst);
-                    }
-                }
-                DecodedOp::AddI8N { dst, src, .. }
-                | DecodedOp::BitAndI8N { dst, src, .. }
-                | DecodedOp::BitAndU16N { dst, src, .. }
-                | DecodedOp::ShlI8 { dst, src, .. }
-                | DecodedOp::ShrI8 { dst, src, .. }
-                | DecodedOp::UShrI8 { dst, src, .. }
-                | DecodedOp::Neg { dst, src }
-                | DecodedOp::BitNot { dst, src }
-                    if dst != cell && cur_num.contains(src) =>
-                {
-                    cur_num.insert(dst);
-                }
-                DecodedOp::Add { dst, a, b }
-                | DecodedOp::AddN { dst, a, b }
-                | DecodedOp::Sub { dst, a, b }
-                | DecodedOp::SubN { dst, a, b }
-                | DecodedOp::Mul { dst, a, b }
-                | DecodedOp::MulN { dst, a, b }
-                | DecodedOp::Div { dst, a, b }
-                | DecodedOp::DivN { dst, a, b }
-                | DecodedOp::Mod { dst, a, b }
-                | DecodedOp::BitAnd { dst, a, b }
-                | DecodedOp::BitOr { dst, a, b }
-                | DecodedOp::BitXor { dst, a, b }
-                | DecodedOp::Shl { dst, a, b }
-                | DecodedOp::Shr { dst, a, b }
-                | DecodedOp::UShr { dst, a, b }
-                    if dst != cell && cur_num.contains(a) && cur_num.contains(b) =>
-                {
-                    cur_num.insert(dst);
-                }
-                _ => break,
-            }
-        }
-        if let Some(end_j) = matched_end {
-            plan.elided_store[i] = Some(cell);
-            plan.cached_cells.insert(cell);
-            for k in pending_loads {
-                plan.forwarded_load[k] = Some(cell);
-            }
-            for (k, ks) in extra_in {
-                num_plan.known_in[k] = num_plan.known_in[k].union(ks);
-            }
-            i = end_j;
-        } else {
-            i += 1;
-        }
-    }
-    plan
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn emit_function(
     out: &mut String,
@@ -353,14 +258,41 @@ pub fn emit_function(
     hints: &ModuleCallHints<'_>,
     feedback: Option<&crate::pgo_feedback::PgoFeedback>,
 ) {
+    let analyses: Vec<_> = (0..view.header.num_functions).map(|_| None).collect();
+    let plan = ModulePlan {
+        base: hints,
+        module: None,
+        analyses: &analyses,
+        method_targets: &BTreeMap::new(),
+        word_calls: Vec::new(),
+        fast_traversals: BTreeMap::new(),
+        has_pair: false,
+        factories: BTreeMap::new(),
+        spec_entries: None,
+    };
+    emit_function_inner(out, view, fa, prefix, fast_leaves, has_dispatch_leaves, &plan, feedback);
+}
+
+// Module emission can additionally specialize calls to other compiled functions.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_function_inner(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+    prefix: &str,
+    fast_leaves: &[u32],
+    has_dispatch_leaves: bool,
+    hints: &ModulePlan<'_>,
+    feedback: Option<&crate::pgo_feedback::PgoFeedback>,
+) {
     let fn_id = fa.fn_id;
+    let start = out.len();
+    let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
     let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
     let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
-    let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS
-        || fa.label_pcs.len() > 64
-        || (view.header.num_functions > 96 && nregs > 24 && fa.label_pcs.len() > 24);
+    let frame_backed = frame_backed(view, fa);
     let field_loop = crate::loop_opt_fields::find(fa);
     if let Some(fields) = &field_loop {
         fields.emit_helper(out, fa, prefix, fn_id, frame_backed);
@@ -500,6 +432,10 @@ pub fn emit_function(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
+    let mut affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
+    affine_plan.retain(|&top, _| crate::loop_opt_multi::detect(fa, top).is_none());
+    let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
+    crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
     let ctx = EmitCtx {
         view,
@@ -530,6 +466,27 @@ pub fn emit_function(
     let fold_call = crate::capture_group::argument_fold(out, &ctx);
     if let Some(fields) = &field_loop { fields.entry(out, &ctx); }
     let mut scalar_done = None;
+    // A straight-line scalar function has no labels, handlers or loop preheaders
+    // that could enter or depend on the middle of the fallback block.
+    let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
+        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops && fold_call.is_none()
+        && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
+    {
+        2
+    } else {
+        0
+    };
+    let chunks = match hints.module {
+        Some(module) if !frame_backed && !use_ool_helpers => loop_fast::plan(module, fa, prefix),
+        _ => Vec::new(),
+    };
+    // A cold IC needs one scalar iteration. After two consecutive misses,
+    // stop probing this loop for the rest of the activation.
+    for chunk in &chunks {
+        let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+    }
+    let mut next_chunk = chunks.iter().peekable();
+    let mut run_end = 0;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
@@ -543,20 +500,29 @@ pub fn emit_function(
         }));
         // Multi-array affine loops handle captured cell bounds directly with
         // hoisted chunk guards; let them take priority over single-array TypedNumericLoop.
-        let affine_wins = captured && crate::loop_opt_affine::detect(fa, inst_idx).is_some();
-        let emit_loop = |out: &mut String, cl| {
-            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
+        let affine_wins = captured && crate::loop_opt_multi::detect(fa, inst_idx).is_some();
+        let mut emit_loop = |out: &mut String, cl| {
+            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
         };
         if let Some(cl) = counted && captured && !affine_wins {
             emit_loop(out, cl);
         }
+        if let Some(plan) = affine_plan.get(&inst_idx) {
+            crate::loop_opt::affine::emit_preheader_reset(out, inst_idx, plan);
+        }
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
+        }
+        if let Some(top) = affine_exits.get(&inst_idx) {
+            let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
         }
         emit_dv_entry_reset(out, &ctx.dv_plan, inst_idx);
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if let Some(plan) = affine_plan.get(&inst_idx) {
+            crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
+        }
         if let Some(cl) = counted && !affine_wins {
             if !captured {
                 emit_loop(out, cl);
@@ -564,7 +530,7 @@ pub fn emit_function(
         } else if fa.has_loops && fa.label_pcs.contains(&pc) {
             crate::method_chain::region::emit(out, &ctx, inst_idx);
             emit_call::method_wrapper::method_loop::emit(out, &ctx, inst_idx);
-            crate::loop_opt_affine::packed::emit(out, &ctx, inst_idx);
+            crate::loop_opt_multi::packed::emit(out, &ctx, inst_idx);
             crate::loop_opt_batch::emit(out, &ctx, inst_idx);
             crate::loop_opt_regexp::emit(out, &ctx, inst_idx);
             crate::loop_opt_encode::emit(out, &ctx, inst_idx);
@@ -572,9 +538,14 @@ pub fn emit_function(
             crate::loop_opt_fill::emit_copy(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit(out, &ctx, inst_idx);
             crate::loop_opt_grid::emit_grid_loop(out, &ctx, inst_idx);
-            crate::loop_opt_affine::emit_affine_loop(out, &ctx, inst_idx);
+            crate::loop_opt_multi::emit_affine_loop(out, &ctx, inst_idx);
             crate::loop_opt_indexed::emit_indexed_loop(out, &ctx, inst_idx);
             crate::loop_opt_strided::emit_strided_loop(out, &ctx, inst_idx);
+        }
+        if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
+            let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
+            out.push_str(&chunk.code);
+            let _ = writeln!(out, "        _tries_{pc} = budget == _before ? _tries_{pc} - 1u : 2u; }}");
         }
         if fold_call == Some(inst_idx) { out.push_str("fold_call: ;\n"); }
         if let Some(fields) = &field_loop {
@@ -586,7 +557,16 @@ pub fn emit_function(
             scalar_done = Some((inst_idx,inst_idx+span));
         }
         if !crate::literal::emit_branch(out, view, fa, inst_idx, false) {
+            if runs_left > 0 && inst_idx >= run_end && scalar_done.is_none()
+                && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
+            {
+                run_end = end;
+                runs_left -= 1;
+            }
             emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        }
+        if inst_idx + 1 == run_end {
+            out.push_str("    }\n");
         }
         if let Some((start,end)) = scalar_done && end == inst_idx {
             let _ = writeln!(out,"scalar_done_{start}: ;");
@@ -648,6 +628,9 @@ pub fn emit_function(
         }
     }
     let _ = writeln!(out, "}}\n");
+    if !helpers.code.is_empty() {
+        out.insert_str(start, &helpers.code);
+    }
 }
 
 fn emit_inst(
@@ -1034,8 +1017,8 @@ fn emit_inst(
             ctx.alloc(out, inst_idx, pc, live_after, dst, &format!("ibex_aot_try_new_cell(vm, cage, r{src}, &_r)"), &format!("ibex_slow_new_cell(vm, r{src})"));
         }
         DecodedOp::LoadCell { dst, cell } => {
-            if let Some(c) = ctx.cell_cache.forwarded_load[inst_idx] {
-                let _ = writeln!(out, "    r{dst} = _uv_c{c};");
+            if ctx.cell_cache.forwarded_load[inst_idx] {
+                let _ = writeln!(out, "    r{dst} = _uv_c{cell};");
             } else {
                 // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
                 // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
@@ -1043,10 +1026,16 @@ fn emit_inst(
             }
         }
         DecodedOp::StoreCell { cell, val } => {
-            if let Some(c) = ctx.cell_cache.elided_store[inst_idx] {
-                let _ = writeln!(out, "    _uv_c{c} = r{val};");
-            } else {
-                ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val);
+            match ctx.cell_cache.store_action[inst_idx] {
+                CellStoreAction::Keep => ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val),
+                CellStoreAction::CacheAndKeep => {
+                    let _ = writeln!(out, "    _uv_c{cell} = r{val};");
+                    ctx.store_slot(out, inst_idx, pc, live_in, cell, 8, val);
+                }
+                CellStoreAction::CacheAndElide => {
+                    let _ = writeln!(out, "    _uv_c{cell} = r{val};");
+                }
+                CellStoreAction::Elide => {}
             }
         }
         DecodedOp::Call { dst, base, argc } => {
@@ -1253,7 +1242,12 @@ fn emit_inst(
             }
         }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
-            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(aot_instanceof_direct(vm, cage, r{lhs}, r{rhs}, &_ir) || ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
+            // @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — inline bounded instanceof probe outside OOL functions
+            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(");
+            if !ctx.use_ool_helpers {
+                let _ = write!(out, "aot_instanceof_direct(vm, cage, r{lhs}, r{rhs}, &_ir) || ");
+            }
+            let _ = write!(out, "ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), &format!("r{dst} = ETAG_BOOL | _r;"));
             let _ = writeln!(out, " }} }}");
         }
@@ -1315,3 +1309,13 @@ fn emit_inst(
 #[path = "emit_call.rs"]
 pub(crate) mod emit_call;
 use emit_call::{emit_call, emit_call_prop, emit_construct, emit_direct_call, resolve_call_hint_with_pgo};
+
+pub(crate) fn frame_backed(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    // Keep `frame_backed` for functions with high register pressure (> 48 regs, > 64 labels,
+    // or > 24 regs + > 24 labels in large modules) so safepoint spills don't bloat codegen and
+    // thrash Clang's register allocator, while small hot loops (<= 24 regs) stay fully scalar.
+    let nregs = fa.meta.num_regs as usize;
+    nregs > SCALAR_PROMOTE_MAX_REGS
+        || fa.label_pcs.len() > 64
+        || (view.header.num_functions > 96 && nregs > 24 && fa.label_pcs.len() > 24)
+}

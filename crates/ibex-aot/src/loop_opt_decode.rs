@@ -2,7 +2,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — commit only after a complete guarded scan
 use crate::analyze::{DecodedOp::*, RegSet, op_use_def};
 use crate::emit::EmitCtx;
-use crate::loop_opt_affine::packed::COMMIT_FUEL;
+use crate::loop_opt_multi::packed::COMMIT_FUEL;
 use crate::loop_opt_batch::global_value;
 use std::fmt::Write;
 

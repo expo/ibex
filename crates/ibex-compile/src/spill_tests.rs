@@ -32,7 +32,11 @@ fn fn_opcodes(bytes: &[u8], name: &str) -> Vec<Opcode> {
 }
 
 fn run_vm(bytes: &[u8]) -> String {
-    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    run_with_config(bytes, ibex_vm::VmConfig::default())
+}
+
+fn run_with_config(bytes: &[u8], config: ibex_vm::VmConfig) -> String {
+    let mut vm = ibex_vm::Vm::new(config).unwrap();
     vm.run_module(bytes.to_vec()).unwrap();
     let bench = vm.get_global("benchMain");
     let answer = vm
@@ -245,7 +249,8 @@ fn overflow_tdz_for_let_resumable_and_immutable_hoist() {
     for i in 0..220 {
         src_loop.push_str(&format!("  const c{i} = {i};\n"));
     }
-    src_loop.push_str("  var scale = 10;\n");
+    // Keep this function-scoped initializer inside a block to exercise the cell hoist.
+    src_loop.push_str("  { var scale = 10; }\n");
     src_loop.push_str("  function hotLoop() {\n    let s = 0;\n    for (let k = 0; k < 5; k++) s += scale;\n    return s;\n  }\n");
     src_loop.push_str("  const fns = [];\n");
     src_loop.push_str("  for (let i = 0; i < 4; i++) { fns.push(() => { i += 1; return i; }); }\n");
@@ -350,12 +355,66 @@ fn overflow_wide_call_headroom_spilled_synths_and_forwarding() {
 }
 
 #[test]
+fn spilled_capture_hoist_preserves_live_boxes_and_writes() {
+    let mut src = String::from("function outer() {\n");
+    // Keep higher-frequency captures in the owner's fixed register window.
+    for i in 0..180 {
+        src.push_str(&format!("var x{i} = {i};\n"));
+    }
+    src.push_str("function cold() {\n");
+    for i in 0..180 {
+        src.push_str(&format!("x{i} = x{i} + x{i} + x{i} + x{i};\n"));
+    }
+    src.push_str(
+        r#"
+        }
+        // Keep k cell-backed even with by-value captures of top-level var declarations.
+        { var k = 7, v = 1; }
+        function increment() { v++; }
+        function sum() {
+            let result = 0;
+            for (let i = 0; i < 3; i++) {
+                result += k + v;
+                increment();
+            }
+            return result + (() => k)();
+        }
+        return sum() + sum();
+    }
+    function benchMain() {
+        let hits = 0;
+        Object.defineProperty(Array.prototype, 0, {
+            configurable: true,
+            set(value) { hits++; },
+            get() { hits++; return [9]; }
+        });
+        const answer = outer();
+        delete Array.prototype[0];
+        return answer + ':' + hits;
+    }
+    "#,
+    );
+    let bytes = compile_and_verify(&src);
+    let ops = fn_opcodes(&bytes, "sum");
+    let first = ops
+        .iter()
+        .find(|&&op| !matches!(op, Opcode::GetUpval | Opcode::GetUpvals));
+    assert_eq!(first, Some(&Opcode::GetByIdx));
+    let config = ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    };
+    assert_eq!(run_with_config(&bytes, config), "77:0");
+}
+
+#[test]
 fn immutable_upvalue_hoist_only_runs_for_unconditional_loops_or_entry_reads() {
     let mut src = String::from("function outer() {\n");
     for i in 0..220 {
         src.push_str(&format!("  const c{i} = {i};\n"));
     }
-    src.push_str("  var k = 7;\n");
+    // The block keeps k cell-backed so these checks exercise load placement.
+    src.push_str("  { var k = 7; }\n");
     // 1. Read inside a top-level loop (including direct-parent `while (k)`) -> hoisted.
     src.push_str(
         "  function loopHoist(n) {\n    let s = 0;\n    for (let i = 0; i < n; i++) { if (i >= 0) s += k; }\n    return s;\n  }\n",

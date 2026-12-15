@@ -682,7 +682,7 @@ pub(crate) fn emit_get_by_val(
 // a branch can bypass it, so compare the actual string identity too.
 fn same_atom_pic(
     fa: &FuncAnalysis,
-    hints: &crate::emit::ModuleCallHints<'_>,
+    hints: &crate::emit::ModulePlan<'_>,
     idx: usize,
     key: u8,
 ) -> Option<(u16, u32, u8)> {

@@ -6,7 +6,7 @@
 //! that fails at run time bails out before anything observable happened, and the generic
 //! code re-executes the call from scratch.
 //!
-//! @ref LLP 0031#1-summary — speculative pure regions
+//! @ref LLP 0033#1-summary — speculative pure regions
 
 mod region;
 mod region_call;
@@ -146,7 +146,7 @@ fn emit_entry(out: &mut String, g: &Gen<'_>, fn_id: u32, cid: u32) {
 }
 
 const PRELUDE: &str = r#"
-/* ---- speculative pure regions (ibex-aot spec, LLP 0031) ---- */
+/* ---- speculative pure regions (ibex-aot spec, LLP 0033) ---- */
 #define SPEC_ATAG UINT64_C(0xfff9000000000000)
 #define SPEC_IS_ARENA(v) ((((v) >> 47) == UINT64_C(0x1fff2)) & ((v) != ETAG_EMPTY))
 #define SPEC_HDR 24u
@@ -172,7 +172,7 @@ static _Thread_local uint32_t spec_epoch;
 /* Index memo: entries keyed by (region epoch, array) and index, sharing memo site numbers. */
 typedef struct { uint64_t key; uint64_t idx; uint64_t val; } SpecIMemo;
 static _Thread_local SpecIMemo spec_imemo[SPEC_NM * 4u];
-/* Scene snapshots (LLP 0031 §5): heap object -> its snapshot (or itself), keyed by region epoch. */
+/* Scene snapshots (LLP 0033 §5): heap object -> its snapshot (or itself), keyed by region epoch. */
 #define SPEC_NSNAP 1024u
 #define SPEC_SNAP_PIC0 (2u * SPEC_NP + SPEC_NI)
 /* Snapshots are allocated down from the arena end and never take its lower half. */

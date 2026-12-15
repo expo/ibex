@@ -29,6 +29,42 @@ pub fn call_builtin(
     args: &[Value],
     bound_cap: u32,
 ) -> Result<Value, Value> {
+    // @ref LLP 0031.016#one-shot-correction — include dense attempts and property lookups.
+    // @ref LLP 0031.017#review-and-revision — scope borrowing to a synchronous traversal.
+    use crate::fuel::RuntimeCharge;
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        && vm.allow_pause_active
+        && vm.runtime_charge == RuntimeCharge::Ordinary
+        && matches!(
+            id,
+            BuiltinId::ArrayJoin
+                | BuiltinId::ArrayToLocaleString
+                | BuiltinId::ArrayShift
+                | BuiltinId::ArrayUnshift
+                | BuiltinId::ArraySlice
+                | BuiltinId::ArraySplice
+                | BuiltinId::ArrayIndexOf
+                | BuiltinId::ArrayLastIndexOf
+                | BuiltinId::ArrayIncludes
+                | BuiltinId::ArrayReverse
+                | BuiltinId::ArrayToReversed
+        )
+    {
+        vm.runtime_charge = RuntimeCharge::ArrayTraversal;
+        let result = call_builtin_inner(vm, id, this_val, args, bound_cap);
+        vm.runtime_charge = RuntimeCharge::Ordinary;
+        return result;
+    }
+    call_builtin_inner(vm, id, this_val, args, bound_cap)
+}
+
+fn call_builtin_inner(
+    vm: &mut Vm,
+    id: BuiltinId,
+    this_val: Value,
+    args: &[Value],
+    bound_cap: u32,
+) -> Result<Value, Value> {
     let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
 
@@ -154,7 +190,7 @@ pub fn call_builtin(
                                     op_pr.is_null() && vm.shapes.lookup(op_sh, atom).is_none()
                                 });
                             if proto_absent {
-                                let key_ptr = raw_key.as_ptr().unwrap();
+                                let key_ptr = crate::pic_cache::tenured_by_val_key(vm, raw_key.as_ptr().unwrap(), atom);
                                 crate::pic_cache::record_by_val_get(
                                     vm,
                                     sh,
@@ -659,7 +695,9 @@ pub fn call_builtin(
         | BuiltinId::PromiseFinally
         | BuiltinId::QueueMicrotask
         | BuiltinId::AwaitPromiseThen
-        | BuiltinId::AsyncFromSyncFulfill => {
+        | BuiltinId::AsyncFromSyncFulfill
+        | BuiltinId::PromiseResolveDirect
+        | BuiltinId::PromiseRejectDirect => {
             let Some(h) = vm.subsystems.promise else {
                 return Err(vm.make_type_error("Promise subsystem not linked"));
             };
@@ -1147,6 +1185,17 @@ pub(crate) fn apply_arg_count(vm: &mut Vm, len: u64) -> Result<usize, Value> {
     if len > MAX_APPLY_ARGS.min(vm.roots.reg_stack.len()) as u64 {
         return Err(vm.make_range_error("Maximum call stack size exceeded"));
     }
+    // @ref LLP 0001#8 — argument materialization is one prepaid operation.
+    // Preserve a partial grant so a resumed call can accumulate enough fuel.
+    if vm.allow_pause_active
+        && vm.nested_rust_depth == 0
+        && vm.state.fuel_remaining_u64 != u64::MAX
+        && vm.available_fuel() < len
+    {
+        vm.settle_fuel_slice();
+        vm.mark_budget_exceeded();
+        return Err(Value::UNDEFINED);
+    }
     vm.charge_runtime_fuel(len).map_err(|_| Value::UNDEFINED)?;
     Ok(len as usize)
 }
@@ -1207,7 +1256,7 @@ pub(crate) fn create_list_from_array_like(
             } else {
                 n as u64
             };
-            let len = match apply_arg_count(vm, raw_len) {
+            let len = match vm.continue_apply(|vm| apply_arg_count(vm, raw_len)) {
                 Ok(l) => l,
                 Err(e) => {
                     vm.pop_roots(r_arr);

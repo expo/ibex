@@ -284,7 +284,7 @@ pub(crate) fn emit_indexed_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize)
         );
     }
     for r in plan.arrays.iter() {
-        crate::loop_opt_affine::emit_array_guard(out, r, false);
+        crate::loop_opt_multi::emit_array_guard(out, r, false);
     }
     // Leave the last unit to the ordinary backedge for precise suspension.
     out.push_str("        while (budget > 1u) {\n");

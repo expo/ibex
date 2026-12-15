@@ -1,4 +1,7 @@
 /* C runtime of the typed tier, emitted once per module after its tables (see typed.rs). */
+/* Typed registers hold raw slots, so a number box can have several owners.
+   @ref LLP 0031.020#revised-ownership-boundary — such a module never updates boxes in place. */
+#define AOT_SHARES_SLOTS 1
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
 #  define TY_COLD __attribute__((cold, noinline, preserve_most))
 #  define TY_FASTCC static __attribute__((preserve_none))

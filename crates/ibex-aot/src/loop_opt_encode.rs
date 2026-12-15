@@ -4,8 +4,8 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — preserve exact call and backedge costs
 use crate::analyze::{DecodedOp::*, RegSet, op_use_def};
 use crate::emit::EmitCtx;
-use crate::loop_opt_affine::emit_array_guard;
-use crate::loop_opt_affine::packed::COMMIT_FUEL;
+use crate::loop_opt_multi::emit_array_guard;
+use crate::loop_opt_multi::packed::COMMIT_FUEL;
 use crate::loop_opt_batch::global_value;
 use std::fmt::Write;
 

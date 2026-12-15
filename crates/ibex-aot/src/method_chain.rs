@@ -156,6 +156,11 @@ pub(crate) fn helpers(
         return;
     }
     out.push_str(r#"
+/* Regions move raw slots between fields.
+   @ref LLP 0031.020#revised-ownership-boundary — such a module never updates boxes in place. */
+#ifndef AOT_SHARES_SLOTS
+#  define AOT_SHARES_SLOTS 1
+#endif
 /* Writes target existing nursery data slots only. No allocations, barriers
    or callbacks occur between a write and commit or reverse-order recovery. */
 typedef struct { uint8_t *addr; uint32_t old; } McWrite;

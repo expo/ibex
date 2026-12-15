@@ -1176,7 +1176,7 @@ fn computed_reads_recheck_a_borrowed_named_cache() {
     check_program(&source, &["/* borrowed named read */"]);
 }
 
-// @ref LLP 0031#4-the-region-compiler — a successful clone guard is scoped
+// @ref LLP 0033#4-the-region-compiler — a successful clone guard is scoped
 // to one invocation. A later getter must still run once per construction.
 #[test]
 fn shared_path_guards_expire_before_a_constructor_getter() {

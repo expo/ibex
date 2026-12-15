@@ -171,7 +171,7 @@ V8-v7 Splay at `--max-heap-mb 512` keeps a `37 MiB` live set while the old semi-
 
 An object switches to a dictionary shape at `DICT_PROPERTY_THRESHOLD` (`256`) properties. The global object counts every top-level `var` and function of a script, so a script with a few hundred declarations put it in dictionary mode, where no read of a global can use its site's PIC: each one hashes into the shared `mega_get` table. A two-function call loop ran `1.8×` slower (`554 → 1004 ms`) after 600 unrelated globals were declared ahead of it. EarleyBoyer declares more than 400 and reads two or three globals per call (the callee, `sc_Pair`, counters).
 
-`Vm::dict_limit` now gives the global object `GLOBAL_DICT_PROPERTY_THRESHOLD` (`4096`) through `ShapeTable::transition_add_within`. Ordinary objects keep `256`, because objects used as maps would otherwise mint one shape per key. `delete` on a global still converts it to a dictionary, as before. EarleyBoyer rose `+11.5%` in eight alternating runs per version (`25.5k → 28.5k`, no PGO, every new run above every old run) and stands at `19.8%` of Bun AOT; the other seven V8-v7 benchmarks declare fewer than 256 globals and stay within `±0.7%`. Raw runs: `target/round20/results.json`.
+The shape tree now keeps the global object up to `GLOBAL_DECLARATION_LIMIT` (`1024`) script declarations ([LLP 0007.017](0007.017-wave15-super-dict-array-async.rfc.md) §2.3). This round used its own limit of `4096`. Ordinary objects keep `256`, because objects used as maps would otherwise mint one shape per key. `delete` on a global still converts it to a dictionary, as before. EarleyBoyer rose `+11.5%` in eight alternating runs per version (`25.5k → 28.5k`, no PGO, every new run above every old run) and stands at `19.8%` of Bun AOT; the other seven V8-v7 benchmarks declare fewer than 256 globals and stay within `±0.7%`. Raw runs: `target/round20/results.json`.
 
 ## 9. Frameless Call Trees: Built, Measured, Removed (2026-12-13)
 
@@ -514,7 +514,7 @@ Verification: `cargo test --release --workspace --no-fail-fast` 1103 passed (100
 
 The merged compiler tries a typed root before a speculative region. On arm64 the Richards scheduler already kept fuel in a register. A nested loop without calls can still spend its caller's reserve on backedges. Its refill now includes the largest enclosing caller's reserve. An entry with an unbounded cost disqualifies all roots sharing that loop, transitively. The regression with 59 units per step consumed 168,003 units with 2,847 pauses. Before this correction the counter wrapped and reported two units with no pauses.
 
-Wave 16 supplied the tile precharge and borrowed named-read cache. The existing column sweep outperformed the diagonal schedule in the local trial. The repeated RegExp pass prototype could not complete its first scan with this runtime's effect cache. It stopped after eight hits in the first array. Keep the per-call effects and the ordinary miss path. For RayTrace use the region's existing snapshot identities and share validated path groups across calls within that invocation (LLP 0031 §4).
+Wave 16 supplied the tile precharge and borrowed named-read cache. The existing column sweep outperformed the diagonal schedule in the local trial. The repeated RegExp pass prototype could not complete its first scan with this runtime's effect cache. It stopped after eight hits in the first array. Keep the per-call effects and the ordinary miss path. For RayTrace use the region's existing snapshot identities and share validated path groups across calls within that invocation (LLP 0033 §4).
 
 On the macOS ARM64 VM, four interleaved runs per engine (IB, BI, BI, IB) produced the following isolated V8 v7 scores. Ibex used release AOT with a 512 MiB heap and lockdown off. Bun 1.5.0-canary.1+11f320e47 used `build --compile --aot`. No PGO or compilation time was included. The geometric mean of the eight median ratios was 109.11%. Only Crypto's sample ranges overlapped.
 
@@ -538,3 +538,14 @@ On Apple M5 Pro, Splay trailed Bun AOT by ~3% even after recovering Crypto and N
 - **`ibex_format_decimal` uses `zmij_ecma`.** Replacing `core::fmt` in `ibex_format_decimal` aligned rounding with the rest of the VM and added +2.5% on Splay.
 - **Amortized early major & pretenuring nursery growth.** When the heap budget runs out before the nursery fills and at least half a heap has been allocated since the last major GC, running a major directly avoids promoting dead young nodes kept alive by dead old containers; growing the nursery to 16 MiB while long-lived groups bypass it keeps survival sampling at 4 MiB while cutting Splay minor GC time from ~98 ms to ~20 ms.
 - **Non-AOT parity.** Requiring `promoted >= 48 KiB` before adaptive nursery growth prevents unnecessary RSS inflation on low-promotion interpreter workloads, and guarding fraction `SmallValue` packing out of `dispatch.c` (`IBEX_INTERPRETER_NO_FRAC_PACK`) keeps interpreter `RayTrace` at `main` speed.
+
+## 32. Merging Main with the Runtime JIT (2026-12-15)
+
+Main gained an opt-in SSA JIT, in-place updates of private number boxes (LLP 0031.020), its own affine array loops and its own nursery reservation. Four of them contradicted an assumption on this branch without a textual conflict:
+
+- **Unit fractions and the JIT.** Compiled code decodes only the five singleton immediates and would read an inline fraction as a hole. The `jit` feature therefore turns the encoding off in Rust and C (`ibex-value/boxed-fractions`), and such a build rejects a snapshot that contains one.
+- **Unit fractions and record loops.** A record loop treated every packed number other than a small integer as a box and wrote eight bytes through it. Loops now test for the box and read fractions inline.
+- **Shared boxes.** Typed code and method regions keep raw slots in registers and copy them between fields, so a box can have two owners. A module that contains either defines `AOT_SHARES_SLOTS`, and its record loops always allocate fresh boxes.
+- **Nursery size.** `Heap::nursery_end` is again the allocation limit, as on main, and `old_a_start` ends the reservation. `GcProfile::Throughput` is chosen at construction because it needs a larger reservation; the compact profile keeps main's geometry.
+
+Where both sides had the same optimization, the branch now uses main's: the cell cache, direct `instanceof`, constructor arrays, first-use field loads, the RegExp constructor cache and the limit on global declarations.

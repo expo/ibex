@@ -10,9 +10,24 @@
 
 extern uint32_t ibex_aot_reserve_group(VmState *, uint32_t);
 
-/* @ref LLP 0004#closure-and-argument-groups-2026-12-12 — a direct
- * instance needs only the live constructor slot and one prototype hop.
- * The shared cache certifies ordinary @@hasInstance, not the slot value. */
+/* @ref LLP 0031.020#revised-ownership-boundary — only record commits can
+ * have allocated within this continuous range, and no slot has escaped. */
+IBEX_ALWAYS_INLINE int aot_private_number(uint32_t sv, uint32_t floor, uint32_t bytes) {
+    return (sv & STAG_MASK) == STAG_BOXED_DOUBLE && (sv - floor) < bytes;
+}
+
+IBEX_ALWAYS_INLINE void aot_update_number(uint8_t *cage, uint32_t sv, double value) {
+    uint64_t bits = f64_to_u64(value);
+    memcpy(cage + (sv & ~STAG_MASK) + OFF_BD_VALUE, &bits, 8);
+}
+
+/* @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — bounded prototype
+ * walk (up to 8 hops) and primitive LHS inline; the shared cache certifies
+ * default @@hasInstance without caching the slot value. */
+_Static_assert(CELL_REGEXP < 32u &&
+               OFF_ARR_PROTO == 8u && OFF_CL_PROTO == 8u && OFF_NF_PROTO == 8u &&
+               OFF_PR_PROTO == 8u && OFF_COLL_PROTO == 8u && OFF_RE_PROTO == 8u,
+               "aot_instanceof_direct expects CELL_REGEXP < 32 and proto at offset 8 for non-Object cells");
 IBEX_ALWAYS_INLINE int aot_instanceof_direct(
     const VmState *vm, const uint8_t *cage, uint64_t lhs, uint64_t rhs, uint32_t *out
 ) {
@@ -32,10 +47,36 @@ IBEX_ALWAYS_INLINE int aot_instanceof_direct(
     }
     const uint8_t *o = cage + (uint32_t)lhs;
     uint32_t proto = rd_u32(p + OFF_OBJ_SLOTS + 4u * e->proto_slot);
-    if (*o != CELL_OBJECT || (proto & STAG_MASK) != STAG_OBJECT ||
-        rd_u32(o + OFF_OBJ_PROTO) != (proto & ~STAG_MASK)) return 0;
-    *out = 1;
-    return 1;
+    if (!proto || (proto & STAG_MASK) != STAG_OBJECT) return 0;
+    uint32_t lk = *o, cur;
+    if (__builtin_expect(lk == CELL_OBJECT, 1)) {
+        cur = rd_u32(o + OFF_OBJ_PROTO);
+    } else if (lk <= CELL_REGEXP &&
+               (((1u << CELL_ARRAY) | (1u << CELL_CLOSURE) | (1u << CELL_NATIVE_FN) |
+                 (1u << CELL_PROMISE) | (1u << CELL_MAP) | (1u << CELL_SET) |
+                 (1u << CELL_WEAKMAP) | (1u << CELL_REGEXP)) & (1u << lk))) {
+        cur = rd_u32(o + OFF_ARR_PROTO);
+    } else {
+        return 0;
+    }
+    uint32_t target = proto & ~STAG_MASK;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (int hop = 0; hop < 8; hop++) {
+        if (__builtin_expect(cur == target, 1)) {
+            *out = 1;
+            return 1;
+        }
+        if (!cur) {
+            *out = 0;
+            return 1;
+        }
+        const uint8_t *co = cage + cur;
+        if (*co != CELL_OBJECT) return 0;
+        cur = rd_u32(co + OFF_OBJ_PROTO);
+    }
+    return 0;
 }
 
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
@@ -67,13 +108,13 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
 
-/* ibex_aot_store_slot with objects, small integers, null, undefined and false inline. */
+/* ibex_aot_store_slot with objects, small integers, boxed doubles, null, undefined and false inline.
+ * @ref LLP 0024.003#51-design — nursery BoxedDouble allocation and remembered-container barrier elision */
 IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v) {
     uint32_t sv;
     if ((v & (PTAG_MASK | 7u)) == PTAG_OBJECT) {
         sv = (uint32_t)v | STAG_OBJECT;
         memcpy(cage + off + slot_off, &sv, 4);
-        /* @ref LLP 0024.003#51-design — skip barrier call when old container is already remembered */
         if (__builtin_expect(sv - vm->nursery_start < vm->nursery_size && off - vm->nursery_start >= vm->nursery_size
                 && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
             ibex_slow_write_barrier(vm, off);
@@ -85,7 +126,9 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
         if (v > ETAG_FALSE) return ibex_aot_store_slot(vm, cage, off, slot_off, v);
         sv = ((uint32_t)((v - FIRST_TAG_BITS) >> 47) << 3) | STAG_IMMEDIATE;
     } else if (!pack_sv_noalloc(v, &sv)) {
-        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + SIZE_BOXED_DOUBLE_CELL <= vm->nursery_end, 1)) {
+        IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr <= vm->nursery_end
+                && vm->nursery_end - vm->nursery_ptr >= SIZE_BOXED_DOUBLE_CELL, 1)) {
             uint32_t bo = vm->nursery_ptr;
             vm->nursery_ptr = bo + SIZE_BOXED_DOUBLE_CELL;
             uint64_t hdr64 = (uint64_t)CELL_BOXED_DOUBLE;
@@ -93,12 +136,14 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
             memcpy(cage + bo + OFF_BD_VALUE, &v, 8);
             sv = bo | STAG_BOXED_DOUBLE;
             memcpy(cage + off + slot_off, &sv, 4);
-            if (__builtin_expect(off - vm->nursery_start >= vm->nursery_size && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
+            /* `bo` was just allocated in the nursery, so only an unremembered non-nursery container needs the barrier. */
+            if (__builtin_expect(off - vm->nursery_start >= vm->nursery_size
+                    && !(rd_u32(cage + off) & FLAG_REMEMBERED), 0)) {
                 ibex_slow_write_barrier(vm, off);
             }
             return 1;
         }
-        return ibex_aot_store_slot(vm, cage, off, slot_off, v);
+        return 0;
     }
     memcpy(cage + off + slot_off, &sv, 4);
     return 1;
@@ -275,6 +320,69 @@ IBEX_ALWAYS_INLINE int aot_array_tail(
     memcpy(storage + OFF_SVA_LEN, &len, 4);
     memcpy(arr + OFF_HDR_EXTRA, &len, 4);
     return 1;
+}
+
+/* Read an own inline or overflow SmallValue slot before AOT unpack; returns SV_EMPTY on miss.
+ * @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — own-slot bounds check */
+IBEX_ALWAYS_INLINE uint32_t aot_read_own_sv(
+    const uint8_t *cage,
+    const uint8_t *obj,
+    uint32_t icap,
+    uint32_t slot
+) {
+    if (__builtin_expect(slot < icap, 1)) {
+        uint32_t sv;
+        memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+        return sv;
+    }
+    uint32_t ov_off;
+    memcpy(&ov_off, obj + OFF_OBJ_OVERFLOW, 4);
+    if (__builtin_expect(ov_off == 0u, 0)) return SV_EMPTY;
+    uint32_t ov_len;
+    memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
+    uint32_t ov_idx = slot - icap;
+    if (__builtin_expect(ov_idx >= ov_len, 0)) return SV_EMPTY;
+    uint32_t sv;
+    memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)ov_idx * 4u, 4);
+    return sv;
+}
+
+/* Shared secondary fast_leaf PIC probe (entries 1..3, overflow, prototype) for specialized
+ * numeric/object loads. Returns raw SmallValue on hit or SV_EMPTY on miss/bail (including
+ * PIC_ABSENT and getters). Caller contract: the return value must be checked by a numeric or
+ * object tag guard (which rejects SV_EMPTY = STAG_IMMEDIATE into FL_BAIL) and must never be
+ * passed directly to `unpack_sv` (which would turn a miss into ETAG_EMPTY and skips PIC_ABSENT). */
+IBEX_ALWAYS_INLINE uint32_t aot_fl_pic_probe_sv(
+    const VmState *vm,
+    const uint8_t *cage,
+    const PicEntry *fe,
+    const uint8_t *obj,
+    uint32_t sh,
+    uint32_t icap
+) {
+    if (fe->shape_id != sh) {
+        if (fe[1].shape_id == sh) fe++;
+        else if (fe[2].shape_id == sh) fe += 2;
+        else if (fe[3].shape_id == sh) fe += 3;
+        else return SV_EMPTY;
+    }
+    uint32_t ke = fe->kind_epoch, kd = ke & 0xffu, slot = fe->slot;
+    if (kd == PIC_OWN_INLINE && slot < icap) {
+        uint32_t sv;
+        memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+        return sv;
+    }
+    if (kd == PIC_OWN_INLINE || kd == PIC_OWN_OVERFLOW) {
+        if (kd == PIC_OWN_OVERFLOW) slot += fe->aux_u32;
+        return aot_read_own_sv(cage, obj, icap, slot);
+    }
+    if ((ke >> 8) != (vm->proto_epoch & 0x00ffffffu)) return SV_EMPTY;
+    if (kd == PIC_PROTO_INLINE) {
+        uint32_t sv;
+        memcpy(&sv, cage + fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+        return sv;
+    }
+    return SV_EMPTY;
 }
 
 /* The headers above inline these for the interpreter, where each has a handful of users. */

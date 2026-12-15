@@ -171,10 +171,7 @@ impl Vm {
         self.load_module(ibc_bytes)?;
         self.register_aot_functions(expected_hash, abi_version, fns)
             .map_err(VmError::Verify)?;
-        match self.run_loaded_module_stepped()? {
-            RunOutcome::Completed(v) => Ok(v),
-            RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
-        }
+        self.run_module_once(Self::run_loaded_module_stepped)
     }
 }
 
@@ -280,6 +277,34 @@ pub unsafe extern "C" fn ibex_aot_main(
             abi_version,
             fns_ptr,
             num_fns,
+            core::ptr::null(),
+            crate::subsystems::SubsystemHooks::all(),
+            true,
+        )
+    }
+}
+
+/// Standalone C-ABI entry point for Arm A `--aot=ssa` binaries carrying a shared VM stub table
+/// (`ibex_ssa_stubs`, `LLP 0032.001` §2.3) installed into `VmState::jit_stubs`.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_aot_main_ssa(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    stubs_ptr: *const *const core::ffi::c_void,
+) -> i32 {
+    unsafe {
+        aot_main_impl(
+            ibc_ptr,
+            ibc_len,
+            expected_hash,
+            abi_version,
+            fns_ptr,
+            num_fns,
+            stubs_ptr,
             crate::subsystems::SubsystemHooks::all(),
             true,
         )
@@ -312,6 +337,7 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
             abi_version,
             fns_ptr,
             num_fns,
+            core::ptr::null(),
             hooks,
             false,
         )
@@ -326,6 +352,7 @@ unsafe fn aot_main_impl(
     abi_version: u32,
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
+    stubs_ptr: *const *const core::ffi::c_void,
     subsystems: crate::subsystems::SubsystemHooks,
     include_stats: bool,
 ) -> i32 {
@@ -356,6 +383,12 @@ unsafe fn aot_main_impl(
             return 1;
         }
     };
+    // Ensure VM-owned `jit_root_stack` is allocated so Arm A `--aot=ssa` native code
+    // has its dedicated GC root stack ready from frame 0 (`LLP 0029` §3.1).
+    crate::jit_rt::ensure_jit_root_stack(&mut vm);
+    if !stubs_ptr.is_null() {
+        vm.state.jit_stubs = stubs_ptr;
+    }
 
     let run_res = if let Some(slice) = cli.step_fuel {
         let mut pauses = 0u64;
@@ -389,10 +422,7 @@ unsafe fn aot_main_impl(
             // their matching `expected_hash`, `abi_version`, and generated AOT function table.
             unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
-            match vm.run_loaded_module_stepped()? {
-                RunOutcome::Completed(v) => Ok(v),
-                RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
-            }
+            vm.run_module_once(Vm::run_loaded_module_stepped)
         })()
     };
 

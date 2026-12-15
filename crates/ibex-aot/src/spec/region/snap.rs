@@ -11,7 +11,7 @@
 //! materialization see the heap object, and a deferred write to a snapshotted object bails
 //! and turns snapshots off for the module.
 //!
-//! @ref LLP 0031#5-scene-snapshots — per-invocation copies of heap objects
+//! @ref LLP 0033#5-scene-snapshots — per-invocation copies of heap objects
 
 use super::*;
 
@@ -178,7 +178,7 @@ impl<'m> Gen<'m> {
     /// A value returned to join `k`: a heap or region object meeting local objects of its class
     /// there is imported into the join's merge site (as nested fields import), so the locals
     /// need no address; `None` after bailing.
-    /// @ref LLP 0031#5-scene-snapshots — imports at return joins
+    /// @ref LLP 0033#5-scene-snapshots — imports at return joins
     pub(crate) fn ret_import(&mut self, k: u32, e: &str, t: Ty) -> Option<(String, Ty)> {
         if let Ty::Local(_, c, _) = t {
             match self.snaps.ret_cls.get(&k) {
@@ -272,7 +272,7 @@ impl<'m> Gen<'m> {
         out.push_str(&builders);
         let _ = writeln!(
             out,
-            r#"/* Snapshot of heap object `v` for this region invocation (LLP 0031 §5), or `v` itself. */
+            r#"/* Snapshot of heap object `v` for this region invocation (LLP 0033 §5), or `v` itself. */
 static __attribute__((noinline)) uint64_t {p}_snap(SpecCx *cx, uint64_t v, uint32_t d) {{
     if ((v & PTAG_MASK) != PTAG_OBJECT || !{on} || spec_snap_off) return v;
     uint64_t key = cx->ep | (uint32_t)v; uint32_t h = ((uint32_t)v >> 3), j;

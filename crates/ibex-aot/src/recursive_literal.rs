@@ -68,7 +68,7 @@ fn literal(code: &[Inst], leaf: bool) -> Option<Literal> {
                     return None;
                 };
                 let t = lit.strings.len() + 1;
-                lit.strings.push(format!("uint64_t _text{t}; if (!inline_latin1_concat_le64(vm, cage, _text{x}, _text{y}, &_text{t})) break;"));
+                lit.strings.push(format!("uint64_t _text{t}; if (!ibex_try_add_str_fast(vm, cage, _text{x}, _text{y}, &_text{t})) break;"));
                 (dst, Input::Text(t))
             }
             GetGlobalById { dst, ic, .. } if !leaf => {

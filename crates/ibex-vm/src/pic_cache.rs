@@ -7,6 +7,71 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
 
+impl Vm {
+    /// @ref LLP 0007.017#2.3 — index both banks and all ways by their common bucket.
+    #[inline]
+    pub(crate) fn note_lookup_write(&mut self, dirty: u16, shape: u32, bucket: usize) {
+        self.caches_dirty |= dirty;
+        let block = 1u128 << (bucket / 64);
+        let pair = 1u128 << (64 + (bucket % 64) / 2);
+        self.caches.lookup_blocks[shape as usize & 127] |= block | pair | (u128::from(dirty) << 96);
+    }
+
+    /// Clear a dictionary shape after deletion. Collisions only add blocks to
+    /// scan. Keep the bits until a full clear since other shapes can share them.
+    pub(crate) fn invalidate_dict_caches_for_shape(&mut self, shape_id: u32) {
+        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mask = self.caches.lookup_blocks[shape_id as usize & 127];
+        let mut blocks = mask as u64;
+        let pairs = (mask >> 64) as u32;
+        // @ref LLP 0007.017#2.3 — a pair covers both ways of a bucket.
+        // On a dense mask a sequential sweep costs less than visiting pairs.
+        let sparse = pairs.count_ones() < 16
+            && !*FULL.get_or_init(|| std::env::var_os("IBEX_JIT_NO_DICT_PAIRS").is_some());
+        let dirty = if sparse { (mask >> 96) as u16 } else { self.caches_dirty };
+        macro_rules! invalidate {
+            ($table:ident, $base:expr) => {
+                let entries = &mut self.caches.$table[$base..$base + 64];
+                if sparse {
+                    let mut bits = pairs;
+                    while bits != 0 {
+                        let start = 2 * bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        for e in &mut entries[start..start + 2] {
+                            if e.shape_id == shape_id {
+                                *e = Default::default();
+                            }
+                        }
+                    }
+                } else {
+                    for e in entries {
+                        if e.shape_id == shape_id {
+                            *e = Default::default();
+                        }
+                    }
+                }
+            };
+        }
+        while blocks != 0 {
+            let base = blocks.trailing_zeros() as usize * 64;
+            blocks &= blocks - 1;
+            if dirty & 1 != 0 {
+                invalidate!(by_val_get, base);
+                invalidate!(by_val_get, 4096 + base);
+            }
+            if dirty & 2 != 0 {
+                invalidate!(by_val_put, base);
+            }
+            if dirty & 4 != 0 {
+                invalidate!(mega_get, base);
+            }
+            if dirty & 16 != 0 && base < self.caches.mega_put.len() {
+                invalidate!(mega_put, base);
+            }
+        }
+    }
+}
+
 /// Return `true` iff walking `proto`'s prototype chain finds `atom` as an accessor whose
 /// getter is the intrinsic `NativeFn` with `expected_bid` (not shadowed or redefined).
 pub(crate) fn is_intrinsic_proto_getter_chain(
@@ -114,7 +179,7 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
             kind_epoch: e.kind_epoch,
             pad: 0,
         };
-        vm.caches_dirty |= 4;
+        vm.note_lookup_write(4, e.shape_id, base);
         let e0 = vm.caches.mega_get[base];
         if e0.shape_id == 0 || (e0.shape_id == e.shape_id && e0.mod_key == mkey) {
             vm.caches.mega_get[base] = entry;
@@ -394,6 +459,8 @@ pub(crate) fn assign_cache_precheck(
     if tgt_hdr.kind() != Some(ibex_heap::CellKind::Object)
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
+        // @ref LLP 0029#3.4 — cached C stores cannot bump proto_mutation_epoch.
+        || vm.shapes.is_proto(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
         || vm.shapes.is_frozen(tgt_hdr.extra)
         || vm.shapes.is_non_extensible(tgt_hdr.extra)
@@ -733,10 +800,10 @@ pub(crate) fn try_fast_array_slice(
 ///
 /// @ref LLP 0007.015#21-full-pic-stale-epoch-refresh--unified-2-way-mega_get-slowrs-pic_cachers-dispatchc-dispatch_objincc-emit_icrs-emitrs — cache ObjectCell .length in mega_get
 #[inline]
-pub(crate) fn slow_get_length_impl(vm: &mut Vm, ov: Value) -> u64 {
+pub(crate) fn slow_get_length_impl(vm: &mut Vm, ov: Value, getter: Option<&mut u64>) -> u64 {
     crate::es2024_wave2::cache_obj_len_shape(vm, ov);
     let mut tmp_pic = crate::abi::Pic4::default();
-    let res = crate::object::get_prop_with_ic(vm, ov, vm.wk.length, Some(&mut tmp_pic));
+    let res = crate::object::get_prop_for_dispatch(vm, ov, vm.wk.length, Some(&mut tmp_pic), getter);
     if tmp_pic.entries[0].shape_id != 0 && tmp_pic.entries[0].shape_id < 0x8000_0000 {
         record_mega_get_key_impl(vm, 0xFFFF_FFFF, tmp_pic.entries[0]);
     }
@@ -835,7 +902,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
     {
         let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
         let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
-        vm.caches_dirty |= 16;
+        vm.note_lookup_write(16, e.shape_id, h as usize);
         vm.caches.mega_put[h as usize] = crate::abi::MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
@@ -847,6 +914,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
     }
 }
 
+// @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — 4-way set-associative regexp_ctor_cache
 #[inline]
 pub(crate) fn record_regexp_ctor_cache(
     vm: &mut Vm,
@@ -856,16 +924,21 @@ pub(crate) fn record_regexp_ctor_cache(
     compiled_id: u32,
     flags: u32,
 ) {
-    // Four ways per set. Mix high bits so equally spaced literals don't
-    // evict each other. Keep in sync with regexp_ctor_lookup in dispatch_coll.c.
+    // 64 sets x 4 ways (fixed 256 entries). High bits of full 32-bit products
+    // reduce collisions on average for regularly spaced literals and disperse
+    // low-offset flag strings. Keep in sync with regexp_ctor_lookup in dispatch_coll.c.
+    // shortcut: deterministic victim way `(hash >> 24) & 3` has no aging metadata
+    // (ping-pongs if two hot overflow keys share bits 24..25); upgrade only if a
+    // real workload saturates >4 hot patterns per 4-way set.
     let hash = (pat_ptr.raw() >> 3).wrapping_mul(2654435761)
-        ^ (flags_ptr.raw() >> 3).wrapping_mul(40503);
+        ^ (flags_ptr.raw() >> 3).wrapping_mul(2246822519);
     let base = (hash >> 24) as usize & 252;
     let group = &mut vm.caches.regexp_ctor_cache[base..base + 4];
-    let way = group.iter()
+    let way = group
+        .iter()
         .position(|e| e.pat_str == pat_ptr.raw() && e.flags_str == flags_ptr.raw())
         .or_else(|| group.iter().position(|e| e.pat_str == 0))
-        .unwrap_or(hash as usize & 3);
+        .unwrap_or((hash >> 24) as usize & 3);
     vm.caches_dirty |= 32;
     group[way] = crate::abi::RegExpCtorEntry {
         pat_str: pat_ptr.raw(),
@@ -1197,5 +1270,116 @@ mod byval;
 pub use byval::collect_own_property_names_impl;
 pub(crate) use byval::{
     has_own_shape_property, record_by_val_get, record_by_val_get_from_pic, record_by_val_get_raw, record_by_val_put,
+    tenured_by_val_key,
     record_by_val_put_from_pic, try_reflect_get_fast_and_cache,
 };
+
+#[cfg(test)]
+mod regexp_ctor_cache_tests {
+    use super::record_regexp_ctor_cache;
+    use crate::{Vm, VmConfig};
+    use ibex_value::HeapPtr32;
+
+    fn set_base(pat: u32, flg: u32) -> usize {
+        let h = (pat >> 3).wrapping_mul(2654435761) ^ (flg >> 3).wrapping_mul(2246822519);
+        (h >> 24) as usize & 252
+    }
+
+    #[test]
+    fn regexp_ctor_cache_four_way_residency_gc_hole_and_flag_dispersion() {
+        let mut vm = Vm::new(VmConfig::default()).expect("vm");
+        let ns = vm.heap.nursery_start;
+        let ne = vm.heap.nursery_end;
+        let target_base = set_base(0x1000, 0);
+
+        // Find 1 nursery-range key and 5 tenured-range keys hashing to the same 4-way set.
+        let mut nursery_key = None;
+        let mut np = ns;
+        while np < ne {
+            if set_base(np, 0) == target_base {
+                nursery_key = Some(np);
+                break;
+            }
+            np += 8;
+        }
+        let nursery_key = nursery_key.expect("nursery key in target set");
+
+        let mut tenured = Vec::new();
+        let mut tp = 0x1000u32;
+        while tenured.len() < 5 && tp < ns {
+            if set_base(tp, 0) == target_base {
+                tenured.push(tp);
+            }
+            tp += 8;
+        }
+        assert_eq!(tenured.len(), 5);
+        let mk = HeapPtr32::new;
+
+        // 4 keys hashing to the same set (1 nursery in way 0 + 3 tenured in ways 1..3) coexist.
+        record_regexp_ctor_cache(&mut vm, mk(nursery_key), HeapPtr32::NULL, mk(nursery_key), 1, 0);
+        for (i, &raw) in tenured[..3].iter().enumerate() {
+            record_regexp_ctor_cache(&mut vm, mk(raw), HeapPtr32::NULL, mk(raw), i as u32 + 2, 0);
+        }
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, nursery_key);
+        for (i, &raw) in tenured[..3].iter().enumerate() {
+            assert_eq!(group[i + 1].pat_str, raw);
+        }
+
+        // Real minor-GC sweep clears only the nursery entry in way 0; tenured ways 1..3 survive.
+        crate::fast_paths_w18::sweep_nursery_caches_after_minor_gc(&mut vm);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, 0);
+        assert_eq!(group[1].pat_str, tenured[0]);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[3].pat_str, tenured[2]);
+
+        // Updating way 2 must update in place (no duplicate written into the way 0 hole).
+        record_regexp_ctor_cache(&mut vm, mk(tenured[1]), HeapPtr32::NULL, mk(tenured[1]), 99, 1);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, 0);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[2].compiled_id, 99);
+        assert_eq!(group.iter().filter(|e| e.pat_str == tenured[1]).count(), 1);
+
+        // Inserting a new key reuses the GC-cleared way 0 hole without evicting ways 1..3.
+        record_regexp_ctor_cache(&mut vm, mk(tenured[3]), HeapPtr32::NULL, mk(tenured[3]), 5, 0);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        assert_eq!(group[0].pat_str, tenured[3]);
+        assert_eq!(group[1].pat_str, tenured[0]);
+        assert_eq!(group[2].pat_str, tenured[1]);
+        assert_eq!(group[3].pat_str, tenured[2]);
+
+        // Inserting another key into the full set replaces only its victim way, leaving 3 intact.
+        let before: [u32; 4] = [tenured[3], tenured[0], tenured[1], tenured[2]];
+        let h4 = (tenured[4] >> 3).wrapping_mul(2654435761);
+        let victim = (h4 >> 24) as usize & 3;
+        record_regexp_ctor_cache(&mut vm, mk(tenured[4]), HeapPtr32::NULL, mk(tenured[4]), 6, 0);
+        let group = &vm.caches.regexp_ctor_cache[target_base..target_base + 4];
+        for way in 0..4 {
+            let expected = if way == victim { tenured[4] } else { before[way] };
+            assert_eq!(group[way].pat_str, expected);
+        }
+
+        // Record distinct low-offset flag pointers for the same pattern through production code
+        // and verify they actually occupy >= 4 distinct 4-way sets in vm.caches.regexp_ctor_cache.
+        vm.caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+        let pat = mk(0x2000);
+        for (i, f) in [0u32, 0x1000, 0x1018, 0x1030, 0x1048, 0x1060].into_iter().enumerate() {
+            let f_ptr = if f == 0 { HeapPtr32::NULL } else { mk(f) };
+            record_regexp_ctor_cache(&mut vm, pat, f_ptr, pat, i as u32 + 10, i as u32);
+        }
+        let occupied_sets: std::collections::HashSet<usize> = vm
+            .caches
+            .regexp_ctor_cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.pat_str == 0x2000)
+            .map(|(idx, _)| idx / 4)
+            .collect();
+        assert!(
+            occupied_sets.len() >= 4,
+            "flag pointers collapsed into too few sets: {occupied_sets:?}"
+        );
+    }
+}
