@@ -1,11 +1,10 @@
 //! Strip-mine rows of in-place numeric stencils and interchange the two
 //! innermost loops. The left and upper neighbours always precede the store,
 //! the right and lower neighbours always follow it, in either traversal.
-//! @ref LLP 0004#settled-decisions-post-blind-panel — prove a complete tile before reordering stores
+//! @ref LLP 0004#tiled-numeric-stencils — prove a complete tile before reordering stores
 
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
-use crate::emit::EmitCtx;
-use crate::loop_opt_multi::emit_array_guard;
+use crate::loop_opt::affine::emit_array_guard;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +80,7 @@ pub(crate) struct Grid {
     output: u8,
     arrays: RegSet,
     scalars: RegSet,
+    /// A scalar coefficient of the recurrence, often 1.
     factor: Option<u8>,
     body: String,
 }
@@ -320,8 +320,8 @@ fn emit_dimension(out: &mut String, name: &str, limit: Limit) {
     );
 }
 
-pub(crate) fn emit_grid_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
-    let Some(grid) = detect(ctx.fa, top) else {
+pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
+    let Some(grid) = detect(fa, top) else {
         return;
     };
     let row = grid.row;
@@ -340,7 +340,12 @@ pub(crate) fn emit_grid_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         );
     }
     for r in grid.arrays.iter() {
-        emit_array_guard(out, r, false);
+        // Distinct views can overlap. Only ordinary arrays own disjoint storage.
+        emit_array_guard(out, r, r == x, false);
+        let _ = writeln!(
+            out,
+            "        if (cage[(uint32_t)r{r}] != CELL_ARRAY) break;"
+        );
         let _ = writeln!(
             out,
             "        if ((uint64_t)(_row + _rows) * _pitch + _width >= _len{r}) break;"
@@ -352,39 +357,36 @@ pub(crate) fn emit_grid_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
     // Only the destination is restricted. Inputs may share storage with
     // one another, but every input backing store differs from the output.
     for r in grid.arrays.iter() {
-        let qualifier = if r == x { "restrict " } else { "" };
-        let _ = writeln!(out, "        uint8_t *{qualifier}_base{r} = _data{r};");
+        let qualifier = if r == x {
+            "uint8_t *restrict"
+        } else {
+            "const uint8_t *"
+        };
+        let _ = writeln!(out, "        {qualifier} _base{r} = _data{r};");
     }
-    // Eliminate a unit coefficient from the recurrence's critical path.
-    // The full expression remains available for all other coefficients.
+    // A unit coefficient leaves the recurrence's critical path in its own copy of the loop.
     if let Some(r) = grid.factor {
-        let _ = writeln!(
-            out,
-            "        if (_s{r} == 1.0) {{ const double _s{r} = 1.0;"
-        );
-        emit_tile(out, &grid, 8);
+        let _ = writeln!(out, "        if (_s{r} == 1.0) {{ const double _s{r} = 1.0;");
+        emit_tiles(out, &grid, 8);
         out.push_str("        } else {\n");
-        emit_tile(out, &grid, 8);
+        emit_tiles(out, &grid, 8);
         out.push_str("        }\n");
     } else {
-        emit_tile(out, &grid, 8);
+        emit_tiles(out, &grid, 8);
     }
-    // Keep the tail inside this slice even if the eight-row charge failed.
+    // Reserve the last unit for ordinary code and stay inside this slice, even after a refused crossing.
     out.push_str("        uint32_t _available = (budget - 1u) / (_width + 1u); if (_rows > _available) _rows = _available;\n");
-    emit_tile(out, &grid, 4);
-    let _ = writeln!(
-        out,
-        "        r{row} = f64_to_u64((double)_row);\n    }} while (0);"
-    );
+    emit_tiles(out, &grid, 4);
+    let _ = writeln!(out, "        r{row} = f64_to_u64((double)_row);\n    }} while (0);");
 }
 
-fn emit_tile(out: &mut String, grid: &Grid, size: usize) {
+// @ref LLP 0004#transactional-word-operations-and-string-scans-2026-12-12 — a proven tile crosses
+// at most one slice. No call, guard or exit is possible between the charge and its last store.
+fn emit_tiles(out: &mut String, grid: &Grid, rows: usize) {
     let x = grid.output;
-    // @ref LLP 0004#transactional-word-operations-and-string-scans-2026-12-12
-    // Cross at most one slice per proven tile. No call, guard or exit is
-    // possible after charging and before all stores in this tile complete.
-    let _ = writeln!(out, "        while (_rows >= {size}u) {{");
-    if size == 8 {
+    let _ = writeln!(out, "        while (_rows >= {rows}u) {{");
+    // A full row charges one backedge per column plus the outer backedge, including the final row.
+    if rows == 8 {
         out.push_str(
             "            uint64_t _charge = 8ull * (_width + 1u);
             if (_charge < budget) budget -= (uint32_t)_charge;
@@ -396,19 +398,19 @@ fn emit_tile(out: &mut String, grid: &Grid, size: usize) {
             }\n",
         );
     } else {
-        let _ = writeln!(out, "            budget -= {size}u * (_width + 1u);");
+        let _ = writeln!(out, "            budget -= {rows}u * (_width + 1u);");
     }
     let _ = writeln!(out, "
-            double _left[{size}];
-            for (size_t _k = 0; _k < {size}; ++_k) __builtin_memcpy(&_left[_k], _base{x} + 8u * ((_row + _k) * _pitch), 8);
+            double _left[{rows}];
+            for (size_t _k = 0; _k < {rows}; ++_k) __builtin_memcpy(&_left[_k], _base{x} + 8u * ((_row + _k) * _pitch), 8);
             for (uint32_t _col = 1; _col <= _width; ++_col) {{
                 double _up; __builtin_memcpy(&_up, _base{x} + 8u * ((size_t)(_row - 1u) * _pitch + _col), 8);
                 #pragma clang loop unroll(full)
-                for (size_t _k = 0; _k < {size}; ++_k) {{
+                for (size_t _k = 0; _k < {rows}; ++_k) {{
                 size_t _at = (_row + _k) * _pitch + _col;
 {}                uint64_t _bits = f64_to_u64(_up); __builtin_memcpy(_base{x} + 8u * _at, &_bits, 8);
                 }}
             }}
-            _rows -= {size}u; _row += {size}u;
+            _rows -= {rows}u; _row += {rows}u;
         }}", grid.body);
 }

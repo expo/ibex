@@ -525,6 +525,9 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
+            crate::loop_opt_grid::emit(out, fa, inst_idx);
+        }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
         }
@@ -542,7 +545,6 @@ pub(super) fn emit_function_inner(
             crate::loop_opt_decode::emit(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit_copy(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit(out, &ctx, inst_idx);
-            crate::loop_opt_grid::emit_grid_loop(out, &ctx, inst_idx);
             if crate::loop_opt_multi::applies(fa, inst_idx) {
                 crate::loop_opt_multi::emit_affine_loop(out, &ctx, inst_idx);
             }

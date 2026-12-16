@@ -484,7 +484,7 @@ pub(in super::super) fn scan_factory(
     let entry = h.blocks.first()?;
     if h.entry_bc_pc != 0
         || !entry.preds.is_empty()
-        || e.uses_ta_cache
+        || e.ta_cache.reserved()
         || std::env::var_os("IBEX_JIT_NO_SCAN_FACTORY").is_some()
     {
         return None;
@@ -720,9 +720,7 @@ impl Flag {
         let Inputs::Arithmetic(arithmetic) = plan.inputs else {
             unreachable!()
         };
-        a.mov_rm64(SCR2, R_VM, VM_OFF_JIT_FNS as i32);
-        a.test_rr(SCR2, SCR2);
-        a.jcc(Cc::E, miss);
+        a.load_record_entries(SCR2, miss);
         for id in [self.target, arithmetic.id, self.project.method.1] {
             a.test_entry(SCR0, SCR2, id);
             a.jcc(Cc::E, miss);
