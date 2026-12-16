@@ -2,7 +2,8 @@
 //! arithmetic, layout or fuel check discards all work, including subcalls.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — exact stores and budget at commit
 use super::words::{generate, product};
-use super::{Bound, detect, emit_array_guard, emit_array_guard_for};
+use super::{Bound, detect};
+use crate::loop_opt_guard::{emit_array_guard, emit_array_guard_for};
 use crate::analyze::{DecodedOp::*, FuncAnalysis, RegSet, op_use_def};
 use crate::emit::EmitCtx;
 use std::fmt::Write;
@@ -127,7 +128,12 @@ fn kernel(f: &FuncAnalysis) -> Option<Kernel> {
         }
     }
     generate(&plan, inputs, saved, 32767)?;
-    let joined = product::fuse(&plan, inputs, saved)?;
+    // As in `generate`, repeated reads share the value of the first.
+    let mut loads = std::collections::BTreeMap::new();
+    for (&pc, &addr) in plan.accesses.iter().filter(|a| *a.0 != last.pc) {
+        loads.entry(addr).or_insert(pc);
+    }
+    let joined = product::fuse(&plan, inputs, saved, &loads)?;
     Some(Kernel {
         source,
         dest,

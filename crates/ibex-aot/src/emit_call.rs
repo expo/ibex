@@ -841,7 +841,7 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let word_call = crate::loop_opt_multi::word_call::emit(out, ctx, argc, base, dst);
+    let word_call = crate::loop_opt::affine::word_call::emit(out, ctx, argc, base, dst);
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
     let use_inline_fl = !hint_is_non_leaf

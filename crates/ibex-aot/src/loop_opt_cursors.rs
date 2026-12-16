@@ -7,16 +7,28 @@
 //!
 //! @ref LLP 0004#implementation-status-2026-12-02 — unit-stride multi-cursor affine array loops
 
-use crate::analyze::{CountedLoop, DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
+use crate::analyze::{CountedLoop, DecodedOp::*, FuncAnalysis, Inst, RegSet, TopTest, op_use_def};
 use crate::emit::EmitCtx;
 use crate::loop_opt::emit_unboxed_body;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "loop_opt_packed.rs"]
+pub(crate) mod packed;
+#[path = "loop_opt_word_call.rs"]
+pub(crate) mod word_call;
+#[path = "loop_opt_words.rs"]
+mod words;
+
 #[derive(Clone, Copy)]
 enum Bound {
     TopRegister {
         limit: u8,
+        inclusive: bool,
+    },
+    /// The header loads its bound from a captured variable. No body instruction can write it.
+    TopCell {
+        cell: u8,
         inclusive: bool,
     },
     BottomRegister {
@@ -62,6 +74,11 @@ pub(crate) fn plan_affine_loops(fa: &FuncAnalysis) -> BTreeMap<usize, Loop<'_>> 
         let typed = match fa.counted_loops.get(&pc) {
             None => false,
             Some(CountedLoop::TypedNumericLoop { top_test: None, .. }) => true,
+            // Hoisted guards for every array beat the single-cursor typed loop.
+            Some(CountedLoop::TypedNumericLoop {
+                top_test: Some(TopTest::Cell { .. }),
+                ..
+            }) => false,
             Some(_) => continue,
         };
         if let Some(&top) = fa.pc_to_idx.get(&pc)
@@ -92,7 +109,7 @@ pub(crate) fn emit_decls(out: &mut String, plan: &BTreeMap<usize, Loop<'_>>) {
 /// Reset the miss counter on fallthrough entry into a top-tested loop so outer
 /// iterations see newly promoted `PackedDouble` storage (LLP 0031.000).
 pub(crate) fn emit_preheader_reset(out: &mut String, top: usize, plan: &Loop<'_>) {
-    if matches!(plan.bound, Bound::TopRegister { .. }) {
+    if matches!(plan.bound, Bound::TopRegister { .. } | Bound::TopCell { .. }) {
         let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
     }
 }
@@ -107,6 +124,11 @@ pub(crate) fn exit_resets(plan: &BTreeMap<usize, Loop<'_>>) -> BTreeMap<usize, u
 fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
     let code = &fa.insts[top..];
     let pc = code.first()?.pc;
+    let captured = match code[0].op {
+        LoadCell { dst, cell } => Some((dst, cell)),
+        _ => None,
+    };
+    let skip = usize::from(captured.is_some());
 
     let (start, end, counter, bound, temps) = if let [
         Inst {
@@ -155,9 +177,9 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
         }
         temps.remove(*n);
         (start, top, *n, Bound::Countdown, temps)
-    } else if let Some((counter, limit, target, inclusive, test_len)) = match code[0].op {
+    } else if let Some((counter, limit, target, inclusive, test_len)) = match code.get(skip)?.op {
         JLess { a, b, target } | JLessN { a, b, target } => Some((a, b, target, false, 1)),
-        Le { dst, a, b } => match code.get(1).map(|i| i.op) {
+        Le { dst, a, b } => match code.get(skip + 1).map(|i| i.op) {
             Some(JTrue { cond, target }) if cond == dst => Some((a, b, target, true, 2)),
             _ => None,
         },
@@ -166,7 +188,12 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
         if counter == limit {
             return None;
         }
-        let len = test_len + 1;
+        let bound = match captured {
+            Some((dst, cell)) if dst == limit && cell != dst => Bound::TopCell { cell, inclusive },
+            Some(_) => return None,
+            None => Bound::TopRegister { limit, inclusive },
+        };
+        let len = skip + test_len + 1;
         if code.get(len)?.pc != target {
             return None;
         }
@@ -189,7 +216,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
             start,
             end,
             counter,
-            Bound::TopRegister { limit, inclusive },
+            bound,
             temps,
         )
     } else {
@@ -273,6 +300,11 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
                 return None;
             }
         }
+        Bound::TopCell { cell, .. } => {
+            if changed.contains(cell) || arrays.contains(cell) || arrays.contains(counter) {
+                return None;
+            }
+        }
         Bound::TopRegister { limit, .. } | Bound::BottomRegister { limit, .. } => {
             if changed.contains(limit) || arrays.contains(limit) || arrays.contains(counter) {
                 return None;
@@ -283,7 +315,7 @@ fn detect(fa: &FuncAnalysis, top: usize) -> Option<Loop<'_>> {
     inputs.insert(counter);
 
     let exit_inst_idx = match bound {
-        Bound::TopRegister { .. } => None,
+        Bound::TopRegister { .. } | Bound::TopCell { .. } => None,
         Bound::BottomRegister { .. } => Some(end + 1),
         Bound::Countdown => Some(top + 5),
     };
@@ -581,6 +613,16 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
                 "        uint32_t _count = (uint32_t)_d{limit} - (uint32_t)_d{n} + {eq}u;"
             );
         }
+        Bound::TopCell { cell, inclusive } => {
+            let eq = u8::from(inclusive);
+            let _ = writeln!(
+                out,
+                "        if ((r{cell} & PTAG_MASK) != PTAG_CELL) break; uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); uint64_t _lim = unpack_sv(cage, _sv); double _end = u64_to_f64(_lim);
+        if (_lim >= FIRST_TAG_BITS || !(_end >= 0.0 && _end <= 2147483647.0 && (double)(uint32_t)_end == _end)) break;
+        if (_end < _d{n}) {{ _aff_miss_{top} = 0u; break; }}
+        uint32_t _count = (uint32_t)_end - (uint32_t)_d{n} + {eq}u;"
+            );
+        }
         Bound::BottomRegister {
             limit, inclusive, ..
         } => {
@@ -621,6 +663,7 @@ pub(crate) fn emit_affine_loop(out: &mut String, ctx: &EmitCtx<'_>, top: usize, 
     }
     out.push_str("        uint32_t _i = 0u;\n");
     if checked {
+        words::emit(out, plan, cursors, saved);
         // Keep bailouts out of the dense double loop so the C compiler can
         // vectorize non-overlapping arrays while preserving alias order.
         out.push_str("        if (1");

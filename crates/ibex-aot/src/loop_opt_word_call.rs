@@ -2,7 +2,7 @@
 //! integer prefix has made a store, finish on the infallible dense double
 //! path. Only entry guards can return a miss to the caller.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — reserve the call and every backedge before entering
-use super::{Bound, detect, emit_array_guard, emit_chunk, words};
+use super::{Bound, detect, emit_chunk, words};
 use crate::analyze::{DecodedOp::*, FuncAnalysis};
 use crate::emit::EmitCtx;
 use std::fmt::Write;
@@ -13,16 +13,11 @@ pub(crate) fn helpers(
     analyses: &[Option<FuncAnalysis>],
     prefix: &str,
 ) -> Vec<u32> {
-    let mut neon = false;
     analyses
         .iter()
         .flatten()
         .filter_map(|fa| {
             let code = helper(view, fa, prefix)?;
-            if !neon && code.contains("IBEX_WORD_NEON") {
-                out.push_str("#if defined(__aarch64__) && defined(__ARM_NEON)\n#include <arm_neon.h>\n#define IBEX_WORD_NEON 1\n#endif\n");
-                neon = true;
-            }
             out.push_str(&code);
             Some(fa.fn_id)
         })
@@ -136,13 +131,13 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
     )
     .ok()?;
     for r in plan.arrays.iter() {
-        emit_array_guard(&mut out, r, false);
+        crate::loop_opt_guard::emit_array_guard(&mut out, r, false);
     }
     for (&at, &(obj, r, off)) in &plan.accesses {
         writeln!(
             out,
-            "        double _key{at} = _d{r} + ({off});
-        if (!(_key{at} >= 0 && _key{at} + _count <= _len{obj} && trunc(_d{r}) == _d{r})) break;"
+            "        if (!(_d{r} + ({off}) >= 0 && _d{r} + ({off}) + _count <= _len{obj} && trunc(_d{r}) == _d{r})) break;
+        size_t _key{at} = (size_t)(_d{r} + ({off}));"
         )
         .ok()?;
     }
@@ -150,13 +145,7 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
         writeln!(out, "        double _last{r};").ok()?;
     }
     out.push_str(&body);
-    for r in saved.iter() {
-        writeln!(out, "        if (_i) _d{r} = _last{r};").ok()?;
-    }
-    for r in cursors.iter() {
-        writeln!(out, "        if (_i) _d{r} += _i;").ok()?;
-    }
-    emit_chunk(&mut out, view, &plan, saved, false);
+    emit_chunk(&mut out, view, plan.body, saved, false, None);
     writeln!(
         out,
         "        *ret = f64_to_u64(_last{result}); *fuel -= _count + 1u; return 1;

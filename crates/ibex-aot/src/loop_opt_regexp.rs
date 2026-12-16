@@ -2,7 +2,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — consume only confirmed effect hits
 use crate::analyze::{DecodedOp::*, RegSet, op_use_def};
 use crate::emit::EmitCtx;
-use crate::loop_opt_multi::{emit_array_guard, emit_array_guard_for};
+use crate::loop_opt_guard::{emit_array_guard, emit_array_guard_for};
 use std::fmt::Write;
 
 pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {

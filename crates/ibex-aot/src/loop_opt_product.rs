@@ -19,6 +19,10 @@ enum Atom {
 struct Poly(BTreeMap<Vec<Atom>, u64>);
 
 impl Poly {
+    fn literal(n: u64) -> Self {
+        Self(BTreeMap::from([(vec![], n)]))
+    }
+
     fn atom(a: Atom) -> Self {
         Self(BTreeMap::from([(vec![a], 1)]))
     }
@@ -50,7 +54,7 @@ impl Poly {
     }
 
     fn constant(&self) -> Option<u64> {
-        (self.0.len() == 1).then(|| self.0.get(&Vec::new()).copied())?
+        (self.0.len() == 1).then_some(*self.0.get(&Vec::new())?)
     }
 
     fn render(&self) -> Option<String> {
@@ -70,20 +74,32 @@ impl Poly {
     }
 }
 
-pub(in crate::loop_opt_multi) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: RegSet) -> Option<String> {
-    let mut carried = saved.iter();
-    let carry = carried.next()?;
-    if carried.next().is_some() {
+pub(in crate::loop_opt::affine) fn fuse(
+    plan: &Loop<'_>,
+    inputs: RegSet,
+    saved: RegSet,
+    loads: &BTreeMap<(u8, u8, i32), usize>,
+) -> Option<String> {
+    // The affine planner already caps the body at 64 instructions.
+    if saved.len() != 1 {
         return None;
     }
+    let products = plan
+        .body
+        .iter()
+        .filter(|i| matches!(i.op, Mul { .. } | MulN { .. }))
+        .count();
+    if products < 2 {
+        return None;
+    }
+    let carry = saved.iter().next()?;
     let mut regs: [Option<Poly>; 256] = std::array::from_fn(|_| None);
     for r in inputs.iter() {
         regs[r as usize] = Some(Poly::atom(Atom::Input(r)));
     }
-    let mut loads = BTreeMap::new();
+
     let mut quotients = BTreeMap::new();
     let mut masks = [None; 256];
-    let mut products = 0;
     for inst in plan.body {
         let get = |r: u8| regs[r as usize].clone();
         let mut quotient = |p: Poly, k: u8| {
@@ -96,18 +112,22 @@ pub(in crate::loop_opt_multi) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: Re
             if !base.is_power_of_two() || base > 1 << 31 {
                 return None;
             }
+            // x & (2^k - 1) = x - 2^k * (x >> k). Only identical
+            // operands and shifts share a quotient. All must cancel.
             mask = Some(m);
             let q = quotient(p.clone(), base.trailing_zeros() as u8);
             p.add_scaled(&q, base.wrapping_neg())
         };
         let (dst, value) = match inst.op {
             GetByVal { dst, .. } => {
-                let pc = *loads.entry(plan.accesses[&inst.pc]).or_insert(inst.pc);
+                let pc = loads[&plan.accesses[&inst.pc]];
                 (dst, Some(Poly::atom(Atom::Load(pc))))
             }
             Mov { dst, src } => (dst, get(src)),
             IncDec { dst, .. } | AddI8N { dst, .. } => (dst, None),
-            LoadI32 { dst, imm } => (dst, Some(Poly(BTreeMap::from([(vec![], imm as u64)])))),
+            LoadI32 { dst, imm } => (dst, Some(Poly::literal(imm as u64))),
+            LoadI8 { dst, imm } => (dst, Some(Poly::literal(imm as u64))),
+            BitAndI8N { dst, src, imm } => (dst, low(get(src)?, imm as u64)),
             BitAndU16N { dst, src, imm } => (dst, low(get(src)?, imm.into())),
             BitAnd { dst, a, b } => (dst, low(get(a)?, get(b)?.constant()?)),
             ShrI8 { dst, src, imm } | UShrI8 { dst, src, imm } => {
@@ -118,12 +138,11 @@ pub(in crate::loop_opt_multi) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: Re
                 Poly(BTreeMap::new()).add_scaled(&get(src)?, 1u64 << imm),
             ),
             Add { dst, a, b } | AddN { dst, a, b } => (dst, get(a)?.add_scaled(&get(b)?, 1)),
-            Mul { dst, a, b } | MulN { dst, a, b } => {
-                products += 1;
-                (dst, get(a)?.mul(&get(b)?))
-            }
-            PutByVal { val, .. } if products >= 2 && val != carry => {
+            Mul { dst, a, b } | MulN { dst, a, b } => (dst, get(a)?.mul(&get(b)?)),
+            PutByVal { val, .. } if val != carry => {
                 let m: u64 = masks[val as usize]?;
+                // The final mask proves low < base. Both results can
+                // therefore be recovered from low + base * carry.
                 let joined = get(val)?.add_scaled(&get(carry)?, m + 1)?;
                 if joined.0.keys().filter(|term| term.len() == 2).count() >= products {
                     return None;
@@ -142,4 +161,21 @@ pub(in crate::loop_opt_multi) fn fuse(plan: &Loop<'_>, inputs: RegSet, saved: Re
         masks[dst as usize] = mask;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_stops_at_quadratic_terms_and_bounded_width() {
+        let x = Poly::atom(Atom::Input(0));
+        assert!(x.mul(&x).unwrap().mul(&x).is_none());
+        let sum = |start| {
+            (start..start + 5).fold(Poly(BTreeMap::new()), |p, r| {
+                p.add_scaled(&Poly::atom(Atom::Input(r)), 1).unwrap()
+            })
+        };
+        assert!(sum(0).mul(&sum(5)).is_none());
+    }
 }

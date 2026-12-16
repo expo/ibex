@@ -3,7 +3,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — exact fuel and guarded dense stores
 use crate::analyze::{DecodedOp::*, Inst};
 use crate::emit::EmitCtx;
-use crate::loop_opt_multi::emit_array_guard;
+use crate::loop_opt_guard::emit_array_guard;
 use std::fmt::Write;
 
 pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {

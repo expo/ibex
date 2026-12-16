@@ -4,7 +4,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — exact exits and fuel
 use crate::analyze::{DecodedOp::*, Inst, RegSet, op_use_def};
 use crate::emit::EmitCtx;
-use crate::loop_opt_multi::emit_array_guard;
+use crate::loop_opt_guard::emit_array_guard;
 use std::fmt::Write;
 
 pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {

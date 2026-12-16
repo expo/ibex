@@ -29,7 +29,7 @@ pub mod loop_opt;
 pub mod loop_opt_call;
 mod loop_opt_grid;
 pub mod loop_opt_int;
-mod loop_opt_multi;
+mod loop_opt_guard;
 mod loop_opt_batch;
 mod loop_opt_decode;
 mod loop_opt_encode;
@@ -527,7 +527,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix);
     method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
-    let word_calls = loop_opt_multi::word_call::helpers(&mut out, &prep.view, &prep.analyses, prefix);
+    let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.view, &prep.analyses, prefix);
     let call_hints = prep.call_hints(selective_mode);
     let plan = prep.plan(&call_hints, word_calls, fast_traversals, true);
     let active_fb = opts
@@ -888,7 +888,7 @@ fn compile_aot_sharded(
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix);
     method_chain::helpers(&mut hdr, &prep.method_targets, &prep.analyses, prefix, &prep.view);
-    let word_calls = loop_opt_multi::word_call::helpers(&mut hdr, &prep.view, &prep.analyses, prefix);
+    let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.view, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
 

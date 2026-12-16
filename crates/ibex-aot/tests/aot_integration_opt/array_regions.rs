@@ -315,7 +315,6 @@ for (var offset = -4; offset <= 4; ++offset) {
     let ibc = compile_js(source);
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(code.contains("uint64_t _joined ="));
-    assert!(code.contains("vcvtq_u64_f64"));
     for mismatch in ["t >> 11", "hi >> 12"] {
         let changed = compile_js(&source.replace("t >> 12", mismatch));
         let code = ibex_aot::emit_c_module(&changed).unwrap();
