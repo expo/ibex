@@ -543,7 +543,6 @@ pub(super) fn emit_function_inner(
             crate::loop_opt_decode::emit(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit_copy(out, &ctx, inst_idx);
             crate::loop_opt_fill::emit(out, &ctx, inst_idx);
-            crate::loop_opt_indexed::emit_indexed_loop(out, &ctx, inst_idx);
             crate::loop_opt_strided::emit_strided_loop(out, &ctx, inst_idx);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {

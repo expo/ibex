@@ -37,7 +37,6 @@ mod loop_opt_fields;
 mod loop_opt_fields_fast;
 mod loop_opt_fill;
 mod loop_opt_regexp;
-mod loop_opt_indexed;
 mod loop_opt_strided;
 mod loop_opt_str;
 mod loop_opt_typed;

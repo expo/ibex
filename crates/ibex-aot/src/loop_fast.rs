@@ -5,6 +5,8 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
 #[path = "record_loop.rs"]
 mod record_loop;
+#[path = "loop_opt_indexed.rs"]
+mod indexed;
 use record_loop::emit_rows;
 use std::fmt::Write;
 
@@ -23,9 +25,10 @@ pub(crate) struct Chunk {
 
 // Keep reporting and emission on exactly the same eligibility rules and expansion cap.
 pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str) -> Vec<Chunk> {
-    if !fa.has_loops || !fa.needs_ics || !eligible(fa) || !distinct_sites(fa) {
+    if !fa.has_loops || !eligible(fa) {
         return Vec::new();
     }
+    let cached = fa.needs_ics && distinct_sites(fa);
     let ctx = Context {
         module,
         view: &module.view,
@@ -40,6 +43,9 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
             }
             let top = *fa.pc_to_idx.get(&pc)?;
             let (kind, code) = match fa.insts.get(top)?.op {
+                LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
+                | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
+                _ if !cached => return None,
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
                     ("numeric_record_loop", emit_rows(&ctx, top)?)

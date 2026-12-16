@@ -83,8 +83,6 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 {
                     let kind = if crate::loop_opt_grid::detect(fa, top).is_some() {
                         "tiled_stencil"
-                    } else if crate::loop_opt_indexed::detect(fa, top).is_some() {
-                        "indexed_array"
                     } else if crate::loop_opt_strided::detect(fa, top).is_some() {
                         "strided_array"
                     } else {
