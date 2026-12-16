@@ -243,6 +243,7 @@ pub struct Vm {
     pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
     pub(crate) regexp_effects: crate::regexp_effect::Cache,
+    pub(crate) json_trial: Option<crate::subsystems::JsonTrial>,
     pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
@@ -620,6 +621,7 @@ impl Vm {
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
             regexp_effects: Default::default(),
+            json_trial: None,
             regexp_trial: None,
             regexp_scratch: None,
             external_natives: cfg

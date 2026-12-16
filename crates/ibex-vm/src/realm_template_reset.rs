@@ -550,6 +550,7 @@ impl Vm {
                 regexp_lit_cache_gc,
                 last_template_id,
                 regexp_effects,
+                json_trial: _json_trial_preserved,
                 regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
