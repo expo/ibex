@@ -11,6 +11,8 @@ mod closure_guard;
 mod proxy_calls;
 #[path = "aot_direct_call/records.rs"]
 mod records;
+#[path = "aot_direct_call/fields.rs"]
+mod fields;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
@@ -751,6 +753,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         unique_fn_by_name: &Default::default(),
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
+        word_calls: &[],
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,

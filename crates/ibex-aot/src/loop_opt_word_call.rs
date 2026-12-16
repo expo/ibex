@@ -1,31 +1,27 @@
-//! Zero-frame calls to standalone affine countdown kernels. After the
-//! integer prefix has made a store, finish on the infallible dense double
-//! path. Only entry guards can return a miss to the caller.
-//! @ref LLP 0004#settled-decisions-post-blind-panel — reserve the call and every backedge before entering
-use super::{Bound, detect, emit_chunk, words};
-use crate::analyze::{DecodedOp::*, FuncAnalysis};
+//! Frame-free entry to a countdown loop whose entire carried state fits in arguments.
+//! @ref LLP 0004#implementation-status-2026-12-02 — resume with only the uncommitted suffix
+use super::{Bound, detect, emit_array_guard, emit_ranges, words};
+use crate::analyze::{DecodedOp::*, FuncAnalysis, op_use_def};
 use crate::emit::EmitCtx;
 use std::fmt::Write;
 
 pub(crate) fn helpers(
     out: &mut String,
-    view: &ibex_bc::ModuleView<'_>,
     analyses: &[Option<FuncAnalysis>],
     prefix: &str,
-) -> Vec<u32> {
+) -> Vec<(u32, u16, u16)> {
     analyses
         .iter()
         .flatten()
         .filter_map(|fa| {
-            let code = helper(view, fa, prefix)?;
-            out.push_str(&code);
-            Some(fa.fn_id)
+            out.push_str(&helper(fa, prefix)?);
+            Some((fa.fn_id, fa.meta.num_params, fa.meta.num_regs))
         })
         .take(4)
         .collect()
 }
 
-fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Option<String> {
+fn helper(fa: &FuncAnalysis, prefix: &str) -> Option<String> {
     let arity = fa.meta.num_params;
     if !(4..=8).contains(&arity)
         || !fa.has_loops
@@ -56,26 +52,35 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
     if target != fa.insts[top].pc || prelude.len() > 12 {
         return None;
     }
-    let mut cursors = crate::analyze::RegSet::EMPTY;
-    for &(_, r, _) in plan.accesses.values() {
-        cursors.insert(r);
-    }
-    let saved = plan.written.intersect(fa.live_in[top]).difference(cursors);
-    if !saved.contains(result) {
+
+    let n = plan.counter;
+    let mut state = plan.written.intersect(fa.live_in[top]);
+    if !state.contains(result) || !state.difference(plan.inputs).is_empty() {
         return None;
     }
-    let mut body = String::new();
-    if !words::emit(&mut body, &plan, cursors, saved) {
+    state.insert(n);
+    // Re-entering the ordinary function with advanced arguments must reconstruct
+    // all invariants. Its prefix may neither consume nor replace a carried value.
+    if state.iter().any(|r| u16::from(r) >= arity) {
         return None;
+    }
+    for inst in prelude {
+        let (uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        if !uses.union(defs).intersect(state).is_empty() {
+            return None;
+        }
     }
     let id = fa.fn_id;
     let mut out = format!(
-        "static inline __attribute__((unused)) int {prefix}_word_call_{id}(uint8_t *cage, const Pic4 *ics, uint32_t *fuel, uint64_t *ret, uint64_t tv"
+        "static inline __attribute__((unused)) int {prefix}_word_call_{id}(VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t *fuel, uint64_t *ret, uint64_t *resume, uint64_t tv"
     );
     for r in 0..arity {
-        write!(out, ", uint64_t r{r}").ok()?;
+        write!(out, ", uint64_t a{r}").ok()?;
     }
     out.push_str(") {\n    do {\n");
+    for r in 0..arity {
+        writeln!(out, "        uint64_t r{r} = a{r};").ok()?;
+    }
     for r in arity..fa.meta.num_regs {
         writeln!(out, "        uint64_t r{r} = ETAG_UNDEFINED;").ok()?;
     }
@@ -91,8 +96,7 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
           const uint8_t *p = cage + (uint32_t)r{obj}; uint64_t h; memcpy(&h, p, 8);
           if ((uint8_t)h != CELL_OBJECT || !e->shape_id || e->shape_id != (uint32_t)(h >> 32) ||
               (e->kind_epoch & 255u) != PIC_OWN_INLINE || e->slot >= (uint16_t)(h >> 16)) break;
-          uint32_t sv; memcpy(&sv, p + OFF_OBJ_SLOTS + 4u * e->slot, 4);
-          r{dst} = unpack_sv(cage, sv); }}"
+          if (!inline_read_own_slot(cage, p, (uint16_t)(h >> 16), e->slot, &r{dst})) break; }}"
                 )
                 .ok()?;
             }
@@ -111,18 +115,14 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
             _ => return None,
         }
     }
-    for r in plan.inputs.union(plan.written).iter() {
-        if plan.inputs.contains(r) {
-            writeln!(
-                out,
-                "        if (r{r} >= FIRST_TAG_BITS) break; double _d{r} = u64_to_f64(r{r});"
-            )
-            .ok()?;
-        } else {
-            writeln!(out, "        double _d{r};").ok()?;
-        }
+
+    for r in plan.inputs.iter() {
+        writeln!(
+            out,
+            "        if (r{r} >= FIRST_TAG_BITS) break; double _d{r} = u64_to_f64(r{r});"
+        )
+        .ok()?;
     }
-    let n = plan.counter;
     writeln!(
         out,
         "        if (!(_d{n} >= 1.0 && _d{n} <= 2147483647.0 && trunc(_d{n}) == _d{n})) break;
@@ -130,61 +130,72 @@ fn helper(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis, prefix: &str) -> Op
         if (*fuel <= _count + 1u) break;"
     )
     .ok()?;
+
     for r in plan.arrays.iter() {
-        crate::loop_opt_guard::emit_array_guard(&mut out, r, false);
+        emit_array_guard(&mut out, r, plan.written_arrays.contains(r), true);
     }
-    for (&at, &(obj, r, off)) in &plan.accesses {
-        writeln!(
-            out,
-            "        if (!(_d{r} + ({off}) >= 0 && _d{r} + ({off}) + _count <= _len{obj} && trunc(_d{r}) == _d{r})) break;
-        size_t _key{at} = (size_t)(_d{r} + ({off}));"
-        )
-        .ok()?;
+    let cursors = emit_ranges(&mut out, n, &plan.accesses);
+    let mut saved = state.difference(cursors);
+    if cursors.contains(result) {
+        return None;
     }
+
+    saved.remove(n);
     for r in saved.iter() {
         writeln!(out, "        double _last{r};").ok()?;
     }
-    out.push_str(&body);
-    emit_chunk(&mut out, view, plan.body, saved, false, None);
+    if !words::emit(&mut out, &plan, cursors, saved) {
+        return None;
+    }
     writeln!(
         out,
-        "        *ret = f64_to_u64(_last{result}); *fuel -= _count + 1u; return 1;
-    }} while (0); return 0;
-}}"
+        "        if (!_i) break;
+        *fuel -= _i;
+        if (_i == _count) {{ *ret = f64_to_u64(_last{result}); --*fuel; return 1; }}"
     )
     .ok()?;
+    // Only the final store commits an iteration. No allocation, callback or
+    // budget poll can intervene before the normal call publishes this frame.
+    for r in 0..arity {
+        let expr = if r == u16::from(n) {
+            "f64_to_u64((double)(_count - _i))".to_owned()
+        } else if saved.contains(r as u8) {
+            format!("f64_to_u64(_last{r})")
+        } else if cursors.contains(r as u8) {
+            format!("f64_to_u64(_d{r} + _i)")
+        } else {
+            format!("a{r}")
+        };
+        writeln!(out, "        resume[{r}] = {expr};").ok()?;
+    }
+    out.push_str("        return -1;\n    } while (0); return 0;\n}\n");
     Some(out)
 }
 
 pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, argc: u8, base: u8, dst: u8) -> bool {
-    if !(4..=8).contains(&argc) {
-        return false;
-    }
     let prefix = ctx.prefix;
     let mut any = false;
-    for &id in &ctx.hints.word_calls {
-        let Some(fa) = &ctx.hints.analyses[id as usize] else {
-            continue;
-        };
-        if fa.meta.num_params != u16::from(argc) {
+    for &(id, arity, regs) in ctx.hints.word_calls {
+        if arity != u16::from(argc) {
             continue;
         }
-        any = true;
-        let regs = fa.meta.num_regs;
-        let _ = write!(
-            out,
+        if !any {
+            out.push_str("              int _word = 0;\n");
+            any = true;
+        }
+        let _ = write!(out,
             "              if (_cfid == {id}u && vm->funcs[{id}u].aot_fn == {prefix}_fn_{id} &&
-                  vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end &&
-                  vm->reg_stack_end - (fp->regs + fp->num_regs) >= {regs} &&
-                  {prefix}_word_call_{id}(cage, vm->funcs[{id}u].ics, &budget, &r{dst}"
+                  vm->funcs[{id}u].code && !vm->gc_stress && vm->aot_depth < IBEX_AOT_MAX_DEPTH &&
+                  fp + 1 < vm->frames_end && vm->reg_stack_end - (fp->regs + fp->num_regs) >= {regs})
+                  _word = {prefix}_word_call_{id}(vm, cage, vm->funcs[{id}u].ics, &budget, &r{dst}, fp->regs + fp->num_regs"
         );
         for r in 1..=argc + 1 {
             let _ = write!(out, ", r{}", u16::from(base) + u16::from(r));
         }
-        out.push_str(")) _called = 1;\n");
+        out.push_str(");\n");
     }
     if any {
-        out.push_str("              if (__builtin_expect(!_called, 0)) {\n");
+        out.push_str("              if (_word == 1) _called = 1; else {\n");
     }
     any
 }

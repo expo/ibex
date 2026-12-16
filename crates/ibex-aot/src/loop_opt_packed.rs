@@ -162,7 +162,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         return;
     }
     let mut count = 0;
-    for &id in &ctx.hints.word_calls {
+    for &(id, ..) in ctx.hints.word_calls {
         let Some(f) = ctx.hints.analyses[id as usize].as_ref() else {
             continue;
         };
@@ -287,7 +287,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                 None
             }
             GetGlobalById { ic, .. } => {
-                crate::loop_opt_batch::global(&mut pre, &format!("_f{pc}"), ic);
+                crate::loop_opt_guard::global(&mut pre, &format!("_f{pc}"), ic);
                 known = Some(format!("_f{pc}"));
                 None
             }

@@ -1245,7 +1245,12 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
         },
     )
     .unwrap();
-    for (step, stress) in [(None, false), (Some("1"), false), (Some("17"), true)] {
+    for (step, stress) in [
+        (None, false),
+        (Some("1"), false),
+        (Some("17"), false),
+        (Some("17"), true),
+    ] {
         let mut cmd = Command::new(&bin);
         if let Some(grant) = step {
             cmd.args(["--step-fuel", grant]);
@@ -1316,3 +1321,52 @@ mod iter_next;
 
 #[path = "aot_fastpaths/replays.rs"]
 mod replays;
+
+#[test]
+fn numeric_indexed_append_grows_through_256_slots() {
+    let ibc = compile_js(r#"
+        function fill(n) {
+            const a = [];
+            for (let k = 0; k < n; ++k) a[a.length] = k + 0.125;
+            return a;
+        }
+        const a = fill(256);
+        for (let i = 0; i < 256; ++i) if (a[i] !== i + 0.125) throw i;
+        a[a.length] = -0;
+        a[a.length] = NaN;
+        a[a.length] = Infinity;
+        a[a.length] = {value: 23};
+        if (a.length !== 260 || 1/a[256] !== -Infinity || !Number.isNaN(a[257])
+                || a[258] !== Infinity || a[259].value !== 23) throw 260;
+    "#);
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc.clone()).unwrap();
+    if vm.state.gc_stress == 0 {
+        // Allow one cold prototype check, growth past 256 and the object transition.
+        assert!(vm.slow_stats.put_by_val <= 3);
+    }
+    check_stepped(&ibc, "numeric-append", true);
+}
+
+#[test]
+fn numeric_indexed_append_respects_integrity_and_inherited_setters() {
+    let ibc = compile_js(r#"
+        "use strict";
+        for (const n of [0, 1, 4]) {
+            for (const lock of [Object.preventExtensions, Reflect.preventExtensions,
+                    Object.seal, Object.freeze, a => Object.defineProperty(a, "length", {writable: false})]) {
+                const a = [];
+                for (let i = 0; i < n; ++i) a[i] = i + 0.5;
+                lock(a);
+                let caught = false;
+                try { a[a.length] = 9; } catch (e) { caught = e instanceof TypeError; }
+                if (!caught || a.length !== n || n in a) throw n;
+            }
+        }
+        const b = [1, 2, 3, 4];
+        Object.setPrototypeOf(b, {set 4(v) { this.saved = v; }});
+        b[b.length] = 9;
+        if (b.length !== 4 || b.saved !== 9) throw 4;
+    "#);
+    check_stepped(&ibc, "numeric-append-guards", true);
+}

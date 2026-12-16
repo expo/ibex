@@ -895,16 +895,21 @@ pub(super) fn emit_call(
     let direct_args = argc <= 3 || (!ctx.frame_backed && argc <= 16);
     ctx.spill(out, if direct_args { live_after } else { live_in }, pc);
     out.push('\n');
+    if word_call {
+        out.push_str("              if (!_word) {\n");
+    }
     if direct_args {
         for i in 0..argc {
             let arg_r = base + 2 + i;
             let _ = writeln!(out, "              _nr[{i}u] = r{arg_r};");
         }
-        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     } else {
         let _ = writeln!(out, "              for (uint32_t _i = 0; _i < {argc}u; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
-        let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     }
+    if word_call {
+        out.push_str("              }\n");
+    }
+    let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
     let _ = writeln!(out, "              _nxt->regs = _nr; _nxt->closure = _cv; _nxt->this_val = r{this_r};");
     if (ctx.frame_backed || !direct_args) && live_in != live_after {

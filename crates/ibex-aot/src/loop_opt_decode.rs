@@ -3,7 +3,7 @@
 use crate::analyze::{DecodedOp::*, RegSet, op_use_def};
 use crate::emit::EmitCtx;
 use crate::loop_opt::affine::packed::COMMIT_FUEL;
-use crate::loop_opt_batch::global_value;
+use crate::loop_opt_guard::global_value;
 use std::fmt::Write;
 
 pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {

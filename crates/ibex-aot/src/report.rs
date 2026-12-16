@@ -104,6 +104,11 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
             }
         }
 
+        if module.compiled[id as usize] {
+            for fields in crate::loop_opt_fields::find_all(fa) {
+                counted_loops.push(AotLoopEntry { pc: fields.body[0].pc, kind: "property_loop" });
+            }
+        }
         if module.compiled[id as usize]
             && !crate::emit::frame_backed(view, fa)
             && (nf <= 96 || fa.meta.code_len <= 128)

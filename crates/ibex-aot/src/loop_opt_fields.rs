@@ -7,6 +7,8 @@ use std::fmt::Write;
 pub(crate) struct FieldLoop<'a> {
     pub(crate) body: &'a [Inst],
     pub(crate) backedge: usize,
+    /// The test of a rotated loop. `None` if the backedge is unconditional.
+    test: Option<&'a Inst>,
     pub(crate) exit: &'a [Inst],
     pub(crate) writes: BTreeSet<u16>,
     pub(crate) seed: u8,
@@ -50,14 +52,26 @@ fn op_dst(op: crate::analyze::DecodedOp) -> Option<u8> {
     }
 }
 
+/// The first loop with an unconditional backedge, which the traversal entries extend.
 pub(crate) fn find(fa: &FuncAnalysis) -> Option<FieldLoop<'_>> {
+    find_all(fa).into_iter().find(|fl| fl.test.is_none())
+}
+
+pub(crate) fn find_all(fa: &FuncAnalysis) -> Vec<FieldLoop<'_>> {
     if !fa.has_loops || !fa.handlers.is_empty() {
-        return None;
+        return Vec::new();
     }
-    fa.insts.iter().enumerate().find_map(|(end, inst)| {
-        let (Jmp { target } | Jmp32 { target }) = inst.op else {
-            return None;
+    let mut free = 0;
+    fa.insts.iter().enumerate().filter_map(|(end, inst)| {
+        let test = match inst.op {
+            Jmp { .. } | Jmp32 { .. } => None,
+            JTrue { .. } | JFalse { .. } | JLess { .. } => Some(inst),
+            _ => return None,
         };
+        let target = inst.op.jump_target()?;
+        if target < free {
+            return None;
+        }
         let start = *fa.pc_to_idx.get(&target)?;
         if start >= end || end - start > 64 || fa.counted_loops.contains_key(&target) {
             return None;
@@ -114,7 +128,8 @@ pub(crate) fn find(fa: &FuncAnalysis) -> Option<FieldLoop<'_>> {
                 )
             })
             .count();
-        let exit = if n >= 2
+        let exit = if test.is_none()
+            && n >= 2
             && n < tail.len()
             && !tail[1..=n].iter().any(|i| fa.label_pcs.contains(&i.pc))
             && body.iter().any(|i| i.op.jump_target() == Some(tail[0].pc))
@@ -123,15 +138,20 @@ pub(crate) fn find(fa: &FuncAnalysis) -> Option<FieldLoop<'_>> {
         } else {
             &[]
         };
-        Some(FieldLoop {
+        let fl = FieldLoop {
             exit,
             body,
             backedge: inst.pc,
+            test,
             writes,
             seed: seed?,
             slots,
-        })
+        };
+        free = fl.last() + 1;
+        Some(fl)
     })
+    .take(2)
+    .collect()
 }
 
 // Facts hold only on paths through the guarded copy of the loop. Its
@@ -229,7 +249,39 @@ impl Facts {
     }
 }
 
+/// Declare the probe counters and return the resets to run before each traversal.
+pub(crate) fn declare(
+    out: &mut String,
+    loops: &[FieldLoop<'_>],
+    ctx: &crate::emit::EmitCtx<'_>,
+) -> String {
+    // A cold cache needs one ordinary iteration. After two misses in a row,
+    // stop probing this loop for the rest of the activation.
+    for fl in loops {
+        let _ = writeln!(out, "    unsigned _field_tries_{} = 2u;", fl.body[0].pc);
+    }
+    let mut resets = String::new();
+    for id in 0..ctx.cse.num_slots {
+        let _ = writeln!(resets, "        _cse_hdr_{id} = 0u;");
+    }
+    for id in 0..ctx.glicm_plan.loops.len() {
+        let _ = writeln!(resets, "        _glicm_ok_{id} = 0u;");
+    }
+    for id in 0..ctx.ta_plan.loops.len() {
+        let _ = writeln!(resets, "        _tah_ok_{id} = 0u;");
+    }
+    for id in 0..ctx.dv_plan.loops.len() {
+        let _ = writeln!(resets, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
+    }
+    resets
+}
+
 impl FieldLoop<'_> {
+    /// The last instruction with a continuation in ordinary code.
+    fn last(&self) -> usize {
+        self.exit.last().or(self.test).unwrap_or_else(|| self.body.last().unwrap()).pc
+    }
+
     // @ref LLP 0004#property-loops-2026-12-12 — execute a pure predicate
     // and a private record constructor before entering the traversal.
     // Keep the original entry as a continuation for every failed guard.
@@ -416,15 +468,23 @@ impl FieldLoop<'_> {
         Some(code)
     }
 
+    /// Rotated loops are mostly list walks over one shape. Their homogeneous
+    /// path admits only that shape, so every access has a fixed slot. Their
+    /// written fields can hold any value that fits a slot, not only links.
+    fn one_shape(&self) -> bool {
+        self.test.is_some()
+    }
+
     pub(crate) fn layout_root(&self) -> Option<u8> {
         if let GetById { obj, atom, .. } = self.body[0].op
-            && !self.writes.contains(&atom)
-            && self
-                .body
-                .iter()
-                .filter(|i| matches!(i.op, GetById { atom: a, .. } if a == atom))
-                .count()
-                >= 2
+            && (self.one_shape()
+                || !self.writes.contains(&atom)
+                    && self
+                        .body
+                        .iter()
+                        .filter(|i| matches!(i.op, GetById { atom: a, .. } if a == atom))
+                        .count()
+                        >= 2)
         {
             Some(obj)
         } else {
@@ -449,7 +509,7 @@ impl FieldLoop<'_> {
 
     pub(crate) fn used_regs(&self) -> Vec<u8> {
         let mut regs = BTreeSet::new();
-        for op in self.body.iter().chain(self.exit.iter()) {
+        for op in self.body.iter().chain(self.exit).chain(self.test) {
             op_regs(op.op, &mut regs);
         }
         regs.into_iter().collect()
@@ -543,8 +603,8 @@ impl FieldLoop<'_> {
                 return false;
             }
         }
-        if let Some(first_exit) = self.exit.first()
-            && let Some(&idx) = fa.pc_to_idx.get(&first_exit.pc)
+        if let Some(after) = self.exit.first().or(self.test)
+            && let Some(&idx) = fa.pc_to_idx.get(&after.pc)
             && frac_dsts.iter().any(|&r| fa.live_in[idx].contains(r))
         {
             return false;
@@ -557,6 +617,7 @@ impl FieldLoop<'_> {
         let mut miss_pcs = BTreeSet::new();
         let mut ext_pcs = BTreeSet::new();
         miss_pcs.insert(start);
+        miss_pcs.extend(self.test.map(|i| i.pc));
         for op in self.body.iter().chain(self.exit.iter()) {
             if matches!(
                 op.op,
@@ -697,7 +758,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
         fn_id: u32,
         frame_backed: bool,
         inst: &Inst,
-        cse_slots: usize,
+        resets: &str,
     ) {
         let start = self.body[0].pc;
         if let Some(last) = self.exit.last()
@@ -705,12 +766,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
         {
             let _ = writeln!(out, "field_exit_done_{start}: ;");
         }
-        let last = self
-            .exit
-            .last()
-            .unwrap_or_else(|| self.body.last().unwrap())
-            .pc;
-        if inst.pc < start || inst.pc > last {
+        if inst.pc < start || inst.pc > self.last() {
             return;
         }
         if inst.pc == start {
@@ -719,7 +775,8 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                 out,
                 "    {{ /* cached property loop */
         uint32_t sh0 = ics[{seed}].entries[0].shape_id, sh1 = ics[{seed}].entries[1].shape_id;
-        if (!sh0 || budget <= 1u || vm->gc_stress) goto field_miss_{start};
+        if (!sh0 || budget <= 1u || vm->gc_stress || !_field_tries_{start}) goto field_miss_{start};
+        --_field_tries_{start};
         if (!sh1) sh1 = sh0;"
             );
             for (atom, ic) in &self.slots {
@@ -728,9 +785,9 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     "        uint32_t s{atom}a = aot_loop_slot(&ics[{ic}],sh0), s{atom}b = aot_loop_slot(&ics[{ic}],sh1);"
                 );
             }
-            for n in 0..cse_slots {
-                let _ = writeln!(out, "        _cse_hdr_{n} = 0;");
-            }
+            // Interior exits skip the producers and the jump-site resets that
+            // ordinary code has for cached headers and adjacent loops.
+            out.push_str(resets);
             out.push_str("        uint32_t maxslot = 0;\n");
             for atom in self.slots.keys() {
                 for side in ['a', 'b'] {
@@ -760,10 +817,11 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
             // the set selected by one masked comparison. Do not mask more
             // bits: that would admit unverified intermediate shapes.
             if let Some(obj) = self.layout_root() {
+                let homogeneous = if self.one_shape() { "!delta" } else { "!(delta & (delta-1u))" };
                 let _ = writeln!(
                     out,
                     "        uint32_t delta=sh0^sh1;
-        if (!(delta & (delta-1u)) && (r{obj} & PTAG_MASK)==PTAG_OBJECT"
+        if ({homogeneous} && (r{obj} & PTAG_MASK)==PTAG_OBJECT"
                 );
                 for key in self.slots.keys().filter(|a| !self.writes.contains(a)) {
                     let _ = writeln!(out, "            && s{key}a==s{key}b");
@@ -801,6 +859,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     let _ = writeln!(
                         out,
                         "        int32_t _fl_res = {prefix}_floop_{fn_id}_{start}(vm, cage, ics, &_fl_st, field_mask, field_expected);
+        if (budget != _fl_st.budget) _field_tries_{start} = 2u;
         budget = _fl_st.budget;"
                     );
                     for &r in &used {
@@ -835,6 +894,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
             out.push_str("    }\n");
         }
         if inst.pc == start
+            || self.test.is_some_and(|i| i.pc == inst.pc)
             || matches!(
                 inst.op,
                 GetById { .. } | PutById { .. } | JLess { .. } | Gt { .. } | Lt { .. }
@@ -939,6 +999,22 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
         // A continue can target the backedge itself. Route it through
         // the same debit without repeating PIC setup on every iteration.
         let _ = writeln!(out, "field_{path}_{}: ;", self.backedge);
+        // A rotated loop tests its condition here. If it is false or needs
+        // coercion, ordinary code repeats the test and leaves without a debit.
+        let test = self.test.map(|i| match i.op {
+            JTrue { cond, .. } => format!("inline_truthy(vm,cage,r{cond})"),
+            JFalse { cond, .. } => format!("!inline_truthy(vm,cage,r{cond})"),
+            JLess { a, b, .. } => format!(
+                "r{a} < FIRST_TAG_BITS && r{b} < FIRST_TAG_BITS && u64_to_f64(r{a}) < u64_to_f64(r{b})"
+            ),
+            _ => unreachable!(),
+        });
+        if let Some(test) = test {
+            let _ = writeln!(out, "        if (!({test})) goto field_miss_{};", self.backedge);
+        }
+        if !in_helper {
+            let _ = writeln!(out, "        _field_tries_{start} = 2u;");
+        }
         let _ = writeln!(out, "        if (--budget > 1u) goto field_{path}_{start};");
         // With one unit remaining, start the next iteration in ordinary
         // code. Its backedge handles the next refill or pause.
@@ -1026,7 +1102,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                         "            uint64_t h; memcpy(&h,o,8);
             shape_{pc} = h >> 32;"
                     );
-                    if layout && matches!(inst.op, GetById { .. }) {
+                    if layout && (self.one_shape() || matches!(inst.op, GetById { .. })) {
                         let _ = writeln!(
                             out,
                             "            if ((h & field_mask) != field_expected) goto field_miss_{pc};"
@@ -1038,7 +1114,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                         );
                     }
                 }
-                if layout && !self.writes.contains(&atom) {
+                if layout && (self.one_shape() || !self.writes.contains(&atom)) {
                     let _ = writeln!(out, "            uint32_t slot = s{atom}a;");
                 } else {
                     let _ = writeln!(
@@ -1047,7 +1123,9 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     );
                 }
                 if proof == pc {
-                    if let PutById { ic, val, .. } = inst.op {
+                    if let PutById { ic, val, .. } = inst.op
+                        && !(layout && self.one_shape())
+                    {
                         // @ref LLP 0004#property-loops-2026-12-12 — an initial
                         // link write often adds a field before joining the tree.
                         // Validate the value before changing the shape. The
@@ -1081,6 +1159,15 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
             uint32_t sv;\n",
                 );
                 match inst.op {
+                    GetById { dst, .. } if self.one_shape() && !numeric => {
+                        let _ = writeln!(out, "            memcpy(&sv,addr,4); r{dst} = unpack_sv(cage,sv);");
+                    }
+                    PutById { val, .. } if self.one_shape() => {
+                        let _ = writeln!(
+                            out,
+                            "            if (!aot_store_slot(vm,cage,(uint32_t)r{obj},OFF_OBJ_SLOTS+slot*4u,r{val})) goto field_miss_{pc};"
+                        );
+                    }
                     GetById { dst, .. } if self.writes.contains(&atom) => {
                         let _ = writeln!(
                             out,
@@ -1153,7 +1240,7 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     .filter(|_| !self.body.iter().any(|i| i.op.jump_target() == Some(pc)))
                 {
                     Some(GetById { dst, atom, .. })
-                        if dst == cond && self.writes.contains(&atom) =>
+                        if dst == cond && self.writes.contains(&atom) && !self.one_shape() =>
                     {
                         format!("(r{cond}!=ETAG_NULL)")
                     }

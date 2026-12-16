@@ -22,8 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 impl crate::PreparedModule<'_> {
-    pub(super) fn call_hints(&self, selective_mode: bool) -> crate::emit::ModuleCallHints<'_> {
+    pub(super) fn call_hints<'a>(&'a self, word_calls: &'a [(u32, u16, u16)], selective_mode: bool) -> crate::emit::ModuleCallHints<'a> {
         crate::emit::ModuleCallHints {
+            word_calls,
             compiled_fns: &self.compiled_fns,
             dispatch_leaf_set: &self.dispatch_leaf_set,
             dispatch_ctor_set: &self.dispatch_ctor_set,
@@ -39,14 +40,12 @@ impl crate::PreparedModule<'_> {
     pub(super) fn plan<'a>(
         &'a self,
         base: &'a crate::emit::ModuleCallHints<'a>,
-        word_calls: Vec<u32>,
         fast_traversals: BTreeMap<u32, usize>,
         use_spec: bool,
     ) -> crate::emit::ModulePlan<'a> {
         crate::emit::ModulePlan {
             base,
             module: Some(self),
-            word_calls,
             fast_traversals,
             has_pair: self.dispatch_ctors.iter().any(|&id| self.analyses[id as usize].as_ref().is_some_and(crate::capture_group::pair)),
             factories: crate::scalar_object::targets(&self.analyses),

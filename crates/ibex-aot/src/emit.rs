@@ -55,6 +55,7 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
+    pub word_calls: &'a [(u32, u16, u16)],
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -72,7 +73,6 @@ pub(crate) struct ModulePlan<'a> {
     pub module: Option<&'a crate::PreparedModule<'a>>,
     pub analyses: &'a [Option<FuncAnalysis>],
     pub method_targets: &'a BTreeMap<u16, Vec<u32>>,
-    pub word_calls: Vec<u32>,
     pub fast_traversals: BTreeMap<u32, usize>,
     pub has_pair: bool,
     pub factories: BTreeMap<u32, Vec<u32>>,
@@ -268,7 +268,6 @@ pub fn emit_function(
         module: None,
         analyses: &analyses,
         method_targets: &BTreeMap::new(),
-        word_calls: Vec::new(),
         fast_traversals: BTreeMap::new(),
         has_pair: false,
         factories: BTreeMap::new(),
@@ -297,8 +296,8 @@ pub(super) fn emit_function_inner(
     let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
     let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
     let frame_backed = frame_backed(view, fa);
-    let field_loop = crate::loop_opt_fields::find(fa);
-    if let Some(fields) = &field_loop {
+    let field_loops = crate::loop_opt_fields::find_all(fa);
+    for fields in &field_loops {
         fields.emit_helper(out, fa, prefix, fn_id, frame_backed);
     }
     let _ = writeln!(
@@ -468,7 +467,8 @@ pub(super) fn emit_function_inner(
 
     crate::recursive_literal::emit(out, view, fa);
     let fold_call = crate::capture_group::argument_fold(out, &ctx);
-    if let Some(fields) = &field_loop { fields.entry(out, &ctx); }
+    if let Some(fields) = crate::loop_opt_fields::find(fa) { fields.entry(out, &ctx); }
+    let field_resets = crate::loop_opt_fields::declare(out, &field_loops, &ctx);
     let mut scalar_done = None;
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
@@ -538,7 +538,6 @@ pub(super) fn emit_function_inner(
             crate::method_chain::region::emit(out, &ctx, inst_idx);
             emit_call::method_wrapper::method_loop::emit(out, &ctx, inst_idx);
             crate::loop_opt::affine::packed::emit(out, &ctx, inst_idx);
-            crate::loop_opt_batch::emit(out, &ctx, inst_idx);
             crate::loop_opt_regexp::emit(out, &ctx, inst_idx);
             crate::loop_opt_encode::emit(out, &ctx, inst_idx);
             crate::loop_opt_decode::emit(out, &ctx, inst_idx);
@@ -553,8 +552,8 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "        _tries_{pc} = budget == _before ? _tries_{pc} - 1u : 2u; }}");
         }
         if fold_call == Some(inst_idx) { out.push_str("fold_call: ;\n"); }
-        if let Some(fields) = &field_loop {
-            fields.emit_at(out, fa, prefix, fn_id, frame_backed, inst, ctx.cse.num_slots);
+        for fields in &field_loops {
+            fields.emit_at(out, fa, prefix, fn_id, frame_backed, inst, &field_resets);
         }
         if scalar_done.is_none() && let Some((s, span)) = crate::scalar_object::at(&ctx,inst_idx)
             .or_else(|| crate::capture_group::at(&ctx, inst_idx)) {

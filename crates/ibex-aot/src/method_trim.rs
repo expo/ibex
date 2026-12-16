@@ -3,7 +3,7 @@
 //! length slot is writable, non-dictionary and outside the prototype chain.
 use super::{EmitCtx, FuncAnalysis, guard_closure};
 use crate::analyze::DecodedOp::*;
-use crate::loop_opt_batch::global_value;
+use crate::loop_opt_guard::global_value;
 use std::fmt::Write;
 
 pub(super) fn emit(ctx: &EmitCtx<'_>, f: &FuncAnalysis, dst: u8) -> Option<String> {
