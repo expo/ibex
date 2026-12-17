@@ -75,6 +75,9 @@ pub(crate) struct Body {
     pub(crate) graph: Vec<graph::Facts>,
     pub(crate) code: String,
     pub(crate) callees: BTreeSet<u32>,
+    /// Methods the body loads before a call. A deopt in between needs their closures, also for
+    /// classes the call itself never reaches.
+    pub(crate) loaded: BTreeSet<u32>,
     /// String ids of the constant globals the body folded.
     pub(crate) globals: BTreeSet<u16>,
     /// Classes some check in the body names.
@@ -1027,6 +1030,7 @@ impl<'a> Plan<'_, 'a> {
                     if let Some(at) = callee_site(fa, pos, dst, obj) {
                         let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.method(c, nm).is_some())), pc)?;
                         loaded.insert(at, atom);
+                        b.loaded.extend((0..self.classes.len()).filter(|c| m >> c & 1 == 1).map(|c| self.method(c, nm).unwrap()));
                         return Some(format!("r{dst}=255u|{}<<10;", self.pick(obj, m, |c| format!("{}u", self.method(c, nm).unwrap()))));
                     }
                     if let Some(&src) = st.fields.get(&(obj, nm)) {

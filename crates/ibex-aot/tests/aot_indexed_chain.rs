@@ -1339,3 +1339,29 @@ fn typed_reads_tell_a_fresh_instance_from_another_class() {
         &["TY_ROOT_"],
     );
 }
+
+/// `go` loads the method before the argument. Reading `x` on a `B` leaves typed code in between.
+#[test]
+fn typed_calls_keep_the_method_when_reading_an_argument_bails_out() {
+    let source = r#"
+        function A() { this.x = 1; }
+        A.prototype.f = function (v) { return 1; };
+        function B() { this.y = 2; }
+        B.prototype.f = function (v) { return 2; };
+        function R() { this.i = 0; }
+        R.prototype.go = function (o) { return o.f(o.x); };
+        R.prototype.run = function (a, b) {
+            var s = 0;
+            while (this.i < 300) {
+                this.i = this.i + 1;
+                if (this.i > 250) s = s + this.go(b); else s = s + this.go(a);
+            }
+            return s;
+        };
+        print(new R().run(new A(), new B()));
+        Object.defineProperty(B.prototype, "x", { get: function () { throw "x"; } });
+        Object.defineProperty(B.prototype, "f", { get: function () { throw "f"; } });
+        try { print(new R().run(new A(), new B())); } catch (e) { print(e); }
+    "#;
+    check_program(source, &["ty_root_"]);
+}

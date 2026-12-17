@@ -136,6 +136,7 @@ pub(crate) fn emit(
         }
     }
     let globals: BTreeSet<u16> = live.iter().flat_map(|id| bodies[id].globals.iter().copied()).collect();
+    let loaded: BTreeSet<u32> = live.iter().flat_map(|id| bodies[id].loaded.iter().copied()).collect();
     let insts = live.iter().fold(0, |m, id| m | bodies[id].insts);
     let mut gtab: Vec<(u16, u32, u8)> = vec![(0, 0, 255); plan.gidx.len()];
     for (&sid, &k) in &plan.gidx {
@@ -155,7 +156,7 @@ pub(crate) fn emit(
         .classes
         .iter()
         .enumerate()
-        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1)).map(move |m| (c, m.0, m.1)))
+        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1) || loaded.contains(&m.1)).map(move |m| (c, m.0, m.1)))
         .collect();
     let mut offsets = vec![0];
     for class in &plan.classes {
@@ -280,7 +281,7 @@ static CallFrame *ty_top;
                 d += n;
             }
         }
-        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 4 * nc + k));
+        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2) || tree.iter().any(|f| bodies[f].loaded.contains(&m.2))).map(|(k, _)| ng + 4 * nc + k));
         deps
     };
     if any_dyn {

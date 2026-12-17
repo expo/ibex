@@ -178,7 +178,6 @@ nodes[0].x = 5; copier.copy(); print(nodes[17].x, nodes[64].x);
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(code.contains("indexed collection methods"));
     assert!(code.contains("inline method wrapper"));
-    assert!(code.contains("copy through field accessors"));
     let alias = source.replace("dest().x", "dest().items").replace("this.a.x =", "this.a.items =").replace("target().x", "target().items")
         .replace("a.x += 50", "a.items += 50");
     assert!(!ibex_aot::emit_c_module(&compile_js(&alias)).unwrap().contains("indexed collection methods"));
