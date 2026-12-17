@@ -2,8 +2,10 @@
 //! them. `ty_root_<fn>` tries the compiled form of a function before its ordinary one.
 
 use super::emit::{Body, Emit, Form, Tables, form};
+use super::heap::LOCAL;
 use super::plan::{Plan, Target};
 use super::solve::Solver;
+use super::types::UNK;
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -103,8 +105,7 @@ pub(crate) fn emit(
             continue;
         }
         // The caller must be sure to mean this group: there is no other, or the receiver tells.
-        let mut others = (0..n).filter(|&o| o != g && p.groups[o].key.fn_id == x.key.fn_id);
-        if !alone(&p, g) && (x.key.class.is_none() || others.any(|o| p.groups[o].key.class == x.key.class)) {
+        if !alone(&p, g) && x.key.class.is_none_or(|c| ambiguous(&p, x, c)) {
             continue;
         }
         // @ref LLP 0024#33-static-whole-program-aot — a direct caller can
@@ -195,6 +196,20 @@ fn inline(p: &Plan<'_>, bodies: &[Body], live: &BTreeSet<usize>, recursive: &BTr
 fn alone(p: &Plan<'_>, g: usize) -> bool {
     let id = p.groups[g].key.fn_id;
     !p.stray.contains(&id) && p.groups.iter().filter(|x| x.key.fn_id == id).count() == 1
+}
+
+/// Whether a receiver with the prototype of class `c` can belong to another context of the
+/// function. Objects made once and escaped ones share that prototype but have no class.
+fn ambiguous(p: &Plan<'_>, g: &super::plan::Group, c: usize) -> bool {
+    let proto = p.classes[c].proto;
+    p.s.ctxs.iter().enumerate().filter(|(i, x)| x.fn_id == g.key.fn_id && !g.ctxs.contains(&(*i as u32))).any(|(_, x)| {
+        let this = p.s.types.get(x.this);
+        this.bits & UNK != 0
+            || this.objs.iter().any(|&o| {
+                let t = p.s.types.get(p.s.objs[(o & !LOCAL) as usize].proto);
+                t.bits & UNK != 0 || t.objs.contains(&proto)
+            })
+    })
 }
 
 fn tables_c(out: &mut String, p: &Plan<'_>, t: &mut Tables) {
