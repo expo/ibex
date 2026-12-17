@@ -630,27 +630,35 @@ fn nested_word_writes_replay_from_the_original_state() {
             "function apply(src,dst,factors)",
             "function apply(src,dst,factors,unused)",
         )
-        .replace("out[z+src.width]=", "out[z+src.width]=1234567+");
-    let bytes = compile_js(&fixture);
-    let view = verify_module_header(&bytes).unwrap();
-    let (id, offset, dst) = (0..view.header.num_functions)
-        .find_map(|id| {
-            let code = view.function_code(&view.function_meta(id)?)?;
-            decode_all(code).ok()?.into_iter().find_map(|i| match i.op {
-                DecodedOp::LoadI32 { dst, imm: 1234567 } => Some((
-                    id,
-                    code.as_ptr() as usize - bytes.as_ptr() as usize + i.pc,
-                    dst,
-                )),
-                _ => None,
-            })
-        })
-        .unwrap();
-    for dead in [
-        [Opcode::Jmp as u8, 6, 0, Opcode::Mov as u8, dst, 3],
-        [Opcode::Jmp8 as u8, 6, Opcode::GetByVal as u8, dst, 3, 0],
+        .replace("dst,z,0,src.width);", "dst,z,0,src.width)+1234567;");
+    for (bound, read, jump) in [
+        ("src.width", Opcode::Mov, 6),
+        ("src.width", Opcode::GetByVal, 6),
+        ("unused.width", Opcode::Mov, 0),
     ] {
-        let mut bad = bytes.clone();
+        let bytes = compile_js(&fixture.replace("z<src.width", &format!("z<{bound}")));
+        let view = verify_module_header(&bytes).unwrap();
+        let (id, offset, dst) = (0..view.header.num_functions)
+            .find_map(|id| {
+                let code = view.function_code(&view.function_meta(id)?)?;
+                decode_all(code).ok()?.into_iter().find_map(|i| match i.op {
+                    DecodedOp::LoadI32 { dst, imm: 1234567 } => Some((
+                        id,
+                        code.as_ptr() as usize - bytes.as_ptr() as usize + i.pc,
+                        dst,
+                    )),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        // A self-loop makes the backedge unreachable. The header receiver
+        // is then dead by the comparison, where a guard would reread it.
+        let dead = if read == Opcode::GetByVal {
+            [Opcode::Jmp8 as u8, jump, read as u8, dst, 3, 0]
+        } else {
+            [Opcode::Jmp as u8, jump, 0, read as u8, dst, 3]
+        };
+        let mut bad = bytes;
         bad[offset..offset + 6].copy_from_slice(&dead);
         verify_function(&verify_module_header(&bad).unwrap(), id).unwrap();
         assert!(

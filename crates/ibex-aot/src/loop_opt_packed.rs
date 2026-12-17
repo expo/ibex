@@ -256,9 +256,12 @@ fn build(ctx: &EmitCtx<'_>, top: usize, test: usize, f: &FuncAnalysis) -> Option
     let dst = dest?;
     // Linear emission also visits unreachable blocks. Never hoist a guard
     // for a dead register, which may contain a stale object after a GC.
+    // The first header may itself collect. A receiver needed only at its
+    // start can already be stale at JLess if the backedge is unreachable.
+    let stable = fa.live_in[top].intersect(fa.live_in[top + test]);
     if !(1..=3).contains(&calls)
         || defs.contains(dst)
-        || !uses.difference(defs.union(fa.live_in[top])).is_empty()
+        || !uses.difference(defs.union(stable)).is_empty()
     {
         return None;
     }
@@ -288,7 +291,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, test: usize, f: &FuncAnalysis) -> Option
     writeln!(pre, "        if (budget <= 1u || !vm->funcs[{id}].code || vm->gc_stress || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || fp+1 >= vm->frames_end ||
             vm->reg_stack_end - (fp->regs + fp->num_regs) < {regs} || vm->funcs[{id}].aot_fn != {prefix}_fn_{id}) break;").ok()?;
     let mut fixed = vec![None; fa.meta.num_regs as usize];
-    for r in fa.live_in[top].difference(defs).iter() {
+    for r in stable.difference(defs).iter() {
         fixed[r as usize] = Some(format!("r{r}"));
     }
     for r in defs.iter().filter(|&r| r != index) {
