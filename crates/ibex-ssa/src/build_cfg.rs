@@ -130,6 +130,19 @@ pub(crate) enum CallProbe {
     Loop(u32),
 }
 
+// @ref LLP 0032.002#2.4 — a generic add or call can still exit after widening.
+// Iterator loops have separate lowering for both operations.
+#[cfg(all(feature = "jit", any(test, all(unix, target_arch = "aarch64"))))]
+pub(crate) fn skip_arm_retry(code: &[DecodedInst], failed: &[u32]) -> bool {
+    use DecodedOp::*;
+    failed.iter().any(|&pc| {
+        code.binary_search_by_key(&(pc as usize), |i| i.pc).is_ok_and(|idx| {
+            matches!(code[idx].op, Add { .. } | Call { .. } | Call0 { .. }
+                | Call1 { .. } | Call2 { .. } | Call3 { .. })
+        })
+    }) && !code.iter().any(|i| matches!(i.op, IterNext { .. }))
+}
+
 // @ref LLP 0032.002#2.4 — skip SSA construction for call-heavy formatters and factories.
 #[cfg(feature = "jit")]
 pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
@@ -355,6 +368,22 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         return true;
     }
     if !has_back_branch {
+        // @ref LLP 0032.002#2.4 — a method may call a member and then
+        // return a live field, or update fields on separate branches.
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64")) {
+            if pre_call_ops == 0 && crate::build_calls::field_branches(insts) {
+                return true;
+            }
+            if pre_call_ops == 1 && insts.len() <= 20 && num_branches == 0
+                && matches!(insts[0].op, DecodedOp::LoadThis(_))
+                && insts.iter().any(|d| matches!(d.op, DecodedOp::CallProp0 { .. }))
+                && matches!(insts, [.., get, ret] if matches!((get.op, ret.op),
+                    (DecodedOp::GetById { dst, .. }, DecodedOp::Ret(v)) if dst == v))
+                && std::env::var_os("IBEX_JIT_NO_SMALL_FORWARD").is_none()
+            {
+                return true;
+            }
+        }
         // @ref LLP 0032.002#2.4 — forward branches can put the calls on disjoint paths.
         if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
             && insts.len() <= 64 && num_branches > 0 && (1..=5).contains(&pre_call_ops)
@@ -1161,6 +1190,25 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — recheck arithmetic and remaining calls before admission.
     if !has_native_loop {
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+            && !hir.has_cold_deopt && !hir.has_exc_handlers && call_ops <= 1 && code_len <= 320
+            && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadThis))
+        {
+            if call_ops == 0 && pure_compute_ops >= 4
+                && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::StoreObjSlot { .. })).nth(1).is_some()
+                && std::env::var_os("IBEX_JIT_NO_FIELD_BRANCHES").is_none()
+            {
+                return true;
+            }
+            if call_ops == 1 && code_len <= 80
+                && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::CallProp { args, .. } if args.is_empty()))
+                && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+                    if matches!(hir.inst(v).op, HirOp::LoadObjSlot { .. })))
+                && std::env::var_os("IBEX_JIT_NO_SMALL_FORWARD").is_none()
+            {
+                return true;
+            }
+        }
         if code_len <= 256 && (1..=5).contains(&call_ops)
             && native_ops >= call_ops + 2 && updates_fields(hir)
         {

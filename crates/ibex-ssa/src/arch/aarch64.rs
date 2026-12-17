@@ -66,6 +66,12 @@ thread_local! {
     static EQ_EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy)]
+enum StoreSource {
+    Gp(u32),
+    Fp(u32),
+}
+
 struct Arm64Emitter<'a> {
     hir: &'a HirFunction,
     lir: &'a LirFunction,
@@ -74,9 +80,13 @@ struct Arm64Emitter<'a> {
     deopt_stubs: Vec<exit::ExitLabels>,
     frame_bytes: u32,
     saved: exit::SavedPairs,
+    forward_loads: bool,
+    last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    indexed_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     direct_stores: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -107,6 +117,8 @@ pub fn emit_aarch64(
         deopt_stubs: vec![exit::ExitLabels::default(); hir.deopts.len()],
         frame_bytes,
         saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
+        forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
+        last_store: None,
         use_jscvt,
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         boxes_first: super::prefer_boxed_fields(hir),
@@ -117,6 +129,8 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (crate::build_cfg::compares_records(hir)
@@ -189,16 +203,7 @@ impl<'a> Arm64Emitter<'a> {
         let nroots = self.lir.num_root_slots as u32;
         let frame_bytes = self.frame_bytes;
         let mut a = Arm64Asm::new(&mut self.buf);
-        // The pinned output pointer shares its pair with the first allocated register.
-        a.stp_x_pre(X_FP_REG, X_LR, X_SP, -16);
-        a.add_x_imm(X_FP_REG, X_SP, 0); // mov x29, sp (ORR uses XZR for reg 31!)
-        a.stp_x_pre(19, 20, X_SP, -16);
-        a.stp_x_pre(21, 22, X_SP, -16);
-        a.stp_x_pre(X_OUT, ALLOC_GP[0], X_SP, -16);
-        self.saved.push(&mut a);
-        if frame_bytes > 0 {
-            a.sub_x_imm(X_SP, X_SP, frame_bytes);
-        }
+        self.saved.enter(&mut a, frame_bytes);
         a.mov_x(X_VM, 0);
         a.mov_x(X_FP, 1);
         a.mov_x(X_OUT, 2);
@@ -248,22 +253,14 @@ impl<'a> Arm64Emitter<'a> {
 
     fn restore_frame(&mut self) {
         let mut a = Arm64Asm::new(&mut self.buf);
-        if self.frame_bytes > 0 {
-            a.add_x_imm(X_SP, X_SP, self.frame_bytes);
-        }
-        self.saved.pop(&mut a);
-        a.ldp_x_post(X_OUT, ALLOC_GP[0], X_SP, 16);
-        a.ldp_x_post(21, 22, X_SP, 16);
-        a.ldp_x_post(19, 20, X_SP, 16);
-        a.ldp_x_post(X_FP_REG, X_LR, X_SP, 16);
+        self.saved.leave(&mut a, self.frame_bytes);
         a.ret();
     }
 
     fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_w(X_SCR0, X_SCR0);
-        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
         let base = if let Some(miss) = overflow {
             a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
             a.cbz_w(X_SCR0, miss);
@@ -279,7 +276,19 @@ impl<'a> Arm64Emitter<'a> {
         a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
     }
 
+    // @ref LLP 0032.002#2.2 — always store the value, including any traced root.
+    // A call changes the offset. A bound label changes the cursor even at the same offset.
+    fn adjacent_store(&self, v: ValId) -> Option<StoreSource> {
+        let (stored, src, cursor) = self.last_store?;
+        (v == stored && self.buf.active == Section::Hot && cursor == self.buf.hot_cursor())
+            .then_some(src)
+    }
+
     fn load_gp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Gp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).mov_x(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -303,11 +312,19 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_x(src, X_SP, 16 + (s as u32) * 8),
             Loc::FpReg(r) => a.fmov_d_x(ALLOC_FP[r as usize], src),
             Loc::FpStack(s) => a.str_x(src, X_SP, 16 + (nis + s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        // A large store offset may have used X_TMP to form the address.
+        if self.forward_loads && self.buf.active == Section::Hot && src != X_TMP {
+            self.last_store = Some((v, StoreSource::Gp(src), self.buf.hot_cursor()));
         }
     }
 
     fn load_fp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Fp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).fmov_d(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -331,7 +348,10 @@ impl<'a> Arm64Emitter<'a> {
             Loc::GpReg(r) => a.fmov_x_d(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.str_d(src, X_ROOTS, (s as u32) * 8),
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        if self.forward_loads && self.buf.active == Section::Hot {
+            self.last_store = Some((v, StoreSource::Fp(src), self.buf.hot_cursor()));
         }
     }
 
@@ -447,38 +467,40 @@ impl<'a> Arm64Emitter<'a> {
         }
     }
 
+    // SCR0 comes from a 32-bit load, so bits 32..47 are already clear.
     fn emit_unpack_sv_scr0(&mut self) {
         let lbl_far = self.buf.new_label();
         // @ref LLP 0032.001#2.3 — the low tag selects the high pointer bits.
         const {
-            assert!(SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
+            assert!(SV_TAG_MASK == 7 && SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
             assert!(VAL_PTAG_OBJECT == (!0u64 << 49));
             assert!(VAL_PTAG_STRING == (!1u64 << 49));
         }
         let non_pointer = self.buf.new_label();
+        let non_object = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         {
             let mut a = Arm64Asm::new(&mut self.buf);
-            a.mov_imm64(X_SCR1, SV_TAG_MASK as u64);
-            a.and_w(X_SCR1, X_SCR0, X_SCR1);
-            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
-            a.b_cond(ArmCond::Hi, non_pointer);
-            a.mvn_w(X_SCR2, X_SCR1);
-            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
-            a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 49);
-            a.b(lbl_done);
+            a.and_w_low_three(X_SCR1, X_SCR0);
+            a.cbnz_w(X_SCR1, non_object);
+            a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
 
+            a.buf.set_section(Section::Far);
+            a.buf.bind(non_object);
+            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
+            a.b_cond(ArmCond::Ne, non_pointer);
+            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
+            a.movk_x(X_SCR0, (VAL_PTAG_STRING >> 48) as u16, 48);
+            a.b(lbl_done);
             a.buf.bind(non_pointer);
             a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
             a.b_cond(ArmCond::Ne, lbl_far);
             a.asr_w_imm(X_SCR0, X_SCR0, 3);
             a.scvtf_d_w(D_SCR0, X_SCR0);
             a.fmov_x_d(X_SCR0, D_SCR0);
-        }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_far);
-        {
-            let mut a = Arm64Asm::new(&mut self.buf);
+            a.b(lbl_done);
+
+            a.buf.bind(lbl_far);
             let lbl_not_bd = a.buf.new_label();
             let lbl_imm = a.buf.new_label();
             a.cmp_w_imm(X_SCR1, SV_TAG_BOXED_DOUBLE);
@@ -714,7 +736,17 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GuardPackedDoubleArr { val, deopt } if packed_doubles() => {
-                self.guard_packed(dst, *val, *deopt);
+                self.guard_packed(dst, *val, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardObjectEq { a, b, neq, deopt } => self.object_eq(dst, *a, *b, *neq, *deopt),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardPackedValuesArr { val, deopt } => {
+                self.guard_packed(dst, *val, *deopt, true);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadPackedValuesElem { arr, idx, deopt } => {
+                self.packed_value(dst, *arr, *idx, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadPackedDoubleElem { arr, idx, deopt } if packed_doubles() => {
@@ -777,13 +809,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, (0xFF | C_FLAG_TWO_BYTE) as u64);
                     a.and_w(X_SCR1, X_SCR1, X_SCR3);
@@ -806,29 +834,28 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    // @ref LLP 0032.001#2.3 — an exact overflow capacity also bounds inline slots.
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                    a.ldr_w(X_SCR1, X_SCR2, 0);
-                    a.mov_imm64(X_SCR3, 0xFF);
-                    a.and_w(X_SCR3, X_SCR1, X_SCR3);
-                    a.cmp_w_imm(X_SCR3, CELL_OBJECT as u32);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+                    a.ldrb_w(X_SCR1, X_SCR2, 0);
+                    a.cmp_w_imm(X_SCR1, CELL_OBJECT as u32);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-                    if let Some(&cap) = self.hir.overflow_caps.get(shape_id) {
-                        a.mov_imm64(X_SCR3, u64::from(cap));
-                        a.cmp_w(X_SCR1, X_SCR3);
-                        a.b_cond(ArmCond::Ne, dlbl);
+                    let exact = self.hir.overflow_caps.get(shape_id).copied();
+                    if exact.is_some() || *min_inline_cap != 0 {
+                        a.ldr_w(X_SCR1, X_SCR2, 0);
+                        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
+                        if let Some(cap) = exact {
+                            if cap < u32::from(*min_inline_cap) { a.b(dlbl); }
+                            a.cmp_w_const(X_SCR1, X_SCR3, cap);
+                            a.b_cond(ArmCond::Ne, dlbl);
+                        } else {
+                            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(*min_inline_cap));
+                            a.b_cond(ArmCond::Cc, dlbl);
+                        }
                     }
-                    a.cmp_w_imm(X_SCR1, *min_inline_cap as u32);
-                    a.b_cond(ArmCond::Cc, dlbl);
                     a.ldr_w(X_SCR1, X_SCR2, 4);
-                    a.mov_imm64(X_SCR3, *shape_id as u64);
-                    a.cmp_w(X_SCR1, X_SCR3);
+                    a.cmp_w_const(X_SCR1, X_SCR3, *shape_id);
                     a.b_cond(ArmCond::Ne, dlbl);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -849,13 +876,9 @@ impl<'a> Arm64Emitter<'a> {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
                 let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                a.cmp_x(X_SCR2, X_SCR1);
+                a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                 a.b_cond(ArmCond::Ne, dlbl);
-                a.mov_w(X_SCR2, X_SCR0);
-                a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                 a.ldrb_w(X_SCR1, X_SCR2, 0);
                 a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
                 a.b_cond(ArmCond::Ne, dlbl);
@@ -868,8 +891,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *s);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -881,8 +903,7 @@ impl<'a> Arm64Emitter<'a> {
                 let lbl_done = self.buf.new_label();
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR3, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR3, CELL_STRING_INLINE as u32);
                     a.b_cond(ArmCond::Ne, lbl_ext);
@@ -924,6 +945,15 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::TaggedAdd { a, b, deopt, .. } if self.iterators && iteration::calls() => {
                 self.iterator_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, can_speculate: true } if self.indexed_calls => {
+                self.indexed_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if self.indexed_calls && args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::ToPropertyKey as u16 => {
+                self.numeric_key(dst, args[0], *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::IterOpen { src, deopt } if self.iterators => {
@@ -994,8 +1024,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *cell);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, UPVAL_OFF_VALUE as u32);
                 }
                 self.emit_unpack_sv_scr0();
@@ -1016,13 +1045,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *obj);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, lbl_slow);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                     a.scvtf_d_w(D_SCR0, X_SCR0);
                     a.fmov_x_d(X_SCR0, D_SCR0);
@@ -1089,8 +1114,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *ta);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -1100,13 +1124,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, 0xFF);
                     a.and_w(X_SCR3, X_SCR1, X_SCR3);
@@ -1180,13 +1200,9 @@ impl<'a> Arm64Emitter<'a> {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     let lbl_false = a.buf.new_label();
                     let lbl_done = a.buf.new_label();
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, lbl_false);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR1, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR1, CELL_ARRAY as u32);
                     a.b_cond(ArmCond::Ne, lbl_false);

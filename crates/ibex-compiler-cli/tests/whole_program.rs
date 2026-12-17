@@ -893,3 +893,22 @@ fn a_callee_that_may_be_missing_is_checked_before_the_call() {
         Mode::Output,
     );
 }
+
+#[test]
+fn an_entry_compiled_for_a_class_declines_objects_made_once() {
+    check(
+        "made-once",
+        r#"
+        function P(x) { this.x = x; }
+        P.prototype.sum = function (n) { var s = 0; for (var i = 0; i < n; i++) s += this.x; return s; };
+        var one = new P(3), two = new P(-1);
+        function sum(p) { return p.sum(4); }
+        function caught(p) { try { return p.sum(4); } catch (e) { return e.name; } }
+        var out = [];
+        for (var i = 0; i < 3; i++) out.push(sum(new P(1)), caught(one), caught(two));
+        print(out.join());
+        "#,
+        "4,12,-4,4,12,-4,4,12,-4\n",
+        Mode::Output,
+    );
+}

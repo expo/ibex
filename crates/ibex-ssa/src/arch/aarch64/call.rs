@@ -5,7 +5,7 @@ impl Arm64Emitter<'_> {
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
         // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
         let miss = if matches!(inst.op, HirOp::Call { .. })
-            && (self.cold_calls || self.iterators && iteration::calls())
+            && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls())
         {
             self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
         } else {
@@ -78,7 +78,8 @@ impl Arm64Emitter<'_> {
                 bc_pc,
                 post_pc,
                 deopt,
-            } if (self.cold_calls && args.len() <= 5 || iterator_call && args.len() <= 8)
+            } if (self.cold_calls && args.len() <= 5 || self.indexed_calls && args.len() <= 6
+                || iterator_call && args.len() <= 8)
                 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
                 self.load_gp(5, *callee);
                 (Some(*this_val), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
@@ -118,13 +119,9 @@ impl Arm64Emitter<'_> {
         };
         // Only a same-module closure uses the ordinary guest-frame helper.
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-        a.and_x(X_SCR2, 5, X_SCR1);
-        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-        a.cmp_x(X_SCR2, X_SCR1);
+        a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
-        a.mov_w(X_SCR2, 5);
-        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        a.add_x_uxtw(X_SCR2, X_CAGE, 5);
         a.ldrb_w(X_SCR1, X_SCR2, 0);
         a.cmp_w_imm(X_SCR1, u32::from(CELL_CLOSURE));
         a.b_cond(ArmCond::Ne, miss);

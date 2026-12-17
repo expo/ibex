@@ -624,3 +624,50 @@ fn cell_cache_raw_bytecode_aliasing_labels_iter_next_and_ieee754() {
 
     build_and_verify_ubsan(&ibc, "raw_bytecode", &[1, 5]);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn offline_clang_profile_round_trip_preserves_output_and_fuel() {
+    use ibex_aot::ClangProfile;
+    let ibc = compile_js(
+        "function step(n){var x=0;while(n>0){x+=n&7;n--;}return x;} print(step(201));",
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("offline profile");
+    let raw = dir.path().join("training.profraw");
+    let data = dir.path().join("training.profdata");
+    let binary = dir.path().join("module");
+    let build = |mode| {
+        compile_aot_binary(
+            &ibc,
+            &binary,
+            &CompileAotOptions {
+                rt_lib_path: Some(ensure_aot_rt_lib()),
+                clang_profile: Some(mode),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    build(ClangProfile::Generate);
+    assert!(!raw.exists());
+    let training = Command::new(&binary)
+        .env("LLVM_PROFILE_FILE", &raw)
+        .output()
+        .unwrap();
+    assert!(training.status.success());
+    assert_eq!(String::from_utf8_lossy(&training.stdout).trim(), expected);
+    let merge = Command::new("xcrun")
+        .args(["llvm-profdata", "merge"])
+        .arg(&raw)
+        .arg("-o")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(merge.status.success(), "{}", String::from_utf8_lossy(&merge.stderr));
+    build(ClangProfile::Use(data));
+    let out = Command::new(&binary).arg("--print-fuel").output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    assert_eq!(parse_fuel(&String::from_utf8_lossy(&out.stderr)).0, fuel);
+}

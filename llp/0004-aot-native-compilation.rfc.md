@@ -132,6 +132,10 @@ A positive return from `ibex_slow_budget` continues native execution with the sa
 
 For a numeric store at the current length of an extensible packed double array, the interpreter and AOT share the single-element push allocator after checking the prototype, clean epoch and absence of auxiliary properties. It can allocate the first four slots or double a full backing store through 256 slots, recording old-to-young references. Larger growth, GC stress and insufficient nursery space leave the store to the runtime. Limiting growth to doubling avoids repeated one-slot copies for arrays with non-power-of-two capacities.
 
+### ASCII prefix loops
+
+At a verified `charCodeAt(index++)` loop, the C11 emitter can batch the branch that tests for an ASCII code unit and increments a counter or writes the character to a fixed byte array. Recheck the live string method, numeric cursors, storage and bounds before processing a run. A callback, non-ASCII code unit, shared or resizable storage, or insufficient fuel takes the ordinary path. Only the two updated cursors may escape the skipped instructions. Charge the intervening backedges and return to the original comparison before any refill.
+
 ### Indexed array loops
 
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor. Other computed indices can keep an integer copy. It is valid only for dominating definitions whose guarded addition and multiplication bounds fit in a `uint32_t`, and the original double remains available to other consumers.
@@ -389,6 +393,14 @@ A transaction can speculate up to 4,095 fuel units beyond a slice boundary. A no
 Method targets include copies from global declarations. Short branching methods can speculatively read own fields and array elements until return. A suffix trim may also update one writable length field after checking every read. Both paths guard the live closure and module, reserve frame space and debit calls and taken backward edges. AOT statistics expose total minor and major collection time in microseconds alongside collection counts.
 
 Across six permutations on the macOS ARM64 VM, the same V8 v7 Crypto input scored 43,689 before these changes, 130,045.5 after them and 128,301 with Bun 1.5.0-canary.1+11f320e47 compiled with explicit AOT. Ibex won all six paired runs by a median-score ratio of 1.0136. Eight independent round trips matched Node output, with 7,608,241 fuel consumed in normal and stepped execution.
+
+### Super constructor calls
+
+For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
+
+### Cached setter calls
+
+When a C11 named property store misses its fast paths and the receiver shape matches a cached own or prototype setter, publish the live input registers, instruction pointer and remaining fuel. Finish the current frame in the interpreter at that store. The interpreter checks the live accessor and controls the setter entry charge, pause point, exception handling and return to the caller. A cold cache continues through ordinary property assignment.
 
 ## Android standalone arguments
 

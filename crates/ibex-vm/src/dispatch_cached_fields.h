@@ -44,7 +44,12 @@ static __attribute__((noinline)) const uint8_t *unpack_fields(
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
-static __attribute__((noinline)) const uint8_t *global_chain(
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+IBEX_ALWAYS_INLINE
+#else
+static __attribute__((noinline))
+#endif
+const uint8_t *global_chain(
     uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
 ) {
     while (*ip == OP_GET_BY_ID8 && ip[2] == dst) {
@@ -206,9 +211,10 @@ IBEX_ALWAYS_INLINE uint8_t *choice_slot(uint8_t *obj, uint64_t header, const Pic
 
 /* @ref LLP 0007.019#2.2 — the only equality here is between two
  * small integers. Any other input could require a coercion or a call. */
-IBEX_ALWAYS_INLINE int try_field_choice(
-    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t *out
+IBEX_ALWAYS_INLINE int try_field_comparison(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t receiver, uint64_t *out
 ) {
+    const Pic4 *ics = f->ics;
     uint64_t header;
     memcpy(&header, cage + receiver, 8);
     if ((uint8_t)header != CELL_OBJECT) return 0;
@@ -224,6 +230,10 @@ IBEX_ALWAYS_INLINE int try_field_choice(
     if (!right) return 0;
     memcpy(&rhs, right, 4);
     if ((rhs & STAG_MASK) != STAG_SMI) return 0;
+    if (f->init_kind != FIELD_CHOICE) {
+        *out = ETAG_BOOL | ((lhs == rhs) == (f->init_kind == FIELD_EQ));
+        return 1;
+    }
     uint8_t *result = choice_slot(cage + receiver, header, ics + (lhs == rhs ? 3 : 4));
     if (!result) return 0;
     memcpy(&sv, result, 4);
@@ -240,8 +250,8 @@ static __attribute__((noinline)) uint32_t try_field_read(
     if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
         f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
         vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
-    if (f->init_kind == FIELD_CHOICE) {
-        return try_field_choice(vm, cage, f->ics, (uint32_t)receiver, out);
+    if (f->init_kind >= FIELD_CHOICE) {
+        return try_field_comparison(vm, cage, f, (uint32_t)receiver, out);
     }
     uint32_t off = field_object(cage, (uint32_t)receiver, f->ics);
     if (!off) return 0;

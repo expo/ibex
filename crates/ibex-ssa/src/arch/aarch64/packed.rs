@@ -2,7 +2,7 @@
 use super::*;
 
 impl Arm64Emitter<'_> {
-    pub(super) fn guard_packed(&mut self, dst: ValId, val: ValId, deopt: u32) {
+    pub(super) fn guard_packed(&mut self, dst: ValId, val: ValId, deopt: u32, values: bool) {
         let miss = self.alloc_deopt_stub(deopt);
         self.load_gp(X_SCR0, val);
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -20,13 +20,45 @@ impl Arm64Emitter<'_> {
             u64::from(0xffff_00ff | C_FLAG_ARRAY_HAS_INDEX_PROPS),
         );
         a.and_w(X_SCR1, X_SCR1, X_SCR3);
-        a.cmp_w_imm(X_SCR1, u32::from(CELL_ARRAY));
-        a.b_cond(ArmCond::Ne, miss);
+        if values {
+            // @ref LLP 0032.003#2.1 — ArrOrTaLen is a signed i32.
+            let tag = u32::from(CELL_ARRAY) | ((ibex_heap::ElementsKind::PackedValues as u32) << 16);
+            a.mov_imm64(X_SCR3, u64::from(tag));
+            a.cmp_w(X_SCR1, X_SCR3);
+            a.b_cond(ArmCond::Ne, miss);
+            a.ldr_w(X_SCR1, X_SCR2, 4);
+            a.cmp_w_imm(X_SCR1, 0);
+            a.b_cond(ArmCond::Lt, miss);
+        } else {
+            a.cmp_w_imm(X_SCR1, u32::from(CELL_ARRAY));
+            a.b_cond(ArmCond::Ne, miss);
+        }
         self.store_gp(dst, X_SCR0);
     }
 
-    // The tagged receiver has passed GuardPackedDoubleArr. Leave its
-    // live backing in X_SCR2 for either a single access or the entire loop.
+    // @ref LLP 0032.003#2.1 — the logical length may exceed the initialized backing.
+    pub(super) fn packed_value(&mut self, dst: ValId, arr: ValId, idx: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.backing(arr, false, miss);
+        self.load_gp(X_SCR1, idx);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_w(X_SCR3, X_SCR0, 4);
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Cs, miss);
+        a.ldr_w(X_SCR3, X_SCR2, SVA_OFF_LEN as u32);
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Cs, miss);
+        a.mov_w(X_SCR1, X_SCR1);
+        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 2);
+        a.ldr_w(X_SCR0, X_SCR2, SVA_OFF_DATA as u32);
+        self.unpack_present(miss);
+        #[cfg(test)]
+        VALUE_READ.set(true);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    // After the packed array guard, leave the live array in SCR0 and
+    // its current backing in SCR2. A callback can replace the storage.
     fn backing(&mut self, arr: ValId, store: bool, miss: Label) {
         self.load_gp(X_SCR0, arr);
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -127,6 +159,7 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    static VALUE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -378,12 +411,84 @@ mod tests {
           try { copy(a,f,0,8,2); } catch(e) { print(e.name); }
           print(f[0]);
         "#;
+        // A packed argument now compiles to LoadPackedValuesElem. Warm
+        // with a hole at the unused index too, to exercise the generic load.
+        let holey = src.replace("[2,null,4]", "[2,,4]");
+        for input in [src, &holey] {
+            for step in [1, 7, 19, 53, u64::MAX] {
+                indexed::EMITTED.set(0);
+                VALUE_READ.set(false);
+                assert_eq!(run(input, step, false), run(input, step, true), "step {step}");
+            }
+            if indexed::enabled() {
+                if input == src {
+                    assert!(VALUE_READ.get());
+                    assert_ne!(indexed::EMITTED.get() & 2, 0);
+                } else {
+                    assert_eq!(indexed::EMITTED.get(), 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_calls_preserve_results_and_effects_across_refills() {
+        let src = r#"
+          var hits=0, conversions=0;
+          function part(i,b,c,d,e,n) {
+            hits++;
+            if(n===51 && i===2) throw hits;
+            if(n===59) return "x";
+            return (i+b+c+d+e+n)&15;
+          }
+          function fill(out,op,n,key) {
+            for(var i=0;i<4;i++) {
+              out[i]=out[i]+op(i,i*2,3,4,5,n);
+              out[key]+=i;
+            }
+          }
+          var a=[2,3,4,5,null], key={toString:function(){ conversions++;return "1"; }};
+          for(var j=0;j<68;j++) {
+            if(j===53) delete a[1];
+            if(j===54) a.length=2;
+            try { fill(a,part,j,j===57 ? key : 0); } catch(e) { print(e,hits); }
+            if(j>=51) print(a.join(),hits,conversions);
+          }
+        "#;
         for step in [1, 7, 19, 53, u64::MAX] {
-            indexed::EMITTED.set(0);
+            call::CALL_ARITIES.set(0);
             assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
         }
-        if indexed::enabled() {
-            assert_eq!(indexed::EMITTED.get(), 3);
+        if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & (1 << 6), 0);
+        }
+    }
+
+    #[test]
+    fn short_methods_reload_fields_after_calls_and_setters() {
+        let src = r#"
+          var hits=0, row={x:2,y:3};
+          row.child={step:function(){row.x=++hits;}};
+          row.next=function(){this.child.step();return this.x;};
+          row.limit=function(){
+            this.x=this.x<2 ? 2 : this.x>7 ? 7 : this.x;
+            this.y=this.y<0 ? 0 : this.y>8 ? 8 : this.y;
+          };
+          for(var i=0;i<72;i++) {
+            if(i===51) row.child.step=function(){row.x=42;hits+=3;};
+            if(i===60) Object.defineProperty(row,"x",{
+              get:function(){return hits;},set:function(x){hits+=x;}
+            });
+            row.y=i-32;
+            var x=row.next();
+            row.limit();
+            print(x,row.x,row.y,hits);
+          }
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
         }
     }
 
@@ -500,6 +605,45 @@ mod tests {
             let expected = run(src, step, false);
             assert!(!expected.0.is_empty());
             assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn collection_callback_replaces_and_shortens_the_backing() {
+        let src = r#"
+          var hits=0, reads=0, mode=0;
+          function Item(n) { this.n=n; }
+          Item.prototype.visit=function(){
+            ++hits;
+            if (this.n===1 && mode===1) box.a=[x,y];
+            if (this.n===1 && mode===2) box.a.length=0;
+            return this.n;
+          };
+          function Box(a) { this.a=a; }
+          Box.prototype.size=function(){ return this.a.length; };
+          Box.prototype.take=function(i){ return this.a[i]; };
+          function sum(box,skip){
+            var total=0;
+            for(var i=0;i<box.size();++i){
+              var item=box.take(i);
+              if(item!=skip) total+=item.visit();
+            }
+            return total;
+          }
+          var x=new Item(1),y=new Item(2),z=new Item(3),box=new Box([x,z,y]);
+          for(var j=0;j<40;j++) sum(box,z);
+          mode=1; print(sum(box,null),hits);
+          mode=2; print(sum(box,undefined),hits);
+          mode=0; box.a=[z,y];
+          Object.defineProperty(box.a,1,{get:function(){++reads;throw 14;}});
+          try{sum(box,x);}catch(e){print(e,hits,reads);}
+        "#;
+        VALUE_READ.set(false);
+        check_records(src);
+        if std::env::var_os("IBEX_JIT_NO_ARRAY_ACCESSOR").is_none()
+            && std::env::var_os("IBEX_JIT_NO_INDEX_EQ").is_none()
+        {
+            assert!(VALUE_READ.get());
         }
     }
 
@@ -859,6 +1003,56 @@ mod tests {
         "#;
         for step in [61, 16384, u64::MAX] {
             assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+
+    #[test]
+    fn compact_calls_reset_missing_arguments_on_return_throw_and_resume() {
+        let src = r#"
+          function take(a,b,c) {
+            var sum=b;
+            for(var k=0;k<8;k++) sum+=k;
+            if (b===47) throw a;
+            return c===undefined ? sum : sum+c.value;
+          }
+          function change(a,op,n,box) {
+            for(var k=0;k<2;k++) a[k]=a[k]+0.5;
+            var x=op(a[0],n,box);
+            return x+op(a[1],n)+box.value;
+          }
+          var a=[0.25,1.25], s=0;
+          for(var j=0;j<68;j++) {
+            try { s+=change(a,take,j,{value:j*3}); } catch(e) { s-=e; }
+          }
+          print(s,a[0],a[1]);
+        "#;
+        let expect_compiled = packed_doubles()
+            && [
+                "IBEX_JIT_NO_DOUBLE_STORES",
+                "IBEX_JIT_NO_ARM_COLD",
+                "IBEX_JIT_NO_ARM_CALL",
+            ]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none());
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            let actual = run_checked(src, step, true, |vm| {
+                if expect_compiled && step == u64::MAX {
+                    // Alternating arities can retire an entry before the final iteration.
+                    let module = &vm.modules[0];
+                    for (id, name) in [(1, "take"), (2, "change")] {
+                        assert!(
+                            module.jit_fns[id].is_some() || module.jit_evictions[id] > 0,
+                            "{name} did not compile"
+                        );
+                    }
+                }
+            });
+            assert_eq!(run(src, step, false), actual, "step {step}");
+        }
+        if expect_compiled {
+            let expected = (1 << 2) | (1 << 3);
+            assert_eq!(call::CALL_ARITIES.get() & expected, expected);
         }
     }
 
