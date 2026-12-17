@@ -90,7 +90,7 @@ fn preserves(
         }
         Target::Group(_) => true,
         Target::Native(n) => matches!(n.as_str(), "Array.prototype.push" | "Array.prototype.pop"),
-        Target::Unknown => false,
+        Target::Unknown | Target::Throws => false,
     })
 }
 

@@ -319,6 +319,10 @@ impl Solver<'_> {
                 *a = self.publish(at, st, *a);
             }
         }
+        let callable = |s: &Self, o: u32| matches!(s.objs[o as usize].kind, Kind::Closure(_) | Kind::Native(_));
+        if t.bits & !UNK != 0 || t.objs.iter().any(|&o| !callable(self, o)) {
+            self.note(Event::Throws);
+        }
         for &o in &t.objs {
             let kind = self.objs[o as usize].kind.clone();
             let x = match kind {
@@ -923,7 +927,7 @@ impl Solver<'_> {
                     if x.bits & INT != 0 { self.types.clamp(t, lo, hi) } else { t }
                 })
             }
-            JTypeOf { src, tag, .. } => self.assume(st, Cond::TypeOf(src, tag), taken),
+            JTypeOf { src, tag, .. } => self.assume(st, Cond::TypeOf(src, tag & !ibex_bc::spec::TYPEOF_TAG_NEGATE), taken == (tag & ibex_bc::spec::TYPEOF_TAG_NEGATE == 0)),
             JNullish { cond, .. } => self.nullish(st, cond, taken),
             JNotNullish { cond, .. } => self.nullish(st, cond, !taken),
             _ => true,

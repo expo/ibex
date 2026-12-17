@@ -845,3 +845,27 @@ fn repeated_implicit_coercions_observe_the_previous_capture_write() {
         Mode::Output,
     );
 }
+
+#[test]
+fn a_callee_that_may_be_missing_is_checked_before_the_call() {
+    check(
+        "missing",
+        r#"
+        function A() {}
+        function B() {}
+        A.prototype.go = function () { return "a"; };
+        function call(o) { return o.go(o); }
+        // `!==` sets the high bit of the typeof tag.
+        function guarded(o) { var g = o.go; return typeof g !== "function" ? "none" : g(o); }
+        function result(f, o) { try { return f(o); } catch (e) { return e.name; } }
+        var out = [];
+        for (var i = 0; i < 6; i++) {
+            var o = i % 2 ? new B() : new A();
+            out.push(result(call, o), result(guarded, o));
+        }
+        print(out.join());
+        "#,
+        "a,a,TypeError,none,a,a,TypeError,none,a,a,TypeError,none\n",
+        Mode::Output,
+    );
+}

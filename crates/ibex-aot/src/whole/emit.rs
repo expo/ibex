@@ -857,7 +857,9 @@ impl<'p, 'a> Emit<'p, 'a> {
 
     /// Call of whatever the analysis found: one function, or one per class of the receiver.
     pub(super) fn call(&mut self, f: &super::solve::Func, this: Option<u8>, clos: Option<u8>, args: &[u8], dst: u8) -> Res<()> {
-        let targets: Vec<Target> = self.group().facts.targets[self.idx].iter().cloned().collect();
+        // Only a check of the receiver or the closure tells a missing callee from the known ones.
+        let throws = self.group().facts.targets[self.idx].contains(&Target::Throws);
+        let targets: Vec<Target> = self.group().facts.targets[self.idx].iter().filter(|t| **t != Target::Throws).cloned().collect();
         if targets.is_empty() {
             return Err("nothing to call".into());
         }
@@ -866,7 +868,7 @@ impl<'p, 'a> Emit<'p, 'a> {
             None => String::new(),
         };
         let mut groups = Vec::new();
-        if targets.len() > 1 && targets.contains(&Target::Native("Function.prototype.call".into())) {
+        if !throws && targets.len() > 1 && targets.contains(&Target::Native("Function.prototype.call".into())) {
             // `f.call(this, ..)` calls f.
             let (Some(callee), Some((&this, rest))) = (this, args.split_first()) else { return Err("call without a receiver".into()) };
             let [Target::Group(g), _] = targets[..] else { return Err(format!("calls {targets:?}")) };
@@ -876,12 +878,12 @@ impl<'p, 'a> Emit<'p, 'a> {
         for t in &targets {
             match t {
                 Target::Group(g) => groups.push(*g),
-                Target::Native(n) if targets.len() == 1 => return self.native(n, this, args, dst),
+                Target::Native(n) if targets.len() == 1 && !throws => return self.native(n, this, args, dst),
                 _ => return Err(format!("calls {targets:?}")),
             }
         }
-        if let [g] = groups[..] {
-            return self.invoke(f, g, &this_e, clos, args, dst, None);
+        if let ([g], false) = (&groups[..], throws) {
+            return self.invoke(f, *g, &this_e, clos, args, dst, None);
         }
         // Different functions: the receiver's class decides.
         let by_class: BTreeMap<usize, usize> = groups.iter().filter_map(|&g| Some((self.p.groups[g].key.class?, g))).collect();
@@ -905,6 +907,9 @@ impl<'p, 'a> Emit<'p, 'a> {
     /// Different functions without a receiver to tell them apart: the closure decides.
     fn by_closure(&mut self, f: &super::solve::Func, groups: &[usize], clos: Option<u8>, args: &[u8], dst: u8) -> Res<()> {
         let c = clos.ok_or("several functions")?;
+        if matches!(self.forms[c as usize], Method(..)) {
+            return Err("a method without a value".into());
+        }
         let before = self.forms.clone();
         for &g in groups {
             if self.p.groups[g].key.class.is_some() {
@@ -1297,6 +1302,7 @@ impl<'p, 'a> Emit<'p, 'a> {
             }
             JTypeOf { src, tag, target } => {
                 use ibex_bc::spec::*;
+                let (tag, not) = (tag & !TYPEOF_TAG_NEGATE, if tag & TYPEOF_TAG_NEGATE == 0 { "" } else { "!" });
                 let c = match self.forms[src as usize] {
                     Int | Dbl => u8::from(tag == TYPEOF_TAG_NUMBER).to_string(),
                     Bool => u8::from(tag == TYPEOF_TAG_BOOLEAN).to_string(),
@@ -1304,7 +1310,7 @@ impl<'p, 'a> Emit<'p, 'a> {
                     Slot if self.reg(src).bits & UNK == 0 => format!("wh_typeof(cage,s{src})=={tag}u"),
                     _ => return Err("typeof".into()),
                 };
-                self.branch(f, &c, target)
+                self.branch(f, &format!("{not}({c})"), target)
             }
             GetById { dst, obj, atom, .. } => { let n = sid(self, atom); self.method_or_get(f, dst, obj, n)? }
             GetLength { dst, obj } => { let n = self.p.s.intern(b"length"); self.get(dst, obj, n)? }

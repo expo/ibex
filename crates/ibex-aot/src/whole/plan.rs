@@ -31,6 +31,8 @@ pub(crate) enum Target {
     Native(String),
     /// Something the analysis does not know.
     Unknown,
+    /// Something that cannot be called.
+    Throws,
 }
 
 #[derive(Default)]
@@ -321,6 +323,9 @@ impl<'a> Plan<'a> {
                                 Event::Unknown => {
                                     facts.targets[i].insert(Target::Unknown);
                                 }
+                                Event::Throws => {
+                                    facts.targets[i].insert(Target::Throws);
+                                }
                                 Event::Make(o) => {
                                     facts.makes[i].insert(self.class(o));
                                 }
@@ -355,5 +360,7 @@ pub(crate) enum Event {
     Call(u32),
     Native(String),
     Unknown,
+    /// The callee can also be something that cannot be called.
+    Throws,
     Make(u32),
 }
