@@ -691,8 +691,7 @@ impl Vm {
         let mut shape_id = self.shapes.root_shape_id();
         let slot_count = entries.len() as u16;
         // Leave `{}` room to grow. JIT code reads only inline slots, so it keeps at least four.
-        let roomy = cfg!(feature = "jit") || slot_count == 0;
-        let inline_cap = if roomy { slot_count.max(4) } else { (slot_count + 1) & !1 };
+        let inline_cap = if cfg!(feature = "jit") || slot_count == 0 { slot_count.max(4) } else { (slot_count + 1) & !1 };
         let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
         let saved = self.roots.handles.len();
         for (str_id, lit) in entries {
