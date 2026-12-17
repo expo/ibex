@@ -25,6 +25,7 @@ pub(crate) fn emit(
     certified: Option<(u32, bool)>,
     traversals: &BTreeMap<u32, usize>,
     word_calls: &[(u32, u16, u16)],
+    memoize: bool,
 ) -> Result<Tier, String> {
     let s = Solver::run(view)?;
     let mut p = Plan::new(s);
@@ -69,8 +70,10 @@ pub(crate) fn emit(
             eprintln!("group {g} {} class {:?} fresh {} shared {}: {}", p.s.fn_name(p.groups[g].key.fn_id), p.groups[g].key.class, p.groups[g].key.fresh, b.shared, b.bad.as_deref().unwrap_or("ok"));
         }
     }
-    let copies = super::copies::Copies::find(&p, &bodies, &recursive);
-    tables.reuse = super::reuse::Reuse::find(&p, &bodies);
+    let copies = super::copies::Copies::find(&p, &bodies, &recursive, memoize);
+    if memoize {
+        tables.reuse = super::reuse::Reuse::find(&p, &bodies);
+    }
     tables.forward = super::forward::Forward::find(&p, &bodies);
     if tables.forward.any() || tables.reuse.any() || (0..n).any(|g| copies.takes(g)) {
         tables.copies = copies;

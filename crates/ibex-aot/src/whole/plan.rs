@@ -31,8 +31,17 @@ pub(crate) enum Target {
     Native(String),
     /// Something the analysis does not know.
     Unknown,
-    /// Something that cannot be called.
-    Throws,
+}
+
+/// Whether a call can meet a callee that is not a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Missing {
+    Never,
+    /// Its type says so. The analysis does not know when a program fills in its prototypes, so
+    /// for a method this is no news: entry checks that they hold the module's functions.
+    Type,
+    /// A receiver's class has no such method at any time.
+    Class,
 }
 
 #[derive(Default)]
@@ -44,6 +53,7 @@ pub(crate) struct Facts {
     /// Register types at the entry of each block.
     pub(crate) entry: Vec<Vec<Ty>>,
     pub(crate) targets: Vec<BTreeSet<Target>>,
+    pub(crate) throws: Vec<Missing>,
     /// Index a store gives a new field of an object under construction.
     pub(crate) adds: BTreeMap<usize, Option<usize>>,
     /// Reads that find their field in an object under construction.
@@ -262,6 +272,7 @@ impl<'a> Plan<'a> {
                 def: vec![NEVER; n],
                 entry: vec![Vec::new(); f.cfg.blocks.len()],
                 targets: vec![BTreeSet::new(); n],
+                throws: vec![Missing::Never; n],
                 adds: BTreeMap::new(),
                 present: BTreeSet::new(),
                 makes: vec![BTreeSet::new(); n],
@@ -323,8 +334,14 @@ impl<'a> Plan<'a> {
                                 Event::Unknown => {
                                     facts.targets[i].insert(Target::Unknown);
                                 }
-                                Event::Throws => {
-                                    facts.targets[i].insert(Target::Throws);
+                                Event::Throws(m) => {
+                                    let site = match op {
+                                        crate::analyze::DecodedOp::GetById { dst, obj, .. } => crate::typed_emit::callee_site(&f.fa, i, dst, obj),
+                                        _ => Some(i),
+                                    };
+                                    if let Some(i) = site {
+                                        facts.throws[i] = facts.throws[i].max(m);
+                                    }
                                 }
                                 Event::Make(o) => {
                                     facts.makes[i].insert(self.class(o));
@@ -360,7 +377,6 @@ pub(crate) enum Event {
     Call(u32),
     Native(String),
     Unknown,
-    /// The callee can also be something that cannot be called.
-    Throws,
+    Throws(Missing),
     Make(u32),
 }

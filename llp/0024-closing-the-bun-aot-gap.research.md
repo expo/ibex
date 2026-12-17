@@ -580,8 +580,23 @@ A score ratio of 0.8 means that the AOT program completes 80% as much work per s
 Rust program on the same input. Compilation must never run the application to discover its
 objects or choose its call targets.
 
-The experimental single-module tier in `crates/ibex-aot/src/whole/` is opt-in. Set
-`IBEX_AOT_WHOLE=1` when invoking `ibex3c --script --aot`. The compiler propagates possible
+The full standalone `ibex3c --aot` and `--aot=speed` builds use the single-module
+tier in `crates/ibex-aot/src/whole/` by default. Compile with `IBEX_AOT_WHOLE=0`
+to disable it. The tier needs one translation unit for its entry points and
+certificates, including programs with more than 64 functions. This can increase
+compile time. Size builds, selective masks, embedded modules and SSA keep their
+existing paths. Library callers explicitly supply `EmitOptions.whole`.
+
+Memoization is off by default. Set `IBEX_AOT_MEMO=1` at compile time to enable
+validated reuse of recursive results and local closure results (LLP 0033 §§7–8),
+packed word transactions, repeated method results and fixed-point traversals.
+This option requires whole-program analysis. It has no effect on a binary
+already built. The default still caches lookup locations and reads current
+field values. It retains the array range checks, SIMD conversions and certified
+native graph execution. The combined measurements below predate this split
+and include memoization unless specified otherwise.
+
+The compiler propagates possible
 values and allocation sites through bytecode, groups calls by receiver class, and emits direct
 calls with integer, double, boolean or heap-slot arguments. Constructor aliases can refer to
 the same function through several paths. At runtime the VM traces the handles to named objects
@@ -736,7 +751,7 @@ of destination kept the array view and did not generate a copy list.
 
 ### Repeated reads and writes in a call tree
 
-In addition to the field copies above, a traversal can reach a fixed point.
+With memoization enabled, a traversal can reach a fixed point.
 For a deterministic leaf writing one named field of existing objects, compare
 each store with the previous slot bits. If every store preserves those bits,
 repeating the traversal on the same receiver can spend the measured fuel and
@@ -746,7 +761,7 @@ a sample that mixed copies with tracked writes, advanced the nursery pointer
 or refilled fuel. A replay first needs enough fuel for the whole traversal and
 the continuation. Failure to obtain it runs the original code.
 
-A repeated method read on a single-entry path can use a saved slot. The
+With memoization, a repeated method read on a single-entry path can use a saved slot. The
 receiver must be unchanged and every possible callee must be a read-only
 leaf without exits. Collect all field and global dependencies, including the
 method name. Check intervening calls transitively for writes through any
@@ -788,7 +803,7 @@ compiler and include the normal cost of leaving compiled code.
 
 ### Native links inside certified loops
 
-Under `IBEX_AOT_WHOLE=1`, a zero-argument method with a unique, scalarized
+In whole-program mode, a zero-argument method with a unique, scalarized
 root can reuse the object list from the runtime certificate. Import the
 reachable objects into fixed stack storage, preserving aliases and cycles
 by resolving each offset to one address. The limits are 64 objects, 16 fields
@@ -883,7 +898,7 @@ caches on V8 v7 Crypto dropped throughput to 5.44% of the Rust port on ARM64. Pr
 showed time in the whole-program kernel and its indexed reads. This was competition
 between compiled paths.
 
-The standalone single-module whole-program build can retain the result of a successful
+With `IBEX_AOT_MEMO=1`, a whole-program build can retain the result of a successful
 packed transaction. It first repeats all layout, closure, module, stack, range and alias
 guards. Every external array read must refer to the validated source. The directory
 and sequential prediction only choose candidates. A hit requires identical function,
@@ -894,7 +909,7 @@ calls and taken backedges. No JavaScript runs during compilation.
 
 The thread-local history holds up to 320 Ki words and two 16,384-entry directories
 (about 1.38 MiB on ARM64). It retains numeric inputs and outputs, including potentially
-sensitive intermediate values, until overwritten or thread exit. Use ordinary AOT
+sensitive intermediate values, until overwritten or thread exit. Keep memoization disabled
 when retaining those values would be inappropriate. The first occurrence of a
 fingerprint only updates admission metadata. Entries over 128 words bypass reuse.
 After 8,192 consecutive unsuccessful eligible lookups, skip the next 65,536.
@@ -917,8 +932,8 @@ stepped AOT with a grant of 4,093 each consumed 12,122,145 units of fuel.
 ### Combined release build on ARM64 (2026-12-17)
 
 One release compiler and runtime built all eight original V8 v7 programs on
-the base of PR #77 at `5f86e1b7`. Compile with `IBEX_AOT_WHOLE=1 ibex3c
---script --aot` and run with `--no-lockdown --max-heap-mb 512`. No PGO.
+the base of PR #77 at `5f86e1b7`. To repeat this comparison with current defaults,
+compile with `IBEX_AOT_MEMO=1 ibex3c --script --aot` and run with `--no-lockdown --max-heap-mb 512`. No PGO.
 Each of seven rounds launched the new binary, the earlier winner for that
 program, Bun AOT and the Rust port together, shuffling launch order. All
 24 reference binaries matched the SHA-256 hashes from the earlier comparison.
@@ -946,3 +961,35 @@ Splay showed the largest slowdown. A separate check paired one Ibex process
 at a time with the Rust port to avoid running two large GC heaps together.
 Across nine pairs per version, alternating build and launch order, the median
 was 86.32% of Rust for the combined build and 89.56% for the previous winner.
+
+### Standalone defaults and result memoization on ARM64 (2026-12-17)
+
+One release build compiled the original V8 v7 programs with `ibex3c --script
+--aot` and again with `IBEX_AOT_MEMO=1`. Neither build requested C output
+or used a profile. Both ran with `--no-lockdown --max-heap-mb 512`.
+Each of seven rounds launched both Ibex binaries, Bun AOT and Rust together
+in shuffled order on a shared machine. Each percentage is the median of
+the seven within-round score ratios. Higher is better.
+
+| Program | Default / Rust | Memo / Rust | Default / Bun AOT | Memo / Bun AOT |
+| --- | ---: | ---: | ---: | ---: |
+| RegExp | 479.99% | 479.99% | 118.76% | 119.44% |
+| Splay | 90.31% | 91.98% | 108.91% | 110.22% |
+| NavierStokes | 83.23% | 83.67% | 144.22% | 144.31% |
+| Richards | 81.24% | 81.51% | 156.63% | 157.35% |
+| DeltaBlue | 71.29% | 83.99% | 1340.45% | 1574.46% |
+| Crypto | 69.09% | 89.35% | 119.60% | 155.07% |
+| EarleyBoyer | 33.16% | 271.10% | 113.34% | 928.72% |
+| RayTrace | 27.69% | 122.08% | 109.38% | 481.51% |
+| Geometric mean | 77.68% | 128.60% | 166.15% | 274.92% |
+
+All eight memoized builds matched the machine code of the previous combined
+build (`99e2c2ff`) byte for byte in the Mach-O `__TEXT,__text` section. The
+default also produced identical machine code for NavierStokes, RegExp,
+Richards and Splay. Differences between their two columns reflect measurement
+variation. RayTrace and EarleyBoyer benefit most from repeated inputs.
+
+Splay varies with concurrent heap pressure. A separate nine-round check
+launched just the default Ibex and Rust versions in alternating order.
+The median paired score was 91.81% of Rust. The table keeps the same
+four-process method for all eight rows.

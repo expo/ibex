@@ -2,10 +2,6 @@
  * Only in standalone whole-program code. The directory is a hint. Recheck
  * all operands, even if the same sequence of requests appears to repeat.
  * The log holds integers only, never VM references or generated code. */
-#if defined(__aarch64__) && defined(__ARM_NEON)
-#include <arm_neon.h>
-#define IBEX_WORD_NEON 1
-#endif
 #define IBEX_WORD_HISTORY 1
 enum { WP_BUCKETS = 16384, WP_WORDS = 320 * 1024, WP_LIMIT = 128 };
 typedef struct {

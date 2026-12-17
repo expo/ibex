@@ -168,7 +168,7 @@ fn tracked_field(p: &Plan, g: usize) -> Option<u32> {
 }
 
 impl Copies {
-    pub(super) fn find(p: &Plan, known: &[Body], recursive: &BTreeSet<usize>) -> Self {
+    pub(super) fn find(p: &Plan, known: &[Body], recursive: &BTreeSet<usize>, memoize: bool) -> Self {
         let mut out = Self::default();
         for (g, group) in p.groups.iter().enumerate() {
             if recursive.contains(&g)
@@ -216,9 +216,11 @@ impl Copies {
                 .iter()
                 .filter_map(|&c| store(p, known, c).map(|s| (c, s)))
                 .collect();
+            // The copy list re-reads live values. Skipping a fixed-point
+            // traversal instead relies on the result of a previous call.
             let tracked: Vec<_> = arms
                 .iter()
-                .filter(|&&c| !stores.iter().any(|(s, _)| *s == c))
+                .filter(|&&c| memoize && !stores.iter().any(|(s, _)| *s == c))
                 .filter_map(|&c| tracked_field(p, c).map(|name| (c, name)))
                 .collect();
             let Some(name) = stores

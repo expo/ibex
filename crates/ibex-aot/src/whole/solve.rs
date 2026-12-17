@@ -8,7 +8,7 @@
 use super::cfg::Cfg;
 use super::heap::*;
 use super::natives;
-use super::plan::Event;
+use super::plan::{Event, Missing};
 use super::state::{State, rename};
 use super::types::*;
 use crate::analyze::{DecodedOp, FuncAnalysis};
@@ -411,6 +411,12 @@ impl<'a> Solver<'a> {
     }
 
     /// `v.n` for any value.
+    /// Whether a value of this type can be a function at all.
+    pub(super) fn callable(&self, t: Ty) -> bool {
+        let t = self.types.get(t);
+        t.bits & UNK != 0 || t.objs.iter().any(|&o| matches!(self.objs[(o & !LOCAL) as usize].kind, Kind::Closure(_) | Kind::Native(_)))
+    }
+
     pub(crate) fn get_of(&mut self, at: &At, st: &State, v: Ty, n: u32) -> Ty {
         let t = self.types.get(v).clone();
         if t.bits & UNK != 0 {
@@ -419,6 +425,9 @@ impl<'a> Solver<'a> {
         let mut r = NEVER;
         for &o in &t.objs {
             let x = self.get(at, st, o, n, 0);
+            if self.trace.is_some() && !self.callable(x) {
+                self.note(Event::Throws(Missing::Class));
+            }
             r = self.types.join(r, x);
         }
         for (bits, path) in [(STR, "String.prototype"), (NUM, "Number.prototype"), (BOOL, "Boolean.prototype"), (SYM | BIG, "Symbol.prototype")] {

@@ -5,7 +5,7 @@
 //! The form in use follows from the type, so it can change from block to block; edges convert.
 
 use super::heap::{Kind, LOCAL};
-use super::plan::{Group, Plan, Step, Target};
+use super::plan::{Group, Missing, Plan, Step, Target};
 use super::types::*;
 use crate::analyze::DecodedOp::{self, *};
 use crate::analyze::op_use_def;
@@ -858,8 +858,9 @@ impl<'p, 'a> Emit<'p, 'a> {
     /// Call of whatever the analysis found: one function, or one per class of the receiver.
     pub(super) fn call(&mut self, f: &super::solve::Func, this: Option<u8>, clos: Option<u8>, args: &[u8], dst: u8) -> Res<()> {
         // Only a check of the receiver or the closure tells a missing callee from the known ones.
-        let throws = self.group().facts.targets[self.idx].contains(&Target::Throws);
-        let targets: Vec<Target> = self.group().facts.targets[self.idx].iter().filter(|t| **t != Target::Throws).cloned().collect();
+        let value = clos.is_some_and(|c| !matches!(self.forms[c as usize], Method(..)));
+        let throws = self.group().facts.throws[self.idx] >= if value { Missing::Type } else { Missing::Class };
+        let targets: Vec<Target> = self.group().facts.targets[self.idx].iter().cloned().collect();
         if targets.is_empty() {
             return Err("nothing to call".into());
         }
@@ -1321,20 +1322,15 @@ impl<'p, 'a> Emit<'p, 'a> {
                 if !self.p.s.objs[0].props.get(&n).is_some_and(super::heap::Prop::assigned) && d.objs.is_empty() {
                     return Err(format!("global {}", self.p.s.name(n)));
                 }
+                let only = if let ([o], 0) = (&d.objs[..], d.bits) { Some(*o) } else { None };
                 if Self::literal(form(&d), &d).is_some() {
                     self.set(dst, form(&d), "0");
-                } else if let ([o], 0) = (&d.objs[..], d.bits) {
-                    let (o, native) = (*o, matches!(self.p.s.objs[(*o & !LOCAL) as usize].kind, Kind::Native(_)));
-                    if native {
-                        self.name_index(n);
-                        self.forms[dst as usize] = Builtin(n);
-                    } else if self.p.paths.get(&o).is_some_and(|(up, step)| *up == 0 && *step == Step::Prop(n)) {
-                        let h = self.handle(o)?;
-                        self.load(dst, &h);
-                    } else {
-                        let g = self.global(n);
-                        self.load(dst, &format!("rd_u32(cage+{g})"));
-                    }
+                } else if only.is_some_and(|o| matches!(self.p.s.objs[(o & !LOCAL) as usize].kind, Kind::Native(_))) {
+                    self.name_index(n);
+                    self.forms[dst as usize] = Builtin(n);
+                } else if let Some(o) = only.filter(|o| self.p.paths.get(o).is_some_and(|(up, step)| *up == 0 && *step == Step::Prop(n))) {
+                    let h = self.handle(o)?;
+                    self.load(dst, &h);
                 } else {
                     let g = self.global(n);
                     self.load(dst, &format!("rd_u32(cage+{g})"));

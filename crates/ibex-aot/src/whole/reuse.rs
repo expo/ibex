@@ -1,7 +1,7 @@
 //! Reuse a repeated zero-argument method result along a single-entry path.
 //! @ref LLP 0024#33-static-whole-program-aot — keep the charge at the repeated call.
 use super::emit::{Body, Emit, Form, form};
-use super::plan::{Plan, Target};
+use super::plan::{Missing, Plan, Target};
 use super::solve::Func;
 use crate::analyze::{DecodedOp::*, op_use_def};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,7 @@ pub(super) struct Reuse {
 fn dependencies(p: &Plan, known: &[Body], g: usize, i: usize) -> Option<BTreeSet<u32>> {
     let group = &p.groups[g];
     let calls = &group.facts.targets[i];
-    if calls.is_empty() || form(p.s.types.get(group.facts.def[i])) != Form::Slot {
+    if calls.is_empty() || group.facts.throws[i] == Missing::Class || form(p.s.types.get(group.facts.def[i])) != Form::Slot {
         return None;
     }
     let mut names = BTreeSet::new();
@@ -90,7 +90,7 @@ fn preserves(
         }
         Target::Group(_) => true,
         Target::Native(n) => matches!(n.as_str(), "Array.prototype.push" | "Array.prototype.pop"),
-        Target::Unknown | Target::Throws => false,
+        Target::Unknown => false,
     })
 }
 

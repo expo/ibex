@@ -1,7 +1,7 @@
 //! What each bytecode instruction does to types.
 
 use super::heap::*;
-use super::plan::Event;
+use super::plan::{Event, Missing};
 use super::solve::{Args, At, Func, Solver};
 use super::state::{Cmp, Cond, State};
 use super::types::*;
@@ -319,9 +319,10 @@ impl Solver<'_> {
                 *a = self.publish(at, st, *a);
             }
         }
-        let callable = |s: &Self, o: u32| matches!(s.objs[o as usize].kind, Kind::Closure(_) | Kind::Native(_));
-        if t.bits & !UNK != 0 || t.objs.iter().any(|&o| !callable(self, o)) {
-            self.note(Event::Throws);
+        if !self.callable(f) {
+            self.note(Event::Throws(Missing::Class));
+        } else if t.bits & !UNK != 0 || t.objs.iter().any(|&o| !matches!(self.objs[o as usize].kind, Kind::Closure(_) | Kind::Native(_))) {
+            self.note(Event::Throws(Missing::Type));
         }
         for &o in &t.objs {
             let kind = self.objs[o as usize].kind.clone();

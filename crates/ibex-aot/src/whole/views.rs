@@ -2,7 +2,7 @@
 //! @ref LLP 0024#33-static-whole-program-aot — prove stability across the entire call graph.
 use super::emit::{Body, Form, form};
 use super::heap::{Kind, LOCAL};
-use super::plan::{Group, Plan, Target};
+use super::plan::{Group, Missing, Plan, Target};
 use crate::analyze::{DecodedOp::*, op_use_def};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +16,7 @@ pub(super) struct View {
 pub(super) fn single(group: &Group, i: usize) -> Option<usize> {
     let targets = &group.facts.targets[i];
     match targets.first()? {
-        Target::Group(g) if targets.len() == 1 => Some(*g),
+        Target::Group(g) if targets.len() == 1 && group.facts.throws[i] != Missing::Class => Some(*g),
         _ => None,
     }
 }
