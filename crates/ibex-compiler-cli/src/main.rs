@@ -25,7 +25,10 @@ use ibex_compile::{
 const USAGE: &str = "Usage:
   ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
-  ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
+  ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>
+
+Full standalone --aot analyzes the whole program by default. Set IBEX_AOT_WHOLE=0 to disable it.
+Set IBEX_AOT_MEMO=1 to retain and reuse validated computation results in whole-program mode.";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -606,7 +609,9 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     let base_emit = ibex_aot::EmitOptions {
         trim_subsystems: args.aot_size,
         pgo_feedback,
-        whole: args.aot && !args.aot_size && std::env::var("IBEX_AOT_WHOLE").as_deref() == Ok("1"),
+        // @ref LLP 0024#33-static-whole-program-aot — only the standalone speed build owns the globals.
+        whole: args.aot && !args.aot_size && std::env::var("IBEX_AOT_WHOLE").as_deref() != Ok("0"),
+        memoize: std::env::var("IBEX_AOT_MEMO").as_deref() == Ok("1"),
         ..ibex_aot::EmitOptions::default()
     };
 

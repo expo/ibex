@@ -144,7 +144,7 @@ layout change (every slot reader, GC tracing, PIC kinds) would buy nothing here.
 
 ## 7. Reusing recursive scalar results
 
-With `IBEX_AOT_WHOLE=1`, a region calling a single recursive clone can reuse the
+With `IBEX_AOT_MEMO=1`, a whole-program region calling a single recursive clone can reuse the
 results of its direct calls. The clone may call only itself, must have no heap
 or global writes, and must return scalars or a by-value record of scalars.
 The emitter excludes unsupported reads and escaping arena objects. The parent
@@ -191,7 +191,7 @@ the grant. Stepped accounting remains an open issue.
 
 ## 8. Local closures
 
-The opt-in whole-program build can retain a scalar result for a function
+A whole-program build with `IBEX_AOT_MEMO=1` can retain a scalar result for a function
 that creates a callback and makes several calls. Its callee graph can
 include functions returned by other calls. Global bindings and closure
 creation sites supply hints for which bodies to compile. At runtime the

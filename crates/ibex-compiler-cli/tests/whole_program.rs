@@ -1,8 +1,8 @@
-//! @ref LLP 0024#33-static-whole-program-aot — exercise the opt-in tier and its exits.
+//! @ref LLP 0024#33-static-whole-program-aot — exercise default AOT, optional memoization and their exits.
 use std::path::Path;
 use std::process::Command;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Private,
     Fuel,
@@ -10,9 +10,19 @@ enum Mode {
     Packed,
     Local,
     Output,
+    WholeDisabled,
 }
 
 fn check(name: &str, source: &str, expected: &str, mode: Mode) -> String {
+    run_case(name, source, expected, mode, false)
+}
+
+fn check_memo(name: &str, source: &str, expected: &str, mode: Mode) -> String {
+    check(name, source, expected, mode);
+    run_case(name, source, expected, mode, true)
+}
+
+fn run_case(name: &str, source: &str, expected: &str, mode: Mode, memoize: bool) -> String {
     static RUNTIME: std::sync::Once = std::sync::Once::new();
     RUNTIME.call_once(|| {
         if ibex_aot::find_aot_rt_lib().is_none() {
@@ -31,8 +41,15 @@ fn check(name: &str, source: &str, expected: &str, mode: Mode) -> String {
         dir.join("program.c"),
     );
     std::fs::write(&js, source).unwrap();
-    let built = Command::new(env!("CARGO_BIN_EXE_ibex3c"))
-        .env("IBEX_AOT_WHOLE", "1")
+    let mut compiler = Command::new(env!("CARGO_BIN_EXE_ibex3c"));
+    compiler.env_remove("IBEX_AOT_WHOLE").env_remove("IBEX_AOT_MEMO");
+    if memoize {
+        compiler.env("IBEX_AOT_MEMO", "1");
+    }
+    if mode == Mode::WholeDisabled {
+        compiler.env("IBEX_AOT_WHOLE", "0");
+    }
+    let built = compiler
         .args(["--script", "--aot", "--ubsan"])
         .arg(&js)
         .arg("-o")
@@ -47,12 +64,21 @@ fn check(name: &str, source: &str, expected: &str, mode: Mode) -> String {
         String::from_utf8_lossy(&built.stderr)
     );
     let emitted = std::fs::read_to_string(&c).expect("emitted C");
-    if mode == Mode::Local {
-        assert!(emitted.contains("return lc_entry(vm,fp,"));
+    if !memoize || mode == Mode::WholeDisabled {
+        for marker in ["#define IBEX_WORD_HISTORY", "#define SPEC_REUSE", "sr_begin(&cx",
+            "return lc_entry(vm,fp,", "copies_->tracked=1;", "saved_0="] {
+            assert!(!emitted.contains(marker), "unexpected memoization: {marker}");
+        }
+    }
+    if mode == Mode::WholeDisabled {
+        assert!(!emitted.contains("static int32_t wh_root_"));
+    } else if mode == Mode::Local {
+        assert_eq!(emitted.contains("return lc_entry(vm,fp,"), memoize);
     } else if mode == Mode::Packed {
         // The entire eligible call tree is covered by the word kernel.
         assert!(!emitted.contains("static int32_t wh_root_"));
-        assert!(emitted.contains("#define IBEX_WORD_HISTORY"));
+        assert_eq!(emitted.contains("#define IBEX_WORD_HISTORY"), memoize);
+        assert!(emitted.contains("#define IBEX_WORD_NEON"));
         assert!(emitted.contains("wp_lookup(&miss"));
     } else {
         assert!(
@@ -284,7 +310,7 @@ fn copies_read_current_values_and_discard_changed_or_oversized_paths() {
 
 #[test]
 fn fixed_point_tracks_writes_through_aliases() {
-    let code = check(
+    let code = check_memo(
         "steady",
         r#"
         function Cell(n) { this.n=n; }
@@ -343,7 +369,7 @@ fn suffix_preserves_string_encodings_and_decimal_boundaries() {
 
 #[test]
 fn same_receiver_getters_respect_mutation_through_an_alias() {
-    let code = check(
+    let code = check_memo(
         "read",
         r#"
         function Pair(l,r,flag){this.l=l; this.r=r; this.flag=flag;}
@@ -597,9 +623,7 @@ fn forwarded_constructor_charges_the_wrapper_and_initializer() {
 
 #[test]
 fn recursive_results_track_aliases_values_and_getters() {
-    let code = check(
-        "tree",
-        r#"
+    let source = r#"
         var observed = 0;
         function walk(tree, n, x) {
             var leaf = tree.values[0];
@@ -625,16 +649,16 @@ fn recursive_results_track_aliases_values_and_getters() {
             print(sum(t), hits, observed);
         }
         run();
-        "#,
-        "700 700 700\n680 680 680\n2130 2130 2130\n970 20 970\n",
-        Mode::Fuel,
-    );
+        "#;
+    let expected = "700 700 700\n680 680 680\n2130 2130 2130\n970 20 970\n";
+    let code = check_memo("tree", source, expected, Mode::Fuel);
+    run_case("tree-disabled", source, expected, Mode::WholeDisabled, true);
     assert!(code.contains("sr_begin(&cx"));
 }
 
 #[test]
 fn recursive_global_writes_are_never_reused() {
-    let code = check(
+    let code = check_memo(
         "liveWrite",
         r#"
         var ticks = 0;
@@ -659,7 +683,7 @@ fn recursive_global_writes_are_never_reused() {
 
 #[test]
 fn packed_calls_recheck_scalars_and_array_contents() {
-    check(
+    check_memo(
         "packed",
         r#"
         function mix(i,f,other,j,carry,n) {
@@ -707,7 +731,7 @@ fn packed_calls_recheck_scalars_and_array_contents() {
 
 #[test]
 fn local_callbacks_recheck_arguments_fields_and_getters() {
-    check(
+    check_memo(
         "local_cases",
         r#"
         var config = { offset: 2 }, hits = 0;
@@ -732,7 +756,7 @@ fn local_callbacks_recheck_arguments_fields_and_getters() {
 
 #[test]
 fn local_records_recheck_inherited_setters() {
-    check(
+    check_memo(
         "local_construct",
         r#"
         var actions = 0;
@@ -757,7 +781,7 @@ fn local_records_recheck_inherited_setters() {
 
 #[test]
 fn local_callbacks_cannot_publish_mutations() {
-    check(
+    check_memo(
         "local_impure",
         r#"
         var state = { count: 0 };
@@ -777,7 +801,7 @@ fn local_callbacks_cannot_publish_mutations() {
 
 #[test]
 fn local_four_argument_calls_recheck_has_instance() {
-    check(
+    check_memo(
         "local_instance",
         r#"
         var checks = 0;

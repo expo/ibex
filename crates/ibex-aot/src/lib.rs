@@ -113,6 +113,9 @@ pub struct EmitOptions {
     /// The module is the whole program: nothing else shares its globals, so what its code can
     /// do is all that happens.
     pub whole: bool,
+    /// Retain validated results for reuse in standalone whole-program code.
+    /// This can retain numeric inputs and intermediate values for the thread's lifetime.
+    pub memoize: bool,
 }
 
 impl Default for EmitOptions {
@@ -125,7 +128,18 @@ impl Default for EmitOptions {
             trim_subsystems: false,
             pgo_feedback: None,
             whole: false,
+            memoize: false,
         }
+    }
+}
+
+impl EmitOptions {
+    fn whole_program(&self) -> bool {
+        self.whole && self.emit_main && !self.trim_subsystems && self.compile_mask.is_none()
+    }
+
+    fn memoization(&self) -> bool {
+        self.whole_program() && self.memoize
     }
 }
 
@@ -296,7 +310,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     }
     let method_targets = direct_call::infer_method_targets(&view, nf, &analyses, &compiled_fns);
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
-    let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled, opts.whole) } else { None };
+    let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled, opts.memoization()) } else { None };
     Ok(PreparedModule {
         view,
         hash,
@@ -541,12 +555,19 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
-    let certified = typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix, opts.whole);
+    let certified = typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix, opts.whole_program());
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
-    if opts.whole && opts.emit_main && !word_calls.is_empty() {
-        out.push_str(include_str!("loop_opt_history.c"));
+    if opts.whole_program() && !word_calls.is_empty() {
+        out.push_str("#if defined(__aarch64__) && defined(__ARM_NEON)\n#include <arm_neon.h>\n#define IBEX_WORD_NEON 1\n#endif\n");
+        if opts.memoize {
+            out.push_str(include_str!("loop_opt_history.c"));
+        }
     }
-    let tier = if opts.whole { whole::tier::emit(&mut out, &prep.view, certified, &fast_traversals, &word_calls).unwrap_or_default() } else { Default::default() };
+    let tier = if opts.whole_program() {
+        whole::tier::emit(&mut out, &prep.view, certified, &fast_traversals, &word_calls, opts.memoize).unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let caps = tier.caps;
     method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
     let call_hints = prep.call_hints(&word_calls, selective_mode);
@@ -1100,7 +1121,9 @@ pub fn compile_aot_binary_with_emit(
             "cannot locate the ibex-aot-rt static library (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
 
-    if prep.compiled_fns.len() > 64 && prep.spec.is_none()
+    // Shards have no whole-program entry or shared certificate. Requesting
+    // --emit-c must not change which optimizations the executable receives.
+    if !emit_opts.whole_program() && prep.compiled_fns.len() > 64 && prep.spec.is_none()
         && opts.emit_c_path.is_none()
         && std::thread::available_parallelism().map_or(4, |n| n.get()) > 1
     {

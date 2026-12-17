@@ -70,13 +70,13 @@ fn run_passes(g: &mut Gen<'_>, roots: &[u32]) -> Option<Vec<u32>> {
     None
 }
 
-pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool], whole: bool) -> Option<SpecOutput> {
+pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool], memoize: bool) -> Option<SpecOutput> {
     if std::env::var_os("IBEX_AOT_NO_SPEC").is_some() {
         return None;
     }
     let model = model::Model::build(view);
     let cands = root_candidates(&model, view, compiled);
-    let mut local = if whole { local::candidates(&model, compiled, view.header.entry_func) } else { BTreeSet::new() };
+    let mut local = if memoize { local::candidates(&model, compiled, view.header.entry_func) } else { BTreeSet::new() };
     if cands.is_empty() && local.is_empty() {
         return None;
     }
@@ -87,7 +87,7 @@ pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool], whol
         let mut g = Gen::new(&model, view, prefix);
         let clones = run_passes(&mut g, &cands)?;
         let allocs = g.allocating_clones();
-        if whole {
+        if memoize {
             reuse::select(&mut g);
         }
         cands.iter().zip(&clones)
@@ -109,7 +109,7 @@ pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool], whol
             eprintln!("path {i}: parent={:?} atom={} ({:?}) aval={:?} expect={:?}", n.parent, n.atom, view.string_to_rust(n.atom), n.aval, n.expect);
         }
     }
-    if whole {
+    if memoize {
         reuse::select(&mut g);
     }
     let mut code = String::new();
