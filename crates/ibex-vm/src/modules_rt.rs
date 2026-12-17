@@ -190,7 +190,6 @@ pub struct LoadedModule {
     pub jit_osr_fns: Vec<(u32, u32, Option<crate::abi::IbexAotFn>)>,
     #[cfg(feature = "jit")]
     pub(crate) jit_reads: Option<Box<unread::ReadCache>>,
-    #[cfg(feature = "jit")]
     pub(crate) batch_sample: crate::jit_rt::BatchSample,
 }
 
@@ -483,7 +482,6 @@ impl Vm {
                 jit_osr_fns: Vec::new(),
                 #[cfg(feature = "jit")]
                 jit_reads: None,
-                #[cfg(feature = "jit")]
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
                 jit_loops: None,

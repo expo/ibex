@@ -262,9 +262,9 @@ impl Vm {
                         m.funcs[fi].aot_fn = aot_fn;
                     }
                 }
+                m.batch_sample = Default::default();
                 #[cfg(feature = "jit")]
                 {
-                    m.batch_sample = Default::default();
                     // @ref LLP 0032.003#2.3 — the first per-function array holds switches. Only literal regions depend on cached strings.
                     if let Some(table) = m.jit_loops.as_mut()
                         && tm.mod_strings.iter().any(|s| s.is_null())
@@ -429,7 +429,6 @@ impl Vm {
                     jit_osr_fns: Vec::new(),
                     #[cfg(feature = "jit")]
                     jit_reads: None,
-                    #[cfg(feature = "jit")]
                     batch_sample: Default::default(),
                     #[cfg(feature = "jit")]
                     jit_loops: None,

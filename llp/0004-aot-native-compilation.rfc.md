@@ -132,6 +132,18 @@ allocated strings before a miss, invalidate the weak concatenation cache before
 restoring the nursery cursor. The reserved range needs no collection or calls
 during initialization. Return the root only when complete.
 
+For groups of at least 1 KiB that already fit the nursery, the module’s
+[retention sample](../crates/ibex-vm/src/jit_rt/batch.rs) can authorize a
+direct old-space reservation (LLP 0032.003 §2.3). Leave two nurseries of
+budget free. Require tenured intrinsic prototypes and immediate or small
+integer template slots. Check text fields in both leaves and parents.
+An empty operand or a cache hit can return a young string from before the
+checkpoint. Keep that group in the nursery. Otherwise copy the suffix of
+fresh flat strings from the earliest retained string and rebase references
+into the copy. Leave the originals in place for the weak cache. If reservation
+fails, use the checked nursery range. After success finish every cell before
+any call or collection. Later stores still use the ordinary write barrier.
+
 ### Tiled numeric stencils
 
 [The grid emitter](../crates/ibex-aot/src/loop_opt_grid.rs) recognizes a pair of ascending inclusive loops over ordinary packed doubles. The row, height, width and pitch must be positive exact integers through 2³¹−1. The pitch must accommodate the interior width and both border columns. Prove the bottom neighbour of the last column in 64 bits against each logical and storage length. Check every scalar, require a writable destination and exclude shared destination storage and typed views. Inputs may alias each other.

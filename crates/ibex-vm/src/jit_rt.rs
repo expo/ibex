@@ -236,10 +236,27 @@ pub enum JitHelperId {
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
 
-#[cfg(feature = "jit")]
 mod batch;
-#[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
+
+/// @ref LLP 0004#recursive-object-literals — reserve only after the last guard.
+/// The caller initializes every cell without a safepoint or a young reference.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_aot_reserve_group(state: *mut VmState, bytes: u32) -> u32 {
+    let mut guard = unsafe { crate::slow::vm_from_state(state) };
+    let vm = &mut *guard;
+    if !vm.can_nursery_bump()
+        || vm.heap.is_nursery(vm.state.array_proto)
+        || vm.heap.is_nursery(vm.state.object_proto)
+    {
+        return 0;
+    }
+    let Some(module) = vm.modules.get_mut(vm.state.cur_module_id as usize) else { return 0 };
+    if !module.batch_sample.allow(&vm.heap, bytes as usize) {
+        return 0;
+    }
+    vm.heap.try_alloc_old(bytes as usize).map_or(0, |p| p.raw())
+}
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.

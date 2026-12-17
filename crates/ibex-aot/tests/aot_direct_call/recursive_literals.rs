@@ -39,6 +39,14 @@ fn recursive_literals_preserve_identity_effects_and_fuel() {
     assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains(marker));
     check_stepped_parity(&ibc, "recursive_literals", true);
 
+    // A template can itself retain a pointer, even if all dynamic fields are closed.
+    for value in ["0.25", "'constant'"] {
+        let changed = source.replace("count: 3", &format!("count: {value}"));
+        let code = ibex_aot::emit_c_module(&script(&changed)).unwrap();
+        assert!(code.contains(marker));
+        assert!(!code.contains("ibex_aot_reserve_group(vm,"));
+    }
+
     for changed in [
         source.replace("[17, 8]", "[-0, 8]"),
         source.replace("if (n == 0)", "calls++; if (n == 0)"),
@@ -58,10 +66,15 @@ fn surviving_recursive_groups_keep_distinct_arrays_and_young_edges() {
     // replace them. The old roots must retain later stores of young objects.
     let source = r#"
         function build(depth, tag) {
-            if (depth == 0) return {a:[1,2,3,4,5], name:"["+tag+"]"};
+            if (depth == 0) return {a:[1,2,3,4,5], name:"["+tag+"]", other:"π"+tag};
             return {left:build(depth-1,tag), right:build(depth-1,tag)};
         }
-        var keep=[], i;
+        // The empty operand can return the caller's young string unchanged.
+        function alias(depth, tag) {
+            if (depth == 0) return {text:""+tag};
+            return {left:alias(depth-1,tag), right:alias(depth-1,tag), tag:tag};
+        }
+        var keep=[], tags=[], i;
         for (i=0;i<6000;i++) {
             var k=i%1152, tree=build(5,"item"+i);
             var a=tree.left.right.left.right.left.a;
@@ -71,25 +84,29 @@ fn surviving_recursive_groups_keep_distinct_arrays_and_young_edges() {
             a.push(6);
             tree.extra={value:i+1};
             keep[k]=tree;
+            if (i%32==0) tags.push(alias(5,"young"+i));
         }
         var sum=0;
         for (i=0;i<keep.length;i++) {
             var root=keep[i], leaf=root.left.right.left.right.left;
             if (leaf.name!="["+ "item"+(root.extra.value-1)+"]" ||
+                leaf.other!="πitem"+(root.extra.value-1) ||
                 leaf.a[0]!=root.extra.value-1 || leaf.a[1].index!=leaf.a[0] ||
                 leaf.a[2]!=leaf.a[0]+0.25 || leaf.a[4]!=5 || leaf.a[5]!=6 ||
                 root.left.right.left.right.right.a[0]!=1)
                 throw Error("tree identity or relocation");
             sum+=root.extra.value;
         }
+        for (i=0;i<tags.length;i++) {
+            var t=tags[i];
+            if (t.tag!="young"+(32*i) || t.left.right.left.right.left.text!=t.tag)
+                throw Error("young text lost");
+        }
         console.log(sum);
     "#;
     let ibc = script(source);
-    assert!(
-        ibex_aot::emit_c_module(&ibc)
-            .unwrap()
-            .contains("recursive literal builder")
-    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("ibex_aot_reserve_group(vm,").count(), 2);
     let dir = TempDir::new("surviving_groups");
     let bin = dir.path().join("groups");
     compile_aot_binary(

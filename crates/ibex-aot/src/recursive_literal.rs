@@ -210,6 +210,51 @@ fn emit_packed_array(out: &mut String, i: usize, values: &[u32]) {
             _cursor += SIZE_ARRAY_CELL;");
 }
 
+// @ref LLP 0004#recursive-object-literals — fall back to the checked
+// nursery range if the sample or any retained reference disallows old space.
+fn emit_reservation(out: &mut String, leaf: &Literal, node: &Literal) {
+    out.push_str("        uint32_t _live = _cursor;\n        int _closed = _bytes >= 1024u;\n");
+    // Only flat strings were allocated since _saved. Empty operands and
+    // cache hits can return a nursery string from before the checkpoint.
+    let texts = leaf
+        .fields
+        .iter()
+        .chain(&node.fields)
+        .filter_map(|(_, input)| match input {
+            Input::Text(t) => Some(*t),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    for t in &texts {
+        let _ = writeln!(
+            out,
+            "        if ((uint32_t)_text{t} - _saved < _cursor - _saved) {{
+            if ((uint32_t)_text{t} < _live) _live = (uint32_t)_text{t};
+        }} else if ((uint32_t)_text{t} - vm->nursery_start < vm->nursery_size) _closed = 0;"
+        );
+    }
+    out.push_str(
+        "        extern uint32_t ibex_aot_reserve_group(VmState *, uint32_t);
+        uint32_t _prefix = _cursor - _live;
+        uint32_t _old = _closed ? ibex_aot_reserve_group(vm, (uint32_t)_bytes + _prefix) : 0;
+        if (_old) {
+            memcpy(cage + _old, cage + _live, _prefix);\n",
+    );
+    for t in texts {
+        let _ = writeln!(
+            out,
+            "            if ((uint32_t)_text{t} - _live < _prefix)
+                _text{t} = PTAG_STRING | (_old + ((uint32_t)_text{t} - _live));"
+        );
+    }
+    out.push_str(
+        "            _cursor = _old + _prefix;
+        } else {
+            vm->nursery_ptr += (uint32_t)_bytes;
+        }\n",
+    );
+}
+
 pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
     let Some((leaf, node)) = detect(fa) else {
         return;
@@ -298,12 +343,28 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         _size += _sv_bytes{i} + (uint64_t)SIZE_ARRAY_CELL;"
         );
     }
+    // @ref LLP 0004#recursive-object-literals — only immediate template
+    // values can be copied without testing their generation at runtime.
+    let immediate = leaf_entries
+        .iter()
+        .chain(&node_entries)
+        .all(|(_, v)| match v {
+            LiteralConst::Undefined | LiteralConst::Null | LiteralConst::Bool(_) => true,
+            LiteralConst::F64(n) => SmallValue::try_from_f64_smi(*n).is_some(),
+            LiteralConst::Str(_) => false,
+        });
     out.push_str(
         "        uint64_t _bytes = _size * _leaves + (uint64_t)_internal * _node_bytes;
         uint32_t _cursor = vm->nursery_ptr;
-        if (_cursor > vm->nursery_end || _bytes > vm->nursery_end - _cursor) break;
-        vm->nursery_ptr += (uint32_t)_bytes;
-        uint32_t _stride = (uint32_t)_size, _first = _cursor + _stride - _leaf_bytes;
+        if (_cursor > vm->nursery_end || _bytes > vm->nursery_end - _cursor) break;\n",
+    );
+    if immediate {
+        emit_reservation(out, &leaf, &node);
+    } else {
+        out.push_str("        vm->nursery_ptr += (uint32_t)_bytes;\n");
+    }
+    out.push_str(
+        "        uint32_t _stride = (uint32_t)_size, _first = _cursor + _stride - _leaf_bytes;
         uint64_t _obj;
         for (uint32_t _i = 0; _i < _leaves; ++_i) {\n",
     );
