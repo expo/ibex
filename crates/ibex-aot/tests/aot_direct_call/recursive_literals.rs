@@ -120,19 +120,39 @@ fn surviving_recursive_groups_keep_distinct_arrays_and_young_edges() {
     )
     .unwrap();
     let expected = (6000 - 1152 + 1..=6000).sum::<usize>();
-    let out = Command::new(&bin)
-        .args(["--max-heap-mb", "16", "--stats"])
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{err}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        expected.to_string()
+    let run = |args: &[&str]| {
+        let out = Command::new(&bin)
+            .arg("--stats")
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && !err.contains("runtime error"),
+            "{err}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected.to_string()
+        );
+        let count = |key: &str| {
+            err.split_whitespace()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        (count("minor_gcs="), count("major_gcs="))
+    };
+    let (_, major) = run(&["--max-heap-mb", "16"]);
+    assert!(major > 0);
+
+    // Each build allocates at least 63 records (32 bytes) and 32 arrays
+    // (24 + 40 bytes). Without successful reservations, 6000 builds fill
+    // five 4 MiB nurseries even before strings and later mutations.
+    let (minor, major) = run(&["--max-heap-mb", "64", "--step-fuel", "1009"]);
+    assert!(
+        (1..5).contains(&(minor + major)),
+        "{minor} minor, {major} major"
     );
-    let major = err
-        .split_whitespace()
-        .find_map(|s| s.strip_prefix("major_gcs="))
-        .unwrap();
-    assert!(major.parse::<u64>().unwrap() > 0, "{err}");
 }
