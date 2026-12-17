@@ -111,7 +111,7 @@ fn llp0026_003_leaf_cache_hit_reorder_invalidate_corrupt_and_no_cache() {
 
     let build_with = |out_name: &str, extra_args: &[&str], cdir: &Path| -> PathBuf {
         let out_bin = td.path().join(out_name).with_extension(EXE_EXTENSION);
-        let mut cmd = Command::new(ibex_bin());
+        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
         cmd.env("IBEX_LEAF_CACHE_DIR", cdir);
         cmd.args([
             "build",
@@ -211,6 +211,8 @@ fn llp0026_003_leaf_cache_hit_reorder_invalidate_corrupt_and_no_cache() {
         "--no-cache must write 0 entries"
     );
 }
+
+mod compat;
 
 /// Peak RSS of a successful run. Linux reports the parent's peak for a spawned child.
 #[cfg(target_os = "macos")]

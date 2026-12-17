@@ -100,6 +100,12 @@ fn report_error(vm: &Vm, err: &VmError) {
     }
 }
 
+/// @ref LLP 0019.004#packaged-tools — required by restricted AOT drivers.
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_standalone_restrict_v1() -> i32 {
+    i32::from(ibex_standalone::capabilities::install(Default::default()).is_err())
+}
+
 /// Standalone CLI C-ABI entry point invoked by `ibex build --aot` generated `main()` (`LLP 0020.027 §3.3`).
 /// @ref LLP 0020.027#33-aot-runtime--multi-tu-certified-clang-link-ibex-standalone-aot-rt--ibex-aot — C-ABI leaf install
 #[unsafe(no_mangle)]
@@ -155,6 +161,12 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 3;
     }
 
+    // @ref LLP 0019.004#packaged-tools — only the linked publisher chooses the default.
+    if flags & ibex_standalone::trailer::FLAG_RESTRICTED == 0
+        && ibex_standalone::capabilities::allow_all().is_err()
+    {
+        return 1;
+    }
     let no_lockdown = (flags & FLAG_NO_LOCKDOWN) != 0;
     let web_fetch = (flags & FLAG_WEB_FETCH) != 0;
 

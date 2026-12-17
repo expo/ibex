@@ -879,6 +879,7 @@ impl Heap {
                     roots,
                     weak_refs,
                 }),
+                None,
                 status,
             );
             *scan = tail_scan;

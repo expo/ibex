@@ -406,7 +406,87 @@ mod tests {
             assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
         }
         if indexed::enabled() && fields::enabled() {
-            assert_eq!(fields::EMITTED.get(), 3);
+            assert_eq!(fields::EMITTED.get() & 3, 3);
+        }
+    }
+
+    #[test]
+    fn recompiled_reads_keep_the_original_getter_and_live_values() {
+        let src = r#"
+          function sum(a, b) {
+            var x=a.data, y=b.data, total=0;
+            for (var i=0; i<4; ++i) total+=x[i]*y[i];
+            return total;
+          }
+          var a={data:[1,2,3,4]}, b={data:[5,6,7,8],extra:1};
+          for (var k=0;k<40;++k) if (sum(a,a)!==30) throw 1;
+          for (var k=0;k<40;++k) if (sum(a,b)!==70) throw 2;
+          b.data=[4,3,2,1];
+          print(sum(a,b),sum(b,a));
+          b.data="1234";
+          print(sum(a,b));
+          var calls=0;
+          var x={get data(){ ++calls; b.data=[1,1,1,1]; return a.data; }};
+          print(sum(x,b),calls);
+          Object.defineProperty(b,'data',{get:function(){throw ++calls;}});
+          try { sum(a,b); } catch(e) { print(e,calls); }
+        "#;
+        for step in [7, 19, 53, u64::MAX] {
+            fields::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if fields::enabled() && std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none() {
+            assert_ne!(fields::EMITTED.get() & 4, 0);
+        }
+    }
+
+    #[test]
+    fn native_iterator_steps_survive_pauses_and_replacements() {
+        let src = r#"
+          function walk(m, stop) {
+            var n=0;
+            for (var k of m.keys()) {
+              if (k === stop) break;
+              var v=k === undefined ? 100 : k;
+              for (var i=0;i<3;i++) n = (n + v * (i+1)) | 0;
+            }
+            return n;
+          }
+          function sum(o) {
+            var n=0;
+            for (var v of o.values()) {
+              for (var i=0;i<3;i++) n = (n + v * (i+1)) | 0;
+            }
+            return n;
+          }
+          var m=new Map(), a=[1,3,7], s=new Set(a);
+          m.set(1,1); m.set(2,3); m.set(undefined,7); m.set(4,4);
+          var total=0, calls=0;
+          for(var j=0;j<36;j++) {
+            total+=walk(m,-1)+sum(j%2?s:a)+sum(m);
+          }
+          m.delete(2);
+          print(total, walk(m,4), walk(m,-1));
+          m.keys=function() { calls++; return a.values(); };
+          print(walk(m,7),calls);
+          Object.defineProperty(m,'keys',{get:function(){throw ++calls;}});
+          try { walk(m,-1); } catch(e) { print(e,calls); }
+          print(walk({keys:function() {
+            return { [Symbol.iterator]:function(){return this;},
+              next:function(){return {done:false,value:7};},
+              return:function(){++calls;return {};} };
+          }},7),calls);
+        "#;
+        for step in [1, 7, 19, 127, u64::MAX] {
+            iteration::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none() {
+            assert_eq!(iteration::EMITTED.get(), 7);
         }
     }
 

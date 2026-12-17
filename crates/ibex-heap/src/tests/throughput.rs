@@ -341,3 +341,17 @@ fn pretenured_groups_require_survival_and_respect_the_cap() {
     heap.collect_major(&mut roots).unwrap();
     assert!(heap.try_pretenure_group(1024).is_none());
 }
+
+#[test]
+fn busy_majors_keep_the_retired_semi_space_until_majors_slow_down() {
+    let mut heap = Heap::new_with_profile(8 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
+    heap.retire_old_space(heap.old_b_start, 4096);
+    assert_eq!(heap.retained_old, None);
+    heap.retire_old_space(heap.old_a_start, 4096);
+    assert_eq!(heap.retained_old, Some((heap.old_a_start, 4096)));
+    heap.release_retained_old();
+    assert!(heap.retained_old.is_some());
+    heap.last_major_end = Some(std::time::Instant::now() - gc::layout::RETAIN_OLD_WINDOW);
+    heap.release_retained_old();
+    assert_eq!(heap.retained_old, None);
+}

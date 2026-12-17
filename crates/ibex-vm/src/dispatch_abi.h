@@ -1,9 +1,7 @@
 /* Shared C ABI, slow paths and NaN-box/SmallValue helpers for dispatch.c.
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — Rust/C interpreter ABI. */
-
 #ifndef IBEX_DISPATCH_ABI_H
 #define IBEX_DISPATCH_ABI_H
-
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -290,6 +288,9 @@ struct VmState {
     uint32_t closure_keys[64];
     uint32_t factory_owners[4][4];
 #endif
+#endif
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    uint32_t async_context_atom;
 #endif
 };
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))

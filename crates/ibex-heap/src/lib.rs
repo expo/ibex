@@ -98,18 +98,38 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "native-buffers")]
     #[test]
-    fn busy_majors_keep_the_retired_semi_space_until_majors_slow_down() {
-        let mut heap = Heap::new_with_profile(8 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
-        heap.retire_old_space(heap.old_b_start, 4096);
-        assert_eq!(heap.retained_old, None);
-        heap.retire_old_space(heap.old_a_start, 4096);
-        assert_eq!(heap.retained_old, Some((heap.old_a_start, 4096)));
-        heap.release_retained_old();
-        assert!(heap.retained_old.is_some());
-        heap.last_major_end = Some(std::time::Instant::now() - gc::layout::RETAIN_OLD_WINDOW);
-        heap.release_retained_old();
-        assert_eq!(heap.retained_old, None);
+    fn native_buffer_expires_without_taking_ownership_of_the_bytes() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+        let mut bytes = [7u8; 64];
+        let len = bytes.len();
+        let ptr = bytes.as_mut_ptr();
+        for young in [true, false] {
+            // SAFETY: the stack storage outlives each registration and is
+            // accessed exclusively via the registered pointer until swept.
+            let (id, handle, token) =
+                unsafe { heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut roots) }
+                    .unwrap();
+            assert_eq!(heap.external_bytes, len);
+            assert!(heap.take_external(id).is_none());
+            let data = &mut heap.externals[id as usize].data;
+            assert!(data.as_slice().is_none());
+            assert!(data.as_ept_ptr().is_none());
+            assert_eq!(heap.ept.resolve_buffer_rw(handle), Some((ptr, len)));
+            assert_eq!(token.strong_count(), 1);
+            if young {
+                heap.register_young_external(id);
+                heap.collect_minor(&mut roots).unwrap();
+            } else {
+                heap.collect_major(&mut roots).unwrap();
+            }
+            assert!(heap.ept.resolve_buffer_rw(handle).is_none());
+            assert_eq!(token.strong_count(), 0);
+            assert_eq!(heap.external_bytes, 0);
+        }
+        assert_eq!(bytes, [7u8; 64]);
     }
 
     #[test]
@@ -662,6 +682,8 @@ mod tests {
             assert_eq!(slice, &[20u8, 30u8]);
         }
     }
+
+    mod callbacks;
 
     #[test]
     fn minor_gc_oom_during_remembered_set_recovers_via_major_gc() {
