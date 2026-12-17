@@ -3,7 +3,7 @@ use super::{TempDir, ibex_bin, run_node_fixture};
 use std::process::Command;
 
 // @ref LLP 0019.003#41-file-io — Blob ranges validate the original file on each read.
-#[cfg(feature = "web-fetch")]
+#[cfg(feature = "net")] // the script calls `fetch`, which the CLI accepts only with `net`
 #[test]
 fn file_blob_ranges_read_on_demand() {
     run_in_file_hosts(
