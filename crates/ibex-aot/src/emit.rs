@@ -101,6 +101,23 @@ pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
 }
 
 impl EmitCtx<'_> {
+    pub(crate) fn reset_loop_caches(&self, out: &mut String) {
+        // An interior exit can skip a header producer in ordinary code.
+        for slot in 0..self.cse.num_slots {
+            let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
+        }
+        // Direct exits also bypass the jump-site resets for adjacent loops.
+        for id in 0..self.glicm_plan.loops.len() {
+            let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
+        }
+        for id in 0..self.ta_plan.loops.len() {
+            let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
+        }
+        for id in 0..self.dv_plan.loops.len() {
+            let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
+        }
+    }
+
     /// Emit a liveness-filtered spill of `regs` and the fuel count for the `ibex_aot_compact_*`
     /// helpers, which publish `vm->fp` / `vm->cur_ip` themselves.
     pub(crate) fn spill_regs(&self, out: &mut String, regs: RegSet) {
@@ -473,6 +490,9 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if fa.has_loops && matches!(inst.op, DecodedOp::JLess { .. }) && let Some(module) = module {
+            crate::loop_opt::affine::packed::emit(out, &ctx, inst_idx, module);
+        }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
         }
@@ -490,20 +510,7 @@ pub(super) fn emit_function_inner(
             } else {
                 let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
                 if !chunk.misses.is_empty() {
-                    // An interior exit can skip a header producer in ordinary code.
-                    for slot in 0..ctx.cse.num_slots {
-                        let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
-                    }
-                    // Direct exits also bypass the jump-site resets for adjacent loops.
-                    for id in 0..ctx.glicm_plan.loops.len() {
-                        let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.ta_plan.loops.len() {
-                        let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.dv_plan.loops.len() {
-                        let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
-                    }
+                    ctx.reset_loop_caches(out);
                 }
                 let _ = writeln!(out, "        --_tries_{pc};");
                 out.push_str(&chunk.code);

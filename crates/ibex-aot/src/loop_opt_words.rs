@@ -6,7 +6,7 @@ use crate::analyze::{DecodedOp::*, RegSet};
 use std::fmt::Write;
 
 #[path = "loop_opt_product.rs"]
-mod product;
+pub(super) mod product;
 
 // Reserve headroom for sums and for a carried result on the next iteration.
 const ELEMENT_MAX: u64 = (1 << 28) - 1;
@@ -41,7 +41,7 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
         8
     };
     for bits in (min_bits..=16).rev() {
-        if let Some(code) = generate(plan, inputs, saved, (1 << bits) - 1) {
+        if let Some((code, _)) = generate(plan, inputs, saved, (1 << bits) - 1) {
             out.push_str(&code);
             return true;
         }
@@ -49,7 +49,12 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
     false
 }
 
-fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Option<String> {
+pub(super) fn generate(
+    plan: &Loop<'_>,
+    inputs: RegSet,
+    saved: RegSet,
+    limit: u64,
+) -> Option<(String, Option<product::Fusion>)> {
     let (store, body) = plan.body.split_last()?;
     let PutByVal { obj, val, .. } = store.op else {
         return None;
@@ -183,7 +188,8 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
             return None;
         }
     }
-    out.push_str(&product::fuse(plan, inputs, saved, &loads).unwrap_or(arithmetic));
+    let fusion = product::fuse(plan, inputs, saved, &loads);
+    out.push_str(fusion.as_ref().map_or(&arithmetic, |f| &f.scalar));
     if stored_max > ELEMENT_MAX {
         writeln!(
             out,
@@ -208,5 +214,5 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
         writeln!(out, "                _d{r} = _last{r} = (double)_u{r};").ok()?;
     }
     out.push_str("            }\n        } while (0);\n");
-    Some(out)
+    Some((out, fusion))
 }

@@ -534,3 +534,83 @@ fn countdown_prefix_cannot_snapshot_a_carried_argument() {
             .contains("_word_call_")
     );
 }
+
+
+#[test]
+fn nested_word_writes_replay_from_the_original_state() {
+    let ibc = compile_js(
+        r#"
+        function blend(i,k,b,j,c,n) {
+          var a=this.data, d=b.data;
+          var lo=k&16383, hi=k>>14;
+          while (--n>=0) {
+            var p=a[i]&16383, q=a[i++]>>14;
+            var mid=hi*p+lo*q;
+            var s=p*lo+((mid&16383)<<14)+d[j]+c;
+            c=(s>>28)+(mid>>14)+hi*q;
+            d[j++]=s&268435455;
+          }
+          return c;
+        }
+        function apply(src,dst,factors) {
+          var out=dst.data;
+          for(var z=0;z<src.width;++z)
+            out[z+src.width]=src.blend(0,factors[z],dst,z,0,src.width);
+        }
+        function exercise(width,mode,count) {
+          var a=new Array(2*width), d=new Array(2*width), factors=new Array(width);
+          for(var i=0;i<2*width;++i) {
+            a[i]=733+i; d[i]=i;
+            if(i<width) factors[i]=1321+i;
+          }
+          if(mode===1) d=a;
+          if(mode===2) factors[width-1]=-1;
+          if(mode===3) delete d[width];
+          if(mode===4) delete a[width-1];
+          if(mode===5) a[width-1]="42";
+          if(mode===6) d[width]="99";
+          if(mode===7) d[width-1]=1.25;
+          if(mode===8) delete factors[width-1];
+          if(mode===9) factors[width-1]={valueOf:function(){return 7;}};
+          if(mode===10) delete d[2*width-1];
+          if(mode===11) factors=d;
+          if(mode===12) a[0]=-0;
+          if(mode===13) factors[width-1]=268435456;
+          if(mode===14) d.length=2*width-1;
+          if(mode===15) a[0]=268435455;
+          var src={data:a,width:width,blend:blend}, dst={data:d};
+          for(var j=0;j<count;++j) apply(src,dst,factors);
+          console.log(d.join(','));
+        }
+
+        function effects(){
+          var src={data:[],width:8,blend:blend},dst={data:[]},factors=[];
+          for(var i=0;i<16;++i){src.data.push(i+1);dst.data.push(0);if(i<8)factors.push(100+i);}
+          for(var j=0;j<5;++j)apply(src,dst,factors);
+          var events=[];
+          factors[7]={valueOf:function(){events.push(dst.data[6]);return 71;}};
+          apply(src,dst,factors);
+          Object.defineProperty(factors,6,{get:function(){events.push(dst.data[5]);return 45;}});
+          apply(src,dst,factors);
+          factors[7]={valueOf:function(){events.push(dst.data[6]);throw 52;}};
+          try {apply(src,dst,factors);} catch(e){events.push(e);}
+          var reads=0;
+          Object.defineProperty(src,"width",{get:function(){
+            reads++;
+            if(reads===3)throw 79;
+            return 8;
+          }});
+          factors[7]=7;
+          try {apply(src,dst,factors);} catch(e){events.push(e,reads);}
+          console.log(events.join(','),dst.data.join(','));
+        }
+        effects();
+        for(var mode=0;mode<=15;mode++) exercise(6,mode,4);
+        for(var i=0;i<3;i++) exercise(i,0,2);
+    "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("packed word transaction"));
+    assert!(c.contains("wide=term+(wide>>"));
+    check_stepped(&ibc, "nested-words", true);
+}

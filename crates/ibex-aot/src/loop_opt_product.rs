@@ -57,6 +57,15 @@ impl Poly {
         (self.0.len() == 1).then_some(*self.0.get(&Vec::new())?)
     }
 
+    fn without_carry(mut self, carry: u8) -> Option<String> {
+        let input = Atom::Input(carry);
+        if self.0.remove(&vec![input]) != Some(1) || self.0.keys().any(|term| term.contains(&input))
+        {
+            return None;
+        }
+        self.render()
+    }
+
     fn render(&self) -> Option<String> {
         let mut sum = Vec::new();
         for (term, &coeff) in &self.0 {
@@ -74,12 +83,17 @@ impl Poly {
     }
 }
 
+pub(in crate::loop_opt::affine) struct Fusion {
+    pub scalar: String,
+    pub independent: Option<(String, u32)>,
+}
+
 pub(super) fn fuse(
     plan: &Loop<'_>,
     inputs: RegSet,
     saved: RegSet,
     loads: &BTreeMap<(u8, u8, i32), usize>,
-) -> Option<String> {
+) -> Option<Fusion> {
     // The affine planner already caps the body at 64 instructions.
     if saved.len() != 1 {
         return None;
@@ -147,13 +161,22 @@ pub(super) fn fuse(
                 if joined.0.keys().filter(|term| term.len() == 2).count() >= products {
                     return None;
                 }
-                return Some(format!(
+                let scalar = format!(
                     "                uint64_t _joined = {};
                 _u{val} = (uint32_t)(_joined & {m}u);
                 _u{carry} = (uint32_t)(_joined >> {}u);\n",
                     joined.render()?,
                     (m + 1).trailing_zeros()
-                ));
+                );
+                // Separate the multiply from the loop-carried addition only
+                // for a unit coefficient and no other uses of the carry.
+                let independent = joined
+                    .without_carry(carry)
+                    .map(|expr| (expr, (m + 1).trailing_zeros()));
+                return Some(Fusion {
+                    scalar,
+                    independent,
+                });
             }
             _ => return None,
         };
@@ -166,6 +189,23 @@ pub(super) fn fuse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_unscaled_carry_can_be_split_off() {
+        let x = Poly::atom(Atom::Load(8));
+        let c = Poly::atom(Atom::Input(4));
+        let sum = x.clone().add_scaled(&c, 1).unwrap();
+        assert_eq!(sum.clone().without_carry(4), x.render());
+        assert!(
+            sum.clone()
+                .add_scaled(&c, 1)
+                .unwrap()
+                .without_carry(4)
+                .is_none()
+        );
+        let mixed = sum.add_scaled(&c.mul(&x).unwrap(), 1).unwrap();
+        assert!(mixed.without_carry(4).is_none());
+    }
 
     #[test]
     fn expansion_stops_at_quadratic_terms_and_bounded_width() {

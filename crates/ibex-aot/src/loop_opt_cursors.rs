@@ -13,10 +13,12 @@ use crate::loop_opt::emit_unboxed_body;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-#[path = "loop_opt_words.rs"]
-mod words;
+#[path = "loop_opt_packed.rs"]
+pub(crate) mod packed;
 #[path = "loop_opt_word_call.rs"]
 pub(crate) mod word_call;
+#[path = "loop_opt_words.rs"]
+mod words;
 
 #[derive(Clone, Copy)]
 enum Bound {
