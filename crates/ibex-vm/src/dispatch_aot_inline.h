@@ -9,6 +9,16 @@
 #define IBEX_DISPATCH_AOT_INLINE_H
 
 extern uint32_t ibex_aot_reserve_group(VmState *, uint32_t);
+extern uint32_t ibex_aot_cross_slice(VmState *vm, uint32_t excess);
+extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
+extern uint32_t ibex_regexp_stream(VmState *, uint64_t, uint32_t, uint32_t, const uint8_t *, uint32_t);
+extern int32_t ibex_aot_resume_interpreted(VmState *vm, CallFrame *entry, uint64_t *out_ret) IBEX_COLD;
+extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
+extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
+extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBEX_COLD;
+extern uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) IBEX_COLD;
+extern uint32_t ibex_aot_ty_addable(VmState *vm, uint32_t proto, uint32_t sid) IBEX_COLD;
+extern void ibex_aot_ty_fix_varargs(VmState *vm, void *fixes, uint32_t *count) IBEX_COLD;
 
 /* @ref LLP 0031.020#revised-ownership-boundary — only record commits can
  * have allocated within this continuous range, and no slot has escaped. */

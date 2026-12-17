@@ -117,6 +117,18 @@
 #define SV_FALSE            ((3u << 3) | 7u)
 #define SV_TRUE             ((4u << 3) | 7u)
 
+/* External Pointer Table constants (exact lockstep with crates/ibex-heap/src/ept.rs) */
+#define EPT_KIND_EMPTY      0u
+#define EPT_KIND_STRING     1u
+#define EPT_KIND_BUFFER     2u
+#define EPT_KIND_BIGINT     3u
+#define EPT_KIND_BUFFER_RO  4u
+#define EPT_KIND_BUFFER_SHARED 5u
+#define EPT_ARENA_BIT       0x80000000u
+#define EPT_INDEX_MASK      0x007fffffu
+#define EPT_GEN_SHIFT       23u
+#define EPT_GEN_MASK        0xffu
+
 /* CellKind (exact lockstep with crates/ibex-heap/src/cell.rs) */
 #define CELL_BOXED_DOUBLE   1u
 #define CELL_OBJECT         2u

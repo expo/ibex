@@ -29,18 +29,6 @@
 #define FUNC_FLAG_NON_CONSTRUCTOR_MASK ((1u << 2) | (1u << 3) | (1u << 5))
 #define IBEX_AOT_MAX_DEPTH   256u
 
-/* External Pointer Table constants & entry (exact lockstep with crates/ibex-heap/src/ept.rs) */
-#define EPT_KIND_EMPTY      0u
-#define EPT_KIND_STRING     1u
-#define EPT_KIND_BUFFER     2u
-#define EPT_KIND_BIGINT     3u
-#define EPT_KIND_BUFFER_RO  4u
-#define EPT_KIND_BUFFER_SHARED 5u
-#define EPT_ARENA_BIT       0x80000000u
-#define EPT_INDEX_MASK      0x007fffffu
-#define EPT_GEN_SHIFT       23u
-#define EPT_GEN_MASK        0xffu
-
 typedef struct {
     uint8_t *ptr;
     uint32_t byte_len;
@@ -346,8 +334,6 @@ _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id o
 #endif
 
 extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_COLD;
-extern uint32_t ibex_aot_cross_slice(VmState *vm, uint32_t excess);
-extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
 extern void ibex_slow_throw_error(VmState *vm, uint32_t kind, uint32_t str_id) IBEX_COLD;
@@ -396,7 +382,6 @@ extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, 
 #define AOT_SITE_X(site) ((uint32_t)((site) >> 48))
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret);
-extern uint32_t ibex_regexp_stream(VmState *, uint64_t, uint32_t, uint32_t, const uint8_t *, uint32_t);
 extern int32_t ibex_aot_compact_call_reg_unused(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic, int gk, uint64_t site, uint64_t *io_cr);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
@@ -470,13 +455,6 @@ extern const uint8_t *ibex_slow_throw(VmState *vm, uint64_t exc) IBEX_COLD;
 extern uint32_t ibex_slow_find_handler_in_frame(VmState *vm, uint32_t fn_id, uint32_t bc_pc, uint32_t *out_exc_reg) IBEX_COLD;
 extern int32_t ibex_slow_stack_overflow(VmState *vm) IBEX_COLD;
 extern int32_t ibex_aot_dispatch_interpreted(VmState *vm, CallFrame *nxt, uint32_t fn_id, uint64_t *out_ret) IBEX_COLD;
-extern int32_t ibex_aot_resume_interpreted(VmState *vm, CallFrame *entry, uint64_t *out_ret) IBEX_COLD;
-extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
-extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
-extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBEX_COLD;
-extern uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) IBEX_COLD;
-extern uint32_t ibex_aot_ty_addable(VmState *vm, uint32_t proto, uint32_t sid) IBEX_COLD;
-extern void ibex_aot_ty_fix_varargs(VmState *vm, void *fixes, uint32_t *count) IBEX_COLD;
 extern int32_t ibex_jit_deopt_to_interp(VmState *vm, CallFrame *fp, uint32_t deopt_pc, uint64_t *out_ret) IBEX_COLD;
 #ifdef IBEX_JIT
 extern IbexAotFn ibex_slow_jit_compile(VmState *vm, uint32_t fn_id) IBEX_COLD;
