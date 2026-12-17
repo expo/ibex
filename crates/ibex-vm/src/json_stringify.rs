@@ -54,6 +54,38 @@ struct CachedProp {
 }
 
 impl CachedProp {
+    fn write_short_text(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool, raw: &[u8]) -> bool {
+        if self.prefix_len > 16 || !short_plain_ascii(raw) {
+            return false;
+        }
+        let skip = usize::from(first);
+        let count = self.prefix_len - skip;
+        let start = out.len();
+        out.reserve(16.max(count + 2 + raw.len()));
+        let prefix = &key_bytes[self.prefix_off + skip..][..16];
+        // A short key has 17 initialized prefix bytes. Only the key and quoted text are published.
+        unsafe {
+            let dst = out.as_mut_ptr().add(start);
+            core::ptr::copy_nonoverlapping(prefix.as_ptr(), dst, 16);
+            dst.add(count).write(b'"');
+            let text = dst.add(count + 1);
+            if raw.len() >= 8 {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, 8);
+                let tail = raw.len() - 8;
+                core::ptr::copy_nonoverlapping(raw.as_ptr().add(tail), text.add(tail), 8);
+            } else if raw.len() >= 4 {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, 4);
+                let tail = raw.len() - 4;
+                core::ptr::copy_nonoverlapping(raw.as_ptr().add(tail), text.add(tail), 4);
+            } else {
+                core::ptr::copy_nonoverlapping(raw.as_ptr(), text, raw.len());
+            }
+            text.add(raw.len()).write(b'"');
+            out.set_len(start + count + raw.len() + 2);
+        }
+        true
+    }
+
     // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — comma-prefixed, padded JSON field names
     #[inline(always)]
     fn write_prefix(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool) {
@@ -158,6 +190,9 @@ pub(super) struct FastStringifyCtx {
     obj_proto_has_to_json: bool,
     arr_proto_has_to_json: bool,
     all_ascii: bool,
+    pair_warmup: u8,
+    pair_misses: u8,
+    wrote_pair: bool,
     key_bytes: Vec<u8>,
     entries: Vec<CachedProp>,
     shape_inline: [(u32, CachedShape); SHAPE_INLINE_CAP],
@@ -180,6 +215,9 @@ impl FastStringifyCtx {
             obj_proto_has_to_json: true,
             arr_proto_has_to_json: true,
             all_ascii: true,
+            pair_warmup: 8,
+            pair_misses: 0,
+            wrote_pair: false,
             key_bytes,
             entries,
             shape_inline: [(u32::MAX, CachedShape::Unknown); SHAPE_INLINE_CAP],
@@ -417,11 +455,15 @@ pub fn json_stringify_full(
                 scratch.entries,
                 scratch.visiting,
             );
-            let res = if val_live.is_object()
+            let plain = val_live.is_object()
                 && json_stringify_obj::write_plain(
                     scope.vm_ref(), val_live, &mut buf, &mut ctx, &mut [HeapPtr32::NULL; 32], 0,
-                )
-            {
+                );
+            // A failed plain walk can still have populated the cache.
+            if ctx.wrote_pair {
+                scope.vm().caches_dirty |= crate::abi::JsonPair::DIRTY;
+            }
+            let res = if plain {
                 Ok(true)
             } else {
                 // A failed read-only walk leaves only private bytes and valid shape entries.
@@ -566,13 +608,17 @@ pub(super) fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json:
 
 #[inline(always)]
 pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
-    if n.is_finite() {
-        let i = n as i64;
-        if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
+    if n.abs() < 1_000_000_000_000_000.0 {
+        // SAFETY: the magnitude check excludes NaNs, infinities and
+        // everything outside the signed 64-bit conversion range.
+        let i = unsafe { n.to_int_unchecked::<i64>() };
+        if i as f64 == n {
             write_i64(out, i);
-        } else {
-            out.extend_from_slice(zmij_ecma::Buffer::new().format_finite(n).as_bytes());
+            return;
         }
+    }
+    if n.is_finite() {
+        out.extend_from_slice(zmij_ecma::Buffer::new().format_finite(n).as_bytes());
     } else {
         out.extend_from_slice(b"null");
     }
@@ -912,6 +958,35 @@ mod tests {
         let cycle = vm.get_global("looping");
         assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx, &mut parents, 0));
         assert!(json_stringify(&mut vm, cycle).is_err());
+    }
+
+    #[test]
+    fn numeric_pairs_survive_fallback_and_clear_on_reset() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let template = vm.capture_realm_template().unwrap();
+        let source = r#"
+            let visits = 0;
+            const p = [1.25, -0], list = [];
+            for (let i = 0; i < 16; i++) list.push(p);
+            list.push({get value() {
+                if (++visits > 1) throw Error("repeated getter");
+                p[0] = 4.5;
+                return p;
+            }});
+            globalThis.tree = list;
+        "#;
+        let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+        vm.run_module(bytes).unwrap();
+        let list = vm.get_global("tree");
+        let result = json_stringify(&mut vm, list).unwrap();
+        assert_eq!(
+            vm.format_value(result),
+            format!("[{}{{\"value\":[4.5,0]}}]", "[1.25,0],".repeat(16))
+        );
+        assert_ne!(vm.caches_dirty & crate::abi::JsonPair::DIRTY, 0);
+        assert!(vm.caches.json_pairs.iter().any(|e| e.get().len > 0));
+        vm.reset_from_template(&template).unwrap();
+        assert!(vm.caches.json_pairs.iter().all(|e| e.get().len == 0));
     }
 
     #[test]
