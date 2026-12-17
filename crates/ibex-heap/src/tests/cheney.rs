@@ -8,6 +8,8 @@ use super::*;
 fn adjacent_number_preserves_aliases_and_partial_minor_recovery() {
     struct Roots(Vec<HeapPtr32>);
     impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for ptr in &mut self.0 {
                 v.visit_ptr(ptr);
@@ -214,6 +216,8 @@ fn llp0028_001_cheney_scan_dedups_shapes_forwards_shared_cells_and_clears_rememb
         seen: Vec<u32>,
     }
     impl RootVisitor for ShapeCounter {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for r in &mut self.roots {
                 v.visit_value(r);
@@ -437,6 +441,8 @@ fn llp0028_001_corrupt_forwarding_self_cycle_poisons_heap() {
 fn exhausted_budget_collects_major_only_when_allocation_paid_for_it() {
     struct Roots(Vec<Value>);
     impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for r in &mut self.0 {
                 v.visit_value(r);
@@ -481,6 +487,8 @@ fn exhausted_budget_collects_major_only_when_allocation_paid_for_it() {
 fn nursery_grows_while_groups_bypass_it_until_the_next_major() {
     struct NoRoots;
     impl RootVisitor for NoRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, _: &mut dyn SlotVisitor) {}
     }
     let mut heap = Heap::new_with_profile(64 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
@@ -505,6 +513,8 @@ fn nursery_grows_while_groups_bypass_it_until_the_next_major() {
 fn compact_profile_keeps_fixed_nursery_and_immediate_old_release() {
     struct Roots(Vec<Value>);
     impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for r in &mut self.0 {
                 v.visit_value(r);

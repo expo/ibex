@@ -160,8 +160,9 @@ pub struct VmRoots {
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
-    /// Values whole-program AOT code keeps in static memory: address and count.
-    pub(crate) aot_handles: (*mut Value, usize),
+    pub(crate) aot_handles: (*mut Value, usize), // static values of whole-program AOT code
+    /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
+    pub(crate) active_coll_cursors: Vec<(HeapPtr32, HeapPtr32, u32)>,
 }
 
 include!("vm_config.rs");
@@ -561,6 +562,7 @@ impl Vm {
                 jit_root_active_len: 0,
                 aot_handles: (core::ptr::null_mut(), 0),
                 jit_handles: Vec::new(),
+                active_coll_cursors: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
             wk: WellKnownAtoms::default(),

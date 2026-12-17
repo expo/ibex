@@ -7,6 +7,8 @@ use crate::loop_opt::emit_unboxed_body;
 mod record_loop;
 #[path = "loop_opt_indexed.rs"]
 mod indexed;
+#[path = "method_copy.rs"]
+mod method_copy;
 #[path = "method_loop.rs"]
 mod method_loop;
 use record_loop::emit_rows;

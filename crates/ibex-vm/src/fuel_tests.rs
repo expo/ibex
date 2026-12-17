@@ -265,7 +265,6 @@ fn wide_captures_preserve_live_cells_and_overlapping_tail_on_resume() {
     }
 }
 
-#[cfg(all(feature = "jit", target_feature = "sse2"))]
 #[test]
 fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
     use ibex_value::{HostCap, MAX_SMALL_ID, SymbolId};
@@ -286,22 +285,19 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         read(s, cap, obj, s, cap, obj, s)();
         if (a !== s || b !== cap || c !== obj || d !== s ||
             e !== cap || f !== obj || g !== s) throw 1;
-        // A small integer and boxed number force fallback in the overlapping group.
+        // A small integer and boxed number exercise the mixed capture fallback.
         read(cap, s, s, cap, s, -7, 0.125)();
         "#,
         &Default::default(),
     )
     .unwrap();
-    let run = |vector| {
+    let run = |configure: &dyn Fn(&mut Vm)| {
         let mut vm = Vm::new(VmConfig {
             fuel_budget: 1,
             ..VmConfig::default()
         })
         .unwrap();
-        let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
-        if vector {
-            vm.state.jit_stubs = stubs.as_ptr();
-        }
+        configure(&mut vm);
         let cap = HostCap(MAX_SMALL_ID);
         let sym = SymbolId(MAX_SMALL_ID);
         vm.set_global("cap", Value::from_host_cap(cap)).unwrap();
@@ -323,7 +319,13 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         assert_eq!(vm.get_global("g").as_f64(), Some(0.125));
         (stops, vm.fuel_spent())
     };
-    assert_eq!(run(true), run(false));
+    let regular = run(&|_| {});
+    assert!(!regular.0.is_empty());
+    #[cfg(all(feature = "jit", target_feature = "sse2"))]
+    {
+        let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
+        assert_eq!(regular, run(&|vm| vm.state.jit_stubs = stubs.as_ptr()));
+    }
 }
 
 #[test]
@@ -1072,6 +1074,20 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             w.k = t & 1;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
+        // Fill each branch's cache in a different order with the same four receivers.
+        var pick = Wrapper.prototype.pick;
+        var rows = [{a: w, b: 10, k: 1, pick}, {b: 11, k: 0, pick, a: w},
+                    {pick, k: 1, b: 12, a: w}];
+        for (var i = 0; i < 36; ++i) {
+            var row = rows[i % 3];
+            row.k = i & 1;
+            if (row.pick() !== (row.k ? w : 10 + i % 3)) throw 11;
+        }
+        Object.defineProperty(rows[1], "b", {get() { throw 17; }});
+        rows[1].k = 1;
+        if (rows[1].pick() !== w) throw 12;
+        rows[1].k = 0;
+        try { rows[1].pick(); throw 13; } catch (e) { if (e !== 17) throw 14; }
         var a = list.data;
         a[0] = w;
         if (w.at(0) !== w || w.at(3) !== undefined || w.at(-1) !== undefined) throw 2;

@@ -4,8 +4,6 @@ use crate::analyze::DecodedOp::*;
 use crate::emit::EmitCtx;
 use std::fmt::Write;
 
-#[path = "recursive_entry.rs"]
-mod recursive_entry;
 
 pub(crate) fn at(ctx: &EmitCtx<'_>, idx: usize) -> Option<(String, usize)> {
     let code = &ctx.fa.insts[idx..];
@@ -151,7 +149,6 @@ pub(crate) fn at(ctx: &EmitCtx<'_>, idx: usize) -> Option<(String, usize)> {
 
 // Entry specializations run before normal bytecode emission.
 pub(crate) fn argument_fold(out: &mut String, ctx: &EmitCtx<'_>) -> Option<usize> {
-    recursive_entry::shared_instance(out, ctx);
     emit_fresh_spine(out, ctx);
     emit_short_fold(out, ctx)
 }

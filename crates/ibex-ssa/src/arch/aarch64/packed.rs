@@ -138,6 +138,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
+        run_checked(src, step, jit, |_| {})
+    }
+
+    fn run_checked(src: &str, step: u64, jit: bool, check: impl FnOnce(&Vm)) -> (String, Vec<u64>) {
         let code = ibex_compile::compile_source(
             src,
             &ibex_compile::CompileOptions {
@@ -185,6 +189,7 @@ mod tests {
             assert_eq!(roots, vm.state.jit_root_sp);
         }
         pauses.push(vm.fuel_spent());
+        check(&vm);
         (result.lock().unwrap().clone(), pauses)
     }
 
@@ -487,6 +492,168 @@ mod tests {
         }
         if std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none() {
             assert_eq!(iteration::EMITTED.get(), 7);
+        }
+    }
+
+    fn check_records(src: &str) {
+        for step in [1, 7, 19, 53, u64::MAX] {
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn record_factory_keeps_argument_order_and_constructor_result() {
+        call::CONSTRUCT_ARITIES.set(0);
+        check_records(r#"
+          var calls=0;
+          function Point(x,y,z){++calls;this.value=x+10*y+100*z;}
+          function subtract(a,b){
+            if(!a || !b) throw "missing point";
+            return new Point(a.x-b.x,a.y-b.y,a.z-b.z);
+          }
+          var a={x:9,y:2,z:5},b={x:4,y:3,z:7},sum=0;
+          for(var i=0;i<80;i++) sum+=subtract(a,b).value;
+          print(sum,calls);
+          try{subtract(null,b);}catch(e){print(e,calls);}
+          Point=function(x,y,z){
+            var o={value:x+y+z};
+            for(var k=0;k<4;k++) o.value+=k;
+            if(++calls===83) throw o.value;
+            return o;
+          };
+          try{for(var j=0;j<4;j++) print(subtract(b,a).value,calls);}
+          catch(e){print(e,calls);}
+        "#);
+        if std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CONSTRUCT_ARITIES.get() & (1 << 3), 0);
+        }
+    }
+
+    #[test]
+    fn record_comparison_retries_a_custom_type_test_once() {
+        call::TYPE_TEST.set(false);
+        check_records(r#"
+          var checks=0, calls=0;
+          function Cell(key,tail){this.key=key;this.tail=tail;}
+          function same(x,y){++calls;return x===y;}
+          function equal(a,b){
+            if(!(a instanceof Cell) || !(b instanceof Cell)) return false;
+            while(a && b){
+              if(!same(a.key,b.key)) return false;
+              a=a.tail;b=b.tail;
+            }
+            return a===b;
+          }
+          var a=new Cell(1,new Cell(3,null)),b=new Cell(1,new Cell(3,null));
+          for(var i=0;i<80;i++) if(!equal(a,b)) throw i;
+          print(equal(a,null),calls);
+          Object.defineProperty(Cell,Symbol.hasInstance,{value:function(x){
+            ++checks;if(x===b) throw "right";return true;
+          }});
+          try{equal(a,b);}catch(e){print(e,checks,calls);}
+        "#);
+        if std::env::var_os("IBEX_JIT_NO_RECORD_COMPARE").is_none() {
+            assert!(call::TYPE_TEST.get());
+        }
+    }
+
+    #[test]
+    fn record_writes_keep_overflow_values_and_live_descriptors() {
+        slot::RECORD_STORES.set(0);
+        check_records(r#"
+          "use strict";
+          function save(dst,wide,k){
+            for(var i=0;i<3;i++){
+              dst.x=wide.tail;
+              wide.tail=k;
+              k=(k*3+1)|0;
+            }
+          }
+          var a={x:0}, b={y:1,x:0}, wide={}, hits=0;
+          for(var i=0;i<36;i++) wide["p"+i]=i;
+          wide.tail=0;
+          for(var j=0;j<80;j++) save(j&1?a:b,wide,j);
+          print(a.x,b.x,wide.tail);
+          Object.defineProperty(b,"x",{set:function(v){hits+=v;}});
+          save(b,wide,42);print(hits,wide.tail);
+          Object.freeze(a);
+          try{save(a,wide,8);}catch(e){print(e instanceof TypeError,a.x,wide.tail);}
+          Object.freeze(wide);
+          try{save(b,wide,9);}catch(e){print(e instanceof TypeError,hits,wide.tail);}
+        "#);
+        if slot::enabled() {
+            assert_eq!(slot::RECORD_STORES.get(), 3);
+        }
+    }
+
+    #[test]
+    fn unpaid_inline_calls_keep_their_guards_across_refills() {
+        let src = r#"
+          var mode={left:1};
+          function Pair(a,b){this.a=a;this.b=b;this.d=1;}
+          Pair.prototype.dest=function(){return this.d==mode.left?this.a:this.b;};
+          Pair.prototype.src=function(){return this.d==mode.left?this.b:this.a;};
+          Pair.prototype.copy=function(){this.dest().x=this.src().x;};
+          var a={x:0}, b={x:1}, p=new Pair(a,b);
+          for(var i=0;i<ROUNDS;i++){b.x=i;p.copy();if(i%5==1)p.copy();}
+          print(a.x,b.x);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            slot::INLINE_CALLER.set(None);
+            // Vary call alignment across internal fuel slices. With a large
+            // grant dispatch can finish the unpaid call without a host pause.
+            let src = src.replace("ROUNDS", if step == u64::MAX { "92000" } else { "320" });
+            let actual = run_checked(&src, step, true, |vm| {
+                if step == u64::MAX && slot::enabled() {
+                    let id = slot::INLINE_CALLER.get().expect("expected caller write") as usize;
+                    let m = &vm.modules[0];
+                    assert!(m.jit_despec_pcs[id].is_empty());
+                    assert_eq!(m.jit_evictions[id], 0);
+                    assert!(m.jit_fns[id].is_some());
+                }
+            });
+            assert_eq!(actual, run(&src, step, false), "step {step}");
+        }
+    }
+
+    #[test]
+    fn method_calls_keep_receiver_and_effects_across_refills() {
+        let src = r#"
+          var calls=0, reads=0, blocked=2;
+          function Item(n){this.n=n;this.flag=0;this.next=null;}
+          Item.prototype.skip=function(){return (this.flag & blocked)!=0 || this.flag==1;};
+          function inc(){++calls; ++this.n;return this.next;}
+          Item.prototype.go=inc;
+          function Walk(head){this.head=head;this.item=null;this.last=0;}
+          Walk.prototype.run=function(){
+            this.item=this.head;
+            while(this.item!=null){
+              if(this.item.skip()) this.item=this.item.next;
+              else {this.last=this.item.n;this.item=this.item.go();}
+            }
+          };
+          var box=new Item(1), w=new Walk(box);
+          box.next=new Item(2);
+          for(var j=0;j<120;j++) w.run();
+          print(w.last,box.n,calls);
+          Item.prototype.go=function(){++calls;--this.n;return this.next;};
+          w.run(); print(w.last,box.n,calls);
+          Object.defineProperty(Item.prototype,'go',{get:function(){
+            if(++reads===2) throw this.n;
+            return inc;
+          }});
+          try{w.run();}catch(e){print(e,reads,calls,box.n);}
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::METHOD_EMITTED.set(false);
+            assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+            assert!(call::METHOD_EMITTED.get());
         }
     }
 

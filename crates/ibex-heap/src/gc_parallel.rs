@@ -13,7 +13,7 @@
 use super::*;
 use crate::cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind,
-    CollectionCell, DoubleArrayCell, FLAG_EXTERNAL, FLAG_FORWARDED, FLAG_HOST_ARENA,
+    CollectionCell, DoubleArrayCell, FLAG_COLL_HAS_ITER, FLAG_EXTERNAL, FLAG_FORWARDED, FLAG_HOST_ARENA,
     FLAG_REMEMBERED, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell,
     RegExpCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell,
     TypedArrayCell, UpvalCell, WeakRefCell, align8, closure_size, double_array_size, object_size,
@@ -46,6 +46,7 @@ struct WorkerOutput {
     large_shapes: Vec<u32>,
     marked_exts: Vec<u32>,
     special_cells: Vec<u32>,
+    flagged_colls: Vec<u32>,
 }
 
 struct WorkQueue {
@@ -537,6 +538,11 @@ impl<'a> WorkerState<'a> {
                 let cap = hdr.aux() as usize;
                 let sz = align8(object_size(cap as u16)) as u32;
                 self.record_shape(hdr.extra);
+                // Collapsing a Map/Set iterator rewrites retired arrays that other iterators share.
+                if unsafe { crate::gc_tombstone::is_iter_layout(p, hdr) } {
+                    self.out.special_cells.push(off);
+                    return sz;
+                }
                 unsafe {
                     let obj = &mut *(p as *mut ObjectCell);
                     self.visit_slot_ptr(&mut obj.overflow);
@@ -591,6 +597,9 @@ impl<'a> WorkerState<'a> {
                 align8(sz) as u32
             }
             _ => {
+                if matches!(kind, CellKind::Map | CellKind::Set) && (hdr.flags() & FLAG_COLL_HAS_ITER) != 0 {
+                    self.out.flagged_colls.push(off);
+                }
                 let sz = unsafe { cell_byte_size_from_hdr(p, hdr) }.unwrap_or(16);
                 let mut visitor = ParSlotVisitor { worker: self };
                 unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut visitor) };
@@ -746,11 +755,12 @@ impl Heap {
         roots: &mut dyn RootVisitor,
         weak_cells: &mut Vec<u32>,
         mut weak_refs: Option<&mut Vec<u32>>,
+        iters: &mut super::gc_snapshot::IterTrack,
         status: &mut u8,
     ) -> bool {
         #[cfg(not(target_endian = "little"))]
         {
-            let _ = (scan, to_start, to_end, from_bytes, seen_shapes, roots, weak_cells, weak_refs, status);
+            let _ = (scan, to_start, to_end, from_bytes, seen_shapes, roots, weak_cells, weak_refs, iters, status);
             return false;
         }
         #[cfg(target_endian = "little")]
@@ -851,6 +861,9 @@ impl Heap {
                     record_live_shape(seen_shapes, shape_id, roots);
                 }
                 special_cells.append(&mut out.special_cells);
+                for &off in &out.flagged_colls {
+                    iters.push_flagged(off);
+                }
             }
 
             // Process deferred WeakMap/WeakSet/WeakRef/NativeFn cells serially on main thread,
@@ -862,6 +875,15 @@ impl Heap {
                 }
                 let p = unsafe { self.cage.base_ptr().add(off as usize) };
                 let hdr = unsafe { *(p as *const CellHeader) };
+                if hdr.kind() == Some(CellKind::Object) {
+                    unsafe {
+                        crate::gc_tombstone::collapse_iter_obj_before_scan(self.cage.base_ptr(), HeapPtr32::new(off));
+                        let mut evac = super::gc_snapshot::MajorEvac::new(self, status);
+                        crate::gc_telemetry::scan_object_slots(p, hdr.aux(), &mut evac);
+                        iters.push_target(p);
+                    }
+                    continue;
+                }
                 self.scan_major_cell(
                     off,
                     hdr,
@@ -878,6 +900,7 @@ impl Heap {
                     seen_shapes,
                     roots,
                     weak_refs,
+                    iters,
                 }),
                 None,
                 status,

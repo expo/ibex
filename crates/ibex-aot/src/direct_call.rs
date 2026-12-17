@@ -50,7 +50,7 @@ impl crate::PreparedModule<'_> {
             has_pair: self.dispatch_ctors.iter().any(|&id| self.analyses[id as usize].as_ref().is_some_and(crate::capture_group::pair)),
             factories: crate::scalar_object::targets(&self.analyses),
             analyses: &self.analyses,
-            method_targets: &self.method_targets,
+            method_targets: &self.method_hints,
             spec_entries: use_spec.then(|| self.spec.as_ref().map(|s| &s.entries)).flatten(),
         }
     }

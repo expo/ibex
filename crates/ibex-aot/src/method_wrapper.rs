@@ -5,8 +5,6 @@
 use super::{DecodedOp::*, EmitCtx, FuncAnalysis};
 use crate::emit::loop_fast::Context;
 use std::fmt::Write;
-#[path = "method_copy.rs"]
-pub(crate) mod method_copy;
 #[path = "method_reader.rs"]
 mod method_reader;
 #[path = "method_trim.rs"]
@@ -165,7 +163,7 @@ pub(crate) fn wrapper(
                 let tail = allow_tail && i + 1 == body.len();
                 let candidates = ctx
                     .module
-                    .method_targets
+                    .method_hints
                     .get(&atom)?
                     .iter()
                     .copied()

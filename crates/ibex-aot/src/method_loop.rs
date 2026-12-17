@@ -6,7 +6,7 @@
 
 use super::{Action, Chunk, Context, FuncAnalysis, distinct_sites, eligible};
 use crate::analyze::DecodedOp::*;
-use crate::emit::emit_call::method_wrapper::{method_copy, wrapper};
+use crate::emit::emit_call::method_wrapper::wrapper;
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -78,7 +78,11 @@ fn access(
 }
 
 fn candidates<'a>(ctx: &'a Context<'_>, atom: u16) -> &'a [u32] {
-    if let Some(ids) = ctx.module.method_targets.get(&atom) {
+    let ids = ctx.module.method_targets.candidates(atom);
+    if !ids.is_empty() {
+        return ids;
+    }
+    if let Some(ids) = ctx.module.method_hints.get(&atom) {
         return ids;
     }
     let Some(name) = ctx
@@ -307,9 +311,9 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         })
     };
     let mut calls = String::new();
-    let mut copy = None;
     let prefix = ctx.prefix;
     let cost = len.len() + get.len() + 1;
+    let mut copy = None;
     let mut targets = Vec::new();
     for &id in candidates(ctx, action) {
         let Some(fa) = &ctx.module.analyses[id as usize] else {
@@ -327,7 +331,12 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         }
         // A short method over read-only leaves charges its own calls.
         let wrapped = wrapper(ctx, fa, &[], dst, false);
+        let copied = copy.is_none() && {
+            copy = super::method_copy::emit(ctx, fa, ic, cost);
+            copy.is_some()
+        };
         if wrapped.is_none()
+            && !copied
             && (!ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa))
         {
             continue;
@@ -339,7 +348,9 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         if let Some(code) = wrapped {
             calls.push_str("        if (!_wrapped)\n");
             calls.push_str(&code);
-            copy = copy.or_else(|| method_copy::emit(ctx, fa, ic, cost));
+            continue;
+        }
+        if copied {
             continue;
         }
         calls.push_str("        if (!_wrapped) do {\n");

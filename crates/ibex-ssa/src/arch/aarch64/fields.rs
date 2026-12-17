@@ -7,6 +7,64 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Arm64Emitter<'_> {
+    pub(super) fn numeric_field(&mut self, dst: ValId, obj: ValId, slot: u16, deopt: u32) {
+        // @ref LLP 0032.001#2.1 — a nonnumber replays the original guarded read.
+        let miss = self.alloc_deopt_stub(deopt);
+        let done = self.buf.new_label();
+        let other = self.buf.new_label();
+        let base = match self.lir.val_loc[obj.0 as usize] {
+            Loc::GpReg(r) => ALLOC_GP[r as usize],
+            _ => {
+                self.load_gp(X_SCR0, obj);
+                X_SCR0
+            }
+        };
+        let fp = match self.lir.val_loc[dst.0 as usize] {
+            Loc::FpReg(r) => ALLOC_FP[r as usize],
+            _ => D_SCR0,
+        };
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.add_x_uxtw(X_SCR0, X_CAGE, base);
+        a.ldr_w(
+            X_SCR0,
+            X_SCR0,
+            (OBJ_OFF_SLOTS + usize::from(slot) * 4) as u32,
+        );
+        const { assert!(SV_TAG_MASK == 7) }
+        a.and_w_low_three(X_SCR1, X_SCR0);
+        for cold in [false, true] {
+            if cold {
+                a.buf.set_section(Section::Far);
+                a.buf.bind(other);
+            }
+            let boxed = self.boxes_first != cold;
+            let tag = if boxed {
+                SV_TAG_BOXED_DOUBLE
+            } else {
+                SV_TAG_SMI
+            };
+            a.cmp_w_imm(X_SCR1, tag);
+            a.b_cond(ArmCond::Ne, if cold { miss } else { other });
+            if boxed {
+                // LDR W zero-extended the slot. The checked box tag is
+                // already part of the offset from the cage base.
+                a.add_x_imm(X_SCR0, X_SCR0, BD_OFF_VAL as u32 - SV_TAG_BOXED_DOUBLE);
+                a.ldr_d_reg(fp, X_CAGE, X_SCR0);
+            } else {
+                a.asr_w_imm(X_SCR0, X_SCR0, 3);
+                a.scvtf_d_w(fp, X_SCR0);
+            }
+            if cold {
+                a.b(done);
+            }
+        }
+        a.buf.set_section(Section::Hot);
+        a.buf.bind(done);
+        if fp == D_SCR0 {
+            self.store_fp(dst, fp);
+        }
+    }
+
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
         // The helper remains authoritative on any miss. In particular,
@@ -30,6 +88,17 @@ impl Arm64Emitter<'_> {
         EMITTED.set(EMITTED.get() | 1);
     }
 
+    pub(super) fn load_pic(&mut self, reg: u32, ic: u8) {
+        debug_assert!(u16::from(ic) < self.hir.num_ics);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_x(reg, X_VM, VM_OFF_FUNCS as u32);
+        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
+        a.add_x(reg, reg, X_SCR0);
+        a.ldr_x(reg, reg, FM_OFF_ICS as u32);
+        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
+        a.add_x(reg, reg, X_SCR0);
+    }
+
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
@@ -40,12 +109,8 @@ impl Arm64Emitter<'_> {
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(3, u64::from(atom));
-        a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(4, 4, X_SCR0);
-        a.ldr_x(4, 4, FM_OFF_ICS as u32);
-        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
-        a.add_x(4, 4, X_SCR0);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
         // The first sixteen bytes below the spills are reserved scratch.
         a.add_x_imm(5, X_SP, 0);
         self.emit_call_helper(JitHelperId::CompactGetById);

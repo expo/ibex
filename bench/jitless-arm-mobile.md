@@ -2,6 +2,168 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## JIT-less ARM64 throughput against the 1.67× target
+
+The latest four-platform comparison includes Map and Set compaction and counts how many applications reach 1.67×. [Current main and array append measurements](#array-append-and-the-map-and-set-compaction-release)
+
+We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
+
+| Platform | Capture build vs. original | Capture build vs. previous release settings | Capture build vs. freshly trained control | Apps at or above 1.67× |
+|---|---:|---:|---:|---:|
+| Pixel 10a, Android 16 | 1.442× (1.429–1.455) | 1.018× (1.010–1.027) | 1.005× (0.998–1.012) | 2/13 |
+| Pixel 5, Android 14 | 1.627× (1.550–1.712) | 1.075× (1.005–1.145) | 1.030× (0.982–1.078) | 3/13 |
+| M6 mini D, macOS | 1.529× (1.522–1.534) | 1.007× (1.005–1.010) | 1.006× (1.004–1.008) | 3/13 |
+| M6 mini E, iOS 27.3 Simulator | 1.532× (1.511–1.553) | 1.025× (1.017–1.035) | 1.012× (1.001–1.023) | 4/13 |
+
+Android used normal scheduling for this table. The Apple comparator with previous settings used the existing release profiles. For the freshly trained comparison, each C profile came from the corresponding interpreter source. Apple builds used M6 iOS Simulator training, Android builds used Pixel 10a training, and each platform held its Rust profile fixed across the two freshly trained builds. The canonical profile schedule ran 26 distinct workloads, with all 13 scored applications excluded. Intervals resample complete rounds and give each app equal weight.
+
+| Workload vs. original | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| Delaunay and RBush | 1.105× | 1.147× | 1.051× | 1.067× |
+| MessagePack, XML and CSV | 1.145× | 1.204× | 1.148× | 1.152× |
+| MiniSearch | 1.264× | 1.289× | 1.274× | 1.268× |
+| React server rendering | 1.444× | 1.549× | 1.420× | 1.434× |
+
+Across the four platforms the original fixed-profile decoder experiment increased React server-rendering throughput by 5.1%, 4.7%, 8.1%, 8.6% on Pixel 10a, Pixel 5, macOS and iOS Simulator, respectively. The Android decoder experiment used CPU 7 on each phone. A diagnostic run of the control counted 5,000,454 scalar symbol or capability decodes in React server rendering. Expanding those tags alongside objects and cells in a four-slot group reduced that count to 256,608 with the same workload and output. A differential test checked 1,822,500 expanded registers against the scalar decoder, including both maximum IDs, mixed groups, tails, unsigned pointer offsets and boxed NaN.
+
+Forward branch inversion reduced total bytecode size by 484 bytes across nine changed applications. Guarded Math fast paths, executing a following literal after an indexed read, and BOLT post-link layout each failed to deliver a consistent suite gain. BOLT sampled 128 checked training processes on the Pixel 10a. Its whole-executable rewrite failed on a computed dispatch target. The measured rewrite preserved the dispatcher and changed the layout of 17 other profiled functions.
+
+On the Pixel 10a, MessagePack encoding and decoding consumed 75.9% of the measured codec phases, queries consumed 74.7% of MiniSearch, and triangulation plus nearest-point lookup consumed 73.6% of the spatial workload. On the M6, indexed reads accounted for 883 of 3,892 exclusive CPU samples in the spatial app. See the per-app results for differences across workloads and platforms. These iOS measurements used a simulator. Physical iPhone throughput is unmeasured.
+
+For this revision, extract `bench/profiles-jitless-arm-symbol-captures.tar.gz` in the Android and Apple build commands below. It contains the measured Android and iOS Simulator Clang and Rust profiles. The results file includes executable and bytecode hashes, all timed launches, run order, device conditions, diagnostics, candidate patches and suite checks. [Measured profiles](profiles-jitless-arm-symbol-captures.tar.gz) · [Measurements and validation](results-jitless-arm-67-percent.json)
+
+### Dispatching through a static branch table
+
+On the M6, 9.2–21.9% of exclusive samples from five apps landed on instructions that load an opcode byte, load its handler address or branch to it. These samples identify where execution paused. They do not measure branch misses or the time a different dispatch implementation would save.
+
+We measured a build that replaced each pointer-table lookup with address arithmetic into 256 eight-byte slots. Each slot contains an AArch64 branch-target instruction and a direct branch to the original handler. A matched control used the original pointer lookup at the same sites. The two assembly variants differed only in the dispatch instruction, the table entries and their section. The M6 ran 12 paired rounds. Each physical phone ran nine on CPU 7. All 13 applications ran in each round.
+
+| Platform | Static branches vs. matched pointer lookup | Static branches vs. release |
+|---|---:|---:|
+| M6 mini D | 0.966× (0.963–0.968) | 0.961× (0.957–0.965) |
+| Pixel 5 | 0.916× (0.911–0.921) | 0.904× (0.901–0.907) |
+| Pixel 10a | 0.956× (0.954–0.958) | 0.953× (0.951–0.955) |
+
+All three paired comparisons favored the pointer table. The release retains that implementation. [Dispatch samples, matched assembly comparison and complete timings](results-jitless-arm-67-percent.json)
+
+### Indexed reads, loop constants and profile weights
+
+In one checked spatial run, the interpreter completed 17,047,665 indexed reads from typed arrays. Multiplication immediately preceded 3.6 million of them, and subtraction immediately followed 3.0 million. We tested handling a literal multiplier and optional offset together, and handling a subtraction or a second indexed read after the first typed read. Each variant preserves the ordinary element checks and register writes. The two Android interpreter variants each used a Clang profile collected on the Pixel 10a from that variant. Each profile used the same 32 training runs and excluded the 13 scored apps. macOS used the existing release profile.
+
+| Change vs. shipping interpreter and bytecode | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| Literal multiply and offset | 1.000× | 0.997× | 1.000× | — |
+| Subtraction or second read | 0.997× | 0.999× | 1.002× | — |
+| Hoist repeated loop constants | 0.999× | 1.002× | 0.986× | 0.982× |
+| Reuse an existing register constant | 1.000× | 1.000× | 0.988× | — |
+
+Loop hoisting saved 1,221 bytes across 11 applications and widened 182 function frames. Reusing constants within a basic block saved 136 bytes across eight applications without widening any frames. In checked runs the two compilers removed 26.3 million and 8.0 million interpreter dispatches respectively. Both produced slower MiniSearch bytecode on the M6.
+
+On two M6 minis we isolated two loads of the number one in the MiniSearch inner loop. Redirecting three additions to an existing register preserved throughput. Replacing both dead loads with zero at the same positions also preserved throughput. Moving both loads after the additions kept the loop the same size and lowered throughput by 14.5% and 16.3%. Removing the loads lowered throughput by 14.1% and 15.3% in the first 24-round comparison. Instruction placement mattered even with identical useful arithmetic, output and fuel.
+
+On M6 E and F, moving only the second dead literal one instruction earlier, with the original registers and the rest of the loop held fixed, reduced MiniSearch throughput by 10.5% and 9.3%. Handling a numeric addition directly after a successful typed read gave 0.998× (0.995–1.000) on the full suite with stock bytecode. Extending the JIT-less macOS interpreter to handle up to two numeric additions immediately after loading the number one gave 1.001× (0.999–1.004), 1.002× (0.999–1.005), 1.001× (0.999–1.004) on D, E and F respectively.
+
+A separate experiment kept the interpreter source and Rust profile fixed. One byte-array training program contributed 27.3% of Android dispatcher block counts. We used those counts to give shorter non-boot programs more weight in the existing Android and Apple C profiles. The two schemes weighted runs by the square root or the full inverse of their relative count, rounded and capped at 64. Boot runs kept their original weights. The measurements record all 32 weights in schedule order.
+
+| C training weights vs. shipping profile | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 |
+|---|---:|---:|---:|
+| Square root | 1.002× (1.000–1.004) | 1.004× (1.002–1.006) | 0.995× (0.989–1.000) |
+| Full inverse | 1.004× (1.003–1.005) | 1.002× (1.001–1.004) | 0.994× (0.990–0.999) |
+
+With normal device scheduling, each phone ran 16 paired rounds of the original build, the shipping build and both profile variants. M6 mini F ran a fresh 16-round comparison of the two releases. The iOS Simulator figures come from the 12-round loop-constant study on M6 mini E. The last column counts individual applications meeting 1.67× on the shipping build.
+
+| Platform | Shipping vs. original | Square root vs. shipping | Full inverse vs. shipping | Apps at 1.67× |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 1.431× (1.421–1.441) | 1.004× (0.996–1.012) | 1.003× (0.993–1.012) | 2/13 |
+| Pixel 5 | 1.520× (1.434–1.610) | 1.034× (0.967–1.102) | 1.005× (0.947–1.064) | 3/13 |
+| macOS M6 F | 1.531× (1.526–1.535) | — | — | 3/13 |
+| iOS 27.3 Simulator | 1.522× (1.502–1.546) | — | — | 4/13 |
+
+This follow-up includes 10,452 timed launches across the full suite and 528 in the MiniSearch controls. The Pixel 5 point estimate varied from 1.627× in the earlier release comparison to 1.520× here using the same executable. The two paired intervals overlap.
+
+The retained release uses the existing interpreter, compiler and training weights. The reweighted profiles improved fixed-core Android throughput by 0.2–0.4%. Under normal scheduling, the paired intervals for both alternatives on each phone included the shipping profile.
+
+[Application timings, benchmark order, candidate patches, profile weights and checks](results-jitless-arm-67-percent.json)
+
+### Property reads and function calls on ARM64
+
+An instrumented run counted 82,244,826 named property reads. Only 14,372 entered the slow named-read handler. Of 21,742,201 method lookups, 21,864 entered the slow lookup helper. Among 32,570,251 same-module closure calls, 10,254,195 began by loading `this` and 15,117,352 began by loading captured values. These counts include startup and warmup.
+
+| Change from shipping call dispatch | M6 D | Pixel 10a, CPU 7 | Pixel 5, CPU 7 |
+| --- | ---: | ---: | ---: |
+| Dispatch from loading `this` directly to a following named read | 1.002× (1.000–1.004) | 0.992× (0.990–0.994) | 0.988× (0.987–0.989) |
+| Share register initialization and frame entry across calls | 0.995× (0.993–0.997) | 0.996× (0.993–0.999) | 0.986× (0.984–0.988) |
+| Also dispatch directly to three common first instructions | 0.988× (0.985–0.992) | 0.997× (0.995–0.999) | 0.991× (0.990–0.993) |
+
+A separate interpreter recognized three complete function bodies during verification. The first version required a zero flags word and executed no shortcuts in these applications. The revised version accepted ordinary non-constructible methods and checked the live closure, stack space and remaining fuel. It returned the first argument directly 378,336 times, subtracted two cached numeric fields 797,002 times and returned a numeric field plus one 414,104 times. All hits came from Prettier, the codec workload and the spatial workload. Accessors, changed shapes and other cases requiring coercion used the ordinary interpreter.
+
+We then included the JSON serialization changes from `f86643e4` in both builds. The table compares their JIT-less application throughput with the original interpreter at `e4126815`. Android used normal scheduling. The final column counts individual apps reaching 1.67× on current main.
+
+| Platform | Main vs. original | Short calls vs. main | Spatial app, short calls vs. main | Apps ≥1.67× on main |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.454× (1.441–1.468) | 0.987× (0.973–1.002) | 1.003× | 2/13 |
+| Pixel 5 | 1.614× (1.526–1.698) | 1.043× (0.972–1.123) | 0.994× | 3/13 |
+| M6 F, macOS | 1.545× (1.541–1.549) | 1.001× (0.999–1.004) | 1.005× | 3/13 |
+| M6 E, iOS 27.3 Simulator | 1.551× (1.523–1.580) | 1.000× (0.982–1.020) | 1.004× | 4/13 |
+
+One executable also ran with the three recognized bodies enabled and disabled at verification time. Both modes used identical bytecode, build profiles and executable hashes. The following comparisons show the effect of executing the shortcuts with code layout held fixed.
+
+| Platform | All 13 apps, enabled vs. disabled | Spatial | Codecs | Prettier |
+| --- | ---: | ---: | ---: | ---: |
+| M6 D | 1.003× (1.001–1.005) | 1.014× | 1.008× | 1.004× |
+| Pixel 10a, CPU 7 | 1.002× (0.998–1.005) | 1.012× | 1.005× | 0.998× |
+| Pixel 5, CPU 7 | 0.986× (0.973–0.997) | 1.043× | 1.074× | 1.017× |
+
+Three interpreter paths covered 1,522,319 of the 1,589,442 observed shortcuts. Limiting the checks to the one-argument call, two-argument call and getter paths measured 0.999× (0.997–1.003) on M6 D, 1.001× (0.999–1.003) on Pixel 10a and 0.997× (0.990–1.006) on Pixel 5 against current main. Both Android comparisons used CPU 7. This screen retained the existing release profiles.
+
+The source-matched broad call build also measured 1.001× (0.998–1.003) against main on M6 D, 0.997× (0.995–1.000) on Pixel 10a CPU 7 and 0.989× (0.966–1.011) on Pixel 5 CPU 7.
+
+On the Pixel 5, the broad shortcut build reached a point estimate of 1.683× (1.612–1.749) versus the original interpreter. Its paired interval against current main was 0.972–1.123× under normal scheduling. Main retains the shipping dispatch and frame entry. The Pixel 10a still needs 14.9% more throughput to reach 1.67× over all 13 apps.
+
+An independent M6 E run measured main at 1.546× the original (1.535–1.558) and 1.006× the pre-JSON control (1.002–1.011). Across these studies, 11,882 scored processes ran across the 13 workloads in paired rounds. The 95% bootstrap intervals resample complete rounds and weight every app equally. Each scored process checked the result sequence, checksum, iteration count and deterministic fuel. The candidate C profile used 32 additional checked launches on 26 held-out programs per platform. Android trained on the Pixel 10a, and Apple trained on the iOS Simulator. The original and integrated controls retained their release profiles. [Measurements, profiles, source patches and correctness checks](results-jitless-arm-67-percent.json)
+
+The shared native-call handler received 2,711,019 calls to `Array.prototype.push` across all 13 apps. Of those, 1,985,630 came through the one-argument call instruction with an explicit receiver. The existing array helper completed 2,709,155 calls, and 217,069 calls needed more capacity. The time spent entering the helper and growing arrays remains unmeasured.
+
+After the guarded string-loop JIT changes landed at `2c96a31c`, fresh JIT-less builds for macOS, Android and iOS Simulator matched the timed main binaries byte for byte.
+
+### Array append and the Map and Set compaction release
+
+We timed three changes to native array append on the 13 applications at `253cd410`. Each app ran 12 paired rounds. The Android phones used CPU 7. Values are throughput relative to the shipping append path, with paired 95% bootstrap intervals.
+
+| Change | Pixel 10a | Pixel 5 | M6 D |
+| --- | ---: | ---: | ---: |
+| Write one item directly inside the helper | 1.000× (0.998–1.002) | 0.995× (0.989–1.001) | 1.002× (0.998–1.006) |
+| Append inside the resolved one-argument call instruction | 0.994× (0.992–0.997) | 0.975× (0.957–0.993) | 1.001× (0.996–1.006) |
+| Reserve more slots when growing a small array | 1.000× (0.998–1.002) | 0.981× (0.962–0.997) | 1.001× (0.998–1.006) |
+
+The larger reserve reduced successful nursery backing-store replacements from 215,236 to 151,539 and bytes copied from 8,710,480 to 5,590,868. It increased bytes written to initialize unused packed slots from 3,595,456 to 5,771,144. The spatial app collected the nursery four times instead of five. React DOM collected it 31 times instead of 30. All three experiments passed 195 compatibility cases and 88 GC-stress repeats. A separate 27-case fixture matched Node, including prototype setters and non-writable array length. Six finite fuel grants gave the same outputs and exit statuses in normal and GC-stress modes.
+
+Main incorporated Map and Set compaction at `338f7a3f`. Each platform ran 18 paired rounds comparing the original interpreter, the preceding release and the integrated interpreter. Android used normal scheduling. The final column counts individual applications reaching 1.67×.
+
+| Platform | Integrated vs. original | Integrated vs. preceding release | Apps ≥1.67× |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.444× (1.433–1.455) | 1.010× (1.003–1.016) | 2/13 |
+| Pixel 5 | 1.629× (1.551–1.710) | 1.022× (0.953–1.097) | 3/13 |
+| M6 D, macOS | 1.544× (1.541–1.548) | 1.002× (0.999–1.004) | 3/13 |
+| M6 E, iOS 27.3 Simulator | 1.533× (1.516–1.549) | 0.998× (0.983–1.013) | 4/13 |
+
+The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.6%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+
+Across both timing studies, 4,680 scored processes checked their complete result sequences and deterministic fuel. The JIT-less binaries rebuilt at `f60f874b` matched the timed integrated binaries byte for byte on all three targets. [Timings, experiment patches, allocation counts and CPU samples](results-jitless-arm-67-percent.json)
+
+## Confirmation after the RegExp and classic-script changes
+
+We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
+
+| Platform | Throughput vs. original `e4126815` | Throughput vs. previous release `8bf3d81e` |
+|---|---:|---:|
+| Pixel 5, Android 14 | 1.577× (1.471–1.694) | 1.103× (1.002–1.206) |
+| Pixel 10a, Android 16 | 1.423× (1.401–1.439) | 0.999× (0.982–1.018) |
+| M6 mini D, macOS | 1.519× (1.509–1.531) | 1.001× (0.993–1.009) |
+| M6 mini E, iOS 27.3 Simulator | 1.472× (1.443–1.493) | 1.002× (0.979–1.029) |
+
+Ratios give each of the 13 applications equal weight. Parentheses show round-resampled 95% intervals. Android and iOS use the same profile archive as the previous release. LLVM discarded stale counter records where control flow changed. The Android package reproduced byte for byte from its archived recipe. Both physical phones and the installed iOS 26.5 Simulator app repeated the compatibility and GC-stress checks. The physical iPhone build awaits signing and device validation. Subsequent changes to decimal conversions and native calls have a separate [M6 measurement](js-engines-m6.md). [Raw timings, profile diagnostics and package hashes](results-jitless-arm-main-confirmation.json)
+
 ## Integrated root-key predictor
 
 The upstream interpreter at `7374d705` includes the reserved root-key predictor from `ecce5160` and the subsequent built-in and string fixes. We rebuilt all 13 applications with the integrated compiler. All bytecode files matched those from `3caaac37`. The Android and simulator results use the selected mobile package on each platform.
@@ -236,13 +398,13 @@ cargo build --locked --release --no-default-features -p ibex-cli --bin ibex3 --t
 
 ### Using the measured profiles
 
-The four indexed LLVM profiles used for the selected Android and iOS packages are available directly in the repository. The Android pair comes from the physical Pixel 10a. The iOS pair comes from the M6 simulator study. Each raw results file records SHA-256 hashes for the archive and its individual members. [Measured Android and iOS profiles](profiles-jitless-arm-268ac0cb.tar.gz)
+The selected Android and iOS packages at `677cd9f2` use the `7374d705` profile archive. To reproduce the older `268ac0cb` experiment, substitute its archive in the extraction command. The Android pair comes from the physical Pixel 10a. The iOS pair comes from the M6 simulator study. Each raw results file records SHA-256 hashes for the archive and its individual members. [Release profiles](profiles-jitless-arm-7374d705.tar.gz) and [earlier profiles](profiles-jitless-arm-268ac0cb.tar.gz)
 
 For Android, set `NDK_BIN` to the r29 NDK toolchain bin directory and `CLANG23` to the absolute path of upstream Clang 23.1.6. Run the following commands from the repository root with Rust 1.99.1 and its Android ARM64 target installed.
 
 ```sh
 measured=$(mktemp -d)
-tar -xzf bench/profiles-jitless-arm-268ac0cb.tar.gz -C "$measured"
+tar -xzf bench/profiles-jitless-arm-7374d705.tar.gz -C "$measured"
 export NDK_BIN CLANG23
 unset IBEX_PGO_GEN
 cat > "$measured/clang-android" <<'SH'
@@ -267,7 +429,7 @@ export CARGO_TARGET_DIR="$measured/build"
 cargo build --release --locked --no-default-features --target aarch64-linux-android -p ibex-cli --bin ibex3
 ```
 
-The selected Android executable has SHA-256 `4d8d7345458311ce90770871cad1d613ca793a68e7f1c563e307960c20870647`. For either Apple target, use `ios-simulator/clang.profdata` and `ios-simulator/rust.profdata` with the iOS build instructions below.
+The selected Android executable at `677cd9f2` has SHA-256 `21e285d2a01fda12ac57dbbd03c60ea6f2c29aca52a53367da0db562c56ef25b`. For either Apple target, use `ios-simulator/clang.profdata` and `ios-simulator/rust.profdata` with the iOS build instructions below.
 
 ### Matched LLVM 23 C training for Android
 

@@ -1,13 +1,12 @@
-//! @ref LLP 0004#closure-and-argument-groups-2026-12-12 — specialize
+//! @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — specialize
 //! only a side-effect-free prefix, retaining the normal control flow on a miss.
 use crate::analyze::DecodedOp::*;
 use crate::emit::EmitCtx;
 use std::fmt::Write;
 
 // Two consecutive positive instanceof branches on the same global can
-// share the constructor lookup. The direct helper proves an ordinary
-// object with exactly the constructor's prototype, so a second ordinary
-// object with that prototype must satisfy the same check.
+// share the constructor lookup. Ordinary objects with the same immediate
+// prototype follow the same chain, even for an inherited match.
 pub(super) fn shared_instance(out: &mut String, ctx: &EmitCtx<'_>) -> Option<()> {
     let f = ctx.fa;
     if f.meta.flags != 0 || !f.handlers.is_empty() || ctx.frame_backed {
@@ -49,15 +48,17 @@ pub(super) fn shared_instance(out: &mut String, ctx: &EmitCtx<'_>) -> Option<()>
     let primitive_reject = x == 1
         && y == 0
         && matches!((f.insts.get(miss).map(|p|p.op),f.insts.get(miss+1).map(|p|p.op)),(Some(LoadFalse(d)),Some(Ret(r))) if d==r);
-    let region = record_region(ctx, x, y, end, primitive_reject).unwrap_or_default();
+    let region = record_region(ctx, x, y, end, primitive_reject)?;
+    // Mega lookup returns 2 for a getter closure. Only 1 supplies the value.
     writeln!(out,"    do {{ /* shared instanceof guards */
         if ((r{x}&PTAG_MASK)!=PTAG_OBJECT || (r{y}&PTAG_MASK)!=PTAG_OBJECT) break;
         const uint8_t *a=cage+(uint32_t)r{x}, *b=cage+(uint32_t)r{y};
         if (*b!=CELL_OBJECT || *a!=CELL_OBJECT || rd_u32(a+OFF_OBJ_PROTO)!=rd_u32(b+OFF_OBJ_PROTO)) break;
         const uint8_t *g=cage+vm->global_obj;
         uint64_t cv; uint32_t ok;
+        if (!rd_u32(g+4)) break;
         if (!inline_pic_get_own_props(cage,vm->global_obj,&ics[{ic}],&cv) &&
-            !{prefix}_global_own_get(vm,cage,g,rd_u32(g+4),rd_u32(g)>>16,{atom}u,&cv)) break;
+            {prefix}_try_mega_get(vm,cage,g,rd_u32(g+4),rd_u32(g)>>16,{atom}u,&cv)!=1) break;
         if (!aot_instanceof_direct(vm,cage,r{x},cv,&ok) || !ok) break;
 {region}        r{ctor}=cv; r{dst}=ETAG_TRUE; goto L_pc_{end};
     }} while (0);").ok()
@@ -75,7 +76,7 @@ fn record_region(
     primitive_reject: bool,
 ) -> Option<String> {
     use crate::analyze::{RegSet, op_use_def};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     let f = ctx.fa;
     let first = *f.pc_to_idx.get(&start)?;
@@ -84,7 +85,7 @@ fn record_region(
     }
     let mut reachable = BTreeSet::from([first]);
     let mut body = String::new();
-    let mut fields = BTreeMap::new();
+    let mut fields = BTreeSet::new();
     let mut joins = BTreeSet::new();
     let mut loads = 0;
     let mut returns = 0;
@@ -107,7 +108,7 @@ fn record_region(
                 if joins.first().is_some_and(|&target| target <= pc) {
                     return None;
                 }
-                if fields.insert(atom, ic).is_none() {
+                if fields.insert(atom) {
                     writeln!(
                         body,
                         "            const PicEntry *e{atom}=ics[{ic}].entries;
@@ -135,7 +136,7 @@ fn record_region(
                 // Raw identity works for pairs of object references.
                 // A comparison with null needs no other type proof.
                 if !nulls.contains(a) && !nulls.contains(b) {
-                    writeln!(body, "            if ((v[{a}]|v[{b}])&7u) break;").ok()?;
+                    writeln!(body, "            if ((v[{a}]|v[{b}])&STAG_MASK) break;").ok()?;
                 }
                 let op = if matches!(inst.op, StrictEq { .. } | JStrictEq { .. }) {
                     "=="
@@ -216,7 +217,7 @@ fn reject_child(
     if f.meta.num_params != 2 {
         return None;
     }
-    let op = |n: usize| Some(f.insts.get(n)?.op);
+    let op = |n: usize| f.insts.get(n).map(|ins| ins.op);
     let returns_false = |j| matches!((op(j), op(j + 1)), (Some(LoadFalse(d)),Some(Ret(r))) if d==r);
     let GetById {
         obj: p,
@@ -244,7 +245,8 @@ fn reject_child(
     else {
         return None;
     };
-    if !matches!((p, q), (0, 1) | (1, 0))
+    if target <= f.insts[first + 2].pc
+        || !matches!((p, q), (0, 1) | (1, 0))
         || key != key2
         || a == b
         || (a, b) != (left, right)
@@ -282,7 +284,9 @@ fn reject_child(
     else {
         return None;
     };
-    if key != k
+    if !f.live_in[i].contains(x)
+        || !f.live_in[i].contains(y)
+        || key != k
         || key != l
         || fun == x
         || fun == y
@@ -297,34 +301,43 @@ fn reject_child(
     match (op(i + 4)?, op(i + 5)?) {
         (Ret(result), _) if result == dst => {}
         (LoadFalse(z), JStrictEq { a, b, target })
-            if z != dst && (a, b) == (dst, z) && returns_false(*f.pc_to_idx.get(&target)?) => {}
+            if target > f.insts[i + 5].pc
+                && z != dst
+                && (a, b) == (dst, z)
+                && returns_false(*f.pc_to_idx.get(&target)?) => {}
         _ => return None,
     }
     let prefix = ctx.prefix;
-    let n = f.meta.num_regs;
-    let allow_smi = u8::from(primitive_reject);
+    let n = f.meta.num_regs.max(24);
+    // A primitive may skip the second test only when the first argument
+    // tested is an ordinary instance and the second miss returns false.
+    let primitive_miss = if primitive_reject {
+        "if ((cx & STAG_MASK) != STAG_SMI) break;"
+    } else {
+        "break;"
+    };
     Some(format!("            do {{ /* shared recursive predicate */
-                if (((v[{x}]|v[{y}])&7u) || budget<=1u || vm->fuel_remaining_u64!=UINT64_MAX ||
+                if (((v[{x}]|v[{y}])&STAG_MASK) || budget<=1u || vm->fuel_remaining_u64!=UINT64_MAX ||
                     vm->gc_stress || vm->aot_depth>=IBEX_AOT_MAX_DEPTH || fp+1>=vm->frames_end ||
                     vm->reg_stack_end-(fp->regs+fp->num_regs)<{n}) break;
                 const uint8_t *u=cage+v[{x}], *w=cage+v[{y}];
                 if (*u!=CELL_OBJECT || *w!=CELL_OBJECT || rd_u32(u+4)!=sh || rd_u32(w+4)!=sh ||
                     (rd_u32(u)>>16)<width || (rd_u32(w)>>16)<width) break;
                 uint32_t off=OFF_OBJ_SLOTS+4u*e{key}->slot, cx=rd_u32(u+off), cy=rd_u32(w+off);
-                if(cy&7u) break;
+                if(cy&STAG_MASK) break;
                 w=cage+cy;
                 if(*w!=CELL_OBJECT || rd_u32(w+4)!=sh || (rd_u32(w)>>16)<width ||
                     rd_u32(w+OFF_OBJ_PROTO)!=rd_u32(a+OFF_OBJ_PROTO)) break;
-                if(!(cx&7u)) {{
+                if(!(cx&STAG_MASK)) {{
                     u=cage+cx;
                     if(*u!=CELL_OBJECT || rd_u32(u+4)!=sh || (rd_u32(u)>>16)<width ||
                         rd_u32(u+OFF_OBJ_PROTO)!=rd_u32(a+OFF_OBJ_PROTO)) break;
                     uint32_t h1=rd_u32(u+off), h2=rd_u32(w+off);
-                    if(((h1|h2)&7u) || h1==h2) break;
-                }} else if(!{allow_smi} || (cx&7u)!=STAG_SMI) break;
+                    if(((h1|h2)&STAG_MASK) || h1==h2) break;
+                }} else {primitive_miss}
                 uint64_t self;
                 if(!inline_pic_get_own_props(cage,vm->global_obj,&ics[{ic}],&self) &&
-                   !{prefix}_global_own_get(vm,cage,g,rd_u32(g+4),rd_u32(g)>>16,{atom}u,&self)) break;
+                   {prefix}_try_mega_get(vm,cage,g,rd_u32(g+4),rd_u32(g)>>16,{atom}u,&self)!=1) break;
                 if(self!=fp->closure || (self&PTAG_MASK)!=PTAG_OBJECT) break;
                 --budget; SAVE_BUDGET(); *out_ret=ETAG_FALSE; return DISPATCH_OK;
             }} while(0);\n"))

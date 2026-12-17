@@ -9,6 +9,8 @@ fn pretenure_credit_survives_transient_minor_gc_and_major_reports_all_live_shape
         shapes: Vec<u32>,
     }
     impl RootVisitor for ShapeRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             for val in &mut self.vals {
                 visitor.visit_value(val);
@@ -131,6 +133,8 @@ fn parallel_major_gc_preserves_large_graph_shapes_externals_and_ephemerons() {
         shapes: Vec<u32>,
     }
     impl RootVisitor for ShapeRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for val in &mut self.vals {
                 v.visit_value(val);
@@ -245,7 +249,7 @@ fn parallel_major_gc_preserves_large_graph_shapes_externals_and_ephemerons() {
         (*c).proto = HeapPtr32::NULL;
         (*c).entries = wm_entries;
         (*c).props = HeapPtr32::NULL;
-        (*c).clear_epoch = 0;
+        (*c).reserved = 0;
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
     }

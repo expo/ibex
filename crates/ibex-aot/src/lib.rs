@@ -13,6 +13,7 @@ pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;
 mod method_chain;
+mod method_targets;
 mod closed_world;
 mod typed;
 mod whole;
@@ -43,6 +44,7 @@ mod loop_opt_str;
 mod loop_opt_typed;
 pub mod num_opt;
 pub mod pgo_feedback;
+mod recursive_entry;
 pub mod report;
 pub mod select;
 mod select_measure;
@@ -141,7 +143,9 @@ struct PreparedModule<'a> {
     dispatch_ctors: Vec<u32>,
     dispatch_ctor_set: std::collections::BTreeSet<u32>,
     compiled_fns: std::collections::BTreeSet<u32>,
-    method_targets: std::collections::BTreeMap<u16, Vec<u32>>,
+    /// Candidates by property name, also for methods outside prototype assignments.
+    method_hints: std::collections::BTreeMap<u16, Vec<u32>>,
+    method_targets: method_targets::MethodTargets,
     unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32>,
     unique_ctor_by_name: std::collections::BTreeMap<&'a [u8], u32>,
     upval_fn_hints: std::collections::BTreeMap<(u32, u8), u32>,
@@ -294,7 +298,8 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             }
         }
     }
-    let method_targets = direct_call::infer_method_targets(&view, nf, &analyses, &compiled_fns);
+    let method_hints = direct_call::infer_method_targets(&view, nf, &analyses, &compiled_fns);
+    let method_targets = method_targets::MethodTargets::infer(&view, &analyses);
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled, opts.whole) } else { None };
     Ok(PreparedModule {
@@ -302,6 +307,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         hash,
         nf,
         compiled,
+        method_hints,
         method_targets,
         analyses,
         inline_leaves,
@@ -540,7 +546,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
-    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
+    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     let certified = typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix, opts.whole);
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
     if opts.whole && opts.emit_main && !word_calls.is_empty() {
@@ -548,7 +554,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     }
     let tier = if opts.whole { whole::tier::emit(&mut out, &prep.view, certified, &fast_traversals, &word_calls).unwrap_or_default() } else { Default::default() };
     let caps = tier.caps;
-    method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
+    method_chain::helpers(&mut out, &prep.method_hints, &prep.analyses, prefix, &prep.view);
     let call_hints = prep.call_hints(&word_calls, selective_mode);
     let plan = prep.plan(&call_hints, fast_traversals, true);
     let active_fb = opts
@@ -906,9 +912,9 @@ fn compile_aot_sharded(
         }
     }
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
-    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
+    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     let _ = typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix, false);
-    method_chain::helpers(&mut hdr, &prep.method_targets, &prep.analyses, prefix, &prep.view);
+    method_chain::helpers(&mut hdr, &prep.method_hints, &prep.analyses, prefix, &prep.view);
     let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
         .map_err(|e| format!("failed to write shared shard header: {e}"))?;
