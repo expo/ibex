@@ -389,3 +389,7 @@ A transaction can speculate up to 4,095 fuel units beyond a slice boundary. A no
 Method targets include copies from global declarations. Short branching methods can speculatively read own fields and array elements until return. A suffix trim may also update one writable length field after checking every read. Both paths guard the live closure and module, reserve frame space and debit calls and taken backward edges. AOT statistics expose total minor and major collection time in microseconds alongside collection counts.
 
 Across six permutations on the macOS ARM64 VM, the same V8 v7 Crypto input scored 43,689 before these changes, 130,045.5 after them and 128,301 with Bun 1.5.0-canary.1+11f320e47 compiled with explicit AOT. Ibex won all six paired runs by a median-score ratio of 1.0136. Eight independent round trips matched Node output, with 7,608,241 fuel consumed in normal and stepped execution.
+
+## Android standalone arguments
+
+The generated C main and SSA object entry can reach the static AOT runtime without Rust initializing its process arguments on Android. The standalone entry uses the Rust host arguments when available. Otherwise it reads the kernel’s NUL-delimited process argument vector from `/proc/self/cmdline` before starting the VM. It skips the program name, preserves empty arguments and whitespace, and rejects unreadable or malformed arguments. The full and trimmed packages share the existing CLI parser and fuel checks.

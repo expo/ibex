@@ -46,6 +46,8 @@ mod fields;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod iteration;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod compare;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod distance;
 mod exit;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -69,7 +71,7 @@ struct Arm64Emitter<'a> {
     lir: &'a LirFunction,
     buf: CodeBuf,
     bb_labels: Vec<Label>,
-    deopt_stubs: Vec<(Label, u32, u8)>,
+    deopt_stubs: Vec<exit::ExitLabels>,
     frame_bytes: u32,
     saved: exit::SavedPairs,
     use_jscvt: bool,
@@ -102,7 +104,7 @@ pub fn emit_aarch64(
         lir,
         buf,
         bb_labels,
-        deopt_stubs: Vec::new(),
+        deopt_stubs: vec![exit::ExitLabels::default(); hir.deopts.len()],
         frame_bytes,
         saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
         use_jscvt,
@@ -117,15 +119,16 @@ pub fn emit_aarch64(
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (crate::build_cfg::compares_records(hir) || packed_doubles()
+            && (crate::build_cfg::compares_records(hir)
+                || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
+                || packed_doubles()
                 && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
     for bi in 0..hir.blocks.len() {
         em.emit_block(bi)?;
     }
-    em.emit_all_deopt_stubs();
-    let deopt_stubs = em.deopt_stubs.len();
+    let deopt_stubs = em.emit_all_deopt_stubs();
     let (bytes, hot_len) = em.buf.finish()?;
     Ok(CompiledCode {
         arch: TargetArch::Aarch64,
@@ -256,6 +259,26 @@ impl<'a> Arm64Emitter<'a> {
         a.ret();
     }
 
+    fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_w(X_SCR0, X_SCR0);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        let base = if let Some(miss) = overflow {
+            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
+            a.cbz_w(X_SCR0, miss);
+            a.add_x(X_SCR0, X_CAGE, X_SCR0);
+            a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+            a.mov_imm64(X_SCR2, u64::from(slot));
+            a.cmp_w(X_SCR1, X_SCR2);
+            a.b_cond(ArmCond::Ls, miss);
+            SVA_OFF_DATA
+        } else {
+            OBJ_OFF_SLOTS
+        };
+        a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
+    }
+
     fn load_gp(&mut self, dst: u32, v: ValId) {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
@@ -310,35 +333,6 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
             Loc::RematUpval(_) | Loc::None => {}
         }
-    }
-
-    // @ref LLP 0032.003#2.2 — both tagged operands are live in x1 and x2.
-    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-    fn direct_eq(&mut self, lhs: ValId, rhs: ValId, negate: bool) -> bool {
-        let ops = [&self.hir.inst(lhs).op, &self.hir.inst(rhs).op];
-        let mut a = Arm64Asm::new(&mut self.buf);
-        if ops.iter().any(|op| matches!(op,
-            HirOp::BoxBool(_) | HirOp::ConstTagged(
-                VAL_ETAG_NULL | VAL_ETAG_UNDEFINED | VAL_ETAG_EMPTY | VAL_ETAG_FALSE | VAL_ETAG_TRUE
-            )
-        )) {
-            // Each of these values has a unique bit pattern.
-            a.cmp_x(1, 2);
-            #[cfg(test)]
-            EQ_EMITTED.set(EQ_EMITTED.get() | 1);
-        } else if ops.iter().any(|op| matches!(op, HirOp::BoxF64(_))) {
-            // All non-number tags are NaNs. With one known number, FCMP
-            // also rejects mixed types and equates the two signed zeros.
-            a.fmov_d_x(D_SCR0, 1);
-            a.fmov_d_x(D_SCR1, 2);
-            a.fcmp_d(D_SCR0, D_SCR1);
-            #[cfg(test)]
-            EQ_EMITTED.set(EQ_EMITTED.get() | 2);
-        } else {
-            return false;
-        }
-        a.cset_w(0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-        true
     }
 
     fn emit_call_helper(&mut self, id: JitHelperId) {
@@ -699,17 +693,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_fp(dst, D_SCR0);
             }
             HirOp::BoxF64(val) => {
-                self.load_fp(D_SCR0, *val);
-                let ok = self.buf.new_label();
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.fmov_x_d(X_SCR0, D_SCR0);
-                    a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                    a.cmp_x(X_SCR0, X_SCR1);
-                    a.b_cond(ArmCond::Cc, ok);
-                    a.mov_imm64(X_SCR0, VAL_CANONICAL_NAN);
-                    a.buf.bind(ok);
-                }
+                self.materialize_val_to_scr0(*val);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -932,8 +916,14 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::CallProp { obj, atom, ic, args, deopt, .. } if self.iterators && args.is_empty() => {
-                self.iterator_method(dst, *obj, *atom, *ic, *deopt);
+            HirOp::CallProp { obj, atom, ic, args, deopt, bc_pc, .. } if self.iterators
+                && (args.is_empty() || args.len() == 1 && iteration::calls()
+                    && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc) => {
+                self.iterator_method(dst, *obj, *atom, *ic, args.first().copied(), *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, .. } if self.iterators && iteration::calls() => {
+                self.iterator_add(dst, *a, *b, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::IterOpen { src, deopt } if self.iterators => {
@@ -955,32 +945,18 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
                 self.numeric_field(dst, *obj, *slot, *deopt);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadObjSlotI32 { obj, slot, overflow, deopt } => {
+                self.integer_field(dst, *obj, *slot, *overflow, *deopt);
+            }
             HirOp::LoadObjSlot { obj, slot } => {
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, (OBJ_OFF_SLOTS + (*slot as usize) * 4) as u32);
-                }
+                self.load_field_bits(*obj, *slot, None);
                 self.emit_unpack_sv_scr0();
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
-                    a.cbz_w(X_SCR0, dlbl);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-                    a.cmp_w_imm(X_SCR1, (*ov_slot as u32) + 1);
-                    a.b_cond(ArmCond::Cc, dlbl);
-                    a.ldr_w(X_SCR0, X_SCR0, (SVA_OFF_DATA + (*ov_slot as usize) * 4) as u32);
-                }
+                self.load_field_bits(*obj, *ov_slot, Some(dlbl));
                 self.emit_unpack_sv_scr0();
                 self.store_gp(dst, X_SCR0);
             }
@@ -1000,7 +976,11 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt);
+                self.store_field(*obj, *slot, *val, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjSlotI32 { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
+                self.store_field(*obj, *slot, *val, *deopt, true);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
@@ -1381,6 +1361,11 @@ impl<'a> Arm64Emitter<'a> {
             }
             HirOp::ToTruthy(val) => {
                 self.load_gp(1, *val);
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                if self.direct_truth() {
+                    self.store_gp(dst, 0);
+                    return Ok(());
+                }
                 Arm64Asm::new(&mut self.buf).mov_x(0, X_VM);
                 self.emit_call_helper(JitHelperId::SlowToBool);
                 self.store_gp(dst, 0);
@@ -1396,8 +1381,7 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadStr(sid) => self.load_string(dst, *sid),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            // These instructions always hand execution to dispatch. Their
-            // presence after a step is independent of the iterator guards.
+            // An unsupported operation after a step says nothing about the iterator guards.
             HirOp::CallProp { deopt, .. } | HirOp::AllocArr { deopt, .. } if self.iterators => {
                 let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 Arm64Asm::new(&mut self.buf).b(miss);

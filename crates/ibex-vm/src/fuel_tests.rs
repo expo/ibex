@@ -285,6 +285,11 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         read(s, cap, obj, s, cap, obj, s)();
         if (a !== s || b !== cap || c !== obj || d !== s ||
             e !== cap || f !== obj || g !== s) throw 1;
+        // @ref LLP 0001#3.1 — sign-extend both ends of the compact integer
+        // range in the same group as a pointer, then decode a boxed tail.
+        read(-268435456, obj, 268435455, -1, -0, 268435456, obj)();
+        if (a !== -268435456 || b !== obj || c !== 268435455 || d !== -1 ||
+            !Object.is(e, -0) || f !== 268435456 || g !== obj) throw 2;
         // A small integer and boxed number exercise the mixed capture fallback.
         read(cap, s, s, cap, s, -7, 0.125)();
         "#,
@@ -1151,5 +1156,55 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             (stops, vm.fuel_spent())
         };
         assert_eq!(run(true), run(false));
+    }
+}
+
+#[test]
+fn array_literals_and_iteration_resume_at_observable_reads() {
+    // @ref LLP 0001#3.4 — a failed numeric read must preserve the already filled prefix.
+    let src = r#"
+        var hits = 0, r = {x: 1.25, y: -0, z: 7}, a = [r, r], count = 0;
+        function read(o) { return [o.x, o.y, o.z]; }
+        function walk() {
+            for (var o of a) {
+                var values = read(o);
+                if (values.length !== 3 || values[0] !== 1.25 ||
+                    !Object.is(values[1], -0) || values[2] !== 7) throw 1;
+                if (++count === 1) a.push(r);
+            }
+        }
+        for (var i = 0; i < 8; ++i) walk();
+        Object.defineProperty(a, 1, {get() { ++hits; return r; }});
+        walk();
+        if (hits !== 1 || count !== 27) throw 2;
+        r.y = "changed";
+        if (read(r).join() !== "1.25,changed,7") throw 3;
+        Object.defineProperty(r, "y", {get() { ++hits; this.z = 8; return 2; }});
+        if (read(r).join() !== "1.25,2,8") throw 4;
+        Object.defineProperty(r, "z", {get() { ++hits; throw 17; }});
+        try { read(r); throw 5; } catch (e) { if (e !== 17) throw e; }
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
     }
 }

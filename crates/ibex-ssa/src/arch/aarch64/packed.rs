@@ -504,6 +504,153 @@ mod tests {
     }
 
     #[test]
+    fn returning_updates_keep_writes_when_the_method_changes() {
+        let src = r#"
+          var calls=0, reads=0;
+          function Sink(n) { this.n=n; }
+          Sink.prototype.send=function(a,b){ ++calls; return this.n+a.k+(b ? b.k : 0); };
+          function Box(t,x,y){ this.sink=t; this.a=x; this.b=y; }
+          Box.prototype.swap=function(flag) {
+            var old=this.a;
+            if (flag) {
+              this.a=this.b;
+              this.b=old;
+              return this.sink.send(old,this.a);
+            }
+            this.b=old;
+            return this.sink.send(this.a);
+          };
+          var x={k:3}, y={k:7}, s=new Sink(2), box=new Box(s,x,y), total=0;
+          for(var i=0;i<60;i++){box.b=i%2 ? x : y; total+=box.swap(i%3);}
+          print(total,calls,box.a.k,box.b.k);
+          box.a=x; box.b=y;
+          Sink.prototype.send=function(a,b){ ++calls; return this.n+a.k*10+b.k; };
+          print(box.swap(true),box.a.k,box.b.k,calls);
+          Object.defineProperty(s,"send",{get:function(){++reads; throw this.n;}});
+          try{box.swap(true);}catch(e){print(e,reads,calls,box.a.k,box.b.k);}
+        "#;
+        // Reading this.a after resolving send emits CallThis1 and CallThis2.
+        call::CALL_ARITIES.set(0);
+        check_records(src);
+        if std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+        {
+            assert_eq!(call::CALL_ARITIES.get() & 6, 6);
+        }
+    }
+
+    #[test]
+    fn rebuilding_a_pair_keeps_evaluated_arguments_and_throws_once() {
+        let src = r#"
+          var calls=0, made=0, reads=0;
+          function Pair(h,t) { ++made; this.head=h; this.tail=t; }
+          function change(x) { ++calls; return x+3; }
+          function map(p) {
+            if (p===null) return null;
+            var t=p.tail;
+            return new Pair(change(p.head),
+              t===null ? null : new Pair(change(t.head),map(t.tail)));
+          }
+          var x=new Pair(2,new Pair(4,new Pair(6,null))), total=0;
+          for(var i=0;i<50;i++){
+            var y=map(x);
+            total+=y.head+y.tail.head+y.tail.tail.head;
+          }
+          print(total,made,calls);
+          change=function(n){++calls; return n*5;};
+          print(map(x).tail.head,made,calls);
+          Object.defineProperty(x.tail,"head",{get:function(){++reads; throw 17;}});
+          try{map(x);}catch(e){print(e,reads,calls,made);}
+        "#;
+        call::CALL_ARITIES.set(0);
+        call::CONSTRUCT_ARITIES.set(0);
+        check_records(src);
+        if std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & 2, 0);
+            assert_ne!(call::CONSTRUCT_ARITIES.get() & 4, 0);
+        }
+    }
+
+    #[test]
+    fn iterator_calls_keep_arguments_and_unwind_to_the_call_pc() {
+        let src = r#"
+          var hits=0, total=0;
+          function visit(v,a,b,c,d,e,key,path) {
+            ++hits;
+            var x={value:v+a+2*b+3*c+4*d+5*e};
+            if (a===31 && key==="b") throw path;
+            return x.value+path.length;
+          }
+          function walk(m,n,fn,prefix) {
+            var sum=0;
+            try {
+              for (var k of m.keys()) {
+                for (var i=0;i<3;i++) {
+                  sum=(sum+(i^n)*3)|0;
+                  sum=(sum^(sum>>>5))|0;
+                  sum=(sum+((sum<<4)^(n*i)))|0;
+                  sum=(sum*3+13)&0xffff;
+                  sum=sum>>>2;
+                  sum=(sum*7+((i<<4)^n))|0;
+                }
+                sum=(sum+(fn(m.get(k),n,2,3,4,5,k,prefix+k)|0))|0;
+              }
+            } catch (x) { print(n,x,sum); }
+            return sum;
+          }
+          var m=new Map([["a",7],["b",11],["c",13]]);
+          for (var n=0;n<48;n++) total+=walk(m,n,visit,"p");
+          print(total,hits);
+          m.get=function(k){++hits;return this.has(k)?91:0;};
+          print(walk(m,50,visit,"q"),hits);
+          Object.defineProperty(m,"get",{get:function(){throw ++hits;}});
+          print(walk(m,51,visit,"q"),hits);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            iteration::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(expected.0.contains("pb"));
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if iteration::calls() && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & (1 << 8), 0);
+            assert_eq!(iteration::EMITTED.get() & 24, 24);
+        }
+    }
+
+    #[test]
+    fn tagged_branches_match_numeric_and_heap_truth_values() {
+        check_records(r#"
+          function compare(x,y) {
+            var mask=0;
+            for (var i=0;i<3;i++) {
+              if (x) mask+=1;
+              if (!y) mask+=2;
+              if (x===y) mask+=4;
+              if (y!==x) mask+=8;
+              mask=(mask+i*17)|0;
+            }
+            return mask;
+          }
+          var s=Symbol(), o={}, a=[0,-0,NaN,Infinity,-2,undefined,null,false,true,
+            "","x",0n,1n,BigInt("1234567890123456789012"),s,o,{},[]];
+          for (var i=0;i<40;i++) compare(o,null);
+          for (var i=0;i<a.length;i++) {
+            var v=a[i];
+            print(compare(v,v),compare(v,a[(i+1)%a.length]));
+          }
+          print(compare(0,-0),compare("x","xyz".slice(0,1)),compare(1n,BigInt("1")));
+        "#);
+    }
+
+    #[test]
     fn record_factory_keeps_argument_order_and_constructor_result() {
         call::CONSTRUCT_ARITIES.set(0);
         check_records(r#"
@@ -649,11 +796,52 @@ mod tests {
           try{w.run();}catch(e){print(e,reads,calls,box.n);}
         "#;
         for step in [1, 7, 19, 53, u64::MAX] {
-            call::METHOD_EMITTED.set(false);
+            call::METHOD_ARITIES.set(0);
             assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
         }
         if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
-            assert!(call::METHOD_EMITTED.get());
+            assert_ne!(call::METHOD_ARITIES.get() & 1, 0);
+        }
+    }
+
+    #[test]
+    fn conditional_method_updates_keep_arguments_and_committed_writes() {
+        let src = r#"
+          var calls=0, reads=0, active=1;
+          function Target(n) { this.n=n; }
+          Target.prototype.send=function(a,b) {
+            ++calls;
+            return this.n+a.k*10+(b ? b.k : 0);
+          };
+          function Gate(t) { this.state=1; this.count=0; this.target=t; }
+          Gate.prototype.one=function(a) {
+            if (this.state==active) this.count++;
+            return this.target.send(a);
+          };
+          Gate.prototype.two=function(a,b) {
+            if (this.state==active) this.count++;
+            return this.target.send(a,b);
+          };
+          var t=new Target(3), g=new Gate(t), x={k:5}, y={k:2}, sum=0;
+          for(var j=0;j<90;j++) sum+=g.one(x)+g.two(x,y);
+          print(sum,g.count,calls);
+          Target.prototype.send=function(a,b){ ++calls; return this.n+a.k-b.k; };
+          print(g.two(y,x),g.count,calls);
+          Object.defineProperty(Target.prototype,"send",{get:function(){
+            if (++reads==2) throw this.n;
+            return function(a){++calls;return a.k;};
+          }});
+          print(g.one(x),reads,g.count,calls);
+          try{g.two(x,y);}catch(e){print(e,reads,g.count,calls);}
+        "#;
+        for step in [1, 3, 7, 19, 53, u64::MAX] {
+            call::METHOD_ARITIES.set(0);
+            assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_METHOD_UPDATES").is_none()
+        {
+            assert_eq!(call::METHOD_ARITIES.get() & 6, 6);
         }
     }
 

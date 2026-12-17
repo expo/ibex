@@ -864,10 +864,7 @@ impl<'p, 'a> Emit<'p, 'a> {
         if targets.is_empty() {
             return Err("nothing to call".into());
         }
-        let this_e = match this {
-            Some(r) => self.slot(r),
-            None => String::new(),
-        };
+        let this_e = this.map(|r| self.slot(r)).unwrap_or_default();
         let mut groups = Vec::new();
         if !throws && targets.len() > 1 && targets.contains(&Target::Native("Function.prototype.call".into())) {
             // `f.call(this, ..)` calls f.

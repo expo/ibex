@@ -4,7 +4,9 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The latest four-platform comparison includes Map and Set compaction and counts how many applications reach 1.67×. [Current main and array append measurements](#array-append-and-the-map-and-set-compaction-release)
+The latest four-platform comparison covers the Unicode and source-loader changes and counts how many applications reach 1.67×. [Current release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
+
+For the spatial workload, profiling a different point set and compiling the hot functions ahead of time increased throughput on both Android phones, macOS and iOS Simulator. [Integrated spatial package measurements and budgets](#integrated-native-spatial-packages-on-arm64)
 
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
 
@@ -147,9 +149,225 @@ Main incorporated Map and Set compaction at `338f7a3f`. Each platform ran 18 pai
 | M6 D, macOS | 1.544× (1.541–1.548) | 1.002× (0.999–1.004) | 3/13 |
 | M6 E, iOS 27.3 Simulator | 1.533× (1.516–1.549) | 0.998× (0.983–1.013) | 4/13 |
 
-The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.6%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+The Pixel 10a also recorded 151,658 user-space CPU samples in 208 fresh processes running the exact integrated binary, including startup, warmup and the timed iterations. We gave each app equal weight. The shared append helper accounted for 0.41% of sampled cycles. Named property and method instructions accounted for 16.0%, and other call, return and captured-value instructions accounted for 12.6%. These exclusive shares attribute inline work to the enclosing instruction. The profile lists per-app results and the checks that matched the release machine code to symbols.
+
+The three Pixel 10a applications furthest from 1.67× have different costs. The final column uses exclusive cycle samples from the complete process.
+
+| Application | Integrated vs. original | Further throughput needed for 1.67× | Largest identified cost |
+| --- | ---: | ---: | --- |
+| spatial-delaunay-rbush | 1.109× | 50.6% | Indexed reads, 23.7% |
+| protocols-msgpack-xml-csv | 1.152× | 45.0% | Narrow named reads, 9.9% |
+| exact3-shop-page | 1.243× | 34.3% | JSON object parsing, 14.9% |
 
 Across both timing studies, 4,680 scored processes checked their complete result sequences and deterministic fuel. The JIT-less binaries rebuilt at `f60f874b` matched the timed integrated binaries byte for byte on all three targets. [Timings, experiment patches, allocation counts and CPU samples](results-jitless-arm-67-percent.json)
+
+### Overlapping the receiver and cache loads for a named property
+
+On the Pixel 10a, the narrow named-read instruction accounted for 6.63% of user CPU cycles across all 13 apps, weighted equally. The codec and shop workloads spent 9.9% and 11.8% of their cycles there. In the release assembly, the interpreter first reads the receiver header to check its object kind, then loads the first cached shape. We tested moving the cache load before the receiver check, and testing object kind and cached shape together. Both experiments kept the receiver, slot, prototype and cache checks.
+
+| Throughput comparison | Pixel 10a, CPU 7 | Pixel 5, CPU 7 |
+| --- | ---: | ---: |
+| Early load, shipping profile vs. shipping main | 1.000× (0.997–1.002) | 1.011× (1.000–1.024) |
+| Combined check, shipping profile vs. shipping main | 0.989× (0.987–0.990) | 0.978× (0.969–0.986) |
+| Retrained main vs. shipping main | 0.997× (0.995–0.998) | 1.005× (0.988–1.020) |
+| Early load vs. main, each retrained | 1.002× (1.000–1.003) | 0.985× (0.964–1.007) |
+| Combined check vs. main, each retrained | 1.002× (1.000–1.005) | 0.975× (0.949–0.997) |
+
+The shipping dispatcher profile matched the main and early-load control-flow hashes. The combined check changed the hash. The independently collected main and early-load C profiles were byte-identical. Recollecting the combined-check profile supplied the counts for its changed control flow.
+
+The shipping-profile comparison used 15 paired rounds. The source-matched comparison used 12. The Pixel 10a trained each C profile on the same 26 held-out programs, and all modes used the release Rust profile. Across 2,418 scored processes we verified iteration counts, full result sequences, checksums and fuel. Both phones ran 195 compatibility cases, 88 GC-stress repeats and 12 focused fuel checks for each retrained executable. [Per-app measurements, profile identities and machine instructions](results-jitless-arm-67-percent.json)
+
+On the Pixel 10a, the retrained early-load and combined-check builds measured 0.998× and 0.999× the shipping interpreter respectively. The corresponding Pixel 5 ratios were 0.990× and 0.980×. The release uses the existing named-read handler. After the ARM64 JIT field-selection change at `a150a26e`, fresh JIT-less builds for Android, macOS and the iOS Simulator matched the timed release binaries byte for byte.
+
+### Consecutive named property reads
+
+Across 13 apps, the JIT-less interpreter entered 866,718,091 instructions in one complete run per app, including startup and warmup. Two consecutive narrow named property reads accounted for 2.59% of dispatches when each app received equal weight. The share was 9.75% in the shop workload and 6.27% in the access log workload. Each pair counts once at its second instruction. Sequences can overlap.
+
+A second build inspected the receivers and inline caches at all 14,485,705 such pairs. Both reads were ordinary own data in the first cached shape in 7,968,370 pairs. Of those, 3,943,420 read from the same receiver, 1,331,968 used the first result as the second receiver, and 2,692,982 read an independent receiver with a different value. Both builds agreed on the pair counts for each app and matched every expected output and fuel total. Timing these paths separately tests whether avoiding the second dispatch saves time on the applications that use it.
+
+### Release comparison after the Unicode and source-loader changes
+
+The JIT-less interpreter and compiler were rebuilt at `09376194`. The original and current releases each ran bytecode from their own compiler on the same 13 JavaScript programs. Separate paired runs used normal Android scheduling, macOS on M6 D and the iOS 27.3 Simulator on M6 E. Each application received equal weight. Intervals resample the 12 complete paired rounds.
+
+| Platform | Current vs. original | Current vs. previous release | Apps at or above 1.67× |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.434× (1.423–1.448) | 0.997× (0.989–1.005) | 2/13 |
+| Pixel 5 | 1.645× (1.536–1.739) | 1.011× (0.933–1.097) | 4/13 |
+| macOS M6 D | 1.546× (1.542–1.549) | 1.001× (0.998–1.003) | 3/13 |
+| iOS 27.3 Simulator M6 E | 1.547× (1.517–1.586) | 1.011× (0.990–1.031) | 4/13 |
+
+All 13 current bytecode files matched the previous release byte for byte. The 1,872 scored processes checked warmup, iteration count, each measured answer and repeatable fuel.
+
+### Indexed reads and squared distances
+
+The Pixel 10a spent 23.7% of sampled spatial CPU cycles in indexed reads. One program counter between the exact-index check and the receiver-header load accounted for 7.6%. Moving the load before the conversion changed the emitted ARM64 code as intended. The spatial run completed 17,047,665 typed reads and computed 2,843,460 squares through a live native Math.pow call. The other 12 apps recorded zero matching calls.
+
+One build checked for an exponent of two after loading a literal. Another handled the typed read, subtraction and native square together. Each preserved dynamic callee lookup and the ordinary exceptional path. The checks covered 59 observable outputs and six finite fuel grants, including getters, proxies, changed callees, detached views, NaN and signed zero.
+
+| Change | Pixel 10a suite | Pixel 10a spatial | Pixel 5 suite | Pixel 5 spatial |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier header load with release profile | 0.999× (0.997–1.002) | 1.001× (0.998–1.004) | 1.004× (0.996–1.016) | 1.005× (0.999–1.014) |
+| Earlier header load with matched profiles | 1.000× (0.998–1.002) | 1.001× (0.997–1.006) | 1.007× (0.992–1.021) | 1.037× (0.994–1.107) |
+| Literal and native square with release profile | 0.991× (0.990–0.993) | 1.021× (1.018–1.024) | 0.988× (0.978–1.003) | 1.026× (1.021–1.035) |
+| Literal and native square with matched profiles | 1.003× (1.001–1.005) | 1.034× (1.030–1.039) | 0.985× (0.967–1.006) | 1.040× (0.939–1.139) |
+| Typed read, difference and square with release profile | 0.991× (0.989–0.993) | 1.013× (1.010–1.015) | 0.986× (0.978–0.996) | 0.980× (0.928–1.009) |
+| Typed read, difference and square with matched profiles | 1.003× (1.001–1.006) | 1.033× (1.029–1.038) | 1.006× (0.992–1.021) | 1.057× (1.018–1.122) |
+
+The phones ran on CPU 7 with 12 paired rounds for the release-profile builds and 15 for source-matched profiles. Relative to shipping main, the retrained literal build scored 0.999× (0.996–1.001) on the Pixel 10a and 0.979× (0.966–0.991) on the Pixel 5.
+
+| macOS M6 | Literal and square, suite | Typed read through square, suite |
+| --- | ---: | ---: |
+| D, release profile | 0.998× (0.994–1.001) | 0.995× (0.988–1.000) |
+| F, release profile | 0.999× (0.996–1.001) | 0.994× (0.991–0.997) |
+| F, source-matched profiles | 0.998× (0.995–1.000) | 1.003× (1.001–1.005) |
+
+With code layout held fixed, routing the eligible square through the shortcut measured 1.046× (1.044–1.048) on Pixel 10a, 1.055× (0.984–1.116) on Pixel 5, 1.032× (1.021–1.039) on M6 F. These 24-round pairs timed spatial alone. Across the full comparisons and this attribution run, 5,214 scored processes checked every benchmark answer and fuel total.
+
+### Using the second named property cache
+
+After a successful own data read, this interpreter checked whether the following instruction was another narrow named read. On a match it reused the receiver header when possible and verified the second receiver, shape, own inline slot, bounds and value. An accessor, proxy or cache miss continued through ordinary dispatch. The focused fixture exercised same-receiver, chained and independent reads, mutation, getter order, exceptions and prototype changes.
+
+| Pair of reads vs. control | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Release profile | 0.981× (0.980–0.983) | 0.964× (0.943–0.990) | 0.988× (0.986–0.991) |
+| Source-matched C profiles | 0.999× (0.995–1.001) | 1.003× (0.984–1.026) | 0.997× (0.995–0.999) |
+| Retrained candidate vs. shipping control | 0.992× (0.983–0.999) | 0.999× (0.974–1.027) | 0.991× (0.989–0.993) |
+
+For the shop workload, the retrained candidate relative to shipping control measured 1.004× (0.982–1.025) on Pixel 10a, 1.012× (0.931–1.148) on Pixel 5, 0.994× (0.982–1.000) on M6 D. The comparison covered 1,872 scored processes and checked every application answer and fuel total.
+
+### Selecting paired reads in the compiler
+
+The compiler marked disjoint pairs of narrow named reads by using the existing wide encoding for the first read. It retained the atom, receivers, destinations, cache slots and branch targets. This added 3,547 bytes across the 13 apps. The ordinary interpreter could run either set of bytecode. An experimental interpreter checked for the pair only at a wide read with a one-byte atom and handled it when both live cache entries allowed an own data read.
+
+| Comparison | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 F |
+| --- | ---: | ---: | ---: | ---: |
+| Marked bytecode in shipping VM | 1.000× (0.998–1.001) | 1.005× (0.999–1.014) | 1.003× (1.000–1.006) |
+| New VM on ordinary bytecode | 0.986× (0.983–0.988) | 0.986× (0.980–0.995) | 0.992× (0.989–0.995) |
+| Marked vs. ordinary bytecode in new VM | 0.996× (0.994–0.998) | 0.993× (0.991–0.995) | 0.994× (0.992–0.995) |
+| New VM and marked bytecode vs. shipping | 0.981× (0.980–0.983) | 0.979× (0.973–0.989) | 0.986× (0.983–0.990) |
+
+All four combinations matched each application’s answers and fuel in 1,872 scored processes. Three focused functions emitted the marked pair on the same receiver, a chained receiver and independent receivers. Both VMs matched Node on observable behavior and matched the ordinary VM on six finite fuel grants under normal and GC-stress execution.
+
+The compiler-selected pair reduced full-suite throughput by 1.9% on Pixel 10a, 2.1% on Pixel 5 and 1.4% on M6 F with the release profiles. Main retains the ordinary named reads.
+
+### Squaring in the resolved native-call handler
+
+The ordinary native-call handler already checks the live function identity. A third implementation tested the numeric base and exponent there. Callers with missing arguments, other exponents or observable coercions continued through ordinary Math.pow. Each build used the same bytecode from the current compiler.
+
+| Relative throughput | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Suite, release profiles | 0.993× (0.990–0.995) | 0.980× (0.964–0.993) | 1.000× (0.997–1.003) |
+| Suite, matched profiles | 1.002× (1.000–1.005) | 0.988× (0.967–1.007) | 1.006× (1.003–1.009) |
+| Suite, retrained candidate vs. shipping | 1.000× (0.997–1.002) | 0.988× (0.970–1.003) | 1.000× (0.997–1.004) |
+| Spatial, retrained candidate vs. shipping | 1.022× (1.019–1.025) | 1.034× (0.974–1.095) | 1.016× (1.013–1.018) |
+
+All 1,872 scored processes matched the expected results and fuel counts. The focused tests included extra arguments and their side effects, object coercion, BigInt, Symbol, bound functions, proxies, method replacement and constructor rejection.
+
+The shipping native helper already multiplies the base by itself for a numeric exponent of two. Moving this operation into the call handler improved spatial by 2.2% on the Pixel 10a after retraining. Across all 13 apps it measured 1.000× shipping throughput (0.997–1.002). Main retains the existing native helper. The current Pixel 10a release needs another 16.4% throughput across the suite and 50.2% on spatial to reach 1.67× the original.
+
+Rebuilding the release at `47ad986d` reproduced the Android binary and all 13 bytecode files byte for byte. Every file-backed Mach-O section matched in the macOS and iOS Simulator executables. Each file differed in 16 build UUID bytes and 32 signature bytes.
+
+### Interpreting sequences in the spatial loops
+
+Two compiler experiments kept the JavaScript source intact. The first grouped arithmetic and fixed typed-array reads, including guarded calls to a live native square. The second grouped computed writes and could reuse the writable array descriptor across reciprocal writes. Both used ordinary forward jumps to mark eligible bytecode. Older interpreters could execute every marked module.
+
+| Relative throughput | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 |
+| --- | ---: | ---: | ---: |
+| Numeric sequences vs. release, 13 apps | 0.989× (0.987–0.991) | 0.976× (0.974–0.978) | 0.992× (0.985–1.002) |
+| Store sequences vs. release, 13 apps | 0.990× (0.987–0.993) | 0.980× (0.979–0.981) | 0.996× (0.992–0.999) |
+| Numeric sequences, matched training, 13 apps | 0.995× (0.993–0.997) | 0.993× (0.992–0.994) | 0.994× (0.990–1.000) |
+| Store sequences, matched training, 13 apps | 0.999× (0.997–1.000) | 1.000× (0.998–1.001) | 0.998× (0.992–1.002) |
+| Numeric sequences vs. release after retraining, spatial | 0.979× (0.977–0.982) | 0.972× (0.970–0.974) | 0.947× (0.941–0.952) |
+| Store sequences vs. release after retraining, spatial | 0.989× (0.986–0.992) | 0.992× (0.989–0.994) | 0.991× (0.989–0.993) |
+| Only nearest-point numeric sequences enabled, fixed layout, spatial | 1.006× (1.003–1.009) | 1.008× (1.007–1.010) | 1.002× (0.993–1.016) |
+| Store sequences enabled, fixed layout, spatial | 0.998× (0.995–1.000) | 0.997× (0.995–0.999) | 0.995× (0.992–0.997) |
+
+The M6 numeric comparisons used mini D. Store and fixed-layout comparisons used mini F. Both phones ran the same binaries. Profile training used 26 held-out programs. In one spatial process the numeric handler completed 37,929,374 guest operations and reused a typed-array descriptor for 4,245,993 reads. The store handler completed 1,990,537 typed writes and reused a descriptor for 834,299 of them.
+
+On Pixel 10a, enabling numeric sequences in the same executable gave 0.963× (0.959–0.967) in triangulation and 1.008× (1.001–1.015) in nearest-point lookup. Enabling store sequences gave 0.991× (0.987–0.996) in triangulation.
+
+All 8,712 timing processes reproduced the expected answers and deterministic fuel. Each prototype passed 195 compatibility cases and 88 GC-stress repetitions with both ordinary fixtures and fixtures recompiled with markers. A separate 168-output program matched Node and reproduced the release interpreter’s behavior at six finite fuel grants. The release keeps ordinary dispatch for both sequences.
+
+### Building the hot geometry functions ahead of time
+
+The existing C11 backend can compile a set of JavaScript functions before packaging. The spatial benchmark compared selecting nearest-point lookup, triangulation, both groups, and the existing automatic selector. Each package used identical bytecode and a common runtime archive per platform. The empty selection measures the cost of packaging the interpreter in the same executable.
+
+| Spatial workload | Pixel 10a | Pixel 5 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Nearest-point group vs. empty package | 1.117× (1.110–1.125) | 1.120× (1.118–1.122) | 1.084× (1.077–1.090) |
+| Triangulation group vs. empty package | 1.054× (1.048–1.061) | 1.041× (1.038–1.043) | 1.087× (1.083–1.090) |
+| Both groups vs. empty package | 1.175× (1.169–1.184) | 1.178× (1.176–1.180) | 1.202× (1.193–1.208) |
+| Automatic selection vs. empty package | 0.998× (0.994–1.005) | 0.986× (0.986–0.987) | 0.983× (0.978–0.988) |
+| Current bytecode vs. original, normal scheduling | 1.128× (1.105–1.170) | 1.104× (1.080–1.126) | 1.053× (1.050–1.056) |
+| Both groups vs. original, normal scheduling | 1.323× (1.291–1.378) | 1.254× (1.174–1.317) | 1.268× (1.265–1.272) |
+| Automatic selection vs. original, normal scheduling | 1.122× (1.099–1.163) | 1.095× (1.067–1.114) | 1.039× (1.035–1.043) |
+| Profile-guided 128 KiB vs. original, normal scheduling | 1.282× (1.252–1.317) | 1.324× (1.300–1.354) | 1.241× (1.237–1.244) |
+| Profile-guided 512 KiB vs. original, normal scheduling | 1.391× (1.326–1.437) | 1.482× (1.455–1.515) | 1.395× (1.384–1.402) |
+| Profile-guided 1 MiB vs. original, normal scheduling | 1.409× (1.402–1.415) | 1.389× (1.300–1.459) | 1.428× (1.421–1.434) |
+| All profile-selected functions vs. original, normal scheduling | 1.415× (1.411–1.418) | 1.453× (1.408–1.484) | 1.432× (1.429–1.436) |
+
+Android native packages used the corrected standalone argument reader. A separate diagnostic on Pixel 10a confirmed that C received the command line while Rust saw zero arguments. On each phone the corrected package printed its fuel, exhausted a one-unit grant and rejected an invalid grant before timing. Android group comparisons pinned to CPU 7. The separate original-baseline comparison used normal scheduling. On the Pixel 10a the package selecting both groups measured 1.093× (1.075–1.106) in triangulation and 1.537× (1.517–1.555) in nearest-point lookup against the empty package. All 1,572 timing processes checked the calculation and iteration sequence. The current configurations matched the release interpreter’s fuel charge. The original revision used its own bytecode and fuel count.
+
+The profile-guided selectors used a different set of 5,100 points and a different seed for training, then ran the original 4,500-point input. The compiler consumed Ibex’s CPU profile directly with 128 KiB and 512 KiB native text budgets. The compiler measured generated text on the macOS build host and reused that function selection for Android. The budgets exclude the common runtime. The archive also records the byte size of each executable as timed.
+
+To reproduce the selection for another deployment, build the interpreter with the inspect feature. Run the training bytecode with `ibex3 --cpu-profile train.cpuprofile train.ibc`, then build the deployment source with `ibex3c app.js --aot --aot-select train.cpuprofile --aot-text-budget-kb 512 -o app`. Keep source filenames and line locations aligned between the training and deployment builds.
+
+The archive records the complete function lists, generated-code hashes, binary sizes and phase timings. These per-application packages require a native build for each deployment target. The 13-app release table above measures the ordinary bytecode interpreter.
+
+For Android, use the NDK compiler for the deployment API level. With the Android target configured as described below, the equivalent cross-build uses these commands. The recorded builds used API 26.
+
+```sh
+ibex3c app.js --emit-c app.c -o app.ibc --aot-select train.cpuprofile --aot-text-budget-kb 512
+cargo build --release -p ibex-aot-rt --target aarch64-linux-android
+"$ANDROID_CC" -std=gnu11 -O2 -ffp-contract=off -fno-fast-math -fno-unwind-tables \
+  -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Icrates/ibex-vm/src \
+  app.c target/aarch64-linux-android/release/libibex_aot_rt.a -Wl,--gc-sections -lm -ldl -llog -o app
+```
+
+### One number guard at entry to a compiled arithmetic leaf
+
+The C11 compiler can already guard several numeric operations around a call and keep intermediate values in floating-point registers. This trial extended the guard to a straight-line arithmetic expression at function entry. It checked all live inputs before writing and used the existing slow path for coercions. The two selections kept identical function IDs with and without this change. In the 13 application bytecode files, only the spatial bundle had a matching entry expression. Its 29-operation `inCircle` predicate acquired one guard.
+
+| Spatial throughput vs. identical selection | Pixel 10a | Pixel 5 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Explicit geometry selection | 1.022× (1.019–1.025) | 0.973× (0.897–1.043) | 1.036× (1.034–1.038) |
+| 128 KiB profile-guided selection | 1.018× (1.015–1.022) | 1.110× (1.036–1.188) | 1.034× (1.031–1.038) |
+
+The first Pixel 5 interval for the explicit selection included gains and losses. Two independent 32-round repeats used the identical executables.
+
+| Pixel 5 repeat | Explicit selection, guard vs. ordinary | 128 KiB profile selection, guard vs. ordinary |
+| --- | ---: | ---: |
+| CPU 7 | 1.020× (1.019–1.021) | 1.018× (1.017–1.019) |
+| Normal scheduling | 1.018× (0.991–1.045) | 1.010× (0.961–1.049) |
+
+Both fixed-core repeat intervals favored the guard. Neither interval from the independent normal-scheduling repeat excluded parity.
+
+The initial comparison ran 24 counterbalanced rounds per device under normal scheduling. All 288 timing processes matched the reference answers and fuel. The numerical differential covered 772 outputs, six fuel configurations, both GC modes, and optimized and UBSan builds.
+
+### Independent spatial package confirmation
+
+After timing the three larger selections, each device took the smallest budget within 1% of its fastest result into a fresh 24-round comparison. Each round included the original interpreter, the current bytecode release, the selected package, and the same profile and budget with the scalar entry guard.
+
+| Whole spatial app, normal scheduling | Selected budget | Package with guard vs. original interpreter | Package with guard vs. current bytecode | Guard vs. selected package |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | 1 MiB | 1.472× (1.408–1.534) | 1.419× (1.371–1.475) | 1.043× (1.002–1.089) |
+| Pixel 5 | All sampled functions | 1.474× (1.403–1.549) | 1.283× (1.229–1.323) | 1.034× (0.976–1.099) |
+| macOS M6 D | 1 MiB | 1.488× (1.484–1.492) | 1.411× (1.405–1.417) | 1.044× (1.037–1.056) |
+
+All 288 processes matched their expected results, and the current packages had identical fuel counts. This confirmation covers the spatial app. The earlier four-platform 13-app table continues to describe the bytecode release.
+
+### Integrated native spatial packages on ARM64
+
+A fresh compiler build reproduced the release bytecode for all 13 applications. The spatial packages were linked again with the integrated runtime and timed in a separate comparison. On iOS Simulator the run used the 1 MiB selection from macOS. The desktop and Android builds reproduced the selected target’s preprocessed C exactly.
+
+| Spatial app under normal scheduling | Profile text budget | Native package vs. current bytecode | Native package vs. original bytecode |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1 MiB | 1.304× (1.301–1.307) | 1.452× (1.448–1.456) |
+| Pixel 5 | All sampled functions | 1.323× (1.301–1.342) | 1.503× (1.468–1.546) |
+| macOS M6 D | 1 MiB | 1.405× (1.397–1.411) | 1.480× (1.467–1.490) |
+| iOS Simulator on M6 E | 1 MiB | 1.422× (1.371–1.485) | 1.469× (1.421–1.521) |
+
+Each package ran the original JavaScript and passed the output, iteration and fuel checks. Each ratio compares whole-application throughput on one device. No physical iPhone was timed.
 
 ## Confirmation after the RegExp and classic-script changes
 
