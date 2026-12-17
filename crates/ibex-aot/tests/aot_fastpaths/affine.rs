@@ -538,8 +538,7 @@ fn countdown_prefix_cannot_snapshot_a_carried_argument() {
 
 #[test]
 fn nested_word_writes_replay_from_the_original_state() {
-    let ibc = compile_js(
-        r#"
+    let source = r#"
         function blend(i,k,b,j,c,n) {
           var a=this.data, d=b.data;
           var lo=k&16383, hi=k>>14;
@@ -607,10 +606,57 @@ fn nested_word_writes_replay_from_the_original_state() {
         effects();
         for(var mode=0;mode<=15;mode++) exercise(6,mode,4);
         for(var i=0;i<3;i++) exercise(i,0,2);
-    "#,
-    );
+    "#;
+    let ibc = compile_js(source);
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c.contains("packed word transaction"));
     assert!(c.contains("wide=term+(wide>>"));
     check_stepped(&ibc, "nested-words", true);
+
+    // Repeatedly restarting a failed transaction at z == 0 could turn
+    // one slice into quadratic work when the stride depends on a store.
+    let stalled = compile_js(&source.replace(";++z)", ";z+=out[0]>>14)"));
+    assert!(
+        !ibex_aot::emit_c_module(&stalled)
+            .unwrap()
+            .contains("packed word transaction")
+    );
+
+    // Replace a six-byte constant with a jump over a dead read of the
+    // fourth parameter. Verify both encodings before invoking the emitter.
+    use ibex_bc::{DecodedOp, Opcode, decode_all, verify_function, verify_module_header};
+    let fixture = source
+        .replace(
+            "function apply(src,dst,factors)",
+            "function apply(src,dst,factors,unused)",
+        )
+        .replace("out[z+src.width]=", "out[z+src.width]=1234567+");
+    let bytes = compile_js(&fixture);
+    let view = verify_module_header(&bytes).unwrap();
+    let (id, offset, dst) = (0..view.header.num_functions)
+        .find_map(|id| {
+            let code = view.function_code(&view.function_meta(id)?)?;
+            decode_all(code).ok()?.into_iter().find_map(|i| match i.op {
+                DecodedOp::LoadI32 { dst, imm: 1234567 } => Some((
+                    id,
+                    code.as_ptr() as usize - bytes.as_ptr() as usize + i.pc,
+                    dst,
+                )),
+                _ => None,
+            })
+        })
+        .unwrap();
+    for dead in [
+        [Opcode::Jmp as u8, 6, 0, Opcode::Mov as u8, dst, 3],
+        [Opcode::Jmp8 as u8, 6, Opcode::GetByVal as u8, dst, 3, 0],
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 6].copy_from_slice(&dead);
+        verify_function(&verify_module_header(&bad).unwrap(), id).unwrap();
+        assert!(
+            !ibex_aot::emit_c_module(&bad)
+                .unwrap()
+                .contains("packed word transaction")
+        );
+    }
 }

@@ -220,11 +220,29 @@ fn build(ctx: &EmitCtx<'_>, top: usize, test: usize, f: &FuncAnalysis) -> Option
             _ => return None,
         }
     }
+    // There is only one entry attempt per traversal. Every return to the
+    // comparison must pass through the sole unit increment immediately
+    // before the backedge, even when an inner branch skips a store.
+    let advance = &code[end - 2];
+    let backedge = code.last()?.pc;
+    if !matches!(advance.op,
+        IncDec { dst, old, delta: 1 } | AddI8N { dst, src: old, imm: 1 }
+        if dst == index && old == index)
+        || fa.cfg_label_pcs.contains(&backedge)
+    {
+        return None;
+    }
     let mut defs = RegSet::EMPTY;
+    let mut uses = RegSet::EMPTY;
     let mut dest = None;
     let mut calls = 0;
     for inst in code {
-        defs.union_with(op_use_def(inst.op, fa.meta.num_regs).1);
+        let (reads, writes) = op_use_def(inst.op, fa.meta.num_regs);
+        if writes.contains(index) && inst.pc != advance.pc {
+            return None;
+        }
+        uses.union_with(reads);
+        defs.union_with(writes);
         match inst.op {
             PutByVal { obj, .. } => {
                 if *dest.get_or_insert(obj) != obj {
@@ -236,7 +254,12 @@ fn build(ctx: &EmitCtx<'_>, top: usize, test: usize, f: &FuncAnalysis) -> Option
         }
     }
     let dst = dest?;
-    if !(1..=3).contains(&calls) || defs.contains(dst) || !defs.contains(index) {
+    // Linear emission also visits unreachable blocks. Never hoist a guard
+    // for a dead register, which may contain a stale object after a GC.
+    if !(1..=3).contains(&calls)
+        || defs.contains(dst)
+        || !uses.difference(defs.union(fa.live_in[top])).is_empty()
+    {
         return None;
     }
     let mut changed = defs.intersect(fa.live_in[top].union(fa.live_in[top + end]));
@@ -516,8 +539,14 @@ fn build(ctx: &EmitCtx<'_>, top: usize, test: usize, f: &FuncAnalysis) -> Option
                         return None;
                     }
                 }
-                let debit = if target <= pc {
+                let debit = if target == start {
+                    if pc != backedge {
+                        return None;
+                    }
                     format!("if (--_fuel==0) goto {bail};")
+                } else if target <= pc {
+                    // Bound speculation even when the caller supplied a large slice.
+                    format!("if (--_fuel==0 || budget-_fuel>16384u) goto {bail};")
                 } else {
                     String::new()
                 };
