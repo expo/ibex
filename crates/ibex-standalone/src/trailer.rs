@@ -46,7 +46,7 @@ pub const FLAG_HAS_VFS: u32 = 1 << 6;
 pub const FLAG_RESTRICTED: u32 = 1 << 8;
 pub const FLAG_SQLITE: u32 = 1 << 7;
 /// Built with `--aot-size`: the AOT launcher keeps the compact GC profile.
-pub const FLAG_AOT_SIZE: u32 = 1 << 8;
+pub const FLAG_AOT_SIZE: u32 = 1 << 9;
 
 /// Maximum embedded payload accepted on startup (64 MiB uncompressed).
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
