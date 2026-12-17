@@ -1,5 +1,5 @@
 //! Lower pure recursive object builders to level-order group allocations.
-//! @ref LLP 0004#settled-decisions-post-blind-panel — speculative nursery and call budget guards
+//! @ref LLP 0004#recursive-object-literals — speculative nursery and call budget guards
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst};
 use ibex_bc::{LiteralConst, ModuleView};
 use ibex_value::SmallValue;
@@ -67,8 +67,9 @@ fn literal(code: &[Inst], leaf: bool) -> Option<Literal> {
                 let (Input::Text(x), Input::Text(y)) = (reg(a), reg(b)) else {
                     return None;
                 };
+                // An external left operand can mutate the append cache on a miss.
                 let t = lit.strings.len() + 1;
-                lit.strings.push(format!("uint64_t _text{t}; if (!ibex_try_add_str_fast(vm, cage, _text{x}, _text{y}, &_text{t})) break;"));
+                lit.strings.push(format!("uint64_t _text{t}; if (cage[(uint32_t)_text{x}] != CELL_STRING_INLINE || !ibex_try_add_str_fast(vm, cage, _text{x}, _text{y}, &_text{t})) break;"));
                 (dst, Input::Text(t))
             }
             GetGlobalById { dst, ic, .. } if !leaf => {
@@ -106,12 +107,7 @@ fn detect(fa: &FuncAnalysis) -> Option<(Literal, Literal)> {
     if fa.meta.num_params != 2
         || !fa.handlers.is_empty()
         || fa.insts.len() > 64
-        || fa.meta.flags
-            & (ibex_bc::FUNC_FLAG_CLASS_CTOR
-                | ibex_bc::FUNC_FLAG_NEEDS_ARGC
-                | ibex_bc::FUNC_FLAG_ASYNC
-                | ibex_bc::FUNC_FLAG_GENERATOR)
-            != 0
+        || fa.meta.flags != 0
     {
         return None;
     }
@@ -177,10 +173,10 @@ fn emit_record(out: &mut String, name: &str, lit: &Literal, cap: usize) {
     }
 }
 
-// @ref LLP 0004#recursive-object-literals-2026-12-12 — a constant payload
+// @ref LLP 0004#recursive-object-literals — a constant payload
 // is copied into independent PackedValues storage for each leaf.
 fn packed_values(entries: &[LiteralConst]) -> Option<Vec<u32>> {
-    if !(4..=16).contains(&entries.len()) {
+    if !(1..=16).contains(&entries.len()) {
         return None;
     }
     entries
@@ -227,9 +223,18 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
     let cap_for = |n: usize| if n == 0 { 4 } else { (n + 1) & !1 };
     let leaf_cap = cap_for(leaf_entries.len());
     let node_cap = cap_for(node_entries.len());
+    let Some(packed) = leaf
+        .arrays
+        .iter()
+        .map(|&tid| view.arr_template(tid).and_then(|v| packed_values(&v)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
     let k = node.children;
     // At most 256 leaves and 511 total calls. Only immutable strings
     // are commoned. Every array and object gets independent storage.
+    // Round log2(arity) upward so the bound also holds for non-powers of two.
     let max_depth = 8 / (usize::BITS - (k - 1).leading_zeros());
     let _ = writeln!(out,"    {{ /* recursive literal builder */
     uint32_t _saved = vm->nursery_ptr;
@@ -238,7 +243,7 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         if ((fp->closure & PTAG_MASK) != PTAG_OBJECT) break;
         uint64_t _hdr; memcpy(&_hdr, cage + (uint32_t)fp->closure, 8);
         if ((uint8_t)_hdr != CELL_CLOSURE || (uint32_t)(_hdr >> 32) != fp->fn_id) break;
-        uint32_t _mod; memcpy(&_mod, cage + (uint32_t)fp->closure + 20u, 4);
+        uint32_t _mod; memcpy(&_mod, cage + (uint32_t)fp->closure + OFF_CL_MOD_ID, 4);
         if (_mod != vm->cur_module_id) break;
         double _d = u64_to_f64(r0);
         if (!(_d >= 1.0 && _d <= {max_depth}.0 && trunc(_d) == _d)) break;
@@ -286,28 +291,15 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         let _ = writeln!(out, "        {line}");
     }
     out.push_str("        uint64_t _size = _leaf_bytes;\n");
-    let packed = leaf
-        .arrays
-        .iter()
-        .map(|&tid| view.arr_template(tid).and_then(|v| packed_values(&v)))
-        .collect::<Vec<_>>();
-    for (i, tid) in leaf.arrays.iter().enumerate() {
-        let _ = writeln!(out, "        if (vm->arr_tmpls[{tid}].ready != 1u) break;");
-        if let Some(values) = &packed[i] {
-            let len = values.len();
-            let _ = writeln!(
-                out,
-                "        const uint32_t _sv_bytes{i} = (OFF_SVA_SLOTS + {len}u * 4u + 7u) & ~7u;
+    for (i, values) in packed.iter().enumerate() {
+        let len = values.len();
+        let _ = writeln!(
+            out,
+            "        const uint32_t _sv_bytes{i} = (OFF_SVA_SLOTS + {len}u * 4u + 7u) & ~7u;
         _size += _sv_bytes{i} + (uint64_t)SIZE_ARRAY_CELL;"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "        _size += vm->arr_tmpls[{tid}].da_bytes + (uint64_t)SIZE_ARRAY_CELL;"
-            );
-        }
+        );
     }
-    // @ref LLP 0004#recursive-object-literals-2026-12-12 — only publish
+    // @ref LLP 0004#recursive-object-literals — only publish
     // old groups with no nursery references. The only fresh cells so far
     // are flat strings, so their prefix needs no internal pointer fixups.
     out.push_str(
@@ -352,6 +344,7 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         uint32_t _old = _closed ? ibex_aot_reserve_group(vm, (uint32_t)_bytes + _prefix) : 0;
         if (_old) {
             memcpy(cage + _old, cage + _live, _prefix);
+            vm->concat_keys[0] = vm->concat_keys[1] = 0;
             vm->nursery_ptr = _saved;
             _cursor = _old + _prefix;\n");
     for t in texts {
@@ -370,17 +363,8 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         uint64_t _obj;
         for (uint32_t _i = 0; _i < _leaves; ++_i) {\n",
     );
-    for (i, tid) in leaf.arrays.iter().enumerate() {
-        if let Some(values) = &packed[i] {
-            emit_packed_array(out, i, values);
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "            uint64_t _arr{i};
-            init_array_buf_at(vm,cage,&vm->arr_tmpls[{tid}],_cursor,&_arr{i});
-            _cursor += vm->arr_tmpls[{tid}].da_bytes + SIZE_ARRAY_CELL;"
-        );
+    for (i, values) in packed.iter().enumerate() {
+        emit_packed_array(out, i, values);
     }
     emit_record(out, "leaf", &leaf, leaf_cap);
     // In level order, the parents of the leaves have one child stride.
@@ -400,13 +384,18 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         for (uint32_t _i = 0; _i < _internal - _leaves; ++_i) {\n",
     );
     emit_record(out, "node", &node, node_cap);
+    // The weak concat cache stores nursery offsets. A rolled-back result
+    // could otherwise look live after the next allocation reuses its address.
     out.push_str(
         "        }
         vm->fuel_budget_left = budget - _cost;
         *out_ret = _obj;
         return DISPATCH_OK;
     } while (0);
-    vm->nursery_ptr = _saved;
+    if (vm->nursery_ptr != _saved) {
+        vm->concat_keys[0] = vm->concat_keys[1] = 0;
+        vm->nursery_ptr = _saved;
+    }
     }\n",
     );
 }

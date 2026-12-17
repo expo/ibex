@@ -1334,6 +1334,7 @@ pub(super) fn emit_call_prop(
     out.push('\n');
     let _ = writeln!(out, "      }}");
 
+    super::loop_fast::sample_action(out, ctx.chunks, pc);
     let chain = crate::method_chain::at_site(ctx, atom, dst, args);
     if let Some(code) = &chain {
         out.push_str(code);

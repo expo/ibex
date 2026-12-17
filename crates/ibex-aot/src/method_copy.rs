@@ -2,7 +2,7 @@
 //! prefix with one receiver shape can share prototype guards. The copy
 //! changes only an existing slot, never a lookup used by those guards.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — exact shape, module and live method guards
-use super::{EmitCtx, FuncAnalysis, guard_closure, reader};
+use super::{Context, FuncAnalysis, guard_closure, reader};
 use crate::analyze::DecodedOp::*;
 use std::fmt::Write;
 
@@ -21,11 +21,11 @@ struct Getter {
 
 // Accept either this.field or a conditional projection such as
 // this.mode === Mode.active ? this.left : this.right.
-fn getter(ctx: &EmitCtx<'_>, id: u32) -> Option<Getter> {
+fn getter(ctx: &Context<'_>, id: u32) -> Option<Getter> {
     if !reader(ctx, id, 0) {
         return None;
     }
-    let code = &ctx.hints.analyses[id as usize].as_ref()?.insts;
+    let code = &ctx.module.analyses[id as usize].as_ref()?.insts;
     let LoadThis(this) = code.first()?.op else {
         return None;
     };
@@ -126,7 +126,7 @@ fn getter(ctx: &EmitCtx<'_>, id: u32) -> Option<Getter> {
     })
 }
 
-fn method_guard(out: &mut String, ctx: &EmitCtx<'_>, site: &str, id: u32, name: &str) {
+fn method_guard(out: &mut String, ctx: &Context<'_>, site: &str, id: u32, name: &str) {
     let _ = writeln!(
         out,
         "        uint32_t _{name}_holder; {{ uint64_t _cv;
@@ -137,7 +137,7 @@ fn method_guard(out: &mut String, ctx: &EmitCtx<'_>, site: &str, id: u32, name: 
 }
 
 fn projection(
-    ctx: &EmitCtx<'_>,
+    ctx: &Context<'_>,
     atom: u16,
     ic: u8,
     name: &str,
@@ -149,7 +149,7 @@ fn projection(
         result_ic,
         selection,
     } = ctx
-        .hints
+        .module
         .method_targets
         .get(&atom)?
         .iter()
@@ -187,7 +187,7 @@ fn projection(
     Some(())
 }
 
-pub(super) fn emit(ctx: &EmitCtx<'_>, fa: &FuncAnalysis, site: u8, cost: usize) -> Option<String> {
+pub(crate) fn emit(ctx: &Context<'_>, fa: &FuncAnalysis, site: u8, cost: usize) -> Option<String> {
     let code = &fa.insts;
     if code.len() != 6 {
         return None;

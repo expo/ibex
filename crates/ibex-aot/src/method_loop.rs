@@ -4,8 +4,9 @@
 //! to the original code.
 //! @ref LLP 0004#settled-decisions-post-blind-panel — no safepoints or partially committed iterations
 
-use super::{EmitCtx, FuncAnalysis, guard_closure, wrapper};
+use super::{Action, Chunk, Context, FuncAnalysis, distinct_sites, eligible};
 use crate::analyze::DecodedOp::*;
+use crate::emit::emit_call::method_wrapper::{method_copy, wrapper};
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -23,13 +24,8 @@ fn access(
     ic: u8,
     indexed: bool,
 ) -> Option<(Access, Option<(u16, u8)>)> {
-    if fa.meta.flags
-        & (ibex_bc::FUNC_FLAG_CLASS_CTOR
-            | ibex_bc::FUNC_FLAG_NEEDS_ARGC
-            | ibex_bc::FUNC_FLAG_ASYNC
-            | ibex_bc::FUNC_FLAG_GENERATOR)
-        != 0
-        || !fa.handlers.is_empty()
+    if !eligible(fa)
+        || !distinct_sites(fa)
         || fa.meta.num_params != u16::from(indexed)
         || fa.meta.num_regs > 12
         || fa.insts.len() != 4
@@ -81,35 +77,63 @@ fn access(
     ))
 }
 
-// Both projections must walk the same fields. The size and element
-// operations can each be direct or delegate through a wrapper.
-fn paths(ctx: &EmitCtx<'_>, atom: u16, ic: u8, indexed: bool, depth: u8) -> Vec<Vec<Access>> {
+fn candidates<'a>(ctx: &'a Context<'_>, atom: u16) -> &'a [u32] {
+    if let Some(ids) = ctx.module.method_targets.get(&atom) {
+        return ids;
+    }
+    let Some(name) = ctx
+        .view
+        .string_entry(atom.into())
+        .filter(|n| !n.is_two_byte)
+    else {
+        return &[];
+    };
+    ctx.module
+        .unique_fn_by_name
+        .get(name.raw)
+        .map_or(&[], std::slice::from_ref)
+}
+
+pub(super) fn guard_closure(out: &mut String, cv: &str, prefix: &str, id: u32) {
+    let _ = writeln!(
+        out,
+        "        if (({cv} & PTAG_MASK) != PTAG_OBJECT ||
+            cage[(uint32_t){cv}] != CELL_CLOSURE ||
+            rd_u32(cage + (uint32_t){cv} + OFF_HDR_EXTRA) != {id}u ||
+            rd_u32(cage + (uint32_t){cv} + OFF_CL_MOD_ID) != vm->cur_module_id ||
+            !vm->funcs[{id}].code || vm->funcs[{id}].aot_fn != {prefix}_fn_{id}) break;"
+    );
+}
+
+fn paths(ctx: &Context<'_>, atom: u16, ic: u8, indexed: bool, depth: u8) -> Vec<Vec<Access>> {
     let mut result = Vec::new();
-    if let Some(ids) = ctx.hints.method_targets.get(&atom) {
-        for &id in ids.iter().take(6) {
-            let Some(fa) = &ctx.hints.analyses[id as usize] else {
+    let ids = candidates(ctx, atom);
+    if ids.len() > 6 {
+        return result;
+    }
+    for &id in ids {
+        let Some(fa) = &ctx.module.analyses[id as usize] else {
+            continue;
+        };
+        let Some((step, next)) = access(fa, atom, ic, indexed) else {
+            continue;
+        };
+        if let Some((inner, site)) = next {
+            if depth == 0 {
                 continue;
-            };
-            let Some((step, next)) = access(fa, atom, ic, indexed) else {
-                continue;
-            };
-            if let Some((inner, site)) = next {
-                if depth == 0 {
-                    continue;
-                }
-                for mut path in paths(ctx, inner, site, indexed, depth - 1) {
-                    path.insert(0, step);
-                    result.push(path);
-                }
-            } else {
-                result.push(vec![step]);
             }
+            for mut path in paths(ctx, inner, site, indexed, depth - 1) {
+                path.insert(0, step);
+                result.push(path);
+            }
+        } else {
+            result.push(vec![step]);
         }
     }
     result
 }
 
-fn emit_path(out: &mut String, ctx: &EmitCtx<'_>, path: &[Access], receiver: u8, array: &str) {
+fn emit_path(out: &mut String, ctx: &Context<'_>, path: &[Access], receiver: u8, array: &str) {
     let _ = writeln!(
         out,
         "        uint64_t {array} = r{receiver}; {{ Pic4 *_sites = ics; uint64_t _cv;"
@@ -133,13 +157,49 @@ fn emit_path(out: &mut String, ctx: &EmitCtx<'_>, path: &[Access], receiver: u8,
     out.push_str("        }\n");
 }
 
-pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
-    if ctx.use_ool_helpers || !ctx.fa.handlers.is_empty() {
-        return;
-    }
+// Fast leaves can also allocate and call builtins. Keep a positive list here
+// so a new leaf operation cannot silently invalidate an active view.
+fn preserves_view(fa: &FuncAnalysis) -> bool {
+    fa.insts.iter().all(|i| {
+        matches!(
+            i.op,
+            Ret(_)
+                | RetUndef
+                | Mov { .. }
+                | LoadThis(_)
+                | LoadUndef(_)
+                | LoadZero(_)
+                | LoadI8 { .. }
+                | LoadI32 { .. }
+                | LoadConstF64 { .. }
+                | GetById { .. }
+                | GetGlobalById { .. }
+                | PutById { .. }
+                | Add { .. }
+                | AddN { .. }
+                | AddI8N { .. }
+                | Sub { .. }
+                | SubN { .. }
+                | Mul { .. }
+                | MulN { .. }
+                | Div { .. }
+                | DivN { .. }
+                | Eq { .. }
+                | StrictEq { .. }
+                | Jmp { .. }
+                | Jmp32 { .. }
+                | JTrue { .. }
+                | JFalse { .. }
+                | JStrictNeq { .. }
+                | JStrictEq { .. }
+        )
+    })
+}
+
+pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
     let code = &ctx.fa.insts[top..];
     if code.len() < 7 {
-        return;
+        return None;
     }
     let CallProp0 {
         dst: limit,
@@ -148,7 +208,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         ic: size_ic,
     } = code[0].op
     else {
-        return;
+        return None;
     };
     let (JLess {
         a: index,
@@ -161,10 +221,10 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         target,
     }) = code[1].op
     else {
-        return;
+        return None;
     };
     let (Jmp { target: exit } | Jmp32 { target: exit }) = code[2].op else {
-        return;
+        return None;
     };
     let CallProp1 {
         dst: elem,
@@ -174,7 +234,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         ic: at_ic,
     } = code[3].op
     else {
-        return;
+        return None;
     };
     let CallProp0 {
         dst,
@@ -183,7 +243,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         ic,
     } = code[4].op
     else {
-        return;
+        return None;
     };
     let (AddI8N {
         dst: inc,
@@ -196,13 +256,15 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
         delta: 1,
     }) = code[5].op
     else {
-        return;
+        return None;
     };
     let (Jmp { target: back } | Jmp32 { target: back }) = code[6].op else {
-        return;
+        return None;
     };
     let live = ctx.fa.live_in[top];
-    if recv == index
+    if !live.contains(recv)
+        || !live.contains(index)
+        || recv == index
         || recv != source
         || limit != b
         || target != code[3].pc
@@ -216,18 +278,16 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
             .iter()
             .any(|&r| live.contains(r) || r == index || r == recv)
     {
-        return;
+        return None;
     }
     let lengths = paths(ctx, size, size_ic, false, 1);
     let elements = paths(ctx, at, at_ic, true, 1);
-    let Some((len, get)) = lengths.iter().find_map(|len| {
+    let (len, get) = lengths.iter().find_map(|len| {
         elements
             .iter()
             .find(|get| get.iter().map(|s| s.field).eq(len.iter().map(|s| s.field)))
             .map(|get| (len, get))
-    }) else {
-        return;
-    };
+    })?;
     // Different property names cannot denote the same ordinary slot,
     // even if an element refers back to the collection or its prototype.
     let distinct = |atom: u16| {
@@ -246,102 +306,90 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
                 })
         })
     };
-    let Some(ids) = ctx.hints.method_targets.get(&action) else {
-        return;
-    };
     let mut calls = String::new();
-    let mut count = 0;
-    let mut leaf_calls = String::new();
-    let prefix = ctx.prefix;
     let mut copy = None;
+    let prefix = ctx.prefix;
     let cost = len.len() + get.len() + 1;
-    for &id in ids {
-        let Some(fa) = &ctx.hints.analyses[id as usize] else {
+    let mut targets = Vec::new();
+    for &id in candidates(ctx, action) {
+        let Some(fa) = &ctx.module.analyses[id as usize] else {
             continue;
         };
-        if fa
-            .insts
-            .iter()
-            .any(|i| matches!(i.op,PutById{atom,..} if !distinct(atom)))
+        if !eligible(fa)
+            || !distinct_sites(fa)
+            || fa.meta.num_params != 0
+            || fa
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, PutById {atom,..} if !distinct(atom)))
         {
             continue;
         }
-        if let Some(code) = wrapper(ctx, fa, &[], dst, false) {
-            if copy.is_none() {
-                copy = super::method_copy::emit(ctx, fa, ic, cost);
-            }
-            calls.push_str(&code);
-            count += 1;
-        } else if ctx.hints.dispatch_leaf_set.contains(&id)
-            && fa.meta.num_params == 0
-            && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
-            && !fa.insts.iter().any(|i| {
-                matches!(
-                    i.op,
-                    CallProp0 { .. }
-                        | CallProp1 { .. }
-                        | CallProp2 { .. }
-                        | NewObjectWithBuffer { .. }
-                        | PutOwnBySlot { .. }
-                )
-            })
+        // A short method over read-only leaves charges its own calls.
+        let wrapped = wrapper(ctx, fa, &[], dst, false);
+        if wrapped.is_none()
+            && (!ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa))
         {
-            leaf_calls.push_str("        if (!_wrapped) do {\n");
-            guard_closure(&mut leaf_calls, "_cp_cv", prefix, id);
-            let _ = writeln!(leaf_calls,"          uint64_t _unused;
-          if (!{prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cp_cv, vm->funcs[{id}u].ics, _cp_ov, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused)) break;
-          --budget; _wrapped = 1;");
-            // A prototype method remains the same across equal receiver
-            // shapes. Own methods can differ even on adjacent equal shapes.
-            if fa.insts.len() > 4 {
-                let _ = writeln!(leaf_calls, "          uint64_t _h, _cv; uint32_t _holder;
-          memcpy(&_h, cage + _sv, 8);
-          uint32_t _shape = (uint32_t)(_h >> 32);
-          if ((uint8_t)_h != CELL_OBJECT || !_shape ||
-              !aot_loop_method(vm, cage, &ics[{ic}], _shape, &_cv, &_holder) || _cv != _cp_cv) break;
-          while (_i + 1u < _len && budget > 2u * {cost}u + 1u) {{
-              uint32_t _next; memcpy(&_next, cage + _st + 16 + (size_t)(_i + 1u) * 4u, 4);
-              if ((_next & STAG_MASK) != STAG_OBJECT) break;
-              memcpy(&_h, cage + _next, 8);
-              if ((uint8_t)_h != CELL_OBJECT || (uint32_t)(_h >> 32) != _shape) break;
-              if (!{prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cv, vm->funcs[{id}u].ics, PTAG_OBJECT | (uint64_t)_next, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused)) break;
-              ++_i; budget -= {cost}u + 1u;
-          }}");
-            }
-            leaf_calls.push_str("        } while (0);\n");
-            count += 1;
+            continue;
         }
+        targets.push(id);
+        if targets.len() > 6 {
+            return None;
+        }
+        if let Some(code) = wrapped {
+            calls.push_str("        if (!_wrapped)\n");
+            calls.push_str(&code);
+            copy = copy.or_else(|| method_copy::emit(ctx, fa, ic, cost));
+            continue;
+        }
+        calls.push_str("        if (!_wrapped) do {\n");
+        guard_closure(&mut calls, "_cp_cv", prefix, id);
+        let _ = writeln!(calls, "          uint64_t _unused;
+          _wrapped = {prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cp_cv, vm->funcs[{id}u].ics, _cp_ov, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused);
+          if (_wrapped) --budget;
+        }} while (0);");
     }
-    if count == 0 || count > 6 {
-        return;
+    if targets.is_empty() {
+        return None;
     }
     let copy = copy.unwrap_or_default();
+    let mut out = String::new();
     let _ = writeln!(
         out,
         "    do {{ /* indexed collection methods */
-        if (budget <= {cost}u + 3u || r{index} >= FIRST_TAG_BITS || vm->aot_depth + 1u >= IBEX_AOT_MAX_DEPTH ||
+        if (vm->gc_stress || budget <= {cost}u + 3u || r{index} >= FIRST_TAG_BITS || vm->aot_depth + 1u >= IBEX_AOT_MAX_DEPTH ||
             vm->frames_end - fp < 3 || vm->reg_stack_end - (fp->regs + fp->num_regs) < 36) break;
         double _start = u64_to_f64(r{index});
         if (!(_start >= 0.0 && _start <= 2147483647.0 && trunc(_start) == _start)) break;"
     );
-    emit_path(out, ctx, len, recv, "_length_array");
-    emit_path(out, ctx, get, recv, "_array");
+    emit_path(&mut out, ctx, len, recv, "_length_array");
+    emit_path(&mut out, ctx, get, recv, "_array");
     let _=writeln!(out, "        if (_length_array != _array) break;
-        const uint8_t *_arr = cage + (uint32_t)_array; uint32_t _m, _len, _st, _props;
-        memcpy(&_m, _arr, 4); memcpy(&_len, _arr + 4, 4); memcpy(&_st, _arr + 12, 4); memcpy(&_props, _arr + 16, 4);
+        const uint8_t *_arr = cage + (uint32_t)_array;
+        uint32_t _m = rd_u32(_arr), _len = rd_u32(_arr + OFF_HDR_EXTRA);
+        uint32_t _st = rd_u32(_arr + OFF_ARR_STORAGE), _props = rd_u32(_arr + OFF_ARR_PROPS);
         if ((_m & (255u | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || (_m >> 16) != 1u || _props || !_st) break;
-        uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (_sl < _len) _len = _sl;
+        if (_len > rd_u32(cage + _st + OFF_SVA_LEN)) break;
         uint32_t _i = (uint32_t)_start;
         for (; _i < _len && budget > {cost}u + 3u; ++_i) {{
 {copy}            if (_i >= _len || budget <= {cost}u + 3u) break;
-            uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_i * 4u, 4);
-            if ((_sv & STAG_MASK) != STAG_OBJECT) break;
+            uint32_t _sv = rd_u32(cage + _st + OFF_SVA_SLOTS + (size_t)_i * 4u);
+            if (!_sv || (_sv & STAG_MASK) != STAG_OBJECT) break;
             uint64_t _cp_ov = PTAG_OBJECT | (uint64_t)_sv, _cp_cv;
             if (!aot_get_callee(vm, cage, _cp_ov, {action}u, &ics[{ic}u], &_cp_cv)) break;
             int _wrapped = 0;
-{calls}{leaf_calls}            if (!_wrapped) break;
+{calls}            if (!_wrapped) break;
             budget -= {cost}u;
         }}
         if (_i != _start) r{index} = f64_to_u64((double)_i);
     }} while (0);");
+    Some(Chunk {
+        pc: code[0].pc,
+        kind: "collection_methods",
+        code: out,
+        action: Some(Action {
+            pc: code[4].pc,
+            targets,
+        }),
+    })
 }

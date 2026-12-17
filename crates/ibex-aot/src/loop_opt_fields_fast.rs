@@ -812,8 +812,6 @@ static __attribute__((cold, noinline, unused)) int {prefix}_fe_ctor_slow_{id}(
     uint32_t sh0 = ics[{seed}u].entries[0].shape_id, sh1 = ics[{seed}u].entries[1].shape_id;
     if (__builtin_expect(!sh0, 0)) return 0;
     if (!sh1) sh1 = sh0;
-    uint32_t _delta = sh0 ^ sh1;
-    if (__builtin_expect((_delta & (_delta - 1u)) != 0u, 0)) return 0;
     if (__builtin_expect(sh0 != _fc->sh0 || sh1 != _fc->sh1, 0)) {{
         if (!{prefix}_fe_slots_slow_{id}(ics, sh0, sh1)) return 0;
     }}"
@@ -831,8 +829,8 @@ static __attribute__((cold, noinline, unused)) int {prefix}_fe_ctor_slow_{id}(
         "    uint32_t maxslot = _fc->maxslot;
     uint32_t _cap = rd_u32(cage + rsv) >> 16;
     if (__builtin_expect(maxslot >= _cap, 0)) return 0;
-    uint64_t field_mask = ~(((uint64_t)_delta << 32) | FLAG_REMEMBERED);
-    uint64_t field_expected = (((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT) & field_mask;
+    uint64_t field_mask = ~(uint64_t)FLAG_REMEMBERED, field_delta = (uint64_t)(sh0 ^ sh1) << 32;
+    uint64_t field_expected = ((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT;
     uint32_t field_young = vm->nursery_start, field_span = vm->nursery_size;
     uint32_t _d_{w0} = SV_EMPTY, _d_{w1} = SV_EMPTY;
     int _mutated = 0;
@@ -997,8 +995,6 @@ static __attribute__((noinline, unused)) int {prefix}_fe_ty_{id}(
     uint32_t sh0 = ics[{seed}u].entries[0].shape_id, sh1 = ics[{seed}u].entries[1].shape_id;
     if (__builtin_expect(!sh0, 0)) return 0;
     if (!sh1) sh1 = sh0;
-    uint32_t _delta = sh0 ^ sh1;
-    if (__builtin_expect((_delta & (_delta - 1u)) != 0u, 0)) return 0;
     if (__builtin_expect(sh0 != _fc->sh0 || sh1 != _fc->sh1, 0)) {{
         if (!{prefix}_fe_slots_slow_{id}(ics, sh0, sh1)) return 0;
     }}",
@@ -1022,8 +1018,8 @@ static __attribute__((noinline, unused)) int {prefix}_fe_ty_{id}(
         "    uint32_t maxslot = _fc->maxslot;
     uint32_t _cap = rd_u32(cage + rsv) >> 16;
     if (__builtin_expect(maxslot >= _cap, 0)) return 0;
-    uint64_t field_mask = ~(((uint64_t)_delta << 32) | FLAG_REMEMBERED);
-    uint64_t field_expected = (((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT) & field_mask;
+    uint64_t field_mask = ~(uint64_t)FLAG_REMEMBERED, field_delta = (uint64_t)(sh0 ^ sh1) << 32;
+    uint64_t field_expected = ((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT;
     uint32_t field_young = vm->nursery_start, field_span = vm->nursery_size;
     uint32_t _d_{w0} = SV_EMPTY, _d_{w1} = SV_EMPTY;
     int _mutated = 0;
@@ -1216,7 +1212,8 @@ fn emit_fast_op_body(
         }} else {{
             uint8_t *o = cage + r{obj};
             uint64_t h; memcpy(&h, o, 8);
-            if (__builtin_expect((h & field_mask) != field_expected, 0)) goto fe_miss_{pc};
+            uint64_t hx = (h & field_mask) ^ field_expected;
+        if (__builtin_expect((hx != 0u) & (hx != field_delta), 0)) goto fe_miss_{pc};
             uint32_t _sh = (uint32_t)(h >> 32);
             uint32_t slot = _sh == sh0 ? s{atom}a : s{atom}b;
             memcpy(o + OFF_OBJ_SLOTS + slot * 4u, &_sv, 4);
@@ -1264,7 +1261,8 @@ fn emit_fast_op_body(
                     out,
                     "        uint64_t h; memcpy(&h, o, 8);
         shape_{pc} = (uint32_t)(h >> 32);
-        if (__builtin_expect((h & field_mask) != field_expected, 0)) goto fe_miss_{pc};"
+        uint64_t hx = (h & field_mask) ^ field_expected;
+        if (__builtin_expect((hx != 0u) & (hx != field_delta), 0)) goto fe_miss_{pc};"
                 );
             }
             if !fl.writes.contains(&atom) {

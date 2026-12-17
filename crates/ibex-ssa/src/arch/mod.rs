@@ -3,6 +3,10 @@
 
 pub mod aarch64;
 pub mod aarch64_enc;
+#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) mod regexp_scan;
+#[cfg(all(test, unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod region_tests;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 mod x86_64_alternates;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -39,7 +43,7 @@ mod x86_64_distance;
 #[cfg(feature = "jit")]
 mod x86_64_ring;
 #[cfg(feature = "jit")]
-mod x86_64_stencil;
+mod stencil;
 #[cfg(feature = "jit")]
 mod x86_64_interval;
 mod x86_64_slots;

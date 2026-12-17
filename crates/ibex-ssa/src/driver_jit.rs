@@ -207,10 +207,12 @@ fn dump_hir(
 mod forward_identities;
 #[cfg(all(unix, target_arch = "x86_64"))]
 pub(crate) mod method_chain;
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod regions;
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+use regions::try_loop_region;
 #[cfg(all(unix, target_arch = "x86_64"))]
-use regions::{publish_project, try_loop_region};
+use regions::publish_project;
 
 // @ref LLP 0032.003#2.1 — retain sampled closure IDs for the next entry compilation.
 // A register sampled inside a loop can contain a local. Treat every ID as
@@ -265,10 +267,10 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
     }
     let _ = SLAB_GRANULARITY;
     ibex_vm::jit_rt::ensure_jit_root_stack(vm);
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
     let baseline_enabled =
         engine.config.optimize && std::env::var_os("IBEX_JIT_NO_BASELINE").is_none();
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
     let regions = baseline_enabled && std::env::var_os("IBEX_JIT_NO_REGIONS").is_none();
     engine.shape_generation = vm.shapes.shape_generation;
     vm.state.jit_stubs = engine.stub_table_ptr();
@@ -536,6 +538,10 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 return None;
             }
             if !try_ssa {
+                #[cfg(all(unix, target_arch = "aarch64"))]
+                if regions {
+                    try_loop_region(vm, mod_id, fn_id, &insts, None, env_stats);
+                }
                 return None;
             }
             if recompiling {
@@ -631,7 +637,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                         vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = 512;
                         return None;
                     }
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions
                         && env_only_fn.is_none()
                         && matches!(
@@ -694,13 +700,14 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             probes += 1;
             // Published regions and OSR entries count as successes too.
-            let cold = (probes == 8 || (cfg!(all(unix, target_arch = "x86_64")) && probes == 16))
+            let mac_sample = cfg!(all(target_os = "macos", target_arch = "aarch64")) && probes == 16;
+            let cold = (probes == 8 || mac_sample || (cfg!(all(unix, target_arch = "x86_64")) && probes == 16))
                 && runtime_jit_stats(vm).is_some_and(|(count, _)| count < usize::from(probes / 8));
-            if (cold || (broad && probes == 64))
+            if (cold || (broad && (mac_sample || probes == 64)))
                 && let Some(m) = vm.modules.get_mut(mod_id as usize)
+                && crate::build_cfg::rebuild::backoff(m, cold, probes)
             {
                 probes = 64;
-                crate::build_cfg::rebuild::backoff(m, cold);
             }
         }
         entry
@@ -716,11 +723,12 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         remember_callbacks(vm, mod_id, fn_id, &snap);
         // @ref LLP 0032.002#2.4 — a hot loop can repay an entry probe
         // on the next call. Preserve the eviction delay.
+        let max_wait = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { 1024 } else { 512 };
         let reset_delay = |vm: &mut Vm, next_call: bool| {
             let id = fn_id as usize;
             if let Some(m) = vm.modules.get_mut(mod_id as usize)
                 && let Some(wait) = m.jit_hotness.get_mut(id)
-                && (2..=512).contains(wait)
+                && (2..=max_wait).contains(wait)
             {
                 let limit = if next_call && m.jit_evictions.get(id) == Some(&0) {
                     1
@@ -759,7 +767,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     reset_delay(vm, false);
                 }
                 if call_heavy(&code, CallProbe::Loop(osr_pc)) {
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions {
                         try_loop_region(vm, mod_id, fn_id, &code, Some(osr_pc), env_stats);
                     }
@@ -791,12 +799,13 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 Err(_e) => {
                     // @ref LLP 0032.003#2.3 — the next ordinary backedge enters the
                     // region. A region returns a resume PC, never an OSR result.
-                    #[cfg(all(unix, target_arch = "x86_64"))]
+                    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
                     if regions {
                         let meta = view.function_meta(fn_id)?;
                         if meta.code_len as usize <= crate::build::MAX_SSA_CODE_BYTES {
                             let insts = ibex_bc::decode::decode_all(view.function_code(&meta)?).ok()?;
                             // @ref LLP 0032.003#2.3 — compile only the sampled loop if full SSA OSR declined.
+                            #[cfg(all(unix, target_arch = "x86_64"))]
                             if std::env::var_os("IBEX_JIT_NO_NUMERIC_OSR").is_none()
                                 && let Some(c) = crate::arch::x86_64_baseline::region::numeric::compile(
                                     vm, mod_id, fn_id, &insts, osr_pc, &snap,

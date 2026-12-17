@@ -7,7 +7,7 @@
 
     OP_LABEL(OP_MOV, mov) {
 #if (defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)) || \
-    (!defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+    defined(IBEX_ARM64_INTERP_FAST_PATHS)
         /* @ref LLP 0001#3.4 — the inner bound lets Clang unroll four moves.
          * Each move can read the register just written by its predecessor. */
         do {
@@ -28,7 +28,15 @@
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
-    OP_LABEL(OP_LOAD_ONE, load_one) { regs[ip[1]] = UINT64_C(0x3ff0000000000000); NEXT_AT(ip + OP_LEN_LOAD_ONE); }
+    OP_LABEL(OP_LOAD_ONE, load_one) {
+        regs[ip[1]] = UINT64_C(0x3ff0000000000000);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        ip += OP_LEN_LOAD_ONE;
+        goto L_add_after_one;
+#else
+        NEXT_AT(ip + OP_LEN_LOAD_ONE);
+#endif
+    }
     OP_LABEL(OP_LOAD_I8, load_i8) {
         double d = (double)(int8_t)ip[2];
         uint64_t u; memcpy(&u, &d, 8);
@@ -82,6 +90,14 @@
             }
         }
 #endif
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && !defined(IBEX_PORTABLE_SWITCH)
+        /* @ref LLP 0001#3.4 — publish this before a following field read.
+         * Keep ip at the read for getters, misses and exceptions. */
+        if (ip[OP_LEN_LOAD_THIS] == OP_GET_BY_ID8) {
+            ip += OP_LEN_LOAD_THIS;
+            goto L_get_by_id8;
+        }
+#endif
         NEXT_AT(ip + OP_LEN_LOAD_THIS);
     }
 
@@ -114,6 +130,18 @@
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_ADD);
     }
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+L_add_after_one:
+    /* @ref LLP 0001#3.4 — read the live operands after committing one.
+     * Stop before any coercion or other observable operation. */
+    for (unsigned count = 0; count < 2 && *ip == OP_ADD; ++count) {
+        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+        regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+        ip += OP_LEN_ADD;
+    }
+    NEXT_AT(ip);
+#endif
 
     OP_LABEL(OP_ADD_N, add_n) { NUM_BINOP(0u, da + db); }
 #ifdef IBEX_PORTABLE_SWITCH

@@ -813,15 +813,13 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                 "        uint32_t field_young = vm->nursery_start, field_span = vm->nursery_size;\n",
             );
             // @ref LLP 0004#property-loops-2026-12-12 — version homogeneous
-            // object traversals. Two IDs differing in one bit form exactly
-            // the set selected by one masked comparison. Do not mask more
-            // bits: that would admit unverified intermediate shapes.
+            // object traversals. Accept exactly the two cached shapes, whatever
+            // their IDs: adding a builtin renumbers every later shape.
             if let Some(obj) = self.layout_root() {
-                let homogeneous = if self.one_shape() { "!delta" } else { "!(delta & (delta-1u))" };
+                let homogeneous = if self.one_shape() { "sh0==sh1" } else { "1" };
                 let _ = writeln!(
                     out,
-                    "        uint32_t delta=sh0^sh1;
-        if ({homogeneous} && (r{obj} & PTAG_MASK)==PTAG_OBJECT"
+                    "        if ({homogeneous} && (r{obj} & PTAG_MASK)==PTAG_OBJECT"
                 );
                 for key in self.slots.keys().filter(|a| !self.writes.contains(a)) {
                     let _ = writeln!(out, "            && s{key}a==s{key}b");
@@ -831,8 +829,8 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     out,
                     "        uint32_t cap=rd_u32(cage+(uint32_t)r{obj})>>16;
         if (maxslot < cap) {{
-        uint64_t field_mask=~(((uint64_t)delta<<32)|FLAG_REMEMBERED);
-        uint64_t field_expected=(((uint64_t)sh0<<32)|(cap<<16)|CELL_OBJECT)&field_mask;"
+        uint64_t field_mask=~(uint64_t)FLAG_REMEMBERED;
+        uint64_t field_expected=((uint64_t)sh0<<32)|(cap<<16)|CELL_OBJECT;"
                 );
                 if !frame_backed {
                     let used = self.used_regs();
@@ -1105,7 +1103,8 @@ static __attribute__((noinline)) int32_t {prefix}_floop_{fn_id}_{start}(
                     if layout && (self.one_shape() || matches!(inst.op, GetById { .. })) {
                         let _ = writeln!(
                             out,
-                            "            if ((h & field_mask) != field_expected) goto field_miss_{pc};"
+                            "            uint64_t hx = (h & field_mask) ^ field_expected;
+            if ((hx != 0u) & (hx != (uint64_t)(sh0 ^ sh1) << 32)) goto field_miss_{pc};"
                         );
                     } else {
                         let _ = writeln!(

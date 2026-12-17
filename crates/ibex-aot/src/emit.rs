@@ -90,6 +90,7 @@ impl<'a> std::ops::Deref for ModulePlan<'a> {
 pub(crate) use emit_call::infer_upval_fn_hints;
 
 pub(crate) struct EmitCtx<'a> {
+    chunks: &'a [loop_fast::Chunk],
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
     pub(crate) prefix: &'a str,
@@ -439,7 +440,13 @@ pub(super) fn emit_function_inner(
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
 
+    let chunks = if frame_backed || use_ool_helpers {
+        Vec::new()
+    } else {
+        hints.module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
+    };
     let ctx = EmitCtx {
+        chunks: &chunks,
         view,
         fa,
         prefix,
@@ -480,14 +487,15 @@ pub(super) fn emit_function_inner(
     } else {
         0
     };
-    let chunks = match hints.module {
-        Some(module) if !frame_backed && !use_ool_helpers => loop_fast::plan(module, fa, prefix),
-        _ => Vec::new(),
-    };
-    // A cold IC needs one scalar iteration. After two consecutive misses,
-    // stop probing this loop for the rest of the activation.
+    // Collection views wait for the first ordinary action (0), then get
+    // one attempt (1) or stay disabled (2). Other loops get two tries
+    // to warm their caches before giving up for this activation.
     for chunk in &chunks {
-        let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+        if chunk.action.is_some() {
+            let _ = writeln!(out, "    unsigned _view_{} = 0u;", chunk.pc);
+        } else {
+            let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
+        }
     }
     let mut next_chunk = chunks.iter().peekable();
     let mut run_end = 0;
@@ -536,7 +544,6 @@ pub(super) fn emit_function_inner(
             }
         } else if fa.has_loops && fa.label_pcs.contains(&pc) {
             crate::method_chain::region::emit(out, &ctx, inst_idx);
-            emit_call::method_wrapper::method_loop::emit(out, &ctx, inst_idx);
             crate::loop_opt::affine::packed::emit(out, &ctx, inst_idx);
             crate::loop_opt_regexp::emit(out, &ctx, inst_idx);
             crate::loop_opt_encode::emit(out, &ctx, inst_idx);
@@ -546,9 +553,16 @@ pub(super) fn emit_function_inner(
             crate::loop_opt_strided::emit_strided_loop(out, &ctx, inst_idx);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
-            let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
-            out.push_str(&chunk.code);
-            let _ = writeln!(out, "        _tries_{pc} = budget == _before ? _tries_{pc} - 1u : 2u; }}");
+            if chunk.action.is_some() {
+                let _ = writeln!(out, "    if (__builtin_expect(_view_{pc} == 1u, 0)) {{ _view_{pc} = 2u;");
+                out.push_str(&chunk.code);
+                out.push_str("    }\n");
+            } else {
+                let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
+                let _ = writeln!(out, "        --_tries_{pc};");
+                out.push_str(&chunk.code);
+                let _ = writeln!(out, "        if (budget != _before) _tries_{pc} = 2u; }}");
+            }
         }
         if fold_call == Some(inst_idx) { out.push_str("fold_call: ;\n"); }
         for fields in &field_loops {

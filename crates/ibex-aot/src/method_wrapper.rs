@@ -3,21 +3,20 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — reserve both frames and all call fuel before committing
 
 use super::{DecodedOp::*, EmitCtx, FuncAnalysis};
+use crate::emit::loop_fast::Context;
 use std::fmt::Write;
 #[path = "method_copy.rs"]
-mod method_copy;
-#[path = "method_loop.rs"]
-pub(crate) mod method_loop;
+pub(crate) mod method_copy;
 #[path = "method_reader.rs"]
 mod method_reader;
 #[path = "method_trim.rs"]
 mod method_trim;
 
-fn reader(ctx: &EmitCtx<'_>, id: u32, argc: usize) -> bool {
-    if !ctx.hints.dispatch_leaf_set.contains(&id) {
+fn reader(ctx: &Context<'_>, id: u32, argc: usize) -> bool {
+    if !ctx.module.dispatch_leaf_set.contains(&id) {
         return false;
     }
-    let Some(fa) = &ctx.hints.analyses[id as usize] else {
+    let Some(fa) = &ctx.module.analyses[id as usize] else {
         return false;
     };
     usize::from(fa.meta.num_params) == argc
@@ -51,8 +50,8 @@ pub(crate) fn guard_closure(out: &mut String, cv: &str, prefix: &str, id: u32) {
     );
 }
 
-fn wrapper(
-    ctx: &EmitCtx<'_>,
+pub(crate) fn wrapper(
+    ctx: &Context<'_>,
     fa: &FuncAnalysis,
     args: &[u8],
     dst: u8,
@@ -165,7 +164,7 @@ fn wrapper(
                 let argc = usize::from(arg.is_some()) + usize::from(arg2.is_some());
                 let tail = allow_tail && i + 1 == body.len();
                 let candidates = ctx
-                    .hints
+                    .module
                     .method_targets
                     .get(&atom)?
                     .iter()
@@ -174,7 +173,7 @@ fn wrapper(
                 // A method returning a selected field can share a name with
                 // a simple getter. Prefer the larger target on a tie.
                 let leaf = candidates.max_by_key(|&id| {
-                    ctx.hints.analyses[id as usize]
+                    ctx.module.analyses[id as usize]
                         .as_ref()
                         .unwrap()
                         .meta
@@ -213,9 +212,9 @@ fn wrapper(
     Some(out)
 }
 
-fn array_tail(ctx: &EmitCtx<'_>, id: u32, argc: usize) -> bool {
-    ctx.hints.dispatch_leaf_set.contains(&id)
-        && ctx.hints.analyses[id as usize].as_ref().is_some_and(|fa| {
+fn array_tail(ctx: &Context<'_>, id: u32, argc: usize) -> bool {
+    ctx.module.dispatch_leaf_set.contains(&id)
+        && ctx.module.analyses[id as usize].as_ref().is_some_and(|fa| {
             usize::from(fa.meta.num_params) == argc
                 && crate::fast_leaf::is_array_tail_leaf(ctx.view, fa)
         })
@@ -275,9 +274,10 @@ pub(super) fn at_site(ctx: &EmitCtx<'_>, site: usize, dst: u8, args: &[u8]) -> O
     {
         return None;
     }
+    let call = Context { module: ctx.hints.module?, view: ctx.view, fa: ctx.fa, prefix: ctx.prefix };
     targets.iter().take(6).find_map(|&id| {
         wrapper(
-            ctx,
+            &call,
             ctx.hints.analyses[id as usize].as_ref()?,
             args,
             dst,

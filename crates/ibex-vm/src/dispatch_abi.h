@@ -491,7 +491,7 @@ IBEX_ALWAYS_INLINE void copy_slots_fast(uint8_t *dst, const uint32_t *src, uint1
 IBEX_ALWAYS_INLINE uint64_t f64_to_u64(double d) {
     uint64_t u;
     memcpy(&u, &d, 8);
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (__builtin_expect((u << 1) > UINT64_C(0xffe0000000000000), 0)) return CANONICAL_NAN_BITS;
 #else
     if (__builtin_expect(d != d, 0)) return CANONICAL_NAN_BITS;
@@ -582,7 +582,7 @@ IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
         [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
         [STAG_BIGINT] = PTAG_BIGINT,
     };
-#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (tag == STAG_OBJECT) return PTAG_OBJECT | (uint64_t)sv;
 #endif
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
@@ -1346,7 +1346,22 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     return 0;
 }
 
-IBEX_ALWAYS_INLINE void init_object_buf_at(VmState *vm, uint8_t *cage, const ObjTmplEntry *te, uint32_t off, uint64_t *out_val) {
+IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint16_t tid,
+    uint64_t *out_val
+) {
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+    ObjTmplEntry *te = &vm->obj_tmpls[tid];
+    if (__builtin_expect(vm->gc_stress || !te->ready || vm->nursery_ptr + te->alloc_bytes > vm->nursery_end, 0)) {
+        return 0;
+    }
+    IBEX_ASSERT((te->alloc_bytes & 7u) == 0u);
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + te->alloc_bytes;
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
     uint8_t *p = cage + off;
     uint16_t icap = te->inline_cap;
     uint32_t meta = CELL_OBJECT | ((uint32_t)icap << 16);
@@ -1375,25 +1390,26 @@ IBEX_ALWAYS_INLINE void init_object_buf_at(VmState *vm, uint8_t *cage, const Obj
         for (uint16_t _i = 0; _i < icap; _i++) dslots[_i] = sslots[_i];
     }
     *out_val = PTAG_OBJECT | (uint64_t)off;
-}
-
-IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(VmState *vm, uint8_t *cage, uint16_t tid, uint64_t *out_val) {
-    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
-    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
-    ObjTmplEntry *te = &vm->obj_tmpls[tid];
-    if (__builtin_expect(vm->gc_stress || !te->ready || vm->nursery_ptr + te->alloc_bytes > vm->nursery_end, 0)) {
-        return 0;
-    }
-    IBEX_ASSERT((te->alloc_bytes & 7u) == 0u);
-    uint32_t off = vm->nursery_ptr;
-    vm->nursery_ptr = off + te->alloc_bytes;
-    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
-    init_object_buf_at(vm,cage,te,off,out_val);
     return 1;
 }
 
-IBEX_ALWAYS_INLINE void init_array_buf_at(VmState *vm, uint8_t *cage, const ArrTmplEntry *ae, uint32_t da_off, uint64_t *out_val) {
+IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint16_t tid,
+    uint64_t *out_val
+) {
+    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
+    ArrTmplEntry *ae = &vm->arr_tmpls[tid];
+    if (__builtin_expect(vm->gc_stress || ae->ready != 1u || vm->nursery_ptr + ae->da_bytes + SIZE_ARRAY_CELL > vm->nursery_end, 0)) {
+        return 0;
+    }
+    IBEX_ASSERT((ae->da_bytes & 7u) == 0u);
+    uint32_t da_off = vm->nursery_ptr;
     uint32_t arr_off = da_off + ae->da_bytes;
+    vm->nursery_ptr = arr_off + SIZE_ARRAY_CELL;
+    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
     uint8_t *da = cage + da_off;
     uint32_t count = ae->elem_count;
     uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)ae->cap << 32);
@@ -1415,20 +1431,6 @@ IBEX_ALWAYS_INLINE void init_array_buf_at(VmState *vm, uint8_t *cage, const ArrT
     memcpy(ar + 8, &aw1, 8);
     memcpy(ar + 16, &aw2, 8);
     *out_val = PTAG_OBJECT | (uint64_t)arr_off;
-}
-
-IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(VmState *vm, uint8_t *cage, uint16_t tid, uint64_t *out_val) {
-    IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
-    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
-    ArrTmplEntry *ae = &vm->arr_tmpls[tid];
-    if (__builtin_expect(vm->gc_stress || ae->ready != 1u || vm->nursery_ptr + ae->da_bytes + SIZE_ARRAY_CELL > vm->nursery_end, 0)) {
-        return 0;
-    }
-    IBEX_ASSERT((ae->da_bytes & 7u) == 0u);
-    uint32_t da_off = vm->nursery_ptr;
-    vm->nursery_ptr = da_off + ae->da_bytes + SIZE_ARRAY_CELL;
-    IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr <= vm->nursery_end);
-    init_array_buf_at(vm,cage,ae,da_off,out_val);
     return 1;
 }
 
