@@ -45,7 +45,65 @@ for (const bias of [0.25, -4294967296, 4294967296, NaN, Infinity])
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(code.contains("/* indexed array loop */"));
     assert!(code.contains("uint32_t idx = _idx"));
+    assert!(code.contains("uint32_t idx = _pos"));
     check_replay(&ibc, "indexed_loop");
+}
+
+#[test]
+fn indexed_coordinates_recheck_bypassed_clamps() {
+    let ibc = compile_js(r#"
+function sample(out, data, xs, n, pos, hi, stride) {
+  function run(out, data, xs, n, pos, hi) {
+    for (var i = 0; i < n; ++i) {
+      var x = xs[++pos];
+      if (x < 0) x = 7; // May skip the upper clamp and exceed its bound.
+      else if (x > hi) x = hi;
+      var k = x | 0;
+      out[pos] = data[k * stride] + data[k * stride + 1];
+    }
+    return i + "|" + pos + "|" + out.join(",");
+  }
+  stride = stride + 0;
+  return run(out, data, xs, n, pos, hi);
+}
+var data = [1.25,2.25,3.25,4.25,5.25,6.25,7.25,8.25,9.25,10.25];
+var xs = [0.25,1.25,-2.25,3.75,NaN];
+for (const hi of [2.75, NaN, -1, 65535, Infinity])
+  print(sample([0.25,0.25,0.25,0.25,0.25],data,xs,5,-1,hi,1));
+for (const step of [2,0.5,-1,0,65534,4294967297])
+  print(sample([1.5,2.5,3.5],data,xs,5,-1,2.5,step));
+for (const start of [-1.25, -2, 0, 4294967295, NaN])
+  print(sample([1.5,2.5,3.5],data,xs,3,start,2.5,1));
+print(sample(data,data,xs,5,-1,2.5,1));
+"#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("uint32_t idx = _pos"));
+    assert!(code.contains("if (_hi") && code.contains(" > _hi"));
+    check_replay(&ibc, "indexed_bounds");
+}
+
+#[test]
+fn numeric_append_crosses_backing_capacities() {
+    let ibc = compile_js(r#"
+function fill(n) {
+  const values = [];
+  for (let k = 0; k < n; k++) values[k] = k + 0.125;
+  return values;
+}
+for (const n of [0, 1, 4, 8, 63, 64, 128, 255, 256, 257]) {
+  const a = fill(n);
+  a[n] = -0;
+  a[n + 1] = NaN;
+  a[n + 2] = Infinity;
+  a[n + 3] = {value: n};
+  print(a.length, a[0], a[n - 1], 1/a[n], a[n + 1], a[n + 2], a[n + 3].value);
+}
+const b = fill(4);
+Object.setPrototypeOf(b, {set 4(v) { this.saved = v; }});
+b[4] = 9;
+print(b.length, b.saved);
+"#);
+    check_replay(&ibc, "numeric_append");
 }
 
 #[test]

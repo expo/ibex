@@ -59,6 +59,7 @@ pub(crate) struct Plan<'v, 'a> {
     pub(crate) param_facts: BTreeMap<u32, Vec<u32>>,
     /// True when the live typed cluster is small, non-dynamic, and non-allocating so `TyCtx` hoists shapes & root receiver.
     pub(crate) use_ctx: bool,
+    pub(crate) native_graph: bool,
     /// Fixed class of the non-callee root receiver cached in `ctx->root_tv` (read-only inside loop).
     pub(crate) root_cls: Option<usize>,
     /// Class -> what its constructor stores into each of its fields, when typed code can
@@ -71,6 +72,7 @@ pub(crate) struct Plan<'v, 'a> {
 
 #[derive(Default)]
 pub(crate) struct Body {
+    pub(crate) graph: Vec<graph::Facts>,
     pub(crate) code: String,
     pub(crate) callees: BTreeSet<u32>,
     /// String ids of the constant globals the body folded.
@@ -89,6 +91,8 @@ pub(crate) struct Body {
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
 }
 
+#[path = "typed_graph.rs"]
+pub(crate) mod graph;
 #[path = "typed_helpers.rs"]
 mod typed_helpers;
 use typed_helpers::{hot_slot, load_shape};
@@ -279,6 +283,9 @@ impl<'a> Plan<'_, 'a> {
             }
             if va.is_some_and(|v| pos < v.start_pos) {
                 continue;
+            }
+            if self.native_graph && cert.is_some() {
+                b.graph.push(graph::Facts::new(&st));
             }
             let narrow = |reg: u8, cands: u32| match self.flows[&id][pos][reg as usize] {
                 h if h & ANY == 0 && cands & h != 0 => cands & h,
@@ -991,8 +998,10 @@ impl<'a> Plan<'_, 'a> {
                                 })
                                 .collect();
                             let q_set = if self.fixed(c) { String::new() } else { format!("q{dst}=ty_shape(cage,o);") };
+                            // @ref LLP 0004#budget-refill-and-backing-storage — refill before
+                            // allocation. A declined refill must leave the old budget intact.
                             format!(
-                                "{{uint32_t o;if(__builtin_expect(budget<=1u,0)||!ty_new(vm,cage,{c},{}u,&o)){{ty_cur->misses--;goto D{pc};}}budget--;{stores}r{dst}=o;{q_set}}}",
+                                "{{uint32_t o;if(__builtin_expect(budget<=1u,0)){{uint32_t nb_=ibex_aot_refill_fuel(vm,budget,1u);if(nb_)budget=nb_;}}if(__builtin_expect(budget<=1u,0)||!ty_new(vm,cage,{c},{}u,&o)){{ty_cur->misses--;goto D{pc};}}budget--;{stores}r{dst}=o;{q_set}}}",
                                 inits.len()
                             )
                         })
@@ -1119,6 +1128,11 @@ impl<'a> Plan<'_, 'a> {
                 st.ents.extend((0..n as u8).filter(|r| pre.contains(&format!("q{r}=ty_shape(cage,r{r});y{r}="))));
             }
             let typed = line.is_some();
+            if let Some(facts) = b.graph.last_mut() {
+                // A normal typed instruction may have inserted a shape check or a
+                // cold exit. Native code must not assume the sharper type for free.
+                facts.check_receiver(i.op, &st, typed);
+            }
             let line = match line {
                 Some(line) => format!("{pre}{line}"),
                 None if cold(fa, pos) => format!("goto D{pc};"),

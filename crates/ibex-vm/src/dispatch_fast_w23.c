@@ -792,6 +792,11 @@ int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint6
         memset(buf, 0, sizeof(buf));
         len = ibex_jit_format_decimal(u64_to_f64(a0), buf, vm);
     }
+    if (len == 0u && vm->aot_depth != 0u && vm->jit_stubs == NULL) {
+        /* @ref LLP 0024#31-splay-collections-2026-12-15 — share the VM decimal formatter. */
+        extern uint32_t ibex_aot_format_decimal(double n, uint8_t buf[24], VmState *vm);
+        len = ibex_aot_format_decimal(u64_to_f64(a0), buf, vm);
+    }
 #else
     if (len == 0u) {
         extern uint32_t ibex_format_f64(double n, uint8_t buf[32], VmState *vm);

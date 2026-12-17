@@ -231,7 +231,7 @@ impl<'m> Gen<'m> {
             let proto = self.classes[cls as usize].proto_node;
             let nf = self.classes[cls as usize].fields.len();
             let mut body = format!(
-                "static uint64_t {p}_snapc{cls}(SpecCx *cx, uint64_t v, uint32_t d) {{\n    uint32_t n = ibex_spec_own_count(cx->vm, v), sz = SPEC_HDR + 8u * {nf}u, po;\n    if (!n || cx->cap < cx->top + sz + SPEC_SNAP_RESERVE) return v;\n    uint32_t off = cx->cap - sz, pr = 0u, c = 0u; uint8_t *p = cx->arena + off; int k; uint64_t f, x;\n    memcpy(&po, cx->cage + (uint32_t)v + 12, 4);\n    uint64_t w0 = ((uint64_t){cls}u << 32) | (UINT64_C(1) << 48), w1 = po, w2 = (uint32_t)v;\n    memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8); memcpy(p + 16, &w2, 8); cx->cap = off;\n"
+                "static uint64_t {p}_snapc{cls}(SpecCx *cx, uint64_t v, uint32_t d) {{\n    uint32_t n = sr_properties(cx, v), sz = SPEC_HDR + 8u * {nf}u, po;\n    if (!n || cx->cap < cx->top + sz + SPEC_SNAP_RESERVE) return v;\n    uint32_t off = cx->cap - sz, pr = 0u, c = 0u; uint8_t *p = cx->arena + off; int k; uint64_t f, x;\n    memcpy(&po, cx->cage + (uint32_t)v + 12, 4);\n    uint64_t w0 = ((uint64_t){cls}u << 32) | (UINT64_C(1) << 48), w1 = po, w2 = (uint32_t)v;\n    memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8); memcpy(p + 16, &w2, 8); cx->cap = off;\n"
             );
             let mut ok = true;
             for fi in 0..nf {
@@ -251,7 +251,7 @@ impl<'m> Gen<'m> {
                 };
                 let _ = writeln!(
                     body,
-                    "    k = spec_probe(cx, v, {atom}u, &cx->pics[SPEC_SNAP_PIC0 + {pics}u], 1u, &f); if (!k) return v;\n    if (k == 1) {{ c++; {conv} memcpy(p + SPEC_HDR + {}u, &x, 8); pr |= {}u; }}",
+                    "    k = sr_own(cx, v, {atom}u, &cx->pics[SPEC_SNAP_PIC0 + {pics}u], 1u, &f); if (!k) return v;\n    if (k == 1) {{ c++; {conv} memcpy(p + SPEC_HDR + {}u, &x, 8); pr |= {}u; }}",
                     8 * fi,
                     1u64 << fi
                 );
@@ -302,7 +302,7 @@ static inline __attribute__((always_inline)) int {p}_get_snap(SpecCx *cx, uint64
     uint64_t key = cx->ep | (uint32_t)ov;
     int obj = (ov & PTAG_MASK) == PTAG_OBJECT;
     if (__builtin_expect(obj && m->key == key, 1)) {{ *out = m->val; return 1; }}
-    if (!spec_get_site(cx, ov, atom, pic, out)) return 0;
+    if (!sr_site(cx, ov, atom, pic, out)) return 0;
     *out = {p}_snap(cx, *out, 0u);
     if (obj) {{ m->key = key; m->val = *out; }}
     return 1;
@@ -314,7 +314,7 @@ static inline __attribute__((always_inline)) int {p}_idx_snap(SpecCx *cx, uint64
     SpecIMemo *m = &cx->imemo[site * 4u + ((uint32_t)idx & 3u)];
     uint64_t key = cx->ep | (uint32_t)ov;
     if (__builtin_expect(ok && m->key == key && m->idx == idx, 1)) {{ *out = m->val; return 1; }}
-    if (!spec_get_idx(cx, ov, kd, out)) return 0;
+    if (!sr_element(cx, ov, kd, out)) return 0;
     *out = {p}_snap(cx, *out, 0u);
     if (ok) {{ m->key = key; m->idx = idx; m->val = *out; }}
     return 1;

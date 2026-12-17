@@ -18,7 +18,7 @@ struct Kernel {
     read: usize,
     update: usize,
     value: u8,
-    joined: String,
+    joined: product::Fusion,
 }
 
 // The six arguments describe input offset, factor, destination object,
@@ -240,7 +240,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
         if (r{index} != 0u) break;
         uint32_t _fuel = budget + 4096u;
         int64_t n{index} = (int64_t)u64_to_f64(r{index});\n");
-    emit_array_guard(&mut pre, dst, false);
+    emit_array_guard(&mut pre, dst, true);
     let mut fixed = vec![None; fa.meta.num_regs as usize];
     for r in fa.live_in[top].difference(defs).iter() {
         fixed[r as usize] = Some(format!("r{r}"));
@@ -249,6 +249,10 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
         writeln!(pre, "        int64_t n{r} = 0;").ok()?;
     }
     let mut body = String::new();
+    // While guards are being evaluated only private storage can change.
+    // Repeated paths may share the same data lookup, including its value.
+    let mut fields = std::collections::BTreeMap::new();
+    let mut globals = std::collections::BTreeMap::new();
     let mut arrays = RegSet::EMPTY;
     arrays.insert(dst);
     let mut boolean = RegSet::EMPTY;
@@ -256,6 +260,8 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
     let label = |pc| format!("P_{start}_{id}_{pc}");
     let bail = label(exit);
     let mut numbers = RegSet::EMPTY;
+    let mut scalars = std::collections::BTreeSet::new();
+    let resume = format!("packed_done_{start}_{id}");
     for (pos, i) in code.iter().enumerate() {
         let pc = i.pc;
         if fa.label_pcs.contains(&pc) {
@@ -275,20 +281,25 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
         let expr = match i.op {
             GetById { obj, atom, ic, .. } => {
                 let src = get(obj)?;
-                writeln!(
-                    pre,
-                    "        uint64_t _f{pc};
+                let field = fields.entry((src.clone(), atom)).or_insert_with(|| {
+                    let _ = writeln!(
+                        pre,
+                        "        uint64_t _f{pc};
         if (({src} & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t){src}] != CELL_OBJECT ||
             !ibex_aot_get_callee(vm,cage,{src},{atom}u,&ics[{ic}],&_f{pc})) break;"
-                )
-                .ok()?;
-                known = Some(format!("_f{pc}"));
+                    );
+                    format!("_f{pc}")
+                });
+                known = Some(field.clone());
                 numeric.remove(obj);
                 None
             }
-            GetGlobalById { ic, .. } => {
-                crate::loop_opt_guard::global(&mut pre, &format!("_f{pc}"), ic);
-                known = Some(format!("_f{pc}"));
+            GetGlobalById { atom, ic, .. } => {
+                let field = globals.entry(atom).or_insert_with(|| {
+                    crate::loop_opt_guard::global(&mut pre, &format!("_f{pc}"), ic);
+                    format!("_f{pc}")
+                });
+                known = Some(field.clone());
                 None
             }
             Mov { src, .. } if get(src).is_some() => {
@@ -352,7 +363,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                 }
                 numeric.remove(obj);
                 if !arrays.contains(obj) {
-                    emit_array_guard(&mut pre, obj, false);
+                    emit_array_guard(&mut pre, obj, true);
                     writeln!(pre, "        if (_data{obj} == _data{dst}) break;").ok()?;
                     arrays.insert(obj);
                 }
@@ -370,8 +381,15 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                     _ => {
                         writeln!(
                             body,
-                            "        double _v{pc}; memcpy(&_v{pc},_data{obj}+8u*n{key},8);
-        if (!(_v{pc}>=0 && _v{pc}<=268435455 && trunc(_v{pc})==_v{pc})) goto {bail};"
+                            "        double _v{pc};
+        if (_kind{obj}) {{
+            uint32_t sv=rd_u32(_data{obj}+4u*n{key});
+            if ((sv&0x80000007u)!=STAG_SMI) goto {bail};
+            _v{pc}=(double)(sv>>3);
+        }} else {{
+            memcpy(&_v{pc},_data{obj}+8u*n{key},8);
+            if (!(f64_to_u64(_v{pc})<=f64_to_u64(268435455.) && trunc(_v{pc})==_v{pc})) goto {bail};
+        }}"
                         )
                         .ok()?;
                         Some(format!("(int64_t)_v{pc}"))
@@ -411,7 +429,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                         return None;
                     }
                     writeln!(pre, "        uint64_t _source=_x{pc};").ok()?;
-                    emit_array_guard_for(&mut pre, 255, false, "_source");
+                    emit_array_guard_for(&mut pre, 255, true, "_source");
                     pre.push_str("        if (_data255 == _data");
                     writeln!(pre, "{dst}) break;").ok()?;
                     first = false;
@@ -430,19 +448,42 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                     ..
                 } = k;
                 let (a, x, j, c, n) = (b + 2, b + 3, b + 5, b + 6, b + 7);
+                let (init, step, finish) = if let Some((expr, bits)) = &joined.independent {
+                    // @ref LLP 0004#transactional-word-operations-and-string-scans-2026-12-12
+                    // AArch64 can add a shifted register. Keep the product off
+                    // the dependency chain even when Clang reassociates sums.
+                    (
+                        format!("uint64_t wide=(uint64_t)_u4<<{bits};"),
+                        format!(
+                            "                uint64_t term={expr};
+#if defined(__aarch64__) && defined(__GNUC__)
+                __asm__(\"\" : \"+r\"(term));
+#endif
+                wide=term+(wide>>{bits});
+                _u{value}=(uint32_t)(wide & {}u);",
+                            (1u64 << bits) - 1
+                        ),
+                        format!("_u4=(uint32_t)(wide>>{bits});"),
+                    )
+                } else {
+                    (String::new(), joined.scalar.clone(), String::new())
+                };
                 writeln!(body,"        {{
             if (n{n}<1 || n{n}+n{a}>_len255 || n{n}+n{j}>_len{dst} || n{n}+1>=_fuel ||
                 n{c}>1073741823 || n{x}>2147483647 || (n{x}>>{shift})>32767) goto {bail};
             uint32_t _u{low}=(uint32_t)n{x}&{mask}u, _u{high}=(uint32_t)n{x}>>{shift}, _u4=(uint32_t)n{c}, _u{value};
             _fuel -= (uint32_t)n{n}+1u;
-            uint32_t _bad=0;
+            uint32_t _bad=0; {init}
+#ifdef __clang__
+            #pragma clang loop unroll_count(4)
+#endif
             for (uint32_t z=0;z<(uint32_t)n{n};z++) {{
                 uint32_t _v{read}=_in[n{a}+z], _v{update}=_out[n{j}+z];
                 _bad |= _v{update};
-{joined}
+{step}
                 _out[n{j}+z]=_u{value};
             }}
-            if (_bad>268435455u) goto {bail};
+            {finish} if (_bad>268435455u) goto {bail};
             n{ret}=_u4;
         }}").ok()?;
                 None
@@ -459,8 +500,24 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
             Jmp { .. } | Jmp32 { .. } if pos == test + 1 => {
                 writeln!(
                     body,
-                    "        {COMMIT_FUEL}
-        for (uint32_t z=0;z<_len{dst};++z) {{
+                    "#ifdef IBEX_WORD_HISTORY
+{resume}: ;
+        uint32_t spent=budget+4096u-_fuel;
+#endif
+        if (_kind{dst}) {{
+            uint32_t high=0;
+            for (uint32_t z=0;z<_len{dst};++z) high|=_out[z];
+            if (high>268435455u) goto {bail};
+        }}
+        {COMMIT_FUEL}
+#ifdef IBEX_WORD_HISTORY
+        if (miss.size) wp_save(&miss,_out,_len{dst},spent,n{index});
+#endif
+        if (_kind{dst}) {{
+            for (uint32_t z=0;z<_len{dst};++z) {{
+                uint32_t sv=(_out[z]<<3)|STAG_SMI; memcpy(_data{dst}+4u*z,&sv,4);
+            }}
+        }} else for (uint32_t z=0;z<_len{dst};++z) {{
             double value=(double)_out[z]; memcpy(_data{dst}+8u*z,&value,8);
         }}
         r{index}=f64_to_u64((double)n{index}); goto L_pc_{exit};"
@@ -519,6 +576,7 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
                         writeln!(pre, "        int64_t n{r};").ok()?;
                     }
                 }
+                scalars.insert(raw.clone());
                 let check = format!(
                     "if ({raw}>f64_to_u64(2147483647.0) || trunc(u64_to_f64({raw}))!=u64_to_f64({raw})) break;"
                 );
@@ -549,14 +607,60 @@ fn build(ctx: &EmitCtx<'_>, top: usize, f: &FuncAnalysis) -> Option<String> {
         return None;
     }
     writeln!(pre, "        uint32_t _in[128], _out[128];").ok()?;
+    // Adding 2^52 puts exact small integers in the low mantissa bits.
+    // Require a bitwise round trip and the unsigned bound before use.
     for (r, buf) in [(255, "_in"), (dst, "_out")] {
         writeln!(pre,"        if (_len{r}>128) break;
-        for (uint32_t z=0;z<_len{r};++z) {{
-            uint64_t bits; memcpy(&bits,_data{r}+8u*z,8);
-            if (bits>f64_to_u64(268435455.0) || trunc(u64_to_f64(bits))!=u64_to_f64(bits)) goto {bail};
-            {buf}[z]=(uint32_t)u64_to_f64(bits);
+        if (_kind{r}) {{
+            uint32_t bad=0;
+            for (uint32_t z=0;z<_len{r};++z) {{
+                uint32_t sv=rd_u32(_data{r}+4u*z);
+                bad|=sv^STAG_SMI; {buf}[z]=sv>>3;
+            }}
+            if (bad&0x80000007u) goto {bail};
+        }} else {{
+            uint32_t z=0;
+#ifdef IBEX_WORD_NEON
+            uint64x2_t bad=vdupq_n_u64(0);
+            const float64x2_t bias=vdupq_n_f64(4503599627370496.0);
+            for (;z+4<=_len{r};z+=4) {{
+                uint64x2_t bits[2];
+                float64x2_t encoded[2];
+                memcpy(bits,_data{r}+8u*z,sizeof bits);
+                for (unsigned j=0;j<2;j++) {{
+                    encoded[j]=vaddq_f64(vreinterpretq_f64_u64(bits[j]),bias);
+                    uint64x2_t back=vreinterpretq_u64_f64(vsubq_f64(encoded[j],bias));
+                    bad=vorrq_u64(bad,veorq_u64(bits[j],back));
+                    bad=vorrq_u64(bad,vcgtq_u64(bits[j],vdupq_n_u64(f64_to_u64(268435455.0))));
+                }}
+                vst1q_u32({buf}+z,vuzp1q_u32(vreinterpretq_u32_f64(encoded[0]),vreinterpretq_u32_f64(encoded[1])));
+            }}
+            if (vmaxvq_u32(vreinterpretq_u32_u64(bad))) goto {bail};
+#endif
+            for (;z<_len{r};++z) {{
+                uint64_t bits; memcpy(&bits,_data{r}+8u*z,8);
+                if (bits>f64_to_u64(268435455.0) || trunc(u64_to_f64(bits))!=u64_to_f64(bits)) goto {bail};
+                {buf}[z]=(uint32_t)u64_to_f64(bits);
+            }}
         }}").ok()?;
     }
+    // Only the two packed streams may feed a reused result. Any other
+    // external read must be an alias of the already validated source.
+    let mut guard = String::from("1");
+    for r in arrays.iter().filter(|&r| r != dst) {
+        write!(guard, " && _data{r}==_data255 && _len{r}==_len255").ok()?;
+    }
+    let mut key = format!("{}u,{start}u,{id}u,_len255,_len{dst}", fa.fn_id);
+    for raw in scalars {
+        write!(key, ",(uint32_t)u64_to_f64({raw})").ok()?;
+    }
+    writeln!(pre, "#ifdef IBEX_WORD_HISTORY
+        WordMiss miss; miss.size=0;
+        if ({guard}) {{
+            const uint32_t inputs[]={{{key}}};
+            if (wp_lookup(&miss,inputs,sizeof inputs/4,_in,_len255,_out,_len{dst},&_fuel,&n{index})) goto {resume};
+        }}
+#endif").ok()?;
     writeln!(pre, "{body}\n{bail}: ;\n    }} while (0);").ok()?;
     Some(pre)
 }

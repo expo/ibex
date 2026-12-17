@@ -97,8 +97,7 @@ fn certified_smi_overflow_and_polymorphic_shape_dispatch() {
 
 #[test]
 fn typed_fast_traversal_delegates_and_materializes_mid_loop_bail() {
-    super::check_program(
-        r#"
+    let source = r#"
         function Tree() {}
         Tree.prototype.root = null;
         Tree.Node = function (k, v) { this.key = k; this.value = v; };
@@ -164,6 +163,8 @@ fn typed_fast_traversal_delegates_and_materializes_mid_loop_bail() {
         for (var i = 0; i < keys.length; i++) t.insert(keys[i], i);
         // 0-hop find + deep find in typed tier.
         print(t.find(0.9375).value, t.find(0.0625).value, t.find(0.5).value);
+        for (var j = 0; j < 5000; j++) t.find(keys[j % keys.length]);
+        print(t.find(0.5).value);
         // Force mid-loop post-mutation bail inside typed find via 3rd shape on deep leaf.
         var deep = t.root.left;
         while (deep.left) deep = deep.left;
@@ -178,7 +179,32 @@ fn typed_fast_traversal_delegates_and_materializes_mid_loop_bail() {
         Tree["No" + "de"] = function (k, v) { calls++; this.key = k; this.value = v; };
         Tree.Node.prototype = old.prototype;
         print(t.find(0.25).value, calls);
-        "#,
-        &["_fe_ty_", "_fe_materialize_", "ty_fe_finish"],
+        "#;
+    super::check_program(
+        source,
+        &["_fe_ty_", "_fe_materialize_", "ty_fe_finish", "ibex_aot_refill_fuel(vm, budget, 4u)"],
     );
+    // The whole-program emitter must preserve the specialized traversal
+    // and its typed callers. A plain setter cannot populate a fresh sentinel.
+    let (stable, _) = source.split_once("// Force mid-loop").unwrap();
+    let bytes = super::compile_source(stable, &super::CompileOptions {
+        is_script: true,
+        ..Default::default()
+    }).unwrap();
+    let code = ibex_aot::emit_c_module_with_options(&bytes, &ibex_aot::EmitOptions {
+        whole: true,
+        ..Default::default()
+    }).unwrap();
+    let (_, traversal) = code.split_once("int ibex_aot_fe_ty_").unwrap();
+    let (id, _) = traversal.split_once('(').unwrap();
+    let preserved = |id: &str| !code.contains(&format!("#define ty_root_{id} wh_root_"));
+    assert!(preserved(id));
+    // Both insert and find call the traversal. isEmpty remains eligible.
+    let callers: Vec<_> = code.lines()
+        .filter_map(|line| line.strip_prefix("static int32_t ty_root_"))
+        .map(|s| s.split_once('(').unwrap().0)
+        .collect();
+    assert_eq!(callers.len(), 2);
+    assert!(callers.into_iter().all(preserved));
+    assert!(code.contains("#define ty_root_"));
 }

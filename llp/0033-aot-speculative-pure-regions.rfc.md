@@ -52,6 +52,9 @@ the first use in a region invocation, and cached in the region context.
   it.
 - Heap reads use the generic code's PICs; a miss calls `ibex_spec_lookup`, which fills the PIC
   but refuses accessors, dictionaries and exotic objects, never runs JS and never allocates.
+  When a compiled path has skipped the module's first name lookup, an ASCII name may
+  resolve through an existing realm atom. This path never interns a name, fills the module
+  table or accepts `__proto__`.
   Because nothing in a region writes the heap, each read site memoizes its unpacked result per
   object in a thread-local table keyed by a per-entry epoch, so no stale entry outlives the
   invocation (and no GC can move objects during it). The miss path is out of line: on RayTrace
@@ -138,3 +141,94 @@ than the memo with fallbacks out of line, and 60 µs slower with predictions at 
 hand-written C model with presence checks and arena boxing measures the same (PIC read 249 µs,
 memo 248 µs). A memo hit is two loads from a hot line that never touches the object, so the
 layout change (every slot reader, GC tracing, PIC kinds) would buy nothing here.
+
+## 7. Reusing recursive scalar results
+
+With `IBEX_AOT_WHOLE=1`, a region calling a single recursive clone can reuse the
+results of its direct calls. The clone may call only itself, must have no heap
+or global writes, and must return scalars or a by-value record of scalars.
+The emitter excludes unsupported reads and escaping arena objects. The parent
+still runs on each invocation, builds the arguments and commits its own writes.
+An eligible recursive child can justify a loop entry even when neither the
+loop nor its callees allocate. Apply the same eligibility test during candidate
+selection and again after rebuilding the surviving clone graph.
+
+The first successful execution records the region's observed reads in a bounded
+thread-local table. On the next entry the same non-allocating probes walk from
+the current roots. They check primitive values, aliasing, prototype identities,
+function and builtin IDs, properties, array indices and lengths. Objects are
+numbered in encounter order. Only the current invocation holds heap offsets.
+An accessor, unknown identity, unsupported value or capacity miss disables reuse.
+Two consecutive invalidations skip recording for the next 32 entries.
+
+Call order selects a candidate. Its scalar input bits, object numbers and the
+current deferred writes must match before the caller can use the saved output.
+A hit charges the original call's fuel. The table publishes new results only
+on successful region exit. It retains up to 512 reads, 256 identities and 512
+calls with at most 40 key words and five result words each. A module with
+eligible code uses about 196 KiB per thread on ARM64. No JS runs at compile time.
+
+The whole-program tests exercise changes to aliases, values and getters and
+exclude recursive functions with global writes. Repeated input is essential.
+On a variant alternating between two sphere positions with separate reference
+checksums, throughput was 99.51% of the same AOT build with reuse disabled
+(median of seven pairs).
+
+On ARM64 on 2026-12-16, the unchanged V8 v7 RayTrace benchmark repeated the
+same scene. Median Ibex score divided by paired Rust score, computed per pair
+over nine concurrent pairs, was 27.50% for ordinary AOT, 27.41% for the
+experimental tier with the cold atom fix alone, and 121.96% for the full
+experimental build. Seven alternating sequential pairs gave 123.22% for
+the latter. The Rust port recomputes the recursive work. This comparison
+measures reuse on identical inputs and says little about new scenes.
+
+For a separate pixel check, two renders per sampled pixel under UBSan
+matched all 1,200 RGB components of the Rust port. In a 12-render test the
+experimental build charged 2,722,217 units continuously, 2,890,021 at a
+grant of 4,093 and 3,003,969 at a grant of 59. Disabling reuse in the
+generated C gives the same three counts. Ordinary AOT also varies with
+the grant. Stepped accounting remains an open issue.
+
+## 8. Local closures
+
+The opt-in whole-program build can retain a scalar result for a function
+that creates a callback and makes several calls. Its callee graph can
+include functions returned by other calls. Global bindings and closure
+creation sites supply hints for which bodies to compile. At runtime the
+entry checks every dynamic call against the compiled set. A heap closure
+must belong to the current module and require no captures. Local closures
+share mutable cells by identity. No JavaScript runs during compilation.
+
+The first call with new numeric arguments runs normally. A repeat can
+execute a separate AOT body using temporary storage for cells, closures,
+ordinary records and dense arrays. The runtime drops the storage at exit.
+It can hold 65,535 descriptors and 1 MiB of values, about 2.5 MiB total
+on ARM64, allocated only while recording. A 200-frame limit and a bound
+of 1,048,576 calls and back edges limit speculative work. Unsupported
+operations, observed external stores, getters, exhausted storage and
+results other than numbers and booleans restart in ordinary AOT. Neither
+speculative stores nor private references can reach the VM heap.
+
+The entry shares the read log from section 7. A hit checks argument bits
+and replays the observed data lookups from live roots, including alias
+relations, function identities, constructor prototypes and the absence
+of inherited properties that could intercept stores. Indexed writes
+require the VM's clean array prototype chain. An `instanceof` check needs
+the VM's ordinary `@@hasInstance` cache, a live prototype slot and either
+a primitive or a direct prototype match. Log validation repeats these
+checks before reuse. An unsupported prototype chain takes ordinary AOT.
+A hit charges the recorded calls and back edges through the region fuel
+commit. Finite budgets, GC stress and insufficient frame space skip entry.
+
+The tests cover four-argument callbacks, shared captures, changing input,
+modified data, read and write accessors, custom `Symbol.hasInstance` and
+writes to external objects. Repeated inputs are necessary for the speedup.
+
+On a shared ARM64 machine on 2026-12-16, the unchanged V8 v7 EarleyBoyer
+suite gave a median Ibex/Rust ratio of 33.21% for ordinary AOT and 276.72%
+with local closures in nine concurrent pairs per build. Seven sequential
+pairs with local closures gave 262.85%. Rust rebuilds the parser at each
+invocation. A control alternating input lengths 6 and 7 reached 98.12%
+of the same AOT build with the local entry disabled (seven pairs).
+The improvement depends on reusing an unchanged parse. The Boyer code
+received no new specialization.

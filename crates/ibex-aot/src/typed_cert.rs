@@ -1024,7 +1024,11 @@ fn handle_method_call(
 }
 
 /// Emit `ty_fspec` tables and the bounded O(64) entry BFS certifier `ty_certify_<root>`.
-pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan) {
+pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan, graph: bool) {
+    let (param, save) = if graph {
+        out.push_str("typedef struct { uint32_t count, off[64]; uint8_t cls[64]; } NgRefs;\n");
+        (", NgRefs *refs", "refs->count=n_vis;memcpy(refs->off,q_obj,4*n_vis);memcpy(refs->cls,q_cls,n_vis);")
+    } else { ("", "") };
     let mut fspec_entries = Vec::new();
     for row in &cert.specs {
         for &sp in row {
@@ -1044,7 +1048,7 @@ pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan) {
     let _ = writeln!(
         out,
         "static const struct {{ uint8_t kind; uint32_t arg; }} ty_fspec[] = {{{entries_str}}};
-static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
+static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
     const uint8_t *cage = vm->cage_base;
     uint32_t young = vm->nursery_start, span = vm->nursery_size;
     uint32_t q_obj[64], arr_f[32], arr_s[32], arr_a[32];
@@ -1187,6 +1191,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
     }}
     #undef TYC_IS_YOUNG
     #undef TYC_PUSH_FIXED
+    {save}
     return (all_young || all_old) && (!{unique_root}u || root_cnt == 1u);
 }}"
     );

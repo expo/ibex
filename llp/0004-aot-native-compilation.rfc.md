@@ -136,6 +136,8 @@ For a numeric store at the current length of an extensible packed double array, 
 
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor. Other computed indices can keep an integer copy. It is valid only for dominating definitions whose guarded addition and multiplication bounds fit in a `uint32_t`, and the original double remains available to other consumers.
 
+For unsigned indices derived from a bounded coordinate, preflight the largest possible address against the effective length. Check the actual converted coordinate on every iteration, even if an earlier branch appears to clamp it. A missed check exits before the store. Only propagate these bounds through nonnegative addition and multiplication proved to fit in 32 bits.
+
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
 ### Recursive object literals
@@ -360,7 +362,21 @@ An earlier alternating comparison before native integer predicates measured gain
 
 ### Transactional word operations and string scans (2026-12-12)
 
-A counted loop calling a proven split-product helper can work on private buffers of up to 128 unsigned words each. The same range and polynomial checks apply to the underlying helper as to an isolated word call. Inputs, outputs, field slots, closure identity, stack space and fuel are checked before committing. A second lowering uses a forward overlapping copy only when the destination starts at or below the source. Array writes require dense double storage.
+A counted loop calling a proven split-product helper can work on private buffers of up to 128 unsigned words each. The same range and polynomial checks apply to the underlying helper as to an isolated word call. Inputs, outputs, field slots, closure identity, stack space and fuel are checked before committing. A second lowering uses a forward overlapping copy only when the destination starts at or below the source. The overlapping copy requires dense double storage.
+
+The packed arithmetic path also accepts fully populated arrays of nonnegative small integers.
+It checks the tag and sign of every word before using either private buffer. A hole anywhere
+in a packed input, an indexed property or an output that needs boxing in tagged storage
+forces the ordinary path before the fuel debit or first write. The emitter can reuse a
+guarded data read of the same name on the same receiver while only private buffers change.
+On AArch64 it checks four doubles at a time by adding 2⁵², requiring a bitwise round trip
+and checking the unsigned range. This rejects negative zero and fractional inputs.
+
+If the joined polynomial contains the incoming carry exactly once as a unit linear term,
+the product can run independently. Keep the previous full result in a register and add
+its shifted high bits after the independent terms. The compiler barrier on AArch64
+prevents Clang from moving the multiply back into the carry chain. The scalar path
+retains the original proof for other polynomials.
 
 Descending scans can decode characters through a guarded integer table into a fresh array, or append characters from an alphabet to a bounded one-byte string. Both require the original native string method, normal cached data properties, exact integer operands and a complete successful scan before publishing an allocation. A writable own-slot put cache excludes prototypes and dictionaries. A failed guard discards the private results and resumes the original bytecode.
 

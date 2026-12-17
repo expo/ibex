@@ -216,9 +216,40 @@ struct Address {
     pc: usize,
     max: u32,
     dependencies: u128,
+    bounded: bool,
 }
 
-fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16) -> Vec<Option<String>> {
+// A conditional assignment from a loop invariant suggests an upper
+// bound, even if another branch can bypass the assignment. Always check
+// the actual converted coordinate before using the bound.
+fn upper_hint(plan: &IndexedLoop<'_>, i: usize, live: RegSet) -> Option<u8> {
+    let ShlI8 { src, imm: 0, .. } = plan.body[i].op else {
+        return None;
+    };
+    let [cmp, branch, assign] = plan.body.get(i.checked_sub(3)?..i)? else {
+        return None;
+    };
+    let Gt { dst, a, b } = cmp.op else {
+        return None;
+    };
+    (a == src
+        && live.contains(b)
+        && !plan.written.contains(b)
+        && matches!(branch.op, JFalse { cond, target } if cond == dst && target == plan.body[i].pc)
+        && matches!(assign.op, Mov { dst: d, src: s } if d == src && s == b))
+    .then_some(b)
+}
+
+struct Indices {
+    lines: Vec<Option<String>>,
+    guards: String,
+    covered: u128,
+}
+
+fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16, live: RegSet) -> Indices {
+    let mut bounds = vec![None; plan.body.len()];
+    let mut covered = 0u128;
+    let mut checks = 0u128;
     // At most 80 instructions. A bit per definition lets us discard guards
     // and arithmetic which do not feed a memory access.
     let mut regs = [None::<Address>; 256];
@@ -227,10 +258,15 @@ fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16) -> Vec<Option<String>> 
     let mut join = 0;
     for (i, inst) in plan.body.iter().enumerate() {
         let pc = inst.pc;
-        if let GetByVal { key, .. } | PutByVal { key, .. } = inst.op
+        if let GetByVal { obj, key, .. } | PutByVal { obj, key, .. } = inst.op
             && let Some(addr) = regs[key as usize]
         {
             needed |= addr.dependencies;
+            if addr.bounded {
+                bounds[i] = Some(format!("if (_hi{} >= _len{obj}) break;", addr.pc));
+                checks |= addr.dependencies | (1u128 << i);
+                covered |= 1u128 << i;
+            }
             lines[i] = Some(format!("_idx{}", addr.pc));
         }
         if matches!(inst.op, PutByVal { .. }) {
@@ -247,14 +283,16 @@ fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16) -> Vec<Option<String>> 
             match inst.op {
                 // Leave room for +1 and for the largest two-dimensional
                 // address. Larger/negative roots replay through the VM.
-                ShlI8 { dst, .. } | BitOr { dst, .. } | BitAnd { dst, .. } | BitXor { dst, .. } => Some((
-                    dst,
-                    65534,
-                    bit,
-                    format!(
-                        "uint32_t _idx{pc} = (uint32_t)(int32_t)_d{dst}; if (_idx{pc} > 65534u) break;"
-                    ),
-                )),
+                ShlI8 { dst, .. } | BitOr { dst, .. } | BitAnd { dst, .. } | BitXor { dst, .. } => {
+                    Some((
+                        dst,
+                        65534,
+                        bit,
+                        format!(
+                            "uint32_t _idx{pc} = (uint32_t)(int32_t)_d{dst}; if (_idx{pc} > 65534u) break;"
+                        ),
+                    ))
+                }
                 LoadCell { dst, cell } => Some((
                     dst,
                     65534,
@@ -301,6 +339,38 @@ fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16) -> Vec<Option<String>> 
         // Kill on every write. Only record a definition if no forward
         // branch can skip it, so it dominates all subsequent uses.
         let result = if pc >= join { candidate() } else { None };
+        // The static u32 maximum above also bounds every intermediate
+        // in this preflight. Addition and multiplication are monotone on
+        // these nonnegative operands. Name each bound once, even for x*x.
+        if result.is_some() {
+            let at = |r: u8| regs[r as usize].filter(|a| a.bounded).map(|a| a.pc);
+            bounds[i] = (|| {
+                Some(match inst.op {
+                    ShlI8 { .. } => {
+                        let r = upper_hint(plan, i, live)?;
+                        format!(
+                            "if (!(_d{r} >= 0.0 && _d{r} < 65535.0)) break; uint32_t _hi{pc} = (uint32_t)_d{r};"
+                        )
+                    }
+                    LoadCell { cell, .. } => format!(
+                        "uint32_t _hi{pc} = (uint32_t)js_to_i32(_cell{cell}); if (_hi{pc} > 65534u || (double)_hi{pc} != _cell{cell}) break;"
+                    ),
+                    AddI8N {
+                        src, imm: delta, ..
+                    }
+                    | IncDec {
+                        old: src, delta, ..
+                    } => format!("uint32_t _hi{pc} = _hi{} + {delta}u;", at(src)?),
+                    Add { a, b, .. } | AddN { a, b, .. } => {
+                        format!("uint32_t _hi{pc} = _hi{} + _hi{};", at(a)?, at(b)?)
+                    }
+                    Mul { a, b, .. } | MulN { a, b, .. } => {
+                        format!("uint32_t _hi{pc} = _hi{} * _hi{};", at(a)?, at(b)?)
+                    }
+                    _ => return None,
+                })
+            })();
+        }
         for r in op_use_def(inst.op, nregs).1.iter() {
             regs[r as usize] = None;
         }
@@ -309,16 +379,35 @@ fn integer_addresses(plan: &IndexedLoop<'_>, nregs: u16) -> Vec<Option<String>> 
                 pc,
                 max,
                 dependencies,
+                bounded: bounds[i].is_some(),
             });
             lines[i] = Some(line);
         }
     }
+    let mut guards = String::new();
     for (i, inst) in plan.body.iter().enumerate() {
+        let pc = inst.pc;
+        if checks & (1u128 << i) != 0 {
+            let _ = writeln!(guards, "        {}", bounds[i].as_ref().unwrap());
+            match inst.op {
+                ShlI8 { dst, .. } => {
+                    lines[i] = Some(format!(
+                        "uint32_t _idx{pc} = (uint32_t)(int32_t)_d{dst}; if (__builtin_expect(_idx{pc} > _hi{pc}, 0)) break;"
+                    ))
+                }
+                LoadCell { .. } => lines[i] = Some(format!("uint32_t _idx{pc} = _hi{pc};")),
+                _ => {}
+            }
+        }
         if needed & (1u128 << i) == 0 && !matches!(inst.op, GetByVal { .. } | PutByVal { .. }) {
             lines[i] = None;
         }
     }
-    lines
+    Indices {
+        lines,
+        guards,
+        covered,
+    }
 }
 
 pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
@@ -326,6 +415,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
     let mut code = String::new();
     let out = &mut code;
     let live = ctx.fa.live_in[top];
+    let indices = integer_addresses(&plan, ctx.fa.meta.num_regs, live);
     out.push_str("    do { /* indexed array loop */\n");
     for r in plan.numbers.iter() {
         if live.contains(r) {
@@ -353,7 +443,6 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
         crate::loop_opt::affine::emit_array_guard(out, r, r == plan.output, false);
     }
     let cursor = shared_cursor(&plan, ctx.fa.meta.num_regs, live);
-    let indices = integer_addresses(&plan, ctx.fa.meta.num_regs);
     if let Some(c) = &cursor {
         let r = c.reg;
         // Test the actual JS sum, so an initial -1 is valid. The minimum
@@ -367,7 +456,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
             let _ = writeln!(out, "        if (_len{a} < _limit) _limit = _len{a};");
         }
     }
-
+    out.push_str(&indices.guards);
     // Leave the last unit to the ordinary backedge for precise suspension.
     out.push_str("        while (budget > 1u) {\n");
     for (i, inst) in plan.body.iter().enumerate() {
@@ -427,11 +516,11 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
                     .is_some_and(|c| c.accesses & (1u128 << i) != 0)
                 {
                     out.push_str("            { uint32_t idx = _pos;\n");
-                } else if let Some(addr) = &indices[i] {
-                    let _ = writeln!(
-                        out,
-                        "            {{ uint32_t idx = {addr}; if (idx >= _len{obj}) break;"
-                    );
+                } else if let Some(addr) = &indices.lines[i] {
+                    let _ = writeln!(out, "            {{ uint32_t idx = {addr};");
+                    if indices.covered & (1u128 << i) == 0 {
+                        let _ = writeln!(out, "              if (idx >= _len{obj}) break;");
+                    }
                 } else {
                     // ToUint32 is defined for all doubles. The round trip rejects
                     // wrapped, non-finite and fractional keys, but accepts -0.
@@ -462,7 +551,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<String> {
             ),
         }
         if !matches!(inst.op, GetByVal { .. } | PutByVal { .. })
-            && let Some(line) = &indices[i]
+            && let Some(line) = &indices.lines[i]
         {
             let _ = writeln!(out, "            {line}");
         }

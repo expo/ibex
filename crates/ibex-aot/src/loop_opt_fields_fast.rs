@@ -965,7 +965,7 @@ static __attribute__((cold, noinline, unused)) int {prefix}_fe_ctor_slow_{id}(
 static __attribute__((noinline, unused)) int {prefix}_fe_ty_{id}(
     VmState * __restrict vm, uint8_t * __restrict cage, uint32_t tv, uint32_t a0, uint32_t *budget_io) {{
     uint32_t budget = *budget_io;
-    if (__builtin_expect(!sv_is_fraction(a0) || budget <= 4u || vm->gc_stress ||
+    if (__builtin_expect(!sv_is_fraction(a0) || vm->gc_stress ||
         vm->fuel_remaining_u64 != UINT64_MAX, 0)) return 0;
     const FuncExecMeta *fm = &vm->funcs[{id}u];
     const Pic4 *ics = fm->ics;
@@ -1018,6 +1018,12 @@ static __attribute__((noinline, unused)) int {prefix}_fe_ty_{id}(
         "    uint32_t maxslot = _fc->maxslot;
     uint32_t _cap = rd_u32(cage + rsv) >> 16;
     if (__builtin_expect(maxslot >= _cap, 0)) return 0;
+    if (__builtin_expect(budget <= 4u, 0)) {{
+        uint32_t grant = ibex_aot_refill_fuel(vm, budget, 4u);
+        if (!grant) return 0;
+        /* An unmodified traversal can still return 0 and restart at entry. */
+        *budget_io = budget = grant;
+    }}
     uint64_t field_mask = ~(uint64_t)FLAG_REMEMBERED, field_delta = (uint64_t)(sh0 ^ sh1) << 32;
     uint64_t field_expected = ((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT;
     uint32_t field_young = vm->nursery_start, field_span = vm->nursery_size;

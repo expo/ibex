@@ -234,6 +234,9 @@ pub(crate) struct Gen<'m> {
     /// Clones that contain a `new`, and (caller, callee) pairs of clones.
     clone_allocs: BTreeSet<u32>,
     clone_calls: BTreeSet<(u32, u32)>,
+    pub(super) reuse: Vec<super::reuse::Plan>,
+    pub(super) record: BTreeSet<u32>,
+    pub(super) cached: BTreeSet<u32>,
 }
 
 pub(super) fn ctype(s: Store) -> &'static str {
@@ -332,6 +335,9 @@ impl<'m> Gen<'m> {
             clone_bodies: Vec::new(),
             clone_allocs: BTreeSet::new(),
             clone_calls: BTreeSet::new(),
+            reuse: Vec::new(),
+            record: BTreeSet::new(),
+            cached: BTreeSet::new(),
         };
         g.setup_snaps();
         g
@@ -403,6 +409,7 @@ impl<'m> Gen<'m> {
         self.ret_merge_new.clear();
         self.read_absent.clear();
         self.clone_bodies.clear();
+        self.reuse.clear();
         self.clone_effects.clear();
         self.clone_allocs.clear();
         self.clone_calls.clear();
@@ -961,6 +968,7 @@ impl<'m> Gen<'m> {
 
     /// Emit a clone body for `sig` into its own C function string.
     pub(crate) fn emit_clone(&mut self, cid: u32) {
+        self.reuse.push(Default::default());
         let sig = self.clones[cid as usize].clone();
         let Some(fa) = self.fa(sig.fn_id) else { return };
         self.body.clear();
@@ -988,6 +996,7 @@ impl<'m> Gen<'m> {
                 self.param_sites.insert(ps, (sig.fn_id, i));
                 for (suf, lv, t) in self.leaves(ps, cls, true) {
                     let ct = t.map_or(if suf.ends_with("pr") { "uint32_t" } else { "uint64_t" }, |t| ctype(t.store()));
+                    self.reuse[cid as usize].inputs.push((format!("p{i}{suf}"), ct));
                     let _ = write!(params, ", {ct} p{i}{suf}");
                     self.emit(&format!("{lv} = p{i}{suf};"));
                 }
@@ -999,6 +1008,7 @@ impl<'m> Gen<'m> {
             let t = k.ty();
             let s = t.store();
             if s != Store::None {
+                self.reuse[cid as usize].inputs.push((format!("p{i}"), ctype(s)));
                 let _ = write!(params, ", {} p{i}", ctype(s));
             }
             if i > 0 {
@@ -1023,17 +1033,23 @@ impl<'m> Gen<'m> {
         let rs = if ret.store() == Store::None { Store::V } else { ret.store() };
         let outs = match ret {
             Ty::Local(rsite, cls, _) => {
+                self.reuse[cid as usize].outputs.push(("opr".into(), "uint32_t"));
                 let mut o = String::from(", uint32_t *opr");
                 for fi in 0..self.classes[cls as usize].fields.len() {
                     let ft = self.local_fty_commit(rsite, fi);
                     if ft.store() != Store::None {
+                        self.reuse[cid as usize].outputs.push((format!("of{fi}"), ctype(ft.store())));
                         let _ = write!(o, ", {} *of{fi}", ctype(ft.store()));
                     }
                 }
                 o
             }
-            _ => format!(", {} *out", ctype(rs)),
+            _ => {
+                self.reuse[cid as usize].outputs.push(("out".into(), ctype(rs)));
+                format!(", {} *out", ctype(rs))
+            }
         };
+        self.reuse[cid as usize].params = format!("{params}{outs}");
         self.emit("uint32_t fl = 0;");
         self.frame_body(&mut f, fa, st, Some(cid));
         let mut out = String::new();

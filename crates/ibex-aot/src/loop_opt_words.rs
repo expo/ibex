@@ -183,7 +183,7 @@ pub(super) fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u6
             return None;
         }
     }
-    out.push_str(&product::fuse(plan, inputs, saved, &loads).unwrap_or(arithmetic));
+    out.push_str(&product::fuse(plan, inputs, saved, &loads).map(|p| p.scalar).unwrap_or(arithmetic));
     if stored_max > ELEMENT_MAX {
         writeln!(
             out,

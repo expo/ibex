@@ -212,6 +212,7 @@ impl<'m> Gen<'m> {
                 let (ve, vt) = self.rd(f, st, val);
                 let Some(v) = self.heap_val(&ve, &vt) else { return false };
                 // Cached paths below this global may now be stale.
+                self.reuse[self.cur_clone as usize].writes = true;
                 self.emit(&format!("cx->gval[{k}] = {v}; cx->gdirty |= {}u;", 1u32 << k));
                 self.invalidate_paths(Some(n), None);
             }
@@ -237,9 +238,9 @@ impl<'m> Gen<'m> {
                     let (q, k) = (format!("D{n}"), format!("J{n}"));
                     self.vars.insert((q.clone(), "double"));
                     self.local_keys.insert(k.clone());
-                    self.emit(&format!("if (__builtin_expect(!{k}, 0)) {{ if (__builtin_expect(!spec_length(cx, {e}, &{q}), 0)) SPEC_BAIL; {k} = 1; }} {r} = {q};"));
+                    self.emit(&format!("if (__builtin_expect(!{k}, 0)) {{ if (__builtin_expect(!sr_size(cx, {e}, &{q}), 0)) SPEC_BAIL; {k} = 1; }} {r} = {q};"));
                 } else {
-                    self.emit(&format!("if (__builtin_expect(!spec_length(cx, {e}, &{r}), 0)) SPEC_BAIL;"));
+                    self.emit(&format!("if (__builtin_expect(!sr_size(cx, {e}, &{r}), 0)) SPEC_BAIL;"));
                 }
                 self.set_reg(f, st, dst, &r, Ty::Num);
             }
@@ -276,6 +277,7 @@ impl<'m> Gen<'m> {
                     self.emit(&format!("if (SPEC_IS_ARENA({kv})) SPEC_BAIL;"));
                 }
                 let r = self.fresh(Store::V);
+                self.reuse[self.cur_clone as usize].opaque = true;
                 self.emit(&format!("if (__builtin_expect(!ibex_aot_compact_get_by_val(cx->vm, cx->cage, {e}, {kv}, &{r}), 0)) SPEC_BAIL;"));
                 self.set_reg(f, st, dst, &r, Ty::Heap(Hint::None));
             }
@@ -457,7 +459,7 @@ impl<'m> Gen<'m> {
             let b = 1u32 << k;
             self.emit(&format!("if ((cx->hset & {b}u) && cx->hobj[{k}] == {e}) {r} = cx->hval[{k}]; else"));
             self.emit(&format!(
-                "if (__builtin_expect(!spec_get_site(cx, {e}, {atom}u, &I{}[{ic}u], &{r}), 0)) SPEC_BAIL;",
+                "if (__builtin_expect(!sr_site(cx, {e}, {atom}u, &I{}[{ic}u], &{r}), 0)) SPEC_BAIL;",
                 f.fn_id
             ));
             return Some((r, Ty::Heap(Hint::None)));
@@ -653,6 +655,7 @@ impl<'m> Gen<'m> {
             self.flush_mark();
         }
         if let Ty::Heap(_) = ot {
+            self.reuse[self.cur_clone as usize].writes = true;
             let ca = self.model.canon(atom);
             let Some(k) = self.hshadow.iter().position(|h| h.0 == ca).or_else(|| {
                 (self.hshadow.len() < 16).then(|| {
@@ -786,6 +789,7 @@ impl<'m> Gen<'m> {
             // The object may have been copied into a local: a store must not diverge from it.
             self.emit(&format!("if (__builtin_expect(spec_frozen(cx, {oe}), 0)) SPEC_BAIL;"));
         }
+        self.reuse[self.cur_clone as usize].writes = true;
         self.emit(&format!("spec_st(cx, {oe}, {fi}u, {vv});"));
         // Every register known to hold this object now knows the field exists.
         let g = match st[obj as usize] {
@@ -848,6 +852,7 @@ impl<'m> Gen<'m> {
         // stores need no presence update.
         // @ref LLP 0033#4-the-region-compiler — presence at allocation
         let born = self.born_present.get(&site).copied().unwrap_or(0);
+        self.reuse[self.cur_clone as usize].opaque = true;
         self.emit(&format!(
             "{o} = spec_new(cx, {cls}u, {p}_SPEC_NF{cls}, (uint32_t){pv}, (uint32_t){ce}); if (__builtin_expect(!{o}, 0)) SPEC_BAIL;"
         ));

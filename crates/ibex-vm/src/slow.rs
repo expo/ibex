@@ -178,6 +178,33 @@ pub unsafe extern "C" fn ibex_aot_cross_slice(state: *mut VmState, excess: u32) 
     DEFAULT_FUEL_SLICE - excess
 }
 
+// @ref LLP 0024#31-splay-collections-2026-12-15 — no heap allocation or safepoint.
+// @ref LLP 0032.002#2.1 — keep constrained heaps and pending appends on the VM path.
+// The caller supplies 24 writable bytes, then bumps the nursery immediately on success.
+#[cfg(feature = "jit")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_aot_format_decimal(n: f64, buf: *mut u8, state: &mut VmState) -> u32 {
+    static MIN_CAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let min_cage = MIN_CAGE.get_or_init(|| {
+        ibex_heap::Heap::compute_layout(ibex_heap::DEFAULT_MAX_HEAP_BYTES)
+            .map_or(usize::MAX, |layout| layout.cage_len)
+    });
+    if (state.cage_size as usize) < *min_cage || state.str_append_ext_id != u32::MAX {
+        return 0;
+    }
+    let mut scratch = crate::string::F64FmtBuffer::new();
+    let text = crate::string::format_js_f64(n, &mut scratch);
+    if text.len() > 24
+        || state.nursery_end.saturating_sub(state.nursery_ptr) < ibex_heap::string_inline_size(text.len()) as u32
+    {
+        return 0;
+    }
+    // Mirror alloc_str's heap sync only once the allocation can commit.
+    state.invalidate_weak_offsets();
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, text.len()) };
+    text.len() as u32
+}
+
 /// Top up an active fuel slice before a bounded acyclic step in typed AOT code so inner calls
 /// decrement `budget` without per-call slice-boundary branches.
 /// Returns a fresh budget `> need` when unlimited fuel is active and no deadline/profiler/interrupt

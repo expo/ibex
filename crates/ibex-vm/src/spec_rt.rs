@@ -179,9 +179,42 @@ pub unsafe extern "C" fn ibex_spec_own_count(state: *mut VmState, obj_raw: u64) 
     n
 }
 
-/// VM atom of module string `mod_str_id`, if the module already resolved it (never `__proto__`).
+/// Resolve an existing realm atom without interning a new name (never `__proto__`).
 fn module_atom(vm: &crate::vm::Vm, mod_str_id: u32) -> Option<u32> {
     let mid = vm.active_module as usize;
-    let atom = *vm.modules.get(mid)?.mod_str_atoms.get(mod_str_id as usize)?;
-    (atom != u32::MAX && atom != vm.wk.proto_key).then_some(atom)
+    let module = vm.modules.get(mid)?;
+    let mut atom = *module.mod_str_atoms.get(mod_str_id as usize)?;
+    if atom == u32::MAX {
+        // @ref LLP 0033#3-pure-regions-bail-by-re-execution — a compiled
+        // caller can bypass the generic lookup that warms the module table.
+        // Reuse an existing atom without interning or touching the heap.
+        let view = module.view();
+        let entry = view.string_entry(mod_str_id)?;
+        if entry.is_two_byte || !entry.raw.is_ascii() {
+            return None;
+        }
+        atom = vm.roots.atoms.lookup(core::str::from_utf8(entry.raw).ok()?)?;
+    }
+    (atom != vm.wk.proto_key).then_some(atom)
+}
+
+#[test]
+fn cold_module_atoms_reuse_only_existing_names() {
+    let source = "function f(o) { return [o.floor, o.__proto__, o.unseenKey42]; }";
+    let mut vm = crate::Vm::new(Default::default()).unwrap();
+    vm.load_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    let mid = vm.active_module as usize;
+    let sid = |name| {
+        let m = &vm.modules[mid];
+        let view = m.view();
+        (0..m.mod_str_atoms.len() as u32).find(|&i| view.string_to_rust(i).as_deref() == Some(name)).unwrap()
+    };
+    let (floor, proto, unseen) = (sid("floor"), sid("__proto__"), sid("unseenKey42"));
+    let existing = vm.roots.atoms.intern("floor");
+    vm.modules[mid].mod_str_atoms.fill(u32::MAX);
+    assert_eq!(module_atom(&vm, floor), Some(existing));
+    assert_eq!(module_atom(&vm, proto), None);
+    assert_eq!(module_atom(&vm, unseen), None);
+    assert_eq!(vm.roots.atoms.lookup("unseenKey42"), None);
+    assert_eq!(vm.modules[mid].mod_str_atoms[floor as usize], u32::MAX);
 }

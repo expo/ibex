@@ -11,6 +11,8 @@
 mod region;
 mod region_call;
 mod model;
+mod reuse;
+mod local;
 mod ty;
 
 use region::{Expect, Gen, MAX_PASSES};
@@ -40,7 +42,7 @@ fn root_candidates(model: &model::Model, view: &ModuleView<'_>, compiled: &[bool
             continue;
         }
         // Entries cost a context setup: only a `new` or a loop can be worth it (tiny call-only
-        // wrappers are faster as generic code). `build` then drops loops that never allocate.
+        // wrappers are faster as generic code). See the profitability filter in `build`.
         let n = fa.insts.len();
         let busy = fa.insts.iter().enumerate().any(|(i, inst)| {
             matches!(inst.op, D::Construct { .. })
@@ -68,24 +70,32 @@ fn run_passes(g: &mut Gen<'_>, roots: &[u32]) -> Option<Vec<u32>> {
     None
 }
 
-pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool]) -> Option<SpecOutput> {
+pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool], whole: bool) -> Option<SpecOutput> {
     if std::env::var_os("IBEX_AOT_NO_SPEC").is_some() {
         return None;
     }
     let model = model::Model::build(view);
     let cands = root_candidates(&model, view, compiled);
-    if cands.is_empty() {
+    let mut local = if whole { local::candidates(&model, compiled, view.header.entry_func) } else { BTreeSet::new() };
+    if cands.is_empty() && local.is_empty() {
         return None;
     }
     // First compile every candidate, then keep the roots that do not bail on their own effects
-    // and remove allocations: a loop that only reads the heap is faster as generic code.
+    // and remove allocations. A read-only loop can also profit when the whole-program
+    // tier can validate and reuse the results of a recursive call (LLP 0033 §7).
     let eligible: Vec<u32> = {
         let mut g = Gen::new(&model, view, prefix);
         let clones = run_passes(&mut g, &cands)?;
         let allocs = g.allocating_clones();
-        cands.iter().zip(&clones).filter(|(_, c)| g.clone_effects[**c as usize] == 0 && allocs.contains(c)).map(|(r, _)| *r).collect()
+        if whole {
+            reuse::select(&mut g);
+        }
+        cands.iter().zip(&clones)
+            .filter(|(_, c)| g.clone_effects[**c as usize] == 0 && (allocs.contains(c) || g.record.contains(c)))
+            .map(|(r, _)| *r)
+            .collect()
     };
-    if eligible.is_empty() {
+    if eligible.is_empty() && local.is_empty() {
         return None;
     }
     let mut g = Gen::new(&model, view, prefix);
@@ -99,12 +109,17 @@ pub(crate) fn build(view: &ModuleView<'_>, prefix: &str, compiled: &[bool]) -> O
             eprintln!("path {i}: parent={:?} atom={} ({:?}) aval={:?} expect={:?}", n.parent, n.atom, view.string_to_rust(n.atom), n.aval, n.expect);
         }
     }
+    if whole {
+        reuse::select(&mut g);
+    }
     let mut code = String::new();
-    emit_prelude(&mut code, &g);
+    for r in &eligible { local.remove(r); }
+    emit_prelude(&mut code, &g, !local.is_empty());
+    if !local.is_empty() { local::emit(&mut code, &model, prefix, &local); }
     for (&r, &cid) in eligible.iter().zip(&clones) {
         emit_entry(&mut code, &g, r, cid);
     }
-    Some(SpecOutput { code, entries: eligible.into_iter().collect() })
+    Some(SpecOutput { code, entries: eligible.into_iter().chain(local).collect() })
 }
 
 /// Generic-prologue hook: try the region before running the generic body.
@@ -139,6 +154,10 @@ fn emit_entry(out: &mut String, g: &Gen<'_>, fn_id: u32, cid: u32) {
     let _ = writeln!(out, "    if (vm->gc_stress || vm->fuel_budget_left < 2u || vm->aot_depth >= IBEX_AOT_MAX_DEPTH) return 0;");
     let _ = writeln!(out, "    SpecCx cx; if (!spec_cx_init(&cx, vm)) return 0;");
     let _ = writeln!(out, "    uint32_t np0 = vm->nursery_ptr;");
+    if g.record.contains(&cid) {
+        let _ = writeln!(out, "    SrRun run = {{0}}; const uint64_t roots[] = {{PTAG_OBJECT | (uint64_t)vm->global_obj{args}}};");
+        let _ = writeln!(out, "    sr_begin(&cx, &run, {cid}u, roots, sizeof roots / sizeof *roots);");
+    }
     // A clone returns numbers and booleans unboxed.
     let store = g.ret_store(cid);
     let (ok, boxed) = match store {
@@ -148,6 +167,9 @@ fn emit_entry(out: &mut String, g: &Gen<'_>, fn_id: u32, cid: u32) {
     };
     let _ = writeln!(out, "    {} r = 0;", region::ctype(store));
     let _ = writeln!(out, "    if ({p}_sc{cid}(&cx{args}, &r){ok} && {p}_spec_commit(&cx, 0) && spec_fuel_commit(vm, cx.fuel)) {{");
+    if g.record.contains(&cid) {
+        let _ = writeln!(out, "        sr_commit(&cx);");
+    }
     let _ = writeln!(out, "        {p}_spec_commit(&cx, 1); s_ok++; *out_ret = {boxed}; return 1;");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "#ifdef IBEX_SPEC_TRACE\n    if (s_bail == 64u) fprintf(stderr, \"entry {fn_id} disabled: ok %u\\n\", s_ok);\n#endif");
@@ -191,6 +213,9 @@ typedef struct { uint64_t key, val; } SpecSnapE;
 static _Thread_local SpecSnapE spec_snaps[SPEC_NSNAP];
 static uint32_t spec_snap_off;
 typedef struct SpecCx {
+#ifdef SPEC_REUSE
+    struct SrRun *reuse;
+#endif
     VmState *vm; uint8_t *cage; uint8_t *arena; Pic4 *pics; SpecMemo *memo; SpecIMemo *imemo; uint64_t ep;
     uint32_t top, cap, fuel, fuel_cap, depth, gdirty, hset, pad;
     uint64_t hobj[16], hval[16], gval[16];
@@ -198,6 +223,9 @@ typedef struct SpecCx {
     uint64_t pv[SPEC_NP]; uint8_t pok[SPEC_NP + SPEC_NCLONES];
 } SpecCx;
 static inline int spec_cx_init(SpecCx *cx, VmState *vm) {
+#ifdef SPEC_REUSE
+    cx->reuse = NULL;
+#endif
     cx->vm = vm; cx->cage = vm->cage_base; cx->arena = (uint8_t *)spec_arena;
     if (__builtin_expect(++spec_epoch == 0u, 0)) { memset(spec_memo, 0, sizeof spec_memo); memset(spec_imemo, 0, sizeof spec_imemo); memset(spec_snaps, 0, sizeof spec_snaps); spec_epoch = 1u; }
     cx->memo = spec_memo; cx->imemo = spec_imemo; cx->ep = (uint64_t)spec_epoch << 32;
@@ -448,6 +476,8 @@ static inline int spec_is_inst(SpecCx *cx, uint64_t v, uint64_t proto) {
     const uint8_t *o = cx->cage + (uint32_t)v; uint32_t m, p; memcpy(&m, o, 4); memcpy(&p, o + 12, 4);
     return (m & 0xffu) == CELL_OBJECT && (PTAG_OBJECT | (uint64_t)p) == proto;
 }
+"#;
+const CALLS: &str = r#"
 /* Function id of method `atom` of heap object `ov`, memoized per site and receiver. */
 static inline __attribute__((always_inline)) int spec_fid_memo(SpecCx *cx, uint64_t ov, uint32_t atom, Pic4 *pic, uint32_t site, uint64_t *out) {
     SpecMemo *m = &cx->memo[site * 4u + (((uint32_t)ov >> 3) & 3u)];
@@ -455,7 +485,7 @@ static inline __attribute__((always_inline)) int spec_fid_memo(SpecCx *cx, uint6
     int obj = (ov & PTAG_MASK) == PTAG_OBJECT;
     if (__builtin_expect(obj && m->key == key, 1)) { *out = m->val; return 1; }
     uint64_t fn;
-    if (!spec_get_site(cx, ov, atom, pic, &fn)) return 0;
+    if (!sr_site(cx, ov, atom, pic, &fn)) return 0;
     *out = spec_fid(cx, fn);
     if (obj) { m->key = key; m->val = *out; }
     return 1;
@@ -467,13 +497,13 @@ static inline __attribute__((always_inline)) int spec_get_idx_memo(SpecCx *cx, u
     SpecIMemo *m = &cx->imemo[site * 4u + ((uint32_t)idx & 3u)];
     uint64_t key = cx->ep | (uint32_t)ov;
     if (__builtin_expect(ok && m->key == key && m->idx == idx, 1)) { *out = m->val; return 1; }
-    if (!spec_get_idx(cx, ov, kd, out)) return 0;
+    if (!sr_element(cx, ov, kd, out)) return 0;
     if (ok) { m->key = key; m->idx = idx; m->val = *out; }
     return 1;
 }
 /* Misses are rare (one per site and object per invocation); out of line they keep region code small. */
 static __attribute__((noinline)) int spec_get_memo_miss(SpecCx *cx, uint64_t ov, uint32_t atom, Pic4 *pic, SpecMemo *m, uint64_t key, uint64_t *out) {
-    if (!spec_get_site(cx, ov, atom, pic, out)) return 0;
+    if (!sr_site(cx, ov, atom, pic, out)) return 0;
     if ((ov & PTAG_MASK) == PTAG_OBJECT) { m->key = key; m->val = *out; }
     return 1;
 }
@@ -486,12 +516,28 @@ static inline __attribute__((always_inline)) int spec_get_memo(SpecCx *cx, uint6
 }
 "#;
 
-fn emit_prelude(out: &mut String, g: &Gen<'_>) {
+fn emit_prelude(out: &mut String, g: &Gen<'_>, local: bool) {
     let p = &g.prefix;
     let np = g.paths.len().max(1);
     let _ = writeln!(out, "#define SPEC_NCLONES {}u", g.clones.len());
     let _ = writeln!(out, "#define SPEC_NP {np}u\n#define SPEC_NM {}u\n#define SPEC_NI {}u\n#define SPEC_NSNAPPIC {}u", g.memos.max(1), g.imports.max(1), g.snap_pics());
+    if local || !g.cached.is_empty() {
+        out.push_str("#define SPEC_REUSE 1\n");
+    }
     out.push_str(PRELUDE);
+    if local || !g.cached.is_empty() {
+        out.push_str(include_str!("reuse.c"));
+    } else {
+        out.push_str(r#"
+#define sr_site spec_get_site
+#define sr_element spec_get_idx
+#define sr_size spec_length
+#define sr_own spec_probe
+#define sr_properties(cx, v) ibex_spec_own_count((cx)->vm, v)
+#define sr_path spec_get_path
+"#);
+    }
+    out.push_str(CALLS);
     for (c, cls) in g.classes.iter().enumerate() {
         let _ = writeln!(out, "#define {p}_SPEC_NF{c} {}u", cls.fields.len().max(1));
     }
@@ -534,7 +580,7 @@ fn emit_prelude(out: &mut String, g: &Gen<'_>) {
         let need = if node.parent.is_none() { "!= 1" } else { "== 0" };
         let _ = writeln!(
             out,
-            "    if (spec_get_path(cx, par, {}u, &cx->pics[{}], {}, &v) {need}) return 0;",
+            "    if (sr_path(cx, par, {}u, &cx->pics[{}], {}, &v) {need}) return 0;",
             node.atom,
             2 * i,
             u8::from(node.implicit)
@@ -560,7 +606,7 @@ fn emit_prelude(out: &mut String, g: &Gen<'_>) {
     }
     for &ca in &g.vget_atoms {
         let _ = writeln!(out, "static __attribute__((noinline)) int {p}_vget{ca}(SpecCx *cx, uint64_t v, uint32_t atom, Pic4 *pic, uint64_t *out) {{");
-        let _ = writeln!(out, "    if (!SPEC_IS_ARENA(v)) return spec_get_site(cx, v, atom, pic, out);");
+        let _ = writeln!(out, "    if (!SPEC_IS_ARENA(v)) return sr_site(cx, v, atom, pic, out);");
         let _ = writeln!(out, "    switch (spec_cls(cx, v)) {{");
         for cls in 0..g.classes.len() as u32 {
             let Some(pn) = g.proto_path(cls, ca) else { continue };
@@ -572,8 +618,8 @@ fn emit_prelude(out: &mut String, g: &Gen<'_>) {
         }
         let _ = writeln!(out, "    default: return 0;\n    }}\n}}");
     }
-    for body in &g.clone_bodies {
-        out.push_str(body);
+    for i in 0..g.clone_bodies.len() {
+        reuse::emit(out, g, i as u32);
     }
 }
 

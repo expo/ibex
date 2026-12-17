@@ -1,0 +1,52 @@
+nothing 201 201,201 201
+inherited method replaced 201 6075,6075 201
+inherited method shadowed 201 1605,1605 201
+shadowed by an accessor 201 381,381 201
+push replaced 201 201,201 201
+pop replaced 201 1341,1341 201
+base method reached through call replaced 201 174,174 201
+own call property 201 420,420 201
+base constructor replaced 201 201,201 201
+static value replaced 201 147,147 201
+static function replaced 201 147,147 201
+Function.prototype.call replaced 201 231,231 201
+mixed 22
+mixed 33
+mixed 44
+mixed 55
+mixed 77
+mixed 88
+mixed 99
+mixed 110
+mixed 132
+mixed 143
+mixed 154
+mixed 165
+mixed 187
+mixed 198
+mixed 209
+mixed 220
+mixed 242
+mixed 253
+mixed 264
+mixed 275
+mixed 297
+mixed 308
+mixed 319
+mixed 330
+mixed 352
+mixed 363
+mixed 374
+mixed 385
+mixed 407
+mixed 418
+mixed 429
+mixed 440
+mixed 462
+mixed 473
+mixed 484
+mixed 495
+mixed 517
+mixed 528
+mixed 539
+mixed 550

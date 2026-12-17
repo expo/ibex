@@ -606,6 +606,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     let base_emit = ibex_aot::EmitOptions {
         trim_subsystems: args.aot_size,
         pgo_feedback,
+        whole: args.aot && !args.aot_size && std::env::var("IBEX_AOT_WHOLE").as_deref() == Ok("1"),
         ..ibex_aot::EmitOptions::default()
     };
 

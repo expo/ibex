@@ -86,7 +86,7 @@ pub(crate) fn emit(
     bodies: &BTreeMap<u32, Body>,
     roots: Vec<u32>,
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
-) {
+) -> bool {
     let any_dyn_root = |start: u32| -> bool {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![start]);
         while let Some(f) = todo.pop() {
@@ -118,7 +118,7 @@ pub(crate) fn emit(
         }
     }
     if roots.is_empty() {
-        return;
+        return false;
     }
     let used = live.iter().fold(0, |m, id| m | bodies[id].classes | bodies[id].news);
     let news = live.iter().fold(0, |m, id| m | bodies[id].news);
@@ -414,8 +414,13 @@ static CallFrame *ty_top;
             out.push_str(&cbodies[&id].code.replace(&link_pat, l_ty).replace("TYF_", "tyc_").replace("TYC_", "tl_").replace("TYDYN", "ty_dyn"));
         }
     }
+    let graph = cert.and_then(|(cp, bodies)| {
+        if !plan.native_graph { return None; }
+        crate::typed::graph::emit(plan, cp, all, bodies)
+    });
     if let Some((cp, _)) = cert {
-        emit_certifier(out, cp);
+        emit_certifier(out, cp, graph.is_some());
+        if let Some(code) = &graph { out.push_str(code); }
     }
     if any_dyn {
         for v in ["ty", "tg"] {
@@ -613,7 +618,12 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
             );
             continue;
         };
-        let call_expr = if is_cert_root {
+        if is_cert_root && graph.is_some() {
+            crate::typed::graph::entry(out, id, plan.batch_need[&id], r, nd);
+        }
+        let call_expr = if is_cert_root && graph.is_some() {
+            format!("ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):ng_entry(vm,fp,tv,a)")
+        } else if is_cert_root {
             format!("(!ty_stat[{r}].general&&ty_certify_{id}(vm,tv))?tycr_{id}(vm,fp,tv,a):(ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):tyr_{id}(vm,fp,tv,a))")
         } else {
             format!("ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):tyr_{id}(vm,fp,tv,a)")
@@ -640,6 +650,7 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
             1u32 << c
         );
     }
+    graph.is_some()
 }
 
 /// Bytecode instructions up to which a self-recursive function is unrolled once.
@@ -1037,11 +1048,12 @@ fn field_loop(fa: &FuncAnalysis) -> bool {
 
 /// Emit the typed functions and, for each one with a loop (or calling a fast traversal),
 /// `ty_root_<fn>` plus the `TY_ROOT_<fn>` macro that makes the ordinary function try it first.
-pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTreeSet<u32>, prefix: &str) {
+/// Return the certified loop ID and whether its native graph entry is available.
+pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTreeSet<u32>, prefix: &str, whole: bool) -> Option<(u32, bool)> {
     let all: Vec<Option<FuncAnalysis>> = (0..view.header.num_functions).map(|id| analyze_function(view, id).ok()).collect();
     let mut classes = closed_world::classes(view, &all);
     if classes.len() > 30 {
-        return;
+        return None;
     }
     for c in &mut classes {
         c.fields.truncate(48);
@@ -1086,7 +1098,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         }
     }
     if classes.is_empty() && plain.is_empty() && closures.is_empty() {
-        return;
+        return None;
     }
     let all_ids = |owner: &BTreeMap<u32, usize>, plain: &BTreeSet<u32>, closures: &BTreeSet<u32>| -> Vec<u32> {
         owner.keys().chain(plain).chain(closures).copied().collect()
@@ -1187,6 +1199,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         ret_facts: BTreeMap::new(),
         param_facts: BTreeMap::new(),
         use_ctx: false,
+        native_graph: whole,
         root_cls: None,
         inits,
         fe_ids,
@@ -1319,5 +1332,6 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
                 .collect()
         })
         .unwrap_or_default();
-    emit(out, view, &all, &plan, &bodies, roots, cert.as_ref().map(|cp| (cp, &cbodies)));
+    let graph = emit(out, view, &all, &plan, &bodies, roots, cert.as_ref().map(|cp| (cp, &cbodies)));
+    cert.map(|cp| (cp.root_id, graph))
 }

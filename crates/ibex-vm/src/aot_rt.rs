@@ -275,10 +275,42 @@ pub unsafe extern "C" fn ibex_aot_main(
             fns_ptr,
             num_fns,
             core::ptr::null(),
+            &[],
             crate::subsystems::SubsystemHooks::all(),
             ibex_heap::GcProfile::Throughput,
             true,
         )
+    }
+}
+
+/// [`ibex_aot_main`] for a program whose constructors make instances with room for at least
+/// `caps[f]` fields from the start, so compiled code finds them all in the object itself.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_main_whole(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    caps: *const u8,
+) -> i32 {
+    // SAFETY: the generated table has one entry per function and lives throughout main.
+    let caps = unsafe { core::slice::from_raw_parts(caps, num_fns) };
+    unsafe {
+        aot_main_impl(
+            ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns,
+            core::ptr::null(), caps, crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput, true,
+        )
+    }
+}
+
+fn set_ctor_caps(vm: &mut Vm, caps: &[u8]) {
+    let m = vm.active_module as usize;
+    for (f, &cap) in vm.modules[m].funcs.iter_mut().zip(caps) {
+        f.ctor_inline_cap = f.ctor_inline_cap.max(cap);
     }
 }
 
@@ -303,6 +335,7 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
             fns_ptr,
             num_fns,
             stubs_ptr,
+            &[],
             crate::subsystems::SubsystemHooks::all(),
             ibex_heap::GcProfile::Throughput,
             true,
@@ -337,6 +370,7 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
             fns_ptr,
             num_fns,
             core::ptr::null(),
+            &[],
             hooks,
             ibex_heap::GcProfile::Compact,
             false,
@@ -353,6 +387,7 @@ unsafe fn aot_main_impl(
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
     stubs_ptr: *const *const core::ffi::c_void,
+    caps: &[u8],
     subsystems: crate::subsystems::SubsystemHooks,
     gc_profile: ibex_heap::GcProfile,
     include_stats: bool,
@@ -403,6 +438,7 @@ unsafe fn aot_main_impl(
             vm.load_module(ibc_bytes)?;
             vm.register_aot_functions(expected_hash, abi_version, fns)
                 .map_err(VmError::Verify)?;
+            set_ctor_caps(&mut vm, caps);
             let mut outcome = vm.run_loaded_module_stepped()?;
             while matches!(outcome, RunOutcome::OutOfFuel) {
                 pauses += 1;
@@ -424,6 +460,7 @@ unsafe fn aot_main_impl(
             // their matching `expected_hash`, `abi_version`, and generated AOT function table.
             unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
+            set_ctor_caps(&mut vm, caps);
             vm.run_module_once(Vm::run_loaded_module_stepped)
         })()
     };

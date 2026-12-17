@@ -518,6 +518,10 @@ impl RootVisitor for VmRoots {
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
         }
+        for i in 0..self.aot_handles.1 {
+            // SAFETY: `ibex_aot_wh_roots` got the address of a static array of this length.
+            v.visit_value(unsafe { &mut *self.aot_handles.0.add(i) });
+        }
     }
 
     fn begin_minor_gc(&mut self) {

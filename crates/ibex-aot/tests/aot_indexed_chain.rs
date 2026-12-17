@@ -276,6 +276,31 @@ console.log(added, k.length, sorted, k[0], k[k.length - 1]);
     );
 }
 
+// @ref LLP 0004#budget-refill-and-backing-storage — a declined refill must
+// resume before construction, with exactly the original operands.
+#[test]
+fn typed_allocation_crosses_fuel_slices() {
+    check_program(
+        r#"
+        function Link(value, next) { this.value = value; this.next = next; }
+        Link.prototype.read = function() { return this.value; };
+        function prepend(x, tail) { return new Link(x, tail); }
+        function grow(count) {
+            var head = null;
+            while (count > 0) {
+                head = prepend(count, head);
+                count--;
+            }
+            return head;
+        }
+        var p = grow(12000), sum = 0;
+        while (p !== null) { sum += p.read(); p = p.next; }
+        print(sum);
+        "#,
+        &["ibex_aot_refill_fuel(vm,budget,1u);if(nb_)budget=nb_;", "ty_new(vm,cage,"],
+    );
+}
+
 // @ref LLP 0024#13-typed-plain-functions-2026-12-13 — global functions, variables, typeof, instanceof
 #[test]
 fn typed_plain_functions_call_each_other_and_read_globals() {
@@ -920,8 +945,7 @@ fn carried_owner_fields_publish_before_a_split_call_replays() {
 
 #[test]
 fn closed_world_graph_certification_matches_and_bails_on_mutations() {
-    check_program(
-        r#"
+    let source = r#"
         function Engine() {
             this.count = 0;
             this.items = new Array(2);
@@ -1018,9 +1042,22 @@ fn closed_world_graph_certification_matches_and_bails_on_mutations() {
         g6[0].count = 268435455;
         g6[0].run();
         print(g6[0].count, g6[0].cur === null);
-        "#,
-        &["ty_certify_", "tycr_", "ctx->rf["],
-    );
+        "#;
+    check_program(source, &["ty_certify_", "tycr_", "ctx->rf["]);
+
+    // An opt-in whole-program entry must leave the specialized loop reachable.
+    let ibc = compile_source(source, &CompileOptions {
+        is_script: true,
+        ..Default::default()
+    }).unwrap();
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &ibex_aot::EmitOptions {
+        whole: true,
+        ..Default::default()
+    }).unwrap();
+    let (_, root) = code.split_once("static int ty_certify_").unwrap();
+    let (id, _) = root.split_once('(').unwrap();
+    assert!(code.contains("static int32_t wh_root_"));
+    assert!(!code.contains(&format!("#define ty_root_{id} wh_root_")));
 }
 
 #[test]

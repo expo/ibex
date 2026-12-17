@@ -87,6 +87,11 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_aot_ty_atoms as *const ()),
     Anchor(slow::ibex_aot_ty_child as *const ()),
     Anchor(slow::ibex_aot_ty_addable as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_roots as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_atom as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_slot as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_step as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_shapes as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];
 

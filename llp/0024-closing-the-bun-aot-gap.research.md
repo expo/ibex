@@ -539,6 +539,14 @@ On Apple M5 Pro, Splay trailed Bun AOT by ~3% even after recovering Crypto and N
 - **Amortized early major & pretenuring nursery growth.** When the heap budget runs out before the nursery fills and at least half a heap has been allocated since the last major GC, running a major directly avoids promoting dead young nodes kept alive by dead old containers; growing the nursery to 16 MiB while long-lived groups bypass it keeps survival sampling at 4 MiB while cutting Splay minor GC time from ~98 ms to ~20 ms.
 - **Non-AOT parity.** Requiring `promoted >= 48 KiB` before adaptive nursery growth prevents unnecessary RSS inflation on low-promotion interpreter workloads, and guarding fraction `SmallValue` packing out of `dispatch.c` (`IBEX_INTERPRETER_NO_FRAC_PACK`) keeps interpreter `RayTrace` at `main` speed.
 
+Builds without JIT use the existing 32-byte VM number formatter. In builds
+with JIT enabled, the JIT decimal probe requires JIT stubs. In an active
+AOT call without stubs, `ibex_aot_format_decimal` now uses the VM's
+ECMAScript formatter on the stack. It accepts at most 24 bytes. GC stress,
+a constrained cage, a pending external append or insufficient nursery
+space still send the call through the VM. Invalidate weak offsets only
+after checking that the inline string allocation can commit.
+
 ## 32. Merging Main with the Runtime JIT (2026-12-15)
 
 Main gained an opt-in SSA JIT, in-place updates of private number boxes (LLP 0031.020), its own affine array loops and its own nursery reservation. Four of them contradicted an assumption on this branch without a textual conflict:
@@ -564,3 +572,377 @@ Four interleaved runs per engine (IB, BI, BI, IB) on the macOS ARM64 VM, release
 | Splay | 115892.5 | 107980 | 107.3% |
 | RayTrace | 403479 | 381649 | 105.7% |
 | Crypto | 131229.5 | 126692 | 103.6% |
+
+## 33. Static whole-program AOT
+
+The Rust port in `bench/v8-v7-rust` on the Rust benchmark branch is the performance target.
+A score ratio of 0.8 means that the AOT program completes 80% as much work per second as the
+Rust program on the same input. Compilation must never run the application to discover its
+objects or choose its call targets.
+
+The experimental single-module tier in `crates/ibex-aot/src/whole/` is opt-in. Set
+`IBEX_AOT_WHOLE=1` when invoking `ibex3c --script --aot`. The compiler propagates possible
+values and allocation sites through bytecode, groups calls by receiver class, and emits direct
+calls with integer, double, boolean or heap-slot arguments. Constructor aliases can refer to
+the same function through several paths. At runtime the VM traces the handles to named objects
+and supplies initial field capacities. Unsupported functions retain their ordinary AOT entry.
+If the compiler cannot determine which callees may exit, it drops the experimental tier.
+
+A certified typed loop can keep fields of a checked object graph in registers. Whole-program
+entry selection excludes this loop and direct call trees that would inline it and bypass
+the certificate. A caller may instead invoke the checked native entry described below.
+Unrelated trees remain eligible.
+
+Keep the ordinary entry for functions with a planned affine array loop and
+for call trees that would inline such a function. The affine path can check
+the complete index ranges once before the first store. The whole-program
+entry would repeat those checks for individual array accesses. This also
+preserves the affine path when two inputs alias the same array.
+
+A call tree with no mutable inputs or escaping stores and a primitive result can allocate
+into a private part of the nursery. Entry saves the allocation pointer. A normal return
+unboxes the result before restoring that pointer. An exit preserves the nursery and
+reconstructs the live registers of the entire call chain. Each recursion segment reserves
+space for every function in the tree. Conservatively declining entry is safe when that space
+is unavailable. A failed conversion on a fallthrough edge uses the predecessor's register
+representations. Calls that need a collecting helper must leave compiled code first.
+
+An inlined JS call still spends one unit of fuel. Each entry passes the VM budget by value.
+Direct calls return the balance alongside their result and status, including on failure.
+Both normal return and reconstruction of interpreter frames publish the remaining budget. A refill takes the local balance as an argument,
+so the VM can account for the exact number of units already spent.
+
+Between two backward jumps each call site runs at most once per invocation. In an acyclic
+call graph the compiler sums the cost of the sites and their callees, counting each site
+separately. It accepts a bound of up to 128 calls. Entry checks the computed bound. A
+backward jump in any callee checks for its own charge plus the full 128 units, since control
+can return to an enclosing loop and execute further calls before the next jump. Recursive
+and larger groups retain per-call checks. A declined refill takes the normal side exit.
+The nested-loop test exercises calls after an inner loop, small fuel slices and GC stress.
+
+A separate allocation test invokes a list builder and sum 50,000 times, with 128 nodes per
+invocation and one surviving external node. With a 512 MiB heap, ordinary AOT did 48 minor
+collections. The experimental tier with only the rewind removed did 36, and with the rewind
+did zero. Both orders gave the same counts, output `412800000 99`, and 19,250,002 fuel units.
+This isolates the memory effect on a synthetic test. It gives no suite throughput guarantee.
+
+This is a research prototype. It assumes a closed script and a single VM. Dynamic changes
+to constructor and prototype paths, precise fuel accounting, and tier selection still need
+broader differential testing before default use. The CLI tests cover repeated allocation,
+a surviving object, changed methods and builtins, GC stress and small fuel slices.
+
+### Fuel boundaries in the existing typed tier
+
+On the benchmark tuning branch, counters at the generated C calls to
+`ibex_aot_resume_interpreted` and `ibex_aot_dispatch_interpreted` isolate two boundaries.
+They do not measure all interpreter activity inside the VM. When a constructor needs one
+more unit of fuel, typed code can request a new slice before allocating. If the VM declines,
+the original budget and the original exit remain available. In three interleaved timed
+EarleyBoyer runs the median number of resumes fell from 5,640 to 144. Scheduling noise on
+the shared host makes elapsed-time effects uncertain. Counts per timed run also depend on
+how many iterations the process completes.
+
+The same issue appears at entry to typed field traversals. Refill only after the layout and
+prototype checks pass. Publish the grant through the caller's budget pointer immediately, since
+a traversal can still return before its first mutation. Three instrumented Splay trials gave a
+median of 521 resumes before and 150 after. In a separate five-run comparison without counters,
+the median score rose 3.6% for Splay and fell 8.5% for EarleyBoyer. Both sets of runs had large
+overlap under contention. Neither change has a confirmed throughput win.
+
+Counting the VM's actual computed-goto dispatches, including compiled callers resumed
+at a different frame, shows where these exits lead. In three more interleaved runs the
+constructor refill reduced the median EarleyBoyer count from 4,350,076 to 76,312.
+The largest consumers before the change were `rewrite_nboyer` and `rewrite_args_nboyer`.
+The traversal refill reduced the Splay median from 330,049 to 101,813. These counts
+include warm-up. They exclude work in native slow helpers and GC.
+
+### Paired runs on the shared ARM64 host
+
+For each trial, launch the original V8 v7 script compiled to AOT and the Rust port of
+the same suite together. Alternate which process launches first. Use the median of
+the per-trial score ratios. With local changes, ordinary AOT reached 6.2% on DeltaBlue
+and 56.2% on Richards in three trials. In five trials the experimental tier with
+certified entry selection reached 42.7% and 55.1%, respectively. DeltaBlue's range
+was 41.6% to 43.1%. This comparison measures the combined experimental tier.
+
+With the indexed loop changes, ordinary AOT reached 81.5% on NavierStokes in the suite
+run and 80.03% in nine separate trials (76.9% to 86.4%). Splay reached 84.7% in the suite
+run, but received more CPU time than the Rust process. Dividing each score by total
+process CPU time gives about 75% for Splay. This diagnostic includes setup and warm-up
+and cannot establish throughput on an idle host.
+
+### Stable collections in the experimental tier
+
+For zero-argument Array construction, use packed values when every allocation
+site has known object elements and no numeric or unknown elements. This choice
+only sets the initial layout. Stores and growth keep their usual checks.
+
+A traversal may reuse the array length and storage across calls if its first
+unconditional operation reads the length through fixed fields of the receiver.
+The indexed getter must follow the same fields. Both may delegate to other
+straight-line getters. Charge their exact call counts at the original sites.
+Reject the optimization if any reachable callee might replace a field on the
+path, change the array, or call an unknown or native target. An exit discards
+the view. Only packed values with matching lengths use the direct read, with
+an unsigned bounds check. Other reads retain hole and double handling.
+
+In seven interleaved pairs per build on the shared ARM64 host, median
+DeltaBlue throughput relative to the Rust port was 43.75% before these changes,
+45.92% with the allocation hint and 51.21% with both. A separate nine-pair run
+with both gave 50.83%. A trial that renewed fuel at recursive call boundaries
+reduced static refill sites from 152 to 55 and reached 51.44%. The small
+difference did not justify the added exit paths. That trial was set aside.
+
+### Repeated field copies
+
+For a loop calling a traversal repeatedly, the caller can keep a bounded list
+of byte offsets for small-integer field copies. The first call executes the
+ordinary compiled traversal at run time. The compiler checks that the writes
+cannot affect address selection, iteration or dispatch. Only a fixed field
+copied to the same named field and empty methods qualify. Any other dispatch
+arm cancels recording. A change to links or a call with unknown effects in
+the caller invalidates the list. The receiver must match on every reuse.
+
+Each replay reads the current values and issues every store in order. When
+a source is the immediately preceding destination, the preceding source
+still holds the required value. Forward that address to avoid serial loads
+through a chain of writes. A local list holds at most 128 pairs (1 KiB of
+offsets). Overflow, a fuel refill during recording or insufficient fuel for
+the entire replay sends execution through the ordinary compiled traversal.
+A side exit discards the buffer. No address survives a collection. The
+compiler never executes the script or emits code at run time.
+
+In seven interleaved pairs, passing fuel by value moved the median from
+50.84% to 53.18% of Rust on DeltaBlue. In a separate five-pair experiment
+on generated C, recording addresses alone reached 55.34% and forwarding
+reached 62.04%, against 53.76% for the control. These are exploratory
+measurements. The compiler implementation checks eligibility independently.
+
+Nine interleaved pairs per compiler build gave median DeltaBlue ratios of
+42.22% for the initial experimental tier, 45.62% with the collection and
+fuel changes and 63.60% with the field copies. The last build ranged from
+50.84% to 74.17%. The host was heavily contended. The median CPU times
+for the last build and Rust were 0.312 and 0.306 seconds over roughly
+two wall seconds. Normalizing each pair by its process CPU times gives
+62.22%, a diagnostic that includes setup and warm-up.
+
+In an instrumented test with 12, 130 and 260 links, the short path reused
+the list 792 times. The 130-link case overflowed it 800 times without a
+side exit. The 260-link case left the tier twice when the existing growth
+helper declined a push at length 256. The test changes an edge halfway
+through each run. All three produced 19,900 twice, with 1,296,836 units of
+fuel in total. A separate case with the copied field controlling the choice
+of destination kept the array view and did not generate a copy list.
+
+### Repeated reads and writes in a call tree
+
+In addition to the field copies above, a traversal can reach a fixed point.
+For a deterministic leaf writing one named field of existing objects, compare
+each store with the previous slot bits. If every store preserves those bits,
+repeating the traversal on the same receiver can spend the measured fuel and
+return. A caller write changing that field invalidates the result even through
+an alias. Other mutations, unknown calls and exits discard it. Never reuse
+a sample that mixed copies with tracked writes, advanced the nursery pointer
+or refilled fuel. A replay first needs enough fuel for the whole traversal and
+the continuation. Failure to obtain it runs the original code.
+
+A repeated method read on a single-entry path can use a saved slot. The
+receiver must be unchanged and every possible callee must be a read-only
+leaf without exits. Collect all field and global dependencies, including the
+method name. Check intervening calls transitively for writes through any
+alias. Each saved read still costs one call.
+
+A push followed by a positive length test and a pop can forward the input
+to the pop result. The first iteration leaves the stack unchanged. Require
+spare packed storage or prove it from the fresh constructor. Keep the
+allocation and all original exits. Live registers must preserve their
+representations or widen exactly from integer to double. Charge the backedge
+and any wrapper calls. This works on both native arrays and transparent
+accessors to the same fixed field. A full backing takes the usual growth path.
+
+Decode Latin-1 and UTF-16LE constants before interning as UTF-8. A lone
+surrogate declines the tier. A short Latin-1 prefix with a small nonnegative
+integer suffix can write the final flat string in one nursery allocation.
+An adjacent ASCII literal in the same block also gives a constant copy size.
+For values restricted to objects, null and undefined, loose equality can
+compare identity and the two nullish tags directly.
+
+### DeltaBlue validation on ARM64
+
+Compile the unchanged V8 v7 script with the experimental tier enabled.
+Run the resulting binary with a 512 MiB heap and alternate launch order with
+the Rust port. Each percentage below is a median of paired score ratios.
+
+| Measurement | Pairs | AOT relative to Rust |
+| --- | ---: | ---: |
+| Previous tier, alternating builds | 7 | 62.40% |
+| Updated tier, alternating builds | 7 | 85.27% |
+| Updated tier, simultaneous starts | 9 | 84.87% |
+| Updated tier, separate runs | 7 | 85.48% |
+
+The nine simultaneous pairs ranged from 83.16% to 85.98%. Median scores
+were 244,220 for AOT and 289,861 for Rust. The separate runs varied more,
+from 83.38% to 107.06%. Other workloads remain open. Richards measured
+55.51% in five simultaneous pairs. These measurements cover the opt-in
+compiler and include the normal cost of leaving compiled code.
+
+### Native links inside certified loops
+
+Under `IBEX_AOT_WHOLE=1`, a zero-argument method with a unique, scalarized
+root can reuse the object list from the runtime certificate. Import the
+reachable objects into fixed stack storage, preserving aliases and cycles
+by resolving each offset to one address. The limits are 64 objects, 16 fields
+per object and 16 arrays of up to 64 elements each. Object links become
+native pointers. Null uses zero and immediate values keep their slot tags.
+A single immutable polymorphic link may cache its target class on the owner
+when the transitive write set excludes the field.
+
+Expand acyclic calls into one C function with a shared failure exit. Limit
+expansion to 4,096 bytecode instructions. Require the typed receiver proof
+to hold before each access. A separate method read and call must agree on
+the set of receiver classes even if argument evaluation narrows that set.
+Reject unsupported instructions and keep the original certified path.
+
+During execution the graph cannot allocate or collect. Charge calls and
+backedges using the existing typed bounds. Only ordinary unlimited grants
+may refill. Commit the slots and mutable indexed storage on success after
+the existing generation checks. On failure discard the private writes and
+restore the fuel counters before retrying. A typed entry retries through
+its certified body. A whole-program caller at a zero-argument method call
+with a slot result checks the typed dependencies and certificate, then
+either consumes the returned budget or exits before that call. Such callers
+cannot rewind a private nursery region or assume a fixed call budget.
+
+### Richards validation on ARM64
+
+Compile the original V8 v7 script with the same opt-in tier and 512 MiB
+runtime heap as in the DeltaBlue comparison. In 11 alternating pairs
+per build, the median ratio to the Rust port rose from 55.67% to 80.48%.
+An independent 15-pair run reached 81.04% (79.66% to 81.80%), with 13 of
+15 ratios above 80%. Across 19 separate starts the median was
+79.54% and the range was 65.15% to 113.76%. The host was shared.
+
+A separate correctness check repeated the original workload 40 times.
+Ordinary and experimental AOT each spent 2,085,240 fuel units under UBSan
+on normal, stepped and GC stress runs. Both stepped runs paused 35,343
+times with a grant of 59. An instrumented build committed 40 graphs,
+39 directly from a compiled caller. No instrumentation or fixed iteration
+counts were used for the throughput comparison.
+
+### Preserving typed traversals and forwarding captured integers
+
+Keep specialized typed traversals reachable through their callers. A
+whole-program root whose direct call graph contains such a traversal
+could otherwise inline past the scalarized sentinel. The ordinary
+existing-slot setter exits on first insertion into the fresh sentinel.
+In separate instrumented Splay runs, the number of whole-program exits
+inside the traversal fell from 399,999 to zero. There were 95 exits in
+other functions in the second run. These counters cover only exits from
+this tier.
+
+Reuse the numeric cell plan for consecutive stores to one captured
+variable in a basic block. Require exact integer values throughout the
+interval. The plan excludes calls, reads through a possible alias and
+changes to the cell register. Carry the intermediate value in a local
+and forward reads of that cell. Before the first deferred store check
+for 16 bytes of nursery space so the final store can box the integer.
+Keep its ordinary write barrier. If emission introduces a side exit in
+the interval, regenerate the function without deferring any stores.
+This leaves one of six stores in the benchmark's random number generator.
+
+### Splay validation on ARM64
+
+The timed workload used the unchanged V8 v7 script with the release
+AOT runtime, a 512 MiB heap and lockdown off. Start Ibex and Rust together,
+alternating launch order and reversing build order on each round.
+In nine pairs per build the median Ibex/Rust ratio was 72.40% with the
+original experimental tier, 82.40% with the updated ordinary AOT path
+and 88.09% with the updated experimental tier. The latter two exceeded
+80% in all nine pairs. A second run of 11 concurrent pairs with the
+updated experimental tier reached 87.87% (83.85% to 90.41%).
+In nine sequential pairs the updated experimental
+tier reached 86.62% (78.29% to 88.83%, seven pairs above 80%).
+
+Separately, after setup and 500 iterations, the two AOT modes under
+UBSan matched all 8,000 sorted keys from the Rust port. Both consumed
+5,445,131 fuel units with or without stepping. A grant of 1,009 produced
+5,396 pauses in both modes.
+
+### Constructor forwarding and fuel
+
+When a whole-program call to a constructor bypasses a wrapper that forwards
+its arguments to an initializer via `apply`, reserve and charge the wrapper
+as well as the initializer. Include the number of forwarded calls in batch
+cost convergence. The direct constructor path still returns its receiver.
+
+### Packed word calls and repeated transactions
+
+A whole-program root cannot take over a standalone word kernel or inline through one.
+The ordinary entry warms the field caches on which packed callers depend. Losing those
+caches on V8 v7 Crypto dropped throughput to 5.44% of the Rust port on ARM64. Profiling
+showed time in the whole-program kernel and its indexed reads. This was competition
+between compiled paths.
+
+The standalone single-module whole-program build can retain the result of a successful
+packed transaction. It first repeats all layout, closure, module, stack, range and alias
+guards. Every external array read must refer to the validated source. The directory
+and sequential prediction only choose candidates. A hit requires identical function,
+loop, kernel, scalar inputs, lengths and every word of both input buffers. The buffers
+are private until the usual commit checks succeed. The only live result register is
+the loop cursor. A hit restores it and charges the original fuel, including inner
+calls and taken backedges. No JavaScript runs during compilation.
+
+The thread-local history holds up to 320 Ki words and two 16,384-entry directories
+(about 1.38 MiB on ARM64). It retains numeric inputs and outputs, including potentially
+sensitive intermediate values, until overwritten or thread exit. Use ordinary AOT
+when retaining those values would be inappropriate. The first occurrence of a
+fingerprint only updates admission metadata. Entries over 128 words bypass reuse.
+After 8,192 consecutive unsuccessful eligible lookups, skip the next 65,536.
+The log restarts when full. No reference into the VM survives the transaction.
+
+On macOS ARM64 on 2026-12-16, the unchanged Crypto benchmark ran at 92.14% of
+the Rust score (median of nine concurrent pairs, 91.98% to 92.89%). Five sequential
+pairs alternating the order of the engines gave 92.72%. Rebuilding
+the same generated program with history disabled gave 70.50% across three pairs.
+Standard AOT went from 62.17% to 69.96% across three pairs per build. The gains
+from reuse apply to the repeated decryption of a fixed ciphertext in the timed
+phase. In a separate variant encrypting before every decryption in both engines,
+the median was 62.97% of Rust across five pairs. Enabling history cost 0.80%
+by paired comparison of the normalized scores in that variant.
+
+For correctness, eight successive encryptions and thirteen decryptions in a
+separate test matched Rust and Node. The interpreter, uninterrupted AOT and
+stepped AOT with a grant of 4,093 each consumed 12,122,145 units of fuel.
+
+### Combined release build on ARM64 (2026-12-17)
+
+One release compiler and runtime built all eight original V8 v7 programs on
+the base of PR #77 at `5f86e1b7`. Compile with `IBEX_AOT_WHOLE=1 ibex3c
+--script --aot` and run with `--no-lockdown --max-heap-mb 512`. No PGO.
+Each of seven rounds launched the new binary, the earlier winner for that
+program, Bun AOT and the Rust port together, shuffling launch order. All
+24 reference binaries matched the SHA-256 hashes from the earlier comparison.
+Each cell is a median of within-round throughput ratios. The earlier winners
+came from different compiler revisions, including the earlier PR build for
+RegExp. The last row is the geometric mean of the eight ratios in each column.
+
+| Workload | Previous winner | Rust | Bun AOT |
+| --- | ---: | ---: | ---: |
+| RegExp | 100.36% | 504.84% | 119.81% |
+| EarleyBoyer | 97.46% | 272.11% | 918.26% |
+| RayTrace | 102.70% | 122.39% | 477.56% |
+| Crypto | 97.71% | 89.12% | 153.33% |
+| DeltaBlue | 100.01% | 85.43% | 1550.84% |
+| Splay | 93.64% | 84.76% | 107.40% |
+| NavierStokes | 101.67% | 82.57% | 143.18% |
+| Richards | 100.05% | 81.59% | 158.45% |
+| Geometric mean | 99.16% | 128.23% | 272.54% |
+
+The shared host adds scheduling and memory pressure. RayTrace, EarleyBoyer
+and Crypto repeat inputs and benefit from validated reuse. For tests with
+changed inputs see the packed word measurements above and LLP 0033 §§7–8.
+
+Splay showed the largest slowdown. A separate check paired one Ibex process
+at a time with the Rust port to avoid running two large GC heaps together.
+Across nine pairs per version, alternating build and launch order, the median
+was 86.32% of Rust for the combined build and 89.56% for the previous winner.

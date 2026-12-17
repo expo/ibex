@@ -15,6 +15,7 @@ pub mod fast_leaf;
 mod method_chain;
 mod closed_world;
 mod typed;
+mod whole;
 mod typed_cells;
 mod typed_cert;
 mod typed_emit;
@@ -109,6 +110,9 @@ pub struct EmitOptions {
     pub trim_subsystems: bool,
     /// Optional offline PGO IC & monomorphic-callee feedback (`--aot-feedback <in.pgo>`, `LLP 0023`).
     pub pgo_feedback: Option<std::sync::Arc<pgo_feedback::PgoFeedback>>,
+    /// The module is the whole program: nothing else shares its globals, so what its code can
+    /// do is all that happens.
+    pub whole: bool,
 }
 
 impl Default for EmitOptions {
@@ -120,6 +124,7 @@ impl Default for EmitOptions {
             compile_mask: None,
             trim_subsystems: false,
             pgo_feedback: None,
+            whole: false,
         }
     }
 }
@@ -291,7 +296,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     }
     let method_targets = direct_call::infer_method_targets(&view, nf, &analyses, &compiled_fns);
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
-    let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled) } else { None };
+    let spec = if opts.compile_mask.is_none() { spec::build(&view, &opts.symbol_prefix, &compiled, opts.whole) } else { None };
     Ok(PreparedModule {
         view,
         hash,
@@ -361,7 +366,7 @@ fn emit_leaf_bits_def(out: &mut String, prefix: &str, dispatch_leaves: &[u32], l
     let _ = writeln!(out, "}};");
 }
 
-fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOptions) {
+fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOptions, caps: &std::collections::BTreeMap<u32, usize>) {
     let prefix = &opts.symbol_prefix;
     let nf = prep.nf;
     let hash = prep.hash;
@@ -439,6 +444,15 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
                 "    return ibex_aot_main_trimmed({prefix}_ibc_bytes, sizeof({prefix}_ibc_bytes), {prefix}_ibc_hash, {prefix}_abi_version, {prefix}_fns, {prefix}_num_fns, &hooks);"
             );
             let _ = writeln!(out, "}}");
+        } else if !caps.is_empty() {
+            let list: String = (0..nf).map(|f| format!("{},", caps.get(&f).copied().unwrap_or(0))).collect();
+            let _ = writeln!(
+                out,
+                "static const uint8_t {prefix}_caps[]={{{list}}};
+int main(void) {{
+    return ibex_aot_main_whole({prefix}_ibc_bytes, sizeof({prefix}_ibc_bytes), {prefix}_ibc_hash, {prefix}_abi_version, {prefix}_fns, {prefix}_num_fns, {prefix}_caps);
+}}"
+            );
         } else {
             let _ = writeln!(out, "int main(void) {{");
             let _ = writeln!(
@@ -527,9 +541,14 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
-    typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix);
-    method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
+    let certified = typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix, opts.whole);
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
+    if opts.whole && opts.emit_main && !word_calls.is_empty() {
+        out.push_str(include_str!("loop_opt_history.c"));
+    }
+    let tier = if opts.whole { whole::tier::emit(&mut out, &prep.view, certified, &fast_traversals, &word_calls).unwrap_or_default() } else { Default::default() };
+    let caps = tier.caps;
+    method_chain::helpers(&mut out, &prep.method_targets, &prep.analyses, prefix, &prep.view);
     let call_hints = prep.call_hints(&word_calls, selective_mode);
     let plan = prep.plan(&call_hints, fast_traversals, true);
     let active_fb = opts
@@ -548,7 +567,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
             active_fb,
         );
     }
-    emit_module_footer(&mut out, ibc_bytes, prep, opts);
+    emit_module_footer(&mut out, ibc_bytes, prep, opts, &caps);
     Ok(out)
 }
 
@@ -888,7 +907,7 @@ fn compile_aot_sharded(
     }
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
     let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_targets, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
-    typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix);
+    let _ = typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix, false);
     method_chain::helpers(&mut hdr, &prep.method_targets, &prep.analyses, prefix, &prep.view);
     let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
     std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
@@ -918,7 +937,7 @@ fn compile_aot_sharded(
         }
         fast_leaf::emit_fast_ctor_dispatcher(&mut entry_c, prefix, &prep.dispatch_ctors);
     }
-    emit_module_footer(&mut entry_c, ibc_bytes, prep, emit_opts);
+    emit_module_footer(&mut entry_c, ibc_bytes, prep, emit_opts, &Default::default());
     let mut shard_files: Vec<(PathBuf, PathBuf)> = Vec::new();
     let entry_c_path = dir.join("shard_entry.c");
     let entry_o_path = dir.join("shard_entry.o");
