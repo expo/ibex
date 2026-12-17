@@ -2,6 +2,50 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Integrated root-key predictor
+
+The upstream interpreter at `7374d705` includes the reserved root-key predictor from `ecce5160` and the subsequent built-in and string fixes. We rebuilt all 13 applications with the integrated compiler. All bytecode files matched those from `3caaac37`. The Android and simulator results use the selected mobile package on each platform.
+
+| Selected release | Compared with original `e4126815` | Compared with ordinary `7374d705` | Compared with optimized `3caaac37` using inherited profiles |
+|---|---:|---:|---:|
+| M6 mini D, macOS | 1.503× (1.499–1.508) | 1.028× (1.024–1.033) | 1.027× (1.024–1.030) |
+| Pixel 5, Android 14 | 1.594× (1.536–1.654) | 1.173× (1.118–1.239) | 1.076× (1.035–1.116) |
+| Pixel 10a, Android 16 | 1.408× (1.396–1.419) | 1.117× (1.109–1.125) | 1.015× (1.010–1.021) |
+| M6 mini E, iOS 27.3 Simulator | 1.506× (1.494–1.518) | 1.038× (1.030–1.046) | 1.039× (1.031–1.046) |
+
+Each mobile device ran 12 paired rounds under normal scheduling. macOS ran ten. All scored applications stayed out of profile training. The Android recipe uses the two profiles collected on the Pixel 10a at `3caaac37`. The iOS recipe uses the two profiles collected on M6 iOS Simulator at `3caaac37`.
+
+The independent eight-round normal-scheduling repeat compared fresh profiles with the inherited profiles at the same revision. It measured 1.095× (0.983–1.234) on the Pixel 5 and 1.010× (1.002–1.015) on the Pixel 10a. With CPU 7 fixed, the six-round repeats gave 1.011× (1.008–1.014) and 1.008× (1.004–1.013), respectively. The archive contains the selected Android and iOS weights for the build recipes below. [Release profiles](profiles-jitless-arm-7374d705.tar.gz)
+
+On identical bytecode, the integrated build recovered 1.647× (1.628–1.667) throughput in the access-log parsing phase on Pixel 10a CPU 7 and 2.139× (2.091–2.190) on M6 macOS relative to the merged runtime before the fix. The full access-log workload reached 1.202× (1.184–1.225) and 1.372× (1.364–1.388), respectively.
+
+A separate candidate reserved four entries for first keys and 60 for subsequent fields. It scored 1.004× (0.986–1.021) relative to the upstream single reserved entry across the four platforms. On a synthetic four-schema input it scored 1.637× (1.609–1.669) on Pixel 10a CPU 7 and 2.161× (2.120–2.202) on M6. The release keeps the upstream predictor.
+
+Both physical phones and the installed iOS simulator app passed 195 compatibility cases, plus 88 repeats under GC stress. A separate fixture checked mixed and malformed JSON, duplicate names, escaped strings, nested `Reflect.apply` and integrated ES2025 built-ins in both GC modes. The Android package rebuilt byte for byte. After the x86-64 JIT integration, release packages were rebuilt at `8bf3d81e`. The new compiler reproduced all 13 bytecode files. The timed and rebuilt Android interpreter executable sections matched byte for byte, as did every simulator `__TEXT` section. Both new packages repeated the correctness checks. The iPhone device executable is cross-compiled and awaits a development signature, provisioning and an on-device run. [Measurements, build hashes, candidate diff and validation](results-jitless-arm-root-predictor.json)
+
+## Standalone merge and embedded interpreter
+
+At `3caaac37`, the Node standalone merge also changed the embedded runtime and bytecode compiler. We rebuilt the interpreter with JIT disabled for all four targets and recompiled all 13 held-out JavaScript applications. Eight bytecode files changed. Each release ran its own compiler output and produced the same checksums, iteration counts and complete result sequences.
+
+| Merged interpreter with inherited profiles | Compared with original `e4126815` | Compared with ordinary merged build | Compared with previous optimized build |
+|---|---:|---:|---:|
+| M6 mini D, macOS | 1.464× (1.461–1.467) | 1.029× (1.026–1.031) | 0.973× (0.969–0.978) |
+| Pixel 5, Android 14 | 1.658× (1.541–1.796) | 1.085× (1.009–1.167) | 1.025× (0.971–1.082) |
+| Pixel 10a, Android 16 | 1.397× (1.389–1.406) | 1.104× (1.089–1.118) | 0.991× (0.980–1.000) |
+| M6 mini E, iOS 27.3 Simulator | 1.459× (1.453–1.465) | 1.038× (1.027–1.052) | 0.975× (0.959–0.991) |
+
+These are normal-scheduling application throughput ratios and paired 95% bootstrap intervals. macOS used twelve rounds and the mobile targets used eight. The original and ordinary columns use controls run in the same rounds. The previous optimized control used the earlier M6 macOS release or the previous mobile package. In a separate simulator crossover, running the merged interpreter on its own compiler output gave 1.006× (1.000–1.012) relative to running it on the previous bytecode.
+
+Android selected the inherited C and Rust profiles. The strongest candidate in the initial paired screen used fresh C and Rust profiles and scored 1.004× (0.962–1.054). The independent repeat gave 1.021× (0.994–1.048) for the candidate relative to the inherited profiles.
+
+iOS Simulator selected the fresh C and Rust profiles. The strongest candidate in the initial paired screen used fresh C and Rust profiles and scored 1.025× (1.018–1.032). The independent repeat gave 1.017× (1.000–1.033) for the candidate relative to the inherited profiles.
+
+Use these profiles with the Android and Apple build commands below. [Selected profiles for the merge](profiles-jitless-arm-3caaac37.tar.gz)
+
+The access-log workload exposed a collision in the merged runtime's persistent JSON key predictor. The root shape (1) and the parent shape for the fourth field (1089) both selected entry 1. In the trace, `method` and `ms` repeatedly evicted each other. A separate parsing-only test retained 46.7% of previous throughput on M6 macOS and 60.4% on the Pixel 10a's CPU 7. On both, splitting lines, replacing the path regexes and aggregating with a Map were close to their previous rates. Commit `ecce5160` subsequently reserved the root entry.
+
+Both physical phones passed 83 conformance, 107 Test262-core and five library cases with the selected interpreter. The conformance and library cases also passed under GC stress. Both GC modes exercised iterator helpers, Set union, hexadecimal conversion and nested `Reflect.apply`. The iOS 26.5 Simulator installed the selected app, launched all 13 bundled workloads and passed the same fixture suite. A separate Android build from the packaged instructions reproduced the selected executable byte for byte. The physical iPhone still requires Xcode device support, a development signing identity and provisioning before timing. [Merged builds, device checks, controls and raw timings](results-jitless-arm-merged.json)
+
 ## Which baseline?
 
 The original interpreter is `e4126815`, the baseline in the earlier M6 studies. The ordinary release at the beginning of this mobile study is `b57da40a`. The original ran bytecode produced at its own revision. The new runtime changes and all contemporary build variants used identical inputs. Recompiling all 13 source fixtures at integrated revision `48d021bc` with their recorded filenames reproduced every timed bytecode file byte for byte. Comparing directly with both baselines distinguishes earlier gains from this change.
@@ -93,6 +137,19 @@ A separate Pixel 10a run sampled user-space CPU cycles on CPU 7 with the ordinar
 On the M6, bitwise strict equality and fusing an array length read with the following comparison gave no suite improvement. On the Pixel 10a, requesting a 64-instruction duplication limit improved the Mac-trained NDK build by 2.7% (1.1–4.2%). Compiling for the optional JSCVT instruction gave 0.4% (−0.6% to +1.6%). On the Pixel 5, the interval for the alternative integer conversion spanned a loss and a gain. The shipped Android builds target the generic ARM64 instruction set.
 
 Profiling also suggested testing integer index conversion and fractional-key detection independently. With the stock NDK and phone training, that trial improved fixed-core throughput by 0.98% on Pixel 5 and 0.55% on Pixel 10a. Repeating with the LLVM 23 release reduced the difference to +0.20% (95% interval +0.01% to +0.41%) and +0.11% (−0.11% to +0.33%), respectively. For ordinary releases the estimates were +0.22% and −0.12%. The release retains the existing index decoder.
+
+### Compact-value decoding and LLVM block placement
+
+At `f8e609e0`, the physical training profile recorded 17.1 million compact-value decodes in the interpreter dispatch loop. Objects, strings or bigints, and small integers accounted for 98.6%. We tried keeping only the common cases inline and sending the others to the existing full decoder. The smaller of the two variants reduced the Android dispatcher from 93,736 to 88,636 bytes. Across four held-out applications on the Pixel 10a, it produced 15.5% fewer L1 instruction-cache misses, 2.3% more instructions, 4.5% more branch misses and 0.9% more cycles. The full 13-application suite favored the existing decoder.
+
+| Candidate / selected build | Pixel 5, CPU 7 | Pixel 10a, CPU 7 | M6, iOS 27.3 Simulator |
+|---|---:|---:|---:|
+| Inline object, string/bigint, small integer | 0.989× | 0.991× | 0.977× |
+| Inline object, string, small integer | 0.993× | 0.995× | 0.990× |
+| Embed the method-call instruction length | 0.999× | 1.000× | 0.986× |
+| LLVM extended TSP block placement | 1.000× | 0.994× | 1.006× |
+
+Each row uses eight randomized paired rounds. Raising LLVM's indirect tail duplication limit from 32 to 64 emitted identical Android executables. The simulator images also matched after removing the per-build UUID and signature. The block-placement ratios pool the equivalent builds within each application and round. A ten-round M6 simulator test also compared the packaged profiles with fresh LLVM 23 C and Rust profiles trained on 26 separate fixtures. The fresh pair scored 1.003× (0.983–1.020). We kept the existing decoder, call handling, layout and profiles at this revision. The record includes the candidate source diffs, thermal conditions, 3,146 application timings and all 64 hardware-counter runs. [Dispatch, layout and iOS profile measurements](results-jitless-arm-dispatch-layout.json)
 
 ## Measurement and validation
 

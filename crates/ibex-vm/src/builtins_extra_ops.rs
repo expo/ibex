@@ -352,58 +352,57 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
         return Err(vm.make_type_error("Object.groupBy callback is not a function"));
     }
     let saved = vm.push_root(cb);
-    let collected = collect_iterable(vm, items_arg).inspect_err(|_| vm.pop_roots(saved))?;
-    let elem_base = vm.roots.handles.len();
-    for &v in &collected {
-        vm.push_root(v);
-    }
+    let r_items = vm.push_root(items_arg);
     let out_obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
     let r_out = vm.push_root(Value::from_object(out_obj));
-    for i in 0..collected.len() {
-        let item = vm.root_at(elem_base + i);
-        let cb_live = vm.root_at(saved);
-        let key_val = vm
-            .call_value(cb_live, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let atom = if key_val.is_symbol() {
-            prop_key_to_atom(vm, key_val)
-        } else {
-            let ks = crate::coerce::to_string_val(vm, key_val)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.roots.atoms.intern(&ks)
-        };
-        let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
-        let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
-        let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
-            crate::object::read_own_slot(vm, out_ptr, desc.slot)
-        } else {
-            let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let v_arr = Value::from_object(new_arr);
-            let r_arr = vm.push_root(v_arr);
-            let out_live = vm.root_at(r_out).as_ptr().unwrap();
-            crate::object::put_own_prop_unchecked(vm, out_live, atom, v_arr).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let res_arr = vm.root_at(r_arr);
-            vm.pop_roots(r_arr);
-            res_arr
-        };
-        let item_live = vm.root_at(elem_base + i);
-        array_push(vm, group_arr.as_ptr().unwrap(), item_live).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
-    }
-    let res = vm.root_at(r_out);
+    let items = vm.root_at(r_items);
+    let res = crate::collections::collections_builtins::for_each_iterated(vm, items, &mut |vm, item, i| {
+        let r_item = vm.push_root(item);
+        let res = object_group_one(vm, saved, r_out, r_item, i);
+        vm.pop_roots(r_item);
+        res
+    });
+    let out = vm.root_at(r_out);
     vm.pop_roots(saved);
-    Ok(res)
+    res.map(|()| out)
+}
+
+/// One `GroupBy` step: key the rooted item with the callback and append it to its group.
+fn object_group_one(
+    vm: &mut Vm,
+    r_cb: usize,
+    r_out: usize,
+    r_item: usize,
+    i: usize,
+) -> Result<(), Value> {
+    let (cb, item) = (vm.root_at(r_cb), vm.root_at(r_item));
+    let key_val = vm.call_value(cb, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])?;
+    let atom = if key_val.is_symbol() {
+        prop_key_to_atom(vm, key_val)
+    } else {
+        let ks = crate::coerce::to_string_val(vm, key_val)?;
+        vm.roots.atoms.intern(&ks)
+    };
+    let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
+    let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
+    let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
+        crate::object::read_own_slot(vm, out_ptr, desc.slot)
+    } else {
+        let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let r_arr = vm.push_root(Value::from_object(new_arr));
+        let out_live = vm.root_at(r_out).as_ptr().unwrap();
+        crate::object::put_own_prop_unchecked(vm, out_live, atom, vm.root_at(r_arr))
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.root_at(r_arr)
+    };
+    let item_live = vm.root_at(r_item);
+    array_push(vm, group_arr.as_ptr().unwrap(), item_live)
+        .map(|_| ())
+        .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
 /// Clone a `Map` or `Set`. The entries are snapshotted before any of them is cloned, as HTML
@@ -452,12 +451,13 @@ fn structured_clone_collection(
 
 /// Clone an `Error` per HTML StructuredSerializeInternal step 17: `name` is read with `Get`
 /// and narrowed to the standard constructors, and `message` is copied only when it is an own
-/// data property. The clone gets a fresh `stack`; `cause` and other own properties are dropped.
+/// data property. The clone gets a fresh stack and recursively cloned own data cause.
 fn structured_clone_error(
     vm: &mut Vm,
     val: Value,
     ptr: HeapPtr32,
     seen: &mut Vec<(usize, usize)>,
+    depth: usize,
 ) -> Result<Value, Value> {
     let r_src = vm.push_root(val);
     let name_v = crate::object::get_prop_result(vm, val, vm.wk.name, None)?;
@@ -489,7 +489,20 @@ fn structured_clone_error(
     let out = crate::es2024_wave::builtin_error_ctor(vm, ctor, &[message])?;
     let r_dst = vm.push_root(out);
     seen.push((r_src, r_dst));
-    Ok(out)
+    // Register the destination before descending so a cause may refer back to this error.
+    let src = vm.root_at(r_src).as_ptr().unwrap();
+    let shape = unsafe { (*vm.heap.ptr_to_raw(src).cast::<ObjectCell>()).header.extra };
+    let atom = vm.roots.atoms.intern("cause");
+    if let Some(desc) = vm.shapes.lookup(shape, atom)
+        && desc.attrs & crate::shape::PROP_ACCESSOR == 0
+    {
+        let cause = crate::object::read_own_slot(vm, src, desc.slot);
+        let cloned = structured_clone_val(vm, cause, seen, depth + 1)?;
+        let dst = vm.root_at(r_dst).as_ptr().unwrap();
+        crate::intrinsics::def_non_enum_val(vm, dst, "cause", cloned)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    Ok(vm.root_at(r_dst))
 }
 
 /// Deep structural clone supporting primitives, ArrayBuffer, TypedArrays, DataView, Date, RegExp,
@@ -555,13 +568,16 @@ pub(super) fn structured_clone_val(
             None => Err(vm.make_type_error("TypedArray subsystem not linked")),
         },
         Some(CellKind::RegExp) => {
+            let src = vm.push_root(val);
             let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
             let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
             let fl = crate::subsystems::flags_to_string(re.flags);
-            match vm.subsystems.regexp {
+            let cloned = match vm.subsystems.regexp {
                 Some(h) => (h.alloc_regexp)(vm, &pat, &fl),
                 None => Err(vm.make_type_error("RegExp subsystem not linked")),
-            }
+            }?;
+            seen.push((src, vm.push_root(cloned)));
+            Ok(cloned)
         }
         Some(kind @ (CellKind::Map | CellKind::Set)) => {
             structured_clone_collection(vm, val, kind, seen, depth)
@@ -602,11 +618,10 @@ pub(super) fn structured_clone_val(
             }
             let a_err = vm.roots.atoms.intern_internal("\0@error");
             if vm.shapes.lookup(hdr.extra, a_err).is_some() {
-                return structured_clone_error(vm, val, ptr, seen);
+                return structured_clone_error(vm, val, ptr, seen, depth);
             }
             let r_src = vm.push_root(val);
-            let op = vm.roots.intrinsics.object_proto;
-            let dst = alloc_object_with_proto(vm, op, 8)
+            let dst = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_dst = vm.push_root(Value::from_object(dst));
             seen.push((r_src, r_dst));

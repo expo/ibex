@@ -359,7 +359,7 @@ unsafe fn rooted_native(
                     && crate::fast_paths::defer_array_fill(scope.vm(), live_callee, live_this, live_args)
                 {
                     Err(Value::UNDEFINED)
-                } else if bid.requires_new() {
+                } else if bid.requires_new_for(bound_cap) {
                     Err(scope
                         .vm()
                         .make_type_error("Class constructor cannot be invoked without 'new'"))
@@ -909,12 +909,21 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
     settle_slow_call(scope.vm(), res)
 }
 
+impl Vm {
+    // @ref LLP 0032.003#2.3 — return to the builtin before it must
+    // consult the host for remaining native stack space.
+    #[doc(hidden)]
+    pub const SPREAD_STACK_GUARD: (usize, u32) = (
+        core::mem::offset_of!(Vm, nested_rust_depth),
+        if cfg!(debug_assertions) { 32 } else { 64 },
+    );
+}
+
 // @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
 // boundaries. The depth includes unrelated Rust callbacks too. Only hosts
 // that can verify native headroom may go beyond the conservative fallback.
 fn spread_stack_exhausted(vm: &Vm) -> bool {
-    const CHECK_DEPTH: u32 = if cfg!(debug_assertions) { 32 } else { 64 };
-    if vm.nested_rust_depth < CHECK_DEPTH {
+    if vm.nested_rust_depth < Vm::SPREAD_STACK_GUARD.1 {
         return false;
     }
     #[cfg(feature = "host-source-text")]

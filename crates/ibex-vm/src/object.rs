@@ -84,7 +84,14 @@ pub fn root_shape_for_proto(vm: &mut Vm, proto: HeapPtr32) -> u32 {
         }
     }
     let sh = vm.shapes.new_root_shape();
-    if vm.roots.proto_root_shapes.len() < 256 {
+    // A cached prototype is a strong GC root. Never pin a host payload
+    // just because a transient JS object inherited from its wrapper.
+    if vm.roots.proto_root_shapes.len() < 256
+        && !vm.roots.atoms.lookup_internal(crate::cap_table::HOST_DATA).is_some_and(|atom| {
+            let hdr = unsafe { *vm.heap.ptr_to_raw(proto).cast::<CellHeader>() };
+            hdr.kind() == Some(CellKind::Object) && vm.shapes.lookup(hdr.extra, atom).is_some()
+        })
+    {
         vm.roots.proto_root_shapes.push((proto, sh));
     }
     sh
@@ -595,6 +602,16 @@ fn get_prop_result_with_getter(
             let hdr = unsafe { *(vm.heap.ptr_to_raw(receiver.as_ptr().unwrap()) as *const CellHeader) };
             return Ok(Value::from_f64(hdr.extra as f64));
         }
+        // @ref LLP 0001#3.3 — ToPropertyKey can produce an index only
+        // after running guest code. The receiver has already been reloaded.
+        if let Some(index) = vm.roots.atoms.try_get_str(atom)
+            .and_then(crate::descriptor::parse_array_index_str)
+            && let Some(unit) = crate::string_ops::string_get_index(
+                vm, receiver.as_ptr().unwrap(), index as usize,
+            ).map_err(|_| vm.make_range_error("Out of memory"))?
+        {
+            return Ok(unit);
+        }
         let sp = vm.roots.intrinsics.string_proto;
         return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
     }
@@ -1027,6 +1044,7 @@ fn lookup_proto_with_getter(
 #[path = "object_put.rs"]
 mod object_put;
 pub use object_put::put_prop_with_ic;
+pub(crate) use object_put::set_property;
 
 pub fn has_prop_by_atom(vm: &Vm, receiver: Value, atom: u32) -> bool {
     crate::object_es2024::has_prop_by_atom_impl(vm, receiver, atom)
