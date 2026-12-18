@@ -945,3 +945,84 @@ fn compact_cost_credits_only_live_direct_reads() {
     hir.insts.last_mut().unwrap().dead = true;
     assert!(!scanner_pays(&hir, 1, 2));
 }
+
+// @ref LLP 0032.002#2.4 — a result record can take a short path after a numeric test.
+// Register equality here is a cost hint. Check the SSA value again below.
+pub(super) fn initialized_result(code: &[DecodedInst]) -> bool {
+    use DecodedOp::*;
+    let Some(Ret(out)) = code.last().map(|d| d.op) else { return false };
+    cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        && code.len() <= 96
+        && code.windows(2).any(|p| matches!(
+            (p[0].op, p[1].op),
+            (Construct { dst, argc: 0, .. }, PutById { obj, .. }) if dst == out && obj == out
+        ))
+        && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+}
+
+// @ref LLP 0032.002#2.4 — check work in the entry block before the paths split.
+pub(crate) fn branches_on_result(h: &HirFunction) -> bool {
+    use crate::hir::Terminator;
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        || h.has_exc_handlers || h.has_cold_deopt
+    {
+        return false;
+    }
+    let Some(first) = h.blocks.first() else { return false };
+    let Terminator::Branch { cond, .. } = first.term else { return false };
+    if !matches!(h.inst(cond).op, HirOp::F64Cmp { .. }) { return false; }
+    let mut math = 0;
+    let mut initialized = false;
+    for id in &first.insts {
+        let inst = &h.insts[id.0 as usize];
+        if inst.dead { continue; }
+        match inst.op {
+            HirOp::F64Bin { .. } => math += 1,
+            HirOp::PutById { obj, .. }
+                if matches!(&h.inst(obj).op, HirOp::Construct { args, .. } if args.is_empty()) =>
+            {
+                initialized |= h.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v) if v == obj));
+            }
+            _ => {}
+        }
+    }
+    math >= 3 && initialized && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+}
+
+// @ref LLP 0032.002#2.4 — a failed layout can recur in a later branch.
+// Reuse only the decision to check the live cache, never the result.
+pub(crate) fn failed_reads(
+    code: &[DecodedInst], failed: &[u32], snap: &crate::snapshot::FeedbackSnapshot,
+) -> Vec<(u16, crate::snapshot::IcHint)> {
+    use crate::snapshot::IcHint;
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        || failed.is_empty() || !snap.live_realm || std::env::var_os("IBEX_JIT_NO_REPEAT_SLOT").is_some()
+    {
+        return Vec::new();
+    }
+    code.iter().filter_map(|d| {
+        let DecodedOp::GetById { atom, ic, .. } = d.op else { return None };
+        if !failed.contains(&(d.pc as u32)) { return None; }
+        let hint = *snap.ic_hints.get(&ic)?;
+        matches!(hint, IcHint::MonoOwnInline { .. } | IcHint::MonoOwnOverflow { .. }).then_some((atom, hint))
+    }).collect()
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn retry_tracks_the_failed_property_and_layout_together() {
+    use crate::snapshot::{FeedbackSnapshot, IcHint};
+    let read = ibex_bc::Opcode::GetById8 as u8;
+    let code = ibex_bc::decode::decode_all(&[
+        read, 1, 0, 3, 0, read, 1, 0, 4, 1, read, 1, 0, 3, 2, read, 1, 0, 3, 3,
+    ]).unwrap();
+    let hint = IcHint::MonoOwnInline { shape_id: 7, slot: 1 };
+    let other = IcHint::MonoOwnInline { shape_id: 8, slot: 1 };
+    let mut snap = FeedbackSnapshot { live_realm: true, ..Default::default() };
+    snap.ic_hints.extend([(0, hint), (1, hint), (2, other), (3, hint)]);
+    assert!(failed_reads(&code, &[], &snap).is_empty());
+    let failed = failed_reads(&code, &[0], &snap);
+    assert!(!failed.contains(&(4, hint)));
+    assert!(!failed.contains(&(3, other)));
+    assert_eq!(failed.contains(&(3, snap.ic_hints[&3])), std::env::var_os("IBEX_JIT_NO_REPEAT_SLOT").is_none());
+}

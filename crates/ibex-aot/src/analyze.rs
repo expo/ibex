@@ -293,6 +293,16 @@ pub enum StringByteKind {
     },
 }
 
+/// Where the emitted code of a function starts. The copies serve frames that leave a method graph.
+#[derive(PartialEq, Eq)]
+pub enum Start {
+    Entry,
+    /// At one of these PCs. A backedge moves on to the `Headers` copy.
+    Exits(BTreeSet<usize>),
+    /// At one of these loop headers.
+    Headers(BTreeSet<usize>),
+}
+
 pub struct FuncAnalysis {
     pub fn_id: u32,
     pub meta: FunctionMeta,
@@ -317,6 +327,7 @@ pub struct FuncAnalysis {
     pub live_after: Vec<RegSet>,
     /// Bytecode PC -> index in `insts`.
     pub pc_to_idx: BTreeMap<usize, usize>,
+    pub start: Start,
 }
 
 impl FuncAnalysis {
@@ -571,6 +582,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         live_in,
         live_after,
         pc_to_idx,
+        start: Start::Entry,
     };
     fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(view, &fa);
     Ok(fa)
@@ -788,6 +800,14 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             }
             d.insert(dst);
         }
+        DecodedOp::CallBuiltin { dst, bid: 415, .. } => {
+            // CallSuperForward also reads incoming arguments from the frame.
+            // argc is dynamic. Extra arguments beyond the bytecode locals are already there.
+            for r in 0..num_regs {
+                u.insert(r as u8);
+            }
+            d.insert(dst);
+        }
         DecodedOp::CallBuiltin { dst, base, argc, .. } => {
             for k in 0..argc {
                 let r = (base as u16) + (k as u16);
@@ -975,6 +995,14 @@ fn compute_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_super_keeps_implicit_argument_slots_live() {
+        let op = DecodedOp::CallBuiltin { dst: 17, bid: 415, base: 70, argc: 2 };
+        let (reads, writes) = op_use_def(op, 80);
+        assert_eq!(reads.iter().collect::<Vec<_>>(), (0u8..80).collect::<Vec<_>>());
+        assert_eq!(writes.iter().collect::<Vec<_>>(), [17]);
+    }
 
     #[test]
     fn regset_ops_and_iter() {

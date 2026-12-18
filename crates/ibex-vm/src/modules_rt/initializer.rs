@@ -32,33 +32,16 @@ const FIELD_ARRAY_READ: u8 = 17;
 const FORWARD_ARRAY_READ: u8 = 18;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const FIELD_CHOICE: u8 = 19;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_NOT: u8 = 22;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_PUSH: u8 = 23;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod object_method;
 
-// @ref LLP 0007.019#2.2 — both arms use the original receiver, and
-// the comparison must still see the first read after the global lookup.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn field_choice(ins: &[DecodedInst]) -> bool {
-    let [load, field, global, member, eq, branch, yes, jump, no, ret] = ins else { return false };
-    let LoadThis(this) = load.op else { return false };
-    let GetById { dst: lhs, obj, ic: 0, .. } = field.op else { return false };
-    let GetGlobalById { dst: owner, ic: 1, .. } = global.op else { return false };
-    let GetById { dst: rhs, obj: from, ic: 2, .. } = member.op else { return false };
-    let (Eq { dst, a, b } | StrictEq { dst, a, b }) = eq.op else { return false };
-    let Ret(out) = ret.op else { return false };
-    let arm = |ins: &DecodedInst, cache| {
-        matches!(ins.op, GetById { dst, obj, ic, .. } if ic == cache && obj == this && dst == out)
-    };
-    obj == this && from == owner && lhs == a && rhs == b
-        && ![lhs, owner, rhs, dst].contains(&this) && lhs != owner && lhs != rhs
-        && matches!(branch.op, JFalse { cond, target } if cond == dst && target == no.pc)
-        && matches!(jump.op, Jmp { target } if target == ret.pc)
-        && arm(yes, 3) && arm(no, 4)
-}
-
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn array_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
+fn short_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
     let [load, field, read, ret] = ins else { return None };
     let LoadThis(this) = load.op else { return None };
     let GetById { dst: value, obj, ic: 0, .. } = field.op else { return None };
@@ -68,6 +51,7 @@ fn array_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
         return None;
     }
     let (kind, base, result) = match (params, caches, &read.op) {
+        (0, 1, Not { dst, src }) => (FIELD_NOT, src, dst),
         (0, 1, GetLength { dst, obj }) | (1, 1, GetByVal { dst, obj, key: 0 }) => {
             (FIELD_ARRAY_READ, obj, dst)
         }
@@ -143,20 +127,50 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
     if op == Opcode::LoadThis && code.len() <= 29 && f.flags == 0 && f.num_upvalues == 0
         && f.num_params <= 1 && f.num_ics <= 2
         && let Some(ins) = object_method::decode(code)
-        && let Some(kind) = array_read(&ins, f.num_params, f.num_ics)
-        && std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none()
-        && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
     {
-        f.pad0 = kind;
-        return;
+        if f.num_params == 1 && f.num_ics == 2 && append_wrapper(&ins)
+            && std::env::var_os("IBEX_JIT_NO_FIELD_PUSH").is_none()
+        {
+            f.pad0 = FIELD_PUSH;
+            f.pad1 = u32::from(std::env::var_os("IBEX_JIT_NO_SAVED_PUSH").is_none());
+            return;
+        }
+        if let Some(kind) = short_read(&ins, f.num_params, f.num_ics)
+            && (kind == FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none())
+            && (kind != FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_NOT").is_none())
+            && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
+        {
+            f.pad0 = kind;
+            if kind == FORWARD_ARRAY_READ && f.num_params == 0 {
+                f.pad1 = u32::from(std::env::var_os("IBEX_JIT_NO_FIELD_POP").is_none());
+            }
+            return;
+        }
     }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     if op == Opcode::LoadThis && f.flags == 0 && f.num_upvalues == 0
-        && f.num_params == 0 && f.num_ics == 5 && code.len() <= 61
-        && object_method::decode(code).is_some_and(|ins| field_choice(&ins))
-        && std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none()
+        && f.num_params == 0 && matches!(f.num_ics, 3 | 5) && code.len() <= 61
+        && let Some(ins) = object_method::decode(code)
+        && let Some(kind) = object_method::comparison(&ins, f.num_ics)
     {
-        f.pad0 = FIELD_CHOICE;
+        let disable = if kind == FIELD_CHOICE {
+            "IBEX_JIT_NO_FIELD_CHOICE"
+        } else {
+            "IBEX_JIT_NO_FIELD_COMPARE"
+        };
+        if std::env::var_os(disable).is_none() {
+            f.pad0 = kind;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if f.num_params == 2 && f.num_upvalues == 0 && f.flags == 0 && code.len() <= 45
+        && matches!(op, Opcode::GetById8 | Opcode::GetById | Opcode::LoadThis)
+        && let Some(ins) = object_method::decode(code)
+        && let Some(kind) = object_method::select(&ins, f.num_ics)
+        && std::env::var_os("IBEX_JIT_NO_ARG_SELECT").is_none()
+    {
+        f.pad0 = kind;
         return;
     }
     let plan = match op {
@@ -1443,7 +1457,7 @@ fn field_reads_need_the_original_inputs_and_both_return_paths() {
         Op::GetByVal as u8, 1, 2, 0,
         Op::Ret as u8, 1,
     ];
-    let check = |code: &[u8]| array_read(&decode_all(code).unwrap(), 1, 1);
+    let check = |code: &[u8]| short_read(&decode_all(code).unwrap(), 1, 1);
     assert_eq!(check(&indexed), Some(FIELD_ARRAY_READ));
     for (offset, register) in [(1, 0), (3, 0), (4, 0), (9, 3), (10, 2), (12, 3)] {
         let mut bad = indexed;
@@ -1462,13 +1476,14 @@ fn field_reads_need_the_original_inputs_and_both_return_paths() {
         Op::GetById8 as u8, 0, 4, 4, 4,
         Op::Ret as u8, 0,
     ];
-    assert!(field_choice(&decode_all(&choice).unwrap()));
+    let plan = |code: &[u8]| object_method::comparison(&decode_all(code).unwrap(), 5);
+    assert_eq!(plan(&choice), Some(FIELD_CHOICE));
     for (offset, value) in [
         (3, 4), (8, 1), (12, 1), (12, 4), (15, 1), (17, 4), (21, 2),
         (22, 3), (24, 2), (25, 1), (29, 2), (31, 2), (32, 1), (36, 4),
     ] {
         let mut bad = choice;
         bad[offset] = value;
-        assert!(!field_choice(&decode_all(&bad).unwrap()), "byte {offset}");
+        assert_eq!(plan(&bad), None, "byte {offset}");
     }
 }

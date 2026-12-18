@@ -1,3 +1,23 @@
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — the caller checked the ordinary double
+ * reservation, which also covers packed words and alignment padding.
+ * Reject the entire literal before advancing the cursor on any miss. */
+static __attribute__((noinline)) uint32_t init_integer_literal(
+    VmState *vm, uint8_t *cage, const ArrTmplEntry *t, uint32_t bytes
+) {
+    uint32_t words[20] = {CELL_SV_ARRAY, t->elem_count, t->elem_count, 0};
+    for (uint32_t i = 0; i < t->elem_count; ++i) {
+        uint64_t bits = f64_to_u64(t->doubles[i]);
+        if (bits >= FIRST_TAG_BITS || !pack_sv_noalloc(bits, &words[4 + i])) return 0;
+    }
+    uint32_t off = vm->nursery_ptr;
+    memcpy(cage + off, words, bytes);
+    vm->nursery_ptr += bytes;
+    vm->literals.backing = off;
+    return off;
+}
+#endif
+
 /* @ref LLP 0007.019#2.2 — both initializer lookups require an actual object.
  * Read a live inline object directly from the epoch-checked prototype slot.
  * A full method cache can use the same test on the shared two-way table. */
@@ -1163,8 +1183,6 @@ static __attribute__((noinline)) const uint8_t *init_updates(
 }
 
 #ifdef __x86_64__
-extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
-
 /* @ref LLP 0032.002#2.4 — the callee may mutate both following
  * receivers. Prepare its actual interpreter frame before any append. */
 static __attribute__((noinline)) const FuncExecMeta *append_parent(
@@ -1212,53 +1230,6 @@ IBEX_ALWAYS_INLINE uint32_t append_field(const uint8_t *cage, uint32_t off, cons
     uint32_t value;
     memcpy(&value, cage + off + OFF_OBJ_SLOTS + e->slot * 4u, 4);
     return (value & STAG_MASK) == STAG_OBJECT ? value : 0;
-}
-
-/* @ref LLP 0032.002#2.4 — an object already fits in a compressed slot.
- * Use the same four-slot transition as the native helper for the first
- * object in an empty double array. Keep other growth in that helper. */
-IBEX_ALWAYS_INLINE int append_object(
-    VmState *vm, uint8_t *cage, uint32_t array, uint64_t arg
-) {
-    uint8_t *arr = cage + array;
-    uint64_t h;
-    memcpy(&h, arr, 8);
-    if ((uint8_t)h != CELL_ARRAY) return 0;
-    uint32_t proto, storage, props;
-    memcpy(&proto, arr + 8, 4);
-    memcpy(&storage, arr + 12, 4);
-    memcpy(&props, arr + 16, 4);
-    if (props || proto != vm->array_proto || (h & (FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN))) return 0;
-    if ((h >> 16) == 0 && storage && vm->nursery_end - vm->nursery_ptr >= 32u) {
-        uint32_t cap;
-        memcpy(&cap, cage + storage + 4, 4);
-        if (cap == 4u) {
-            uint32_t off = vm->nursery_ptr;
-            const uint32_t values[] = { CELL_SV_ARRAY, 4, 1, 0, (uint32_t)arg, SV_EMPTY, SV_EMPTY, SV_EMPTY };
-            memcpy(cage + off, values, sizeof values);
-            vm->nursery_ptr = off + 32u;
-            h |= (UINT64_C(1) << 32) | (1u << 16);
-            memcpy(arr, &h, 8);
-            memcpy(arr + 12, &off, 4);
-            check_write_barrier(vm, cage, array, off);
-            return 1;
-        }
-    }
-    if ((uint16_t)(h >> 16) == 1 && storage) {
-        uint32_t len = (uint32_t)(h >> 32), cap;
-        memcpy(&cap, cage + storage + 4, 4);
-        if (len < cap) {
-            uint32_t obj = (uint32_t)arg;
-            memcpy(cage + storage + OFF_SVA_SLOTS + (size_t)len * 4u, &obj, 4);
-            check_write_barrier(vm, cage, storage, obj);
-            ++len;
-            memcpy(cage + storage + OFF_SVA_LEN, &len, 4);
-            memcpy(arr + 4, &len, 4);
-            return 1;
-        }
-    }
-    uint64_t ignored;
-    return ibex_try_array_push_fast(vm, cage, PTAG_OBJECT | array, &arg, 1, &ignored);
 }
 
 IBEX_ALWAYS_INLINE const FuncExecMeta *append_wrapper(

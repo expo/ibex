@@ -710,8 +710,9 @@ fn emit_compact_call_site(
     let prefix = ctx.prefix;
     let argc = arg_exprs.len();
     let arg = |i: usize| arg_exprs.get(i).map_or("ETAG_UNDEFINED", String::as_str);
-    let hint_leaf = hint.filter(|id| argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
-    let pre_spill = hint_leaf.is_some() || !ctx.frame_backed;
+    let hint_leaf = hint.filter(|id| !ctx.after_exit() && argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
+    let native_leaf = !ctx.frame_backed || ctx.after_exit();
+    let pre_spill = hint_leaf.is_some() || native_leaf;
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
         let _ = writeln!(out, "      int _fl_hit = 0;");
@@ -728,7 +729,7 @@ fn emit_compact_call_site(
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }}\n              }}\n          }}\n      }}");
     }
-    if !ctx.frame_backed {
+    if native_leaf {
         let _ = write!(out, "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ ");
         // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf in loops
         if !ctx.use_ool_helpers && ctx.fa.has_loops && argc > 0 {
@@ -749,7 +750,12 @@ fn emit_compact_call_site(
     spill_call_regs(out, ctx, inst_idx, live_after);
     let site = call_site(pc, len, dst, argc);
     let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
-    if argc <= 2 {
+    if !ctx.compact_calls {
+        // Inline calls charge bound functions differently. Native ones can pause or read the position.
+        let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+        let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
+        let _ = write!(out, " int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {site}, &_cret); ");
+    } else if argc <= 2 {
         let callee_fn = if skip_leaf_wrap {
             "ibex_aot_compact_call_reg_noleaf".to_string()
         } else {
@@ -786,7 +792,7 @@ pub(super) fn emit_call(
     let post_pc = pc + len;
     let this_r = base + 1;
     let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, base);
-    if ctx.compact_calls && argc <= 4 {
+    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
         let arg_exprs: Vec<String> = (0..argc)
             .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))
             .collect();
@@ -972,7 +978,7 @@ pub(super) fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if ctx.compact_calls && argc <= 4 {
+    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,
@@ -1096,6 +1102,10 @@ pub(super) fn emit_direct_call(
             let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
             "_na"
         };
+        // @ref LLP 0004#named-native-calls — predict the operation after resolving its live callee.
+        if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
+            let _ = write!(out, "              if (_nbid == {builtin} && !rd_u32(_cl + OFF_NF_BOUND_CAP) && {call}) {{ r{dst} = _nret; _called = 1; }} else ");
+        }
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc == 2 {
             let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
@@ -1249,7 +1259,7 @@ pub(super) fn emit_call_prop(
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
     });
     let fb_cold = matches!(
-        ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic)),
+        ctx.ic_kind(ic),
         Some(crate::pgo_feedback::IcFeedbackKind::Cold)
     );
 

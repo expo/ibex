@@ -1,5 +1,5 @@
 /* @ref LLP 0001#8 — only a local, callable closure can use the regular
- * frame entry for Function.prototype.call. Keep other targets on their own path. */
+ * frame entry for forwarded calls. Keep other targets on their own path. */
 IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t target) {
     if ((target & PTAG_MASK) != PTAG_OBJECT) return UINT32_MAX;
     const uint8_t *cl = vm->cage_base + (uint32_t)target;
@@ -10,6 +10,18 @@ IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t tar
     if (mod != vm->cur_module_id || id >= vm->num_funcs
         || (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR)) return UINT32_MAX;
     return id;
+}
+
+/* @ref LLP 0001#8 — charge a forwarded guest entry identically on the first and later calls. */
+IBEX_ALWAYS_INLINE int verify_forward_target(VmState *vm, uint64_t target, CallFrame *fp,
+                                              const uint8_t *ip, uint32_t budget) {
+    uint32_t id = forwarded_closure_id(vm, target);
+    if (id == UINT32_MAX || vm->funcs[id].code) return 1;
+    /* A retry here would evaluate the callee or its property getter again. */
+    vm->cur_ip = ip;
+    vm->fp = fp;
+    vm->fuel_budget_left = budget;
+    return ibex_slow_verify_fn(vm, id) != NULL;
 }
 
 /* @ref LLP 0007.019#2.2 — the constructor needs the live prototype offset.
@@ -47,8 +59,14 @@ enum {
     INIT_FORWARD = 1, INIT_FIELDS, INIT_DIRECT, INIT_NESTED, INIT_ARGUMENT_FOLD, READ_PROBE,
     INIT_RECORD_UPDATES, INIT_MIXED, INIT_SUPER_PREFIX, APPEND_WRAPPER, APPEND_CALLS,
     INIT_PARENT_CALL, RETURN_APPEND, UNARY_PREDICATE, PRIMITIVE_WRITER,
-    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE
+    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE, FIELD_EQ, FIELD_NE, FIELD_NOT, FIELD_PUSH,
+    FIELD_LT, FIELD_GT, ARG_SELECT
 };
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+uint32_t ibex_try_field_read(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, uint32_t, uint64_t, uint32_t, const CallFrame *, const uint64_t *, uint64_t *);
+#endif
 
 #ifdef __x86_64__
 #if defined(__unix__) || defined(__APPLE__)
@@ -137,29 +155,4 @@ IBEX_ALWAYS_INLINE uint32_t ibex_try_initialize(
 }
 #endif
 
-/* @ref LLP 0007.018#2.3 — the live Number function can read a short
- * unsigned decimal from an inline Latin-1 string without coercion. */
-IBEX_ALWAYS_INLINE int try_short_decimal(const VmState *vm, uint64_t arg, uint64_t *result) {
-    if ((arg & PTAG_MASK) != PTAG_STRING || vm->cage_size < 16u) return 0;
-    uint32_t off = (uint32_t)arg;
-    if (off > vm->cage_size - 16u) return 0;
-    const uint8_t *cell = vm->cage_base + off;
-    uint64_t header;
-    uint32_t bytes;
-    memcpy(&header, cell, 8);
-    memcpy(&bytes, cell + 12, 4);
-    uint32_t len = (uint32_t)(header >> 32);
-    if (((uint32_t)header & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
-        len < 4u || len > 9u || len != bytes || len > vm->cage_size - 16u - off) return 0;
-    const uint8_t *s = cell + 16;
-    uint32_t whole = s[0] - '0', high = s[len - 2u] - '0', low = s[len - 1u] - '0';
-    if (s[len - 3u] != '.' || whole > 9u || high > 9u || low > 9u) return 0;
-    for (uint32_t j = 1u; j < len - 3u; ++j) {
-        uint32_t digit = s[j] - '0';
-        if (digit > 9u) return 0;
-        whole = whole * 10u + digit;
-    }
-    /* Every integer through 99,999,999 is exactly representable. */
-    *result = f64_to_u64((double)(whole * 100u + high * 10u + low) / 100.0);
-    return 1;
-}
+#include "dispatch_decimal.h"

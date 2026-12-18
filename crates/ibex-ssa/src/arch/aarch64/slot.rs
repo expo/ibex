@@ -11,12 +11,19 @@ impl Arm64Emitter<'_> {
     pub(super) fn can_store_field(&self, deopt: u32) -> bool {
         self.direct_stores
             || (enabled()
-                && self.hir.own_store_pcs.contains(&self.hir.deopts[deopt as usize].bc_pc))
+                && self
+                    .hir
+                    .own_store_pcs
+                    .contains(&self.hir.deopts[deopt as usize].bc_pc))
     }
 
     // W2 holds the checked cage offset. A miss leaves the slot untouched.
     fn put_slot(&mut self, offset: u32, val: ValId, miss: Label) {
         self.load_gp(4, val);
+        self.put_loaded_slot(offset, miss);
+    }
+
+    fn put_loaded_slot(&mut self, offset: u32, miss: Label) {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
@@ -25,34 +32,286 @@ impl Arm64Emitter<'_> {
         Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
     }
 
-    pub(super) fn store_field(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
-        let miss = self.alloc_deopt_stub(deopt);
-        let HirOp::GuardObjShape { shape_id, min_inline_cap, .. } = self.hir.inst(obj).op else {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
-        };
-        if slot >= min_inline_cap {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
-        }
+    // X2 retains the receiver for the cache probe. X_SCR2 and X_SCR1
+    // hold the object address and its current inline capacity.
+    fn writable_header(&mut self, obj: ValId, probe_cache: bool, miss: Label) {
         self.load_gp(2, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_w(2, 2);
-        a.add_x(X_SCR2, X_CAGE, 2);
+        if probe_cache {
+            // Inline and overflow slots already have a dominating shape guard.
+            a.cmp_pointer_tag(2, X_SCR2, VAL_PTAG_OBJECT);
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        a.add_x_uxtw(X_SCR2, X_CAGE, 2);
         a.ldr_w(X_SCR1, X_SCR2, 0);
-        a.mov_imm64(X_SCR3, u64::from(C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff));
+        let mut mask = C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff;
+        if probe_cache {
+            mask |= ibex_heap::FLAG_NON_EXTENSIBLE;
+        }
+        a.mov_imm64(X_SCR3, u64::from(mask));
         a.and_w(X_SCR3, X_SCR1, X_SCR3);
         a.cmp_w_imm(X_SCR3, u32::from(CELL_OBJECT));
         a.b_cond(ArmCond::Ne, miss);
         a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-        a.mov_imm64(X_SCR3, u64::from(slot));
+    }
+
+    // W2 holds the receiver. Preserve the value and clobber only X5..X7.
+    fn check_reference(
+        a: &mut Arm64Asm<'_>,
+        value: u32,
+        other: Label,
+        unaligned: Label,
+        slow: Label,
+    ) {
+        const { assert!(SV_TAG_OBJECT == 0) }
+        let write = a.buf.new_label();
+        a.cmp_pointer_tag(value, 5, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, other);
+        a.and_w_low_three(5, value);
+        a.cbnz_w(5, unaligned);
+        // Use the same unsigned range test as check_write_barrier.
+        // An old-to-young edge needs the helper before any write.
+        a.ldr_w(5, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(6, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(7, 2, 5);
+        a.cmp_w(7, 6);
+        a.b_cond(ArmCond::Cc, write);
+        a.sub_w(7, value, 5);
+        a.cmp_w(7, 6);
+        a.b_cond(ArmCond::Cc, slow);
+        a.buf.bind(write);
+    }
+
+    // @ref LLP 0032.002#2.3 — the selected own data slot must still fit.
+    // Leave X2 and X3 intact for CompactPutById on every miss.
+    fn store_pair(&mut self, pair: crate::hir::InlinePair, done: Label) {
+        #[cfg(test)]
+        PAIR_WRITE.set(true);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let slow = a.buf.new_label();
+        let other = a.buf.new_label();
+        let hit = a.buf.new_label();
+        a.ldr_w(X_SCR3, X_SCR2, 4);
+        let [(first, left), (second, right)] = pair;
+        a.mov_imm64(4, u64::from(left));
+        a.cmp_w_const(X_SCR3, X_TMP, first);
+        a.b_cond(ArmCond::Eq, hit);
+        a.mov_imm64(4, u64::from(right));
+        a.cmp_w_const(X_SCR3, X_TMP, second);
+        a.b_cond(ArmCond::Ne, slow);
+        a.buf.bind(hit);
+        a.cmp_w(4, X_SCR1);
+        a.b_cond(ArmCond::Cs, slow);
+        a.add_x_imm(X_SCR2, X_SCR2, OBJ_OFF_SLOTS as u32);
+        Self::check_reference(&mut a, 3, other, slow, slow);
+        a.str_w_scaled(3, X_SCR2, 4);
+
+        a.buf.set_section(Section::Far);
+        a.buf.bind(other);
+        a.mov_imm64(5, VAL_ETAG_NULL);
+        a.cmp_x(3, 5);
+        a.b_cond(ArmCond::Ne, slow);
+        a.mov_imm64(5, u64::from(ibex_value::SmallValue::NULL.0));
+        a.str_w_scaled(5, X_SCR2, 4);
+        a.b(done);
+        a.buf.bind(slow);
+    }
+
+    // @ref LLP 0032.002#2.3 — the live cache owns layout and transition checks.
+    pub(super) fn cached_store(&mut self, obj: ValId, atom: u16, ic: u8, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        if u16::from(ic) >= self.hir.num_ics {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        }
+        self.writable_header(obj, true, miss);
+        self.load_gp(3, val);
+        let done = self.inline_pair(ic).map(|pair| {
+            let done = self.buf.new_label();
+            self.store_pair(pair, done);
+            done
+        });
+        self.load_pic(5, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(4, u64::from(atom));
+        #[cfg(all(test, target_os = "macos"))]
+        if self.result_branch {
+            RESULT_WRITE.set(true);
+        }
+        self.emit_call_helper(JitHelperId::CompactPutById);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        if let Some(done) = done {
+            a.b(done);
+            a.buf.set_section(Section::Hot);
+            a.buf.bind(done);
+        }
+        #[cfg(test)]
+        RECORD_STORES.set(RECORD_STORES.get() | 1);
+    }
+
+    // @ref LLP 0032.001#2.3 — the overflow array owns the write barrier.
+    pub(super) fn store_overflow(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let HirOp::GuardObjShape { shape_id, .. } = self.hir.inst(obj).op else {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        };
+        let Some(&cap) = self.hir.overflow_caps.get(&shape_id) else {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        };
+        self.writable_header(obj, false, miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR3, u64::from(cap));
         a.cmp_w(X_SCR1, X_SCR3);
-        a.b_cond(ArmCond::Ls, miss);
+        a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(X_SCR1, X_SCR2, 4);
         a.mov_imm64(X_SCR3, u64::from(shape_id));
         a.cmp_w(X_SCR1, X_SCR3);
         a.b_cond(ArmCond::Ne, miss);
-        self.put_slot(OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot), val, miss);
+        a.ldr_w(2, X_SCR2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(2, miss);
+        a.add_x(X_SCR0, X_CAGE, 2);
+        a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+        a.mov_imm64(X_SCR3, u64::from(slot));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ls, miss);
+        self.put_slot(SVA_OFF_DATA as u32 + 4 * u32::from(slot), val, miss);
+        #[cfg(test)]
+        RECORD_STORES.set(RECORD_STORES.get() | 2);
+    }
+
+    // @ref LLP 0032.001#2.1 — the shape snapshot precedes the numeric conversion.
+    pub(super) fn integer_field(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        slot: u16,
+        overflow: bool,
+        deopt: u32,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_field_bits(obj, slot, overflow.then_some(miss));
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
+        a.and_w(X_SCR1, X_SCR0, X_SCR1);
+        a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        a.asr_w_imm(X_SCR0, X_SCR0, 3);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    // @ref LLP 0032.001#2.3 — the template helper cannot collect.
+    // A nursery or materialization miss says nothing about the loop guards.
+    #[cfg(target_os = "macos")]
+    pub(super) fn allocate_template(&mut self, dst: ValId, tid: u16, deopt: u32) {
+        let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(2, u64::from(tid));
+        a.add_x_imm(3, X_SP, 0);
+        self.emit_call_helper(JitHelperId::TryObjectTemplate);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        a.ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        TEMPLATE.set(true);
+    }
+
+    // @ref LLP 0032.001#2.3 — the guard leaves the live object address in X_SCR2.
+    fn inline_value(&mut self, offset: u32, val: ValId, miss: Label) -> bool {
+        if !cfg!(target_os = "macos")
+            || matches!(self.hir.inst(val).op, HirOp::BoxF64(_))
+            || std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_some()
+        {
+            return false;
+        }
+        if let HirOp::ConstTagged(bits) = self.hir.inst(val).op {
+            use ibex_value::SmallValue;
+            let immediate = match bits {
+                VAL_ETAG_NULL => SmallValue::NULL,
+                VAL_ETAG_UNDEFINED => SmallValue::UNDEFINED,
+                VAL_ETAG_FALSE => SmallValue::FALSE,
+                VAL_ETAG_TRUE => SmallValue::TRUE,
+                _ => return false,
+            };
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.mov_imm64(5, u64::from(immediate.0));
+            a.str_w(5, X_SCR2, offset);
+            return true;
+        }
+        // W2 still holds the container offset. Keep X4 intact for
+        // the general packer if the tag or generation check fails.
+        #[cfg(all(test, target_os = "macos"))]
+        REFERENCE_WRITE.set(true);
+        self.load_gp(4, val);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let slow = a.buf.new_label();
+        let done = a.buf.new_label();
+        Self::check_reference(&mut a, 4, slow, miss, slow);
+        a.str_w(4, X_SCR2, offset);
+        a.buf.bind(done);
+        a.buf.set_section(Section::Far);
+        a.buf.bind(slow);
+        self.put_loaded_slot(offset, miss);
+        Arm64Asm::new(&mut self.buf).b(done);
+        self.buf.set_section(Section::Hot);
+        true
+    }
+
+    pub(super) fn store_field(
+        &mut self,
+        obj: ValId,
+        slot: u16,
+        val: ValId,
+        deopt: u32,
+        integer: bool,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let shape = match self.hir.inst(obj).op {
+            HirOp::GuardObjShape {
+                shape_id,
+                min_inline_cap,
+                ..
+            } if slot < min_inline_cap => Some(shape_id),
+            // @ref LLP 0032.001#2.3 — PutOwnBySlot names the physical slot.
+            // Recheck the live flags and capacity even for a literal.
+            #[cfg(target_os = "macos")]
+            HirOp::AllocObjBuf { .. } if self.direct_stores && !integer => None,
+            _ => {
+                Arm64Asm::new(&mut self.buf).b(miss);
+                return;
+            }
+        };
+        self.writable_header(obj, shape.is_none(), miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_w(2, 2);
+        a.mov_imm64(X_SCR3, u64::from(slot));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ls, miss);
+        if let Some(shape_id) = shape {
+            a.ldr_w(X_SCR1, X_SCR2, 4);
+            a.mov_imm64(X_SCR3, u64::from(shape_id));
+            a.cmp_w(X_SCR1, X_SCR3);
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
+        if integer {
+            // @ref LLP 0032.001#2.1 — bitwise operations on two small integers
+            // preserve their sign extension. The immediate needs no write barrier.
+            self.load_gp(X_SCR1, val);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.lsl_w_imm(X_SCR1, X_SCR1, 3);
+            a.add_x_imm(X_SCR1, X_SCR1, SV_TAG_SMI);
+            a.str_w(X_SCR1, X_SCR2, offset);
+        } else if !self.inline_value(offset, val, miss) {
+            self.put_slot(offset, val, miss);
+        }
         #[cfg(test)]
         if self.direct_stores {
             EMITTED.set(EMITTED.get() | 1);
@@ -83,6 +342,142 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    pub(super) static TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAIR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static REFERENCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() {
+    use super::packed::tests::run;
+    let src = r#"
+      var builds=0,hits=0,sets=0;
+      function Row(){ builds++; }
+      function value(x){ hits++; return x*2; }
+      function make(x,f) {
+        var r=new Row();
+        r.input=x;
+        var a=f(x);
+        var b=(a*a + x*x) - x*2;
+        if(b>1000) r.out=Math.sqrt(b);
+        else r.out=b;
+        return r;
+      }
+      for(var i=0;i<55;i++){
+        var row=make(i%9,value);
+        print(row.input,row.out,builds,hits);
+      }
+      for(var j=0;j<20;j++) print(make(90+j,value).out,builds,hits);
+      var saved=Math.sqrt;
+      Math.sqrt=function(x){ ++sets; return this===Math ? x+1 : -1; };
+      print(make(90,value).out,builds,hits,sets);
+      Object.defineProperty(Math,"sqrt",{configurable:true,get:function(){ throw ++sets; }});
+      try{ make(91,value); }catch(e){ print(e,builds,hits,sets); }
+      Object.defineProperty(Math,"sqrt",{configurable:true,writable:true,value:saved});
+      print(make(92,value).out,builds,hits,sets);
+      sets=0;
+      Row=function(){
+        ++builds;
+        return {set input(v){if(++sets===3)throw v;}};
+      };
+      for(var n=1;n<6;n++){
+        try{print(make(n,value).out,builds,hits,sets);}
+        catch(e){print(e,builds,hits,sets);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        RESULT_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none() {
+        assert!(RESULT_WRITE.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
+    use super::packed::tests::run;
+    let src = r#"
+      function update(row, value, k) {
+        for (var i = 0; i < 3; i++) {
+          row.next = value;
+          row.last = null;
+          k = (k * 3 + 1) | 0;
+        }
+        return k;
+      }
+      var row = {next:null, last:true}, key = 0, hits = 0;
+      for (var i = 0; i < 96; i++) {
+        var item = {id:i};
+        key = update(row, item, key);
+        print(row.next === item, row.next.id, row.last, key);
+      }
+      var values = [row, null, void 0, true, -0, 0.25, 268435456, "leaf", 21n, Symbol()];
+      for (var j = 0; j < values.length; j++) {
+        update(row, values[j], j);
+        print(Object.is(row.next, values[j]), row.last);
+      }
+      Object.defineProperty(row, "next", {set:function(x){ if (++hits === 2) throw x; }});
+      try { update(row, 99, key); } catch (e) { print(e, hits); }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        REFERENCE_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
+        assert!(REFERENCE_WRITE.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mixed_inline_pairs_preserve_links_and_replay_only_missed_operations() {
+    use super::packed::tests::run;
+    let src = r#"
+      function exchange(row, link) {
+        var old = row.link;
+        var k = row.id;
+        for (var n = 0; n < 3; n++) k = (k * 3 + 1) | 0;
+        if (k === 0) return old;
+        row.link = link;
+        return old;
+      }
+      var a = {link:null, id:1}, b = {id:2, link:null}, calls = 0;
+      for (var i = 0; i < 48; i++) {
+        var row = i % 3 === 0 ? {id:3} : i % 3 === 1 ? a : b;
+        var before = row.link, value = i % 5 === 0 ? null : {key:i};
+        print(exchange(row, value) === before, row.link === value, row.id);
+      }
+      var values = [null, a, false, void 0, 0.125, -0, "x", 123n, Symbol()];
+      for (var j = 0; j < values.length; j++) {
+        var saved = a.link;
+        print(Object.is(exchange(a, values[j]), saved), Object.is(a.link, values[j]));
+      }
+      Object.defineProperty(b, "link", {
+        get:function(){ return ++calls; },
+        set:function(v){ if (++calls === 4) throw v; }
+      });
+      print(exchange(b, a), calls);
+      try { exchange(b, null); } catch (e) { print(e, calls); }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        PAIR_WRITE.set(false);
+        fields::EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && fields::enabled() && std::env::var_os("IBEX_JIT_NO_INLINE_PAIR").is_none() {
+        assert!(PAIR_WRITE.get());
+        assert_ne!(fields::EMITTED.get() & 32, 0);
+    }
 }

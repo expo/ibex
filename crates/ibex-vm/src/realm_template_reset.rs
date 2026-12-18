@@ -485,6 +485,7 @@ impl Vm {
         {
             let Vm {
                 heap: _heap_restored,
+                aot_serial,
                 roots,
                 shapes: _shapes_restored,
                 wk: _wk_restored,
@@ -637,6 +638,7 @@ impl Vm {
                 jit_root_stack,
                 jit_root_active_len,
                 jit_handles,
+                active_coll_cursors,
             } = roots;
 
             *active_frames = 0;
@@ -645,6 +647,7 @@ impl Vm {
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
             { *explicit_gc = None; }
+            active_coll_cursors.clear();
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
@@ -708,6 +711,8 @@ impl Vm {
             *slow_new_obj_cnt = 0;
             *slow_call_cnt = 0;
             *slow_budget_cnt = 0;
+            // The restored shape table may reuse ids that typed AOT code has learned.
+            *aot_serial = crate::aot_typed_rt::next_serial();
             *pause_pending = false;
             *nested_overdraw_used = 0;
             *nested_rust_depth = 0;

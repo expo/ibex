@@ -407,7 +407,7 @@ pub(crate) fn emit_get_by_id(
 ) {
     let prefix = ctx.prefix;
     let site = call_site(pc, len, dst, atom as usize);
-    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    let fb_kind = ctx.ic_kind(ic);
     let role = ctx.cse.roles[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0; uint64_t _gv = ETAG_UNDEFINED;");
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
@@ -457,7 +457,7 @@ pub(crate) fn emit_put_by_id(
     live_after: RegSet,
 ) {
     let prefix = ctx.prefix;
-    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    let fb_kind = ctx.ic_kind(ic);
     let inv_mask = ctx.cse.active_slots_at[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0;");
     if !ctx.use_ool_helpers && fb_kind != Some(IcFeedbackKind::Cold) {
@@ -501,6 +501,10 @@ pub(crate) fn emit_put_by_id(
     let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{");
     emit_cse_inv(out, inv_mask, " ");
     let _ = write!(out, " if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
+    // @ref LLP 0004#cached-setter-calls — preserve both store operands on a resumable setter call.
+    let _ = write!(out, " if (ibex_aot_has_cached_setter(cage, r{obj}, &ics[{ic}u])) {{ ");
+    ctx.spill(out, ctx.fa.live_in[inst_idx], pc);
+    let _ = write!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }} ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_put_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]);"), "");
     let _ = writeln!(out, " }} }} }}");
 }

@@ -143,6 +143,22 @@ fn compile_with_layout(
         build_and_opt_lir(view, fn_id, snap, &trial)
     } else { lowered };
     let (hir, lir) = lowered?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let lir = {
+        let mut lir = lir;
+        if let Some((vm, _)) = _live
+            && cfg.optimize && cfg.build.specialize_pic_shapes
+            && hir.insts.iter().any(|i| !i.dead && matches!(i.op, hir::HirOp::TaggedInstanceOf { .. }))
+            && std::env::var_os("IBEX_JIT_NO_ARM_INSTANCE").is_none()
+        {
+            // @ref LLP 0032.002#2.4 — retain only an index. A collision,
+            // replacement or collection still needs all live cache guards.
+            lir.instance_row = vm.caches.instanceof_cache.iter()
+                .position(|e| e.rhs_props_shape != 0 && e.proto_epoch == vm.state.proto_epoch)
+                .and_then(|row| u8::try_from(row).ok());
+        }
+        lir
+    };
     #[cfg(all(unix, target_arch = "x86_64"))]
     let lir = {
         let mut lir = lir;
@@ -298,6 +314,27 @@ pub(crate) fn optimize_and_lower_lir(
             #[cfg(all(feature = "jit", unix, target_arch = "aarch64"))]
             slots::specialize_integer_updates(hir, &cfg.build.despec_pcs);
             slots::narrow_double_indices(hir);
+            if cfg.verify_always {
+                check_hir(hir).map_err(CompileError::Verify)?;
+            }
+        }
+        // @ref LLP 0032.001#2.1 — reuse the same replay proof after all other field rewrites.
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if cfg.target == TargetArch::Aarch64
+            && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none()
+        {
+            // Select integer fields before general numeric fusion consumes their guards.
+            slots::integer_fields(hir);
+            // @ref LLP 0032.003#2.2 — join only before the original charge.
+            #[cfg(target_os = "macos")]
+            {
+                prove_loops::fold_predicate_joins(hir);
+                prove_loops::forward_join_stores(hir);
+            }
+            if arch::aarch64::fields::numeric_layouts() {
+                slots::fuse_poly_slots(hir);
+            }
+            rules::fuse_numeric_slot_loads(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;
             }

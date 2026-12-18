@@ -32,6 +32,24 @@ L_load_str_body: {
     if (__builtin_expect(sp != 0u, 1)) {
         uint64_t lit = PTAG_STRING | (uint64_t)sp;
         regs[ip[1]] = lit;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0024.002#2.1 — load both operands after the assignment.
+         * The largest possible cached string must fit on both sides of the cursor. */
+        if (*sh_next == OP_ADD && vm->literals.concat && vm->jit_stubs && !vm->gc_stress) {
+            uint64_t a = regs[sh_next[2]], b = regs[sh_next[3]];
+            if ((a & PTAG_MASK) == PTAG_STRING && (b & PTAG_MASK) == PTAG_STRING) {
+                uint64_t key = (a << 32) | (uint32_t)b;
+                if (key == vm->concat_keys[0] || key == vm->concat_keys[1]) {
+                    uint32_t hit = vm->concat_results[vm->concat_keys[0] != key];
+                    if (hit >= vm->nursery_start && (uint64_t)hit + 80u <= vm->nursery_ptr
+                            && (uint64_t)vm->nursery_ptr + 80u <= vm->nursery_end) {
+                        regs[sh_next[1]] = PTAG_STRING | hit;
+                        NEXT_AT(sh_next + OP_LEN_ADD);
+                    }
+                }
+            }
+        }
+#endif
         /* @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — skip the next dispatch on a string case miss
          * Matches still use the branch handler, including its backedge fuel check. */
         if (*sh_next == OP_JSTRICT_EQ && sh_next[2] == ip[1]) {
@@ -195,6 +213,10 @@ L_run_region:
                     /* Repeated entry guard misses retire this region. */
                     if (resume == loop->header) {
                         if (++loop->misses >= 8u) loop->entry = NULL;
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                        /* A partial scan replays the store without re-entering the region. */
+                        if (*ip == OP_LOAD_TRUE) goto L_load_true_plain;
+#endif
                     } else {
                         loop->misses = 0u;
                     }
@@ -453,6 +475,27 @@ L_new_object_buf_body: {
     uint8_t dst = ip[1];
     uint16_t tid = (uint16_t)sh_u32;
     uint64_t obj_v;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0032.003#2.3 — omit spare slots only when both values
+     * replace the entire template and the object is returned immediately. */
+    const ObjTmplEntry *t = &vm->obj_tmpls[tid];
+    const uint8_t *one = ip + OP_LENGTHS[*ip];
+    if (*one == OP_PUT_OWN_BY_SLOT && one[1] == dst && one[2] == 0 && one[3] != dst
+            && t->ready && t->slot_count == 2 && vm->literals.pairs && vm->jit_stubs && !vm->gc_stress) {
+        const uint8_t *two = one + OP_LEN_PUT_OWN_BY_SLOT;
+        uint32_t x, y, off = vm->nursery_ptr;
+        if (*two == OP_PUT_OWN_BY_SLOT && two[1] == dst && two[2] == 1 && two[3] != dst
+                && two[OP_LEN_PUT_OWN_BY_SLOT] == OP_RET && two[OP_LEN_PUT_OWN_BY_SLOT + 1] == dst
+                && (uint64_t)off + 24u <= vm->nursery_end
+                && pack_sv_noalloc(regs[one[3]], &x) && pack_sv_noalloc(regs[two[3]], &y)) {
+            uint32_t pair[] = {CELL_OBJECT | (2u << 16), t->shape_id, 0, vm->object_proto, x, y};
+            memcpy(cage + off, pair, sizeof(pair));
+            vm->nursery_ptr = off + sizeof(pair);
+            regs[dst] = PTAG_OBJECT | off;
+            NEXT_AT(two + OP_LEN_PUT_OWN_BY_SLOT);
+        }
+    }
+#endif
     if (__builtin_expect(inline_new_object_buf_fast(vm, cage, tid, &obj_v), 1)) {
         regs[dst] = obj_v;
         const uint8_t *nip = ip + OP_LENGTHS[*ip];
@@ -864,6 +907,10 @@ L_new_array_body: {
         memcpy(ar + 8, &aproto, 4); memcpy(ar + 12, &da_off, 4);
         memcpy(ar + 16, &zero, 4); memcpy(ar + 20, &esh, 4);
         regs[dst] = PTAG_OBJECT | (uint64_t)arr_off;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        if (*sh_next == OP_GET_BY_ID8)
+            sh_next = push_number_fields(cage, ics, regs, sh_next, dst, ar, da, cap);
+#endif
         NEXT_AT(sh_next);
     }
     PREP_SLOW();
@@ -877,6 +924,36 @@ L_new_array_buf_body: {
     uint8_t dst = ip[1];
     uint16_t tid = (uint16_t)sh_u32;
     uint64_t arr_v;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0032.003#2.3 — give a one-off literal private doubles.
+     * Only repeated evaluations can share a read-only integer backing. */
+    const ArrTmplEntry *t = &vm->arr_tmpls[tid];
+    uint32_t n = t->elem_count;
+    LiteralCache *last = &vm->literals;
+    if (t->ready == 1u && n >= 4u && n <= 16u && last->arrays && vm->jit_stubs && !vm->gc_stress
+            && (uint64_t)vm->nursery_ptr + t->da_bytes + SIZE_ARRAY_CELL <= vm->nursery_end) {
+        if (last->template_id != tid || last->module != vm->cur_module_id) {
+            last->template_id = tid;
+            last->module = vm->cur_module_id;
+            last->backing = 0;
+        } else {
+            uint32_t data = last->backing;
+            uint32_t bytes = OFF_SVA_SLOTS + 4u * (n + (n & 1u));
+            if (!data || data < vm->nursery_start || (uint64_t)data + bytes > vm->nursery_ptr) {
+                data = init_integer_literal(vm, cage, t, bytes);
+            }
+            if (data) {
+                /* ElementsKind::SharedSmis. Every owner has its own length and properties. */
+                uint32_t off = vm->nursery_ptr;
+                uint32_t cell[] = {CELL_ARRAY | (4u << 16), n, vm->array_proto, data, 0, vm->empty_shape_id};
+                memcpy(cage + off, cell, sizeof(cell));
+                vm->nursery_ptr = off + SIZE_ARRAY_CELL;
+                regs[dst] = PTAG_OBJECT | off;
+                NEXT_AT(ip + OP_LENGTHS[*ip]);
+            }
+        }
+    }
+#endif
     if (__builtin_expect(inline_new_array_buf_fast(vm, cage, tid, &arr_v), 1)) {
         regs[dst] = arr_v;
         NEXT_AT(ip + OP_LENGTHS[*ip]);
@@ -978,8 +1055,8 @@ L_new_closure1_body: {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
 #define TRY_FIELD_READ(argc_, arg_) do { \
-    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_CHOICE - FIELD_ARRAY_READ) { \
-        uint32_t ticks = try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
+    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ) { \
+        uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
                                          _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
     } \
@@ -991,6 +1068,13 @@ L_new_closure1_body: {
 L_call_prop0_body: {
     uint8_t dst = ip[1];
     uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0032.004#2.2 — allocate the ordinary iterator on a live method hit. */
+    if (cached_map_method(vm, cage, ics[sh_u8].entries, ov) == BID_MAP_KEYS) {
+        const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
+        if (next) NEXT_AT(next);
+    }
+#endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
         int is8 = (*ip == OP_CALL_PROP0_8);
         uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
@@ -1012,29 +1096,12 @@ L_call_prop0_body: {
     if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
-            uint8_t *ar = cage + (uint32_t)ov;
-            uint64_t ah; memcpy(&ah, ar, 8);
-            uint32_t am = (uint32_t)ah, al = (uint32_t)(ah >> 32), st_o;
-            memcpy(&st_o, ar + 12, 4);
-            if (__builtin_expect((am & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY && st_o != 0u, 1)) {
-                if (al == 0u) { regs[dst] = ETAG_UNDEFINED; NEXT_AT(ret_ip); }
-                uint32_t nl = al - 1u, stl; uint8_t *st = cage + st_o;
-                memcpy(&stl, st + 8, 4);
-                uint16_t ek = (uint16_t)(am >> 16);
-                if (ek == 1u && nl < stl) {
-                    uint32_t sv; memcpy(&sv, st + 16 + (size_t)nl * 4u, 4);
-                    if (__builtin_expect(sv != SV_EMPTY, 1)) {
-                        uint32_t emp = SV_EMPTY;
-                        memcpy(st + 16 + (size_t)nl * 4u, &emp, 4);
-                        memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                        regs[dst] = unpack_sv(cage, sv); NEXT_AT(ret_ip);
-                    }
-                } else if (ek == 0u && nl < stl) {
-                    double dv; memcpy(&dv, st + 16 + (size_t)nl * 8u, 8);
-                    memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                    regs[dst] = f64_to_u64(dv); NEXT_AT(ret_ip);
-                }
-            }
+            if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS) {
+            /* @ref LLP 0032.004#2.2 — keep the concrete native iterator. */
+            if (ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) NEXT_AT(ret_ip);
+#endif
         }
     }
     slow_callee = callee_v; slow_this = ov;
@@ -1048,6 +1115,13 @@ L_call_prop0_body: {
 L_call_prop1_body: {
     uint8_t dst = ip[1], a0_r = ip[3];
     uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    uint64_t map_result;
+    if (try_cached_map_lookup(vm, cage, ics[sh_u8].entries, ov, a0, &map_result)) {
+        regs[dst] = map_result;
+        NEXT_AT(ip + OP_LENGTHS[*ip]);
+    }
+#endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
         int is8 = (*ip == OP_CALL_PROP1_8);
         uint16_t atom = is8 ? (uint16_t)ip[4] : rd_u16(ip + 4);
@@ -1142,7 +1216,13 @@ L_call_prop1_body: {
                 /* @ref LLP 0032.004#2.2 — the live property already resolved to this native function */
                 uint64_t res;
                 slow_abuf[0] = a0;
-                if (ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res)) {
+                /* @ref LLP 0032.003#2.3 — recheck the last iterated slot against this map. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                int hit = ibex_jit_coll_lookup(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#else
+                int hit = ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#endif
+                if (hit) {
                     regs[dst] = res;
                     NEXT_AT(ret_ip);
                 }
