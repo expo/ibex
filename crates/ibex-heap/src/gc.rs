@@ -443,8 +443,9 @@ impl Heap {
 
     #[inline(always)]
     pub fn is_nursery(&self, ptr: HeapPtr32) -> bool {
+        // The whole reservation: a minor GC can shrink `nursery_end` below cells it just moved.
         let off = ptr.raw();
-        off >= self.nursery_start && off < self.nursery_end
+        off >= self.nursery_start && off < self.old_a_start
     }
 
     #[inline(always)]

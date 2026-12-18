@@ -895,7 +895,7 @@ impl Heap {
                     base,
                     HeapPtr32::new(off),
                     self.nursery_start,
-                    self.nursery_end,
+                    self.old_a_start,
                 );
             }
             let sz = unsafe { cell_byte_size(p) };

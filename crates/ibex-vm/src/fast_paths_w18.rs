@@ -338,7 +338,7 @@ pub(crate) fn record_gen_proto_cache(
 #[inline]
 pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let k = e.kind_epoch & 0xff;
     let holder_n = matches!(
@@ -362,7 +362,7 @@ pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
 /// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — selective minor-GC cache sweep
 pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let dirty = vm.caches_dirty;
     if (dirty & 1) != 0 {
@@ -706,6 +706,37 @@ mod wave18_tests {
             let (mut vm, val) = run_vm(src, gc_stress);
             assert_eq!(vm.format_value(val), expected, "gc_stress={gc_stress}");
         }
+    }
+
+    #[test]
+    fn shrinking_the_nursery_drops_cached_keys_above_its_new_end() {
+        let src = r#"const o = {}; o["key" + 1] = 1; globalThis.__out = Object.keys(o);"#;
+        let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
+        let mut vm = Vm::new(VmConfig {
+            gc_profile: ibex_heap::GcProfile::Throughput,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        // Grown after minors with few survivors, and filled past the default size.
+        let default_end = vm.heap.nursery_end;
+        vm.heap.nursery_end += ibex_heap::DEFAULT_NURSERY_BYTES / 2;
+        vm.heap.nursery_ptr = default_end + 4096;
+        vm.sync_state_from_heap();
+        vm.run_module(ibc).expect("run");
+        let cached = |vm: &Vm, from: u32| {
+            let end = vm.heap.old_start_for(false);
+            vm.caches.for_in_cache.iter().any(|e| e.keys[..e.count as usize].iter().any(|&k| (from..end).contains(&(k & !7))))
+        };
+        assert!(cached(&vm, default_end), "no key above the default size");
+
+        vm.sync_heap_from_state();
+        vm.has_nursery_pic_holders.set(false);
+        let before = (vm.heap.minor_gcs, vm.heap.major_gcs);
+        vm.heap.collect_minor(&mut vm.roots).expect("minor");
+        // What a minor with many survivors does before the VM sweeps its caches.
+        vm.heap.nursery_end = default_end;
+        vm.after_gc_caches(before.0, before.1);
+        assert!(!cached(&vm, vm.heap.nursery_start), "a cached key points to a moved string");
     }
 
     #[test]
