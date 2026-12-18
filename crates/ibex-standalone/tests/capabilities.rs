@@ -735,9 +735,30 @@ fs.writeSync(fd,'42');
 fs.closeSync(fd);
 const r=fs.openSync('out','r');
 assert.throws(()=>fs.writeSync(r,'oops'),{code:'ERR_ACCESS_DENIED'});
+// Both file and asset reads must honor the requested view and preserve the
+// cursor on positioned reads, even on a short read.
+const asset=fs.openSync('/$ibex/assets/in','r');
+for (const id of [r,asset]) {
+  const buf=Buffer.alloc(9,46);
+  assert.equal(fs.readSync(id,buf.subarray(2,8),1,4,1n),1);
+  assert.equal(buf.toString(),'...2.....');
+  assert.equal(fs.readSync(id,new DataView(buf.buffer,4,2)),2);
+  assert.equal(buf.toString(),'...242...');
+  assert.equal(fs.readSync(id,buf),0);
+  assert.equal(buf.toString(),'...242...');
+}
+fs.closeSync(asset);
+const stats=fs.fstatSync(r);
+assert(stats instanceof fs.Stats && stats.isFile());
+assert.deepEqual(Object.keys(stats),Object.keys(fs.statSync('out')));
+assert.equal(stats.size,2);
+assert.equal(fs.statSync('out',{bigint:true}).size,2n);
 fs.closeSync(r);
 const w=fs.openSync('out','a');
 assert.throws(()=>fs.readFileSync(w),{code:'ERR_ACCESS_DENIED'});
+const sentinel=Buffer.from("safe");
+assert.throws(()=>fs.readSync(w,sentinel),{code:'ERR_ACCESS_DENIED'});
+assert.equal(sentinel.toString(),"safe");
 fs.closeSync(w);
 console.log(fs.readFileSync('out','utf8'));
 "#,
@@ -899,4 +920,44 @@ fn packaged_function_text_preserves_closures_without_source_files_or_authority()
         .output()
         .unwrap());
     assert!(output.contains("[native code]"), "{output}");
+}
+
+// @ref LLP 0019.004#5-where-to-enforce — a checked stat must not leak
+// names outside the tree or treat a symlink as its target.
+#[test]
+fn scoped_metadata_matches_the_descriptor_and_checks_every_lookup() {
+    let d = tempdir().unwrap();
+    fs::create_dir_all(d.path().join("tree/parent")).unwrap();
+    write(&d, "tree/parent/file", "data");
+    write(&d, "outside", "other");
+    symlink("../../outside", d.path().join("tree/parent/link")).unwrap();
+    write(&d, "metadata.mjs", r#"
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+for (const name of ['tree','tree/parent','tree/parent/file']) {
+  const fd = fs.openSync(name,'r');
+  for (const bigint of [false,true]) {
+    const expected = fs.fstatSync(fd,{bigint});
+    const stats = [fs.statSync(name,{bigint}), fs.lstatSync(name,{bigint}),
+      await fs.promises.stat(name,{bigint}), await fs.promises.lstat(name,{bigint})];
+    for (const actual of stats) {
+      assert.equal(actual.isFile(),expected.isFile());
+      assert.equal(actual.isDirectory(),expected.isDirectory());
+      assert.deepEqual(Object.keys(actual),Object.keys(expected));
+      for (const key of Object.keys(expected)) assert.deepEqual(actual[key],expected[key],key);
+    }
+  }
+  fs.closeSync(fd);
+}
+assert.equal(fs.existsSync('tree/parent/missing'),false);
+assert.equal(fs.statSync('tree/parent/missing',{throwIfNoEntry:false}),undefined);
+for (const name of ['tree/parent/link','outside']) {
+  assert.throws(()=>fs.statSync(name),{code:'ERR_ACCESS_DENIED'});
+  assert.throws(()=>fs.lstatSync(name),{code:'ERR_ACCESS_DENIED'});
+  await assert.rejects(fs.promises.stat(name),{code:'ERR_ACCESS_DENIED'});
+}
+console.log('ok');
+"#);
+    let result = launch(&d).args(["--allow-read=tree/", "metadata.mjs"]).output().unwrap();
+    assert_eq!(ok(result), "ok\n");
 }

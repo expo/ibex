@@ -85,6 +85,8 @@ struct Arm64Emitter<'a> {
     last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    result_branch: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     indexed_calls: bool,
@@ -110,6 +112,8 @@ pub fn emit_aarch64(
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as u32) + (lir.num_fp_stack as u32);
     let frame_bytes = (32 + total_spills * 8 + 15) & !15;
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    let result_branch = crate::build_cfg::rebuild::branches_on_result(hir);
     let mut em = Arm64Emitter {
         hir,
         lir,
@@ -133,8 +137,13 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        result_branch,
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (crate::build_cfg::compares_records(hir)
+            && (result_branch || indexed::reads_call_result(hir)
+                // @ref LLP 0032.002#2.1 — keep saved calls feeding a construction in native code.
+                || cfg!(target_os = "macos") && crate::build_calls::returns_derived_record(hir)
+                || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
                 || packed_doubles()
                 && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
@@ -431,6 +440,20 @@ impl<'a> Arm64Emitter<'a> {
                 }
             }
         }
+    }
+
+    fn guard_native(&mut self, callee: u32, builtin_id: u32, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cmp_pointer_tag(callee, X_SCR2, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.add_x_uxtw(X_SCR2, X_CAGE, callee);
+        a.ldrb_w(X_SCR1, X_SCR2, 0);
+        a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(X_SCR1, X_SCR2, 4);
+        a.mov_imm64(X_SCR3, u64::from(builtin_id));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
     }
 
     fn materialize_val_to_scr0(&mut self, v: ValId) {
@@ -876,17 +899,7 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
-                a.ldrb_w(X_SCR1, X_SCR2, 0);
-                a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.ldr_w(X_SCR1, X_SCR2, 4);
-                a.mov_imm64(X_SCR3, *builtin_id as u64);
-                a.cmp_w(X_SCR1, X_SCR3);
-                a.b_cond(ArmCond::Ne, dlbl);
+                self.guard_native(X_SCR0, *builtin_id, dlbl);
             }
             HirOp::InlineStrLen(s) => {
                 self.load_gp(X_SCR0, *s);
@@ -1014,7 +1027,8 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_field(*obj, *slot, *val, *deopt, true);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
+            HirOp::PutById { obj, atom, ic, val, deopt }
+                if self.direct_stores || self.result_branch && self.can_store_field(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -1367,6 +1381,29 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } | HirOp::Construct { deopt, .. } => {
                 self.guest_call(inst, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::AllocObjBuf { tid, deopt } if self.direct_stores && self.cold_calls
+                && std::env::var_os("IBEX_JIT_NO_ARM_TEMPLATE").is_none() => {
+                self.allocate_template(dst, *tid, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            // @ref LLP 0032.002#2.4 — a branch can populate its cache after compilation.
+            HirOp::GetGlobalById { ic, deopt, .. }
+                if fields::enabled() && u16::from(*ic) < self.hir.num_ics
+                    && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none()
+                    && (!self.result_branch || std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()) => {
+                self.cached_global(dst, *ic, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::GetGlobalById { deopt, .. } if self.result_branch => {
+                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u16 => {
+                self.unary_log(dst, args[0], *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }

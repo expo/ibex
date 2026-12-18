@@ -246,7 +246,7 @@ export function init(host, standalone, buffers, createEvents) {
       this.readableFlowing = !this._readableListening;
       if (!this._resumeScheduled) {
         this._resumeScheduled = true;
-        proc.nextTick(() => {
+        streamTick(() => {
           if (!this._reading) this.read(0);
           this._resumeScheduled = false;
           this.emit("resume");
@@ -264,7 +264,7 @@ export function init(host, standalone, buffers, createEvents) {
       if (!immediate && this._emittedReadable) return;
       this._emittedReadable = true;
       if (immediate) this._emitReadable();
-      else proc.nextTick(() => this._emitReadable());
+      else streamTick(() => this._emitReadable());
     }
     _emitReadable() {
       if (this.destroyed || this.errored) return;
@@ -279,7 +279,7 @@ export function init(host, standalone, buffers, createEvents) {
     _scheduleEnd() {
       if (this.readableEnded || this._endScheduled) return;
       this._endScheduled = true;
-      proc.nextTick(() => {
+      streamTick(() => {
         this._endScheduled = false;
         if (this.errored || this._closeEmitted || this.readableEnded || this.readableLength) return;
         this.readable = false;
@@ -580,7 +580,7 @@ export function init(host, standalone, buffers, createEvents) {
         s._onDestroyed = null;
         cb(error);
       }
-      proc.nextTick(() => {
+      streamTick(() => {
         if (error && !s._writeErrorEmitted) {
           s._writeErrorEmitted = true;
           s.emit("error", error);
@@ -743,13 +743,14 @@ export function init(host, standalone, buffers, createEvents) {
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      if (!this.writableObjectMode) enc ||= this._defaultEncoding;
-      if (enc && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
-      if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
+      const objects = this.writableObjectMode;
+      if (!objects) enc ||= this._defaultEncoding;
+      if (enc && enc !== "utf8" && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
+      if (!objects && (this._decodeStrings || typeof chunk !== "string")) {
         chunk = streamBytes(chunk, enc);
         enc = "buffer";
       }
-      const len = this.writableObjectMode ? 1 : chunk.length;
+      const len = objects ? 1 : chunk.length;
       this._writes.push({chunk, enc, cb, len});
       this.writableLength += len;
       this._pumpWrites();
@@ -1232,15 +1233,44 @@ export function init(host, standalone, buffers, createEvents) {
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    ticks.push({ fn:handle._ctx.captureTick?.(fn,args) || turn(fn), args });
+    // @ref LLP 0019.003#4-scheduling — untracked ticks share the drain's
+    // error boundary. Captured tasks report throws inside their own context.
+    const captured = handle._ctx.captureTick?.(fn,args);
+    if (captured) ticks.push(captured);
+    else if (standalone && !args.length) ticks.push(fn);
+    else ticks.push({fn,args});
   };
+  const applyTick = Reflect.apply;
+  const builtinTick = proc.nextTick;
+  // @ref LLP 0019.003#4-scheduling — internal stream callbacks have no
+  // arguments. Keep every tick in the same FIFO, including when the app
+  // replaces nextTick or enables context tracking in a stream listener.
+  function streamTick(fn) {
+    const enqueue = proc.nextTick;
+    if (enqueue === builtinTick && standalone && !exiting) {
+      ticks.push(handle._ctx.captureTick?.(fn,[]) || fn);
+    } else Reflect.apply(enqueue,proc,[fn]);
+  }
   function drainTicks(afterJobs = false) {
     // Destroy hooks can themselves schedule ticks and microtasks.
     if (!ticks.length && !(afterJobs && handle._ctx.flushAsyncDestroy?.())) return false;
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (let i = 0; i < batch.length; i++) {
+        const tick = batch[i];
+        if (typeof tick === "function") {
+          try { tick(); } catch (err) { uncaught(err); }
+        } else {
+          const fn = tick.fn;
+          if (!tick.args) fn();
+          else if (!standalone) fn(...tick.args);
+          else {
+            try { applyTick(fn,undefined,tick.args); }
+            catch (err) { uncaught(err); }
+          }
+        }
+      }
     }
     return true;
   }
@@ -1425,8 +1455,12 @@ export function init(host, standalone, buffers, createEvents) {
       ticks.push({fn:uncaught,args:[err,"unhandledRejection"]});
     }]);
   }
-  function turn(fn) {
+  function turn(fn, noArgs = false) {
     if (!standalone) return fn;
+    if (noArgs) return () => {
+      try { return fn(); }
+      catch (err) { uncaught(err); }
+    };
     return function (...args) {
       try { return Reflect.apply(fn,this,args); }
       catch (err) { uncaught(err); }

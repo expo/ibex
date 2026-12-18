@@ -368,13 +368,20 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         return true;
     }
     if !has_back_branch {
+        if num_branches > 0 && pre_compute_ops >= 3 && pre_call_ops >= 2 && rebuild::initialized_result(insts) {
+            return true;
+        }
         // @ref LLP 0032.002#2.4 — a method may call a member and then
         // return a live field, or update fields on separate branches.
         if cfg!(all(feature = "jit", unix, target_arch = "aarch64")) {
             if pre_call_ops == 0 && crate::build_calls::field_branches(insts) {
                 return true;
             }
-            if pre_call_ops == 1 && insts.len() <= 20 && num_branches == 0
+            if pre_call_ops == 1 && insts.len() <= 20
+                && (num_branches == 0 || (cfg!(target_os = "macos") && pre_unsupported_ops == 0
+                    && num_branches <= 3 && insts.windows(2).any(|p| matches!((p[0].op, p[1].op),
+                        (DecodedOp::GetByVal { dst, .. }, DecodedOp::JNotNullish { cond, .. }) if dst == cond))
+                    && std::env::var_os("IBEX_JIT_NO_INDEXED_MEMBER").is_none()))
                 && matches!(insts[0].op, DecodedOp::LoadThis(_))
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::CallProp0 { .. }))
                 && matches!(insts, [.., get, ret] if matches!((get.op, ret.op),
@@ -413,7 +420,8 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             && (pre_unsupported_ops == 0 || (pre_unsupported_ops == 1
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::Throw(_)))))
             && (pre_call_ops <= 2 && std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
-                || cfg!(target_arch = "x86_64") && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
+                || cfg!(any(target_arch = "x86_64", target_os = "macos"))
+                    && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
                     && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none())
         {
             return true;
@@ -1085,6 +1093,7 @@ pub(crate) fn is_hir_worth_compiling(
     let mut loop_native_ops = 0usize;
     let mut loop_pure_compute_ops = 0usize;
     let mut compares_fields = false;
+    let mut compares_keys = false;
     let mut loop_call_ops = 0usize;
     let mut loop_helper_ops = 0usize;
     for (bi, b) in hir.blocks.iter().enumerate() {
@@ -1160,6 +1169,14 @@ pub(crate) fn is_hir_worth_compiling(
                     if in_loop {
                         loop_call_ops += 1;
                         if let HirOp::Call { args, .. } = &inst.op {
+                            // @ref LLP 0032.002#2.4 — before the loop warms up,
+                            // two reads of the same key can still use the live caches.
+                            if cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+                                && let [x, y] = args.as_slice()
+                            {
+                                compares_keys = matches!((&hir.inst(*x).op, &hir.inst(*y).op),
+                                    (HirOp::GetById { atom: a, .. }, HirOp::GetById { atom: b, .. }) if a == b);
+                            }
                             compares_fields = args.len() == 2 && args.iter().all(|&a| matches!(hir.inst(a).op,
                                 HirOp::LoadObjSlot { .. } | HirOp::LoadObjOverflowSlot { .. }));
                         }
@@ -1190,6 +1207,9 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — recheck arithmetic and remaining calls before admission.
     if !has_native_loop {
+        if code_len <= 400 && (2..=12).contains(&call_ops) && rebuild::branches_on_result(hir) {
+            return true;
+        }
         if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
             && !hir.has_cold_deopt && !hir.has_exc_handlers && call_ops <= 1 && code_len <= 320
             && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadThis))
@@ -1197,6 +1217,20 @@ pub(crate) fn is_hir_worth_compiling(
             if call_ops == 0 && pure_compute_ops >= 4
                 && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::StoreObjSlot { .. })).nth(1).is_some()
                 && std::env::var_os("IBEX_JIT_NO_FIELD_BRANCHES").is_none()
+            {
+                return true;
+            }
+            // @ref LLP 0032.002#2.4 — a field read after a method
+            // can still be cold when the indexed receiver is missing.
+            if cfg!(target_os = "macos") && call_ops == 1 && code_len <= 80
+                && let Terminator::Branch { cond, .. } = hir.blocks[0].term
+                && let HirOp::TaggedIsNullish(value) = hir.inst(cond).op
+                && matches!(hir.inst(value).op, HirOp::GetByVal { .. })
+                && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::CallProp { obj, args, .. }
+                    if *obj == value && args.is_empty()))
+                && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+                    if matches!(hir.inst(v).op, HirOp::GetById { .. })))
+                && std::env::var_os("IBEX_JIT_NO_INDEXED_MEMBER").is_none()
             {
                 return true;
             }
@@ -1216,7 +1250,7 @@ pub(crate) fn is_hir_worth_compiling(
         }
         if (native_ops >= 12 && pure_compute_ops > 0 && rebuild::record_result(hir, code_len))
             || crate::build_calls::computed_record(hir, code_len)
-            || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
+            || crate::build_calls::derived_record(hir, code_len, helper_ops, call_ops, pure_compute_ops) {
             return true;
         }
         if RECORD_JIT
@@ -1258,6 +1292,12 @@ pub(crate) fn is_hir_worth_compiling(
         && rebuild::linked_constructors(hir, &loop_block_set) { return true; }
     if has_native_loop && code_len <= 180 && loop_native_ops >= 4 && loop_helper_ops == 2
         && loop_call_ops == 2 && rebuild::typed_visit(hir, &loop_block_set) { return true; }
+    if compares_keys && has_native_loop && !hir.has_cold_deopt && !hir.has_exc_handlers
+        && code_len <= 320 && loop_call_ops == 1 && call_ops <= 2 && loop_helper_ops <= 6
+        && compares_records(hir) && std::env::var_os("IBEX_JIT_NO_ARM_COMPARE").is_none()
+    {
+        return true;
+    }
     // @ref LLP 0032.002#2.4 — a single comparison on two guarded fields in a direct traversal.
     if RECORD_JIT
         && has_native_loop && code_len <= 320 && loop_call_ops == 1

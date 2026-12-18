@@ -136,6 +136,10 @@ For a numeric store at the current length of an extensible packed double array, 
 
 Expanded unary calls can inline the interpreter's short Latin-1 decimal parser after a global `Number` load. A resolved `toFixed` property call can format two decimal places for nonnegative primitive numbers below one million. Both paths require the actual native function ID. Property lookup and getters run normally. Values near a rounding tie, other digit counts, coercions, GC stress and insufficient nursery space use the ordinary formatter. Neither fast path calls guest code or changes fuel accounting.
 
+### Named native calls
+
+An expanded call can use its property name or a nearby callee load to predict a native operation. The emitter checks the actual native function ID and its unbound state after normal property resolution. A string passed to the native `String` constructor returns unchanged. The native `Array.isArray` call uses the runtime's ordinary array check and falls back on a proxy. For a two-argument native `Math.max`, two nonnegative doubles through positive infinity can be compared by unsigned bit order. Negative zero, negatives, NaNs and values requiring coercion take the existing call path. These three successful cases allocate nothing and preserve the ordinary fuel cost.
+
 ### ASCII prefix loops
 
 At a verified `charCodeAt(index++)` loop, the C11 emitter can batch the branch that tests for an ASCII code unit and increments a counter or writes the character to a fixed byte array. Recheck the live string method, numeric cursors, storage and bounds before processing a run. A callback, non-ASCII code unit, shared or resizable storage, or insufficient fuel takes the ordinary path. Only the two updated cursors may escape the skipped instructions. Charge the intervening backedges and return to the original comparison before any refill.
@@ -146,6 +150,22 @@ For a unit-cost edit-distance row, the AOT compiler traces the three operands of
 
 The chunk requires a fixed writable Uint8Array, in-bounds integral row and column offsets, flat Latin-1 character data and own data-property caches that still resolve to the native `Math.min`. It preserves sequential reads for overlapping matrix rows, rejects overlapping string reads and matrix writes, and compares the untruncated cost before carrying the minimum. It charges one backedge per completed column, up to 256 at a time, leaving the last fuel unit to ordinary bytecode. A failed guard or GC stress leaves the column, minimum and matrix untouched.
 
+### Enumerable record comparisons
+
+AOT can count differences between two records when the bytecode collects both key lists, compares corresponding values by strict equality, then counts keys missing from the second record. Both loops may skip the same literal key. The compiler checks data flow, exits and live registers before omitting the temporary arrays. The runtime checks the live enumeration builtin, ordinary data-field reads, an identical shape and its cached enumerable own string keys. The cache holds at most 16 keys. A successful scan commits the numeric counter and charges the original taken backedges. A guard miss, low nursery headroom, GC stress or a fuel boundary resumes the ordinary instructions with the original counter, so enumeration hooks, getters, exceptions and pauses occur in order.
+
+### Captured string appends
+
+A compiled indexed loop can pass consecutive packed array elements to a method that appends its string argument to a captured string. Resolve an own data-property cache entry and check the live closure, module, installed entry and upvalue cell. Each successful call and backedge costs two ticks. Stop before a fuel boundary, a missing element, a coercion or an allocation that needs the collector. Publish the completed prefix with the ordinary write barrier and resume at the original loop header. The skipped scratch registers must be dead at that header.
+
+### Indexed buffer walks
+
+A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.
+
+Entry verifies numeric inputs and uses the typed-array hoist resolver to check the backing buffer, element kind and accessible length. Backward dataflow identifies loop arrays supplying subscripts. Guard those arrays as signed or unsigned 32-bit indices and other loop arrays as Float64 data. Arrays used only in the prefix can retain any numeric kind supported by the resolver. Every load checks that the subscript is integral and in bounds. The only call in the region is a live native `Math.pow` with numeric arguments and exponent two. It uses the runtime’s multiplication with FP contraction disabled. Cold branches, other callees, unsupported storage and GC stress run through the ordinary code.
+
+Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
+
 ### Indexed array loops
 
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor. Other computed indices can keep an integer copy. It is valid only for dominating definitions whose guarded addition and multiplication bounds fit in a `uint32_t`, and the original double remains available to other consumers.
@@ -153,6 +173,8 @@ The chunk requires a fixed writable Uint8Array, in-bounds integral row and colum
 For unsigned indices derived from a bounded coordinate, preflight the largest possible address against the effective length. Check the actual converted coordinate on every iteration, even if an earlier branch appears to clamp it. A missed check exits before the store. Only propagate these bounds through nonnegative addition and multiplication proved to fit in 32 bits.
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
+
+A read-only interval search may test two adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Guard the effective length for both accesses and require distinct live inputs with dead intermediate registers at the backedge and exit. Preserve negative zero by leaving it to ordinary code. Publish both endpoints after each chunk and leave the last fuel unit for the original backward branch. A successful interval match takes the original early exit.
 
 ### Literal initialization and string addition
 
@@ -413,6 +435,12 @@ A transaction can speculate up to 4,095 fuel units beyond a slice boundary. A no
 Method targets include copies from global declarations. Short branching methods can speculatively read own fields and array elements until return. A suffix trim may also update one writable length field after checking every read. Both paths guard the live closure and module, reserve frame space and debit calls and taken backward edges. AOT statistics expose total minor and major collection time in microseconds alongside collection counts.
 
 Across six permutations on the macOS ARM64 VM, the same V8 v7 Crypto input scored 43,689 before these changes, 130,045.5 after them and 128,301 with Bun 1.5.0-canary.1+11f320e47 compiled with explicit AOT. Ibex won all six paired runs by a median-score ratio of 1.0136. Eight independent round trips matched Node output, with 7,608,241 fuel consumed in normal and stepped execution.
+
+### Spread calls to JavaScript closures
+
+For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target. A dynamic call to the native `apply` method or `Reflect.apply` uses the original call site to forward a local guest closure. A packed argument list can enter the same frame as an interpreted call, retaining its destination, post-call PC and resumable entry charge.
+
+For finite grants, an expanded dynamic call to a bound function also uses the compact call helper. It publishes the bound target’s frame before charging entry fuel, so a pause resumes with the original receiver, bound arguments and return site.
 
 ### Super constructor calls
 

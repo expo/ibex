@@ -892,3 +892,123 @@ scalar:
     return ibex_try_add_str_fast(vm, cage, acc, unpack_sv(cage, slots[0]), out);
 }
 #endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — check both lengths before borrowing a
+ * packed or holey value array. Each scan still checks individual tags. */
+static const uint32_t *scan_value_slots(const uint8_t *cage, uint64_t value, uint32_t limit) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    const uint8_t *a = cage + (uint32_t)value;
+    uint32_t meta = rd_u32(a);
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        ((meta >> 16) != 1u && (meta >> 16) != 2u) || rd_u32(a + OFF_HDR_EXTRA) < limit) return NULL;
+    uint32_t storage = rd_u32(a + OFF_ARR_STORAGE);
+    if (!storage || rd_u32(cage + storage + OFF_SVA_LEN) < limit) return NULL;
+    return (const uint32_t *)(cage + storage + OFF_SVA_SLOTS);
+}
+
+/* @ref LLP 0032.003#2.3 — the region resumes at the final unpaid backedge.
+ * Before appending anything, prove that all skipped reads are data reads
+ * and that the ordinary method call would have enough stack and fuel. */
+uint32_t ibex_jit_append_method(VmState *vm, CallFrame *fp, uint64_t layout,
+                                uint64_t target, uint64_t result, uint32_t postfix) {
+    uint8_t array = layout, index = layout >> 8, len = layout >> 16, skip = layout >> 24;
+    uint8_t recv = layout >> 32, callee = layout >> 40, arg = layout >> 48, out = layout >> 56;
+    uint32_t child = target;
+    uint16_t atom = target >> 32;
+    uint8_t ic = target >> 48, capture = target >> 56;
+    uint64_t *regs = fp->regs;
+    uint8_t *cage = vm->cage_base;
+    if (vm->fuel_budget_left <= 2u || vm->gc_stress || fp + 1 >= vm->frames_end ||
+        child >= vm->num_funcs || !vm->funcs[child].code ||
+        vm->reg_stack_end - regs < fp->num_regs + vm->funcs[child].num_regs ||
+        (regs[array] & PTAG_MASK) != PTAG_OBJECT || regs[index] >= UINT64_C(0x41e0000000000000)) return 0;
+    uint32_t i;
+    if (!decode_nonnegative_index(u64_to_f64(regs[index]), &i)) return 0;
+    const uint8_t *arr = cage + (uint32_t)regs[array];
+    uint32_t length = rd_u32(arr + OFF_HDR_EXTRA);
+    if (length > INT32_MAX || length <= i + skip) return 0;
+    const uint32_t *slots = scan_value_slots(cage, regs[array], length);
+    if (!slots || (slots[i] & STAG_MASK) != STAG_STRING) return 0;
+    uint64_t method;
+    const Pic4 *pic = vm->funcs[fp->fn_id].ics + ic;
+    if (ibex_aot_compact_get_by_id(vm, cage, regs[recv], atom, pic, &method) != 1 ||
+        (method & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *cl = cage + (uint32_t)method;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_HDR_EXTRA) != child ||
+        rd_u32(cl + OFF_CL_MOD_ID) != vm->cur_module_id || (rd_u32(cl) >> 16) <= capture) return 0;
+    uint32_t cell = rd_u32(cl + OFF_CL_UPVALS + capture * 4u);
+    if ((cell & STAG_MASK) != STAG_CELL) return 0;
+    cell &= ~STAG_MASK;
+    if (!cell || cage[cell] != CELL_UPVAL_CELL) return 0;
+    uint32_t sv = rd_u32(cage + cell + OFF_UPVAL_VALUE);
+    if ((sv & STAG_MASK) != STAG_STRING) return 0;
+
+    uint64_t value;
+    uint32_t limit = length - skip;
+    uint32_t n = ibex_jit_append_strings(vm, cage, unpack_sv(cage, sv), slots + i, &value, limit - i);
+    if (!n) return 0;
+    /* No collection or guest code can observe the omitted calls. Commit
+     * only the last string, including the barrier, and replay register
+     * writes in bytecode order since the temporary registers may alias. */
+    sv = (uint32_t)value | STAG_STRING;
+    memcpy(cage + cell + OFF_UPVAL_VALUE, &sv, 4);
+    check_write_barrier(vm, cage, cell, sv);
+    vm->fuel_budget_left--;
+    if (vm->status != DISPATCH_OK) return 0;
+    i += n;
+    regs[len] = f64_to_u64((double)limit);
+    regs[callee] = method;
+    regs[arg] = unpack_sv(cage, slots[i - 1u]);
+    regs[out] = result;
+    if (postfix) {
+        regs[postfix - 1u] = f64_to_u64((double)(i - 1u));
+        regs[postfix] = f64_to_u64(1.0);
+    }
+    regs[index] = f64_to_u64((double)i);
+    return 1;
+}
+
+/* @ref LLP 0032.003#2.3 — a hole is a miss even in a clean array.
+ * Layout holds the bound array, index and length registers, padding,
+ * then two register / SmallValue pairs. Zero omits the second read. */
+uint32_t ibex_jit_nullish_scan(VmState *vm, uint64_t *regs, uint64_t layout,
+                               uint64_t guards, uint64_t writes) {
+    static const uint64_t literals[] = {0, ETAG_UNDEFINED, ETAG_NULL, ETAG_FALSE, ETAG_TRUE};
+    const uint8_t *cage = vm->cage_base;
+    uint64_t a = regs[(uint8_t)layout];
+    uint8_t index = layout >> 8, length = layout >> 16;
+    uint32_t start;
+    if (vm->fuel_budget_left <= 1u || (a & PTAG_MASK) != PTAG_OBJECT ||
+        cage[(uint32_t)a] != CELL_ARRAY || regs[index] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &start)) return 0;
+    uint32_t limit = rd_u32(cage + (uint32_t)a + OFF_HDR_EXTRA);
+    if (limit > INT32_MAX || start >= limit) return 0;
+    for (; guards; guards >>= 16) {
+        if (regs[(uint8_t)guards] == literals[(uint8_t)(guards >> 8)]) return 0;
+    }
+    const uint32_t *left = scan_value_slots(cage, regs[(uint8_t)(layout >> 32)], limit);
+    if (!left) return 0;
+    uint8_t x = layout >> 40, y = layout >> 56;
+    uint32_t stop = limit;
+    if (stop - start >= vm->fuel_budget_left) stop = start + vm->fuel_budget_left - 1u;
+    uint32_t i = start;
+    if (y) {
+        const uint32_t *right = scan_value_slots(cage, regs[(uint8_t)(layout >> 48)], limit);
+        if (!right) return 0;
+        while (i < stop && left[i] == x && right[i] == y) ++i;
+    } else {
+        while (i < stop && left[i] == x) ++i;
+    }
+    if (i == start) return 0;
+    /* Publish the last completed row, including any overwrite of length.
+     * The dispatcher charges its jump and rechecks the next row. */
+    vm->fuel_budget_left -= i - start - 1u;
+    regs[length] = f64_to_u64((double)limit);
+    for (; writes; writes >>= 16) {
+        regs[(uint8_t)writes] = literals[(uint8_t)(writes >> 8)];
+    }
+    regs[index] = f64_to_u64((double)i);
+    return 1;
+}
+#endif

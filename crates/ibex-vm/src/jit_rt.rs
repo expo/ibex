@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 2 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 5 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -241,10 +241,18 @@ pub enum JitHelperId {
     RecordTree,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     CompactPair,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    TryObjectTemplate,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    AppendMethod,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    NullishScan,
 }
 
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
+#[cfg(feature = "jit")]
+mod scans;
 #[cfg(feature = "jit")]
 mod string_fold;
 
@@ -779,14 +787,8 @@ unsafe extern "C" {
     ) -> i32;
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     fn ibex_jit_compact_call_site(
-        vm: *mut VmState,
-        fp: *mut CallFrame,
-        fm: *mut crate::abi::FuncExecMeta,
-        site: u64,
-        out_ret: *mut u64,
-        cv: u64,
-        tv: u64,
-        args: *const u64,
+        vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out_ret: *mut u64, cv: u64, tv: u64, args: *const u64,
     ) -> i32;
     #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
     fn ibex_jit_compact_call_noleaf(
@@ -805,6 +807,8 @@ unsafe extern "C" {
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     fn ibex_jit_pair_site(vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
         site: u64, out: *mut u64, cv: u64, first: u64, second: u64) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_aot_try_new_object_buf(vm: *mut VmState, cage: *mut u8, tid: u32, out: *mut u64) -> i32;
     fn ibex_jit_compact_construct(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -876,32 +880,6 @@ unsafe extern "C" {
         start: u32,
         out_val: *mut u64,
     ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_open_fast(vm: *mut VmState, cage: *mut u8, src: u64, out_iter: *mut u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_close_fast(vm: *const VmState, cage: *const u8, iter: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_filter_keys(vm: *mut VmState, regs: *mut u64, inputs: u64, outputs: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_compare_prefix(vm: *mut VmState, regs: *mut u64, args: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_coll_lookup(
-        vm: *mut VmState,
-        cage: *mut u8,
-        recv: u64,
-        args: *const u64,
-        bid_argc: u32,
-        out: *mut u64,
-    ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_append_strings(
-        vm: *mut VmState,
-        cage: *mut u8,
-        acc: u64,
-        slots: *const u32,
-        out: *mut u64,
-        count: u32,
-    ) -> u32;
     fn ibex_try_iter_next_raw(
         vm: *mut VmState,
         cage: *mut u8,
@@ -1059,17 +1037,17 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         #[cfg(feature = "jit")]
         SyncPtr(ibex_jit_deopt_to_interp_with_reason as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_open_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_open_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_close_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_close_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_filter_keys as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_filter_keys as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_compare_prefix as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_compare_prefix as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_coll_lookup as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_coll_lookup as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_append_strings as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_append_strings as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
         SyncPtr(ibex_try_await_promise_pending_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
@@ -1105,6 +1083,12 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(tree::run as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_aot_try_new_object_buf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_append_method as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

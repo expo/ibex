@@ -252,8 +252,7 @@ pub struct Vm {
     pub(crate) regexp_test_ok: bool,
     pub(crate) regexp_lit_cache: Box<[(u32, u32, u32, u32); 64]>,
     pub(crate) regexp_lit_cache_gc: u64,
-    pub(crate) last_template_id: u64,
-    pub(crate) regexp_effects: crate::regexp_effect::Cache,
+    pub(crate) last_template_id: u64, pub(crate) regexp_effects: crate::regexp_effect::Cache,
     pub(crate) json_trial: Option<crate::subsystems::JsonTrial>,
     pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
@@ -475,6 +474,10 @@ impl Vm {
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            forward_index: u8::from(std::env::var_os("IBEX_JIT_NO_FORWARD_INDEX").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            direct_view: u8::from(std::env::var_os("IBEX_JIT_NO_DIRECT_VIEW").is_none()),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -634,8 +637,7 @@ impl Vm {
             regexp_test_ok: false,
             regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
             regexp_lit_cache_gc: u64::MAX,
-            last_template_id: 0,
-            regexp_effects: Default::default(),
+            last_template_id: 0, regexp_effects: Default::default(),
             json_trial: None,
             regexp_trial: None,
             regexp_scratch: None,
@@ -1491,8 +1493,6 @@ impl Vm {
         let g = self.roots.intrinsics.global_obj;
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
-
-
 }
 
 #[path = "vm_exec.rs"]

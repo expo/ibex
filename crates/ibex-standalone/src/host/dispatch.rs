@@ -12,6 +12,17 @@ pub(super) fn dispatch_cli_host(
         return result;
     }
     match op {
+        strings::PATH_COMPONENTS => strings::path_components(vm, args),
+        bytes::REPEAT => bytes::repeat(vm, args),
+        bytes::VALID => bytes::valid(vm, args),
+        bytes::ENCODE => bytes::encode(vm, args),
+        bytes::DECODE => bytes::decode(vm, args),
+        bytes::COMPARE => Ok(bytes::compare(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::FIND => Ok(bytes::find(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::UTF8_LENGTH => Ok(args
+            .first()
+            .and_then(|&v| bytes::utf8_length(vm, v))
+            .unwrap_or(Value::UNDEFINED)),
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),

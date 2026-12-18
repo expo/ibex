@@ -1,6 +1,7 @@
 # Function.prototype.apply and Reflect.apply cost a different amount of fuel on the slow path
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Main forwards spread calls to JavaScript closures through one charged frame; the example gives 299 ticks in the interpreter, AOT and stepped AOT for both calls.
 **Systems:** VM, AOT
 **Author:** Krzysztof Magiera
 **Date:** 2026-12-15
