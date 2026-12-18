@@ -1312,12 +1312,20 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         if next_ret == plan.ret_facts && next_param == plan.param_facts {
             break;
         }
-        plan.ret_facts = next_ret;
-        plan.param_facts = next_param;
-        bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
+        let ret = std::mem::replace(&mut plan.ret_facts, next_ret);
+        let param = std::mem::replace(&mut plan.param_facts, next_param);
+        // Narrower facts can make a body fail to type: keep the last ones that all typed.
+        match all_ids(&plan.owner, &plan.plain, &plan.closures)
             .into_iter()
-            .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
-            .collect();
+            .map(|id| plan.body(all[id as usize].as_ref().unwrap(), None).map(|b| (id, b)))
+            .collect::<Option<_>>()
+        {
+            Some(b) => bodies = b,
+            None => {
+                (plan.ret_facts, plan.param_facts) = (ret, param);
+                break;
+            }
+        }
     }
     bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
         .into_iter()

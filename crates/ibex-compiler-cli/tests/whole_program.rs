@@ -912,3 +912,26 @@ fn an_entry_compiled_for_a_class_declines_objects_made_once() {
         Mode::Output,
     );
 }
+
+#[test]
+fn narrower_typed_facts_that_fail_to_type_keep_the_previous_ones() {
+    check(
+        "typed-facts",
+        r#"
+        function C0() {}
+        C0.prototype.x = 4;
+        C0.prototype.add = function (n) { return n; };
+        function C1(b) { this.z = b; this.y = b; }
+        C1.prototype.go = function (o) { return o.add(o.x); };
+        function f(list) {
+            var s = 0, acc = new C1(2);
+            for (var i = 0; i < list.length; i++) { var it = list[i]; s += it.go(acc); acc.y = it.z; }
+            return s;
+        }
+        function g(list) { try { return f(list); } catch (e) { return e.name; } }
+        print(g([new C1(1)]), g([]), new C1(1).go(new C0()));
+        "#,
+        "TypeError 0 4\n",
+        Mode::Output,
+    );
+}
