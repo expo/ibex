@@ -611,6 +611,9 @@ fn nested_word_writes_replay_from_the_original_state() {
     let c = ibex_aot::emit_c_module(&ibc).unwrap();
     assert!(c.contains("packed word transaction"));
     assert!(c.contains("wide=term+(wide>>"));
+    let (before, _) = c.split_once("packed word transaction").unwrap();
+    let apply = before.rsplit_once("int32_t ibex_aot_fn_").unwrap().1.split('(').next().unwrap();
+    assert!(!c.contains(&format!("ibex_aot_ty_root_{apply}(")), "the typed graph must not take the loop");
     check_stepped(&ibc, "nested-words", true);
 
     // Repeatedly restarting a failed transaction at z == 0 could turn
