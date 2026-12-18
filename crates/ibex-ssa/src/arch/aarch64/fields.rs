@@ -7,6 +7,64 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Arm64Emitter<'_> {
+    pub(super) fn numeric_field(&mut self, dst: ValId, obj: ValId, slot: u16, deopt: u32) {
+        // @ref LLP 0032.001#2.1 — a nonnumber replays the original guarded read.
+        let miss = self.alloc_deopt_stub(deopt);
+        let done = self.buf.new_label();
+        let other = self.buf.new_label();
+        let base = match self.lir.val_loc[obj.0 as usize] {
+            Loc::GpReg(r) => ALLOC_GP[r as usize],
+            _ => {
+                self.load_gp(X_SCR0, obj);
+                X_SCR0
+            }
+        };
+        let fp = match self.lir.val_loc[dst.0 as usize] {
+            Loc::FpReg(r) => ALLOC_FP[r as usize],
+            _ => D_SCR0,
+        };
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.add_x_uxtw(X_SCR0, X_CAGE, base);
+        a.ldr_w(
+            X_SCR0,
+            X_SCR0,
+            (OBJ_OFF_SLOTS + usize::from(slot) * 4) as u32,
+        );
+        const { assert!(SV_TAG_MASK == 7) }
+        a.and_w_low_three(X_SCR1, X_SCR0);
+        for cold in [false, true] {
+            if cold {
+                a.buf.set_section(Section::Far);
+                a.buf.bind(other);
+            }
+            let boxed = self.boxes_first != cold;
+            let tag = if boxed {
+                SV_TAG_BOXED_DOUBLE
+            } else {
+                SV_TAG_SMI
+            };
+            a.cmp_w_imm(X_SCR1, tag);
+            a.b_cond(ArmCond::Ne, if cold { miss } else { other });
+            if boxed {
+                // LDR W zero-extended the slot. The checked box tag is
+                // already part of the offset from the cage base.
+                a.add_x_imm(X_SCR0, X_SCR0, BD_OFF_VAL as u32 - SV_TAG_BOXED_DOUBLE);
+                a.ldr_d_reg(fp, X_CAGE, X_SCR0);
+            } else {
+                a.asr_w_imm(X_SCR0, X_SCR0, 3);
+                a.scvtf_d_w(fp, X_SCR0);
+            }
+            if cold {
+                a.b(done);
+            }
+        }
+        a.buf.set_section(Section::Hot);
+        a.buf.bind(done);
+        if fp == D_SCR0 {
+            self.store_fp(dst, fp);
+        }
+    }
+
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
         // The helper remains authoritative on any miss. In particular,
@@ -30,6 +88,104 @@ impl Arm64Emitter<'_> {
         EMITTED.set(EMITTED.get() | 1);
     }
 
+    pub(super) fn load_pic(&mut self, reg: u32, ic: u8) {
+        debug_assert!(u16::from(ic) < self.hir.num_ics);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_x(reg, X_VM, VM_OFF_FUNCS as u32);
+        // Fold the offset of the live ics pointer into the scaled load when it fits.
+        let off = u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64 + FM_OFF_ICS as u64;
+        if off < 4096 * 8 {
+            a.ldr_x(reg, reg, off as u32);
+        } else {
+            a.mov_imm64(X_SCR0, off);
+            a.add_x(reg, reg, X_SCR0);
+            a.ldr_x(reg, reg, 0);
+        }
+        match u32::from(ic) * SIZE_PIC4 as u32 {
+            0 => {}
+            delta @ 1..=4095 => a.add_x_imm(reg, reg, delta),
+            delta => {
+                a.mov_imm64(X_SCR0, u64::from(delta));
+                a.add_x(reg, reg, X_SCR0);
+            }
+        }
+    }
+
+    // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
+    // helper. Both paths must check the actual closure before calling it.
+    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
+        let direct = cfg!(target_os = "macos")
+            && u16::from(ic) < self.hir.num_ics
+            && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none();
+        let done = self.buf.new_label();
+        if direct {
+            let slow = self.buf.new_label();
+            self.load_gp(6, obj);
+            self.load_pic(4, ic);
+            method_hit(&mut Arm64Asm::new(&mut self.buf), slow);
+            self.buf.set_section(Section::Far);
+            self.buf.bind(slow);
+        }
+        self.probe_field(obj, atom, ic, miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_x(5, X_SP, 0);
+        if direct {
+            a.b(done);
+            a.buf.set_section(Section::Hot);
+        }
+        a.buf.bind(done);
+    }
+
+    // @ref LLP 0032.002#2.3 — the first entry can warm after compilation.
+    // Accept only own data. Missing bindings can throw a ReferenceError.
+    #[cfg(target_os = "macos")]
+    pub(super) fn cached_global(&mut self, dst: ValId, ic: u8, deopt: u32) {
+        let miss = if self.result_branch {
+            self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 8);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let bounds = a.buf.new_label();
+        a.ldr_w(2, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, 0);
+        a.ldrb_w(1, 2, 0);
+        a.cmp_w_imm(1, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 2, 4);
+        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
+        a.cbz_w(3, miss);
+        a.cmp_w(1, 3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(0, 0, 16);
+        a.ldrb_w(1, 4, PIC_OFF_KIND_EPOCH as u32);
+        a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+        a.cmp_w_imm(1, C_PIC_OWN_INLINE);
+        a.b_cond(ArmCond::Eq, bounds);
+        a.cmp_w_imm(1, C_PIC_OWN_OVERFLOW);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 4, PIC_OFF_AUX_U32 as u32);
+        a.cmp_w(0, 1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, SVA_OFF_LEN as u32);
+        a.buf.bind(bounds);
+        a.cmp_w(3, 0);
+        a.b_cond(ArmCond::Cs, miss);
+        const { assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA) }
+        a.add_x_lsl(2, 2, 3, 2);
+        a.ldr_w(X_SCR0, 2, OBJ_OFF_SLOTS as u32);
+        self.emit_unpack_sv_scr0();
+        self.store_gp(dst, X_SCR0);
+    }
+
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
@@ -40,12 +196,8 @@ impl Arm64Emitter<'_> {
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(3, u64::from(atom));
-        a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(4, 4, X_SCR0);
-        a.ldr_x(4, 4, FM_OFF_ICS as u32);
-        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
-        a.add_x(4, 4, X_SCR0);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
         // The first sixteen bytes below the spills are reserved scratch.
         a.add_x_imm(5, X_SP, 0);
         self.emit_call_helper(JitHelperId::CompactGetById);
@@ -72,13 +224,9 @@ impl Arm64Emitter<'_> {
     fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-        a.and_x(X_SCR2, X_SCR0, X_SCR1);
-        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-        a.cmp_x(X_SCR2, X_SCR1);
+        a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
-        a.mov_w(X_SCR0, X_SCR0);
-        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
         a.ldr_w(X_SCR1, X_SCR0, 0);
         a.mov_imm64(X_SCR2, 0xff);
         a.and_w(X_SCR2, X_SCR1, X_SCR2);
@@ -106,4 +254,211 @@ impl Arm64Emitter<'_> {
 #[cfg(test)]
 thread_local! {
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+// @ref LLP 0032.002#2.3 — X6 is the receiver, X4 its live Pic4.
+// Return the tagged callee in X5, leaving all allocated values intact.
+fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
+    const {
+        assert!(SIZE_PIC4 == 4 * SIZE_PIC_ENTRY);
+        assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA && SV_TAG_OBJECT == 0);
+    }
+    a.cmp_pointer_tag(6, X_SCR0, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, slow);
+    a.add_x_uxtw(0, X_CAGE, 6);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, u32::from(CELL_OBJECT));
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(2, 0, 4);
+    a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
+    let more = a.buf.new_label();
+    let found = a.buf.new_label();
+    a.cmp_w(2, 3);
+    a.b_cond(ArmCond::Ne, more);
+    a.buf.set_section(Section::Far);
+    a.buf.bind(more);
+    for _ in 1..4 {
+        a.add_x_imm(4, 4, SIZE_PIC_ENTRY as u32);
+        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
+        a.cmp_w(2, 3);
+        a.b_cond(ArmCond::Eq, found);
+    }
+    a.b(slow);
+    a.buf.set_section(Section::Hot);
+    a.buf.bind(found);
+
+    // XOR leaves just the low kind byte iff the packed epoch is current.
+    a.ldr_w(0, 4, PIC_OFF_KIND_EPOCH as u32);
+    a.ldr_w(1, X_VM, VM_OFF_PROTO_EPOCH as u32);
+    a.lsl_w_imm(1, 1, 8);
+    a.eor_w(0, 0, 1);
+    a.ldr_w(2, 4, PIC_OFF_AUX_U32 as u32);
+    a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+    a.cbz_w(2, slow);
+    a.add_x(2, X_CAGE, 2);
+    let slot = a.buf.new_label();
+    a.cmp_w_imm(0, C_PIC_PROTO_INLINE);
+    a.b_cond(ArmCond::Eq, slot);
+    a.cmp_w_imm(0, C_PIC_PROTO_OVERFLOW);
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
+    a.cbz_w(2, slow);
+    a.add_x(2, X_CAGE, 2);
+    a.ldr_w(1, 2, SVA_OFF_LEN as u32);
+    a.cmp_w(3, 1);
+    a.b_cond(ArmCond::Cs, slow);
+    // As in CompactGetById, the cache certifies an inline holder slot.
+    a.buf.bind(slot);
+    a.add_x_lsl(2, 2, 3, 2);
+    a.ldr_w(5, 2, OBJ_OFF_SLOTS as u32);
+    a.and_w_low_three(0, 5);
+    a.cbnz_w(0, slow);
+    a.movk_x(5, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn live_method_cache_probes_every_entry_and_rechecks_overflow_and_epoch() {
+    use ibex_vm::abi::{Pic4, PicEntry};
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let miss = a.buf.new_label();
+    let done = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    a.mov_x(X_CAGE, 1);
+    a.mov_x(6, 2);
+    a.mov_x(4, 3);
+    method_hit(&mut a, miss);
+    a.mov_x(0, 5);
+    a.b(done);
+    a.buf.bind(miss);
+    a.mov_x(0, X_ZR);
+    a.buf.bind(done);
+    saved.leave(&mut a, 0);
+    a.ret();
+    let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: the stub follows AAPCS64, preserves pinned registers and reads
+    // only the epoch, live cache and in-bounds words of this synthetic cage.
+    let probe: unsafe extern "C" fn(*const u32, *const u32, u64, *const Pic4) -> u64 =
+        unsafe { core::mem::transmute(code) };
+    let mut state = [0u32; VM_OFF_PROTO_EPOCH / 4 + 1];
+    let epoch = 0xfe12_3456;
+    state[VM_OFF_PROTO_EPOCH / 4] = epoch;
+    let receiver = VAL_PTAG_OBJECT | 8;
+    let mut cage = [0u32; 32];
+    cage[2] = u32::from(CELL_OBJECT);
+    cage[3] = 77;
+    cage[8] = u32::from(CELL_OBJECT) | (2 << 16);
+    cage[10] = 64;
+    cage[13] = 88;
+    cage[18] = 2;
+    cage[21] = 96;
+    let check = |cage: &[u32; 32], obj, pic: &Pic4| unsafe {
+        probe(state.as_ptr(), cage.as_ptr(), obj, pic)
+    };
+    for index in 0..4 {
+        let mut pic = Pic4::default();
+        pic.entries[index] = PicEntry {
+            shape_id: 77,
+            aux_u32: 32,
+            slot: 1,
+            kind_epoch: PicEntry::pack_kind_epoch(C_PIC_PROTO_INLINE, epoch),
+        };
+        assert_eq!(check(&cage, receiver, &pic), VAL_PTAG_OBJECT | 88);
+        assert_eq!(check(&cage, VAL_ETAG_NULL, &pic), 0);
+        let mut other = cage;
+        other[2] = u32::from(CELL_CLOSURE);
+        assert_eq!(check(&other, receiver, &pic), 0);
+        for kind in [
+            C_PIC_OWN_INLINE,
+            ibex_vm::abi::PIC_PROTO_GETTER,
+            C_PIC_ABSENT,
+        ] {
+            pic.entries[index].kind_epoch = PicEntry::pack_kind_epoch(kind, epoch);
+            assert_eq!(check(&cage, receiver, &pic), 0);
+        }
+        pic.entries[index].kind_epoch = PicEntry::pack_kind_epoch(C_PIC_PROTO_OVERFLOW, epoch);
+        assert_eq!(check(&cage, receiver, &pic), VAL_PTAG_OBJECT | 96);
+        for (word, value) in [(3, 78), (10, 0), (18, 1), (21, SV_UNDEFINED_BITS)] {
+            let mut other = cage;
+            other[word] = value;
+            assert_eq!(check(&other, receiver, &pic), 0);
+        }
+        pic.entries[index].kind_epoch ^= 1 << 8;
+        assert_eq!(check(&cage, receiver, &pic), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn global_read_after_warmup_observes_replacement_getters_and_deletion() {
+    use super::packed::tests::run;
+    let src = r#"
+      function Link(k,t){this.k=k;this.t=t;}
+      var calls=0, reads=0;
+      function same(x,y){calls++;return x===y;}
+      function match(a,b){
+        if(!(a instanceof Link)) return compare(a,b);
+        if(!(b instanceof Link)) return false;
+        while(a!==null && b!==null){
+          if(!same(a.k,b.k)) return false;
+          a=a.t; b=b.t;
+        }
+        return a===b;
+      }
+      var x=new Link(1,null);
+      this.compare=same;
+      for(var i=0;i<32;i++) print(match(x,i),calls);
+      for(var i=0;i<48;i++) print(match(i,i),calls);
+      this.compare=function(x,y){calls++;return x+y;};
+      print(match(3,4),calls);
+      Object.defineProperty(this,'compare',{configurable:true,get:function(){
+        if(++reads===2) throw 42;
+        return same;
+      }});
+      print(match(5,6),calls,reads);
+      try{match(7,8);}catch(e){print(e,calls,reads);}
+      delete this.compare;
+      try{match(9,9);}catch(e){print(e.name,calls,reads);}
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none() {
+        assert_ne!(EMITTED.get() & 8, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
+    use super::packed::tests::run;
+    let src = r#"
+      var calls=0, reads=0;
+      function Item(key){this.key=key;}
+      Item.prototype.touch=function(){++calls;};
+      function select(i){
+        var v=this.items[i];
+        if(v==null) return v;
+        v.touch();
+        if(v.key>this.best.key) return v;
+        return this.best;
+      }
+      var item=new Item(3), state={items:[item,null],best:new Item(1),pick:select};
+      for(var i=0;i<80;i++) print(state.pick(i%2)?.key,calls);
+      Item.prototype.touch=function(){state.best=new Item(7); ++calls;};
+      print(state.pick(0).key,calls);
+      Object.defineProperty(state,"best",{get:function(){++reads;return new Item(9);}});
+      Item.prototype.touch=function(){if(++calls%2)throw 11;};
+      for(var j=0;j<20;j++){
+        try{print(state.pick(0).key,reads,calls);}catch(e){print(e,reads,calls);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
 }

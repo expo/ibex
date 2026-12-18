@@ -6,6 +6,7 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
+mod append_loop;
 pub mod analyze;
 pub mod dataview_opt;
 pub mod direct_call;
@@ -15,6 +16,10 @@ pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
 mod literal;
+mod map_filter;
+mod edit_distance;
+mod indexed_walk;
+mod record_diff;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
@@ -311,6 +316,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     } else {
         out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
+    out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
+    out.push_str(include_str!("fixed_two.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers

@@ -160,6 +160,8 @@ pub struct VmRoots {
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
+    /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
+    pub(crate) active_coll_cursors: Vec<(HeapPtr32, HeapPtr32, u32)>,
 }
 
 include!("vm_config.rs");
@@ -469,6 +471,8 @@ impl Vm {
             wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
             #[cfg(feature = "jit")]
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -556,6 +560,7 @@ impl Vm {
                 jit_root_stack: Box::default(),
                 jit_root_active_len: 0,
                 jit_handles: Vec::new(),
+                active_coll_cursors: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
             wk: WellKnownAtoms::default(),

@@ -14,10 +14,95 @@ pub(super) fn decode(code: &[u8]) -> Option<Vec<DecodedInst>> {
         && let CallBuiltin { dst, bid, base, argc: 1 } = convert.op
         && bid == BuiltinId::ObjectAssign as u16 && dst == this && base == this
     {
-        // Keep original PCs for branch validation in field_choice.
+        // Keep original PCs for branch validation in comparison.
         ins.drain(1..5);
     }
     Some(ins)
+}
+
+const FIELD_EQ: u8 = 20;
+const FIELD_NE: u8 = 21;
+
+// @ref LLP 0007.019#2.2 — keep the field live across the global lookup.
+// Only the two-arm form needs the original receiver after that first read.
+pub(super) fn comparison(ins: &[DecodedInst], caches: u16) -> Option<u8> {
+    let [load, field, global, member, cmp, tail @ ..] = ins else { return None };
+    let LoadThis(this) = load.op else { return None };
+    let GetById { dst: lhs, obj, ic: 0, .. } = field.op else { return None };
+    let GetGlobalById { dst: owner, ic: 1, .. } = global.op else { return None };
+    let GetById { dst: rhs, obj: from, ic: 2, .. } = member.op else { return None };
+    let (a, b, dst, kind) = match cmp.op {
+        Eq { a, b, dst } | StrictEq { a, b, dst } => (a, b, dst, FIELD_EQ),
+        Neq { a, b, dst } | StrictNeq { a, b, dst } => (a, b, dst, FIELD_NE),
+        _ => return None,
+    };
+    if obj != this || from != owner || lhs == owner || lhs == rhs || a != lhs || b != rhs {
+        return None;
+    }
+    if let [ret] = tail {
+        return (caches == 3 && matches!(ret.op, Ret(r) if r == dst)).then_some(kind);
+    }
+    let [branch, yes, jump, no, ret] = tail else { return None };
+    let Ret(out) = ret.op else { return None };
+    let arm = |ins: &DecodedInst, cache| {
+        matches!(ins.op, GetById { dst, obj, ic, .. } if ic == cache && obj == this && dst == out)
+    };
+    (caches == 5 && kind == FIELD_EQ && ![lhs, owner, rhs, dst].contains(&this)
+        && matches!(branch.op, JFalse { cond, target } if cond == dst && target == no.pc)
+        && matches!(jump.op, Jmp { target } if target == ret.pc)
+        && arm(yes, 3) && arm(no, 4))
+        .then_some(FIELD_CHOICE)
+}
+
+#[test]
+fn comparison_requires_both_live_operands_and_the_returned_boolean() {
+    use Opcode as Op;
+    let code = [
+        Op::LoadThis as u8, 1,
+        Op::GetById8 as u8, 0, 1, 1, 0,
+        Op::GetGlobalById8 as u8, 2, 2, 1,
+        Op::GetById8 as u8, 1, 2, 3, 2,
+        Op::Neq as u8, 0, 0, 1,
+        Op::Ret as u8, 0,
+    ];
+    let plan = |code: &[u8]| comparison(&decode(code).unwrap(), 3);
+    assert_eq!(plan(&code), Some(FIELD_NE));
+    assert_eq!(comparison(&decode(&code).unwrap(), 5), None);
+    for (offset, value) in [
+        (4, 2), (6, 1), (10, 0), (13, 1), (15, 1), (18, 1), (19, 0), (21, 1),
+    ] {
+        let mut bad = code;
+        bad[offset] = value;
+        assert_eq!(plan(&bad), None, "byte {offset}");
+    }
+    let mut bad = code;
+    bad[8] = 0;
+    bad[13] = 0;
+    assert_eq!(plan(&bad), None);
+    let mut bad = code;
+    bad[12] = 0;
+    bad[19] = 0;
+    assert_eq!(plan(&bad), None);
+}
+
+#[test]
+fn field_negation_must_read_the_receiver_and_return_the_negated_value() {
+    use Opcode as Op;
+    let code = [
+        Op::LoadThis as u8, 2,
+        Op::GetById8 as u8, 1, 2, 0, 0,
+        Op::Not as u8, 0, 1,
+        Op::Ret as u8, 0,
+    ];
+    let ins = decode(&code).unwrap();
+    assert_eq!(short_read(&ins, 0, 1), Some(FIELD_NOT));
+    assert_eq!(short_read(&ins, 1, 1), None);
+    assert_eq!(short_read(&ins, 0, 2), None);
+    for (offset, register) in [(4, 1), (6, 1), (9, 2), (11, 1)] {
+        let mut bad = code;
+        bad[offset] = register;
+        assert_eq!(short_read(&decode(&bad).unwrap(), 0, 1), None, "byte {offset}");
+    }
 }
 
 #[test]
@@ -33,7 +118,7 @@ fn only_the_identity_conversion_can_be_skipped() {
         Op::GetByVal as u8, 1, 2, 0,
         Op::Ret as u8, 1,
     ];
-    let plan = |code: &[u8]| array_read(&decode(code).unwrap(), 1, 1);
+    let plan = |code: &[u8]| short_read(&decode(code).unwrap(), 1, 1);
     assert_eq!(plan(&code), Some(FIELD_ARRAY_READ));
     for offset in [3, 4, 6, 8, 10, 11, 13, 14] {
         let mut changed = code;

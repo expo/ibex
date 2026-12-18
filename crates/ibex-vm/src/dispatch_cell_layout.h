@@ -72,10 +72,11 @@
 #  define IBEX_ASSERT(cond) ((void)0)
 #endif
 
-/* @ref LLP 0001#3.4 — measured ARM64 interpreter targets. */
-#if !defined(IBEX_JIT) && defined(__aarch64__) && \
-    (defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || \
-     defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0001#3.4 — on macOS, cold and uncompiled functions use
+ * the same interpreter even when the binary includes the JIT. */
+#if defined(__aarch64__) && \
+    (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+     (!defined(IBEX_JIT) && (defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__))))
 #define IBEX_ARM64_INTERP_FAST_PATHS 1
 #endif
 
@@ -118,6 +119,8 @@
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_COLL_HAS_ITER  (1u << 13)
+#define FLAG_ENTRIES_TOMBSTONE (1u << 13)
 #define FLAG_AB_SHARED      (1u << 15)
 #define FLAG_TA_CUSTOM_PROTO (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
@@ -224,7 +227,6 @@
 #define OFF_COLL_PROTO              8u
 #define OFF_COLL_ENTRIES            12u
 #define OFF_COLL_PROPS              16u
-#define OFF_COLL_CLEAR_EPOCH        20u
 #define OFF_COLL_HT                 24u
 #define OFF_COLL_PAD                28u
 #define SIZE_COLLECTION_CELL        32u

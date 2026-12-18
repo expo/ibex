@@ -57,7 +57,26 @@ fn generate_isa_header() -> String {
     out
 }
 
+// @ref LLP 0003#2 — keep names, shortcodes and lookup tables out of the runtime.
+// The Unicode 17 Basic_Emoji set also includes nine components omitted by emoji-test.
+#[cfg(feature = "intl")]
+fn emoji_strings() {
+    let mut words = std::collections::BTreeSet::new();
+    for emoji in emojis::iter() {
+        words.insert(emoji.as_str());
+        if let Some(tones) = emoji.skin_tones() {
+            words.extend(tones.map(|e| e.as_str()));
+        }
+    }
+    words.extend(["🏻", "🏼", "🏽", "🏾", "🏿", "🦰", "🦱", "🦲", "🦳"]);
+    assert_eq!(words.len(), 3953);
+    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("emoji-17.txt");
+    fs::write(file, words.into_iter().collect::<Vec<_>>().join("\n")).unwrap();
+}
+
 fn main() {
+    #[cfg(feature = "intl")]
+    emoji_strings();
     println!("cargo:rerun-if-changed=src/dispatch.c");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
@@ -85,6 +104,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_iter_next.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
+    println!("cargo:rerun-if-changed=src/dispatch_decimal.h");
     println!("cargo:rerun-if-changed=src/dispatch_direct.h");
     println!("cargo:rerun-if-changed=src/dispatch_initializer.h");
     println!("cargo:rerun-if-changed=src/dispatch_parent.h");
@@ -318,6 +338,10 @@ fn main() {
                 && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
             {
                 build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+                // @ref LLP 0001#3.4 — avoid extra calls on hot dispatch and helper paths.
+                if target_triple == "aarch64-apple-darwin" && env::var_os("CARGO_FEATURE_JIT").is_some() {
+                    build.flag_if_supported("-mno-outline");
+                }
             }
             add_helpers(&mut build);
         }

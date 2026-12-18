@@ -92,6 +92,79 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
 }
 
+/// Use the preceding load as a code-size hint. The generated C checks the actual callee.
+fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
+    use DecodedOp::*;
+    let name = |atom: u16| {
+        ctx.view
+            .string_entry(atom.into())
+            .filter(|s| !s.is_two_byte)
+            .map(|s| s.raw)
+    };
+    let origin = |reg| {
+        for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
+            let defs = crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1;
+            if defs.contains(reg) {
+                return Some(inst.op);
+            }
+            if ctx.fa.label_pcs.contains(&inst.pc) {
+                break;
+            }
+        }
+        None
+    };
+    let maximum = |atom, a0, a1| {
+        if name(atom)? != b"max" {
+            return None;
+        }
+        // For nonnegative IEEE doubles through positive infinity, unsigned bit
+        // order is numeric order. Other values use the ordinary native call.
+        Some((
+            "BID_MATH_MAX",
+            format!(
+                "r{a0} <= UINT64_C(0x7ff0000000000000) && r{a1} <= UINT64_C(0x7ff0000000000000) && ((_nret = r{a0} > r{a1} ? r{a0} : r{a1}), 1)"
+            ),
+        ))
+    };
+    match ctx.fa.insts[index].op {
+        CallProp1 { atom, a0, .. } => match name(atom)? {
+            b"toFixed" => Some((
+                "BID_NUMBER_TO_FIXED",
+                format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)"),
+            )),
+            b"isArray" => Some((
+                "BID_ARRAY_IS_ARRAY",
+                format!("inline_try_array_is_array(vm, cage, r{a0}, &_nret)"),
+            )),
+            _ => None,
+        },
+        Call1 { callee, a0, .. } => {
+            let GetGlobalById { atom, .. } = origin(callee)? else {
+                return None;
+            };
+            match name(atom)? {
+                b"Number" => Some((
+                    "BID_NUMBER_CTOR",
+                    format!("try_short_decimal(vm, r{a0}, &_nret)"),
+                )),
+                b"String" => Some((
+                    "BID_STRING_CTOR",
+                    format!("(r{a0} & PTAG_MASK) == PTAG_STRING && ((_nret = r{a0}), 1)"),
+                )),
+                _ => None,
+            }
+        }
+        CallProp2 { atom, a0, a1, .. } => maximum(atom, a0, a1),
+        CallThis2 { callee, a0, a1, .. } => {
+            let GetById { atom, .. } = origin(callee)? else {
+                return None;
+            };
+            maximum(atom, a0, a1)
+        }
+        _ => None,
+    }
+}
+
 /// Pack a call site for the `ibex_aot_compact_*` helpers (`AOT_SITE_*` in `dispatch_abi.h`).
 /// `x` is the argument count, the atom for `compact_get_id_slow`, or the slot for `store_slot_slow`.
 pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
@@ -399,6 +472,7 @@ pub(super) fn emit_function_inner(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
+    let indexed_walks = crate::indexed_walk::plan(fa);
     let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
@@ -439,7 +513,7 @@ pub(super) fn emit_function_inner(
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
-        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops
+        && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops
         && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
     {
         2
@@ -460,8 +534,13 @@ pub(super) fn emit_function_inner(
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
+    let mut literal_end = None;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        if literal_end == Some(inst_idx) {
+            let _ = writeln!(out, "literal_end_{pc}: ;");
+            literal_end = None;
+        }
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
@@ -471,11 +550,11 @@ pub(super) fn emit_function_inner(
         let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
             top_test: Some(TopTest::Cell { .. }), ..
         }));
-        let mut emit_loop = |out: &mut String, cl| {
-            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
+        let emit_loop = |out: &mut String, cl, helpers: &mut crate::loop_opt::LoopHelpers| {
+            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(helpers));
         };
         if let Some(cl) = counted && captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_preheader_reset(out, inst_idx, plan);
@@ -493,14 +572,25 @@ pub(super) fn emit_function_inner(
         if fa.has_loops && matches!(inst.op, DecodedOp::JLess { .. }) && let Some(module) = module {
             crate::loop_opt::affine::packed::emit(out, &ctx, inst_idx, module);
         }
+        if fa.has_loops && counted.is_none() {
+            crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
+        }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
+            if let Some(module) = module {
+                crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
+            }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            if let Some(walk) = indexed_walks.get(&inst_idx) {
+                walk.emit(out, &ctx);
+            }
+            crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
         }
         if let Some(cl) = counted && !captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
             if chunk.action.is_some() {
@@ -520,10 +610,14 @@ pub(super) fn emit_function_inner(
         if misses.contains(&pc) {
             let _ = writeln!(out, "ordinary_{pc}: ;");
         }
+        if literal_end.is_none() {
+            literal_end = crate::literal::emit_group(out, fa, inst_idx);
+        }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;
         }
         if runs_left > 0 && inst_idx >= run_end
+            && (call_count > 0 || inst_idx == 0)
             && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
         {
             run_end = end;
@@ -934,7 +1028,12 @@ fn emit_inst(
             let _ = writeln!(out, "    {{ const uint8_t *_lo = cage + (uint32_t)r{obj};");
             let _ = writeln!(out, "      if ((r{obj} & PTAG_MASK) == PTAG_STRING || ((r{obj} & PTAG_MASK) == PTAG_OBJECT && _lo[0] == CELL_ARRAY)) {{ uint32_t _l; memcpy(&_l, _lo + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
             let _ = write!(out, "      else {{ uint64_t _lv; if (__builtin_expect(!ibex_aot_get_length(vm, cage, r{obj}, &_lv), 0)) {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_lv = ibex_slow_get_length(vm, r{obj});"), "");
+            // @ref LLP 0032.003#2.1 — resolve and enter a custom length getter as a resumable JS call.
+            let site = call_site(pc, len, dst, 0);
+            ctx.spill(out, live_in, pc);
+            let _ = write!(out, " uint64_t _getter = 0; _lv = ibex_slow_get_length_dispatch(vm, r{obj}, &_getter); int32_t _cst = vm->status; ");
+            let _ = write!(out, "if (_getter && _cst == DISPATCH_OK) _cst = ibex_aot_compact_call_noleaf(vm, fp, _getter, _lv, NULL, {site}, &_lv); ");
+            ctx.check_call(out, inst_idx, pc, live_after);
             let _ = writeln!(out, " }} r{dst} = _lv; }} }}");
         }
         DecodedOp::PutOwnBySlot { obj, slot, val } => {
@@ -1016,6 +1115,19 @@ fn emit_inst(
             emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
+            // @ref LLP 0004#spread-calls-to-javascript-closures — forward guest calls with the caller's continuation.
+            if bid == 254 && argc == 3 {
+                let _ = write!(out, "    if ((r{base} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{base}] == CELL_CLOSURE) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
+            if matches!(bid, 412 | 413 | 415) && argc >= 2 {
+                // @ref LLP 0004#super-constructor-calls — only an object receiver invokes the base.
+                let receiver = base + 1;
+                let _ = write!(out, "    if ((r{receiver} & PTAG_MASK) == PTAG_OBJECT) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
             if bid == 550 && argc == 2 {
                 let b1 = base + 1;
                 let _ = write!(
