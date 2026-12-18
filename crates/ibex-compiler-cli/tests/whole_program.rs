@@ -935,3 +935,21 @@ fn narrower_typed_facts_that_fail_to_type_keep_the_previous_ones() {
         Mode::Output,
     );
 }
+
+#[test]
+fn a_typeof_guard_around_a_definition_keeps_its_functions_known() {
+    check(
+        "typeof-guard",
+        r#"
+        if (typeof P == "undefined") {
+            var P = function (x) { this.x = x; };
+            P.prototype.sum = function (n) { var s = 0; for (var i = 0; i < n; i++) s += this.x; return s; };
+        }
+        if (typeof P == "undefined") { P = null; }
+        function run(n) { var s = 0; for (var i = 0; i < n; i++) { var p = new P(i); s += p.sum(3); } return s; }
+        print(run(10), run(20));
+        "#,
+        "135 570\n",
+        Mode::Output,
+    );
+}

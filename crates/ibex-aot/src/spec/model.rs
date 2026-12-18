@@ -149,6 +149,31 @@ impl Model {
         AVal::Unknown
     }
 
+    fn type_name(&self, v: AVal) -> Option<&'static str> {
+        match v {
+            AVal::Undef => Some("undefined"),
+            AVal::Obj(o) if self.objs[o as usize].fn_id.is_some() => Some("function"),
+            AVal::Obj(_) | AVal::Null => Some("object"),
+            AVal::Num => Some("number"),
+            _ => None,
+        }
+    }
+
+    /// Whether a branch on equal strings or on `typeof` is taken, when its inputs are known.
+    fn string_branch(&self, view: &ModuleView<'_>, op: DecodedOp, regs: &[AVal]) -> Option<bool> {
+        use ibex_bc::spec::{TYPEOF_TAG_IS_OBJECT, TYPEOF_TAG_NEGATE, typeof_tag};
+        let r = |x: u8| regs[x as usize];
+        match op {
+            DecodedOp::JStrictEq { a, b, .. } => same_string(view, r(a), r(b)),
+            DecodedOp::JStrictNeq { a, b, .. } => same_string(view, r(a), r(b)).map(|same| !same),
+            DecodedOp::JTypeOf { src, tag, .. } if tag & !TYPEOF_TAG_NEGATE != TYPEOF_TAG_IS_OBJECT => {
+                let is = typeof_tag(self.type_name(r(src))?) == Some(tag & !TYPEOF_TAG_NEGATE);
+                Some(is == (tag & TYPEOF_TAG_NEGATE == 0))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn fn_of(&self, v: AVal) -> Option<u32> {
         match v {
             AVal::Obj(o) => self.objs[o as usize].fn_id,
@@ -277,6 +302,7 @@ impl Model {
             let op = inst.op;
             // Follow forward jumps whose condition is known; never loop.
             let fwd = |t: usize| pc_idx.get(&t).copied().filter(|&j| j > i - 1);
+            let taken = self.string_branch(view, op, &regs);
             match op {
                 DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
                     if let Some(j) = fwd(target) {
@@ -290,6 +316,14 @@ impl Model {
                         && b == want
                         && let Some(j) = fwd(target)
                     {
+                        i = j;
+                    }
+                    continue;
+                }
+                DecodedOp::JStrictEq { target, .. } | DecodedOp::JStrictNeq { target, .. } | DecodedOp::JTypeOf { target, .. }
+                    if taken.is_some() =>
+                {
+                    if taken == Some(true) && let Some(j) = fwd(target) {
                         i = j;
                     }
                     continue;
@@ -315,23 +349,10 @@ impl Model {
                 DecodedOp::LoadTrue(d) => set = Some((d, AVal::Known(true))),
                 DecodedOp::LoadFalse(d) => set = Some((d, AVal::Known(false))),
                 DecodedOp::TypeOf { dst, src } => {
-                    let name = match r(src) {
-                        AVal::Undef => Some("undefined"),
-                        AVal::Obj(o) if self.objs[o as usize].fn_id.is_some() => Some("function"),
-                        AVal::Obj(_) | AVal::Null => Some("object"),
-                        AVal::Num => Some("number"),
-                        _ => None,
-                    };
-                    set = Some((dst, name.map_or(AVal::Unknown, AVal::Type)));
+                    set = Some((dst, self.type_name(r(src)).map_or(AVal::Unknown, AVal::Type)));
                 }
                 DecodedOp::Eq { dst, a, b } | DecodedOp::StrictEq { dst, a, b } => {
-                    set = Some((dst, match (r(a), r(b)) {
-                        (AVal::Str(x), AVal::Str(y)) => AVal::Known(view.string_to_rust(x) == view.string_to_rust(y)),
-                        (AVal::Type(t), AVal::Str(y)) | (AVal::Str(y), AVal::Type(t)) => {
-                            AVal::Known(view.string_to_rust(y).as_deref() == Some(t))
-                        }
-                        _ => AVal::Unknown,
-                    }));
+                    set = Some((dst, same_string(view, r(a), r(b)).map_or(AVal::Unknown, AVal::Known)));
                 }
                 DecodedOp::LoadZero(d)
                 | DecodedOp::LoadI8 { dst: d, .. }
@@ -467,6 +488,14 @@ impl Model {
 
         }
         ret
+    }
+}
+
+fn same_string(view: &ModuleView<'_>, a: AVal, b: AVal) -> Option<bool> {
+    match (a, b) {
+        (AVal::Str(x), AVal::Str(y)) => Some(view.string_to_rust(x) == view.string_to_rust(y)),
+        (AVal::Type(t), AVal::Str(y)) | (AVal::Str(y), AVal::Type(t)) => Some(view.string_to_rust(y).as_deref() == Some(t)),
+        _ => None,
     }
 }
 

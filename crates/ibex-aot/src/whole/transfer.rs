@@ -514,10 +514,6 @@ impl Solver<'_> {
             Eq { dst, a, b } | Neq { dst, a, b } | StrictEq { dst, a, b } | StrictNeq { dst, a, b } => {
                 let strict = matches!(op, StrictEq { .. } | StrictNeq { .. });
                 let not = matches!(op, Neq { .. } | StrictNeq { .. });
-                let typed = [(a, b), (b, a)].into_iter().find_map(|(x, y)| match (st.conds[x as usize], &self.types.get(reg(st, y)).strs) {
-                    (Some((Cond::TypeName(r), _)), Strs::Of(n)) if n.len() == 1 => ibex_bc::spec::typeof_tag(self.name(n[0])).map(|t| Cond::TypeOf(r, t)),
-                    _ => None,
-                });
                 if !strict {
                     let (x, y) = (self.types.get(reg(st, a)).clone(), self.types.get(reg(st, b)).clone());
                     for (p, q, v) in [(&x, &y, a), (&y, &x, b)] {
@@ -526,17 +522,8 @@ impl Solver<'_> {
                         }
                     }
                 }
-                let cond = typed.unwrap_or(Cond::Cmp(Cmp::Eq { strict }, a, b));
-                let x = self.types.get(reg(st, a));
-                let y = self.types.get(reg(st, b));
-                let truth = match (&x.strs, &y.strs) {
-                    (Strs::Of(xs), Strs::Of(ys)) if x.bits == STR && y.bits == STR && !x.is_obj() && !y.is_obj() => {
-                        if xs.len() == 1 && xs == ys { Some(true) }
-                        else if !xs.iter().any(|k| ys.contains(k)) { Some(false) }
-                        else { None }
-                    }
-                    _ => None,
-                };
+                let cond = self.typeof_test(st, a, b).unwrap_or(Cond::Cmp(Cmp::Eq { strict }, a, b));
+                let truth = self.same_string(st, a, b);
                 let t = self.types.bits(match truth { Some(v) if v != not => TRUE, Some(_) => FALSE, None => BOOL });
                 st.set(dst, t);
                 st.conds[dst as usize] = (!mentions(cond, dst)).then_some((cond, not));
@@ -905,6 +892,27 @@ impl Solver<'_> {
 
     // ---- branches ------------------------------------------------------------------------
 
+    /// What the equality of `typeof x` in one register and a literal name in the other says about `x`.
+    fn typeof_test(&self, st: &State, a: u8, b: u8) -> Option<Cond> {
+        [(a, b), (b, a)].into_iter().find_map(|(x, y)| match (st.conds[x as usize], &self.types.get(st.regs[y as usize]).strs) {
+            (Some((Cond::TypeName(r), _)), Strs::Of(n)) if n.len() == 1 => ibex_bc::spec::typeof_tag(self.name(n[0])).map(|t| Cond::TypeOf(r, t)),
+            _ => None,
+        })
+    }
+
+    /// Whether two registers hold the same string, when their known values decide it.
+    fn same_string(&self, st: &State, a: u8, b: u8) -> Option<bool> {
+        let (x, y) = (self.types.get(st.regs[a as usize]), self.types.get(st.regs[b as usize]));
+        match (&x.strs, &y.strs) {
+            (Strs::Of(xs), Strs::Of(ys)) if x.bits == STR && y.bits == STR && !x.is_obj() && !y.is_obj() => {
+                if xs.len() == 1 && xs == ys { Some(true) }
+                else if !xs.iter().any(|k| ys.contains(k)) { Some(false) }
+                else { None }
+            }
+            _ => None,
+        }
+    }
+
     /// Narrow `st` by the jump `op` being `taken`. `false` when that cannot happen.
     pub(crate) fn branch(&mut self, st: &mut State, op: DecodedOp, taken: bool) -> bool {
         match op {
@@ -913,8 +921,14 @@ impl Solver<'_> {
             JLess { a, b, .. } | JLessN { a, b, .. } => self.assume(st, Cond::Cmp(Cmp::Lt, a, b), taken),
             IncAndJLessN { ra, rb, .. } => self.assume(st, Cond::Cmp(Cmp::Lt, ra, rb), taken),
             JLeN { a, b, .. } => self.assume(st, Cond::Cmp(Cmp::Le, a, b), taken),
-            JStrictEq { a, b, .. } => self.assume(st, Cond::Cmp(Cmp::Eq { strict: true }, a, b), taken),
-            JStrictNeq { a, b, .. } => self.assume(st, Cond::Cmp(Cmp::Eq { strict: true }, a, b), !taken),
+            JStrictEq { a, b, .. } | JStrictNeq { a, b, .. } => {
+                let eq = taken == matches!(op, JStrictEq { .. });
+                if self.same_string(st, a, b) == Some(!eq) {
+                    return false;
+                }
+                let cond = self.typeof_test(st, a, b).unwrap_or(Cond::Cmp(Cmp::Eq { strict: true }, a, b));
+                self.assume(st, cond, eq)
+            }
             JStrictEqI8 { a, imm, .. } | JStrictNeqI8 { a, imm, .. } => {
                 let eq = taken == matches!(op, JStrictEqI8 { .. });
                 let v = i64::from(imm);
