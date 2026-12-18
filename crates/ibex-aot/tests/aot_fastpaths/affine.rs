@@ -535,7 +535,6 @@ fn countdown_prefix_cannot_snapshot_a_carried_argument() {
     );
 }
 
-
 #[test]
 fn nested_word_writes_replay_from_the_original_state() {
     let source = r#"
@@ -577,6 +576,7 @@ fn nested_word_writes_replay_from_the_original_state() {
           if(mode===13) factors[width-1]=268435456;
           if(mode===14) d.length=2*width-1;
           if(mode===15) a[0]=268435455;
+          if(mode===16) for(i=0;i<width;++i) a[i]=factors[i]=268435455-i;
           var src={data:a,width:width,blend:blend}, dst={data:d};
           for(var j=0;j<count;++j) apply(src,dst,factors);
           console.log(d.join(','));
@@ -604,7 +604,7 @@ fn nested_word_writes_replay_from_the_original_state() {
           console.log(events.join(','),dst.data.join(','));
         }
         effects();
-        for(var mode=0;mode<=15;mode++) exercise(6,mode,4);
+        for(var mode=0;mode<=16;mode++) exercise(6,mode,4);
         for(var i=0;i<3;i++) exercise(i,0,2);
     "#;
     let ibc = compile_js(source);
