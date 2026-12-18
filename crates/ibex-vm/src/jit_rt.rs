@@ -90,6 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
+    + 2 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -236,6 +237,10 @@ pub enum JitHelperId {
     StringFold,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     TryInlineCharge,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RecordTree,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    CompactPair,
 }
 
 #[cfg(feature = "jit")]
@@ -245,6 +250,8 @@ mod string_fold;
 
 #[cfg(feature = "jit")]
 mod batch;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod tree;
 #[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
 
@@ -258,15 +265,21 @@ unsafe extern "C" fn try_old_batch(
     suffix: u32,
     bytes: u32,
 ) -> u64 {
-    use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
-    let tag = Value(tag);
-    if !tag.is_string()
-        || vm.heap.is_nursery(vm.state.array_proto)
-        || vm.heap.is_nursery(vm.state.object_proto)
-    {
-        return 0;
-    }
+    reserve_batch::<false>(&mut vm, Value(tag), prefix, suffix, bytes, true)
+}
+
+// @ref LLP 0032.003#2.3 — the reservation and its one immutable string
+// must stay in the same generation. Neither allocator may collect.
+#[cfg(feature = "jit")]
+fn reserve_batch<const NURSERY: bool>(
+    vm: &mut Vm, tag: Value, prefix: u32, suffix: u32, bytes: u32, allow_old: bool,
+) -> u64 {
+    use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
+    if !tag.is_string() { return 0; }
+    let old_safe = !vm.heap.is_nursery(vm.state.array_proto)
+        && !vm.heap.is_nursery(vm.state.object_proto);
+    if !NURSERY && !old_safe { return 0; }
     let Some(middle) = tag.as_ptr() else { return 0 };
     // Empty module slots must still be initialized by the usual LoadStr.
     let id = vm.state.cur_module_id as usize;
@@ -300,13 +313,21 @@ unsafe extern "C" fn try_old_batch(
 
     let size = string_inline_size(len);
     let total = size + bytes as usize;
-    let vm = &mut *vm;
     let Some(module) = vm.modules.get_mut(id) else { return 0 };
     let heap = &mut vm.heap;
-    if !module.batch_sample.allow(heap, total) {
-        return 0;
-    }
-    let Some(start) = heap.try_alloc_old(total) else { return 0 };
+    let start = if old_safe && allow_old && module.batch_sample.allow(heap, total) {
+        heap.try_alloc_old(total)
+    } else {
+        None
+    };
+    let start = match start {
+        Some(p) => p,
+        None if NURSERY && total <= vm.state.nursery_end.saturating_sub(heap.nursery_ptr) as usize => {
+            let Some(p) = heap.try_alloc_nursery(total) else { return 0 };
+            p
+        }
+        None => return 0,
+    };
     // SAFETY: size covers the header, payload and alignment. The compiled
     // loop fills exactly the rest of the span, with no possible side exits.
     let dst = heap.ptr_to_raw(start).cast::<StringInlineCell>();
@@ -756,6 +777,18 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    fn ibex_jit_compact_call_site(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        site: u64,
+        out_ret: *mut u64,
+        cv: u64,
+        tv: u64,
+        args: *const u64,
+    ) -> i32;
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
     fn ibex_jit_compact_call_noleaf(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -769,6 +802,9 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_jit_pair_site(vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out: *mut u64, cv: u64, first: u64, second: u64) -> i32;
     fn ibex_jit_compact_construct(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -1002,6 +1038,9 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_compact_get_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_put_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_call_reg_noleaf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        SyncPtr(ibex_jit_compact_call_site as *const core::ffi::c_void),
+        #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
         SyncPtr(ibex_jit_compact_call_noleaf as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_construct as *const core::ffi::c_void),
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
@@ -1062,6 +1101,10 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(string_fold::run as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         SyncPtr(slow::try_inline_charge as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(tree::run as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
@@ -1257,64 +1300,9 @@ fn short_concat_reuses_both_additions_only_until_heap_sync() {
 }
 
 #[cfg(all(test, feature = "jit"))]
-fn try_string_number(vm: &mut Vm, n: f64) -> Option<Value> {
-    let mut out = Value::UNDEFINED.raw();
-    let arg = Value::from_f64(n).raw();
-    // SAFETY: the single argument and result are live through this non-collecting call.
-    let hit = unsafe {
-        ibex_try_call_native_fast(
-            vm.state.as_ptr(),
-            vm.state.cage_base,
-            crate::builtin_ids::BuiltinId::StringCtor as u32,
-            Value::UNDEFINED.raw(),
-            &arg,
-            1,
-            &mut out,
-        )
-    };
-    (hit != 0).then_some(Value(out))
-}
-
-#[cfg(feature = "jit")]
-#[test]
-fn aot_decimal_checks_space_and_preserves_weak_offsets_on_retry() {
-    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
-    let fraction = 1.0 / 3.0;
-    assert_eq!(try_string_number(&mut vm, fraction), None);
-    vm.state.aot_depth = 1;
-    let base = vm.state.nursery_ptr;
-    let end = vm.state.nursery_end;
-    vm.state.concat_keys = [1, 2];
-    vm.state.gc_stress = 1;
-    assert_eq!(try_string_number(&mut vm, fraction), None);
-    vm.state.gc_stress = 0;
-    vm.state.str_append_ext_id = 0;
-    assert_eq!(try_string_number(&mut vm, fraction), None);
-    vm.state.str_append_ext_id = u32::MAX;
-    let full = 1e-6_f64.next_up();
-    assert_eq!(try_string_number(&mut vm, -full), None);
-    vm.state.nursery_end = base + 39;
-    assert_eq!(try_string_number(&mut vm, full), None);
-    assert_eq!(vm.state.nursery_ptr, base);
-    assert_eq!(vm.state.concat_keys, [1, 2]);
-    vm.state.nursery_end = base + 40;
-    let v = try_string_number(&mut vm, full).unwrap();
-    assert_eq!(vm.state.concat_keys, [0; 2]);
-    assert_eq!(vm.state.nursery_ptr, base + 40);
-    vm.state.nursery_end = end;
-    assert_eq!(vm.format_value(v), crate::string::js_f64_to_string(full));
-    for n in [fraction, -fraction, 1e-9, 1e21, f64::MAX, f64::MIN_POSITIVE] {
-        let v = try_string_number(&mut vm, n).unwrap();
-        assert_eq!(vm.format_value(v), crate::string::js_f64_to_string(n));
-    }
-    vm.state.aot_depth = 0;
-    let mut small = Vm::new(crate::VmConfig {
-        max_heap_bytes: 32 * 1024 * 1024,
-        ..Default::default()
-    }).unwrap();
-    small.state.aot_depth = 1;
-    assert_eq!(try_string_number(&mut small, fraction), None);
-}
+mod decimal_tests;
+#[cfg(all(test, feature = "jit"))]
+use decimal_tests::try_string_number;
 
 #[cfg(feature = "jit")]
 #[test]

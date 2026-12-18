@@ -27,6 +27,8 @@ pub mod leaf_cache;
 mod leaf_link;
 mod cc;
 mod literal;
+mod map_filter;
+mod edit_distance;
 pub mod loop_opt;
 pub mod loop_opt_call;
 mod loop_opt_grid;
@@ -361,6 +363,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     for unused in ["parameter", "variable", "but-set-variable", "label"] {
         let _ = writeln!(out, "#pragma GCC diagnostic ignored \"-Wunused-{unused}\"");
     }
+    out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
+    out.push_str(include_str!("fixed_two.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers

@@ -104,6 +104,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_iter_next.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
+    println!("cargo:rerun-if-changed=src/dispatch_decimal.h");
     println!("cargo:rerun-if-changed=src/dispatch_direct.h");
     println!("cargo:rerun-if-changed=src/dispatch_initializer.h");
     println!("cargo:rerun-if-changed=src/dispatch_parent.h");
@@ -337,6 +338,10 @@ fn main() {
                 && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
             {
                 build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+                // @ref LLP 0001#3.4 — avoid extra calls on hot dispatch and helper paths.
+                if target_triple == "aarch64-apple-darwin" && env::var_os("CARGO_FEATURE_JIT").is_some() {
+                    build.flag_if_supported("-mno-outline");
+                }
             }
             add_helpers(&mut build);
         }

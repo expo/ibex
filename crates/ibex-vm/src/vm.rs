@@ -223,8 +223,7 @@ pub struct Vm {
     pub slow_put_by_id_cnt: u64,
     pub slow_new_obj_cnt: u64,
     pub slow_call_cnt: u64,
-    pub slow_budget_cnt: u64,
-    pub spec_pics: Vec<(u32, Box<[crate::abi::Pic4]>)>, // PIC arrays of `spec_rt` regions
+    pub slow_budget_cnt: u64, pub spec_pics: Vec<(u32, Box<[crate::abi::Pic4]>)>, // PIC arrays of `spec_rt` regions
     pub slow_stats: crate::slow_stats::SlowStats,
     pub pause_pending: bool,
     pub nested_overdraw_used: u64,
@@ -474,6 +473,8 @@ impl Vm {
             wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
             #[cfg(feature = "jit")]
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -604,8 +605,7 @@ impl Vm {
             slow_put_by_id_cnt: 0,
             slow_new_obj_cnt: 0,
             slow_call_cnt: 0,
-            slow_budget_cnt: 0,
-            spec_pics: Vec::new(),
+            slow_budget_cnt: 0, spec_pics: Vec::new(),
             slow_stats: crate::slow_stats::SlowStats::from_env(),
             pause_pending: false,
             nested_overdraw_used: 0,
