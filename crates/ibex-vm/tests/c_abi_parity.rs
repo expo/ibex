@@ -1045,3 +1045,50 @@ int main(void) {
     let _ = std::fs::remove_file(&rel_bin);
     assert!(rel_status.success(), "release ptr > end fail-closed probe failed");
 }
+
+#[test]
+fn aot_instanceof_hits_every_rust_cache_bucket() {
+    // JS results alone cannot distinguish an inline hit from a successful runtime fallback.
+    let src = format!(
+        r#"
+#include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
+#include "dispatch_aot_inline.h"
+
+int main(void) {{
+    enum {{ RHS = 32, PROPS = 64, LHS = 96, PROTO = 128, LEN = {} }};
+    InstanceOfEntry entries[LEN] = {{0}};
+    VmState vm = {{ .instanceof_cache = entries, .function_proto = 160, .proto_epoch = 1 }};
+    uint8_t cage[192] = {{0}};
+    cage[RHS] = CELL_CLOSURE;
+    memcpy(cage + RHS + OFF_CL_PROTO, &vm.function_proto, 4);
+    memcpy(cage + RHS + OFF_CL_PROPS, &(uint32_t){{PROPS}}, 4);
+    memcpy(cage + PROPS, &(uint32_t){{CELL_OBJECT | (1u << 16)}}, 4);
+    memcpy(cage + PROPS + OFF_OBJ_SLOTS, &(uint32_t){{PROTO | STAG_OBJECT}}, 4);
+    cage[LHS] = CELL_OBJECT;
+    memcpy(cage + LHS + OFF_OBJ_PROTO, &(uint32_t){{PROTO}}, 4);
+    cage[PROTO] = CELL_OBJECT;
+    for (uint32_t shape = 1; shape <= LEN; shape++) {{
+        memcpy(cage + PROPS + OFF_HDR_EXTRA, &shape, 4);
+        uint32_t idx = (shape * 2654435761u) & (LEN - 1);
+        entries[idx] = (InstanceOfEntry){{
+            .rhs_props_shape = shape, .proto_epoch = vm.proto_epoch,
+            .flags = 1, .rhs_proto = vm.function_proto
+        }};
+        uint32_t result = 0;
+        if (!aot_instanceof_direct(&vm, cage, PTAG_OBJECT | LHS, PTAG_OBJECT | RHS, &result)
+            || result != 1) return idx + 1;
+    }}
+    return 0;
+}}
+"#,
+        ibex_vm::abi::INSTANCEOF_CACHE_LEN
+    );
+    let bin = compile_c_probe(&src, "instanceof");
+    let status = Command::new(&bin).status().unwrap();
+    let _ = std::fs::remove_file(bin);
+    assert!(
+        status.success(),
+        "inline miss (exit code = bucket + 1): {status}"
+    );
+}
