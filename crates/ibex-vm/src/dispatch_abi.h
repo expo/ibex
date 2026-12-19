@@ -643,10 +643,21 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
                 *out_sv = (((uint32_t)i) << 3) | STAG_SMI;
                 return 1;
             }
+#if !defined(IBEX_INTERPRETER_NO_FRAC_PACK) && !defined(IBEX_JIT)
+            /* The same fractions as below, in fewer bytes: this is inlined at every store. */
+            if (i == 0) {
+                double t = d * 0x1p28;
+                i = (int32_t)t;
+                if (i > 0 && (double)i == t) {
+                    *out_sv = ((uint32_t)i << 3) | 0x80000007u;
+                    return 1;
+                }
+            }
+#endif
         }
 #endif
 /* JIT code decodes only the five singleton immediates, so its slots keep boxed fractions. */
-#if !defined(IBEX_INTERPRETER_NO_FRAC_PACK) && !defined(IBEX_JIT)
+#if IBEX_HAVE_JSCVT && !defined(IBEX_INTERPRETER_NO_FRAC_PACK) && !defined(IBEX_JIT)
         /* For 0 < d < 1, adding 2^24 rounds d to a multiple of 2^-28 and leaves that
            multiple in the low mantissa bits. */
         if (v - 1u < UINT64_C(0x3fefffffffffffff)) {
