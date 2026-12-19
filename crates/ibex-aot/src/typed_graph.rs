@@ -88,6 +88,7 @@ static TyRet ng_call(VmState *vm, CallFrame *fp, uint32_t tv, uint32_t fuel) {{
     if (ty_interned && ibex_aot_ty_allowed(vm,TY_ARGS) == ty_serial && vm->cur_module_id == ty_module &&
         !ty_stat[{stat}].general && ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{dynamic}) &&
         ty_certify_{id}(vm,tv,&refs)) ret = ng_try(vm,&refs,fuel-1u);
+    ty_owed = 0u; /* the next ordinary entry must not pay for these checks */
     TY_UNLOCK();
     return ret;
 }}
