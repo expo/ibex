@@ -64,6 +64,7 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
         return 0;
     }
     vm.slow_budget_cnt += 1;
+    vm.heap.release_retained_old();
     let spent = vm.state.fuel_slice_granted.saturating_sub(budget);
     vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(spent as u64);
     vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;

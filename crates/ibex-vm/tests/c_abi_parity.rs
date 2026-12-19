@@ -50,6 +50,7 @@ fn compile_c_probe(c_src: &str, name: &str) -> PathBuf {
         .arg("-Wall")
         .arg("-Wextra")
         .arg("-Wno-unused-function")
+        .args(cfg!(feature = "jit").then_some("-DIBEX_INTERPRETER_NO_FRAC_PACK"))
         .arg("-I")
         .arg(&src_dir)
         .arg(&c_path)
@@ -77,6 +78,10 @@ fn dispatch_abi_h_constants_and_ept_value_helpers_match_verified_rust_cores() {
 #include <stdio.h>
 #include <stdlib.h>
 #include "dispatch_abi.h"
+#include "dispatch_fast_inline.h"
+uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {{ return unpack_sv(cage, sv); }}
+#include "dispatch_aot_inline.h"
+#undef unpack_sv
 
 /* 1. Compile-time _Static_assert parity against Verus-verified Rust value_core & ept_core. */
 _Static_assert(CANONICAL_NAN_BITS == UINT64_C({CANONICAL_NAN_BITS}), "CANONICAL_NAN_BITS drift");
@@ -130,7 +135,7 @@ _Static_assert(sizeof(EptEntry)   == {ept_entry_size}u,     "sizeof(EptEntry) dr
  *   W <handle>               : ept_resolve_buffer_rw -> "<ok> <tag_ptr_idx> <len>"
  *   T <handle> <byte_off>    : ept_resolve_typed_array_ro / rw -> "<ok_ro> <avail_ro> <ok_rw> <avail_rw>"
  *   P <val_u64_hex>          : pack_sv_noalloc -> "<ok> <sv_hex>"
- *   U <sv_u32_hex>           : unpack_sv -> "<val_hex>"
+ *   U <sv_u32_hex>           : unpack_sv and aot_unpack_sv -> "<val_hex> <val_hex>"
  */
 static uint8_t dummy_backing[256][16];
 
@@ -213,7 +218,7 @@ int main(void) {{
             uint32_t sv = 0;
             if (scanf("%x", &sv) != 1) return 2;
             uint64_t v = unpack_sv(NULL, sv);
-            printf("U %016" PRIx64 "\n", v);
+            printf("U %016" PRIx64 " %016" PRIx64 "\n", v, aot_unpack_sv(NULL, sv));
         }} else {{
             return 3;
         }}
@@ -374,6 +379,12 @@ int main(void) {{
 
     // Differential parity for pack_sv_noalloc against ibex_value::SmallValue::try_pack_inline.
     let pack_values = [
+        Value::from_f64(2f64.powi(-28)),
+        Value::from_f64(1.0 - 2f64.powi(-28)),
+        Value::from_f64(0.5),
+        Value::from_f64(0.1),
+        Value::from_f64(-0.5),
+        Value::from_f64(2f64.powi(-29)),
         Value::from_f64(0.0),
         Value::from_f64(-0.0),
         Value::NAN,
@@ -424,6 +435,9 @@ int main(void) {{
 
     // Differential parity for unpack_sv (all non-BoxedDouble SmallValues).
     let unpack_values = [
+        SmallValue(0x8000_000f),
+        SmallValue(0xc000_0007),
+        SmallValue(0xffff_ffff),
         SmallValue::EMPTY,
         SmallValue::UNDEFINED,
         SmallValue::NULL,
@@ -458,7 +472,7 @@ int main(void) {{
     for sv in unpack_values.into_iter().chain(pointers) {
         script.push_str(&format!("U {:08x}\n", sv.0));
         let v = sv.unpack_inline().expect("non-BoxedDouble SmallValue");
-        expected_lines.push(format!("U {:016x}", v.raw()));
+        expected_lines.push(format!("U {:016x} {:016x}", v.raw(), v.raw()));
     }
 
     let mut child = Command::new(&bin)

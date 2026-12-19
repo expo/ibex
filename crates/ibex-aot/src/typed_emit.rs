@@ -85,6 +85,7 @@ pub(crate) struct Graph {
     pub(crate) decls: String,
     /// Everything else. A build with several C files compiles it once.
     pub(crate) code: String,
+    pub(crate) certified: Option<(u32, bool)>, // the certified loop, and whether `ng_call` can enter it
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -104,7 +105,7 @@ fn emit(
         (id, !plan.owner.contains_key(&id) && (b.has_dyn || b.callees.contains(&id)))
     }).collect(), decls: include_str!("typed_entry.h").to_owned(),
         // Bodies declare every register and argument, used or not.
-        code: "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n".to_owned() };
+        code: "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n".to_owned(), certified: None };
     let out = &mut graph.code;
     let any_dyn_root = |start: u32| -> bool {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![start]);
@@ -219,7 +220,7 @@ static uint32_t ty_nslot[TY_NC+1], ty_dslot[TY_ND+1], ty_pd[TY_NC+1][TY_NF];
 static uint64_t ty_nkey[TY_NC+1];
 /* Allocation: final constructor shape, prototype and inline capacity, per class. */
 static uint32_t ty_cs[TY_NC+1], ty_cp[TY_NC+1], ty_cc[TY_NC+1], ty_xpv[TY_NC+1], ty_pv[TY_NC+1];
-static uint8_t ty_xok[TY_NC+1], ty_iok[TY_NC+1];
+static uint8_t ty_xok[TY_NC+1], ty_iok[TY_NC+1]; static uint32_t ty_ipv[TY_NC+1]; /* ty_pv, or 1 before ty_iok */
 /* Classes whose instances take several shapes: each shape met gets an entry with the slot of
    every class field (255 when absent) and the entry each added field leads to. */
 #define TY_MAP 65536u
@@ -431,8 +432,11 @@ static CallFrame *ty_top;
             out.push_str(&cbodies[&id].code.replace(&link_pat, l_ty).replace("TYF_", "tyc_").replace("TYC_", "tl_").replace("TYDYN", "ty_dyn"));
         }
     }
+    let links = cert.filter(|_| plan.native_graph).and_then(|(cp, bodies)| crate::typed::graph::emit(plan, cp, all, bodies));
+    graph.certified = cert.map(|(cp, _)| (cp.root_id, links.is_some()));
     if let Some((cp, _)) = cert {
-        emit_certifier(out, cp);
+        emit_certifier(out, cp, links.is_some());
+        out.push_str(links.as_deref().unwrap_or_default());
     }
     if any_dyn {
         for v in ["ty", "tg"] {
@@ -492,8 +496,9 @@ static CallFrame *ty_top;
             deps.iter().map(|w| format!("{w},")).collect::<String>(),
             deps.len()
         );
-        // Fuel that pays for the checks of an entry.
-        let pays = 128 + 8 * deps.len();
+        // An entry must use the fuel that pays for its checks, except in whole-program builds.
+        let idle = format!("||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{}u)", 128 + 8 * deps.len());
+        let idle = if plan.native_graph { "" } else { &idle };
         let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
         let _ = writeln!(
             out,
@@ -504,7 +509,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
     uint64_t spent=vm->fuel_spent;
     ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    if(st==INT32_MIN||ty_cur->misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
+    if(st==INT32_MIN||ty_cur->misses{idle})ty_hold(&vm->funcs[{id}]);
     TY_UNLOCK();
     return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"
@@ -636,7 +641,12 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
             );
             continue;
         };
-        let call_expr = if is_cert_root {
+        if is_cert_root && links.is_some() {
+            crate::typed::graph::entry(out, id, plan.batch_need[&id], r, nd);
+        }
+        let call_expr = if is_cert_root && links.is_some() {
+            format!("ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):ng_entry(vm,fp,tv,a)")
+        } else if is_cert_root {
             format!("(!ty_stat[{r}].general&&ty_certify_{id}(vm,tv))?tycr_{id}(vm,fp,tv,a):(ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):tyr_{id}(vm,fp,tv,a))")
         } else {
             format!("ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):tyr_{id}(vm,fp,tv,a)")
@@ -1091,6 +1101,7 @@ pub(crate) fn helpers(
     special_loop: impl Fn(&FuncAnalysis) -> bool,
     ordinary: impl Fn() -> usize,
     copy: impl Fn(u32, Start) -> String,
+    native_graph: bool,
 ) -> Graph {
     let all: Vec<Option<FuncAnalysis>> = (0..view.header.num_functions).map(|id| analyze_function(view, id).ok()).collect();
     // Ordinary code keeps a loop it already replaces with a faster one.
@@ -1237,6 +1248,7 @@ pub(crate) fn helpers(
         use_ctx: false,
         root_cls: None,
         inits,
+        native_graph,
     };
     let mut bodies: BTreeMap<u32, Body>;
     loop {
@@ -1429,7 +1441,8 @@ pub(crate) fn helpers(
             (id, (text, cost))
         })
         .collect();
-    let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
+    let scale = if plan.native_graph { 4 } else { 1 }; // a whole-program build spends more compile time
+    let (roots, live) = affordable(&plan, &bodies, &copies, roots, scale * (30_000 + ordinary() / 2));
     let cert = infer_cert(view, &all, &plan, &bodies, &roots);
     let cbodies: Option<BTreeMap<u32, Body>> = cert.as_ref().and_then(|cp| {
         let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));

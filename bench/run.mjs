@@ -81,7 +81,11 @@ function detectEngines(includeJit) {
   }
   if (bunBin && existsSync(bunBin)) {
     engines.bun = { bin: bunBin };
-    engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    // Older Bun releases only package JS and run it through JSC.
+    const help = spawnSync(bunBin, ['build', '--help'], { encoding: 'utf8' });
+    if (help.status === 0 && /^\s*--aot\s/m.test(help.stdout)) {
+      engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    }
   }
   if (nodeBin && existsSync(nodeBin)) {
     engines.node = { bin: nodeBin };
@@ -154,7 +158,7 @@ function prepare(workDir, id, body, eng, engine) {
   let args;
   if (eng === 'ibex3-aot') args = ['--aot', js, '-o', bin];
   else if (eng === 'static-hermes') args = ['-O', '-o', bin, js];
-  else if (eng === 'bun-aot') args = ['build', '--compile', js, '--outfile', bin];
+  else if (eng === 'bun-aot') args = ['build', '--compile', '--aot', js, '--outfile', bin];
   else throw new Error(`Unknown compiler for ${eng}`);
   return { cmd: bin, args: [], bytes: compile(bin, args) };
 }

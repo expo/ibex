@@ -220,8 +220,9 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
     ) else {
         return;
     };
-    let leaf_cap = leaf_entries.len().max(4);
-    let node_cap = node_entries.len().max(4);
+    let cap_for = |n: usize| if n == 0 { 4 } else { (n + 1) & !1 };
+    let leaf_cap = cap_for(leaf_entries.len());
+    let node_cap = cap_for(node_entries.len());
     let Some(packed) = leaf
         .arrays
         .iter()
@@ -298,11 +299,66 @@ pub(crate) fn emit(out: &mut String, view: &ModuleView<'_>, fa: &FuncAnalysis) {
         _size += _sv_bytes{i} + (uint64_t)SIZE_ARRAY_CELL;"
         );
     }
+    // @ref LLP 0004#recursive-object-literals — only publish
+    // old groups with no nursery references. The only fresh cells so far
+    // are flat strings, so their prefix needs no internal pointer fixups.
     out.push_str(
         "        uint64_t _bytes = _size * _leaves + (uint64_t)_internal * _node_bytes;
+        if (vm->nursery_ptr > vm->nursery_end || _bytes > vm->nursery_size) break;
+        uint32_t _prefix = vm->nursery_ptr - _saved;
         uint32_t _cursor = vm->nursery_ptr;
-        if (_cursor > vm->nursery_end || _bytes > vm->nursery_end - _cursor) break;
-        vm->nursery_ptr += (uint32_t)_bytes;
+        int _closed = _bytes >= 1024u &&
+            vm->object_proto - vm->nursery_start >= vm->nursery_size &&
+            vm->array_proto - vm->nursery_start >= vm->nursery_size;
+        for (unsigned j = 0; _closed && j < 2; ++j) {
+            const ObjTmplEntry *tmpl = j ? _node : _leaf;
+            for (unsigned k = 0; k < tmpl->slot_count; ++k) {
+                uint32_t tag = tmpl->slots[k] & STAG_MASK;
+                if (tag != STAG_IMMEDIATE && tag != STAG_SMI) _closed = 0;
+            }
+        }\n",
+    );
+    let texts = leaf
+        .fields
+        .iter()
+        .chain(&node.fields)
+        .filter_map(|(_, v)| match v {
+            Input::Text(t) => Some(*t),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    // Only the suffix starting at the first retained flat string can
+    // escape. Earlier concatenation temporaries have no incoming edges.
+    // An empty operand may alias an existing string, including a young
+    // argument outside our transaction, so check the full range first.
+    out.push_str("        uint32_t _live = vm->nursery_ptr;\n");
+    for t in &texts {
+        let _ = writeln!(
+            out,
+            "        if ((uint32_t)_text{t} - _saved < _prefix) {{
+            if ((uint32_t)_text{t} < _live) _live = (uint32_t)_text{t};
+        }} else if ((uint32_t)_text{t} - vm->nursery_start < vm->nursery_size) _closed = 0;"
+        );
+    }
+    out.push_str("        _prefix = vm->nursery_ptr - _live;
+        uint32_t _old = _closed ? ibex_aot_reserve_group(vm, (uint32_t)_bytes + _prefix) : 0;
+        if (_old) {
+            memcpy(cage + _old, cage + _live, _prefix);
+            vm->concat_keys[0] = vm->concat_keys[1] = 0;
+            vm->nursery_ptr = _saved;
+            _cursor = _old + _prefix;\n");
+    for t in texts {
+        let _ = writeln!(
+            out,
+            "            if ((uint32_t)_text{t} - _live < _prefix)
+                _text{t} = PTAG_STRING | (_old + ((uint32_t)_text{t} - _live));"
+        );
+    }
+    out.push_str(
+        "        } else {
+            if (_bytes > vm->nursery_end - vm->nursery_ptr) break;
+            vm->nursery_ptr += (uint32_t)_bytes;
+        }
         uint32_t _stride = (uint32_t)_size, _first = _cursor + _stride - _leaf_bytes;
         uint64_t _obj;
         for (uint32_t _i = 0; _i < _leaves; ++_i) {\n",

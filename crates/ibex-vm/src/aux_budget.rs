@@ -79,6 +79,7 @@ impl Vm {
         total = total.saturating_add(self.roots.promise_settled.capacity());
         total = total.saturating_add(self.roots.combinator_remaining.capacity().saturating_mul(4));
         total = total.saturating_add(self.regexps.approx_bytes());
+        total = total.saturating_add(self.regexp_effects.bytes());
         total = total.saturating_add(self.heap.ept.capacity_bytes());
         total = total.saturating_add(
             self.roots

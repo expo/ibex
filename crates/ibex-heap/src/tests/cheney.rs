@@ -436,6 +436,121 @@ fn llp0028_001_corrupt_forwarding_self_cycle_poisons_heap() {
     run_corrupt_forwarding_case(|_, old_obj| old_obj.raw());
 }
 
+// @ref LLP 0024#31-splay-collections-2026-12-15 — skip a minor that cannot refill the budget
+#[test]
+fn exhausted_budget_collects_major_only_when_allocation_paid_for_it() {
+    struct Roots(Vec<Value>);
+    impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+        fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
+            for r in &mut self.0 {
+                v.visit_value(r);
+            }
+        }
+    }
+    let alloc = |heap: &mut Heap, roots: &mut Roots, cap: u32| {
+        let p = heap.alloc_gc(double_array_size(cap), roots).unwrap();
+        unsafe {
+            (heap.ptr_to_raw(p) as *mut DoubleArrayCell).write(DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, cap),
+                len: 0,
+                pad: 0,
+            });
+        }
+        p
+    };
+    for live in [false, true] {
+        let mut heap = Heap::new_with_profile(64 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
+        heap.gc_stress = false;
+        let mut roots = Roots(Vec::new());
+        // Arrays above a quarter of the nursery go to the old generation. Leave 2 to 4 MiB of budget.
+        while heap.max_heap_bytes - heap.charged_bytes() > 4 * 1024 * 1024 {
+            let p = alloc(&mut heap, &mut roots, 256 * 1024);
+            if live {
+                roots.0.push(Value::from_cell(p));
+            }
+        }
+        if live {
+            heap.collect_major(&mut roots).unwrap();
+        }
+        let before = (heap.minor_gcs, heap.major_gcs);
+        while (heap.minor_gcs, heap.major_gcs) == before {
+            alloc(&mut heap, &mut roots, 1024);
+        }
+        let expected = if live { (before.0 + 1, before.1) } else { (before.0, before.1 + 1) };
+        assert_eq!((heap.minor_gcs, heap.major_gcs), expected, "live={live}");
+    }
+}
+
+#[test]
+fn nursery_grows_while_groups_bypass_it_until_the_next_major() {
+    struct NoRoots;
+    impl RootVisitor for NoRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+        fn visit_roots(&mut self, _: &mut dyn SlotVisitor) {}
+    }
+    let mut heap = Heap::new_with_profile(64 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
+    heap.gc_stress = false;
+    let size = |heap: &Heap| heap.nursery_end - heap.nursery_start;
+    assert_eq!(size(&heap), DEFAULT_NURSERY_BYTES);
+    heap.pretenure_credit = 1024;
+    let p = heap.try_pretenure_group(1024).unwrap();
+    unsafe {
+        (heap.ptr_to_raw(p) as *mut DoubleArrayCell).write(DoubleArrayCell {
+            header: CellHeader::new(CellKind::DoubleArray, 0, 0, (1024 - 16) / 8),
+            len: 0,
+            pad: 0,
+        });
+    }
+    assert_eq!(size(&heap), heap.old_a_start - heap.nursery_start);
+    heap.collect_major(&mut NoRoots).unwrap();
+    assert_eq!(size(&heap), DEFAULT_NURSERY_BYTES);
+}
+
+#[test]
+fn compact_profile_keeps_fixed_nursery_and_immediate_old_release() {
+    struct Roots(Vec<Value>);
+    impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+        fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
+            for r in &mut self.0 {
+                v.visit_value(r);
+            }
+        }
+    }
+    let mut heap = Heap::new(128 * 1024 * 1024).unwrap();
+    assert_eq!(heap.gc_profile, GcProfile::Compact);
+    heap.gc_stress = false;
+    let mut roots = Roots(Vec::new());
+
+    // Compact profile never retains retired old semi-space even on back-to-back majors.
+    heap.retire_old_space(heap.old_b_start, 4096);
+    heap.retire_old_space(heap.old_a_start, 4096);
+    assert_eq!(heap.retained_old, None);
+
+    // Compact profile never grows nursery or grants pretenure_credit across low- or high-survival minors.
+    let keep_len = (48 * 1024 / 8) + 64;
+    for _ in 0..4 {
+        let p = heap.alloc_gc(double_array_size(keep_len as u32), &mut roots).unwrap();
+        unsafe {
+            (heap.ptr_to_raw(p) as *mut DoubleArrayCell).write(DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, keep_len as u32),
+                len: keep_len as u32,
+                pad: 0,
+            });
+        }
+        roots.0.push(Value::from_object(p));
+        heap.collect_minor(&mut roots).unwrap();
+        roots.0.clear();
+    }
+    assert_eq!(heap.nursery_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
+    assert_eq!(heap.pretenure_credit, 0);
+    assert!(heap.try_pretenure_group(1024).is_none());
+}
+
 // @ref LLP 0004#adaptive-nursery — grow on low survival, shrink on high survival and after a major
 #[test]
 fn adaptive_nursery_follows_survival_within_its_reserve() {

@@ -234,7 +234,8 @@ fn validate_small_value_with(
             }
             Ok(())
         }
-        STAG_IMMEDIATE if (sv.0 >> 3) <= 4 => Ok(()),
+        // JIT code cannot decode the fractions that a build without it may have saved.
+        STAG_IMMEDIATE if sv.is_canonical() && (cfg!(not(feature = "jit")) || (sv.0 >> 3) <= 4) => Ok(()),
         STAG_IMMEDIATE => Err(verr("invalid IBS0 immediate SmallValue")),
         STAG_OBJECT => {
             if !host_slots.is_null() && ptr == host_slots {

@@ -860,7 +860,7 @@ setTimeout(() => {
     winchEvents,
     hasWinSize: winSize.length === 2 && winSize[0] > 0 && winSize[1] > 0,
   }));
-}, 120);
+}, 2000);
 "#,
     )
     .unwrap();

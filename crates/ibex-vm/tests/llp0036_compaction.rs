@@ -761,3 +761,42 @@ fn llp0036_restore_rejects_retired_arrays_and_unmarked_or_foreign_cursors() {
     retired[entries + 1] |= 0x20;
     assert!(restore(retired).unwrap_err().contains("retired Map/Set entries array"));
 }
+
+#[test]
+fn llp0036_parallel_major_gc_tracks_iterators_like_the_serial_one() {
+    // More than 8 MiB of live objects switches the throughput profile to the parallel scan.
+    let src = r#"
+        globalThis.keep = [];
+        for (let i = 0; i < 400000; i++) keep.push({ a: i, b: i });
+        globalThis.m = new Map();
+        for (let i = 0; i < 40; i++) m.set(i, i);
+        globalThis.its = [m.keys(), m.keys(), m.entries()];
+        for (const it of its) it.next();
+        for (let i = 40; i < 5000; i++) { m.delete(i - 40); m.set(i, i); }
+    "#;
+    for gc_profile in [ibex_vm::GcProfile::Compact, ibex_vm::GcProfile::Throughput] {
+        let cfg = VmConfig { max_heap_bytes: 128 << 20, lockdown: false, gc_profile, ..VmConfig::default() };
+        let mut vm = Vm::new(cfg).unwrap();
+        (vm.heap.gc_stress, vm.state.gc_stress) = (false, 0);
+        let run = |src: &str, vm: &mut Vm| {
+            vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+        };
+        let flagged = |vm: &mut Vm| {
+            let m = vm.get_global("m").as_ptr().unwrap();
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(m) as *const ibex_heap::CellHeader) };
+            hdr.flags() & ibex_heap::FLAG_COLL_HAS_ITER != 0
+        };
+        run(src, &mut vm);
+        vm.collect_major().unwrap();
+        assert!(vm.heap.old_space_usage().0 > 8 << 20);
+        assert!(flagged(&mut vm), "{gc_profile:?}: live iterators keep the mark");
+        run(
+            "globalThis.__out = its.map(it => [...it].length + ':' + keep.length + ':' + keep[399999].b).join(); its = null;",
+            &mut vm,
+        );
+        let out = vm.get_global("__out");
+        assert_eq!(vm.format_value(out), ["40:400000:399999"; 3].join(","), "{gc_profile:?}");
+        vm.collect_major().unwrap();
+        assert!(!flagged(&mut vm), "{gc_profile:?}: no iterator is left");
+    }
+}

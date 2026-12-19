@@ -1300,27 +1300,15 @@ fn short_concat_reuses_both_additions_only_until_heap_sync() {
     }
 }
 
+#[cfg(all(test, feature = "jit"))]
+mod decimal_tests;
+#[cfg(all(test, feature = "jit"))]
+use decimal_tests::try_string_number;
+
 #[cfg(feature = "jit")]
 #[test]
 fn string_ctor_decimal_matches_vm_and_retries_before_allocating() {
-    fn attempt(vm: &mut Vm, n: f64) -> Option<Value> {
-        let mut out = Value::UNDEFINED.raw();
-        let arg = Value::from_f64(n).raw();
-        // SAFETY: the single argument and result are live through this non-collecting call.
-        let hit = unsafe {
-            ibex_try_call_native_fast(
-                vm.state.as_ptr(),
-                vm.state.cage_base,
-                crate::builtin_ids::BuiltinId::StringCtor as u32,
-                Value::UNDEFINED.raw(),
-                &arg,
-                1,
-                &mut out,
-            )
-        };
-        (hit != 0).then_some(Value(out))
-    }
-
+    let attempt = try_string_number;
     let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
     let base = vm.state.nursery_ptr;
     let end = vm.state.nursery_end;

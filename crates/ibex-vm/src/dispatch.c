@@ -11,6 +11,7 @@
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — threaded dispatch & 4-entry PICs
  */
 
+#define IBEX_INTERPRETER_NO_FRAC_PACK 1
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
 #endif

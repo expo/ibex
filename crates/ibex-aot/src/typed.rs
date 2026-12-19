@@ -63,6 +63,8 @@ pub(crate) struct Plan<'v, 'a> {
     /// Class -> what its constructor stores into each of its fields, when typed code can
     /// allocate the instance itself.
     pub(crate) inits: BTreeMap<usize, Vec<Src>>,
+    /// Whole-program code can call the certified root with native links (`typed_graph.rs`).
+    pub(crate) native_graph: bool,
 }
 
 #[derive(Default)]
@@ -87,8 +89,11 @@ pub(crate) struct Body {
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
     /// Certified code only: some value may not fit the spec of the place it goes to.
     pub(crate) unproven: bool,
+    pub(crate) graph: Vec<graph::Facts>,
 }
 
+#[path = "typed_graph.rs"]
+pub(crate) mod graph;
 #[path = "typed_helpers.rs"]
 mod typed_helpers;
 use typed_helpers::{hot_slot, load_shape};
@@ -289,6 +294,9 @@ impl<'a> Plan<'_, 'a> {
             }
             if va.is_some_and(|v| pos < v.start_pos) {
                 continue;
+            }
+            if self.native_graph && cert.is_some() {
+                b.graph.push(graph::Facts::new(&st));
             }
             let narrow = |reg: u8, cands: u32| match self.flows[&id][pos][reg as usize] {
                 h if h & ANY == 0 && cands & h != 0 => cands & h,
@@ -628,7 +636,7 @@ impl<'a> Plan<'_, 'a> {
                         return None;
                     }
                     let test = match name(self.view, sid)? {
-                        b"number" => format!("((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE)"),
+                        b"number" => format!("((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE||sv_is_fraction(r{src}))"),
                         b"string" => format!("((r{src}&7u)==STAG_STRING)"),
                         b"boolean" => format!("(r{src}==SV_TRUE||r{src}==SV_FALSE)"),
                         b"undefined" => format!("(r{src}==SV_UNDEFINED)"),
@@ -768,7 +776,7 @@ impl<'a> Plan<'_, 'a> {
                 JTypeOf { src, tag, target } => {
                     let cond = if tag & 0x7f == 3 {
                         let neg = if tag & 0x80 != 0 { "!" } else { "" };
-                        format!("{neg}((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE)")
+                        format!("{neg}((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE||sv_is_fraction(r{src}))")
                     } else {
                         format!("inline_typeof_matches(vm,cage,unpack_sv(cage,r{src}),{tag}u)")
                     };
@@ -988,7 +996,7 @@ impl<'a> Plan<'_, 'a> {
                         b.classes |= 1 << c;
                         let reload = if self.use_ctx { format!("ctx->s[{c}]=ty_s[{c}];") } else { format!("S{c}=ty_s[{c}];") };
                         format!(
-                            "{{if(__builtin_expect(!ty_iok[{c}]&&!ty_check_inst(vm,{c}),0))goto D{pc};uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_header(cage,r{lhs});if({}&&rd_u32(cage+r{lhs}+OFF_OBJ_PROTO)==ty_pv[{c}])c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}r{dst}=c_?SV_TRUE:SV_FALSE;}}",
+                            "{{uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_header(cage,r{lhs});if({}&&rd_u32(cage+r{lhs}+OFF_OBJ_PROTO)==ty_ipv[{c}])c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}else if(__builtin_expect(!ty_iok[{c}]&&!ty_check_inst(vm,{c}),0))goto D{pc};r{dst}=c_?SV_TRUE:SV_FALSE;}}",
                             self.is(lhs, c),
                             1u32 << c
                         )
@@ -1155,6 +1163,11 @@ impl<'a> Plan<'_, 'a> {
                 st.ents.extend((0..n as u8).filter(|r| pre.contains(&format!("q{r}=ty_shape(cage,r{r});y{r}="))));
             }
             let typed = line.is_some();
+            if let Some(facts) = b.graph.last_mut() {
+                // A normal typed instruction may have inserted a shape check or a
+                // cold exit. Native code must not assume the sharper type for free.
+                facts.check_receiver(i.op, &st, typed);
+            }
             let line = match line {
                 Some(line) => format!("{pre}{line}"),
                 None if cold[pos] => format!("goto D{pc};"),

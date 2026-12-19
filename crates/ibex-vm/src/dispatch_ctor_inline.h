@@ -25,11 +25,8 @@ IBEX_ALWAYS_INLINE void init_empty_obj_slots(uint8_t *inst, uint32_t icap) {
     }
 }
 
-/* Nursery ObjectCell allocation for Construct fast paths (checks all 4 ctor_proto_shapes). */
-IBEX_ALWAYS_INLINE int inline_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint32_t ish, uint32_t cpr, uint32_t icap, uint64_t *out_inst) {
-    if (icap == 0u || icap > 32u || (icap & 1u) != 0u) icap = 12u;
-    uint32_t size = 16u + icap * 4u;
-    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || size > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+/* Shared prototype guard for physical and virtual constructor receivers (checks all 4 ctor_proto_shapes). */
+IBEX_ALWAYS_INLINE uint32_t inline_ctor_proto(const VmState *vm, const uint8_t *cage, uint32_t cpr) {
     const uint8_t *pr = cage + cpr; uint64_t phdr; memcpy(&phdr, pr, 8);
     uint32_t pm = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32), psl = 0xffffffffu;
     if (psh != 0u) {
@@ -41,10 +38,20 @@ IBEX_ALWAYS_INLINE int inline_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint32
     if (__builtin_expect(psl >= (pm >> 16), 0)) return 0;
     uint32_t psv; memcpy(&psv, pr + 16u + (size_t)psl * 4u, 4); uint64_t pv = unpack_sv(cage, psv);
     if (__builtin_expect((pv & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)pv] != CELL_OBJECT, 0)) return 0;
+    return (uint32_t)pv;
+}
+
+/* Nursery ObjectCell allocation for Construct fast paths. */
+IBEX_ALWAYS_INLINE int inline_alloc_ctor_inst(VmState *vm, uint8_t *cage, uint32_t ish, uint32_t cpr, uint32_t icap, uint64_t *out_inst) {
+    if (icap == 0u || icap > 32u || (icap & 1u) != 0u) icap = 12u;
+    uint32_t size = 16u + icap * 4u;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || size > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    uint32_t pv = inline_ctor_proto(vm, cage, cpr);
+    if (!pv) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr += size;
     uint8_t *inst = cage + off;
     uint64_t iw0 = (uint64_t)(CELL_OBJECT | (icap << 16)) | ((uint64_t)ish << 32);
-    uint64_t iw1 = ((uint64_t)(uint32_t)pv) << 32;
+    uint64_t iw1 = (uint64_t)pv << 32;
     memcpy(inst, &iw0, 8); memcpy(inst + 8u, &iw1, 8);
     init_empty_obj_slots(inst, icap);
     *out_inst = PTAG_OBJECT | (uint64_t)off;

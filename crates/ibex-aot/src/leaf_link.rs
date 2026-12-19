@@ -253,6 +253,7 @@ fn link_driver_inner(
     } else {
         configure_cc_common(&mut cmd, opts);
     }
+    opts.configure_profile(&mut cmd, hash, None);
     cmd.arg(&safe_c);
     if let Some(ref p) = extra_obj_path {
         cmd.arg(cc_safe_path(p));

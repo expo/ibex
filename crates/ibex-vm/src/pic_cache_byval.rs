@@ -300,7 +300,13 @@ pub(crate) fn record_by_val_get_from_pic(
     e: crate::abi::PicEntry,
 ) {
     let key_ptr = tenured_by_val_key(vm, key_ptr, atom);
-    if vm.shapes.is_dict(sh) {
+    // Synthetic receiver ids have no entry in the ordinary shape table.
+    // Accept only a prototype data slot proved by get_prop_with_ic.
+    if sh == crate::abi::SYNTH_SHAPE_REGEXP {
+        if !matches!(e.kind_epoch & 0xff, crate::abi::PIC_PROTO_INLINE | crate::abi::PIC_PROTO_OVERFLOW) {
+            return;
+        }
+    } else if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key {
             if let Some(desc) = vm.shapes.lookup(sh, atom) {
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {

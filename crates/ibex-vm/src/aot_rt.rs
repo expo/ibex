@@ -342,9 +342,42 @@ pub unsafe extern "C" fn ibex_aot_main(
             fns_ptr,
             num_fns,
             core::ptr::null(),
+            &[],
             crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput,
             true,
         )
+    }
+}
+
+/// [`ibex_aot_main`] for a program whose constructors make instances with room for at least
+/// `caps[f]` fields from the start, so compiled code finds them all in the object itself.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_main_whole(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    caps: *const u8,
+) -> i32 {
+    // SAFETY: the generated table has one entry per function and lives throughout main.
+    let caps = unsafe { core::slice::from_raw_parts(caps, num_fns) };
+    unsafe {
+        aot_main_impl(
+            ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns,
+            core::ptr::null(), caps, crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput, true,
+        )
+    }
+}
+
+fn set_ctor_caps(vm: &mut Vm, caps: &[u8]) {
+    let m = vm.active_module as usize;
+    for (f, &cap) in vm.modules[m].funcs.iter_mut().zip(caps) {
+        f.ctor_inline_cap = f.ctor_inline_cap.max(cap);
     }
 }
 
@@ -369,7 +402,9 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
             fns_ptr,
             num_fns,
             stubs_ptr,
+            &[],
             crate::subsystems::SubsystemHooks::all(),
+            ibex_heap::GcProfile::Throughput,
             true,
         )
     }
@@ -377,7 +412,7 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
 
 /// Trimmed C-ABI entry point linked into `--aot-size` native binaries with an explicit
 /// [`crate::subsystems::SubsystemHooks`] table so `ld -dead_strip` / `--gc-sections` drops
-/// unreachable ES2024 subsystems from a single `libibex_aot_rt.a`.
+/// unreachable ES2024 subsystems from a single `libibex_aot_rt.a`. Size builds also use the compact GC profile.
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_aot_main_trimmed(
     ibc_ptr: *const u8,
@@ -402,7 +437,9 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
             fns_ptr,
             num_fns,
             core::ptr::null(),
+            &[],
             hooks,
+            ibex_heap::GcProfile::Compact,
             false,
         )
     }
@@ -417,7 +454,9 @@ unsafe fn aot_main_impl(
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
     stubs_ptr: *const *const core::ffi::c_void,
+    caps: &[u8],
     subsystems: crate::subsystems::SubsystemHooks,
+    gc_profile: ibex_heap::GcProfile,
     include_stats: bool,
 ) -> i32 {
     if ibc_ptr.is_null() || ibc_len == 0 {
@@ -449,8 +488,7 @@ unsafe fn aot_main_impl(
         }
     };
 
-    // @ref LLP 0004#adaptive-nursery — the size runtime keeps the fixed nursery
-    cli.cfg.adaptive_nursery = include_stats;
+    cli.cfg.gc_profile = gc_profile;
     let mut vm = match Vm::new_with_subsystems(cli.cfg, subsystems) {
         Ok(v) => v,
         Err(e) => {
@@ -476,6 +514,7 @@ unsafe fn aot_main_impl(
             vm.load_module(ibc_bytes)?;
             vm.register_aot_functions(expected_hash, abi_version, fns)
                 .map_err(VmError::Verify)?;
+            set_ctor_caps(&mut vm, caps);
             let mut outcome = vm.run_loaded_module_stepped()?;
             while matches!(outcome, RunOutcome::OutOfFuel) {
                 pauses += 1;
@@ -497,6 +536,7 @@ unsafe fn aot_main_impl(
             // their matching `expected_hash`, `abi_version`, and generated AOT function table.
             unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
+            set_ctor_caps(&mut vm, caps);
             vm.run_module_once(Vm::run_loaded_module_stepped)
         })()
     };
@@ -510,8 +550,9 @@ unsafe fn aot_main_impl(
                 eprintln!("fuel_spent={}", vm.fuel_spent());
             }
             if include_stats && cli.print_stats {
+                let gc = vm.heap_stats();
                 eprintln!(
-                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
+                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={} minor_gc_total_us={} major_gc_total_us={}",
                     vm.heap.minor_gcs,
                     vm.heap.major_gcs,
                     vm.slow_get_by_id_cnt,
@@ -523,7 +564,9 @@ unsafe fn aot_main_impl(
                     vm.slow_stats.put_by_val,
                     vm.slow_stats.construct,
                     vm.slow_stats.call_builtin,
-                    vm.slow_stats.add
+                    vm.slow_stats.add,
+                    gc.minor_gc_total_us,
+                    gc.major_gc_total_us,
                 );
                 let detail = vm.format_slow_stats_detail();
                 if !detail.is_empty() {
@@ -602,6 +645,43 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     vm.state.status = DISPATCH_OK;
     let cage_ptr = vm.state.cage_base;
     let status = unsafe { vm.enter_c_dispatch(code_ptr, regs_ptr, cage_ptr, ics_ptr, budget) };
+    vm.state.entry_fp = prev_entry_fp;
+    if status == DISPATCH_OK && !out_ret.is_null() {
+        unsafe { *out_ret = vm.state.return_val.raw() };
+    }
+    status
+}
+
+/// Continue in the interpreter after typed AOT code gave up mid-call: the frames from `entry`
+/// up to `vm.fp` are materialized and `vm.cur_ip` is the instruction to retry in the deepest one.
+/// Runs until `entry` returns, like `ibex_aot_dispatch_interpreted`.
+///
+/// @ref LLP 0024#11-typed-tier-2026-12-12 — deopt hands materialized frames to the interpreter
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_resume_interpreted(
+    state: *mut VmState,
+    entry: *mut crate::abi::CallFrame,
+    out_ret: *mut u64,
+) -> i32 {
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    let top = vm.state.fp;
+    let mut f = entry;
+    while f <= top {
+        if vm.ensure_verified(unsafe { (*f).fn_id }).is_err() {
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            return DISPATCH_VERIFY_ERR;
+        }
+        f = unsafe { f.add(1) };
+    }
+    let (ip, regs) = (vm.state.cur_ip, unsafe { (*top).regs });
+    let ics = unsafe { (*vm.state.funcs.add((*top).fn_id as usize)).ics };
+    let budget = vm.state.fuel_budget_left;
+    let prev_entry_fp = vm.state.entry_fp;
+    vm.state.entry_fp = entry;
+    vm.state.status = DISPATCH_OK;
+    let cage = vm.state.cage_base;
+    let status = unsafe { vm.enter_c_dispatch(ip, regs, cage, ics, budget) };
     vm.state.entry_fp = prev_entry_fp;
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };

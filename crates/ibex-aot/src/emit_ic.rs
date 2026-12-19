@@ -74,7 +74,41 @@ pub(crate) fn emit_cold_ic_helpers(
     prefix: &str,
     has_dispatch_leaves: bool,
     has_dispatch_ctors: bool,
+    analyses: &[Option<crate::analyze::FuncAnalysis>],
 ) {
+    // @ref LLP 0004#closure-and-argument-groups-2026-12-12 — a dictionary
+    // global may keep its shape across deletion or descriptor replacement.
+    // Probe the live mega tables each time, never copy the slot into a PIC.
+    let _ = writeln!(out, r#"
+IBEX_ALWAYS_INLINE int {prefix}_global_own_get(const VmState *vm, const uint8_t *cage,
+        const uint8_t *g, uint32_t sh, uint32_t cap, uint16_t atom, uint64_t *value) {{
+    uint32_t key = (vm->cur_module_id << 16) | atom;
+    const MegaGetEntry *e = vm->mega_get + (((sh * 2654435761u) ^ (key * 40503u)) & 4094u);
+    if (e->shape_id != sh || e->mod_key != key) ++e;
+    if (e->shape_id != sh || e->mod_key != key) return 0;
+    uint32_t kind = e->kind_epoch & 255u, slot = e->slot, sv;
+    if (kind == PIC_OWN_OVERFLOW) slot += e->aux_u32;
+    else if (kind != PIC_OWN_INLINE) return 0;
+    if (!inline_read_own_sv(cage,g,cap,slot,&sv)) return 0;
+    *value = aot_unpack_sv(cage,sv);
+    return 1;
+}}
+IBEX_ALWAYS_INLINE int {prefix}_global_own_put(VmState *vm, uint8_t *cage, const Pic4 *pic,
+        uint16_t atom, uint64_t value) {{
+    if (pic->entries[3].shape_id != 0xfffffffeu) return 0;
+    uint32_t g = vm->global_obj, sh = rd_u32(cage+g+4);
+    uint32_t key = (vm->cur_module_id << 16) | atom;
+    const MegaGetEntry *e = vm->mega_put + (((sh * 2654435761u) ^ (key * 40503u)) & 1023u);
+    if (e->shape_id != sh || e->mod_key != key) return 0;
+    uint32_t kind = e->kind_epoch & 255u, slot = e->slot, cap = rd_u32(cage+g) >> 16;
+    if (kind == PIC_OWN_OVERFLOW) slot += e->aux_u32;
+    else if (kind != PIC_OWN_INLINE) return 0;
+    if (slot < cap) return aot_store_slot(vm,cage,g,OFF_OBJ_SLOTS + 4u*slot,value);
+    uint32_t ov = rd_u32(cage+g+OFF_OBJ_OVERFLOW);
+    if (!ov || slot-cap >= rd_u32(cage+ov+OFF_SVA_LEN)) return 0;
+    return aot_store_slot(vm,cage,ov,OFF_SVA_SLOTS + 4u*(slot-cap),value);
+}}
+"#);
     let _ = writeln!(
         out,
         "static inline int {prefix}_try_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, uint64_t *out_val) {{ return ibex_aot_try_mega_get_key(vm, cage, o, sh, ic, (vm->cur_module_id << 16) | (uint32_t)atom_id, out_val); }}"
@@ -133,6 +167,7 @@ pub(crate) fn emit_cold_ic_helpers(
         let _ = writeln!(out, "#define {prefix}_compact_call_reg ibex_aot_compact_call_reg_noleaf\n");
     }
     if has_dispatch_ctors {
+        let forwarding = crate::forward_ctor::emit(out, prefix, analyses);
         // @ref LLP 0004#settled-decisions-post-blind-panel — zero-frame fast_ctor nursery helper & wrapper
         let _ = writeln!(
             out,
@@ -149,6 +184,7 @@ pub(crate) fn emit_cold_ic_helpers(
         let _ = writeln!(out, "    if (__builtin_expect(!inline_alloc_ctor_inst(vm, cage, ish, cpr, cfm->ctor_inline_cap, out_inst), 0)) return 0;");
         let _ = writeln!(out, "    *out_cfid = cfid; return 1;");
         let _ = writeln!(out, "}}\n");
+        crate::capture_group::pair_helper(out, prefix, analyses);
         let _ = writeln!(
             out,
             "static __attribute__((noinline, unused)) int32_t {prefix}_compact_construct_fast(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args, uint64_t site, uint64_t *out_ret) {{"
@@ -156,6 +192,7 @@ pub(crate) fn emit_cold_ic_helpers(
         let _ = writeln!(out, "    uint8_t *cage = vm->cage_base; uint32_t argc = AOT_SITE_X(site);");
         let _ = writeln!(out, "    if (__builtin_expect(argc <= 4u && vm->fuel_budget_left > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u, 1)) {{");
         let _ = writeln!(out, "        uint32_t np0 = vm->nursery_ptr, cfid = 0u; uint64_t inst_v = 0u;");
+        if forwarding { crate::forward_ctor::call(out, prefix); }
         let _ = writeln!(out, "        if (__builtin_expect({prefix}_try_alloc_ctor_inst(vm, cage, cv, &cfid, &inst_v), 1)) {{");
         let _ = writeln!(out, "            uint64_t a0 = argc >= 1u ? args[0] : ETAG_UNDEFINED, a1 = argc >= 2u ? args[1] : ETAG_UNDEFINED, a2 = argc >= 3u ? args[2] : ETAG_UNDEFINED, a3 = argc >= 4u ? args[3] : ETAG_UNDEFINED;");
         let _ = writeln!(out, "            if (__builtin_expect({prefix}_dispatch_fast_ctor(vm, cage, cfid, (uint32_t)cv, inst_v, a0, a1, a2, a3, out_ret), 1)) {{");
@@ -336,6 +373,13 @@ pub(crate) fn plan_get_by_id_cse(
     }
 }
 
+/// A consumer whose shared header was dropped (a field was added to another object, a slow
+/// path ran) reads it again from the register instead of leaving through the helper.
+/// @ref LLP 0024#27-splay-insert-reads-2026-12-13 — `this.root_` after `node.left = ...`
+fn emit_cse_reload(out: &mut String, slot: u8, obj: u8) {
+    let _ = writeln!(out, "      if (_cse_hdr_{slot} == 0u && (r{obj} & PTAG_MASK) == PTAG_OBJECT) {{ uint8_t *_ro = cage + (uint32_t)r{obj}; uint64_t _rh; memcpy(&_rh, _ro, 8); if (((uint32_t)_rh & 0xffu) == CELL_OBJECT) {{ _cse_o_{slot} = _ro; _cse_hdr_{slot} = _rh; }} }}");
+}
+
 /// Declare `_pe`, the one of the first two PIC entries that matches `_sh`, or `NULL`.
 /// Selecting with branches rather than an index lets the CPU speculate past the shape load.
 fn emit_pic_entry_select(out: &mut String) {
@@ -413,6 +457,7 @@ pub(crate) fn emit_get_by_id(
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
     if fb_kind != Some(IcFeedbackKind::Cold) {
         if let Some(CseRole::Consumer(slot)) = role {
+            emit_cse_reload(out, slot, obj);
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
             let _ = writeln!(out, "          const uint8_t *_o = _cse_o_{slot}; uint32_t _sh = (uint32_t)(_cse_hdr_{slot} >> 32), _ic = ((uint32_t)_cse_hdr_{slot}) >> 16; const Pic4 *_pic = &ics[{ic}u];");
             emit_pic_get_probe(out, ctx, inst_idx, fb_kind);
@@ -467,6 +512,7 @@ pub(crate) fn emit_put_by_id(
             None => (None, false),
         };
         if let (Some(slot), false) = (slot, is_producer) {
+            emit_cse_reload(out, slot, obj);
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
             let _ = writeln!(out, "          uint8_t *_o = _cse_o_{slot}; uint64_t _hdr = _cse_hdr_{slot}; {{");
         } else {
@@ -483,7 +529,7 @@ pub(crate) fn emit_put_by_id(
         let _ = writeln!(out, "              uint32_t _ke = _pe->kind_epoch, _kd = _ke & 0xffu, _sl = _pe->slot;");
         let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) _hit = aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val});");
         let _ = writeln!(out, "              else if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) _hit = ibex_aot_store_slot(vm, cage, _ov, 16u + _sl * 4u, r{val}); }}");
-        let _ = writeln!(out, "              else if (_kd == PIC_ADD_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _sl < _ic && ibex_aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val})) {{");
+        let _ = writeln!(out, "              else if (_kd == PIC_ADD_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _sl < _ic && aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val})) {{");
         // The shape changed: any other live slot may alias this object, and this one keeps the new header.
         let _ = write!(out, "                  memcpy(_o + 4, &_pe->aux_u32, 4); _hdr = (uint32_t)_hdr | ((uint64_t)_pe->aux_u32 << 32); _hit = 1;");
         emit_cse_inv(out, inv_mask, " ");
@@ -535,7 +581,12 @@ pub(crate) fn emit_get_global_by_id(
     let _ = writeln!(out, "          if (_kd == PIC_OWN_OVERFLOW) {{ uint32_t _ov, _ovl; memcpy(&_ov, _g + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (_ov != 0u && _sl < _ovl) {{ memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }}");
     let _ = writeln!(out, "          if (0) {{ L_sv_{inst_idx}: r{dst} = unpack_sv(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "      }} else if (__builtin_expect(_pic->entries[3].shape_id != 0u, 0)) {{");
-    let _ = writeln!(out, "          uint64_t _mv; if ({prefix}_try_mega_get(vm, cage, _g, _sh, _gic, {atom}u, &_mv) == 1) {{ r{dst} = _mv; _hit = 1; }}");
+    let own = if (ctx.large_unselected || ctx.frame_backed) && !crate::emit::emit_call::call_targets::recursive_builder(ctx) {
+        String::new()
+    } else {
+        format!("{prefix}_global_own_get(vm,cage,_g,_sh,_gic,{atom}u,&_mv) || ")
+    };
+    let _ = writeln!(out, "          uint64_t _mv; if ({own}{prefix}_try_mega_get(vm, cage, _g, _sh, _gic, {atom}u, &_mv) == 1) {{ r{dst} = _mv; _hit = 1; }}");
     let _ = writeln!(out, "      }}");
     if let Some((lid, slot)) = ctx.glicm_plan.sites[inst_idx] {
         let mask = 1u32 << slot;
@@ -565,7 +616,12 @@ pub(crate) fn emit_put_global_by_id(
     live_after: RegSet,
 ) {
     let global = "PTAG_OBJECT | (uint64_t)vm->global_obj";
-    let _ = write!(out, "    if (__builtin_expect(!{}_compact_put_by_id(vm, cage, {global}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ", ctx.prefix);
+    let own = if ctx.large_unselected || ctx.frame_backed {
+        String::new()
+    } else {
+        format!("!{}_global_own_put(vm,cage,&ics[{ic}u],{atom}u,r{val}) && ",ctx.prefix)
+    };
+    let _ = write!(out, "    if (__builtin_expect({own}!{}_compact_put_by_id(vm, cage, {global}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ", ctx.prefix);
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_put_by_id(vm, {global}, r{val}, {atom}u, &ics[{ic}u]);"), "");
     let _ = writeln!(out, " }}");
 }
@@ -625,6 +681,40 @@ pub(crate) fn emit_get_by_val(
     emit_get_by_val_generic(out, ctx, inst_idx, pc, dst, obj, key, live_after, !ctx.use_ool_helpers);
 }
 
+// @ref LLP 0004#settled-decisions-post-blind-panel — reuse a named read
+// cache for a computed string key. The preceding load is only a hint:
+// a branch can bypass it, so compare the actual string identity too.
+fn same_atom_pic(
+    fa: &FuncAnalysis,
+    hints: &crate::emit::ModulePlan<'_>,
+    idx: usize,
+    key: u8,
+) -> Option<(u16, u32, u8)> {
+    use DecodedOp::*;
+    let LoadStr { dst, sid } = fa.insts[idx.checked_sub(1)?].op else {
+        return None;
+    };
+    if dst != key {
+        return None;
+    }
+    let id = u16::try_from(sid).ok()?;
+    // Probe only a bounded prefix. IC entries never cross module boundaries.
+    let site = |f: &FuncAnalysis| {
+        f.insts.iter().take(512).find_map(|i| match i.op {
+            GetById { atom, ic, .. }
+            | CallProp0 { atom, ic, .. }
+            | CallProp1 { atom, ic, .. }
+            | CallProp2 { atom, ic, .. }
+                if atom == id =>
+            {
+                Some((id, f.fn_id, ic))
+            }
+            _ => None,
+        })
+    };
+    site(fa).or_else(|| hints.analyses.iter().take(64).flatten().find_map(site))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_get_by_val_generic(
     out: &mut String,
@@ -639,7 +729,9 @@ fn emit_get_by_val_generic(
 ) {
     let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED;");
     let mut miss = format!("!{}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr)", ctx.prefix);
-    if inline_array {
+    if let Some((id, fid, ic)) = same_atom_pic(ctx.fa, ctx.hints, inst_idx, key) {
+        miss = format!("/* borrowed named read */ !(vm->mod_strings[{id}] && r{key} == (PTAG_STRING | vm->mod_strings[{id}]) && {fid}u < vm->num_funcs && vm->funcs[{fid}].num_ics > {ic}u && vm->funcs[{fid}].ics && ibex_aot_compact_get_by_id(vm, cage, r{obj}, {id}u, &vm->funcs[{fid}].ics[{ic}], &_cr) == 1) && {miss}");
+    } else if inline_array {
         let key_is_num = if ctx.num_plan.is_num(inst_idx, key) { String::new() } else { format!(" & (r{key} < FIRST_TAG_BITS)") };
         let _ = writeln!(out, "      int _gbv_hit = 0;");
         let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_OBJECT){key_is_num}, 1)) {{");

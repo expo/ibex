@@ -111,7 +111,11 @@ fn write_plain_container(
                     _ if sv == SmallValue::NULL => out.extend_from_slice(b"null"),
                     _ if sv == SmallValue::TRUE => out.extend_from_slice(b"true"),
                     _ if sv == SmallValue::FALSE => out.extend_from_slice(b"false"),
-                    _ => return false,
+                    // An inline fraction shares its tag with the immediates.
+                    _ => match vm.unpack_small_value(sv).as_f64() {
+                        Some(n) => write_number_fast(out, n),
+                        None => return false,
+                    },
                 }
                 first = false;
             }

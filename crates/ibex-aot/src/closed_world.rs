@@ -13,6 +13,41 @@ pub(crate) fn name<'a>(view: &ModuleView<'a>, sid: u32) -> Option<&'a [u8]> {
     view.string_entry(sid).filter(|se| !se.is_two_byte).map(|se| se.raw)
 }
 
+/// Field name -> inline slot shared by every constructor that assigns it. A constructor's
+/// instance starts from an empty shape, so its `n`-th distinct `this.<name> = ...` takes slot `n`.
+pub(crate) fn ctor_slots<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -> BTreeMap<&'a [u8], u32> {
+    let ctors: Vec<&FuncAnalysis> = all
+        .iter()
+        .flatten()
+        .flat_map(|fa| {
+            fa.insts.iter().enumerate().filter_map(move |(i, inst)| match inst.op {
+                DecodedOp::Construct { base, .. } => callee_name(view, fa, i, base),
+                _ => None,
+            })
+        })
+        .filter_map(|n| {
+            let mut hits = all.iter().flatten().filter(|fa| name(view, fa.meta.name_str) == Some(n));
+            let fa = hits.next()?;
+            hits.next().is_none().then_some(fa)
+        })
+        .collect();
+    let mut slots: BTreeMap<&[u8], Option<u32>> = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for fa in ctors {
+        if !seen.insert(fa.fn_id) {
+            continue;
+        }
+        let order = ctor_fields(view, fa);
+        for (k, (n, _)) in order.into_iter().enumerate() {
+            let e = slots.entry(n).or_insert(Some(k as u32));
+            if *e != Some(k as u32) {
+                *e = None;
+            }
+        }
+    }
+    slots.into_iter().filter_map(|(n, s)| Some((n, s?))).collect()
+}
+
 /// The fields a constructor assigns through `this`, in first-assignment order, with the string id
 /// of each name.
 fn ctor_fields<'a>(view: &ModuleView<'a>, fa: &FuncAnalysis) -> Vec<(&'a [u8], u16)> {

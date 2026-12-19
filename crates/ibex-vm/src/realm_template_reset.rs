@@ -530,6 +530,7 @@ impl Vm {
                 slow_new_obj_cnt,
                 slow_call_cnt,
                 slow_budget_cnt,
+                spec_pics,
                 slow_stats: _host_preserved_slow_stats,
                 pause_pending,
                 nested_overdraw_used,
@@ -559,6 +560,7 @@ impl Vm {
                 regexp_lit_cache,
                 regexp_lit_cache_gc,
                 last_template_id,
+                regexp_effects,
                 json_trial: _json_trial_preserved,
                 regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
@@ -639,6 +641,7 @@ impl Vm {
                 jit_root_stack,
                 jit_root_active_len,
                 jit_handles,
+                aot_handles,
                 active_coll_cursors,
             } = roots;
 
@@ -648,6 +651,7 @@ impl Vm {
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
             { *explicit_gc = None; }
+            *aot_handles = (core::ptr::null_mut(), 0);
             active_coll_cursors.clear();
             handles.clear();
             if handles.capacity() > 256 {
@@ -712,6 +716,7 @@ impl Vm {
             *slow_new_obj_cnt = 0;
             *slow_call_cnt = 0;
             *slow_budget_cnt = 0;
+            spec_pics.clear();
             // The restored shape table may reuse ids that typed AOT code has learned.
             *aot_serial = crate::aot_typed_rt::next_serial();
             *pause_pending = false;
@@ -730,6 +735,7 @@ impl Vm {
             *promise_then_slot = u32::MAX;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
+            *regexp_effects = Default::default();
             if let Some(s) = regexp_scratch.as_mut() {
                 s.reset_for_reuse();
             }

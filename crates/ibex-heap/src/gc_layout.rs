@@ -1,3 +1,19 @@
+/// Nursery size while long-lived groups bypass it. Survival is still sampled at the default size.
+pub(crate) const PRETENURING_NURSERY_BYTES: u32 = 16 * 1024 * 1024;
+/// Majors closer together than this keep the retired old semi-space committed.
+pub(crate) const RETAIN_OLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GcProfile {
+    /// Conservative RSS for interpreter, embedding, multi-isolate hosts, and `--aot-size`:
+    /// fixed 4 MiB nursery, immediate `madvise(DONTNEED)`, no pretenuring or parallel GC pool.
+    #[default]
+    Compact,
+    /// High-throughput profile for standalone AOT speed binaries: adaptive nursery,
+    /// `RETAIN_OLD_WINDOW` semi-space retention, pretenure credit, and parallel STW major GC.
+    Throughput,
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct HeapLayout {
     pub max_heap_bytes: usize,
@@ -92,6 +108,84 @@ impl super::Heap {
                 self.enable_old_growth_gc();
             }
         }
+    }
+}
+
+impl super::Heap {
+    /// Pure single-source cage geometry calculation shared by `Heap::new_with_hardened_va` and
+    /// pre-validation `IBS0` snapshot checks (`LLP 0028.003` §2.1).
+    ///
+    /// @ref LLP 0028.003#21-pre-validation-geometryalignment-check-quadratic-amplification-cap--fallible-snapshotcells-gcrs-gc_snapshotrs-snapshot_validate_restorers — shared Heap::compute_layout
+    pub fn compute_layout(max_heap_bytes: usize) -> Result<HeapLayout, &'static str> {
+        let max_heap_bytes = max_heap_bytes.max(4 * 1024 * 1024);
+        if max_heap_bytes > (u32::MAX as usize) {
+            return Err("max_heap_bytes exceeds 32-bit offset space");
+        }
+        let nursery_size = super::DEFAULT_NURSERY_BYTES.min((max_heap_bytes / 8) as u32) & !4095;
+        let nursery_start = super::TEMPLATE_END;
+        let nursery_end = nursery_start
+            .checked_add(nursery_size)
+            .ok_or("nursery layout overflow")?;
+        let old_space_size = ((max_heap_bytes as u32) & !4095).max(2 * 1024 * 1024);
+        let old_a_start = nursery_end;
+        let old_b_start = old_a_start
+            .checked_add(old_space_size)
+            .ok_or("old semi-space layout overflow")?;
+        let cage_len = (old_b_start as usize)
+            .checked_add(old_space_size as usize)
+            .ok_or("cage layout overflow")?;
+        if cage_len > (u32::MAX as usize) {
+            return Err("cage exceeds 32-bit offset space");
+        }
+        Ok(HeapLayout {
+            max_heap_bytes,
+            nursery_start,
+            nursery_end,
+            old_a_start,
+            old_b_start,
+            old_space_size,
+            cage_len,
+        })
+    }
+
+    /// `GcProfile::Throughput` adds its policies to the adaptive nursery.
+    pub fn new_with_profile(
+        max_heap_bytes: usize,
+        hardened_va: bool,
+        profile: GcProfile,
+    ) -> Result<Self, &'static str> {
+        let mut heap = match profile {
+            GcProfile::Throughput if !hardened_va => Self::new_with_adaptive_nursery(max_heap_bytes)?,
+            _ => Self::new_with_hardened_va(max_heap_bytes, hardened_va)?,
+        };
+        heap.gc_profile = profile;
+        Ok(heap)
+    }
+
+    /// A major starts a new survival sample.
+    pub(super) fn reset_survival(&mut self) {
+        self.charged_after_major = self.charged_bytes();
+        self.pretenure_credit = 0;
+        self.pretenure_renew = (0, 0);
+        self.pretenured_since_minor = false;
+    }
+
+    /// Adapt the pretenuring credit to what a finished minor promoted.
+    pub(super) fn resample_survival(&mut self, scan_start: u32) {
+        // Resample survival only when the nursery actually saw the workload (not while
+        // `try_pretenure_group` bypassed the nursery with long-lived groups).
+        if self.gc_profile == GcProfile::Throughput && !self.pretenured_since_minor {
+            let promoted = self.old_ptr - scan_start;
+            let capacity = self.nursery_end - self.nursery_start;
+            self.pretenure_credit = if promoted >= capacity / 2 {
+                let volumes = if promoted >= capacity - capacity / 8 { 32 } else { 8 };
+                capacity.saturating_mul(volumes).min(self.old_space_size / 4)
+            } else {
+                0
+            };
+            self.pretenure_renew = (self.pretenure_credit, 3);
+        }
+        self.pretenured_since_minor = false;
     }
 }
 

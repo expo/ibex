@@ -1,48 +1,5 @@
 /* C runtime of the typed tier, emitted once per module after its tables (see typed.rs). */
 extern uint32_t ibex_aot_ty_allowed(const VmState *vm, uint32_t observe_args);
-extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
-extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
-extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
-extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBEX_COLD;
-extern uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) IBEX_COLD;
-extern uint32_t ibex_aot_ty_addable(VmState *vm, uint32_t proto, uint32_t sid) IBEX_COLD;
-extern void ibex_aot_ty_fix_varargs(VmState *vm, void *fixes, uint32_t *count) IBEX_COLD;
-IBEX_ALWAYS_INLINE const InstanceOfEntry *instanceof_entry(const VmState *vm, uint32_t shape) {
-    return &vm->instanceof_cache[(shape * 2654435761u) & 63u];
-}
-IBEX_ALWAYS_INLINE int inline_read_own_sv(
-    const uint8_t *cage, const uint8_t *obj, uint32_t icap, uint32_t slot, uint32_t *out_sv
-) {
-    if (__builtin_expect(slot < icap, 1)) {
-        uint32_t sv; memcpy(&sv, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
-        if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
-        *out_sv = sv;
-        return 1;
-    }
-    uint32_t ov_off; memcpy(&ov_off, obj + OFF_OBJ_OVERFLOW, 4);
-    if (__builtin_expect(ov_off == 0u, 0)) return 0;
-    uint32_t ov_len; memcpy(&ov_len, cage + ov_off + OFF_SVA_LEN, 4);
-    uint32_t ov_idx = slot - icap;
-    if (__builtin_expect(ov_idx >= ov_len, 0)) return 0;
-    uint32_t sv; memcpy(&sv, cage + ov_off + OFF_SVA_SLOTS + (size_t)ov_idx * 4u, 4);
-    if (__builtin_expect(sv == SV_EMPTY, 0)) return 0;
-    *out_sv = sv;
-    return 1;
-}
-IBEX_ALWAYS_INLINE uint32_t inline_ctor_proto(const VmState *vm, const uint8_t *cage, uint32_t cpr) {
-    const uint8_t *pr = cage + cpr; uint64_t phdr; memcpy(&phdr, pr, 8);
-    uint32_t pm = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32), psl = 0xffffffffu;
-    if (psh != 0u) {
-        if (vm->ctor_proto_shapes[0] == psh) psl = vm->ctor_proto_slots[0];
-        else if (vm->ctor_proto_shapes[1] == psh) psl = vm->ctor_proto_slots[1];
-        else if (vm->ctor_proto_shapes[2] == psh) psl = vm->ctor_proto_slots[2];
-        else if (vm->ctor_proto_shapes[3] == psh) psl = vm->ctor_proto_slots[3];
-    }
-    if (__builtin_expect(psl >= (pm >> 16), 0)) return 0;
-    uint32_t psv; memcpy(&psv, pr + 16u + (size_t)psl * 4u, 4); uint64_t pv = unpack_sv(cage, psv);
-    if (__builtin_expect((pv & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)pv] != CELL_OBJECT, 0)) return 0;
-    return (uint32_t)pv;
-}
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
 #  define TY_COLD __attribute__((cold, noinline, preserve_most))
 #  define TY_FASTCC static __attribute__((preserve_none))
@@ -120,7 +77,7 @@ IBEX_ALWAYS_INLINE int ty_put_index(VmState *vm, uint8_t *cage, uint32_t array, 
         return 1;
     }
     if (__builtin_expect(ek>2 || idx>=rd_u32(sva+4), 0)) return 0;
-    int boxed=(val&STAG_MASK)==STAG_BOXED_DOUBLE;
+    int boxed=(val&STAG_MASK)==STAG_BOXED_DOUBLE||sv_is_fraction(val);
     if (__builtin_expect(idx>=sl || rd_u32(sva+16+(size_t)idx*4u)==SV_EMPTY, 0)) {
         if (idx==sl && idx>=255u && idx+1u==rd_u32(p+4) && (boxed || (val&STAG_MASK)==STAG_SMI)) return 0;
         if (!ty_put_index_hole(vm, p, sva, ek, sl, idx)) return 0;
@@ -434,7 +391,7 @@ static TY_COLD int ty_enter(VmState *vm) {
     /* Equal headers do not imply identical prototypes. Clear all learned
        layouts together when any witness requires a full refresh. */
     {
-        for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; }
+        for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; ty_ipv[c] = 1u; }
         for (unsigned e = 1; e < ty_ne; e++) ty_map[ty_sh[e]] = 0;
         ty_ne = 1;
         memset(ty_hs, 0, sizeof ty_hs); memset(ty_hk, 0, sizeof ty_hk);
@@ -713,7 +670,7 @@ static TY_COLD int ty_check_inst(VmState *vm, unsigned c) {
         !shape || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch ||
         e->rhs_proto != vm->function_proto || e->proto_slot >= (rd_u32(cage + props) >> 16) ||
         rd_u32(cage + props + OFF_OBJ_SLOTS + 4u * e->proto_slot) != ty_pv[c]) return 0;
-    ty_iok[c] = 1u;
+    ty_iok[c] = 1u; ty_ipv[c] = ty_pv[c];
     return 1;
 }
 /* `v instanceof C` for class c: 0 or 1, or 2 when an exotic object is on the chain. */

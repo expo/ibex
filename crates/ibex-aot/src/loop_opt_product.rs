@@ -74,12 +74,17 @@ impl Poly {
     }
 }
 
-pub(super) fn fuse(
+pub(in crate::loop_opt::affine) struct Fusion {
+    pub scalar: String,
+    pub independent: Option<(String, u32)>,
+}
+
+pub(in crate::loop_opt::affine) fn fuse(
     plan: &Loop<'_>,
     inputs: RegSet,
     saved: RegSet,
     loads: &BTreeMap<(u8, u8, i32), usize>,
-) -> Option<String> {
+) -> Option<Fusion> {
     // The affine planner already caps the body at 64 instructions.
     if saved.len() != 1 {
         return None;
@@ -143,17 +148,31 @@ pub(super) fn fuse(
                 let m: u64 = masks[val as usize]?;
                 // The final mask proves low < base. Both results can
                 // therefore be recovered from low + base * carry.
-                let joined = get(val)?.add_scaled(&get(carry)?, m + 1)?;
+                let mut joined = get(val)?.add_scaled(&get(carry)?, m + 1)?;
                 if joined.0.keys().filter(|term| term.len() == 2).count() >= products {
                     return None;
                 }
-                return Some(format!(
+                let scalar = format!(
                     "                uint64_t _joined = {};
                 _u{val} = (uint32_t)(_joined & {m}u);
                 _u{carry} = (uint32_t)(_joined >> {}u);\n",
                     joined.render()?,
                     (m + 1).trailing_zeros()
-                ));
+                );
+                // Separate the multiply from the loop-carried addition only
+                // for a unit coefficient and no other uses of the carry.
+                let input = Atom::Input(carry);
+                let independent = if joined.0.remove(&vec![input]) == Some(1)
+                    && joined.0.keys().all(|term| !term.contains(&input))
+                {
+                    joined.render().map(|expr| (expr, (m + 1).trailing_zeros()))
+                } else {
+                    None
+                };
+                return Some(Fusion {
+                    scalar,
+                    independent,
+                });
             }
             _ => return None,
         };

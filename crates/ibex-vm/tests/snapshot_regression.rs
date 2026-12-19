@@ -136,6 +136,8 @@ fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals
     let r_cfg = vm.push_root(Value::from_object(cfg_obj));
     let k_ver = vm.roots.atoms.intern("schemaVersion");
     object::put_own_prop_unchecked(&mut vm, cfg_obj, k_ver, Value::from_f64(7.0)).unwrap();
+    let fraction = vm.roots.atoms.intern("fraction");
+    object::put_own_prop_unchecked(&mut vm, cfg_obj, fraction, Value::from_f64(0.875)).unwrap();
     let cfg_live = vm.root_at(r_cfg);
     vm.set_global("cfg", cfg_live).unwrap();
     vm.pop_roots(r_cfg);
@@ -179,6 +181,12 @@ fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals
     assert_eq!(
         object::get_prop_by_atom(&mut vm2, cfg2, k_ver2).as_f64(),
         Some(7.0)
+    );
+
+    let fraction = vm2.roots.atoms.lookup("fraction").unwrap();
+    assert_eq!(
+        object::get_prop_by_atom(&mut vm2, cfg2, fraction).as_f64(),
+        Some(0.875)
     );
 
     let pat2 = vm2.get_global("pat");
@@ -742,7 +750,7 @@ fn shrinking_an_adaptive_nursery_drops_cached_keys_above_it() {
     "#;
     let shrink = r#"
         // Most of these survive, so a minor shrinks it again.
-        for (var i = 0; i < 100000; i++) live.push({ a: i, b: [i] });
+        for (var i = 0; i < 200000; i++) live.push({ a: i, b: [i] });
         for (var i = 0; i < objs.length; i++)
             if (Object.keys(objs[i])[0] !== "key" + (400000 + i * 1000)) bad++;
     "#;
@@ -907,4 +915,24 @@ fn boxed_array_overwrites_across_snapshot_and_gc() {
         "#)).unwrap();
     }
     assert_eq!(fuels[0], fuels[1]);
+}
+
+// @ref LLP 0031.000#transition — growth past the end is not a demotion, and inline fractions are numbers.
+#[test]
+fn array_grown_from_the_end_packs_after_overwrites() {
+    use ibex_compile::{CompileOptions, compile_source};
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.state.gc_stress = 0;
+    let src = r#"
+        const a = globalThis.buf = [1.5];
+        for (let i = 127; i >= 0; --i) a[i] = 0;
+        for (let k = 0; k < 2; ++k) for (let i = 0; i < 128; ++i) a[i] = i + 0.25;
+        for (let i = 0; i < 128; ++i) if (a[i] !== i + 0.25) throw "lost entry";
+    "#;
+    vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+    let ptr = vm.get_global("buf").as_ptr().unwrap();
+    // SAFETY: the global roots the array and no allocation occurs during this read.
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    assert_eq!(hdr.aux(), ElementsKind::PackedDouble as u16);
 }

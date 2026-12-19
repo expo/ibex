@@ -1014,7 +1014,7 @@ int ibex_try_put_arr_append(
     uint32_t len,
     uint64_t vv
 ) {
-    if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u
+    if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_NON_EXTENSIBLE)) != 0u
         || vm->array_push_clean_epoch != vm->proto_epoch, 0)) return 0;
     uint32_t aproto, aprops;
     memcpy(&aproto, obj + 8, 4);

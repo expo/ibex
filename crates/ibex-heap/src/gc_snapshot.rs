@@ -83,6 +83,74 @@ impl IterTrack {
 }
 
 impl Heap {
+    /// Reserve a contiguous group of cells without a safepoint. The caller
+    /// must initialize the whole group before GC and exclude young edges.
+    /// @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — unified charge and generations
+    pub fn try_pretenure_group(&mut self, size: u32) -> Option<HeapPtr32> {
+        if self.gc_profile != GcProfile::Throughput {
+            return None;
+        }
+        // Sampling survival again means sending two nurseries of long-lived groups through
+        // minor collections. One sample that promoted most of the nursery pays for a few
+        // grants; the next major collection ends them at the latest.
+        // @ref LLP 0024#20-pretenure-renewals-2026-12-13 — fewer resampling minors
+        if size > self.pretenure_credit && self.pretenure_renew.1 > 0 && size <= self.pretenure_renew.0 {
+            self.pretenure_credit = self.pretenure_renew.0;
+            self.pretenure_renew.1 -= 1;
+        }
+        if size < 1024 || size > self.pretenure_credit || size & 7 != 0
+            || self.gc_stress || self.is_poisoned() || self.remembered_overflow
+            || self.charged_bytes().saturating_add(size as usize) > self.max_heap_bytes
+        {
+            return None;
+        }
+        let start = self.alloc_old_raw(size as usize)?;
+        self.pretenure_credit -= size;
+        self.pretenured_since_minor = true;
+        // Only the small containers of the groups still fill the nursery, and a minor promotes the
+        // dead ones too while older dead containers reference them. Let them wait for the major.
+        // @ref LLP 0024#31-splay-collections-2026-12-15 — grow after the survival sample
+        self.nursery_end = self.nursery_end
+            .max(self.old_a_start.min(self.nursery_start + layout::PRETENURING_NURSERY_BYTES));
+        Some(start)
+    }
+
+    /// Release the from-space of a major GC now, or keep it committed while majors run
+    /// back to back, since the next major copies into exactly these pages.
+    ///
+    /// @ref LLP 0024#6-gc-page-retention-2026-12-12 — retain the retired semi-space between busy majors
+    pub(crate) fn retire_old_space(&mut self, start: u32, len: u32) {
+        let busy = self.gc_profile == GcProfile::Throughput
+            && self.last_major_end.is_some_and(|t| t.elapsed() < layout::RETAIN_OLD_WINDOW);
+        self.last_major_end = Some(Instant::now());
+        // The survivors moved into the space retained last time and may fill only a part of it.
+        let active = self.retained_old.take().map_or(0, |(start, len)| start + len);
+        let end = (start + len).max(std::mem::replace(&mut self.old_tail, active));
+        self.retained_old = (end > start).then_some((start, end - start));
+        if !busy {
+            self.release_old_pages();
+        }
+    }
+
+    /// Release retained pages once majors have slowed down. Fuel refills and an idle host call it
+    /// too, for a program that stopped allocating.
+    #[inline]
+    pub fn release_retained_old(&mut self) {
+        if (self.retained_old.is_some() || self.old_tail != 0)
+            && self.last_major_end.is_none_or(|t| t.elapsed() >= layout::RETAIN_OLD_WINDOW)
+        {
+            self.release_old_pages();
+        }
+    }
+
+    fn release_old_pages(&mut self) {
+        if let Some((start, len)) = self.retained_old.take() {
+            self.cage.advise_dontneed(start as usize, len as usize);
+        }
+        let tail = std::mem::take(&mut self.old_tail).saturating_sub(self.old_ptr);
+        self.cage.advise_dontneed(self.old_ptr as usize, tail as usize);
+    }
+
     pub(super) fn scan_minor_cell(
         &mut self,
         off: u32,
@@ -303,7 +371,7 @@ impl Heap {
         added_weak
     }
 
-    fn scan_major_cell(
+    pub(super) fn scan_major_cell(
         &mut self,
         off: u32,
         hdr: CellHeader,
@@ -469,98 +537,101 @@ impl Heap {
         #[cfg(test)]
         self.consume_evac_fault()?;
 
-        // Copy-on-promotion for HostArena-backed nursery strings!
-        // Note: `>16 KiB` strings intentionally allocate an owned `Box<[u8]>` outside the cage.
-        if hdr.kind() == Some(CellKind::StringExternal) && (hdr.flags() & FLAG_HOST_ARENA) != 0 {
-            let ext = unsafe { &*(src as *const StringExternalCell) };
-            let byte_len = ext.byte_len as usize;
-            let src_ptr = self
-                .ept
-                .resolve(ext.ept_handle, EPT_KIND_STRING)
-                .filter(|&(_, elen)| byte_len <= elen)
-                .map(|(p, _)| p)
-                .ok_or(OutOfMemory)?;
-            let dst_off = if byte_len <= LARGE_PAYLOAD_THRESHOLD {
-                let sz = string_inline_size(byte_len);
-                let dst = self.alloc_old_raw(sz).ok_or(OutOfMemory)?;
-                unsafe {
-                    let dst_ptr = base.add(dst.raw() as usize);
-                    let s = dst_ptr as *mut StringInlineCell;
-                    (*s).header = CellHeader::new(
-                        CellKind::StringInline,
-                        hdr.flags() & FLAG_TWO_BYTE,
-                        0,
-                        hdr.extra,
-                    );
-                    (*s).hash = ext.hash;
-                    (*s).byte_len = ext.byte_len;
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr,
-                        dst_ptr.add(core::mem::size_of::<StringInlineCell>()),
-                        byte_len,
-                    );
-                }
-                dst
-            } else {
-                // Large >16 KiB HostArena string promotes to an owned external payload.
-                let cell_sz = align8(core::mem::size_of::<StringExternalCell>()) as u32;
-                if self.old_ptr.checked_add(cell_sz).is_none_or(|n| n > self.old_limit) {
-                    return Err(OutOfMemory);
-                }
-                let slice = unsafe { core::slice::from_raw_parts(src_ptr, byte_len) };
-                let (ext_id, ept_handle) =
-                    self.alloc_external(slice.to_vec().into_boxed_slice(), EPT_KIND_STRING)?;
-                self.externals[ext_id as usize].marked = true;
-                let dst = self
-                    .alloc_old_raw(core::mem::size_of::<StringExternalCell>())
-                    .ok_or(OutOfMemory)?;
-                unsafe {
-                    let s = base.add(dst.raw() as usize) as *mut StringExternalCell;
-                    (*s).header = CellHeader::new(
-                        CellKind::StringExternal,
-                        (hdr.flags() & FLAG_TWO_BYTE) | FLAG_EXTERNAL,
-                        0,
-                        hdr.extra,
-                    );
-                    (*s).hash = ext.hash;
-                    (*s).ext_id = ext_id;
-                    (*s).ept_handle = ept_handle;
-                    (*s).ept_pad = 0;
-                    (*s).byte_len = ext.byte_len;
-                    (*s).pad = 0;
-                }
-                dst
-            };
-            unsafe {
-                let fwd = src as *mut CellHeader;
-                (*fwd).meta |= FLAG_FORWARDED;
-                (*fwd).extra = dst_off.raw();
-            }
-            return Ok(dst_off);
-        }
-
-        // Mark external payload if this cell owns one.
-        match hdr.kind() {
-            Some(CellKind::StringExternal) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+        // Fast path: 99.9%+ of evacuated cells have neither FLAG_HOST_ARENA nor FLAG_EXTERNAL.
+        if (hdr.flags() & (FLAG_HOST_ARENA | FLAG_EXTERNAL)) != 0 {
+            // Copy-on-promotion for HostArena-backed nursery strings!
+            // Note: `>16 KiB` strings intentionally allocate an owned `Box<[u8]>` outside the cage.
+            if hdr.kind() == Some(CellKind::StringExternal) && (hdr.flags() & FLAG_HOST_ARENA) != 0 {
                 let ext = unsafe { &*(src as *const StringExternalCell) };
-                if let Some(slot) = self.externals.get_mut(ext.ext_id as usize) {
-                    slot.marked = true;
+                let byte_len = ext.byte_len as usize;
+                let src_ptr = self
+                    .ept
+                    .resolve(ext.ept_handle, EPT_KIND_STRING)
+                    .filter(|&(_, elen)| byte_len <= elen)
+                    .map(|(p, _)| p)
+                    .ok_or(OutOfMemory)?;
+                let dst_off = if byte_len <= LARGE_PAYLOAD_THRESHOLD {
+                    let sz = string_inline_size(byte_len);
+                    let dst = self.alloc_old_raw(sz).ok_or(OutOfMemory)?;
+                    unsafe {
+                        let dst_ptr = base.add(dst.raw() as usize);
+                        let s = dst_ptr as *mut StringInlineCell;
+                        (*s).header = CellHeader::new(
+                            CellKind::StringInline,
+                            hdr.flags() & FLAG_TWO_BYTE,
+                            0,
+                            hdr.extra,
+                        );
+                        (*s).hash = ext.hash;
+                        (*s).byte_len = ext.byte_len;
+                        core::ptr::copy_nonoverlapping(
+                            src_ptr,
+                            dst_ptr.add(core::mem::size_of::<StringInlineCell>()),
+                            byte_len,
+                        );
+                    }
+                    dst
+                } else {
+                    // Large >16 KiB HostArena string promotes to an owned external payload.
+                    let cell_sz = align8(core::mem::size_of::<StringExternalCell>()) as u32;
+                    if self.old_ptr.checked_add(cell_sz).is_none_or(|n| n > self.old_limit) {
+                        return Err(OutOfMemory);
+                    }
+                    let slice = unsafe { core::slice::from_raw_parts(src_ptr, byte_len) };
+                    let (ext_id, ept_handle) =
+                        self.alloc_external(slice.to_vec().into_boxed_slice(), EPT_KIND_STRING)?;
+                    self.externals[ext_id as usize].marked = true;
+                    let dst = self
+                        .alloc_old_raw(core::mem::size_of::<StringExternalCell>())
+                        .ok_or(OutOfMemory)?;
+                    unsafe {
+                        let s = base.add(dst.raw() as usize) as *mut StringExternalCell;
+                        (*s).header = CellHeader::new(
+                            CellKind::StringExternal,
+                            (hdr.flags() & FLAG_TWO_BYTE) | FLAG_EXTERNAL,
+                            0,
+                            hdr.extra,
+                        );
+                        (*s).hash = ext.hash;
+                        (*s).ext_id = ext_id;
+                        (*s).ept_handle = ept_handle;
+                        (*s).ept_pad = 0;
+                        (*s).byte_len = ext.byte_len;
+                        (*s).pad = 0;
+                    }
+                    dst
+                };
+                unsafe {
+                    let fwd = src as *mut CellHeader;
+                    (*fwd).meta |= FLAG_FORWARDED;
+                    (*fwd).extra = dst_off.raw();
                 }
+                return Ok(dst_off);
             }
-            Some(CellKind::ArrayBuffer) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
-                let ab = unsafe { &*(src as *const ArrayBufferCell) };
-                if let Some(slot) = self.externals.get_mut(ab.ext_id as usize) {
-                    slot.marked = true;
+
+            // Mark external payload if this cell owns one.
+            match hdr.kind() {
+                Some(CellKind::StringExternal) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+                    let ext = unsafe { &*(src as *const StringExternalCell) };
+                    if let Some(slot) = self.externals.get_mut(ext.ext_id as usize) {
+                        slot.marked = true;
+                    }
                 }
-            }
-            Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
-                let bi = unsafe { &*(src as *const BigIntCell) };
-                let ext_id = bi.inline_i64 as u32;
-                if let Some(slot) = self.externals.get_mut(ext_id as usize) {
-                    slot.marked = true;
+                Some(CellKind::ArrayBuffer) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+                    let ab = unsafe { &*(src as *const ArrayBufferCell) };
+                    if let Some(slot) = self.externals.get_mut(ab.ext_id as usize) {
+                        slot.marked = true;
+                    }
                 }
+                Some(CellKind::BigInt) if (hdr.flags() & FLAG_EXTERNAL) != 0 => {
+                    let bi = unsafe { &*(src as *const BigIntCell) };
+                    let ext_id = bi.inline_i64 as u32;
+                    if let Some(slot) = self.externals.get_mut(ext_id as usize) {
+                        slot.marked = true;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         let sz = unsafe { cell_byte_size(src) };
@@ -751,6 +822,8 @@ impl Heap {
         }
         self.template_ptr = template.len() as u32;
         self.old_in_b = old_in_b;
+        self.pretenure_credit = 0;
+        self.pretenured_since_minor = false;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
         self.reset_growth_after_compaction();

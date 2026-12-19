@@ -1465,3 +1465,6 @@ console.log(acc);
         assert!(stat("major_gcs=") > 0, "{tag}: expected major GCs in tight-heap run: {stderr}");
     }
 }
+
+#[path = "aot_pic_cse_fastpaths/array_tails.rs"]
+mod array_tails;

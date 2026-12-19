@@ -40,7 +40,7 @@ pub use cell::{
     closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
 };
 pub use gc::{
-    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
+    DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, GcProfile, Heap, HeapLayout, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
 pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
@@ -49,6 +49,7 @@ pub use gc_tombstone::{resolve_tombstone_chain, resolve_tombstone_chain_compress
 #[cfg(test)]
 mod tests {
     mod cheney;
+    mod throughput;
 
     use super::*;
     use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -1488,7 +1489,6 @@ mod tests {
         let old = [0u8; 16];
         assert!(heap.restore_snapshot_regions(&tpl, false, &old, Vec::new()).is_err());
     }
-
 }
 
 #[cfg(test)]

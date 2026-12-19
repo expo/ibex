@@ -6,6 +6,7 @@
 
 use super::{Action, Chunk, Context, FuncAnalysis, distinct_sites, eligible};
 use crate::analyze::DecodedOp::*;
+use crate::emit::emit_call::method_wrapper::wrapper;
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -79,6 +80,9 @@ fn access(
 fn candidates<'a>(ctx: &'a Context<'_>, atom: u16) -> &'a [u32] {
     let ids = ctx.module.method_targets.candidates(atom);
     if !ids.is_empty() {
+        return ids;
+    }
+    if let Some(ids) = ctx.module.method_hints.get(&atom) {
         return ids;
     }
     let Some(name) = ctx
@@ -325,24 +329,35 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         {
             continue;
         }
-        if copy.is_none()
-            && let Some(body) = super::method_copy::emit(ctx, fa, ic, cost)
+        // A short method over read-only leaves charges its own calls.
+        let wrapped = wrapper(ctx, fa, &[], dst, false);
+        let copied = copy.is_none() && {
+            copy = super::method_copy::emit(ctx, fa, ic, cost);
+            copy.is_some()
+        };
+        if wrapped.is_none()
+            && !copied
+            && (!ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa))
         {
-            copy = Some(body);
-            targets.push(id);
-            continue;
-        }
-        if !ctx.module.dispatch_leaf_set.contains(&id) || !preserves_view(fa) {
             continue;
         }
         targets.push(id);
         if targets.len() > 6 {
             return None;
         }
+        if let Some(code) = wrapped {
+            calls.push_str("        if (!_wrapped)\n");
+            calls.push_str(&code);
+            continue;
+        }
+        if copied {
+            continue;
+        }
         calls.push_str("        if (!_wrapped) do {\n");
         guard_closure(&mut calls, "_cp_cv", prefix, id);
         let _ = writeln!(calls, "          uint64_t _unused;
           _wrapped = {prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cp_cv, vm->funcs[{id}u].ics, _cp_ov, ETAG_UNDEFINED, ETAG_UNDEFINED, ETAG_UNDEFINED, &_unused);
+          if (_wrapped) --budget;
         }} while (0);");
     }
     if targets.is_empty() {
@@ -353,7 +368,7 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
     let _ = writeln!(
         out,
         "    do {{ /* indexed collection methods */
-        if (vm->gc_stress || budget <= {cost}u + 1u || r{index} >= FIRST_TAG_BITS || vm->aot_depth + 1u >= IBEX_AOT_MAX_DEPTH ||
+        if (vm->gc_stress || budget <= {cost}u + 3u || r{index} >= FIRST_TAG_BITS || vm->aot_depth + 1u >= IBEX_AOT_MAX_DEPTH ||
             vm->frames_end - fp < 3 || vm->reg_stack_end - (fp->regs + fp->num_regs) < 36) break;
         double _start = u64_to_f64(r{index});
         if (!(_start >= 0.0 && _start <= 2147483647.0 && trunc(_start) == _start)) break;"
@@ -367,14 +382,15 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         if ((_m & (255u | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || (_m >> 16) != 1u || _props || !_st) break;
         if (_len > rd_u32(cage + _st + OFF_SVA_LEN)) break;
         uint32_t _i = (uint32_t)_start;
-        for (; _i < _len && budget > {cost}u + 1u; ++_i) {{
-{copy}            uint32_t _sv = rd_u32(cage + _st + OFF_SVA_SLOTS + (size_t)_i * 4u);
+        for (; _i < _len && budget > {cost}u + 3u; ++_i) {{
+{copy}            if (_i >= _len || budget <= {cost}u + 3u) break;
+            uint32_t _sv = rd_u32(cage + _st + OFF_SVA_SLOTS + (size_t)_i * 4u);
             if (!_sv || (_sv & STAG_MASK) != STAG_OBJECT) break;
             uint64_t _cp_ov = PTAG_OBJECT | (uint64_t)_sv, _cp_cv;
             if (!aot_get_callee(vm, cage, _cp_ov, {action}u, &ics[{ic}u], &_cp_cv)) break;
             int _wrapped = 0;
 {calls}            if (!_wrapped) break;
-            budget -= {cost}u + 1u;
+            budget -= {cost}u;
         }}
         if (_i != _start) r{index} = f64_to_u64((double)_i);
     }} while (0);");
@@ -382,7 +398,6 @@ pub(super) fn emit(ctx: &Context<'_>, top: usize) -> Option<Chunk> {
         pc: code[0].pc,
         kind: "collection_methods",
         code: out,
-        misses: Vec::new(),
         action: Some(Action {
             pc: code[4].pc,
             targets,

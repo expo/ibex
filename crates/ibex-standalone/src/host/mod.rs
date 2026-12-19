@@ -279,6 +279,7 @@ impl CliHostHandle {
             // allocations exist, run one major GC + allocator pressure relief and disarm
             // so parked tabs settle with zero periodic wakeups (`LLP 0026.001` §2.3).
             if !progressed {
+                vm.heap.release_retained_old();
                 let (nursery_dirty, _ext_live, ext_allocs, _major_gcs) = vm.reclaim_telemetry();
                 let ext_delta = ext_allocs.saturating_sub(self.last_idle_ext_epoch.get());
                 let armed = nursery_dirty >= IDLE_RECLAIM_THRESHOLD_BYTES

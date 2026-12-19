@@ -216,6 +216,19 @@ pub unsafe fn resolve_tombstone_chain_compressing(
     unsafe { resolve_tombstone_chain(cage_base, entries, idx) }
 }
 
+/// Whether the object at `p` holds a cell pointer in `slots[3]`, like every Map/Set iterator that
+/// has an entries cell.
+///
+/// # Safety
+/// `hdr` must be the header of the valid cell at `p`.
+#[inline(always)]
+pub(crate) unsafe fn is_iter_layout(p: *const u8, hdr: CellHeader) -> bool {
+    hdr.kind() == Some(CellKind::Object) && hdr.aux() >= 4 && {
+        let s3 = unsafe { *(p.add(core::mem::size_of::<ObjectCell>()) as *const SmallValue).add(3) };
+        s3.tag() == ibex_value::STAG_CELL && s3.as_ptr().is_some_and(|c| !c.is_null())
+    }
+}
+
 /// Pre-evacuation collapse for a built-in Map/Set iterator: if `slots[3]` points to a
 /// `FLAG_ENTRIES_TOMBSTONE` array (or chain), advance `(slots[3], slots[1])` to the final live
 /// `entries` array before `slots[3]` is evacuated, so no retired entries cell is copied.
@@ -230,8 +243,7 @@ pub unsafe fn resolve_tombstone_chain_compressing(
 /// `obj_ptr` must be a valid cell in `cage_base`.
 pub(crate) unsafe fn collapse_iter_obj_before_scan(cage_base: *mut u8, obj_ptr: HeapPtr32) -> bool {
     let p = unsafe { cage_base.add(obj_ptr.offset() as usize) };
-    let hdr = unsafe { *(p as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object) || hdr.aux() < 4 {
+    if !unsafe { is_iter_layout(p, *(p as *const CellHeader)) } {
         return false;
     }
     let slots = unsafe {
@@ -240,11 +252,7 @@ pub(crate) unsafe fn collapse_iter_obj_before_scan(cage_base: *mut u8, obj_ptr: 
             4,
         )
     };
-    let s3 = slots[3];
-    if s3.tag() != ibex_value::STAG_CELL {
-        return false;
-    }
-    let Some(ent_ptr) = s3.as_ptr().filter(|p| !p.is_null()) else {
+    let Some(ent_ptr) = slots[3].as_ptr() else {
         return false;
     };
     // Live entries, or another object's cell: the scan forwards it like any other slot.

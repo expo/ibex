@@ -213,3 +213,50 @@ fn llp0026_003_leaf_cache_hit_reorder_invalidate_corrupt_and_no_cache() {
 }
 
 mod compat;
+
+/// Peak RSS of a successful run. Linux reports the parent's peak for a spawned child.
+#[cfg(target_os = "macos")]
+#[allow(clippy::zombie_processes)] // wait4 reaps it
+fn peak_rss(bin: &Path) -> i64 {
+    let child = Command::new(bin).stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut status = 0;
+    // SAFETY: `rusage` is plain data, and nothing else waits for this child.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::wait4(child.id() as i32, &mut status, 0, &mut usage), child.id() as i32);
+        assert_eq!(status, 0);
+        usage.ru_maxrss
+    }
+}
+
+// @ref LLP 0021.003#3-acceptance-criteria--verification-gates — only speed binaries grow the nursery
+#[cfg(target_os = "macos")]
+#[test]
+fn size_builds_keep_the_compact_gc_profile() {
+    let td = TempDir::new("gc_profile");
+    let rt_lib = ensure_standalone_aot_rt();
+    let entry = td.path().join("main.js");
+    fs::write(
+        &entry,
+        "const live = []; let sum = 0;
+        for (let i = 0; i < 2000000; i++) {
+            live[i % 3000] = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+            sum += live[(i * 7) % live.length].b;
+        }
+        console.log(sum);",
+    )
+    .unwrap();
+    let [speed, size] = [&[][..], &["--aot-size"]].map(|extra| {
+        let bin = td.path().join(format!("app{}", extra.len()));
+        let out = Command::new(ibex_bin())
+            .args(["build", "--aot", "--aot-rt", rt_lib.to_str().unwrap()])
+            .args(extra)
+            .args([entry.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        peak_rss(&bin)
+    });
+    // The default 64 MiB heap lets the nursery grow from 4 to 8 MiB.
+    assert!(speed > size + 1024 * 1024, "peak RSS: speed {speed}, size {size}");
+}

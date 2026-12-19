@@ -10,7 +10,7 @@ use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host, proc_ops::restore_tty_on_exit,
 };
 use ibex_standalone::trailer::{
-    FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SQLITE, FLAG_WEB_FETCH,
+    FLAG_AOT_SIZE, FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SQLITE, FLAG_WEB_FETCH,
 };
 use ibex_vm::abi::{IBEX_AOT_ABI_VERSION, IbexAotFn};
 use ibex_vm::aot_rt::fnv1a64;
@@ -81,6 +81,12 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(slow::ibex_aot_resume_interpreted as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_roots as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_atom as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_slot as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_step as *const ()),
+    Anchor(ibex_vm::aot_whole_rt::ibex_aot_wh_shapes as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
@@ -181,7 +187,11 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
 
     let cfg = VmConfig {
         lockdown: false,
-        adaptive_nursery: true,
+        gc_profile: if (flags & FLAG_AOT_SIZE) != 0 {
+            ibex_vm::GcProfile::Compact
+        } else {
+            ibex_vm::GcProfile::Throughput
+        },
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {

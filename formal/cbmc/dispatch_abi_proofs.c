@@ -293,8 +293,12 @@ void proof_pack_sv_noalloc_sound(void) {
     }
 
     if (ok) {
-        if (v < FIRST_TAG_BITS) {
-            __CPROVER_assert((sv & STAG_MASK) == STAG_SMI, "packed number must have STAG_SMI");
+        if (v < FIRST_TAG_BITS && (sv & STAG_MASK) != STAG_SMI) {
+            /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — exact unit fractions */
+            __CPROVER_assert(sv_is_fraction(sv), "packed number must be a Smi or a unit fraction");
+            __CPROVER_assert(u64_to_f64(v) > 0.0 && u64_to_f64(v) < 1.0, "fraction range exact");
+            __CPROVER_assert(f64_to_u64(sv_fraction(sv)) == v, "fraction lossless roundtrip");
+        } else if (v < FIRST_TAG_BITS) {
             int32_t decoded = (int32_t)sv >> 3;
             __CPROVER_assert(decoded >= -268435456 && decoded <= 268435455, "Smi range exact");
             __CPROVER_assert((double)decoded == u64_to_f64(v), "Smi lossless roundtrip");
@@ -348,6 +352,9 @@ void proof_unpack_sv_no_tag_forgery(void) {
         __CPROVER_assert((v & PTAG_MASK) == PTAG_BIGINT, "BigInt tag preserved");
     } else if (tag == STAG_CELL) {
         __CPROVER_assert((v & PTAG_MASK) == PTAG_CELL, "Cell tag preserved");
+    } else if (sv_is_fraction(sv)) {
+        __CPROVER_assert(v < FIRST_TAG_BITS, "fraction is always a number");
+        __CPROVER_assert(u64_to_f64(v) > 0.0 && u64_to_f64(v) < 1.0, "fraction stays inside the unit interval");
     } else {
         __CPROVER_assert(
             v == ETAG_EMPTY || v == ETAG_UNDEFINED || v == ETAG_NULL || v == ETAG_FALSE || v == ETAG_TRUE,

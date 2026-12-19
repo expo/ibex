@@ -5,6 +5,35 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — AOT verification gates
 
+#[test]
+fn compact_native_call_preserves_last_use_operands_on_resume() {
+    // Ten sites select compact lowering. Extra arguments exercise the array
+    // ABI alongside the register ABI. lastIndex detects skipped or repeated calls.
+    let source = format!(
+        "function scan(re, a) {{ {} print(re.lastIndex); }} scan(/a/g, ['aaaaaaaaaaaaaaa']);",
+        "re.exec(a[0]); re.exec(a[0], 1, 2);".repeat(5)
+    );
+    let ibc = compile_js(&source);
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected, "10");
+    let dir = TempDir::new("compact_resume");
+    let bin = compile_resume_binary(&ibc, &dir);
+    for step in 1..=fuel + 1 {
+        let out = Command::new(&bin)
+            .args(["--step-fuel", &step.to_string(), "--print-fuel"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "step={step}: {err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        let (spent, pauses) = parse_fuel_from_stderr(&err);
+        assert_eq!(spent, fuel, "step={step}");
+        if step < fuel {
+            assert!(pauses.unwrap() > 0);
+        }
+    }
+}
+
 #[path = "aot_integration_opt/fast_leaf_fields.rs"]
 mod fast_leaf_fields;
 
@@ -68,7 +97,15 @@ fn compile_js(src: &str) -> Vec<u8> {
 }
 
 fn run_interpreted(ibc: &[u8]) -> (String, u64) {
+    interpret_with_gc(ibc, false)
+}
+
+fn interpret_with_gc(ibc: &[u8], stress: bool) -> (String, u64) {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
+    if stress {
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+    }
     let buf = Arc::new(Mutex::new(String::new()));
     let buf2 = buf.clone();
     vm.print_sink = Some(Box::new(move |s| {
@@ -673,35 +710,6 @@ console.log(holeErr + "|" + sumDense(dense) + "|" + JSON.stringify({ inh, f: fnT
 }
 
 #[test]
-fn compact_native_call_preserves_last_use_operands_on_resume() {
-    // Ten sites select compact lowering. Extra arguments exercise the array
-    // ABI alongside the register ABI. lastIndex detects skipped or repeated calls.
-    let source = format!(
-        "function scan(re, a) {{ {} print(re.lastIndex); }} scan(/a/g, ['aaaaaaaaaaaaaaa']);",
-        "re.exec(a[0]); re.exec(a[0], 1, 2);".repeat(5)
-    );
-    let ibc = compile_js(&source);
-    let (expected, fuel) = run_interpreted(&ibc);
-    assert_eq!(expected, "10");
-    let dir = TempDir::new("compact_resume");
-    let bin = compile_resume_binary(&ibc, &dir);
-    for step in 1..=fuel + 1 {
-        let out = Command::new(&bin)
-            .args(["--step-fuel", &step.to_string(), "--print-fuel"])
-            .output()
-            .unwrap();
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "step={step}: {err}");
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
-        let (spent, pauses) = parse_fuel_from_stderr(&err);
-        assert_eq!(spent, fuel, "step={step}");
-        if step < fuel {
-            assert!(pauses.unwrap() > 0);
-        }
-    }
-}
-
-#[test]
 fn native_construct_preserves_last_use_operands_on_resume() {
     // Set charges fuel in batches of 1024. Use a reusable array so a retry
     // starts from the same input even if construction already consumed items.
@@ -1121,9 +1129,9 @@ print(cap(pdA, pdB, 0, 0, 1));
         );
     }
     assert!(
-        !report.functions.iter().any(|f| f.name == "capturedLoop"
+        report.functions.iter().any(|f| f.name == "capturedLoop"
             && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")),
-        "captured-cell bound must not match affine_array"
+        "a captured bound takes the hoisted chunk guards of loop_opt_multi"
     );
     let (expected, fuel) = run_interpreted(&ibc);
     let dir = TempDir::new("affine");
@@ -1168,3 +1176,6 @@ print(cap(pdA, pdB, 0, 0, 1));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
 }
+
+#[path = "aot_integration_opt/array_regions.rs"]
+mod array_regions;

@@ -400,6 +400,10 @@ fn emit_dense_array_read_loop(
                 );
                 let _ = writeln!(
                     out,
+                    "                              else if (sv_is_fraction(_psv)) {{ _d{dst} = sv_fraction(_psv); }}"
+                );
+                let _ = writeln!(
+                    out,
                     "                              else goto L_dar_bail_{loop_top}; }}"
                 );
             }

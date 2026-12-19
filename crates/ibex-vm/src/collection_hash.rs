@@ -555,7 +555,7 @@ mod wave14_tests {
     fn packed_collection_keys_use_same_value_zero() {
         let src = r#"
             const m = new Map(), s = new Set();
-            const keys = ["0", -0, NaN, -17, 1.25, 268435456, -268435457, "key-17"];
+            const keys = ["0", -0, NaN, -17, 1.25, 268435456, -268435457, "key-17", 0.5];
             function check() {
                 for (let i = 0; i < keys.length; ++i) {
                     const k = keys[i];
@@ -575,7 +575,7 @@ mod wave14_tests {
                 s.add(i + 100);
             }
             ok = ok && check();
-            for (const k of [0, NaN, -17, 1.25, "key-17"]) {
+            for (const k of [0, NaN, -17, 1.25, "key-17", 0.5]) {
                 m.delete(k);
                 s.delete(k);
                 if (m.has(k) || m.get(k) !== undefined || s.has(k)) ok = false;

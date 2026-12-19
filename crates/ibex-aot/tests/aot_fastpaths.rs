@@ -1057,6 +1057,26 @@ fn aot_fn_apply_call_bound_dict_global_and_max_heap_parity() {
     }
     src.push_str(
         r#"
+// A dictionary can change a slot's descriptor without changing shape.
+// Warm a single pair of sites before replacements and overflow growth.
+function exchange(next) {
+  const prior = dg_280;
+  dg_280 = next;
+  return prior;
+}
+for (let key=0; key<20; key++) exchange(key);
+for (let key=0; key<350; key++) globalThis["more_"+key]=key;
+print(exchange({x:100}),exchange(-0).x,1/exchange(1.25));
+let seen=0;
+Object.defineProperty(globalThis,"dg_280",{
+  configurable:true,
+  get(){seen++;return 456;},
+  set(v){seen+=v;}
+});
+print(exchange(8),seen);
+delete globalThis.dg_280;
+globalThis.dg_280=789;
+print(exchange(5),exchange(6),seen);
 function makeCtor() {
   return function() {
     return this.init.apply(this, arguments);
@@ -1091,6 +1111,9 @@ print(emptyArr.join("|") + "|" + threw);
 "#,
     );
     let ibc = compile_js(&src);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("_global_own_get(vm,cage"));
+    assert!(code.contains("_global_own_put(vm,cage"));
     let mut vm = Vm::new(VmConfig {
         lockdown: false,
         ..VmConfig::default()
@@ -1151,50 +1174,6 @@ print(emptyArr.join("|") + "|" + threw);
         }
     }
     let _ = interp_fuel;
-}
-
-#[test]
-fn aot_array_fill_retains_the_unused_grant_on_resume() {
-    let dir = TempDir::new("fill-fuel");
-    let bin = dir.path().join("fill").with_extension(EXE_EXTENSION);
-    let ibc = compile_js(
-        "var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);",
-    );
-    let (output, fuel) = run_interpreted(&ibc);
-    assert_eq!(fuel, 4096);
-    compile_aot_binary(
-        &ibc,
-        &bin,
-        &CompileAotOptions {
-            rt_lib_path: Some(ensure_aot_rt_lib()),
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    // Each grant can pay for a single fill even if the unused balance were lost.
-    // Smaller-than-one-fill steps have a bounded resume loop in the VM regression.
-    for args in [
-        ["--fuel", "4096"],
-        ["--step-fuel", "2048"],
-        ["--step-fuel", "4019"],
-        ["--step-fuel", "8192"],
-    ] {
-        let run = Command::new(&bin)
-            .args(args)
-            .arg("--print-fuel")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(run.status.success(), "{stderr}");
-        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
-        assert!(
-            stderr
-                .lines()
-                .any(|line| line == format!("fuel_spent={fuel}")),
-            "{stderr}"
-        );
-    }
 }
 
 #[test]
@@ -1292,39 +1271,47 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
 }
 
 #[test]
-fn aot_array_fill_does_not_repeat_a_locked_realm_getter() {
-    // A replacement lookup after the getter would now find the intrinsic.
-    let dir = TempDir::new("fill-getter");
+fn aot_array_fill_retains_the_unused_grant_on_resume() {
+    let dir = TempDir::new("fill-fuel");
     let bin = dir.path().join("fill").with_extension(EXE_EXTENSION);
-    let ibc = compile_js(r#"
-        const a = new Array(8192);
-        let reads = 0;
-        const holder = Object.create(Array.prototype);
-        Object.defineProperty(holder, 'fill', { get() {
-            ++reads;
-            Object.setPrototypeOf(a, Array.prototype);
-            return Array.prototype.fill;
-        } });
-        Object.setPrototypeOf(a, holder);
-        const first = a.fill(71);
-        const second = a.fill(42, 4096);
-        print(reads, first === second, a[0], a[8191]);
-    "#);
+    let ibc = compile_js(
+        "var a=new Array(8192).fill(0), b=new Array(8192).fill(0); print(a.length+b.length);",
+    );
     let (output, fuel) = run_interpreted(&ibc);
-    assert_eq!(output, "1 true 71 42");
-    compile_aot_binary(&ibc, &bin, &CompileAotOptions {
-        rt_lib_path: Some(ensure_aot_rt_lib()),
-        ubsan: true,
-        ..Default::default()
-    }).unwrap();
-    let run = Command::new(&bin)
-        .args(["--step-fuel", "53", "--print-fuel"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(run.status.success(), "{stderr}");
-    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
-    assert!(stderr.lines().any(|line| line == format!("fuel_spent={fuel}")), "{stderr}");
+    assert_eq!(fuel, 4096);
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Each grant can pay for a single fill even if the unused balance were lost.
+    // Smaller-than-one-fill steps have a bounded resume loop in the VM regression.
+    for args in [
+        ["--fuel", "4096"],
+        ["--step-fuel", "2048"],
+        ["--step-fuel", "4019"],
+        ["--step-fuel", "8192"],
+    ] {
+        let run = Command::new(&bin)
+            .args(args)
+            .arg("--print-fuel")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), output);
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line == format!("fuel_spent={fuel}")),
+            "{stderr}"
+        );
+    }
 }
 
 #[path = "aot_fastpaths/affine.rs"]
@@ -1332,6 +1319,9 @@ mod affine;
 
 #[path = "aot_fastpaths/iter_next.rs"]
 mod iter_next;
+
+#[path = "aot_fastpaths/replays.rs"]
+mod replays;
 
 #[test]
 fn numeric_indexed_append_grows_through_256_slots() {

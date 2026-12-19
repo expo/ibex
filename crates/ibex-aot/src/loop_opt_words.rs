@@ -6,7 +6,7 @@ use crate::analyze::{DecodedOp::*, RegSet};
 use std::fmt::Write;
 
 #[path = "loop_opt_product.rs"]
-mod product;
+pub(super) mod product;
 
 // Reserve headroom for sums and for a carried result on the next iteration.
 const ELEMENT_MAX: u64 = (1 << 28) - 1;
@@ -49,7 +49,7 @@ pub(super) fn emit(out: &mut String, plan: &Loop<'_>, cursors: RegSet, saved: Re
     false
 }
 
-fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Option<String> {
+pub(super) fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Option<String> {
     let (store, body) = plan.body.split_last()?;
     let PutByVal { obj, val, .. } = store.op else {
         return None;
@@ -183,7 +183,7 @@ fn generate(plan: &Loop<'_>, inputs: RegSet, saved: RegSet, limit: u64) -> Optio
             return None;
         }
     }
-    out.push_str(&product::fuse(plan, inputs, saved, &loads).unwrap_or(arithmetic));
+    out.push_str(&product::fuse(plan, inputs, saved, &loads).map(|p| p.scalar).unwrap_or(arithmetic));
     if stored_max > ELEMENT_MAX {
         writeln!(
             out,

@@ -277,6 +277,7 @@ pub struct DateHooks {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct RegExpHooks {
+    pub plain_split: fn(&mut Vm, Value) -> Option<HeapPtr32>,
     pub init: fn(&mut Vm) -> Result<(), OutOfMemory>,
     pub call_builtin: BuiltinDispatchFn,
     pub ctor_slow: fn(&mut Vm, Value, Value, bool) -> Result<Value, Value>,

@@ -310,7 +310,9 @@ impl core::fmt::Debug for Value {
 /// - `0b100` (4): `SmallInt(i32)` — signed 29-bit integer in bits `31..3` (`[-2^28, 2^28 - 1]`)
 /// - `0b101` (5): `Cell(HeapPtr32)` — internal heap record (env/shape/etc.)
 /// - `0b110` (6): `Symbol(u28)` if bit 3 == 0, `HostCap(u28)` if bit 3 == 1
-/// - `0b111` (7): `Immediate`: `0 = Empty`, `1 = Undefined`, `2 = Null`, `3 = False`, `4 = True`
+/// - `0b111` (7): payloads 0 through 4 are Empty, Undefined, Null, False and True.
+///   Larger canonical payloads encode `n / 2^28` with bit 31 set and n in bits 3..30.
+///   @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — exact fractions
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SmallValue(pub u32);
@@ -327,8 +329,8 @@ impl SmallValue {
         sv_tag(self.0)
     }
 
-    /// Returns `true` iff this `SmallValue` uses a canonical encoding (i.e. non-Immediate, or one
-    /// of the five defined immediates `EMPTY..=TRUE`). Verified by Aristotle (`ibex3-value-encoding`).
+    /// Immediate payloads encode the five singleton values or a nonzero
+    /// unsigned fraction with 28 binary places. Other tags are unrestricted.
     #[inline(always)]
     pub const fn is_canonical(self) -> bool {
         sv_is_canonical(self.0)
@@ -447,6 +449,9 @@ impl SmallValue {
                 1 => Ok(Value::UNDEFINED),
                 2 => Ok(Value::NULL),
                 3 => Ok(Value::FALSE),
+                n if n > 0x1000_0000 => Ok(Value::from_f64(
+                    f64::from(n & 0x0fff_ffff) / 268_435_456.0,
+                )),
                 _ => Ok(Value::TRUE),
             },
         }
@@ -460,6 +465,14 @@ impl SmallValue {
             let n = v.as_f64_unchecked();
             if let Some(sv) = Self::try_from_f64_smi(n) {
                 Ok(sv)
+            } else if cfg!(not(feature = "boxed-fractions")) && n > 0.0 && n < 1.0 {
+                let scaled = n * 268_435_456.0;
+                let bits = scaled as u32;
+                if f64::from(bits) == scaled {
+                    Ok(Self(0x8000_0000 | (bits << 3) | STAG_IMMEDIATE))
+                } else {
+                    Err(n)
+                }
             } else {
                 Err(n)
             }
@@ -560,6 +573,23 @@ mod tests {
         assert_eq!(Value::from_object(HeapPtr32::new(32)).as_ptr(), Some(HeapPtr32::new(32)));
     }
 
+    #[cfg(not(feature = "boxed-fractions"))]
+    #[test]
+    fn exact_binary_fractions_in_immediate_slots() {
+        for n in [1u32, 3, 0x07ff_ffff, 0x0800_0000, 0x0fff_ffff] {
+            let v = Value::from_f64(f64::from(n) / 268_435_456.0);
+            let sv = SmallValue::try_pack_inline(v).unwrap();
+            assert_eq!(sv.0, 0x8000_0007 | (n << 3));
+            assert!(sv.is_canonical());
+            assert!(!sv.is_pointer());
+            assert_eq!(sv.unpack_inline(), Ok(v));
+        }
+        assert!(!SmallValue(0x8000_0007).is_canonical());
+        for v in [0.1, -0.5, 0.5 + f64::EPSILON, 2f64.powi(-29), f64::MIN_POSITIVE] {
+            assert_eq!(SmallValue::try_pack_inline(Value::from_f64(v)), Err(v));
+        }
+    }
+
     #[test]
     fn small_value_round_trip_and_neg_zero_boxes() {
         for n in [0, 1, -1, 42, SMI_MIN, SMI_MAX] {
@@ -568,7 +598,7 @@ mod tests {
             assert_eq!(sv.as_smi(), Some(n));
             assert_eq!(sv.unpack_inline().unwrap(), v);
         }
-        // -0.0, fractions, NaN, out-of-range ints must require BoxedDouble
+        // -0.0, non-inline fractions, NaN, out-of-range ints must require BoxedDouble
         for n in [-0.0, 1.5, f64::NAN, f64::INFINITY, (SMI_MAX as f64) + 1.0, (SMI_MIN as f64) - 1.0] {
             assert!(SmallValue::try_pack_inline(Value::from_f64(n)).is_err());
         }

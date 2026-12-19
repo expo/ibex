@@ -15,7 +15,7 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 impl crate::gc::Heap {
     /// Bytes of nursery VA touched since the last major-GC page release (`LLP 0026.001` §2.3).
     pub fn nursery_dirty_bytes(&self) -> usize {
-        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.nursery_end);
+        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.old_a_start);
         hwm.saturating_sub(self.nursery_start) as usize
     }
 

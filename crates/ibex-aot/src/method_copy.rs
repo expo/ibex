@@ -1,5 +1,5 @@
 //! Copy one SMI through a pair of read-only projections, in collection order.
-//! @ref LLP 0004#property-loops — cache slots, never the values they hold.
+//! @ref LLP 0031.018#indexed-collection-methods — cache slots, never the values they hold.
 use super::{Context, FuncAnalysis, distinct_sites, eligible, method_loop::guard_closure};
 use crate::analyze::DecodedOp::*;
 use std::fmt::Write;

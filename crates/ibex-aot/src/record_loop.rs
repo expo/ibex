@@ -615,6 +615,7 @@ impl Row {
             if ((_sv{k} & STAG_MASK) == STAG_SMI) _field{k} = (double)((int32_t)_sv{k} >> 3);
             else if ((_sv{k} & STAG_MASK) == STAG_BOXED_DOUBLE)
                 memcpy(&_field{k}, cage + (_sv{k} & ~STAG_MASK) + OFF_BD_VALUE, 8);
+            else if (sv_is_fraction(_sv{k})) _field{k} = sv_fraction(_sv{k});
             else break;"
             );
         }
@@ -646,7 +647,7 @@ impl Row {
             for k in &self.stores {
                 let _ = writeln!(
                     out,
-                    "                if ((_sv{k} & STAG_MASK) == STAG_SMI) memcpy(_ptr{k}, &_sv{k}, 4);
+                    "                if ((_sv{k} & STAG_MASK) != STAG_BOXED_DOUBLE) memcpy(_ptr{k}, &_sv{k}, 4);
                 else aot_update_number(cage, _sv{k}, _field{k});"
                 );
             }

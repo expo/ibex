@@ -5,8 +5,6 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
 #[path = "record_loop.rs"]
 mod record_loop;
-#[path = "loop_opt_fields.rs"]
-mod fields;
 #[path = "loop_opt_indexed.rs"]
 mod indexed;
 #[path = "method_copy.rs"]
@@ -16,18 +14,17 @@ mod method_loop;
 use record_loop::emit_rows;
 use std::fmt::Write;
 
-struct Context<'a> {
-    module: &'a PreparedModule<'a>,
-    view: &'a ibex_bc::ModuleView<'a>,
-    fa: &'a FuncAnalysis,
-    prefix: &'a str,
+pub(crate) struct Context<'a> {
+    pub module: &'a PreparedModule<'a>,
+    pub view: &'a ibex_bc::ModuleView<'a>,
+    pub fa: &'a FuncAnalysis,
+    pub prefix: &'a str,
 }
 
 pub(crate) struct Chunk {
     pub pc: usize,
     pub kind: &'static str,
     pub code: String,
-    pub misses: Vec<usize>,
     pub action: Option<Action>,
 }
 
@@ -60,17 +57,38 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
                 _ if !cached => return None,
                 CallProp0 { .. } => return method_loop::emit(&ctx, top),
-                GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
                 GetLength { .. } | GetByVal { .. } => {
                     ("numeric_record_loop", emit_rows(&ctx, top)?)
                 }
                 _ => return None,
             };
-            Some(Chunk { pc, kind, code, misses: Vec::new(), action: None })
+            Some(Chunk { pc, kind, code, action: None })
         })
         .take(2)
         .collect()
+}
+
+// @ref LLP 0031.018#indexed-collection-methods — sample the first ordinary
+// action once. This hint never replaces a lookup in the next iteration.
+pub(crate) fn sample_action(out: &mut String, chunks: &[Chunk], pc: usize) {
+    for chunk in chunks {
+        let Some(action) = &chunk.action else { continue };
+        if action.pc != pc { continue; }
+        let top = chunk.pc;
+        let _ = writeln!(out, "      if (__builtin_expect(_view_{top} == 0u, 0)) {{
+          _view_{top} = 2u;
+          if ((_cp_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cp_cv] == CELL_CLOSURE &&
+              rd_u32(cage + (uint32_t)_cp_cv + OFF_CL_MOD_ID) == vm->cur_module_id) {{
+              switch (rd_u32(cage + (uint32_t)_cp_cv + OFF_HDR_EXTRA)) {{");
+        for id in &action.targets {
+            let _ = writeln!(out, "              case {id}u:");
+        }
+        let _ = writeln!(out, "                  _view_{top} = 1u; break;
+              }}
+          }}
+      }}");
+    }
 }
 
 fn eligible(fa: &FuncAnalysis) -> bool {

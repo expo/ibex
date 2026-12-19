@@ -348,6 +348,44 @@ fn call_leaf_loop_direct_method_arity_and_step_fuel_parity() {
     assert_eq!(String::from_utf8_lossy(&gc.stdout).trim(), interp_out);
 }
 
+/// Peak RSS of a successful run. Linux reports the parent's peak for a spawned child.
+#[cfg(target_os = "macos")]
+#[allow(clippy::zombie_processes)] // wait4 reaps it
+fn peak_rss(cmd: &mut Command) -> i64 {
+    let child = cmd.stdout(std::process::Stdio::null()).spawn().unwrap();
+    let mut status = 0;
+    // SAFETY: `rusage` is plain data, and nothing else waits for this child.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::wait4(child.id() as i32, &mut status, 0, &mut usage), child.id() as i32);
+        assert_eq!(status, 0);
+        usage.ru_maxrss
+    }
+}
+
+// @ref LLP 0021.003#3-acceptance-criteria--verification-gates — only speed binaries grow the nursery
+#[cfg(target_os = "macos")]
+#[test]
+fn size_binaries_keep_the_compact_gc_profile() {
+    let rt = ensure_aot_rt_lib();
+    let dir = TempDir::new("gc_profile");
+    let ibc = compile_ts(
+        "const live = []; let sum = 0;
+        for (let i = 0; i < 6000000; i++) {
+            live[i % 3000] = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+            sum += live[(i * 7) % live.length].b;
+        }
+        console.log(sum);",
+    );
+    let [speed, size] = [false, true].map(|optimize_size| {
+        let bin = dir.path().join(format!("size_{optimize_size}"));
+        let opts = CompileAotOptions { rt_lib_path: Some(rt.clone()), optimize_size, ..Default::default() };
+        compile_aot_binary(&ibc, &bin, &opts).unwrap();
+        peak_rss(Command::new(&bin).args(["--max-heap-mb", "512"]))
+    });
+    assert!(speed > 2 * size, "peak RSS: speed {speed}, size {size}");
+}
+
 #[test]
 fn int64_loops_entry_proven_twins_and_global_call_leaf_parity() {
     // @ref LLP 0021.004#4-verification--acceptance-gates-same-host-apple-silicon — adversarial parity
@@ -557,6 +595,9 @@ fn direct_args_arity_boundaries_frame_backed_gc_exceptions_and_fuel_resume() {
         assert_eq!(parse_fuel(&err).0, fuel, "step={step:?} gc={gc} {err}");
     }
 }
+
+#[path = "cases/typed_nested_budget.rs"]
+mod typed_nested_budget;
 
 #[test]
 fn numeric_runs_guard_calls_and_scalar_entries_and_preserve_effects() {
@@ -1426,3 +1467,8 @@ console.log(
         }
     }
 }
+
+#[path = "aot_direct_call/method_regions.rs"]
+mod method_regions;
+#[path = "aot_direct_call/shared_slots.rs"]
+mod shared_slots;

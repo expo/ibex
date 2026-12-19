@@ -76,17 +76,37 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
                 AotLoopEntry { pc, kind }
             })
             .collect();
-        let affine = crate::loop_opt::affine::plan_affine_loops(fa);
-        if !affine.is_empty() {
-            for top in affine.into_keys() {
-                counted_loops.push(AotLoopEntry {
-                    pc: fa.insts[top].pc,
-                    kind: "affine_array",
-                });
+        if fa.has_loops {
+            for &pc in &fa.label_pcs {
+                if !fa.counted_loops.contains_key(&pc)
+                    && let Some(&top) = fa.pc_to_idx.get(&pc)
+                {
+                    let kind = if crate::loop_opt_grid::detect(fa, top).is_some() {
+                        "tiled_stencil"
+                    } else if crate::loop_opt_strided::detect(fa, top).is_some() {
+                        "strided_array"
+                    } else {
+                        continue;
+                    };
+                    counted_loops.push(AotLoopEntry { pc, kind });
+                }
             }
-            counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
+        }
+        let affine = crate::loop_opt::affine::plan_affine_loops(fa);
+        for &pc in &fa.label_pcs {
+            if let Some(&top) = fa.pc_to_idx.get(&pc)
+                && affine.contains_key(&top)
+                && !counted_loops.iter().any(|lp| lp.pc == pc && lp.kind == "tiled_stencil")
+            {
+                counted_loops.push(AotLoopEntry { pc, kind: "affine_array" });
+            }
         }
 
+        if module.compiled[id as usize] {
+            for fields in crate::loop_opt_fields::find_all(fa) {
+                counted_loops.push(AotLoopEntry { pc: fields.body[0].pc, kind: "property_loop" });
+            }
+        }
         if module.compiled[id as usize]
             && !crate::emit::frame_backed(view, fa)
             && (nf <= 96 || fa.meta.code_len <= 128)
@@ -94,8 +114,8 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
             for chunk in crate::emit::loop_fast::plan(&module, fa, "ibex_aot") {
                 counted_loops.push(AotLoopEntry { pc: chunk.pc, kind: chunk.kind });
             }
-            counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
         }
+        counted_loops.sort_by_key(|lp| (lp.pc, lp.kind));
 
         let mut missed_reasons = Vec::new();
         if !aot_compiled {

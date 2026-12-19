@@ -72,7 +72,7 @@ enum Value {
     Number(usize),
 }
 
-struct Grid {
+pub(crate) struct Grid {
     row: u8,
     height: Limit,
     width: Limit,
@@ -80,6 +80,7 @@ struct Grid {
     output: u8,
     arrays: RegSet,
     scalars: RegSet,
+    /// A scalar coefficient of the recurrence, often 1.
     factor: Option<u8>,
     body: String,
 }
@@ -92,7 +93,7 @@ fn writes(fa: &FuncAnalysis, code: &[Inst]) -> RegSet {
     regs
 }
 
-fn detect(fa: &FuncAnalysis, top: usize) -> Option<Grid> {
+pub(crate) fn detect(fa: &FuncAnalysis, top: usize) -> Option<Grid> {
     use Value::*;
     let rows = header(fa, top)?;
     if rows.end - top > 100 || !fa.handlers.is_empty() {
@@ -331,15 +332,7 @@ pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
     emit_dimension(out, "width", grid.width);
     emit_dimension(out, "pitch", grid.pitch);
     out.push_str("        if (_pitch < _width + 2u || _row > _height || budget <= 1u) break;\n");
-    // Reserve the last unit for ordinary code. A full row charges one
-    // backedge per column plus the outer backedge, including the final row.
-    out.push_str(
-        "        uint32_t _rows = _height - _row + 1u;
-        uint32_t _available = (budget - 1u) / (_width + 1u);
-        if (_rows > _available) _rows = _available;
-        _rows -= _rows % 4u;
-        if (!_rows) break;\n",
-    );
+    out.push_str("        uint32_t _rows = _height - _row + 1u; if (_rows < 4u) break;\n");
     for r in grid.scalars.iter() {
         let _ = writeln!(
             out,
@@ -371,12 +364,9 @@ pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
         };
         let _ = writeln!(out, "        {qualifier} _base{r} = _data{r};");
     }
-    // Keep a unit multiplier off the recurrence path. Share the short tail.
+    // A unit coefficient leaves the recurrence's critical path in its own copy of the loop.
     if let Some(r) = grid.factor {
-        let _ = writeln!(
-            out,
-            "        if (_s{r} == 1.0) {{ const double _s{r} = 1.0;"
-        );
+        let _ = writeln!(out, "        if (_s{r} == 1.0) {{ const double _s{r} = 1.0;");
         emit_tiles(out, &grid, 8);
         out.push_str("        } else {\n");
         emit_tiles(out, &grid, 8);
@@ -384,18 +374,33 @@ pub(crate) fn emit(out: &mut String, fa: &FuncAnalysis, top: usize) {
     } else {
         emit_tiles(out, &grid, 8);
     }
+    // Reserve the last unit for ordinary code and stay inside this slice, even after a refused crossing.
+    out.push_str("        uint32_t _available = (budget - 1u) / (_width + 1u); if (_rows > _available) _rows = _available;\n");
     emit_tiles(out, &grid, 4);
-    let _ = writeln!(
-        out,
-        "        r{row} = f64_to_u64((double)_row);\n    }} while (0);"
-    );
+    let _ = writeln!(out, "        r{row} = f64_to_u64((double)_row);\n    }} while (0);");
 }
 
+// @ref LLP 0004#transactional-word-operations-and-string-scans-2026-12-12 — a proven tile crosses
+// at most one slice. No call, guard or exit is possible between the charge and its last store.
 fn emit_tiles(out: &mut String, grid: &Grid, rows: usize) {
     let x = grid.output;
+    let _ = writeln!(out, "        while (_rows >= {rows}u) {{");
+    // A full row charges one backedge per column plus the outer backedge, including the final row.
+    if rows == 8 {
+        out.push_str(
+            "            uint64_t _charge = 8ull * (_width + 1u);
+            if (_charge < budget) budget -= (uint32_t)_charge;
+            else {
+                if (_charge - budget >= 4096u) break;
+                uint32_t _remain = ibex_aot_cross_slice(vm, (uint32_t)(_charge - budget));
+                if (!_remain) break;
+                budget = _remain;
+            }\n",
+        );
+    } else {
+        let _ = writeln!(out, "            budget -= {rows}u * (_width + 1u);");
+    }
     let _ = writeln!(out, "
-        while (_rows >= {rows}u) {{
-            budget -= {rows}u * (_width + 1u);
             double _left[{rows}];
             for (size_t _k = 0; _k < {rows}; ++_k) __builtin_memcpy(&_left[_k], _base{x} + 8u * ((_row + _k) * _pitch), 8);
             for (uint32_t _col = 1; _col <= _width; ++_col) {{

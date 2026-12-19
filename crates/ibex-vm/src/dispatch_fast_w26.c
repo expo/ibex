@@ -389,6 +389,7 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
  * Small integers cannot be NaN. Only a boxed double needs the NaN test. */
 IBEX_ALWAYS_INLINE int coll_number_eq(const uint8_t *cage, uint32_t sv, double key) {
     if ((sv & STAG_MASK) == STAG_SMI) return (double)((int32_t)sv >> 3) == key;
+    if (sv_is_fraction(sv)) return sv_fraction(sv) == key;
     if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
     double d = u64_to_f64(unpack_sv(cage, sv));
     return key == d || (key != key && d != d);

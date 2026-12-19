@@ -378,6 +378,7 @@ fn regexp_ensure_iter_proto(vm: &mut Vm) -> Result<(), OutOfMemory> {
 }
 
 pub static REGEXP_HOOKS: RegExpHooks = RegExpHooks {
+    plain_split: crate::regexp_es2024::is_plain_fast_regexp_for_split,
     init: init_regexp_subsys,
     call_builtin: call_regexp_subsys,
     ctor_slow: crate::regexp_es2024::builtin_regexp_ctor_slow,

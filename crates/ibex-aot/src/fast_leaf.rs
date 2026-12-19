@@ -12,6 +12,9 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — sound speculative AOT leaf inlining
 
+#[path = "leaf_predicate.rs"]
+mod leaf_predicate;
+
 use crate::analyze::{DecodedOp, FuncAnalysis, op_use_def};
 use crate::loop_opt::canonical_f64_bits;
 use ibex_bc::ModuleView;
@@ -328,6 +331,36 @@ pub fn is_fast_leaf_candidate(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool 
     true
 }
 
+/// A wrapper can commit a native push/pop as its last operation. Guard the
+/// actual builtin at runtime, since the spelling alone proves nothing.
+/// @ref LLP 0004#settled-decisions-post-blind-panel — zero-frame native calls have no additional fuel charge
+pub(crate) fn is_array_tail_leaf(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
+    use DecodedOp::*;
+    if !fa.handlers.is_empty()
+        || fa.meta.num_params > 3
+        || fa.meta.num_regs > MAX_FAST_LEAF_REGS
+        || fa.meta.code_len > MAX_FAST_LEAF_CODE_LEN
+        || fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC
+            | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) != 0
+    {
+        return false;
+    }
+    let [prefix @ .., call, ret] = fa.insts.as_slice() else {
+        return false;
+    };
+    if !matches!(ret.op, Ret(_) | RetUndef)
+        || !prefix.iter().all(|i| matches!(i.op, LoadThis(_) | Mov { .. } | GetById { .. }))
+    {
+        return false;
+    }
+    let (atom, name): (_, &[u8]) = match call.op {
+        CallProp0 { atom, .. } => (atom, b"pop"),
+        CallProp1 { atom, .. } => (atom, b"push"),
+        _ => return false,
+    };
+    view.string_entry(u32::from(atom)).is_some_and(|s| !s.is_two_byte && s.raw == name)
+}
+
 /// Returns `true` when `fa` is eligible for zero-frame speculative constructor emission (`fast_ctor`).
 ///
 /// Exactness invariant:
@@ -519,10 +552,11 @@ fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
 /// True iff `fa` is emitted with `IBEX_AOT_FL_INLINE` (`static always_inline`), making it safe
 /// to define in a shared multi-shard header without duplicate strong symbols.
 pub fn is_always_inline_leaf(fa: &FuncAnalysis) -> bool {
-    fa.meta.code_len <= 24
+    (fa.meta.code_len <= 24
         && !fa.insts.iter().any(|i| {
             op_allocates_in_fast_leaf(&i.op) || matches!(i.op, DecodedOp::GetGlobalById { .. })
-        })
+        }))
+        || leaf_predicate::lower(fa).is_some()
 }
 
 /// through to the standard `CallFrame` path.
@@ -554,7 +588,10 @@ fn emit_fast_leaf_inner(
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
-    let has_alloc = fa.insts.iter().any(|i| op_allocates_in_fast_leaf(&i.op));
+    let has_alloc = fa
+        .insts
+        .iter()
+        .any(|i| op_allocates_in_fast_leaf(&i.op) || matches!(i.op, DecodedOp::CallProp1 { .. }));
     let always_inline = !is_ctor && is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
@@ -579,6 +616,11 @@ fn emit_fast_leaf_inner(
             out,
             "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2;"
         );
+    }
+    if !is_ctor && let Some(predicate) = leaf_predicate::lower(fa) {
+        out.push_str(&predicate);
+        out.push_str("}\n");
+        return;
     }
     if has_alloc {
         let _ = writeln!(out, "    uint32_t _fl_np0 = vm->nursery_ptr;");
@@ -993,7 +1035,7 @@ fn emit_fast_leaf_inner(
             DecodedOp::PutById { obj, val, ic, .. } => {
                 let _ = writeln!(out, "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "    {{ uint32_t _poff = (uint32_t)r{obj}; uint8_t *_po = cage + _poff; uint64_t _phdr; memcpy(&_phdr, _po, 8);");
-                let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      if (__builtin_expect(((uint32_t)_phdr & (0xffu | FLAG_FROZEN)) != CELL_OBJECT, 0)) FL_BAIL();");
                 let _ = writeln!(out, "      uint32_t _psh = (uint32_t)(_phdr >> 32), _pic_ic = ((uint32_t)_phdr) >> 16; const Pic4 *_ppic = &ics[{ic}u];");
                 let _ = writeln!(out, "      int _pdone = 0;");
                 if is_ctor {
@@ -1046,6 +1088,14 @@ fn emit_fast_leaf_inner(
                 let _ = writeln!(out, "    if (__builtin_expect(r{base} != (PTAG_OBJECT | (uint64_t)vm->array_ctor) || !inline_try_array_ctor_fast(vm, cage, NULL, 0u, &r{dst}), 0)) FL_BAIL();");
             }
 
+            DecodedOp::CallProp0 { dst, obj, ic, .. }
+            | DecodedOp::CallProp1 { dst, obj, ic, .. } => {
+                let (bid, arg) = match inst.op {
+                    DecodedOp::CallProp1 { a0, .. } => ("BID_ARRAY_PUSH", format!("r{a0}")),
+                    _ => ("BID_ARRAY_POP", "ETAG_UNDEFINED".to_owned()),
+                };
+                let _ = writeln!(out, "    if (!aot_array_tail(vm, cage, &ics[{ic}u], r{obj}, {bid}, {arg}, &r{dst})) FL_BAIL();");
+            }
             DecodedOp::CallBuiltin { dst, bid: 550, base, argc: 2 } => {
                 let b1 = base + 1;
                 emit_fl_bin_arith(out, dst, base, b1, "+");
@@ -1344,6 +1394,7 @@ fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, c: usize, consumer: Optio
                 out,
                 "      else if ((_sv & STAG_MASK) == STAG_BOXED_DOUBLE) {{ double _d; memcpy(&_d, cage + (_sv & ~STAG_MASK) + OFF_BD_VALUE, 8); r{dst} = f64_to_u64(_d); }}"
             );
+            let _ = writeln!(out, "      else if (sv_is_fraction(_sv)) r{dst} = f64_to_u64(sv_fraction(_sv));");
             let _ = writeln!(out, "      else FL_BAIL();");
         }
         out.push_str("    }\n");

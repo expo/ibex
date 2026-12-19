@@ -209,6 +209,8 @@ int ibex_try_array_sort_specialized_fast(
             } else if ((fsv & STAG_MASK) == STAG_BOXED_DOUBLE) {
                 memcpy(&kd, cage + (fsv & ~7u) + 8, 8);
                 if (__builtin_expect(!isfinite(kd), 0)) return 0;
+            } else if (sv_is_fraction(fsv)) {
+                kd = sv_fraction(fsv);
             } else {
                 return 0;
             }

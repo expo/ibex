@@ -4,6 +4,10 @@ pub const MAX_SUPPORTED_FRAMES: usize = 65_536;
 pub(crate) const MAX_NATIVE_REENTRIES: u32 = 2_047;
 
 impl VmConfig {
+    fn adaptive(&self) -> bool {
+        (self.adaptive_nursery || self.gc_profile == ibex_heap::GcProfile::Throughput) && !self.hardened_va_cage
+    }
+
     // @ref LLP 0005.001#settled-design-post-panel — scale VM storage independently of native depth.
     fn stack_capacity(&self) -> Result<(usize, usize), VmError> {
         if self.max_frames > MAX_SUPPORTED_FRAMES {
@@ -96,6 +100,9 @@ pub struct VmConfig {
     /// Minimum `bound_callbacks` count before `alloc_gc` proactively triggers major GC compaction
     /// (default `16_384`; raise for high-throughput async hosts that run explicit off-path GC).
     pub callback_gc_threshold: usize,
+    /// GC policy profile (`Compact` default for low RSS in interpreter/embedding/multi-isolate
+    /// hosts; `Throughput` enabled by standalone AOT speed entrypoints).
+    pub gc_profile: ibex_heap::GcProfile,
 }
 
 impl Default for VmConfig {
@@ -116,6 +123,7 @@ impl Default for VmConfig {
             external_natives: Vec::new(),
             hardened_va_cage: false,
             callback_gc_threshold: 16_384,
+            gc_profile: ibex_heap::GcProfile::Compact,
         }
     }
 }
@@ -123,7 +131,7 @@ impl Default for VmConfig {
 impl VmConfig {
     // @ref LLP 0028.003#2.1 — check the same old-space offsets before allocating the VM.
     pub(crate) fn heap_layout(&self) -> Result<ibex_heap::HeapLayout, &'static str> {
-        if self.adaptive_nursery && !self.hardened_va_cage {
+        if self.adaptive() {
             return Heap::adaptive_layout(self.max_heap_bytes);
         }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
@@ -134,14 +142,14 @@ impl VmConfig {
     }
 
     fn new_heap(&self) -> Result<Heap, &'static str> {
-        if self.adaptive_nursery && !self.hardened_va_cage {
+        if self.adaptive() && self.gc_profile == ibex_heap::GcProfile::Compact {
             return Heap::new_with_adaptive_nursery(self.max_heap_bytes);
         }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        if self.grow_nursery && !self.hardened_va_cage {
+        if self.gc_profile == ibex_heap::GcProfile::Compact && self.grow_nursery && !self.hardened_va_cage {
             return Heap::new_with_nursery_growth(self.max_heap_bytes);
         }
-        Heap::new_with_hardened_va(self.max_heap_bytes, self.hardened_va_cage)
+        Heap::new_with_profile(self.max_heap_bytes, self.hardened_va_cage, self.gc_profile)
     }
 }
 
@@ -520,6 +528,10 @@ impl RootVisitor for VmRoots {
         }
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
+        }
+        for i in 0..self.aot_handles.1 {
+            // SAFETY: `ibex_aot_wh_roots` got the address of a static array of this length.
+            v.visit_value(unsafe { &mut *self.aot_handles.0.add(i) });
         }
         for (col, entries, _) in &mut self.active_coll_cursors {
             v.visit_ptr(col);

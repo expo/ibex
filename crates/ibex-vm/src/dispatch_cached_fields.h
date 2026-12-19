@@ -337,7 +337,7 @@ IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(
         if (!slot) break;
         uint32_t sv;
         memcpy(&sv, slot, 4);
-        if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE && (sv & STAG_MASK) != STAG_SMI) break;
+        if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE && (sv & STAG_MASK) != STAG_SMI && !sv_is_fraction(sv)) break;
         uint64_t value = unpack_sv(cage, sv);
         regs[ip[1]] = value;
         memcpy(data + OFF_DA_ELEMS + (size_t)n * 8, &value, 8);

@@ -15,6 +15,7 @@ use std::{
     process::ExitCode,
 };
 
+use ibex_aot::ClangProfile;
 use ibex_compile::{
     AdmitPolicy, BoundaryCastScope, BoundaryReport, CompileDiagnostic, CompileError, CompileLimits,
     CompileOptions, compile_file, compile_file_with_boundary_report, compile_source,
@@ -22,9 +23,12 @@ use ibex_compile::{
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
-  ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
+  ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>
+
+Full standalone --aot analyzes the whole program by default. Set IBEX_AOT_WHOLE=0 to disable it.
+Set IBEX_AOT_MEMO=1 to retain and reuse validated computation results in whole-program mode.";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -48,6 +52,7 @@ struct Arguments {
     target_cpu: Option<String>,
     aot_select: Option<PathBuf>,
     aot_feedback: Option<PathBuf>,
+    clang_profile: Option<ClangProfile>,
     aot_text_budget_kb: Option<u64>,
     aot_text_report: bool,
     aot_report: bool,
@@ -81,6 +86,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut target_cpu = None;
     let mut aot_select = None;
     let mut aot_feedback = None;
+    let mut clang_profile = None;
     let mut aot_text_budget_kb = None;
     let mut aot_text_report = false;
     let mut aot_report = false;
@@ -114,6 +120,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     target_cpu: None,
                     aot_select: None,
                     aot_feedback: None,
+                    clang_profile: None,
                     aot_text_budget_kb: None,
                     aot_text_report: false,
                     aot_report: false,
@@ -227,6 +234,20 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     args.next().ok_or("--aot-select requires a manifest path")?,
                 ));
             }
+            Some(mode @ ("--aot-profile-generate" | "--aot-profile-use")) => {
+                if clang_profile.is_some() {
+                    return Err("specify only one --aot-profile-generate or --aot-profile-use".into());
+                }
+                clang_profile = Some(if mode == "--aot-profile-generate" {
+                    ClangProfile::Generate
+                } else {
+                    let path = args
+                        .next()
+                        .filter(|s| !s.is_empty() && !s.as_encoded_bytes().starts_with(b"--"))
+                        .ok_or("--aot-profile-use requires a .profdata file path")?;
+                    ClangProfile::Use(path.into())
+                });
+            }
             Some("--aot-feedback") => {
                 if aot_feedback.is_some() {
                     return Err("--aot-feedback specified twice".into());
@@ -274,6 +295,9 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         }
     }
     let input = input.ok_or("missing input file")?;
+    if clang_profile.is_some() && !aot {
+        return Err("--aot-profile-generate and --aot-profile-use require --aot".into());
+    }
     if aot && output.is_none() {
         return Err("--aot requires -o <output_bin>".into());
     }
@@ -327,6 +351,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         target_cpu,
         aot_select,
         aot_feedback,
+        clang_profile,
         aot_text_budget_kb,
         aot_text_report,
         aot_report,
@@ -584,6 +609,9 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     let base_emit = ibex_aot::EmitOptions {
         trim_subsystems: args.aot_size,
         pgo_feedback,
+        // @ref LLP 0024#33-static-whole-program-aot — only the standalone speed build owns the globals.
+        whole: args.aot && !args.aot_size && std::env::var("IBEX_AOT_WHOLE").as_deref() != Ok("0"),
+        memoize: std::env::var("IBEX_AOT_MEMO").as_deref() == Ok("1"),
         ..ibex_aot::EmitOptions::default()
     };
 
@@ -666,6 +694,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
             .ok_or_else(|| "--aot requires -o <output_bin>".to_owned())?;
         let aot_opts = ibex_aot::CompileAotOptions {
             emit_c_path: args.emit_c.clone(),
+            clang_profile: args.clang_profile,
             ubsan,
             target_cpu: args.target_cpu.clone(),
             optimize_size: args.aot_size,
@@ -865,6 +894,7 @@ mod tests {
             target_cpu: None,
             aot_select: None,
             aot_feedback: None,
+            clang_profile: None,
             aot_text_budget_kb: None,
             aot_text_report: false,
             aot_report: false,
@@ -912,6 +942,28 @@ mod tests {
             Some(expected_aot)
         );
         assert_eq!(parse(&["--help"]).unwrap(), None);
+    }
+
+    #[test]
+    fn parses_native_profile_modes() {
+        let base = ["app.js", "--aot", "-o", "app"];
+        let profile = |flags: &[&str]| {
+            parse(&[&base[..], flags].concat()).map(|args| args.unwrap().clang_profile)
+        };
+        assert_eq!(profile(&[]).unwrap(), None);
+        assert_eq!(
+            profile(&["--aot-profile-generate"]).unwrap(),
+            Some(ClangProfile::Generate)
+        );
+        assert_eq!(
+            profile(&["--aot-profile-use", "my run.profdata"]).unwrap(),
+            Some(ClangProfile::Use("my run.profdata".into()))
+        );
+        assert!(profile(&["--aot-profile-use"]).is_err());
+        assert!(profile(&["--aot-profile-use", "--aot-profile-generate"]).is_err());
+        assert!(profile(&["--aot-profile-generate", "--aot-profile-generate"]).is_err());
+        assert!(profile(&["--aot-profile-use", "p", "--aot-profile-generate"]).is_err());
+        assert!(parse(&["app.js", "-o", "out.ibc", "--aot-profile-generate"]).is_err());
     }
 
     #[test]

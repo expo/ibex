@@ -1440,8 +1440,8 @@ console.log([
   holeSort.map(v => v === undefined ? 'U' : v).join(','), (4 in holeSort),
   wordsOk, words[0], words[39], mixed.join(','), kwRes, ccRes
 ].join(' | '));` },
+  { name: '74_spec_scene_snapshots', src: readFileSync(join(ROOT, 'tests/spec-scene-snapshots.js'), 'utf8') },
 ];
-
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));
 let passed = 0;
 let failed = 0;

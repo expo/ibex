@@ -4,4 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Box unit fractions in slots. JIT code decodes only the five singleton immediates.
+boxed-fractions = []
+
 [dependencies]

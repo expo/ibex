@@ -7,6 +7,7 @@
 
 pub mod abi;
 pub mod aot_rt;
+pub mod aot_whole_rt;
 pub mod aot_typed_rt;
 pub mod array;
 pub mod array_generic;
@@ -75,6 +76,7 @@ pub mod regexp;
 pub(crate) mod regexp_canon;
 pub(crate) mod regexp_dfa;
 pub mod regexp_es2024;
+mod regexp_effect;
 pub mod regexp_exec;
 mod regexp_exec_fast;
 mod regexp_fast;
@@ -443,6 +445,7 @@ pub mod laser_vm_simd_dispatch {
 }
 pub mod slow;
 pub mod slow_stats;
+pub mod spec_rt;
 pub mod snapshot;
 pub mod stack_trace;
 pub mod string;
@@ -495,6 +498,7 @@ pub use root::{Handle, HandleSlice, RootScope};
 pub use snapshot::{
     restore_snapshot, restore_snapshot_with_caps, save_snapshot, save_snapshot_with_prelude_caps,
 };
+pub use ibex_heap::GcProfile;
 pub use vm::{RunOutcome, Vm, VmConfig, VmError};
 
 #[cfg(test)]
