@@ -391,7 +391,7 @@ static TY_COLD int ty_enter(VmState *vm) {
     /* Equal headers do not imply identical prototypes. Clear all learned
        layouts together when any witness requires a full refresh. */
     {
-        for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; }
+        for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; ty_ipv[c] = 1u; }
         for (unsigned e = 1; e < ty_ne; e++) ty_map[ty_sh[e]] = 0;
         ty_ne = 1;
         memset(ty_hs, 0, sizeof ty_hs); memset(ty_hk, 0, sizeof ty_hk);
@@ -670,7 +670,7 @@ static TY_COLD int ty_check_inst(VmState *vm, unsigned c) {
         !shape || e->rhs_props_shape != shape || e->proto_epoch != vm->proto_epoch ||
         e->rhs_proto != vm->function_proto || e->proto_slot >= (rd_u32(cage + props) >> 16) ||
         rd_u32(cage + props + OFF_OBJ_SLOTS + 4u * e->proto_slot) != ty_pv[c]) return 0;
-    ty_iok[c] = 1u;
+    ty_iok[c] = 1u; ty_ipv[c] = ty_pv[c];
     return 1;
 }
 /* `v instanceof C` for class c: 0 or 1, or 2 when an exotic object is on the chain. */

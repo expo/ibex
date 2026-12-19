@@ -826,7 +826,6 @@ impl Heap {
         self.pretenured_since_minor = false;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;

@@ -83,7 +83,6 @@ pub struct Heap {
     pub template_ptr: u32,
     pub nursery_start: u32,
     pub nursery_end: u32,
-    low_survival_streak: u8, // consecutive minor GCs that promoted little
     pub nursery_ptr: u32,
     /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
     pub(crate) nursery_hwm: u32,
@@ -100,6 +99,8 @@ pub struct Heap {
     pub(crate) old_reserved: u32,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     moderate_survival: bool,
+    adaptive_nursery: bool,
+    low_survival: u8,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     next_nursery_batch: core::cell::Cell<u32>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -150,13 +151,11 @@ pub struct Heap {
     pub(crate) pretenure_credit: u32,
     charged_after_major: usize, // charged bytes left by the last major GC
     pub(crate) pretenured_since_minor: bool,
-    /// Size of the last credit grant and how often it may be renewed without a new sample.
-    pub(crate) pretenure_renew: (u32, u8),
+    pub(crate) pretenure_renew: (u32, u8), // size of the last grant and its renewals left without a sample
     /// End of the last major GC and the from-space range it kept committed for reuse.
     pub(crate) last_major_end: Option<Instant>,
     pub(crate) retained_old: Option<(u32, u32)>,
-    /// End of the pages the active old space still holds above `old_ptr` from its last turn, or 0.
-    pub(crate) old_tail: u32,
+    pub(crate) old_tail: u32, // end of the pages the active old space still holds above `old_ptr`
     pub major_gcs: u64,
     minor_telemetry: PauseTelemetry,
     major_telemetry: PauseTelemetry,
@@ -199,7 +198,6 @@ impl Heap {
             template_ptr: 8, // offset 0 reserved as HeapPtr32::NULL sentinel
             nursery_start: layout.nursery_start,
             nursery_end: layout.nursery_end,
-            low_survival_streak: 0,
             nursery_ptr: layout.nursery_start,
             nursery_hwm: layout.nursery_start,
             old_a_start: layout.old_a_start,
@@ -213,6 +211,8 @@ impl Heap {
             old_reserved: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             moderate_survival: false,
+            adaptive_nursery: false,
+            low_survival: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             next_nursery_batch: core::cell::Cell::new(u32::MAX),
             old_limit: layout.old_a_start + layout.old_space_size,
@@ -443,8 +443,8 @@ impl Heap {
 
     #[inline(always)]
     pub fn is_nursery(&self, ptr: HeapPtr32) -> bool {
-        // The whole reservation: a minor GC can shrink `nursery_end` below cells it just moved.
         let off = ptr.raw();
+        // The whole reservation: a minor can shrink the nursery before stale pointers are swept.
         off >= self.nursery_start && off < self.old_a_start
     }
 
@@ -1071,6 +1071,7 @@ impl Heap {
         self.release_retained_old();
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.consider_nursery_growth(old_nursery_ptr, scan_start);
+        self.adapt_nursery(old_nursery_ptr, scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1462,7 +1463,6 @@ impl Heap {
 
         // Release the high-water mark using the previous full extent before shrinking.
         self.reset_survival();
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();

@@ -532,7 +532,7 @@ fn compact_profile_keeps_fixed_nursery_and_immediate_old_release() {
     assert_eq!(heap.retained_old, None);
 
     // Compact profile never grows nursery or grants pretenure_credit across low- or high-survival minors.
-    let keep_len = (gc::layout::NURSERY_GROWTH_MIN_PROMOTED as usize / 8) + 64;
+    let keep_len = (48 * 1024 / 8) + 64;
     for _ in 0..4 {
         let p = heap.alloc_gc(double_array_size(keep_len as u32), &mut roots).unwrap();
         unsafe {
@@ -549,4 +549,67 @@ fn compact_profile_keeps_fixed_nursery_and_immediate_old_release() {
     assert_eq!(heap.nursery_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
     assert_eq!(heap.pretenure_credit, 0);
     assert!(heap.try_pretenure_group(1024).is_none());
+}
+
+// @ref LLP 0004#adaptive-nursery — grow on low survival, shrink on high survival and after a major
+#[test]
+fn adaptive_nursery_follows_survival_within_its_reserve() {
+    for cap in [8 << 20, 32 << 20, 2040 << 20] {
+        assert_eq!(Heap::adaptive_layout(cap), Heap::compute_layout(cap));
+    }
+    let mut heap = Heap::new_with_adaptive_nursery(128 << 20).unwrap();
+    heap.gc_stress = false;
+    const MB: u32 = 1 << 20;
+    let size = |heap: &Heap| heap.nursery_end - heap.nursery_start;
+    let reserve = heap.old_start_for(false) - heap.nursery_start;
+    assert_eq!((size(&heap), reserve), (4 * MB, 16 * MB));
+    assert_eq!(heap.old_start_for(true) - heap.old_start_for(false), 128 * MB);
+
+    // Allocate up to `count` arrays of 64 KiB, as many as fit, and keep the first `live` of them.
+    fn cycle(heap: &mut Heap, count: u32, live: u32) {
+        let capacity = ((64 << 10) - size_of::<DoubleArrayCell>() as u32) / 8;
+        let bytes = double_array_size(capacity);
+        let mut roots = VecRoots(vec![]);
+        for _ in 0..count {
+            let Some(ptr) = heap.try_alloc_nursery(bytes) else { break };
+            // SAFETY: this new cell has room for the header and the full backing.
+            unsafe {
+                heap.ptr_to_raw(ptr).cast::<DoubleArrayCell>().write(DoubleArrayCell {
+                    header: CellHeader::new(CellKind::DoubleArray, 0, 0, capacity),
+                    len: 0,
+                    pad: 0,
+                });
+            }
+            if (roots.0.len() as u32) < live {
+                roots.0.push(Value::from_cell(ptr));
+            }
+        }
+        heap.collect_minor(&mut roots).unwrap();
+    }
+
+    for _ in 0..4 {
+        cycle(&mut heap, u32::MAX, 0);
+    }
+    assert_eq!(size(&heap), 4 * MB, "minors that copy nothing need no larger nursery");
+    for _ in 0..4 {
+        cycle(&mut heap, 1, 1);
+    }
+    assert_eq!(size(&heap), 4 * MB, "minors of a nearly empty nursery say nothing");
+    for expected in [4, 4, 8, 8, 8, 16, 16, 16, 16] {
+        cycle(&mut heap, u32::MAX, 1);
+        assert_eq!(size(&heap), expected * MB);
+    }
+    assert_eq!(heap.nursery_cell_limit(), MB as usize);
+    cycle(&mut heap, u32::MAX, 64);
+    assert_eq!(size(&heap), 16 * MB, "a quarter of the nursery survived");
+    cycle(&mut heap, u32::MAX, 130);
+    assert_eq!(size(&heap), 4 * MB);
+    assert_eq!(heap.nursery_dirty_bytes(), 4 * MB as usize);
+
+    for _ in 0..3 {
+        cycle(&mut heap, u32::MAX, 1);
+    }
+    assert_eq!(size(&heap), 8 * MB);
+    heap.collect_major(&mut VecRoots(vec![])).unwrap();
+    assert_eq!((size(&heap), heap.nursery_dirty_bytes()), (4 * MB, 0));
 }

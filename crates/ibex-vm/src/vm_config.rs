@@ -4,6 +4,10 @@ pub const MAX_SUPPORTED_FRAMES: usize = 65_536;
 pub(crate) const MAX_NATIVE_REENTRIES: u32 = 2_047;
 
 impl VmConfig {
+    fn adaptive(&self) -> bool {
+        (self.adaptive_nursery || self.gc_profile == ibex_heap::GcProfile::Throughput) && !self.hardened_va_cage
+    }
+
     // @ref LLP 0005.001#settled-design-post-panel — scale VM storage independently of native depth.
     fn stack_capacity(&self) -> Result<(usize, usize), VmError> {
         if self.max_frames > MAX_SUPPORTED_FRAMES {
@@ -74,6 +78,9 @@ pub struct VmConfig {
     /// Save and restore snapshots with the same setting and heap budget.
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     pub grow_nursery: bool,
+    /// Let the nursery grow to one eighth of the heap cap (at most 32 MiB) while little survives.
+    /// Save and restore snapshots with the same setting and heap budget. Ignored in a hardened cage.
+    pub adaptive_nursery: bool,
     /// JS frame budget, rounded up to at least 8. Values above 65,536 are
     /// rejected. Wide frames can exhaust registers first. Native calls
     /// have an independent limit even when the JS stack is enlarged.
@@ -106,6 +113,7 @@ impl Default for VmConfig {
             prefer_huge_pages: false,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             grow_nursery: false,
+            adaptive_nursery: false,
             max_frames: DEFAULT_MAX_FRAMES,
             fuel_budget: u64::MAX,
             nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
@@ -123,8 +131,8 @@ impl Default for VmConfig {
 impl VmConfig {
     // @ref LLP 0028.003#2.1 — check the same old-space offsets before allocating the VM.
     pub(crate) fn heap_layout(&self) -> Result<ibex_heap::HeapLayout, &'static str> {
-        if self.gc_profile == ibex_heap::GcProfile::Throughput {
-            return Heap::throughput_layout(self.max_heap_bytes);
+        if self.adaptive() {
+            return Heap::adaptive_layout(self.max_heap_bytes);
         }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.grow_nursery && !self.hardened_va_cage {
@@ -134,6 +142,9 @@ impl VmConfig {
     }
 
     fn new_heap(&self) -> Result<Heap, &'static str> {
+        if self.adaptive() && self.gc_profile == ibex_heap::GcProfile::Compact {
+            return Heap::new_with_adaptive_nursery(self.max_heap_bytes);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.gc_profile == ibex_heap::GcProfile::Compact && self.grow_nursery && !self.hardened_va_cage {
             return Heap::new_with_nursery_growth(self.max_heap_bytes);

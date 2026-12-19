@@ -89,44 +89,6 @@ fn pretenure_credit_survives_transient_minor_gc_and_major_reports_all_live_shape
 }
 
 #[test]
-fn adaptive_nursery_grows_on_transient_workloads_and_resets_on_high_survival() {
-    let mut heap = Heap::new_with_profile(128 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
-    heap.gc_stress = false;
-    let mut roots = VecRoots(Vec::new());
-    let init_cap = heap.nursery_end - heap.nursery_start;
-    assert_eq!(init_cap, DEFAULT_NURSERY_BYTES);
-    assert!(heap.old_a_start - heap.nursery_start > init_cap);
-
-    // 3 near-empty minors (< NURSERY_GROWTH_MIN_PROMOTED) must keep default nursery size.
-    for _ in 0..3 {
-        heap.collect_minor(&mut roots).unwrap();
-    }
-    assert_eq!(heap.nursery_end - heap.nursery_start, init_cap);
-
-    // 3 consecutive low-survival minor GCs that promote >= NURSERY_GROWTH_MIN_PROMOTED grow it.
-    let keep_len = (gc::layout::NURSERY_GROWTH_MIN_PROMOTED as usize / 8) + 64;
-    for _ in 0..3 {
-        let p = heap
-            .alloc_gc(crate::cell::double_array_size(keep_len as u32), &mut roots)
-            .unwrap();
-        unsafe {
-            let da = heap.ptr_to_raw(p) as *mut crate::cell::DoubleArrayCell;
-            (*da).header = CellHeader::new(CellKind::DoubleArray, 0, 0, keep_len as u32);
-            (*da).len = keep_len as u32;
-        }
-        roots.0.push(Value::from_object(p));
-        heap.collect_minor(&mut roots).unwrap();
-        roots.0.clear();
-    }
-    let grown = heap.nursery_end - heap.nursery_start;
-    assert_eq!(grown, init_cap * 2, "3 low-survival minors must double active nursery");
-
-    // Major GC resets the active nursery limit back to DEFAULT_NURSERY_BYTES.
-    heap.collect_major(&mut roots).unwrap();
-    assert_eq!(heap.nursery_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
-}
-
-#[test]
 fn parallel_major_gc_preserves_large_graph_shapes_externals_and_ephemerons() {
     struct ShapeRoots {
         vals: Vec<Value>,
@@ -278,29 +240,6 @@ fn parallel_major_gc_preserves_large_graph_shapes_externals_and_ephemerons() {
         let v1 = unsafe { *(heap.ptr_to_raw(da1).add(16) as *const f64) };
         assert_eq!(v1, 1.0);
     }
-}
-
-#[test]
-fn pages_of_a_shrunk_nursery_stay_accounted_until_the_next_major() {
-    let mut heap = Heap::new_with_profile(128 * 1024 * 1024, false, GcProfile::Throughput).unwrap();
-    heap.gc_stress = false;
-    let mut roots = VecRoots(Vec::new());
-    heap.nursery_end = heap.old_a_start;
-    let (used, cap) = (3 * DEFAULT_NURSERY_BYTES, (256 * 1024 - 16) / 8);
-    while heap.nursery_ptr - heap.nursery_start < used {
-        let p = heap.alloc_gc(crate::cell::double_array_size(cap), &mut roots).unwrap();
-        unsafe {
-            (heap.ptr_to_raw(p) as *mut crate::cell::DoubleArrayCell).write(crate::cell::DoubleArrayCell {
-                header: CellHeader::new(CellKind::DoubleArray, 0, 0, cap),
-                len: 0,
-                pad: 0,
-            });
-        }
-        roots.0.push(Value::from_cell(p));
-    }
-    heap.collect_minor(&mut roots).unwrap();
-    assert_eq!(heap.nursery_end - heap.nursery_start, DEFAULT_NURSERY_BYTES);
-    assert!(heap.nursery_dirty_bytes() >= used as usize);
 }
 
 #[test]

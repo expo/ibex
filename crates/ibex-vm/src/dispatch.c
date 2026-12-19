@@ -40,8 +40,6 @@
 #define ibex_dispatch_iter_next ibex_try_iter_next_raw
 #endif
 
-#include "dispatch_cached_fields.h"
-
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,
@@ -89,6 +87,8 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
     }
     return 0;
 }
+
+#include "dispatch_cached_fields.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,

@@ -1157,3 +1157,7 @@ impl Vm {
 #[cfg(test)]
 #[path = "fuel_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "forwarded_call_tests.rs"]
+mod forwarded_call_tests;
