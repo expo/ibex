@@ -492,3 +492,57 @@ fn numeric_strings_trim_ecmascript_whitespace() {
     "#;
     assert_eq!(eval_str(src), "ok");
 }
+
+#[test]
+fn array_search_handles_holes_inherited_elements_and_accessors() {
+    let result = eval_str(
+        r#"
+        const o = {}, a = [o, , "x", NaN, , o];
+        const r = [a.indexOf(undefined), a.includes(undefined), a.indexOf(o, 1), a.includes(NaN), a.indexOf(NaN)];
+        const p = []; p[1] = "p"; Object.setPrototypeOf(a, p);
+        r.push(a.indexOf("p"), Array.prototype.includes.call(a, "p"));
+        const g = [o, o, "y"];
+        Object.defineProperty(g, 0, { get() { g.length = 1; return 7; } });
+        r.push(g.indexOf("y"), g.includes(undefined));
+        return r.join(",");
+        "#,
+    );
+    assert_eq!(result, "-1,true,5,true,-1,1,true,-1,false");
+}
+
+#[test]
+fn promise_finally_keeps_job_order_and_visible_helpers() {
+    let src = r#"
+        const log = [];
+        const P = Promise;
+        const tick = (n, f) => { let p = P.resolve(); for (let i = 0; i < n; i++) p = p.then(() => {}); return p.then(f); };
+        async function main() {
+          log.push(await P.resolve(1).finally(() => 9));
+          log.push(await P.reject(2).finally(() => 9).catch(e => "r" + e));
+          log.push(await P.resolve(3).finally(() => { throw 4; }).catch(e => "t" + e));
+          log.push(await P.resolve(5).finally(() => P.reject(6)).catch(e => "p" + e));
+          log.push(await P.resolve(7).finally(undefined));
+          const order = [];
+          P.resolve().finally(() => {}).then(() => order.push("f"));
+          for (let i = 1; i < 8; i++) tick(i - 1, () => order.push(i));
+          await tick(12, () => {});
+          log.push(order.join(""));
+          const own = P.resolve(8);
+          own.then = function (a, b) { log.push(a.length, b.length, typeof a); return P.prototype.then.call(this, a, b); };
+          log.push(await own.finally(() => {}));
+          class Sub extends P {}
+          const s = Sub.resolve(11).finally(() => {});
+          log.push(s instanceof Sub, await s);
+        }
+        main().then(() => { globalThis.__out = log.join(","); });
+    "#;
+    let bc = compile_source(src, &CompileOptions::default()).expect("compile");
+    for gc_stress in [false, true] {
+        let mut vm = Vm::new(VmConfig::default()).expect("vm");
+        vm.heap.gc_stress = gc_stress;
+        vm.state.gc_stress = u32::from(gc_stress);
+        vm.run_module(bc.clone()).expect("run");
+        let out = vm.get_global("__out");
+        assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "1,r2,t4,p6,7,123f4567,1,1,function,8,true,11");
+    }
+}

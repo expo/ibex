@@ -874,11 +874,17 @@ pub fn builtin_array_index_of_or_includes(
     for i in start..len {
         charge_loop_fuel(scope.vm(), i - start)?;
         let tv = scope.get(h_this);
-        if !is_includes && !elem_has(scope.vm(), tv, i)? {
-            continue;
-        }
-        let tv = scope.get(h_this);
-        let v = elem_get(scope.vm(), tv, i)?;
+        let dense = is_array_cell(scope.vm_ref(), tv).filter(|&ptr| unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props.is_null()
+        });
+        let v = match dense.and_then(|ptr| crate::array::array_get_dense(scope.vm_ref(), ptr, i as usize)) {
+            Some(v) => v,
+            None if !is_includes && !elem_has(scope.vm(), tv, i)? => continue,
+            None => {
+                let tv = scope.get(h_this);
+                elem_get(scope.vm(), tv, i)?
+            }
+        };
         let needle = scope.get(h_needle);
         let eq = if is_includes && needle.is_number() && v.is_number() {
             let a = needle.as_f64_unchecked();
