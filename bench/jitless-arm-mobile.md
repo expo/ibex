@@ -23,6 +23,17 @@ Each number is the median paired change over 18 rounds on one device. Parenthese
 
 We grouped the Exact shop and two React workloads after the run to assess rendering costs. Each round includes three fresh processes per engine. The Pixel 5 time interval includes a small gain. The Pixel 10a interval favors the interpreter. Both phones used less memory with the interpreter. The intervals cover each comparison separately. These measurements use the December 18 runner at `a803f777`. [Exact’s update](https://github.com/expo/exact/commit/53f45988c48c112c460933ae6d5e98d648d97032) pins the later `d07aba29` revision.
 
+Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
+
+[Exact at `899edda1`](https://github.com/expo/exact/commit/899edda13aef8940094c45ab2673ae8ff6569c60) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+
+On December 19 we checked the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+
+```sh
+cargo tree --locked -p "$package" --target "$target" --edges normal \
+  --no-default-features --features ibex-carrier --format '{p} [{f}]'
+```
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |
@@ -46,6 +57,19 @@ Each phone first ran an untimed pair per application with `--jit-stats` on the J
 An on-device launcher timed each fresh process from before `fork` through `wait4` using `CLOCK_MONOTONIC`. It recorded child user plus system CPU time and peak resident memory. An earlier shell-timed pilot over 18 separate rounds measured −6.2% and −3.9% total elapsed time respectively. The tables use only the native timer. Battery temperatures ranged from 23.6 to 23.8 °C on the Pixel 5 and 40.1 to 40.4 °C on the Pixel 10a. Compare modes within each phone. Temperature and scheduler variation limit conclusions about small differences.
 
 [Per-launch data, hashes and paired estimates](results-android-jit-trial.json)
+
+### Android execution time inside the application
+
+The two workloads that benefited most from the experimental JIT also ran faster inside the application. In all 18 rounds on each phone, the geometric mean of the MiniSearch and Delaunay/RBush time ratios favored the JIT. For the Exact shop and React group, the interval includes both a gain and a loss on each phone. These results support keeping the interpreter for Exact rendering.
+
+| Experimental JIT change in time inside the app | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| All 13 applications | −5.1% (−10.0 to −3.5) | −1.2% (−8.8 to +3.9) |
+| MiniSearch and Delaunay/RBush | −35.6% (−37.0 to −33.6) | −30.2% (−35.7 to −23.9) |
+| Remaining 11 applications | +2.0% (−3.1 to +4.1) | +5.8% (−3.1 to +11.1) |
+| Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
+
+This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
 
 ### Exact shop page on Android
 

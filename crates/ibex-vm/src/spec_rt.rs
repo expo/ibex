@@ -53,7 +53,7 @@ pub unsafe extern "C" fn ibex_spec_lookup(
             let icap = hdr.aux() as u32;
             let entry = if cur == ptr {
                 let (kind, slot, aux_u32) =
-                    if desc.slot < icap { (PIC_OWN_INLINE, desc.slot, 0) } else { (PIC_OWN_OVERFLOW, desc.slot - icap, icap) };
+                    if desc.slot < icap { (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(icap)) } else { (PIC_OWN_OVERFLOW, desc.slot - icap, icap) };
                 PicEntry { shape_id: recv_shape, aux_u32, slot, kind_epoch: PicEntry::pack_kind_epoch(kind, 0) }
             } else {
                 let (kind, slot) = if desc.slot < icap { (PIC_PROTO_INLINE, desc.slot) } else { (PIC_PROTO_OVERFLOW, desc.slot - icap) };

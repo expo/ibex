@@ -605,9 +605,16 @@ fn capturing_split_cost_is_independent_of_allocation_path() {
                 'a `long unclosed span', '#INC-1'.repeat(32)]) {
             out += text.split(re).join('|') + ';';
         }
+        const ids = /(@[0-9]+)/g;
+        ids.lastIndex = 5;
+        for (const text of ['@no @21ok@', '@@1@2', '@1'.repeat(31), '@2'.repeat(32),
+                'é@12ü', 'λ@13', 'nomatch']) out += text.split(ids).join('|') + ';';
+        out += ids.lastIndex + ';' + 'x:y:'.split(/(:)/).join('|') + ';';
+        out += 'abc'.split(/(z*)/).join('|') + ';';
+        out += 'aa@1@2'.split(ids, 2).join('|');
         globalThis.answer = out;
     "#;
-    check_regexp_charge(src, &["a|#INC-42|b"]);
+    check_regexp_charge(src, &["a|#INC-42|b", "@no |@21|ok@", "é|@12|ü", "5;x|:|y|:|;a||b||c;aa|@1"]);
 }
 
 fn check_regexp_charge(src: &str, expected: &[&str]) {
@@ -1203,6 +1210,10 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (w.equal() !== (w.k === 1) || w.different() !== (w.k === 0)) throw 15;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
+        // A missing index is the key "undefined", even after warming both length paths.
+        list.data.undefined = 47;
+        if (list.at() !== 47 || w.at() !== 47 || w.size(0) !== 3) throw 53;
+        delete list.data.undefined;
         // Fill each branch's cache in a different order with the same four receivers.
         var pick = Wrapper.prototype.pick;
         var rows = [{a: w, b: 10, k: 1, pick}, {b: 11, k: 0, pick, a: w},
@@ -1266,6 +1277,9 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (s.add(obj) !== undefined || s.items.length !== 1) throw 41;
             if (s.take() !== obj || s.items.length || s.take() !== undefined) throw 42;
         }
+        // Omitted and surplus arguments still perform exactly one mutation per call.
+        s.add();
+        if (s.items.length !== 1 || !(0 in s.items) || s.take(1) !== undefined || s.items.length) throw 54;
         s.items = new Array();
         for (var k = 0; k < 36; ++k) {
             var item = {value:k};

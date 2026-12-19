@@ -1322,32 +1322,33 @@ IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
  * result can use this entry. On a miss run the ordinary call exactly once. */
 extern int ibex_lookup_regexp_effect(VmState *, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t *);
 extern void ibex_save_regexp_effect(VmState *, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t);
-int32_t ibex_aot_compact_call_reg_unused(
-    VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1,
-    uint64_t site, uint64_t *out_ret
-) {
-    if (__builtin_expect(AOT_SITE_X(site) > 2u, 0)) __builtin_trap();
+AotRes ibex_aot_reg_slow_unused(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    uint32_t argc = fp[1].argc;
     if (!vm->gc_stress && vm->fuel_remaining_u64 == UINT64_MAX && (cv & PTAG_MASK) == PTAG_OBJECT) {
         uint64_t h; memcpy(&h, vm->cage_base + (uint32_t)cv, 8);
         uint32_t bid = (uint32_t)(h >> 32);
         if ((uint8_t)h == CELL_NATIVE_FN &&
-            ((AOT_SITE_X(site) == 1u && (bid == BID_REGEXP_EXEC || bid == BID_STRING_SPLIT || bid == BID_STRING_MATCH))
-            || (AOT_SITE_X(site) == 2u && bid == BID_STRING_REPLACE && (a1 & PTAG_MASK) == PTAG_STRING))) {
+            ((argc == 1u && (bid == BID_REGEXP_EXEC || bid == BID_STRING_SPLIT || bid == BID_STRING_MATCH))
+            || (argc == 2u && bid == BID_STRING_REPLACE && (a1 & PTAG_MASK) == PTAG_STRING))) {
             uint64_t rx = bid == BID_REGEXP_EXEC ? tv : a0;
             uint64_t text = bid == BID_REGEXP_EXEC ? a0 : tv;
             uint64_t token;
             int hit = ibex_lookup_regexp_effect(vm, rx, text, bid, (uint32_t)a1, &token);
-            if (hit > 0) { *out_ret = ETAG_UNDEFINED; return DISPATCH_OK; }
+            if (hit > 0) {
+                vm->aot_depth++; /* the compiled caller takes one level off after every call */
+                return (AotRes){ ETAG_UNDEFINED, DISPATCH_OK };
+            }
             if (hit < 0) {
                 uint64_t start = vm->fuel_spent;
-                int32_t status = ibex_aot_compact_call_reg_noleaf(vm,fp,cv,tv,a0,a1,site,out_ret);
-                if (status == DISPATCH_OK && vm->fuel_spent != UINT64_MAX)
+                AotRes r = ibex_aot_reg_slow(vm, fp, cv, tv, a0, a1, a2, a3);
+                if (r.status == DISPATCH_OK && vm->fuel_spent != UINT64_MAX)
                     ibex_save_regexp_effect(vm, rx, text, bid, token, vm->fuel_spent - start);
-                return status;
+                return r;
             }
         }
     }
-    return ibex_aot_compact_call_reg_noleaf(vm,fp,cv,tv,a0,a1,site,out_ret);
+    return ibex_aot_reg_slow(vm, fp, cv, tv, a0, a1, a2, a3);
 }
 
 /*
