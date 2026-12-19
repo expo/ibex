@@ -433,7 +433,7 @@ fn body(
         region.guard_receiver(out, id);
     } else {
         // @ref LLP 0024#11-typed-tier-2026-12-12 — a typed root runs through its own entry
-        let _ = writeln!(out, "#ifdef TY_ROOT_{id}\n    if (ty_on_{id}()) return 0;\n#endif");
+        let _ = writeln!(out, "#ifdef WH_ROOT_{id}\n    return 0;\n#elif defined(TY_HOT)\n    if (TY_HOT(vm->funcs[{id}])) return 0;\n#endif");
     }
     for r in 0..fa.meta.num_regs {
         let init = match r {

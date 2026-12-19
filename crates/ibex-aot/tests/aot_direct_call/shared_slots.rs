@@ -73,5 +73,5 @@ fn record_loop_leaves_boxes_shared_by_typed_code_alone() {
             return ok;
         }
         print(drive(rows, copies), copies[3].v, rows[3].x);
-    "#, "shared_boxes", true, &["numeric record loop", "#define TY_ROOT_", "#define AOT_SHARES_SLOTS"]);
+    "#, "shared_boxes", true, &["numeric record loop", "_ty_root_", "#define AOT_SHARES_SLOTS"]);
 }

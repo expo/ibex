@@ -2,7 +2,7 @@
 //! C functions that call each other directly. Registers are C locals in heap format, fields are
 //! read and written at the offsets the constructors imply, and stores go straight to the heap.
 //! Nothing is logged or undone: when a check fails the function writes its registers into the
-//! frame it would have had, every caller does the same on the way out, and the interpreter
+//! frame it would have had, every caller does the same on the way out, and ordinary code
 //! retries the instruction.
 //!
 //! @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt
@@ -11,13 +11,12 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, op_use_def};
 use crate::closed_world::{ANY, Class, name};
 use crate::typed_cert::{
     CertPlan, FieldSpec, apply_spec, cert_cmp_cond, cert_get_val, cert_get_val_root,
-    cert_put_smi_val, cert_truthy_cond,
+    cert_put_smi_val, cert_truthy_cond, holds,
 };
 use crate::typed_emit::{
     Flow, FlowState, NULL_BIT, NULLISH, Src, UNDEF_BIT, VarargInfo, bits, callee_only,
     callee_site, cold, global_def, meet, preds, single_fixed_or_null, smi,
 };
-pub(crate) use crate::typed_emit::helpers;
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -59,25 +58,21 @@ pub(crate) struct Plan<'v, 'a> {
     pub(crate) param_facts: BTreeMap<u32, Vec<u32>>,
     /// True when the live typed cluster is small, non-dynamic, and non-allocating so `TyCtx` hoists shapes & root receiver.
     pub(crate) use_ctx: bool,
-    pub(crate) native_graph: bool,
     /// Fixed class of the non-callee root receiver cached in `ctx->root_tv` (read-only inside loop).
     pub(crate) root_cls: Option<usize>,
     /// Class -> what its constructor stores into each of its fields, when typed code can
     /// allocate the instance itself.
     pub(crate) inits: BTreeMap<usize, Vec<Src>>,
-    /// Methods delegated to `loop_opt_fields_fast`'s raw-SmallValue typed entry `{prefix}_fe_ty_{id}`.
-    pub(crate) fe_ids: BTreeSet<u32>,
-    pub(crate) prefix: String,
+    /// Whole-program code can call the certified root with native links (`typed_graph.rs`).
+    pub(crate) native_graph: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Body {
-    pub(crate) graph: Vec<graph::Facts>,
     pub(crate) code: String,
     pub(crate) callees: BTreeSet<u32>,
-    /// Methods the body loads before a call. A deopt in between needs their closures, also for
-    /// classes the call itself never reaches.
-    pub(crate) loaded: BTreeSet<u32>,
+    /// PCs at which a frame of the function can go back to ordinary code.
+    pub(crate) exits: BTreeSet<usize>,
     /// String ids of the constant globals the body folded.
     pub(crate) globals: BTreeSet<u16>,
     /// Classes some check in the body names.
@@ -92,6 +87,9 @@ pub(crate) struct Body {
     pub(crate) ret_fact: Option<u32>,
     /// Argument class facts observed at every direct typed call site inside this body.
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
+    /// Certified code only: some value may not fit the spec of the place it goes to.
+    pub(crate) unproven: bool,
+    pub(crate) graph: Vec<graph::Facts>,
 }
 
 #[path = "typed_graph.rs"]
@@ -101,30 +99,27 @@ mod typed_helpers;
 use typed_helpers::{hot_slot, load_shape};
 
 impl<'a> Plan<'_, 'a> {
-    /// The typed C function for `fa`, or `None` when an instruction on a path that can return
-    /// has no typed form.
-    /// The typed C function for `fa`. Class facts flow across labels: each pass emits code from
-    /// the facts the previous pass proved on every edge into a label, starting from none, so
-    /// every pass is sound and a loop checks an object once per iteration, not once per block.
-    /// @ref LLP 0024#18-facts-across-blocks-2026-12-13 — ascending must-analysis over typed bodies
+    /// Recompute facts until the assumptions at each label match every incoming
+    /// edge. A bounded fallback avoids unbounded compilation on large graphs.
     pub(crate) fn body(&self, fa: &FuncAnalysis, cert: Option<&CertPlan>) -> Option<Body> {
-        if self.fe_ids.contains(&fa.fn_id) && cert.is_none() {
-            return self.fe_body(fa);
-        }
         let mut ins = Flow::new();
-        for _ in 0..4 {
-            let (b, outs) = self.body_pass(fa, &ins, cert)?;
+        for _ in 0..=fa.label_pcs.len().min(15) + 1 {
+            // Certified code must carry what the specs say around loops. Its first pass believes the
+            // edges seen so far, and later passes drop what the others do not confirm.
+            let (b, outs) = self.body_pass(fa, &ins, cert, cert.is_some() && ins.is_empty())?;
             if outs == ins {
                 return Some(b);
             }
             ins = outs;
         }
-        self.body_pass(fa, &ins, cert).map(|r| r.0)
+        // A disappearing field load can also remove its shape refresh.
+        // On non-convergence, publish only facts local to a block.
+        self.body_pass(fa, &Flow::new(), cert, false).map(|r| r.0)
     }
 
-    fn body_pass(&self, fa: &FuncAnalysis, ins: &Flow<'a>, cert: Option<&CertPlan>) -> Option<(Body, Flow<'a>)> {
+    fn body_pass(&self, fa: &FuncAnalysis, ins: &Flow<'a>, cert: Option<&CertPlan>, first: bool) -> Option<(Body, Flow<'a>)> {
         let (id, n) = (fa.fn_id, fa.meta.num_regs);
-        let (mut outs, mut falls) = (Flow::new(), false);
+        let (mut outs, mut falls, mut unseen) = (Flow::new(), false, false);
         let own = self.owner.get(&id).copied();
         let va = self.varargs.get(&id);
         let is_var = self.is_var_abi(id, fa);
@@ -146,11 +141,8 @@ impl<'a> Plan<'_, 'a> {
                 }
             })
             .collect();
-        let mut st = FlowState {
-            facts: this.iter().map(|&r| (r, b.classes)).collect(),
-            no_q: this.iter().copied().collect(),
-            ..FlowState::default()
-        };
+        // Before that load the register can still hold an argument.
+        let mut st = FlowState::default();
         if let Some(pfs) = self.param_facts.get(&id) {
             for (k, &m) in pfs.iter().enumerate() {
                 if m != 0 && k < usize::from(fa.meta.num_params) {
@@ -175,6 +167,7 @@ impl<'a> Plan<'_, 'a> {
             })
             .collect();
         let preds = preds(fa);
+        let cold = cold(fa);
         let cells = crate::typed_cells::PrivateCells::new(fa);
         let mut typeofs = BTreeMap::<usize, u8>::new();
         let mut funs = BTreeMap::<u8, (usize, u32)>::new();
@@ -250,10 +243,22 @@ impl<'a> Plan<'_, 'a> {
         };
         let batch_need = self.batch_need.get(&id).copied();
         b.code.push_str(&cells.decls());
+        // A cold arguments shape changes which later iterator lookups the VM
+        // performs. Let ordinary entry establish its cache before eliding it.
+        // PC 0 consumes the original argv, not the live set after NewRestArray.
+        if va.is_some_and(|v| v.is_args) {
+            b.exits.insert(0);
+            let _ = writeln!(b.code, "    if(vm->args_cache_epoch!=vm->proto_epoch || !vm->args_shapes[argc]){{for(unsigned i=0;i<{n}u;i++)regs[i]=i<argc?ty_box(vm,cage,argv[i]):ETAG_UNDEFINED;vm->fp=fp;vm->cur_ip=vm->funcs[{id}].code;vm->fuel_budget_left=budget;return (TyRet){{0u,1u,budget,0u}};}}");
+        }
+        // Keep ordinary counted loops at entry and on large or numeric arrays.
+        if let Some(obj) = crate::typed_emit::tagged_fill(fa) {
+            deopts.insert(0);
+            let _ = writeln!(b.code, "    if (!r{obj} || (r{obj}&STAG_MASK)!=STAG_OBJECT || cage[r{obj}]!=CELL_ARRAY || (rd_u32(cage+r{obj})>>16)!=2u || rd_u32(cage+r{obj}+4)>1024u) goto D0;");
+        }
         for (pos, i) in fa.insts.iter().enumerate() {
             let pc = i.pc;
             if fa.label_pcs.contains(&pc) {
-                if falls {
+                if falls && !unseen {
                     meet(&mut outs, pc, &st, cert.is_some());
                 }
                 st.facts.retain(|r, _| this.contains(r));
@@ -264,7 +269,10 @@ impl<'a> Plan<'_, 'a> {
                 st.bools.clear();
                 st.arrs.clear();
                 st.root_arr.clear();
-                if let Some(inc) = ins.get(&pc) {
+                let inc = if first { outs.get(&pc) } else { ins.get(&pc) };
+                // Only a backedge leads here. It says what holds, so claim nothing onwards yet.
+                unseen = first && pc != 0 && inc.is_none();
+                if pc != 0 && let Some(inc) = inc {
                     st.facts.extend(&inc.facts);
                     st.ents.extend(&inc.ents);
                     st.fields.extend(&inc.fields);
@@ -294,10 +302,12 @@ impl<'a> Plan<'_, 'a> {
                 h if h & ANY == 0 && cands & h != 0 => cands & h,
                 _ => cands,
             };
-            let jump = |target: usize| {
+            let mut back = None;
+            let mut jump = |target: usize| {
                 if target > pc {
                     return format!("goto P{target};");
                 }
+                back = Some(target);
                 let live_boxes = boxes(fa.live_in_at_pc(target));
                 if let Some(need) = batch_need {
                     format!(
@@ -336,10 +346,13 @@ impl<'a> Plan<'_, 'a> {
                 let arg = |k: usize| args.get(k).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                 let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
                 let arg_facts: Vec<Option<u32>> = args.iter().map(|r| st.facts.get(r).copied().filter(|&m| single_fixed_or_null(&self.classes, m))).collect();
+                let args_hold = |st: &FlowState<'a>, m: u32| cert.is_none_or(|cp| {
+                    bits(m).all(|c| cp.param_specs[&fid(c)].iter().enumerate().all(|(k, &sp)| args.get(k).map_or(sp == FieldSpec::Any, |&r| holds(st, r, sp))))
+                });
                 let mut live = fa.live_after[pos];
                 live.remove(dst);
                 let live_s = boxes(live);
-                let poly_fixed = cands.count_ones() > 1 && bits(cands).all(|c| self.fixed(c));
+                let poly_fixed = (2..=4).contains(&cands.count_ones()) && bits(cands).all(|c| self.fixed(c));
                 if poly_fixed {
                     b.classes |= cands;
                     let cert_mask = cert.is_some().then(|| st.facts.get(&recv).copied()).flatten().filter(|&km| (km & NULLISH) == 0 && (km & cands) == km && km != 0);
@@ -349,6 +362,7 @@ impl<'a> Plan<'_, 'a> {
                         Some(km) => km & cands,
                         None => cands,
                     };
+                    b.unproven |= !args_hold(st, m);
                     for c in bits(m) {
                         let f = fid(c);
                         b.callees.insert(f);
@@ -392,6 +406,8 @@ impl<'a> Plan<'_, 'a> {
                         };
                         let cmp_c = if use_sid {
                             if self.use_ctx { format!("sid_==(uint32_t)(ctx->s[{c}]>>32)") } else { format!("sid_==(uint32_t)(S{c}>>32)") }
+                        } else if known_m.is_some() {
+                            self.has_shape(recv, c)
                         } else {
                             self.is(recv, c)
                         };
@@ -436,6 +452,7 @@ impl<'a> Plan<'_, 'a> {
                     ));
                 }
                 let m = self.receiver(pre, &mut st.facts, &mut st.no_q, &mut b.classes, recv, cands, pc)?;
+                b.unproven |= !args_hold(st, m);
                 for c in bits(m) {
                     let f = fid(c);
                     b.callees.insert(f);
@@ -493,6 +510,7 @@ impl<'a> Plan<'_, 'a> {
                         return Some(format!("goto D{pc};"));
                     }
                     b.callees.insert(f);
+                    b.unproven |= cert.is_some_and(|cp| cp.param_specs[&f].iter().any(|&sp| sp != FieldSpec::Any));
                     let arg_facts: Vec<Option<u32>> = args.iter().map(|r| facts.get(r).copied().filter(|&m| single_fixed_or_null(&self.classes, m))).collect();
                     b.call_args.push((f, arg_facts));
                     if let Some(&rm) = self.ret_facts.get(&f)
@@ -541,11 +559,14 @@ impl<'a> Plan<'_, 'a> {
                     if args.len() > 16 {
                         return None;
                     }
+                    if self.varargs.contains_key(&cf) && args.len() > usize::from(self.num_regs[&cf]) {
+                        return Some(format!("goto D{pc};"));
+                    }
                     b.callees.insert(cf);
                     fields.clear();
                     let argc = args.len();
                     let deep = if self.cyclic.contains(&cf) { format!("if(fp>=ty_top)goto D{pc};") } else { String::new() };
-                    if !self.is_var_id(cf) && argc <= 3 {
+                    if !self.is_var_id(cf) {
                         let arg = |j: usize| args.get(j).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                         let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
                         return Some(format!(
@@ -574,14 +595,11 @@ impl<'a> Plan<'_, 'a> {
                 let guess = self.guesses.get(&(id, pos)).copied().filter(|g| self.closures.contains(g));
                 if let Some(g) = guess {
                     b.callees.insert(g);
-                    if !self.is_var_id(g) && argc <= 3 {
+                    if !self.is_var_id(g) {
                         let arg = |j: usize| args.get(j).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                         let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
-                        // @ref LLP 0024#25-self-tail-calls-2026-12-13 — a bounded run of them is a loop
-                        let tail = g == id && !is_var && matches!(fa.insts.get(pos + 1).map(|x| x.op), Some(Ret(r)) if r == dst);
-                        let tail = if tail { format!("if(cl_==tv&&vd_<TY_TAIL&&budget>1u){{budget--;vd_++;a0={};a1={};a2={};goto TT;}}", arg(0), arg(1), arg(2)) } else { String::new() };
                         return Some(format!(
-                            "{{uint32_t cl_=r{callee};{tail}if(__builtin_expect((cl_&7u)!=STAG_OBJECT||!cl_||cage[cl_]!=CELL_CLOSURE||rd_u32(cage+cl_+20u)!=vm->cur_module_id,0))goto D{pc};uint32_t fid_=rd_u32(cage+cl_+4u);if(__builtin_expect(fp>=ty_top||!ty_is_dyn(fid_,{argc}u),0))goto D{pc};TyRet t;if(__builtin_expect(--budget==0u,0)&&!(budget=ibex_slow_budget(vm))){{uint32_t av_[{av_len}]={{{av_init}}};t=ty_pause_v(vm,fp+1,regs+{n},fid_,av_,{argc}u);}}else if(__builtin_expect(fid_=={g}u,1))t=TYF_{g}(vm,cage,{ctx_a}fp+1,regs+{n},budget,cl_,{args_s});else{{uint32_t av_[{av_len}]={{{av_init}}};t=TYDYN(vm,cage,fp+1,regs+{n},budget,fid_,cl_,av_,{argc}u);}}if(__builtin_expect(t.st,0)){{ty_frame_v(vm,fp+1,regs,regs+{n},fid_,PTAG_OBJECT|cl_,{this_expr},vm->funcs[{id}].code+{},{dst}u|{}u<<8,{id}u,{argc}u);{live_s}return (TyRet){{0u,t.st,budget,0u}};}}budget=t.b;r{dst}=t.v;}}",
+                            "{{uint32_t cl_=r{callee};if(__builtin_expect((cl_&7u)!=STAG_OBJECT||!cl_||cage[cl_]!=CELL_CLOSURE||rd_u32(cage+cl_+20u)!=vm->cur_module_id,0))goto D{pc};uint32_t fid_=rd_u32(cage+cl_+4u);if(__builtin_expect(fp>=ty_top||!ty_is_dyn(fid_,{argc}u),0))goto D{pc};TyRet t;if(__builtin_expect(--budget==0u,0)&&!(budget=ibex_slow_budget(vm))){{uint32_t av_[{av_len}]={{{av_init}}};t=ty_pause_v(vm,fp+1,regs+{n},fid_,av_,{argc}u);}}else if(__builtin_expect(fid_=={g}u,1))t=TYF_{g}(vm,cage,{ctx_a}fp+1,regs+{n},budget,cl_,{args_s});else{{uint32_t av_[{av_len}]={{{av_init}}};t=TYDYN(vm,cage,fp+1,regs+{n},budget,fid_,cl_,av_,{argc}u);}}if(__builtin_expect(t.st,0)){{ty_frame_v(vm,fp+1,regs,regs+{n},fid_,PTAG_OBJECT|cl_,{this_expr},vm->funcs[{id}].code+{},{dst}u|{}u<<8,{id}u,{argc}u);{live_s}return (TyRet){{0u,t.st,budget,0u}};}}budget=t.b;r{dst}=t.v;}}",
                             pc + i.len,
                             i.len
                         ));
@@ -597,6 +615,9 @@ impl<'a> Plan<'_, 'a> {
                     i.len
                 ))
             };
+            let mut new_global = None;
+            let mut new_ctor = None;
+            let mut new_function = None;
             let line = match i.op {
                 TypeOf { dst, src } => (|| {
                     let (LoadStr { dst: k, sid }, cmp) = (fa.insts.get(pos + 1)?.op, fa.insts.get(pos + 2)?.op) else { return None };
@@ -806,12 +827,14 @@ impl<'a> Plan<'_, 'a> {
                             }
                         }
                     }
+                    b.unproven |= cert.is_some_and(|cp| !holds(&st, r, cp.ret_spec[&id]));
                     Some(format!("return (TyRet){{r{r},0u,budget,0u}};"))
                 }
                 RetUndef => {
                     if !ret_poison {
                         b.ret_fact = Some(b.ret_fact.unwrap_or(0) | UNDEF_BIT);
                     }
+                    b.unproven |= cert.is_some_and(|cp| cp.ret_spec[&id] != FieldSpec::Any);
                     Some("return (TyRet){SV_UNDEFINED,0u,budget,0u};".into())
                 }
                 GetLength { dst, obj } if va.is_some_and(|v| v.va_regs.contains(&obj)) => {
@@ -838,6 +861,7 @@ impl<'a> Plan<'_, 'a> {
                     if cert.is_some() && st.arrs.get(&obj) == Some(&None) && st.smis.contains(&val) {
                         cert_put_smi_val(obj, &format!("r{key}"), st.smis.contains(&key), val, pc)
                     } else {
+                        b.unproven |= cert.is_some_and(CertPlan::types_arrays);
                         format!("if(!ty_put_index(vm,cage,r{obj},r{key},r{val}))goto D{pc};")
                     },
                 ),
@@ -863,6 +887,7 @@ impl<'a> Plan<'_, 'a> {
                     if cert.is_some() && st.arrs.get(&obj) == Some(&None) && st.smis.contains(&val) {
                         cert_put_smi_val(obj, &format!("{k}u"), true, val, pc)
                     } else {
+                        b.unproven |= cert.is_some_and(CertPlan::types_arrays);
                         format!("if(!ty_put_index(vm,cage,r{obj},{k}u,r{val}))goto D{pc};")
                     }
                 }),
@@ -923,9 +948,9 @@ impl<'a> Plan<'_, 'a> {
                     None => match self.classes.iter().position(|c| c.path[0] == atom).filter(|_| callee_only(fa, pos, dst)) {
                         Some(c) => {
                             b.classes |= 1 << c;
-                            globs.insert(dst, c);
+                            new_global = Some((dst, c));
                             if self.classes[c].path.len() == 1 {
-                                ctors.insert(dst, c);
+                                new_ctor = Some((dst, c));
                             }
                             Some(format!("r{dst}=255u|2u<<8|{c}u<<10;"))
                         }
@@ -934,7 +959,7 @@ impl<'a> Plan<'_, 'a> {
                             b.globals.insert(atom);
                             match name(self.view, u32::from(atom)).and_then(|g| self.gfuns.get(g)) {
                                 Some(&f) if self.plain.contains(&f) && callee_only(fa, pos, dst) => {
-                                    funs.insert(dst, (k, f));
+                                    new_function = Some((dst, (k, f)));
                                     Some(format!("r{dst}=255u|3u<<8|{k}u<<10;"))
                                 }
                                 _ => Some(format!("{{uint32_t gc_=ty_gc[{k}];if(__builtin_expect(!gc_,0))goto D{pc};uint32_t x=rd_u32(cage+gc_+ty_go[{k}]);if(__builtin_expect(x==SV_EMPTY,0))goto D{pc};r{dst}=x;}}")),
@@ -971,7 +996,7 @@ impl<'a> Plan<'_, 'a> {
                         b.classes |= 1 << c;
                         let reload = if self.use_ctx { format!("ctx->s[{c}]=ty_s[{c}];") } else { format!("S{c}=ty_s[{c}];") };
                         format!(
-                            "{{uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_shape(cage,r{lhs});if({})c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}r{dst}=c_?SV_TRUE:SV_FALSE;}}",
+                            "{{if(__builtin_expect(!ty_iok[{c}]&&!ty_check_inst(vm,{c}),0))goto D{pc};uint32_t c_=0u;if(!((r{lhs}&7u)||!r{lhs})){{q{lhs}=ty_header(cage,r{lhs});if({}&&rd_u32(cage+r{lhs}+OFF_OBJ_PROTO)==ty_pv[{c}])c_=1u;else{{c_=ty_inst(vm,cage,r{lhs},{c});if(__builtin_expect(c_!=0u,0)){{if(c_>1u||!ty_learn(vm,r{lhs},q{lhs},{}u))goto D{pc};{reload}}}}}}}r{dst}=c_?SV_TRUE:SV_FALSE;}}",
                             self.is(lhs, c),
                             1u32 << c
                         )
@@ -1024,13 +1049,14 @@ impl<'a> Plan<'_, 'a> {
                             return None;
                         }
                         b.classes |= 1 << c;
-                        ctors.insert(dst, c);
+                        new_ctor = Some((dst, c));
                         return Some(format!("r{dst}=255u|1u<<8|{c}u<<10;"));
                     }
                     if let Some(at) = callee_site(fa, pos, dst, obj) {
                         let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.method(c, nm).is_some())), pc)?;
                         loaded.insert(at, atom);
-                        b.loaded.extend((0..self.classes.len()).filter(|c| m >> c & 1 == 1).map(|c| self.method(c, nm).unwrap()));
+                        // The call can narrow the classes, yet entry must check the method of each one here.
+                        b.callees.extend(bits(m).map(|c| self.method(c, nm).unwrap()));
                         return Some(format!("r{dst}=255u|{}<<10;", self.pick(obj, m, |c| format!("{}u", self.method(c, nm).unwrap()))));
                     }
                     if let Some(&src) = st.fields.get(&(obj, nm)) {
@@ -1079,6 +1105,11 @@ impl<'a> Plan<'_, 'a> {
                 }),
                 PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).and_then(|nm| {
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
+                    // The element address of an array in the root is cached for the whole run.
+                    b.unproven |= cert.is_some_and(|cp| bits(m).any(|c| {
+                        let sp = cp.specs[c][self.slot(c, nm).unwrap()];
+                        !holds(&st, val, sp) || (cp.root_nf > 0 && c == cp.root_cls && matches!(sp, FieldSpec::ArrOfFixed(_)))
+                    }));
                     let barrier = if cert.is_some() || plain.contains(&val) || young.contains(&obj) {
                         String::new()
                     } else if this.contains(&obj) {
@@ -1139,11 +1170,16 @@ impl<'a> Plan<'_, 'a> {
             }
             let line = match line {
                 Some(line) => format!("{pre}{line}"),
-                None if cold(fa, pos) => format!("goto D{pc};"),
+                None if cold[pos] => format!("goto D{pc};"),
                 None => return None,
             };
             if line.contains(&format!("goto D{pc};")) {
                 deopts.insert(pc);
+            }
+            // A batched backedge can leave at the loop header, and a call after it returned.
+            b.exits.extend(back.filter(|_| batch_need.is_some()));
+            if line.contains("TyRet t;") {
+                b.exits.insert(pc + i.len);
             }
             let defs = op_use_def(i.op, n).1;
             let known = copy.and_then(|src| st.facts.get(&src).copied());
@@ -1162,7 +1198,7 @@ impl<'a> Plan<'_, 'a> {
                 _ => None,
             };
             let new_icmp = match i.op {
-                InstanceOf { dst, lhs, rhs } if typed => ctors
+                InstanceOf { dst, lhs, rhs } if typed && dst != lhs => ctors
                     .get(&rhs)
                     .copied()
                     .or_else(|| self.class_at(fa, &preds, pos, rhs))
@@ -1208,6 +1244,7 @@ impl<'a> Plan<'_, 'a> {
                 }
             }
             match i.op {
+                LoadThis(d) if own.is_some() => { st.facts.insert(d, 1 << own.unwrap()); st.no_q.insert(d); }
                 LoadNull(d) => { st.facts.insert(d, NULL_BIT); st.no_q.insert(d); }
                 LoadUndef(d) => { st.facts.insert(d, UNDEF_BIT); st.no_q.insert(d); }
                 _ => {}
@@ -1237,14 +1274,16 @@ impl<'a> Plan<'_, 'a> {
                 st.ents.clear();
             }
             let (g, k) = (copy.and_then(|src| globs.get(&src).copied()), copy.and_then(|src| ctors.get(&src).copied()));
-            let placeholder = typed && line.contains("=255u|") && matches!(i.op, GetGlobalById { .. } | GetById { .. });
             let fcopy = copy.and_then(|src| funs.get(&src).copied());
             let lccopy = copy.and_then(|src| lclos.get(&src).copied());
-            if !placeholder {
-                globs.retain(|r, _| !defs.contains(*r));
-                ctors.retain(|r, _| !defs.contains(*r));
-                funs.retain(|r, _| !defs.contains(*r));
-            }
+            // The same temporary can hold a method, constructor or ordinary
+            // function in successive statements. Replace all three facts.
+            globs.retain(|r, _| !defs.contains(*r));
+            ctors.retain(|r, _| !defs.contains(*r));
+            funs.retain(|r, _| !defs.contains(*r));
+            globs.extend(new_global);
+            ctors.extend(new_ctor);
+            funs.extend(new_function);
             lclos.retain(|r, _| !defs.contains(*r));
             if let (Mov { dst, .. }, Some(f)) = (i.op, fcopy) {
                 funs.insert(dst, f);
@@ -1357,7 +1396,7 @@ impl<'a> Plan<'_, 'a> {
                     JStrictNeq { a, b: y, .. } if st.facts.get(&a) == Some(&NULL_BIT) => strip(&mut tst.facts, y, NULL_BIT),
                     _ => {}
                 }
-                meet(&mut outs, target, &tst, cert.is_some());
+                if !unseen { meet(&mut outs, target, &tst, cert.is_some()); }
             }
             match i.op {
                 JNullish { cond, .. } => strip(&mut st.facts, cond, NULLISH),
@@ -1382,6 +1421,7 @@ impl<'a> Plan<'_, 'a> {
             }
             falls = !matches!(i.op, Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef | Throw(_));
         }
+        b.unproven |= falls && cert.is_some_and(|cp| cp.ret_spec[&id] != FieldSpec::Any);
         if falls && !ret_poison {
             b.ret_fact = Some(b.ret_fact.unwrap_or(0) | UNDEF_BIT);
         }
@@ -1390,6 +1430,7 @@ impl<'a> Plan<'_, 'a> {
         }
         b.code.push_str("    return (TyRet){SV_UNDEFINED,0u,budget,0u};\n");
         if !deopts.is_empty() {
+            b.exits.extend(&deopts);
             for pc in deopts {
                 let live = boxes(fa.live_in_at_pc(pc));
                 let _ = writeln!(b.code, "D{pc}: {live}vm->cur_ip=vm->funcs[{id}].code+{pc}; goto D;");
@@ -1413,55 +1454,6 @@ impl<'a> Plan<'_, 'a> {
             }
         }
         b.code = b.code.replacen("/*S*/", &shapes, 1);
-        if b.code.contains("goto TT;") {
-            b.code = b.code.replacen("{\n", "{\n    uint32_t vd_=0u;TT: ;\n", 1);
-        }
         Some((b, outs))
-    }
-
-    fn fe_body(&self, fa: &FuncAnalysis) -> Option<Body> {
-        let id = fa.fn_id;
-        let own = *self.owner.get(&id)?;
-        let n = usize::from(fa.meta.num_regs);
-        let mut b = Body::default();
-        b.classes |= 1u32 << own;
-        for i in &fa.insts {
-            match i.op {
-                GetGlobalById { atom, .. } => {
-                    for (c, cls) in self.classes.iter().enumerate() {
-                        if cls.path[0] == atom {
-                            b.classes |= 1u32 << c;
-                        }
-                    }
-                }
-                CallProp0 { atom, .. } => {
-                    if let Some(nm) = name(self.view, u32::from(atom))
-                        && let Some(mid) = self.method(own, nm)
-                        && self.owner.contains_key(&mid)
-                    {
-                        b.callees.insert(mid);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let pfx = &self.prefix;
-        let ctx_p = if self.use_ctx { "TyCtx *ctx, " } else { "" };
-        let ctx_u = if self.use_ctx { "(void)ctx; " } else { "" };
-        let _ = writeln!(
-            b.code,
-            "TY_LINK_{id} TyRet TYF_{id}(VmState * __restrict vm, uint8_t * __restrict cage, {ctx_p}CallFrame *fp, uint64_t *regs, uint32_t budget, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2) {{
-    {ctx_u}(void)a1; (void)a2;
-    int _fe = {pfx}_fe_ty_{id}(vm, cage, tv, a0, &budget);
-    if (__builtin_expect(_fe == 1, 1)) return (TyRet){{SV_UNDEFINED, 0u, budget, 0u}};
-    if (__builtin_expect(_fe == 2, 0)) {{ ty_fe_bail = {id}u; vm->fp = fp; vm->fuel_budget_left = budget; return (TyRet){{0u, 1u, budget, 0u}}; }}
-    ty_cur->misses++;
-    regs[0] = ty_box(vm, cage, a0);
-    for (unsigned _i = 1u; _i < {n}u; _i++) regs[_i] = ETAG_UNDEFINED;
-    vm->cur_ip = vm->funcs[{id}u].code; vm->fp = fp; vm->paused_regs = regs; vm->paused_ics = vm->funcs[{id}u].ics; vm->fuel_budget_left = budget;
-    return (TyRet){{0u, 1u, budget, 0u}};
-}}"
-        );
-        Some(b)
     }
 }

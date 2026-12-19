@@ -8,6 +8,11 @@
 
 mod append_loop;
 pub mod analyze;
+mod closed_world;
+mod typed;
+mod typed_cells;
+mod typed_cert;
+mod typed_emit;
 pub mod dataview_opt;
 pub mod direct_call;
 pub mod emit;
@@ -15,12 +20,7 @@ pub mod emit_ic;
 pub mod fast_leaf;
 mod method_chain;
 mod method_targets;
-mod closed_world;
-mod typed;
 mod whole;
-mod typed_cells;
-mod typed_cert;
-mod typed_emit;
 mod forward_ctor;
 mod scalar_object;
 mod capture_group;
@@ -29,7 +29,10 @@ mod leaf_link;
 mod cc;
 mod literal;
 mod map_filter;
+mod named_native;
 mod edit_distance;
+mod ascii_decode;
+mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
 pub mod loop_opt;
@@ -172,6 +175,31 @@ struct PreparedModule<'a> {
     num_leaves: Vec<(u32, u16, Option<u64>)>,
     numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
     spec: Option<spec::SpecOutput>,
+}
+
+impl PreparedModule<'_> {
+    fn emit_typed(&self, prefix: &str, hints: &emit::ModuleCallHints<'_>, feedback: Option<&pgo_feedback::PgoFeedback>, native_graph: bool) -> typed_emit::Graph {
+        let emit = |fa: &analyze::FuncAnalysis, module| {
+            let mut out = String::new();
+            let plan = emit::ModulePlan { module, ..self.plan(hints, Default::default(), false) };
+            emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), &plan, feedback);
+            out
+        };
+        typed_emit::helpers(
+            prefix,
+            &self.view,
+            &self.compiled,
+            |fa| emit::has_special_loop(self, fa, prefix),
+            // The first 1,800 bytes of a function are declarations, which compile in no time.
+            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(1800)).sum(),
+            |id, start| {
+                let mut fa = analyze::analyze_function(&self.view, id).expect("analyzed for the tier");
+                fa.start = start;
+                emit(&fa, None)
+            },
+            native_graph,
+        )
+    }
 }
 
 fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<PreparedModule<'a>, String> {
@@ -369,6 +397,7 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
     out.push_str(include_str!("fixed_two.c"));
+    out.push_str(include_str!("char_apply.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
@@ -568,9 +597,17 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
-    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut out, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
-    let certified = typed::helpers(&mut out, &prep.view, &fe_ty_ids, prefix, opts.whole_program());
+    let fast_traversals = loop_opt_fields_fast::helpers(&mut out, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
+    let mut call_hints = prep.call_hints(&word_calls, selective_mode);
+    method_chain::helpers(&mut out, &prep.method_hints, &prep.analyses, prefix, &prep.view);
+    let active_fb = opts
+        .pgo_feedback
+        .as_deref()
+        .filter(|fb| fb.matches_hash(prep.hash));
+    let graph = prep.emit_typed(prefix, &call_hints, active_fb, opts.whole_program());
+    out += &graph.decls;
+    out += &graph.code;
     if opts.whole_program() && !word_calls.is_empty() {
         out.push_str("#if defined(__aarch64__) && defined(__ARM_NEON)\n#include <arm_neon.h>\n#define IBEX_WORD_NEON 1\n#endif\n");
         if opts.memoize {
@@ -578,18 +615,13 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         }
     }
     let tier = if opts.whole_program() {
-        whole::tier::emit(&mut out, &prep.view, certified, &fast_traversals, &word_calls, opts.memoize).unwrap_or_default()
+        whole::tier::emit(&mut out, &prep.view, graph.certified, &fast_traversals, &word_calls, opts.memoize).unwrap_or_default()
     } else {
         Default::default()
     };
     let caps = tier.caps;
-    method_chain::helpers(&mut out, &prep.method_hints, &prep.analyses, prefix, &prep.view);
-    let call_hints = prep.call_hints(&word_calls, selective_mode);
+    call_hints.graph_roots = graph.roots;
     let plan = prep.plan(&call_hints, fast_traversals, true);
-    let active_fb = opts
-        .pgo_feedback
-        .as_deref()
-        .filter(|fb| fb.matches_hash(prep.hash));
     for fa in prep.analyses.iter().flatten() {
         emit::emit_function_inner(
             &mut out,
@@ -941,12 +973,9 @@ fn compile_aot_sharded(
         }
     }
     let has_pair = prep.dispatch_ctors.iter().any(|&id| prep.analyses[id as usize].as_ref().is_some_and(capture_group::pair));
-    let (fast_traversals, fe_ty_ids) = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
-    let _ = typed::helpers(&mut hdr, &prep.view, &fe_ty_ids, prefix, false);
+    let fast_traversals = loop_opt_fields_fast::helpers(&mut hdr, &prep.method_hints, &prep.analyses, &prep.compiled_fns, has_pair, prefix);
     method_chain::helpers(&mut hdr, &prep.method_hints, &prep.analyses, prefix, &prep.view);
     let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
-    std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
-        .map_err(|e| format!("failed to write shared shard header: {e}"))?;
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -1001,12 +1030,23 @@ fn compile_aot_sharded(
     }
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let call_hints = prep.call_hints(&word_calls, selective_mode);
-    let plan = prep.plan(&call_hints, fast_traversals, false);
+    let mut call_hints = prep.call_hints(&word_calls, selective_mode);
     let active_fb = emit_opts
         .pgo_feedback
         .as_deref()
         .filter(|fb| fb.matches_hash(prep.hash));
+    let graph = prep.emit_typed(prefix, &call_hints, active_fb, false);
+    call_hints.graph_roots = graph.roots;
+    let plan = prep.plan(&call_hints, fast_traversals, false);
+    hdr += &graph.decls;
+    std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
+        .map_err(|e| format!("failed to write shared shard header: {e}"))?;
+    if !graph.code.is_empty() {
+        let cp = dir.join("shard_typed.c");
+        std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", graph.code))
+            .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
+        shard_files.push((cp, dir.join("shard_typed.o")));
+    }
     for (si, fns) in buckets.into_iter().enumerate() {
         if fns.is_empty() {
             continue;
@@ -1330,3 +1370,6 @@ fn link_standalone_frameworks(cmd: &mut Command, rt_lib: &Path) {
 
 #[cfg(test)]
 mod aot_inline_and_selective_tests;
+
+#[cfg(test)]
+mod typed_flow_tests;

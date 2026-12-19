@@ -279,6 +279,7 @@ impl CliHostHandle {
             // allocations exist, run one major GC + allocator pressure relief and disarm
             // so parked tabs settle with zero periodic wakeups (`LLP 0026.001` §2.3).
             if !progressed {
+                vm.heap.release_retained_old();
                 let (nursery_dirty, _ext_live, ext_allocs, _major_gcs) = vm.reclaim_telemetry();
                 let ext_delta = ext_allocs.saturating_sub(self.last_idle_ext_epoch.get());
                 let armed = nursery_dirty >= IDLE_RECLAIM_THRESHOLD_BYTES
@@ -564,7 +565,7 @@ fn attach_restored_cli_host_inner(
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -852,7 +853,7 @@ fn install_cli_host_inner(
     } else {
         embedded
     };
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -1017,13 +1018,6 @@ fn install_cli_host_inner(
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
         ("pathComponents", strings::PATH_COMPONENTS),
-        ("bufferRepeat", bytes::REPEAT),
-        ("bufferValid", bytes::VALID),
-        ("bufferEncode", bytes::ENCODE),
-        ("bufferDecode", bytes::DECODE),
-        ("bufferCompare", bytes::COMPARE),
-        ("bufferFind", bytes::FIND),
-        ("bufferUtf8Length", bytes::UTF8_LENGTH),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
@@ -1048,6 +1042,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1083,6 +1078,7 @@ fn install_cli_host_inner(
         ("zlibClose", zlib_ops::CLOSE),
         ("zlibParams", zlib_ops::PARAMS),
         ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
     ]);
 
     #[cfg(feature = "crypto")]

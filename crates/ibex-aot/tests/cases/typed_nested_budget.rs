@@ -6,7 +6,8 @@ use super::*;
 fn nested_leaf_loop_reserves_the_callers_continuation() {
     // At step 59 the first inner loop used to return one unit. The next
     // call spent it, and the outer backedge wrapped the unsigned budget.
-    let src = r#"
+    let src = &format!("function unused(o) {{ {} }}", "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(80));
+    let src = &(src.to_owned() + r#"
         function Leaf(v) { this.v = v; }
         Leaf.prototype.walk = function(x) { while (x > 0) x=x-1; return this.v; };
         Leaf.prototype.step = function(x) { this.v=this.v+x; return this.v; };
@@ -22,7 +23,7 @@ fn nested_leaf_loop_reserves_the_callers_continuation() {
         };
         var d=new Driver(new Leaf(1));
         print(d.run(3000));
-    "#;
+    "#);
     let opt = CompileOptions {
         is_script: true,
         ..Default::default()
@@ -44,7 +45,7 @@ fn nested_leaf_loop_reserves_the_callers_continuation() {
         var d="#,
     ) + "print(d.recur(3));";
     let mixed = ibex_aot::emit_c_module(&compile_source(&shared, &opt).unwrap()).unwrap();
-    assert!(mixed.matches("static int32_t ty_root_").count() >= 3);
+    assert!(mixed.matches("static int32_t ty_try_").count() >= 3);
     assert!(!mixed.contains("budget--;t=ty_"));
 
     let (expected, fuel) = run_interpreted(&ibc);

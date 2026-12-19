@@ -722,16 +722,15 @@ fn emit_compact_call_site(
     // PGO or named callees win. For anonymous methods, keep at most two
     // guarded leaves per site so large class hierarchies stay compact.
     let candidates = match (hint, ctx.fa.insts[inst_idx].op) {
-        (None, DecodedOp::CallProp0 { atom, .. }
-            | DecodedOp::CallProp1 { atom, .. }
-            | DecodedOp::CallProp2 { atom, .. }) => ctx.hints.method_targets.get(&atom)
+        (None, DecodedOp::CallProp0 { atom, .. } | DecodedOp::CallProp1 { atom, .. } | DecodedOp::CallProp2 { atom, .. }) => ctx.hints.method_targets.get(&atom)
             .filter(|ids| ids.len() <= 2).map(Vec::as_slice).unwrap_or_default(),
         _ => hint.as_slice(),
     };
     let mut leaves = candidates.iter()
-        .filter(|id| argc <= 3 && ctx.hints.dispatch_leaf_set.contains(*id)).peekable();
+        .filter(|id| !ctx.after_exit() && argc <= 3 && ctx.hints.dispatch_leaf_set.contains(*id)).peekable();
     let has_leaf = leaves.peek().is_some();
-    let pre_spill = has_leaf || !ctx.frame_backed;
+    let native_leaf = !ctx.frame_backed || ctx.after_exit();
+    let pre_spill = has_leaf || native_leaf;
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
         let _ = writeln!(out, "      int _fl_hit = 0;");
@@ -751,7 +750,7 @@ fn emit_compact_call_site(
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }}\n          }}\n      }}");
     }
-    if !ctx.frame_backed {
+    if native_leaf {
         let _ = write!(out, "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ ");
         // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf in loops
         if !ctx.use_ool_helpers && ctx.fa.has_loops && argc > 0 {
@@ -772,11 +771,15 @@ fn emit_compact_call_site(
     spill_call_regs(out, ctx, inst_idx, live_after);
     let site = call_site(pc, len, dst, argc);
     let skip_leaf_wrap = hint.is_some() && !has_leaf;
-    if argc <= 2 {
+    if ctx.after_exit() && !ctx.compact_calls {
+        // Inline calls charge bound functions differently. Native ones can pause or read the position.
+        let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+        let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
+        let _ = write!(out, " int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {site}, &_cret); ");
+    } else if argc <= 2 {
         // live_after is the spill set and excludes the new definition even
         // when used. Only the normal successor can prove the result dead.
-        let unused = argc > 0 && !has_leaf && ctx.fa.live_in.get(inst_idx + 1)
-            .is_some_and(|next| !next.contains(dst));
+        let unused = argc > 0 && !has_leaf && ctx.fa.live_in.get(inst_idx + 1).is_some_and(|next| !next.contains(dst));
         let helper = if unused {
             "ibex_aot_compact_call_reg_unused".to_owned()
         } else if skip_leaf_wrap {
@@ -815,7 +818,7 @@ pub(super) fn emit_call(
     let post_pc = pc + len;
     let this_r = base + 1;
     let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, base);
-    if ctx.compact_calls && argc <= 4 {
+    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
         let arg_exprs: Vec<String> = (0..argc)
             .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))
             .collect();
@@ -1001,10 +1004,10 @@ pub(super) fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    let factory = crate::scalar_object::factory_call(ctx, inst_idx, dst, args);
-    if factory.is_some() || (ctx.compact_calls && argc <= 4 && !(hint.is_some() && recursive_builder(ctx))) {
+    let factory = if ctx.after_exit() { None } else { crate::scalar_object::factory_call(ctx, inst_idx, dst, args) };
+    if factory.is_some() || (argc <= 4 && (ctx.after_exit() || (ctx.compact_calls && !(hint.is_some() && recursive_builder(ctx))))) {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
-        let inline = factory.or_else(|| method_wrapper::at_site(ctx, inst_idx, dst, args));
+        let inline = factory.or_else(|| if ctx.after_exit() { None } else { method_wrapper::at_site(ctx, inst_idx, dst, args) });
         if let Some(code) = &inline {
             out.push_str("    { int _wrapped = 0;\n");
             if matches!(ctx.fa.insts[inst_idx].op, DecodedOp::CallThis1 { .. } | DecodedOp::CallThis2 { .. }) {
@@ -1176,7 +1179,7 @@ pub(super) fn emit_direct_call(
             "_na"
         };
         // @ref LLP 0004#named-native-calls — predict the operation after resolving its live callee.
-        if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
+        if let Some((builtin, call)) = crate::named_native::named_native_call(ctx, inst_idx) {
             let _ = write!(out, "              if (_nbid == {builtin} && !rd_u32(_cl + OFF_NF_BOUND_CAP) && {call}) {{ r{dst} = _nret; _called = 1; }} else ");
         }
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
@@ -1251,7 +1254,7 @@ pub(super) fn emit_call_prop(
         candidates.next().is_none().then_some(first)
     });
     let fb_cold = matches!(
-        ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic)),
+        ctx.ic_kind(ic),
         Some(crate::pgo_feedback::IcFeedbackKind::Cold)
     );
 

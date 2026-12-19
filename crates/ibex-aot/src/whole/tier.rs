@@ -1,5 +1,5 @@
 //! Puts the tier together: compiles every group that can be, and lets the interpreter enter
-//! them. `ty_root_<fn>` tries the compiled form of a function before its ordinary one.
+//! them. `wh_root_<fn>` tries the compiled form of a function before its ordinary one.
 
 use super::emit::{Body, Emit, Form, Tables, form};
 use super::heap::LOCAL;
@@ -381,10 +381,7 @@ fn root(out: &mut String, p: &mut Plan<'_>, t: &mut Tables, bodies: &[Body], rec
     }
     let _ = writeln!(
         out,
-        "{decls}#undef TY_ROOT_{id}
-#define TY_ROOT_{id} 1
-#define ty_root_{id} wh_root_{id}
-#define ty_on_{id}() 1
+        "{decls}#define WH_ROOT_{id} 1
 static int32_t wh_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     if(vm->fuel_remaining_u64!=UINT64_MAX||vm->gc_stress)return INT32_MIN;
     uint8_t *cage=vm->cage_base;uint32_t t_=SV_UNDEFINED;if(!pack_sv_noalloc(fp->this_val,&t_))return INT32_MIN;

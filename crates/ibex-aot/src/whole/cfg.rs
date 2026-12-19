@@ -127,3 +127,17 @@ impl Cfg {
         Self { blocks, at, rank, order }
     }
 }
+
+/// Code that runs into a `throw` unless it branches away. Leaving for the interpreter is fine there.
+pub(super) fn leads_to_throw(fa: &FuncAnalysis, pos: usize) -> bool {
+    use DecodedOp::*;
+    for (j, i) in fa.insts.iter().enumerate().skip(pos) {
+        match i.op {
+            Throw(_) => return true,
+            Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef => return false,
+            _ if j > pos && fa.label_pcs.contains(&i.pc) => return false,
+            _ => {}
+        }
+    }
+    false
+}

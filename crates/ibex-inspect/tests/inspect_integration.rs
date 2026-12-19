@@ -460,6 +460,11 @@ int32_t ibex_aot_resume_interpreted(VmState *vm, CallFrame *entry, uint64_t *out
 uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) { return unpack_sv(cage, sv); }
 uint64_t ibex_slow_load_str(VmState *vm, uint32_t sid) { return g_slow_load_str(vm, sid); }
 
+/* This test profiles ordinary code, so typed code is never allowed to run. */
+uint32_t ibex_aot_ty_allowed(const VmState *vm, uint32_t observe_args) { (void)vm; (void)observe_args; return 0; }
+uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) { (void)vm; (void)sids; (void)n; return 0; }
+uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) { (void)cage; (void)sv; __builtin_trap(); }
+
 void real_aot_bind_rt(
     uint32_t (*budget_fn)(VmState *),
     uint64_t (*add_fn)(VmState *, uint64_t, uint64_t),

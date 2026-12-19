@@ -9,7 +9,7 @@
 //! direct SMI arithmetic/comparisons, and direct certified-array indexing; otherwise it falls
 //! back cleanly to the guarded typed tier.
 //!
-//! @ref LLP 0024#21-round-28 — closed-world graph certification for typed roots
+//! @ref LLP 0024#114-certified-graphs — closed-world graph certification for typed roots
 
 use crate::analyze::{DecodedOp::*, FuncAnalysis, op_use_def};
 use crate::closed_world::{ANY, name};
@@ -100,9 +100,16 @@ pub(crate) struct CertPlan {
     pub(crate) specs: Vec<Vec<FieldSpec>>,
     pub(crate) param_specs: BTreeMap<u32, Vec<FieldSpec>>,
     pub(crate) ret_spec: BTreeMap<u32, FieldSpec>,
-    pub(crate) has_put_by_val: bool,
     /// Number of fields on `root_cls` scalarized into `TyCtx::rf` (0 when disabled).
     pub(crate) root_nf: usize,
+}
+
+impl CertPlan {
+    /// Whether some field is known to hold an array of one kind. A store to any other array might
+    /// reach the same one through a second name.
+    pub(crate) fn types_arrays(&self) -> bool {
+        self.specs.iter().flatten().any(|sp| matches!(sp, FieldSpec::ArrOfFixed(_) | FieldSpec::ArrOfSmi))
+    }
 }
 
 /// Detect which fields `(c, k)` a class constructor explicitly initializes with `null`.
@@ -185,7 +192,6 @@ pub(crate) fn infer_cert(
         }
     }
     let mut used_classes = 1u32 << root_cls;
-    let mut has_put_by_val = false;
     for &f in &tree {
         let fa = all[f as usize].as_ref()?;
         if plan.is_var_abi(f, fa) {
@@ -208,12 +214,9 @@ pub(crate) fn infer_cert(
                 | LoadCell { .. }
                 | StoreCell { .. }
                 | SetClosureUpval { .. } => return None,
-                GetGlobalById { atom, .. } => {
-                    if !name(view, u32::from(atom)).is_some_and(|g| plan.consts.contains_key(g)) {
-                        return None;
-                    }
+                GetGlobalById { atom, .. } if !name(view, u32::from(atom)).is_some_and(|g| plan.consts.contains_key(g)) => {
+                    return None;
                 }
-                PutByVal { .. } | PutByIdx { .. } => has_put_by_val = true,
                 _ => {}
             }
         }
@@ -501,7 +504,7 @@ pub(crate) fn infer_cert(
     }
 
     // Propagate dereference hints backward across field-to-field copies (e.g. `this.cur = x.link`).
-    for _ in 0..4 {
+    loop {
         let mut grown = false;
         for &(src, dst) in &copy_edges {
             if let Some(&sp) = ro_usage.get(&dst)
@@ -520,13 +523,15 @@ pub(crate) fn infer_cert(
         }
     }
 
-    // Run fixed-point preservation (up to 2 outer rounds so any `written` field that no
-    // `PutById` actually writes in the converged call graph is reclassified as read-only).
-    let mut specs: Vec<Vec<FieldSpec>> = Vec::new();
-    let mut param_specs: BTreeMap<u32, Vec<FieldSpec>> = BTreeMap::new();
-    let mut ret_spec: BTreeMap<u32, FieldSpec> = BTreeMap::new();
+    // Join what flows into each field, parameter and return value until nothing changes. Joins only
+    // go up a finite lattice, so the loops end. Once, written fields that no `PutById` of the
+    // converged call graph writes become read-only, and the analysis starts over.
+    let mut reclassified = false;
+    let mut specs: Vec<Vec<FieldSpec>>;
+    let mut param_specs: BTreeMap<u32, Vec<FieldSpec>>;
+    let mut ret_spec: BTreeMap<u32, FieldSpec>;
 
-    for outer in 0..2 {
+    'fields: loop {
         specs = plan
             .classes
             .iter()
@@ -569,7 +574,7 @@ pub(crate) fn infer_cert(
             .collect();
         ret_spec = tree.iter().map(|&f| (f, FieldSpec::Bottom)).collect();
 
-        for _ in 0..16 {
+        loop {
             let prev_specs = specs.clone();
             let prev_params = param_specs.clone();
             let prev_rets = ret_spec.clone();
@@ -585,8 +590,8 @@ pub(crate) fn infer_cert(
                     cur[k] = ps;
                 }
             }
-            // Inner intraprocedural fixed-point (at most 4 passes per function).
-            for pass in 0..4 {
+            // The last pass sees only final facts at every label.
+            for pass in 0.. {
                 let mut regs = cur.clone();
                 let mut reg_arr_src: BTreeMap<u8, Vec<(usize, usize)>> = BTreeMap::new();
                 let mut null_cmp: BTreeMap<u8, (u8, bool)> = BTreeMap::new();
@@ -606,7 +611,7 @@ pub(crate) fn infer_cert(
                         null_cmp.clear();
                     }
                     let defs = op_use_def(i.op, fa.meta.num_regs).1;
-                    let last = pass == 3 || (pass > 0 && label_in == prev_in);
+                    let last = pass > 0 && label_in == prev_in;
                     let mut out_spec: Option<FieldSpec> = None;
                     let mut new_arr_src: Option<Vec<(usize, usize)>> = None;
 
@@ -862,7 +867,7 @@ pub(crate) fn infer_cert(
                     }
                     falls = !matches!(i.op, Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef | Throw(_));
                 }
-                if falls && (pass == 3 || (pass > 0 && label_in == prev_in)) {
+                if falls && pass > 0 && label_in == prev_in {
                     let e = ret_spec.get_mut(&f).unwrap();
                     *e = FieldSpec::Any;
                 }
@@ -878,55 +883,41 @@ pub(crate) fn infer_cert(
         for (c, k) in bad_arr_fields {
             specs[c][k] = FieldSpec::Any;
         }
-        if specs == prev_specs && param_specs == prev_params && ret_spec == prev_rets {
-            break;
-        }
-        }
-        if outer == 0 {
-            let mut promoted = false;
-            for (c, row) in specs.iter().enumerate() {
-                for (k, &sp) in row.iter().enumerate() {
-                    if sp == FieldSpec::Bottom && written.remove(&(c, k)) {
-                        promoted = true;
-                    }
+            if specs != prev_specs || param_specs != prev_params || ret_spec != prev_rets {
+                continue;
+            }
+            if !reclassified {
+                reclassified = true;
+                let before = written.len();
+                written.retain(|&(c, k)| specs[c][k] != FieldSpec::Bottom);
+                if written.len() != before {
+                    continue 'fields;
                 }
             }
-            if !promoted {
-                break;
-            }
-        }
-    }
-
-    // Normalize any remaining `Bottom`/`Null`/`Bool` field specs to `Any`, and make sure
-    // written fields that are tested against null include `NULL_BIT` when `Fixed`.
-    let mut useful = 0usize;
-    for (c, row) in specs.iter_mut().enumerate() {
-        for (k, sp) in row.iter_mut().enumerate() {
-            *sp = match *sp {
-                FieldSpec::Bottom | FieldSpec::Null | FieldSpec::Bool => FieldSpec::Any,
-                FieldSpec::Fixed { cls, nullish } if nullable_use.contains(&(c, k)) => {
-                    FieldSpec::Fixed { cls, nullish: nullish | NULL_BIT }
+            // The entry walk cannot check these specs, or finds null as well. What was read from such
+            // a field flows on, so widen it here and go on.
+            for (c, row) in specs.iter_mut().enumerate() {
+                for (k, sp) in row.iter_mut().enumerate() {
+                    *sp = match *sp {
+                        FieldSpec::Bottom | FieldSpec::Null | FieldSpec::Bool => FieldSpec::Any,
+                        FieldSpec::Fixed { cls, nullish } if nullable_use.contains(&(c, k)) => {
+                            FieldSpec::Fixed { cls, nullish: nullish | NULL_BIT }
+                        }
+                        other => other,
+                    };
                 }
-                other => other,
-            };
-            if *sp != FieldSpec::Any {
-                useful += 1;
+            }
+            if specs == prev_specs {
+                break 'fields;
             }
         }
     }
-    for v in param_specs.values_mut() {
-        for sp in v.iter_mut() {
-            if matches!(*sp, FieldSpec::Bottom | FieldSpec::Null) {
-                *sp = FieldSpec::Any;
-            }
-        }
-    }
-    for sp in ret_spec.values_mut() {
-        if matches!(*sp, FieldSpec::Bottom | FieldSpec::Null) {
+    for sp in param_specs.values_mut().flatten().chain(ret_spec.values_mut()) {
+        if *sp == FieldSpec::Bottom {
             *sp = FieldSpec::Any;
         }
     }
-    if useful == 0 {
+    if specs.iter().flatten().all(|&sp| sp == FieldSpec::Any) {
         return None;
     }
 
@@ -934,7 +925,7 @@ pub(crate) fn infer_cert(
         let nf = plan.classes[root_cls].fields.len();
         if nf <= 16 { nf } else { 0 }
     };
-    Some(CertPlan { root_id, root_cls, tree, specs, param_specs, ret_spec, has_put_by_val, root_nf })
+    Some(CertPlan { root_id, root_cls, tree, specs, param_specs, ret_spec, root_nf })
 }
 
 fn record_obj_hint(map: &mut BTreeMap<(usize, usize), FieldSpec>, ck: (usize, usize), mask: u32) {
@@ -1043,7 +1034,6 @@ pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan, graph: bool) {
     };
     let root_id = cert.root_id;
     let root_cls = cert.root_cls;
-    let has_pbv = u8::from(cert.has_put_by_val);
     let unique_root = u8::from(cert.root_nf > 0);
     let _ = writeln!(
         out,
@@ -1051,9 +1041,9 @@ pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan, graph: bool) {
 static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
     const uint8_t *cage = vm->cage_base;
     uint32_t young = vm->nursery_start, span = vm->nursery_size;
-    uint32_t q_obj[64], arr_f[32], arr_s[32], arr_a[32];
-    uint8_t q_cls[64];
-    uint32_t n_vis = 0u, head = 0u, n_af = 0u, n_as = 0u, n_aa = 0u, seen_cls = 0u, root_cnt = 0u;
+    uint32_t q_obj[64], arr_f[32], arr_s[32];
+    uint8_t q_cls[64], arr_c[32];
+    uint32_t n_vis = 0u, head = 0u, n_af = 0u, n_as = 0u, seen_cls = 0u, root_cnt = 0u;
     int all_young = 1, all_old = 1;
     #define TYC_IS_YOUNG(v_) ((((v_)&7u)<=STAG_BOXED_DOUBLE||((v_)&7u)==STAG_CELL)&&((v_)&~7u)!=0u&&(((v_)&~7u)-young)<span)
     #define TYC_PUSH_FIXED(v_, c_) do {{ \\
@@ -1118,6 +1108,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
             }} else if (kind == 5u) {{
                 if ((v & 7u) != STAG_OBJECT || !v) return 0;
                 unsigned ai_ = 0u; while (ai_ < n_af && arr_f[ai_] != v) ai_++;
+                if (ai_ < n_af && arr_c[ai_] != arg) return 0;
                 if (ai_ == n_af) {{
                     if (n_af >= 32u) return 0;
                     const uint8_t *p = cage + v;
@@ -1131,7 +1122,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
                         if (ev == SV_EMPTY) return 0;
                         if (ev != SV_NULL) TYC_PUSH_FIXED(ev, arg);
                     }}
-                    arr_f[n_af++] = v;
+                    arr_c[n_af] = (uint8_t)arg; arr_f[n_af++] = v;
                 }}
             }} else if (kind == 6u) {{
                 if ((v & 7u) != STAG_OBJECT || !v) return 0;
@@ -1154,25 +1145,19 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
             }} else {{
                 if (TYC_IS_YOUNG(v)) all_old = 0;
                 if ((v & 7u) == STAG_OBJECT && v) {{
-                    if (cage[v] != CELL_ARRAY) {{
-                        if ({has_pbv}u || ({unique_root}u && v != root_tv && ty_shape(cage, v) == ty_s[{root_cls}u])) return 0;
-                        all_old = 0;
-                    }} else {{
-                        if ({has_pbv}u) {{
-                            if (n_aa >= 32u) return 0;
-                            arr_a[n_aa++] = v;
-                        }}
+                    /* Nothing says which class an object here has, and typed code would trust its fields. */
+                    if (cage[v] != CELL_ARRAY) return 0;
+                    else {{
                         const uint8_t *p = cage + v;
                         uint32_t m = rd_u32(p), st = rd_u32(p + 12u), ek = m >> 16;
                         if (ek != 0u) {{
-                            if ((ek != 1u && ek != 2u) || !st) {{ if ({has_pbv}u || {unique_root}u) return 0; all_old = 0; }}
+                            if ((ek != 1u && ek != 2u) || !st) return 0;
                             else {{
                                 uint32_t sl = rd_u32(cage + st + 8u);
-                                if (sl > 64u) {{ if ({has_pbv}u || {unique_root}u) return 0; all_old = 0; }}
-                                else for (uint32_t j = 0u; j < sl; j++) {{
+                                if (sl > 64u) return 0;
+                                for (uint32_t j = 0u; j < sl; j++) {{
                                     uint32_t ev = rd_u32(cage + st + 16u + (size_t)j * 4u);
-                                    if ({has_pbv}u && ev != SV_EMPTY && ((ev & 7u) == STAG_OBJECT && ev)) return 0;
-                                    if ({unique_root}u && (ev & 7u) == STAG_OBJECT && ev && ev != root_tv && ty_shape(cage, ev) == ty_s[{root_cls}u]) return 0;
+                                    if (ev != SV_EMPTY && (ev & 7u) == STAG_OBJECT && ev) return 0;
                                     if (TYC_IS_YOUNG(ev)) all_old = 0;
                                 }}
                             }}
@@ -1184,10 +1169,6 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
     }}
     for (unsigned i_ = 0u; i_ < n_af; i_++) {{
         for (unsigned j_ = 0u; j_ < n_as; j_++) if (arr_f[i_] == arr_s[j_]) return 0;
-        for (unsigned j_ = 0u; j_ < n_aa; j_++) if (arr_f[i_] == arr_a[j_]) return 0;
-    }}
-    for (unsigned i_ = 0u; i_ < n_as; i_++) {{
-        for (unsigned j_ = 0u; j_ < n_aa; j_++) if (arr_s[i_] == arr_a[j_]) return 0;
     }}
     #undef TYC_IS_YOUNG
     #undef TYC_PUSH_FIXED
@@ -1197,8 +1178,29 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv{param}) {{
     );
 }
 
+/// Whether the facts about `r` prove `sp`. Certified code checks this wherever a value enters a
+/// field, parameter or return value, so a wrong inference loses the certificate and nothing else.
+pub(crate) fn holds(st: &FlowState<'_>, r: u8, sp: FieldSpec) -> bool {
+    let within = |m: u32| st.facts.get(&r).is_some_and(|&f| f & !m == 0);
+    match sp {
+        FieldSpec::Any => true,
+        FieldSpec::Bottom => false,
+        FieldSpec::Null => within(NULL_BIT),
+        FieldSpec::Smi => st.smis.contains(&r),
+        FieldSpec::Bool => st.bools.contains(&r),
+        FieldSpec::Fixed { cls, nullish } => within(1u32 << cls | nullish),
+        FieldSpec::Mask(m) => within(m),
+        FieldSpec::ArrOfFixed(d) => st.arrs.get(&r) == Some(&Some(d)),
+        FieldSpec::ArrOfSmi => st.arrs.get(&r) == Some(&None),
+    }
+}
+
 pub(crate) fn apply_spec(st: &mut FlowState<'_>, r: u8, sp: FieldSpec) {
     match sp {
+        FieldSpec::Null => {
+            st.facts.insert(r, NULL_BIT);
+            st.no_q.insert(r);
+        }
         FieldSpec::Smi => {
             st.smis.insert(r);
         }

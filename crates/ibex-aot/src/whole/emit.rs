@@ -447,7 +447,7 @@ impl<'p, 'a> Emit<'p, 'a> {
                     self.b.code.truncate(start);
                     // An instruction that never completes throws.
                     let throws = self.group().facts.def[i] == NEVER && !op_use_def(op, f.fa.meta.num_regs).1.is_empty();
-                    if !throws && !crate::typed_emit::cold(&f.fa, i) && self.b.bad.is_none() {
+                    if !throws && !super::cfg::leads_to_throw(&f.fa, i) && self.b.bad.is_none() {
                         self.b.bad = Some(format!("{} at {}: {why}", self.p.s.fn_name(id), self.pc));
                     }
                     let s = self.stop();

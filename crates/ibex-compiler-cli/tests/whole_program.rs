@@ -465,7 +465,10 @@ fn native_stack_charges_only_the_backedge() {
 fn certified_calls_commit_once_or_retry_after_overflow_and_refill() {
     // Both workers alias the same engine. The second input overflows after
     // writes to the list and backing array, and after at least one refill.
-    let source = r#"
+    // The typed tier may grow with the ordinary code, so a tiny module gets no graph.
+    let pad = "o.a = o.b + o.c; o.d = o.a + o.b; o.e = o.d + o.c; o.f = o.e + o.a;";
+    let pad: String = (0..8).map(|i| format!("function pad{i}(o) {{ {pad} }}\n")).collect();
+    let source = pad + r#"
         function Engine() {
             this.count = 0;
             this.head = null;
@@ -521,7 +524,7 @@ fn certified_calls_commit_once_or_retry_after_overflow_and_refill() {
         for (var i = 0; i < 5; i++) print(run(0), run(268435455));
     "#;
     let expected = "12 268435467\n".repeat(5);
-    let code = check("graph", source, &expected, Mode::Fuel);
+    let code = check("graph", &source, &expected, Mode::Fuel);
     assert!(code.contains("NgResult ng_run("));
     assert!(code.contains("ng_call(wh_vm,wh_fp,"));
 

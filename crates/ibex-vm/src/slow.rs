@@ -28,9 +28,7 @@ mod source_put;
 pub(crate) use source_put::sloppy as non_strict_source;
 
 pub use crate::aot_rt::{
-    ibex_aot_dispatch_interpreted, ibex_aot_own_slot, ibex_aot_resume_interpreted, ibex_aot_ty_addable, ibex_aot_ty_atoms, ibex_aot_ty_child,
-    ibex_aot_ty_fix_varargs, ibex_aot_ty_layout, ibex_slow_find_handler_in_frame,
-    ibex_slow_stack_overflow,
+    ibex_aot_dispatch_interpreted, ibex_aot_resume_interpreted, ibex_slow_find_handler_in_frame, ibex_slow_stack_overflow,
 };
 
 /// RAII boundary guard returned by `vm_from_state` across all C→Rust slow paths (`LLP 0028.002` §2.1).
@@ -205,34 +203,6 @@ unsafe extern "C" fn ibex_aot_format_decimal(n: f64, buf: *mut u8, state: &mut V
     text.len() as u32
 }
 
-/// Top up an active fuel slice before a bounded acyclic step in typed AOT code so inner calls
-/// decrement `budget` without per-call slice-boundary branches.
-/// Returns a fresh budget `> need` when unlimited fuel is active and no deadline/profiler/interrupt
-/// requires exact per-call stops; returns `0` otherwise so the caller deopts cleanly without
-/// losing fuel accounting or counting a type miss.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_aot_refill_fuel(
-    state: *mut VmState,
-    budget: u32,
-    need: u32,
-) -> u32 {
-    let mut vm = unsafe { vm_from_state(state) };
-    if vm.state.fuel_remaining_u64 != u64::MAX
-        || need >= DEFAULT_FUEL_SLICE
-        || vm.profiler.is_some()
-        || vm.interrupt_handle.is_some()
-        || vm.overdraw_slice_active
-        || vm.check_deadline()
-    {
-        return 0;
-    }
-    vm.slow_budget_cnt += 1;
-    let spent = vm.state.fuel_slice_granted.saturating_sub(budget);
-    vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(spent as u64);
-    vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
-    DEFAULT_FUEL_SLICE
-}
-
 // @ref LLP 0004#budget-refill-and-backing-storage — typed loops keep raw views on a positive grant.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
@@ -272,6 +242,7 @@ pub(crate) fn inline_charge(vm: &mut Vm, count: u32) -> u32 {
 #[inline]
 fn refill_budget(vm: &mut Vm) -> u32 {
     vm.slow_budget_cnt += 1;
+    vm.heap.release_retained_old();
     // The previous slice just reached zero — record exact spent fuel!
     vm.state.fuel_spent = vm
         .state
@@ -934,7 +905,13 @@ pub unsafe extern "C" fn ibex_slow_get_length_dispatch(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_length += 1;
-    crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw), unsafe { getter.as_mut() })
+    let recv = Value(obj_raw);
+    if recv.is_null() || recv.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
+    crate::pic_cache::slow_get_length_impl(vm, recv, unsafe { getter.as_mut() })
 }
 
 #[unsafe(no_mangle)]

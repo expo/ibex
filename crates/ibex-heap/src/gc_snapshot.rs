@@ -123,19 +123,32 @@ impl Heap {
         let busy = self.gc_profile == GcProfile::Throughput
             && self.last_major_end.is_some_and(|t| t.elapsed() < layout::RETAIN_OLD_WINDOW);
         self.last_major_end = Some(Instant::now());
-        self.retained_old = (busy && len > 0).then_some((start, len));
-        if !busy && len > 0 {
-            self.cage.advise_dontneed(start as usize, len as usize);
+        // The survivors moved into the space retained last time and may fill only a part of it.
+        let active = self.retained_old.take().map_or(0, |(start, len)| start + len);
+        let end = (start + len).max(std::mem::replace(&mut self.old_tail, active));
+        self.retained_old = (end > start).then_some((start, end - start));
+        if !busy {
+            self.release_old_pages();
         }
     }
 
-    /// Release a retained from-space once majors have slowed down.
-    pub(crate) fn release_retained_old(&mut self) {
-        if self.last_major_end.is_none_or(|t| t.elapsed() >= layout::RETAIN_OLD_WINDOW)
-            && let Some((start, len)) = self.retained_old.take()
+    /// Release retained pages once majors have slowed down. Fuel refills and an idle host call it
+    /// too, for a program that stopped allocating.
+    #[inline]
+    pub fn release_retained_old(&mut self) {
+        if (self.retained_old.is_some() || self.old_tail != 0)
+            && self.last_major_end.is_none_or(|t| t.elapsed() >= layout::RETAIN_OLD_WINDOW)
         {
+            self.release_old_pages();
+        }
+    }
+
+    fn release_old_pages(&mut self) {
+        if let Some((start, len)) = self.retained_old.take() {
             self.cage.advise_dontneed(start as usize, len as usize);
         }
+        let tail = std::mem::take(&mut self.old_tail).saturating_sub(self.old_ptr);
+        self.cage.advise_dontneed(self.old_ptr as usize, tail as usize);
     }
 
     pub(super) fn scan_minor_cell(

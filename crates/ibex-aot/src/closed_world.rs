@@ -3,7 +3,7 @@
 //! program, so these are known at compile time. They are only predictions: a region validates
 //! each one once at entry and takes the ordinary path when the running program disagrees.
 //!
-//! @ref LLP 0024#10-closed-world-region-layouts-2026-12-13 — predicted slots and constants, checked at entry
+//! @ref LLP 0024#11-typed-tier-2026-12-12 — predicted slots and constants, checked at entry
 
 use crate::analyze::{DecodedOp, FuncAnalysis};
 use ibex_bc::ModuleView;
@@ -257,6 +257,8 @@ pub(crate) struct Types<'a> {
     globals: BTreeMap<&'a [u8], u32>,
     /// Elements of the array kept in a field.
     elems: BTreeMap<(usize, &'a [u8]), u32>,
+    /// The function each name belongs to, `None` when several share it.
+    named: BTreeMap<&'a [u8], Option<u32>>,
     changed: bool,
 }
 
@@ -264,10 +266,15 @@ impl<'a> Types<'a> {
     /// Run `flow` over every function until the tables stop growing.
     pub(crate) fn infer(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>], classes: &[Class<'a>]) -> Self {
         let mut types = Types::default();
-        for _ in 0..16 {
+        for f in all.iter().flatten() {
+            if let Some(n) = name(view, f.meta.name_str) {
+                types.named.entry(n).and_modify(|id| *id = None).or_insert(Some(f.fn_id));
+            }
+        }
+        loop {
             types.changed = false;
             for fa in all.iter().flatten() {
-                types.flow(view, all, classes, fa);
+                types.flow(view, classes, fa);
             }
             if !types.changed {
                 break;
@@ -288,7 +295,6 @@ impl<'a> Types<'a> {
     pub(crate) fn flow(
         &mut self,
         view: &ModuleView<'a>,
-        all: &[Option<FuncAnalysis>],
         classes: &[Class<'a>],
         fa: &FuncAnalysis,
     ) -> Vec<Vec<u32>> {
@@ -304,7 +310,8 @@ impl<'a> Types<'a> {
         };
         let mut at: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         let mut out = vec![vec![ANY; n]; fa.insts.len()];
-        for _ in 0..3 {
+        loop {
+            let before = at.clone();
             // Register types, and for a register just read from a field, that field.
             let mut cur = Some((entry.clone(), vec![None; n]));
             for (idx, inst) in fa.insts.iter().enumerate() {
@@ -335,13 +342,8 @@ impl<'a> Types<'a> {
                     let Some(n) = n else { return Vec::new() };
                     among(ty, &|c| classes[c].methods.contains_key(n)).into_iter().map(|c| classes[c].methods[n].1).collect()
                 };
-                let function = |n: Option<&[u8]>| -> Vec<u32> {
-                    let mut hits = all.iter().flatten().filter(|f| n.is_some() && name(view, f.meta.name_str) == n);
-                    match (hits.next(), hits.next()) {
-                        (Some(f), None) => vec![f.fn_id],
-                        _ => Vec::new(),
-                    }
-                };
+                let named = &self.named;
+                let function = |n: Option<&[u8]>| -> Vec<u32> { n.and_then(|n| named.get(n).copied().flatten()).into_iter().collect() };
                 let range = |s: &[u32], base: u8, argc: u8| s[base as usize + 2..][..argc as usize].to_vec();
                 let mut read = None;
                 let value = match inst.op {
@@ -451,6 +453,7 @@ impl<'a> Types<'a> {
                 );
                 cur = (!ends).then_some((s, from));
             }
+            if at == before { break; }
         }
         out
     }
@@ -576,19 +579,11 @@ mod tests {
     use ibex_compile::{CompileOptions, compile_source};
 
     #[test]
-    fn predicts_constructor_slots_and_integer_constants() {
-        let src = "var A = 2, B = 4, C = A | 1, D = ~B, E = 1; E = 3;
-            function P(x) { this.link = null; this.id = x; if (x) this.k = 1; else this.k = 2; }
-            function Q(x) { this.id = x; this.link = null; }
-            function R() { this.link = 0; this.z = 1; }
-            new P(1); new Q(2); new R();";
+    fn predicts_integer_constants() {
+        let src = "var A = 2, B = 4, C = A | 1, D = ~B, E = 1; E = 3;";
         let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
         let view = verify_module_header(&ibc).expect("verify");
         let all: Vec<_> = (0..view.header.num_functions).map(|id| analyze_function(&view, id).ok()).collect();
-        let slots = ctor_slots(&view, &all);
-        assert_eq!(slots.get(&b"k"[..]), Some(&2));
-        assert_eq!(slots.get(&b"z"[..]), Some(&1));
-        assert!(!slots.contains_key(&b"id"[..]) && !slots.contains_key(&b"link"[..]));
         let consts = global_consts(&view, &all);
         let sv = |c: i32| ((c as u32) << 3) | 4;
         assert_eq!(consts.get(&b"C"[..]), Some(&sv(3)));

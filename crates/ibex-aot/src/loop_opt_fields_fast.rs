@@ -51,7 +51,6 @@ struct FastTraversal<'a> {
     dummy_anchor: u8,
     sentinel_regs: BTreeSet<u8>,
     cursor_sentinels: BTreeSet<u8>,
-    dead_pair: Option<(u8, u8)>,
     noop_zero_hop: bool,
     space: usize,
 }
@@ -300,14 +299,6 @@ fn match_traversal<'a>(
         PutById { obj, atom, .. } => (obj == root_reg || cursor_sentinels.contains(&obj)) && fl.writes.contains(&atom),
         _ => false,
     });
-    let mut live_any: BTreeSet<u8> = fl.used_regs().into_iter().collect();
-    live_any.insert(0);
-    live_any.insert(tv);
-    live_any.insert(dummy_anchor);
-    live_any.insert(root_reg);
-    live_any.extend(&cursor_sentinels);
-    let mut dead_it = (0..fa.meta.num_regs as u8).filter(|r| !live_any.contains(r));
-    let dead_pair = dead_it.next().and_then(|d0| dead_it.next().map(|d1| (d0, d1)));
 
     Some(FastTraversal {
         fn_id: fa.fn_id,
@@ -327,14 +318,13 @@ fn match_traversal<'a>(
         dummy_anchor,
         sentinel_regs,
         cursor_sentinels,
-        dead_pair,
         noop_zero_hop,
         space: usize::from(fa.meta.num_regs).max(pair_space).max(24),
     })
 }
 
 /// Emit zero-frame fast-entry helpers for all eligible traversal methods in the module.
-/// Returns `(fn_id -> required register stack headroom, fn_ids with typed-tier entry)`.
+/// Returns `fn_id -> required register stack headroom`.
 pub(crate) fn helpers(
     out: &mut String,
     method_targets: &BTreeMap<u16, Vec<u32>>,
@@ -342,11 +332,10 @@ pub(crate) fn helpers(
     compiled_fns: &BTreeSet<u32>,
     has_pair: bool,
     prefix: &str,
-) -> (BTreeMap<u32, usize>, BTreeSet<u32>) {
+) -> BTreeMap<u32, usize> {
     let mut out_map = BTreeMap::new();
-    let mut ty_ids = BTreeSet::new();
     if !has_pair {
-        return (out_map, ty_ids);
+        return out_map;
     }
     let pair_ctors: Vec<u32> = analyses
         .iter()
@@ -355,7 +344,7 @@ pub(crate) fn helpers(
         .map(|g| g.fn_id)
         .collect();
     if pair_ctors.is_empty() {
-        return (out_map, ty_ids);
+        return out_map;
     }
     let pair_space = analyses
         .iter()
@@ -367,16 +356,14 @@ pub(crate) fn helpers(
         .max(24);
     for fa in analyses.iter().flatten() {
         if let Some(ft) = match_traversal(fa, method_targets, analyses, compiled_fns, pair_space) {
-            if emit_one(out, &ft, &pair_ctors, prefix) {
-                ty_ids.insert(ft.fn_id);
-            }
+            emit_one(out, &ft, &pair_ctors, prefix);
             out_map.insert(ft.fn_id, ft.space);
         }
     }
-    (out_map, ty_ids)
+    out_map
 }
 
-fn emit_one(out: &mut String, ft: &FastTraversal<'_>, pair_ctors: &[u32], prefix: &str) -> bool {
+fn emit_one(out: &mut String, ft: &FastTraversal<'_>, pair_ctors: &[u32], prefix: &str) {
     let id = ft.fn_id;
     let nregs = usize::from(ft.fa.meta.num_regs);
     let start = ft.fl.body[0].pc;
@@ -883,194 +870,6 @@ static __attribute__((cold, noinline, unused)) int {prefix}_fe_ctor_slow_{id}(
         let _ = writeln!(out, "    _st->sv_regs[{r}] = r{r};");
     }
     out.push_str("    return 2;\n}\n");
-
-    // 5. Typed-tier raw-SmallValue entry + GC-safe frame materializer (skips aot_proto_method,
-    //    14-witness loop, and double->fraction conversion since ty_fast already certified classes).
-    let Some((d0, d1)) = ft.dead_pair.filter(|_| fast_ctor_chain) else {
-        return false;
-    };
-    let mut pre_unpack = String::new();
-    let mut patch_sentinels = String::new();
-    for &r in &active_regs {
-        if ft.cursor_sentinels.contains(&r) {
-            let _ = writeln!(
-                pre_unpack,
-                "    if (st->sv_regs[{r}] != 0u) _nr[{r}] = (st->sv_regs[{r}] == SV_NULL) ? ETAG_NULL : (PTAG_OBJECT | st->sv_regs[{r}]);"
-            );
-            let _ = writeln!(
-                patch_sentinels,
-                "    if (st->sv_regs[{r}] == 0u) _nr[{r}] = _nr[{da}];",
-                da = ft.dummy_anchor
-            );
-        } else {
-            let _ = writeln!(pre_unpack, "    _nr[{r}] = unpack_sv(cage, st->sv_regs[{r}]);");
-        }
-    }
-    let mut ctor_lookup_mat = String::new();
-    for &r in &r_pref {
-        let _ = writeln!(ctor_lookup_mat, "    uint64_t v_{r} = ETAG_UNDEFINED;");
-    }
-    for step in &ft.prefix_steps {
-        match *step {
-            PrefixStep::Global { dst, ic } => {
-                let _ = writeln!(ctor_lookup_mat, "    (void)inline_pic_get_own_props(cage, vm->global_obj, &ics[{ic}u], &v_{dst});");
-            }
-            PrefixStep::Prop { dst, obj, ic } => {
-                let _ = writeln!(
-                    ctor_lookup_mat,
-                    "    {{ uint32_t _p = (uint32_t)v_{obj}; if (cage[_p] == CELL_CLOSURE) _p = rd_u32(cage + _p + 16u); (void)inline_pic_get_own_props(cage, _p, &ics[{ic}u], &v_{dst}); }}"
-                );
-            }
-            _ => {}
-        }
-    }
-    let _ = writeln!(
-        out,
-        "static __attribute__((cold, noinline, unused)) int {prefix}_fe_materialize_{id}(VmState *vm, CallFrame *fp) {{
-    {prefix}_fe_bail_{id} *st = &{prefix}_fe_st_{id};
-    FuncExecMeta *cfm = &vm->funcs[{id}u];
-    const Pic4 *ics = cfm->ics;
-    uint8_t *cage = vm->cage_base;
-    vm->fuel_budget_left = st->budget;
-    uint64_t *_nr = fp->regs;
-    for (uint32_t _i = 0u; _i < {nregs}u; _i++) _nr[_i] = ETAG_UNDEFINED;
-    _nr[0] = st->a0;
-    _nr[{tv}] = fp->this_val;
-{pre_unpack}    _nr[{d0}] = st->d_val[0] == SV_EMPTY ? ETAG_UNDEFINED : (st->d_val[0] == SV_NULL ? ETAG_NULL : (PTAG_OBJECT | st->d_val[0]));
-    _nr[{d1}] = st->d_val[1] == SV_EMPTY ? ETAG_UNDEFINED : (st->d_val[1] == SV_NULL ? ETAG_NULL : (PTAG_OBJECT | st->d_val[1]));
-    vm->fp = fp;
-{ctor_lookup_mat}    uint64_t _dummy = ETAG_UNDEFINED;
-    if (!{prefix}_pair(vm, vm->cage_base, v_{cr_res}, ETAG_NULL, ETAG_NULL, &_dummy)) {{
-        uint64_t _ca[2] = {{ ETAG_NULL, ETAG_NULL }};
-        _dummy = ibex_slow_construct(vm, v_{cr_res}, _ca, 2u);
-        if (vm->status != DISPATCH_OK) return 0;
-    }}
-    _nr[{da}] = _dummy;
-    if (st->d_val[0] != SV_EMPTY) {{
-        (void)ibex_slow_put_by_id(vm, _nr[{da}], _nr[{d0}], {w0}u, &cfm->ics[{w0_ic}u]);
-        if (vm->status != DISPATCH_OK) return 0;
-    }}
-    if (st->d_val[1] != SV_EMPTY) {{
-        (void)ibex_slow_put_by_id(vm, _nr[{da}], _nr[{d1}], {w1}u, &cfm->ics[{w1_ic}u]);
-        if (vm->status != DISPATCH_OK) return 0;
-    }}
-    _nr[{d0}] = ETAG_UNDEFINED;
-    _nr[{d1}] = ETAG_UNDEFINED;
-{patch_sentinels}    vm->fp = fp;
-    vm->cur_ip = cfm->code + st->miss_pc;
-    vm->paused_regs = _nr;
-    vm->paused_ics = cfm->ics;
-    return 1;
-}}
-static __attribute__((noinline, unused)) int {prefix}_fe_ty_{id}(
-    VmState * __restrict vm, uint8_t * __restrict cage, uint32_t tv, uint32_t a0, uint32_t *budget_io) {{
-    uint32_t budget = *budget_io;
-    if (__builtin_expect(!sv_is_fraction(a0) || vm->gc_stress ||
-        vm->fuel_remaining_u64 != UINT64_MAX, 0)) return 0;
-    const FuncExecMeta *fm = &vm->funcs[{id}u];
-    const Pic4 *ics = fm->ics;
-    if (__builtin_expect(!ics || !vm->funcs[{pred_id}u].ics || vm->funcs[{pred_id}u].aot_fn != {prefix}_fn_{pred_id}, 0)) return 0;
-    {prefix}_fe_cache_{id} *_fc = &{prefix}_fe_c_{id};
-    if (__builtin_expect(!(_fc->ok && _fc->vm == vm && _fc->cage == cage &&
-        vm->proto_epoch == _fc->ep && vm->global_obj == _fc->gobj && vm->cur_module_id == _fc->mod), 0)) {{
-        if (!{prefix}_fe_ctor_slow_{id}(vm, cage, ics)) return 0;
-    }} else if (__builtin_expect(rd_u32(cage + _fc->pv0) != SV_NULL || rd_u32(cage + _fc->pv1) != SV_NULL, 0)) return 0;
-    uint8_t *to = cage + tv;
-    uint64_t th; memcpy(&th, to, 8);
-    uint32_t tsh = (uint32_t)(th >> 32), root_slot = _fc->root_sl;
-    if (__builtin_expect(!tsh || !_fc->ok || tsh != _fc->root_sh, 0)) {{
-        uint32_t tic = ((uint32_t)th) >> 16;
-        const PicEntry *rpe = &vm->funcs[{pred_id}u].ics[{root_slot_ic}u].entries[0];
-        if (rpe->shape_id != tsh) {{
-            if (rpe[1].shape_id == tsh) rpe = &rpe[1];
-            else return 0;
-        }}
-        if (!tsh || (rpe->kind_epoch & 0xffu) != PIC_OWN_INLINE || rpe->slot >= tic) return 0;
-        root_slot = rpe->slot;
-        if (_fc->ok) {{ _fc->root_sh = tsh; _fc->root_sl = root_slot; }}
-    }}
-    uint32_t rsv; memcpy(&rsv, to + OFF_OBJ_SLOTS + root_slot * 4u, 4);
-    if (__builtin_expect((rsv & STAG_MASK) != STAG_OBJECT || rsv == 0u, 0)) return 0;
-    uint32_t field_frac_0 = a0;
-    uint32_t sh0 = ics[{seed}u].entries[0].shape_id, sh1 = ics[{seed}u].entries[1].shape_id;
-    if (__builtin_expect(!sh0, 0)) return 0;
-    if (!sh1) sh1 = sh0;
-    if (__builtin_expect(sh0 != _fc->sh0 || sh1 != _fc->sh1, 0)) {{
-        if (!{prefix}_fe_slots_slow_{id}(ics, sh0, sh1)) return 0;
-    }}",
-        w0_ic = ft.w0_ic,
-        w1_ic = ft.w1_ic,
-        da = ft.dummy_anchor,
-        tv = ft.tv,
-        pred_id = ft.pred_id,
-        root_slot_ic = ft.root_slot_ic,
-    );
-    for (idx, &atom) in slot_atoms.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "    uint32_t s{atom}a = _fc->slots[{}], s{atom}b = _fc->slots[{}];",
-            idx * 2,
-            idx * 2 + 1
-        );
-    }
-    let _ = writeln!(
-        out,
-        "    uint32_t maxslot = _fc->maxslot;
-    uint32_t _cap = rd_u32(cage + rsv) >> 16;
-    if (__builtin_expect(maxslot >= _cap, 0)) return 0;
-    if (__builtin_expect(budget <= 4u, 0)) {{
-        uint32_t grant = ibex_aot_refill_fuel(vm, budget, 4u);
-        if (!grant) return 0;
-        /* An unmodified traversal can still return 0 and restart at entry. */
-        *budget_io = budget = grant;
-    }}
-    uint64_t field_mask = ~(uint64_t)FLAG_REMEMBERED, field_delta = (uint64_t)(sh0 ^ sh1) << 32;
-    uint64_t field_expected = ((uint64_t)sh0 << 32) | (_cap << 16) | CELL_OBJECT;
-    uint32_t field_young = vm->nursery_start, field_span = vm->nursery_size;
-    uint32_t _d_{w0} = SV_EMPTY, _d_{w1} = SV_EMPTY;
-    int _mutated = 0;
-    uint32_t _bail_pc = {start}u;
-    budget -= 2u;"
-    );
-    for &r in &active_regs {
-        let init = if r == ft.root_reg {
-            "rsv"
-        } else if ft.cursor_sentinels.contains(&r) {
-            "0u"
-        } else {
-            "SV_UNDEFINED"
-        };
-        let _ = writeln!(out, "    uint32_t r{r} = {init};");
-    }
-    emit_fast_body(out, ft);
-    emit_fast_exit(out, ft);
-    let _ = writeln!(
-        out,
-        "    memcpy(to + OFF_OBJ_SLOTS + root_slot * 4u, &r{rr}, 4);
-    if (__builtin_expect(((r{rr} - field_young) < field_span) & ((tv - field_young) >= field_span), 0)) {{
-        if (r{rr} != SV_NULL && !(rd_u32(to) & FLAG_REMEMBERED)) ibex_slow_write_barrier(vm, tv);
-    }}
-    *budget_io = budget;
-    return 1;"
-    );
-    for &pc in &miss_pcs {
-        let _ = writeln!(out, "fe_miss_{pc}: _bail_pc = {pc}u; goto fe_bail;");
-    }
-    let _ = writeln!(
-        out,
-        "fe_bail:
-    if (!_mutated) return 0;
-    {prefix}_fe_bail_{id} *_st = &{prefix}_fe_st_{id};
-    _st->miss_pc = _bail_pc;
-    _st->budget = budget;
-    _st->a0 = unpack_sv(cage, a0);
-    _st->d_val[0] = _d_{w0}; _st->d_val[1] = _d_{w1};"
-    );
-    for &r in &active_regs {
-        let _ = writeln!(out, "    _st->sv_regs[{r}] = r{r};");
-    }
-    out.push_str("    return 2;\n}\n");
-    true
 }
 
 fn emit_fast_body(out: &mut String, ft: &FastTraversal<'_>) {

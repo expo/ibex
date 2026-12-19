@@ -80,12 +80,16 @@ static __attribute__((noinline)) TyRet ng_try(VmState *vm, const NgRefs *refs, u
     }}
     return (TyRet){{0u,1u,0u,0u}};
 }}
+/* Interning at the first entry can allocate, so that entry must come from ordinary code. */
 static TyRet ng_call(VmState *vm, CallFrame *fp, uint32_t tv, uint32_t fuel) {{
     NgRefs refs;
-    if (fuel <= 1u+{need}u || (tv & 7u) || !tv || !ty_interned || ty_stat[{stat}].general ||
-        !ty_on_{id}() || !ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{dynamic}) ||
-        !ty_certify_{id}(vm,tv,&refs)) return (TyRet){{0u,1u,0u,0u}};
-    return ng_try(vm,&refs,fuel-1u);
+    TyRet ret = {{0u,1u,0u,0u}};
+    if (fuel <= 1u+{need}u || (tv & 7u) || !tv || !TY_LOCK()) return ret;
+    if (ty_interned && ibex_aot_ty_allowed(vm,TY_ARGS) == ty_serial && vm->cur_module_id == ty_module &&
+        !ty_stat[{stat}].general && ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{dynamic}) &&
+        ty_certify_{id}(vm,tv,&refs)) ret = ng_try(vm,&refs,fuel-1u);
+    TY_UNLOCK();
+    return ret;
 }}
 static __attribute__((noinline)) TyRet ng_entry(VmState *vm, CallFrame *fp, uint32_t tv, const uint32_t *a) {{
     NgRefs refs;

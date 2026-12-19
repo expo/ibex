@@ -34,6 +34,7 @@ impl crate::PreparedModule<'_> {
             num_leaves: &self.num_leaves,
             numeric_twins: &self.numeric_twins,
             selective_mode,
+            graph_roots: BTreeMap::new(),
         }
     }
 

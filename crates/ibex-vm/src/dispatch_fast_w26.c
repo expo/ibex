@@ -16,6 +16,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include <string.h>
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "ibex_isa_gen.h"
+#endif
 
 extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64_t target, uint64_t arr_v, uint64_t *out_res);
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -79,6 +82,45 @@ int ibex_try_coll_iter_create_fast(
     *out_res = PTAG_OBJECT | (uint64_t)off;
     return 1;
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.004#2.2 — NULL retries the call. After allocation,
+ * resume at the first unhandled instruction so keys() runs only once.
+ * The fresh object fails IsFastArray. A clean epoch proves that opening
+ * it returns the same object. */
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+) {
+    uint8_t dst = ip[1];
+    if (!ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, map, regs + dst)) return NULL;
+    const uint8_t *test = ip + OP_LENGTHS[*ip];
+    if (*test != OP_CALL_BUILTIN || rd_u16(test + 2) != BID_IS_FAST_ARRAY ||
+        test[4] != dst || test[5] != 1u || test[1] == dst) return test;
+    const uint8_t *branch = test + OP_LEN_CALL_BUILTIN;
+    if (*branch != OP_JFALSE8 || branch[1] != test[1] || (int8_t)branch[2] <= 0) return test;
+    const uint8_t *open = branch + branch[2];
+    if (*open != OP_ITER_OPEN || open[2] != dst ||
+        vm->iter_proto_clean_epoch != vm->proto_epoch || !vm->proto_epoch) return test;
+    regs[test[1]] = ETAG_FALSE;
+    regs[open[1]] = regs[dst];
+
+    /* The next property read may have its own getter, independent of
+     * Symbol.iterator. Only consume a live data slot on this prototype. */
+    const uint8_t *get = open + OP_LEN_ITER_OPEN;
+    if (*get != OP_GET_BY_ID8 || get[2] != open[1]) return get;
+    const PicEntry *entry = ics[get[4]].entries;
+    if (entry->shape_id != vm->iter_obj_shape || entry->aux_u32 != vm->iter_protos[1] ||
+        entry->kind_epoch != ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) return get;
+    const uint8_t *proto = cage + entry->aux_u32;
+    uint32_t meta, sv;
+    memcpy(&meta, proto, 4);
+    if (entry->slot >= (meta >> 16)) return get;
+    memcpy(&sv, proto + OFF_OBJ_SLOTS + entry->slot * 4u, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return get;
+    regs[get[1]] = PTAG_OBJECT | (uint64_t)sv;
+    return get + OP_LEN_GET_BY_ID8;
+}
+#endif
 
 int ibex_try_string_at_fast(
     VmState *vm,
@@ -353,6 +395,50 @@ IBEX_ALWAYS_INLINE int coll_number_eq(const uint8_t *cage, uint32_t sv, double k
     return key == d || (key != key && d != d);
 }
 
+/* @ref LLP 0032.004#2.2 — both callers already checked the backing store
+ * and tried the dense ordinal. Continue with the same SameValueZero search. */
+IBEX_ALWAYS_INLINE int coll_probe_number(
+    const uint8_t *cage, uint64_t kv, uint32_t bid, uint32_t ht_off,
+    const uint32_t *eslots, uint32_t elen, uint32_t stride, uint64_t *out_res
+) {
+    double kd = u64_to_f64(kv);
+    if (ht_off != 0u) {
+        uint64_t bits = kd == 0.0 ? 0ull : (kd != kd ? CANONICAL_NAN_BITS : kv);
+        uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
+        kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
+        const uint8_t *ht = cage + ht_off;
+        uint32_t ht_cap, hcap;
+        memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4);
+        memcpy(&hcap, ht + OFF_SVA_LEN, 4);
+        if (!hcap || (hcap & (hcap - 1u)) || hcap > ht_cap) return 0;
+        const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
+        uint32_t mask = hcap - 1u, pos = kh & mask;
+        for (uint32_t probe = 0u; probe < hcap; probe++) {
+            uint32_t b = buckets[pos];
+            if (b == SV_EMPTY) break;
+            if (b != 0xfffffffcu) {
+                uint32_t i = b >> 3;
+                if (i + stride <= elen && (stride == 1u || !(i & 1u)) &&
+                    coll_number_eq(cage, eslots[i], kd)) {
+                    *out_res = bid == BID_MAP_GET ? unpack_sv(cage, eslots[i + 1u]) : ETAG_TRUE;
+                    return 1;
+                }
+            }
+            pos = (pos + 1u) & mask;
+        }
+    } else {
+        if (elen > 16u) return 0;
+        for (uint32_t i = 0u; i + stride <= elen; i += stride) {
+            if (coll_number_eq(cage, eslots[i], kd)) {
+                *out_res = bid == BID_MAP_GET ? unpack_sv(cage, eslots[i + 1u]) : ETAG_TRUE;
+                return 1;
+            }
+        }
+    }
+    *out_res = bid == BID_MAP_GET ? ETAG_UNDEFINED : ETAG_FALSE;
+    return 1;
+}
+
 /* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
  * Passing `(bid << 16) | slow_argc` packs 7 logical args into 6 register args so
  * `ibex_try_call_native_fast` emits a zero-frame tail-call `jmp` (zero stack arg)! */
@@ -463,7 +549,6 @@ int ibex_try_coll_lookup_fast(
     }
     if (kv < FIRST_TAG_BITS) {
         double kd = u64_to_f64(kv);
-        int k_nan = (kd != kd);
         /* @ref LLP 0032.004#2.2 — dense integer IDs often match insertion order. Verify the actual key
          * before trusting the index, including after deletion and reinsertion. */
         if (kd >= 0.0 && kd < 268435456.0) {
@@ -475,55 +560,23 @@ int ibex_try_coll_lookup_fast(
                 return 1;
             }
         }
-        if (ht_off != 0u) {
-            uint64_t bits = (kd == 0.0) ? 0ull : (k_nan ? CANONICAL_NAN_BITS : kv);
-            uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
-            kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
-            const uint8_t *ht = cage + ht_off;
-            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
-            if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
-                const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
-                uint32_t mask = hcap - 1u, pos = kh & mask;
-                for (uint32_t _p = 0u; _p < hcap; _p++) {
-                    uint32_t b = buckets[pos];
-                    if (b == SV_EMPTY) {
-                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-                        return 1;
-                    }
-                    if (b != 0xfffffffcu) {
-                        uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                        uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
-                        if (e_ok) {
-                            if (coll_number_eq(cage, eslots[eidx], kd)) {
-                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
-                                return 1;
-                            }
-                        }
-                    }
-                    pos = (pos + 1u) & mask;
-                }
-                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-                return 1;
-            }
-        } else if (elen <= 16u) {
-            for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                if (coll_number_eq(cage, eslots[_i], kd)) {
-                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
-                    return 1;
-                }
-            }
-            *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-            return 1;
-        }
+        return coll_probe_number(cage, kv, bid, ht_off, eslots, elen, stride, out_res);
     }
     return 0;
 }
 
 #ifdef IBEX_JIT
-/* @ref LLP 0032.003#2.3 — try the common single-argument Map calls in a
- * small leaf. A miss tail-calls the complete lookup with its original args.
- * The hinted slot can be from any map, before a clear, rehash or collection.
- * Re-read the current entries, require a complete pair and compare the key. */
+#include "dispatch_map_lookup.h"
+
+int ibex_probe_map_number(
+    uint8_t *cage, uint64_t key, uint32_t bid, const uint8_t *map,
+    const uint32_t *sl, uint32_t len, uint64_t *out_res
+) {
+    uint32_t ht;
+    memcpy(&ht, map + OFF_COLL_HT, 4);
+    return coll_probe_number(cage, key, bid, ht, sl, len, 2u, out_res);
+}
+
 int ibex_jit_coll_lookup(
     VmState *vm,
     uint8_t *cage,
@@ -535,32 +588,7 @@ int ibex_jit_coll_lookup(
     if (bid_argc != ((BID_MAP_GET << 16) | 1u) &&
         bid_argc != ((BID_MAP_HAS << 16) | 1u)) goto slow;
     if ((slow_this & PTAG_MASK) != PTAG_OBJECT) goto slow;
-    const uint8_t *map = cage + (uint32_t)slow_this;
-    uint32_t meta, epoch, entries, cap, len;
-    memcpy(&meta, map, 4);
-    if ((meta & 0xffff00ffu) != CELL_MAP) goto slow;
-    memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
-    memcpy(&epoch, map + OFF_COLL_PAD, 4);
-    if ((epoch && epoch != vm->obj_hash_epoch) || !entries) goto slow;
-    memcpy(&cap, cage + entries + OFF_HDR_EXTRA, 4);
-    memcpy(&len, cage + entries + OFF_SVA_LEN, 4);
-    if (len > cap) goto slow;
-    const uint32_t *sl = (const uint32_t *)(cage + entries + OFF_SVA_SLOTS);
-    uint32_t pos = vm->map_key_slot & ~1u;
-    uint64_t key = slow_args[0];
-    /* Unsigned bit order admits only nonnegative numbers below 2^28.
-     * Negative zero goes through SameValueZero in the general path. */
-    if (key < f64_to_u64(268435456.0)) {
-        double d = u64_to_f64(key);
-        uint32_t id = (uint32_t)d;
-        if ((double)id != d) goto slow;
-        uint32_t sv = (id << 3) | STAG_SMI;
-        if (id * 2u + 1u < len && sl[id * 2u] == sv) pos = id * 2u;
-        else if (pos + 1u >= len || sl[pos] != sv) goto slow;
-    } else if ((key & PTAG_MASK) != PTAG_STRING || pos + 1u >= len ||
-               sl[pos] != ((uint32_t)key | STAG_STRING)) goto slow;
-    *out_res = (bid_argc >> 16) == BID_MAP_GET ? unpack_sv(cage, sl[pos + 1u]) : ETAG_TRUE;
-    return 1;
+    if (try_map_key(vm, cage, slow_this, slow_args[0], bid_argc >> 16, out_res)) return 1;
 slow:
     return ibex_try_coll_lookup_fast(vm, cage, slow_this, slow_args, bid_argc, out_res);
 }

@@ -83,8 +83,7 @@ pub struct Heap {
     pub template_ptr: u32,
     pub nursery_start: u32,
     pub nursery_end: u32,
-    /// Consecutive minor GCs that promoted little.
-    low_survival_streak: u8,
+    low_survival_streak: u8, // consecutive minor GCs that promoted little
     pub nursery_ptr: u32,
     /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
     pub(crate) nursery_hwm: u32,
@@ -149,14 +148,15 @@ pub struct Heap {
     pub gc_profile: GcProfile,
     pub minor_gcs: u64,
     pub(crate) pretenure_credit: u32,
-    /// Charged bytes left by the last major GC.
-    charged_after_major: usize,
+    charged_after_major: usize, // charged bytes left by the last major GC
     pub(crate) pretenured_since_minor: bool,
     /// Size of the last credit grant and how often it may be renewed without a new sample.
     pub(crate) pretenure_renew: (u32, u8),
     /// End of the last major GC and the from-space range it kept committed for reuse.
     pub(crate) last_major_end: Option<Instant>,
     pub(crate) retained_old: Option<(u32, u32)>,
+    /// End of the pages the active old space still holds above `old_ptr` from its last turn, or 0.
+    pub(crate) old_tail: u32,
     pub major_gcs: u64,
     minor_telemetry: PauseTelemetry,
     major_telemetry: PauseTelemetry,
@@ -249,7 +249,7 @@ impl Heap {
             pretenured_since_minor: false,
             pretenure_renew: (0, 0),
             last_major_end: None,
-            retained_old: None,
+            retained_old: None, old_tail: 0,
             major_gcs: 0,
             minor_telemetry: PauseTelemetry::default(),
             major_telemetry: PauseTelemetry::default(),

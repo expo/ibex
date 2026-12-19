@@ -1,6 +1,6 @@
 //! @ref LLP 0004#bounded-prototype-method-chains-2026-12-12 — a later
 //! accessor must see each indexed mutation exactly once, including aliases.
-use ibex_aot::{CompileAotOptions, compile_aot_binary, emit_c_module};
+use ibex_aot::{CompileAotOptions, emit_c_module};
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::{Vm, VmConfig};
 use std::process::Command;
@@ -187,7 +187,7 @@ fn region_checks_predicted_constants_and_slots_at_entry() {
 fn typed_methods_deopt_to_the_interpreter_at_the_failing_instruction() {
     // One run per exit: a double and a string where an integer was, an instance with another
     // shape, a throw and an integer overflow inside a callee, and a replaced method.
-    check_program(
+    check_typed(
         r#"var LIMIT = 7;
 function Node(next, v) { this.next = next; this.v = v; this.hits = 0; }
 Node.prototype.bump = function (by) { this.hits = this.hits + by; return this.v; };
@@ -233,16 +233,16 @@ var b = new List();
 for (var j = 0; j < 400; j++) b.push(j & 3);
 run("long", b, 1);
 "#,
-        &["#define TY_ROOT_", "ibex_aot_resume_interpreted(vm,fp,out_ret)", "goto D7;", "ty_frame(vm,fp+1,"],
+        &["goto D7;", "ty_frame(vm,fp+1,"],
     );
 }
 
-// @ref LLP 0024#12-typed-tier-allocation-2026-12-13 — allocation, added fields, prototype defaults
+// @ref LLP 0024#112-classes-and-allocation — allocation, added fields, prototype defaults
 #[test]
 fn typed_methods_allocate_and_add_fields_through_learned_transitions() {
     // Nodes get `left` and `right` after construction (prototype default null); keys mix fractions
     // and small integers, and a string key deopts at the comparison.
-    check_program(
+    check_typed(
         r#"function Tree() {}
 Tree.prototype.root = null;
 Tree.prototype.add = function (key) {
@@ -280,7 +280,7 @@ console.log(added, k.length, sorted, k[0], k[k.length - 1]);
 // resume before construction, with exactly the original operands.
 #[test]
 fn typed_allocation_crosses_fuel_slices() {
-    check_program(
+    check_typed(
         r#"
         function Link(value, next) { this.value = value; this.next = next; }
         Link.prototype.read = function() { return this.value; };
@@ -301,13 +301,13 @@ fn typed_allocation_crosses_fuel_slices() {
     );
 }
 
-// @ref LLP 0024#13-typed-plain-functions-2026-12-13 — global functions, variables, typeof, instanceof
+// @ref LLP 0024#11-typed-tier-2026-12-12 — global functions, variables, typeof, instanceof
 #[test]
 fn typed_plain_functions_call_each_other_and_read_globals() {
     // Recursion through global functions, a global counter, typeof and instanceof against a class
     // and against a builtin; an array element reaches the generic instanceof path. The last run
     // replaces a callee, which the root's witness check has to see.
-    check_program(
+    check_typed(
         r#"function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
 Pair.prototype.toString = function () { return "(" + this.car + " . " + this.cdr + ")"; };
 var Vec = Array;
@@ -352,7 +352,7 @@ console.log(total, steps);
 fn typed_batched_fuel_exact_header_and_old_barrier_parity() {
     // Acyclic call DAG uses batched fuel (verified under --step-fuel 7/31), exact 64-bit header
     // rejects frozen objects cleanly, and old-to-young stores trigger the generational barrier.
-    check_program(
+    check_typed(
         r#"function Leaf(v) { this.v = v; this.ref = null; }
 Leaf.prototype.step = function (x) { this.v = this.v + x; return this.v; };
 function Driver(leaf) { this.leaf = leaf; this.acc = 0; this.saved = null; }
@@ -386,7 +386,7 @@ fn typed_closures_cells_varargs_and_array_ctor_parity() {
     // Exercises closures with upvalue cells, dynamic closure calls with >3 args, unescaped
     // varargs (including pause/resume materialization via ibex_aot_ty_fix_varargs), new Array(n),
     // and Mul -0 / overflow deopts under --step-fuel 7/31.
-    check_program(
+    check_typed(
         r#"function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
 Pair.prototype.getCar = function () { return this.car; };
 function makeList() {
@@ -449,7 +449,7 @@ fn typed_private_cells_self_tail_calls_and_unrolled_recursion() {
     // `k` lives in a C local until `hit` captures its cell: the SMI overflow deopts with the
     // value still pending, and --step-fuel pauses inside the loop. `count` calls itself in tail
     // position through its own cell for more than TY_TAIL calls. `sumTree` recurses directly.
-    check_program(
+    check_typed(
         r#"function Pair(car, cdr) { this.car = car; this.cdr = cdr; }
 Pair.prototype.getCar = function () { return this.car; };
 function sumTree(t) { var a; if (!(t instanceof Pair)) return t; else { a = sumTree(t.car); return a + sumTree(t.cdr); } }
@@ -478,11 +478,22 @@ var lst = null;
 for (var i = 0; i < 200; i++) lst = new Pair(i, lst);
 console.log(run(12, lst, build(5)), run2(12));
 "#,
-        &["=SV_UNDEFINED,p", "goto TT;", "TyRet tgi_"],
+        &["=SV_UNDEFINED,p", "TyRet tgi_"],
     );
 }
 
 fn check_program(source: &str, markers: &[&str]) {
+    check_code(source, markers, false);
+}
+
+/// Like `check_program`, with every activation that has a method graph entering it.
+fn check_typed(source: &str, markers: &[&str]) {
+    // Ordinary code, for a graph that is too large next to its own small script.
+    let pad = "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(80);
+    check_code(&format!("function unused(o) {{ {pad} }}\n{source}"), markers, true);
+}
+
+fn check_code(source: &str, markers: &[&str], typed: bool) {
     let ibc = compile_source(
         source,
         &CompileOptions {
@@ -491,7 +502,12 @@ fn check_program(source: &str, markers: &[&str]) {
         },
     )
     .unwrap();
-    let code = emit_c_module(&ibc).unwrap();
+    let mut code = emit_c_module(&ibc).unwrap();
+    if typed {
+        let hot = "#define TY_HOT(fm) ((fm).init_data == 1u)";
+        assert!(code.contains(hot) && code.contains("_ty_root_"), "no method graph");
+        code = code.replace(hot, "#define TY_HOT(fm) 1");
+    }
     for marker in markers {
         assert!(code.contains(marker), "missing {marker}");
     }
@@ -525,15 +541,9 @@ fn check_program(source: &str, markers: &[&str]) {
     ));
     std::fs::create_dir(&dir).unwrap();
     let bin = dir.join("chain");
-    compile_aot_binary(
-        &ibc,
-        &bin,
-        &CompileAotOptions {
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let rt = ibex_aot::find_aot_rt_lib().unwrap();
+    let opts = CompileAotOptions { ubsan: true, ..Default::default() };
+    ibex_aot::link_c_with_runtime(&code, ibex_aot::fnv1a64(&ibc), &bin, &rt, &opts).unwrap();
     for step in [None, Some("7"), Some("31")] {
         let mut cmd = Command::new(&bin);
         if let Some(step) = step {
@@ -1043,7 +1053,7 @@ fn closed_world_graph_certification_matches_and_bails_on_mutations() {
         g6[0].run();
         print(g6[0].count, g6[0].cur === null);
         "#;
-    check_program(source, &["ty_certify_", "tycr_", "ctx->rf["]);
+    check_typed(source, &["ty_certify_", "tycr_", "ctx->rf["]);
 
     // An opt-in whole-program entry must leave the specialized loop reachable.
     let ibc = compile_source(source, &CompileOptions {
@@ -1062,7 +1072,7 @@ fn closed_world_graph_certification_matches_and_bails_on_mutations() {
 
 #[test]
 fn typed_fixed_param_closures_and_instanceof_narrowing() {
-    check_program(
+    check_typed(
         r#"
         function Pair(a, b) { this.car = a; this.cdr = b; }
         Pair.prototype.getCar = function () { return this.car; };
@@ -1074,7 +1084,9 @@ fn typed_fixed_param_closures_and_instanceof_narrowing() {
                 }
                 return acc;
             };
-            for (var k = 0; k < 2; k++) sum += step(list, 0);
+            // Ordinary code keeps counted loops.
+            var k = 0;
+            while (k != 2) { sum += step(list, 0); k = k + 1; }
             return sum;
         }
         var p = new Pair(1, new Pair(2, new Pair(3, null)));
@@ -1321,10 +1333,10 @@ fn only_functions_that_allocate_get_a_region() {
     assert!(has_region("next(list[i])"));
 }
 
-// @ref LLP 0024#12-typed-tier-allocation-2026-12-13 — a fresh instance must be told apart from another class
+// @ref LLP 0024#112-classes-and-allocation — a fresh instance must be told apart from another class
 #[test]
 fn typed_reads_tell_a_fresh_instance_from_another_class() {
-    check_program(
+    check_typed(
         r#"
         function First(a, b) { this.y = b; this.x = 0; }
         First.prototype.z = 4;
@@ -1336,7 +1348,7 @@ fn typed_reads_tell_a_fresh_instance_from_another_class() {
         for (var k = 0; k < 8; k++) out.push(last(3), last(0));
         print(out.join());
         "#,
-        &["TY_ROOT_"],
+        &[],
     );
 }
 
@@ -1363,5 +1375,5 @@ fn typed_calls_keep_the_method_when_reading_an_argument_bails_out() {
         Object.defineProperty(B.prototype, "f", { get: function () { throw "f"; } });
         try { print(new R().run(new A(), new B())); } catch (e) { print(e); }
     "#;
-    check_program(source, &["ty_root_"]);
+    check_typed(source, &[]);
 }

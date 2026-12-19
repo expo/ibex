@@ -2,7 +2,7 @@
 //!
 //! @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt
 
-use crate::analyze::{DecodedOp::*, FuncAnalysis, analyze_function};
+use crate::analyze::{DecodedOp::*, FuncAnalysis, Start, analyze_function};
 use crate::closed_world::{self, Class, Types, name};
 use crate::typed::{Body, Plan};
 use crate::typed_cert::{CertPlan, FieldSpec, emit_certifier, infer_cert};
@@ -77,16 +77,37 @@ pub(crate) fn meet<'a>(outs: &mut Flow<'a>, pc: usize, st: &FlowState<'a>, allow
 
 const RUNTIME: &str = include_str!("typed_runtime.c");
 
+#[derive(Default)]
+pub(crate) struct Graph {
+    /// Functions whose ordinary code calls `ty_root_<fn>` first.
+    pub(crate) roots: BTreeMap<u32, bool>,
+    /// What ordinary code needs to see.
+    pub(crate) decls: String,
+    /// Everything else. A build with several C files compiles it once.
+    pub(crate) code: String,
+    /// The certified loop, and whether whole-program code can enter it with `ng_call`.
+    pub(crate) certified: Option<(u32, bool)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit(
-    out: &mut String,
+fn emit(
+    prefix: &str,
+    copies: &BTreeMap<u32, (String, usize)>,
     view: &ModuleView<'_>,
     all: &[Option<FuncAnalysis>],
     plan: &Plan<'_, '_>,
     bodies: &BTreeMap<u32, Body>,
     roots: Vec<u32>,
+    live: BTreeSet<u32>,
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
-) -> bool {
+) -> Graph {
+    let mut graph = Graph { roots: roots.iter().map(|&id| {
+        let b = &bodies[&id];
+        (id, !plan.owner.contains_key(&id) && (b.has_dyn || b.callees.contains(&id)))
+    }).collect(), decls: include_str!("typed_entry.h").to_owned(),
+        // Bodies declare every register and argument, used or not.
+        code: "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n".to_owned(), certified: None };
+    let out = &mut graph.code;
     let any_dyn_root = |start: u32| -> bool {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![start]);
         while let Some(f) = todo.pop() {
@@ -100,25 +121,10 @@ pub(crate) fn emit(
         }
         false
     };
-    let dyn_targets: Vec<u32> = bodies
-        .keys()
-        .copied()
-        .filter(|id| !plan.owner.contains_key(id))
-        .collect();
-    let mut live = BTreeSet::new();
-    let mut todo = roots.clone();
-    let mut any_dyn = false;
-    while let Some(f) = todo.pop() {
-        if live.insert(f) {
-            todo.extend(&bodies[&f].callees);
-            if bodies[&f].has_dyn && !any_dyn {
-                any_dyn = true;
-                todo.extend(&dyn_targets);
-            }
-        }
-    }
+    let any_dyn = live.iter().any(|f| bodies[f].has_dyn);
+    let dyn_targets: Vec<u32> = live.iter().copied().filter(|id| !plan.owner.contains_key(id)).collect();
     if roots.is_empty() {
-        return false;
+        return Graph::default();
     }
     let used = live.iter().fold(0, |m, id| m | bodies[id].classes | bodies[id].news);
     let news = live.iter().fold(0, |m, id| m | bodies[id].news);
@@ -127,17 +133,14 @@ pub(crate) fn emit(
     let mut defaults = Vec::new();
     let mut extras = Vec::new();
     for (c, class) in plan.classes.iter().enumerate().filter(|(c, _)| used >> c & 1 == 1) {
-        for (k, f) in class.fields.iter().enumerate().skip(class.base) {
-            if class.defaults.contains(f.0) {
+        for (k, f) in class.fields.iter().enumerate() {
+            extras.push(format!("{{{c},{}}}", f.1));
+            if k >= class.base && class.defaults.contains(f.0) {
                 defaults.push(format!("{{{c},{k},{}}}", f.1));
-            } else {
-                extras.push(format!("{{{c},{}}}", f.1));
             }
         }
     }
     let globals: BTreeSet<u16> = live.iter().flat_map(|id| bodies[id].globals.iter().copied()).collect();
-    let loaded: BTreeSet<u32> = live.iter().flat_map(|id| bodies[id].loaded.iter().copied()).collect();
-    let insts = live.iter().fold(0, |m, id| m | bodies[id].insts);
     let mut gtab: Vec<(u16, u32, u8)> = vec![(0, 0, 255); plan.gidx.len()];
     for (&sid, &k) in &plan.gidx {
         let n = name(view, u32::from(sid));
@@ -156,8 +159,16 @@ pub(crate) fn emit(
         .classes
         .iter()
         .enumerate()
-        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1) || loaded.contains(&m.1)).map(move |m| (c, m.0, m.1)))
+        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1)).map(move |m| (c, m.0, m.1)))
         .collect();
+    // Dependency indices in the generated tables are uint16_t.
+    if nc * 7 + gtab.len() + methods.len() + defaults.len() > usize::from(u16::MAX)
+        || view.header.num_functions > u32::from(u16::MAX)
+    {
+        return Graph::default();
+    }
+    let observes_args = live.iter().any(|id| plan.varargs.get(id).is_some_and(|va| va.is_args));
+    let _ = writeln!(out, "#define TY_ARGS {}u", u8::from(observes_args));
     let mut offsets = vec![0];
     for class in &plan.classes {
         offsets.push(offsets.last().unwrap() + class.fields.len());
@@ -168,7 +179,6 @@ pub(crate) fn emit(
 /* @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt */
 typedef struct {{ uint32_t v, st, b, pad; }} TyRet;
 enum {{ TY_NC={nc}, TY_NG={ng}, TY_NM={nm}, TY_NF={nf}, TY_ND={nd}, TY_NX={nx} }};
-#define TY_INST {insts}u
 /* Kind of each global after the class ones: 1 constant, 2 function, 3 variable, 255 unused. */
 static const uint8_t ty_gkind[TY_NG+1]={{{gkind}}};
 #define TY_USED {used}u
@@ -195,16 +205,15 @@ static const uint16_t ty_fo[TY_NC+1]={{{fo}}};
    the first instance met; other instances differ from it only by a larger capacity. */
 #define TY_NONE UINT64_C(0xffffffff00000000)
 static uint64_t ty_s[TY_NC+1], ty_gkey, ty_pkey[TY_NC+1];
-static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch;
-/* Entries and deopts per root: a root that keeps deopting stops entering. */
-typedef struct {{ uint32_t enters, misses, general; }} TyStat;
+static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch, ty_gc_epoch;
+/* Exits on a wrong guess per root, and whether it runs the general functions. */
+typedef struct {{ uint32_t misses, general; }} TyStat;
 static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
-IBEX_ALWAYS_INLINE int ty_on(const TyStat *st) {{ return st->misses <= 16u || st->misses * 8u <= st->enters; }}
 /* Where each global's value lives during one typed activation: cell and byte offset. */
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
 /* Witnesses: every heap word the last full check relied on and the value it had. A root's
    entry rereads only the ones its call tree depends on (`ty_dep_<fn>`). */
-enum {{ TY_NW=TY_NG+4*TY_NC+TY_NM+TY_ND+1 }};
+enum {{ TY_NW=TY_NG+6*TY_NC+TY_NM+TY_ND+1 }};
 static uint32_t ty_wa[TY_NW], ty_wv[TY_NW], ty_gobj, ty_gov, ty_prslot[TY_NC+1];
 static uint64_t ty_prkey[TY_NC+1];
 static int ty_ok;
@@ -261,6 +270,18 @@ static CallFrame *ty_top;
         f = plan.classes.iter().flat_map(|c| c.fields.iter().map(|f| format!("{},", f.1))).collect::<String>(),
         fo = list_or(offsets.iter().map(|o| o.to_string()).collect(), "0"),
     );
+    // The longest chain of calls that cannot recurse. Every pass settles at least one more level.
+    let mut chain: BTreeMap<u32, usize> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for id in live.iter().filter(|&id| !plan.cyclic.contains(id)) {
+            let n = 1 + bodies[id].callees.iter().filter_map(|c| chain.get(c)).max().copied().unwrap_or(0);
+            changed |= chain.insert(*id, n) != Some(n);
+        }
+        if !changed { break; }
+    }
+    // An entry has room for 64 frames. With more than 60 bodies, every call checks the limit.
+    let _ = writeln!(out, "enum {{ TY_CHAIN={} }};\n_Static_assert(TY_CHAIN<=60,\"room for an entry\");", chain.values().max().unwrap_or(&0));
     let collect_deps = |tree: &BTreeSet<u32>| -> BTreeSet<usize> {
         let mut deps: BTreeSet<usize> = tree
             .iter()
@@ -274,14 +295,14 @@ static CallFrame *ty_top;
             let n = class.fields.iter().skip(class.base).filter(|f| class.defaults.contains(f.0)).count();
             if tree.iter().any(|f| (bodies[f].classes | bodies[f].news | bodies[f].insts) >> c & 1 == 1) {
                 deps.insert(c);
-                deps.extend((usize::from(class.path.len() == 1)..4).map(|j| ng + 4 * c + j));
-                deps.extend((0..n).map(|j| ng + 4 * nc + nm + d + j));
+                deps.extend((if class.path.len() == 1 { 1..5 } else { 0..6 }).map(|j| ng + 6 * c + j));
+                deps.extend((0..n).map(|j| ng + 6 * nc + nm + d + j));
             }
             if used >> c & 1 == 1 {
                 d += n;
             }
         }
-        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2) || tree.iter().any(|f| bodies[f].loaded.contains(&m.2))).map(|(k, _)| ng + 4 * nc + k));
+        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 6 * nc + k));
         deps
     };
     if any_dyn {
@@ -289,9 +310,6 @@ static CallFrame *ty_top;
         let mut dt_entries = Vec::new();
         let mut dtd: Vec<usize> = Vec::new();
         for &id in &dyn_targets {
-            if !live.contains(&id) {
-                continue;
-            }
             let fa = all[id as usize].as_ref().unwrap();
             let lim: u8 = if plan.varargs.contains_key(&id) {
                 (fa.meta.num_regs.min(16) as u8).saturating_add(1)
@@ -401,7 +419,7 @@ static CallFrame *ty_top;
     // has no call that returns into its fast path, so clang inlines it freely; the general one
     // (`tg_`) handles every number, string and object. A root starts lean and switches for
     // good at the first comparison the lean code cannot decide.
-    // @ref LLP 0024#14-lean-and-general-typed-functions-2026-12-13 — code size beats check count
+    // @ref LLP 0024#113-lean-and-general-copies — code size beats check count
     for &id in &live {
         let l_ty = ty_link(id, true);
         let l_tg = ty_link(id, false);
@@ -415,13 +433,11 @@ static CallFrame *ty_top;
             out.push_str(&cbodies[&id].code.replace(&link_pat, l_ty).replace("TYF_", "tyc_").replace("TYC_", "tl_").replace("TYDYN", "ty_dyn"));
         }
     }
-    let graph = cert.and_then(|(cp, bodies)| {
-        if !plan.native_graph { return None; }
-        crate::typed::graph::emit(plan, cp, all, bodies)
-    });
+    let links = cert.filter(|_| plan.native_graph).and_then(|(cp, bodies)| crate::typed::graph::emit(plan, cp, all, bodies));
+    graph.certified = cert.map(|(cp, _)| (cp.root_id, links.is_some()));
     if let Some((cp, _)) = cert {
-        emit_certifier(out, cp, graph.is_some());
-        if let Some(code) = &graph { out.push_str(code); }
+        emit_certifier(out, cp, links.is_some());
+        out.push_str(links.as_deref().unwrap_or_default());
     }
     if any_dyn {
         for v in ["ty", "tg"] {
@@ -430,9 +446,6 @@ static CallFrame *ty_top;
                 "TY_FASTCC TyRet {v}_dyn(VmState * __restrict vm, uint8_t * __restrict cage, CallFrame *fp, uint64_t *regs, uint32_t budget, uint32_t fid, uint32_t cl, const uint32_t *argv, uint32_t argc) {{\n    switch (fid) {{"
             );
             for &id in &dyn_targets {
-                if !live.contains(&id) {
-                    continue;
-                }
                 let fa = all[id as usize].as_ref().unwrap();
                 if plan.is_var_abi(id, fa) {
                     let _ = writeln!(out, "    case {id}u: return {v}_{id}(vm,cage,fp,regs,budget,cl,argv,argc);");
@@ -447,27 +460,23 @@ static CallFrame *ty_top;
             let _ = writeln!(out, "    default: return (TyRet){{0u,1u,budget,0u}};\n    }}\n}}");
         }
     }
-    let live_fe: Vec<u32> = plan.fe_ids.iter().copied().filter(|id| live.contains(id)).collect();
-    if !live_fe.is_empty() {
-        let pfx = &plan.prefix;
-        let cases: String = live_fe
-            .iter()
-            .map(|id| format!("case {id}u: return {pfx}_fe_materialize_{id}(vm,vm->fp);"))
-            .collect();
-        let _ = writeln!(
-            out,
-            "static TY_COLD int ty_fe_finish(VmState *vm) {{ uint32_t f=ty_fe_bail; ty_fe_bail=0u; switch(f) {{ {cases} default: return 1; }} }}"
-        );
+    let live_copies = || copies.iter().filter(|(id, _)| live.contains(id));
+    for (id, _) in live_copies() {
+        let _ = writeln!(out, "IBEX_AOT_FN_LINK int32_t {prefix}_resume_{id}(VmState *, CallFrame *, uint64_t *);");
+        if all[*id as usize].as_ref().unwrap().has_loops {
+            let _ = writeln!(out, "IBEX_AOT_FN_LINK int32_t {prefix}_loop_{id}(VmState *, CallFrame *, uint64_t *);");
+        }
     }
-    let fix_fe = if live_fe.is_empty() {
-        ""
-    } else {
-        "if(__builtin_expect(ty_fe_bail!=0u,0)){if(!ty_fe_finish(vm)){ty_nlazy=0u;return vm->status;}}"
-    };
+    out.push_str("static int32_t ty_continue(VmState *vm, CallFrame *f, uint64_t *ret) {\n    switch (f->fn_id) {\n");
+    for (id, _) in live_copies() {
+        let _ = writeln!(out, "    case {id}: return {prefix}_resume_{id}(vm, f, ret);");
+    }
+    out.push_str("    }\n    __builtin_unreachable();\n}\n");
+    for (_, (text, _)) in live_copies() {
+        out.push_str(text);
+    }
     let fix_va = if plan.varargs.is_empty() {
-        format!(
-            "{fix_fe}if(__builtin_expect(ty_nlazy!=0u,0)){{ty_flush_lazy(vm);if(vm->status==DISPATCH_OOM)return DISPATCH_OOM;}}"
-        )
+        "if(__builtin_expect(ty_nlazy!=0u,0)){ty_flush_lazy(vm);if(vm->status==DISPATCH_OOM)return DISPATCH_OOM;}".to_owned()
     } else {
         "if(__builtin_expect(ty_van!=0u,0)){ibex_aot_ty_fix_varargs(vm,ty_vaf,&ty_van);if(vm->status==DISPATCH_OOM||(t.st!=2u&&vm->status!=DISPATCH_OK)){ty_nlazy=0u;return vm->status;}}if(__builtin_expect(ty_nlazy!=0u,0)){ty_flush_lazy(vm);if(vm->status==DISPATCH_OOM)return DISPATCH_OOM;}".to_owned()
     };
@@ -488,7 +497,23 @@ static CallFrame *ty_top;
             deps.iter().map(|w| format!("{w},")).collect::<String>(),
             deps.len()
         );
-        let _ = writeln!(out, "IBEX_ALWAYS_INLINE int ty_on_{id}(void) {{ return ty_on(&ty_stat[{r}]); }}");
+        // Fuel that pays for the checks of an entry.
+        let pays = 128 + 8 * deps.len();
+        let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
+        let _ = writeln!(
+            out,
+            "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
+IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
+    if(!TY_LOCK())return INT32_MIN;
+    uint32_t budget=vm->fuel_budget_left;
+    uint64_t spent=vm->fuel_spent;
+    ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
+    int32_t st=ty_try_{id}(vm,fp,out_ret);
+    if(st==INT32_MIN||ty_cur->misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
+    TY_UNLOCK();
+    return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
+}}"
+        );
         let is_var = plan.is_var_abi(id, fa);
         let ctx_setup = if plan.use_ctx {
             let root_tv_expr = if !is_var && plan.owner.get(&id).copied() == plan.root_cls && plan.root_cls.is_some() {
@@ -550,15 +575,14 @@ static CallFrame *ty_top;
                 let lim = fa.meta.num_regs.min(16);
                 let _ = writeln!(
                     out,
-                    "#define TY_ROOT_{id} 1
-static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
+                    "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[16]; uint32_t argc=fp->argc;
-    if(argc>{lim}u||!ty_on_{id}()||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}))return INT32_MIN;
+    if(argc>{lim}u||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}))return INT32_MIN;
     for(uint32_t i=0;i<argc;i++)if(!pack_sv_noalloc(fp->regs[i],&a[i]))return INT32_MIN;
-    {fuel_guard}ty_stat[{r}].enters++; ty_cur=&ty_stat[{r}];
+    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,argc):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,argc);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ibex_aot_resume_interpreted(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}"
                 );
             } else {
@@ -566,14 +590,13 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
                 let args: String = (0..fa.meta.num_params).map(|k| format!("||!pack_sv_noalloc(fp->regs[{k}],&a[{k}])")).collect();
                 let _ = writeln!(
                     out,
-                    "#define TY_ROOT_{id} 1
-static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
+                    "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[{np}]={{SV_UNDEFINED}};
-    if(!ty_on_{id}()||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
-    {fuel_guard}ty_stat[{r}].enters++; ty_cur=&ty_stat[{r}];
+    if(!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
+    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,{}u):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,{}u);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ibex_aot_resume_interpreted(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}",
                     fa.meta.num_params, fa.meta.num_params
                 );
@@ -607,22 +630,21 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
             let tv_arg = if plan.closures.contains(&id) { "(uint32_t)fp->closure" } else { "SV_UNDEFINED" };
             let _ = writeln!(
                 out,
-                "#define TY_ROOT_{id} 1
-static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
+                "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[3]={{SV_UNDEFINED,SV_UNDEFINED,SV_UNDEFINED}};
-    if(!ty_on_{id}()||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
-{pchecks}    {fuel_guard}ty_stat[{r}].enters++; ty_cur=&ty_stat[{r}];
+    if(!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
+{pchecks}    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,{tv_arg},a):tyr_{id}(vm,fp,{tv_arg},a);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ibex_aot_resume_interpreted(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}"
             );
             continue;
         };
-        if is_cert_root && graph.is_some() {
+        if is_cert_root && links.is_some() {
             crate::typed::graph::entry(out, id, plan.batch_need[&id], r, nd);
         }
-        let call_expr = if is_cert_root && graph.is_some() {
+        let call_expr = if is_cert_root && links.is_some() {
             format!("ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):ng_entry(vm,fp,tv,a)")
         } else if is_cert_root {
             format!("(!ty_stat[{r}].general&&ty_certify_{id}(vm,tv))?tycr_{id}(vm,fp,tv,a):(ty_stat[{r}].general?tgr_{id}(vm,fp,tv,a):tyr_{id}(vm,fp,tv,a))")
@@ -631,17 +653,16 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
         };
         let _ = writeln!(
             out,
-            "#define TY_ROOT_{id} 1
-static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
+            "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t tv, a[3]={{SV_UNDEFINED,SV_UNDEFINED,SV_UNDEFINED}};
-    if(!ty_on_{id}()||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd})||!pack_sv_noalloc(fp->this_val,&tv){args})return INT32_MIN;
+    if(!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd})||!pack_sv_noalloc(fp->this_val,&tv){args})return INT32_MIN;
     if((tv&7u)||!tv)return INT32_MIN;
     uint64_t q=ty_shape(vm->cage_base,tv);
     while(!({}))if(!ty_learn(vm,tv,q,{}u))return INT32_MIN;
-{pchecks}    {fuel_guard}ty_stat[{r}].enters++; ty_cur=&ty_stat[{r}];
+{pchecks}    {fuel_guard}
     TyRet t={call_expr};
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ibex_aot_resume_interpreted(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}",
             if plan.fixed(c) {
                 format!("q==ty_s[{c}]")
@@ -651,7 +672,8 @@ static int32_t ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
             1u32 << c
         );
     }
-    graph.is_some()
+    out.push_str("#pragma GCC diagnostic pop\n");
+    graph
 }
 
 /// Bytecode instructions up to which a self-recursive function is unrolled once.
@@ -660,7 +682,7 @@ const UNROLL_MAX: usize = 128;
 /// A function that calls itself gets an always-inline copy for those calls, whose own
 /// recursive calls go back to the function: every second level of the recursion (the leaves of
 /// a unification or a rewrite) costs no call. Only the general copies, where Boyer runs.
-/// @ref LLP 0024#26-self-recursion-unrolled-once-2026-12-13 — half the calls of a recursion
+/// @ref LLP 0024#113-lean-and-general-copies — half the calls of a recursion
 fn unroll_self(code: &str, id: u32, ok: bool) -> String {
     let (head, call) = (format!("TY_LINK_{id} TyRet TYF_{id}("), format!("TYF_{id}("));
     if !ok || !code.starts_with(&head) || !code[head.len()..].contains(&call) {
@@ -776,6 +798,30 @@ pub(crate) fn ctor_inits(fa: &FuncAnalysis, class: &crate::closed_world::Class<'
     None
 }
 
+pub(crate) fn tagged_fill(fa: &FuncAnalysis) -> Option<u8> {
+    use crate::analyze::{CountedLoop, TopTest, op_use_def};
+    if fa.counted_loops.len() != 1 {
+        return None;
+    }
+    let CountedLoop::TypedNumericLoop {
+        top_test: Some(TopTest::Length(obj)),
+        arr_regs,
+        math_calls,
+        ..
+    } = fa.counted_loops.values().next()?
+    else {
+        return None;
+    };
+    (arr_regs.as_slice() == [(*obj, true)]
+        && math_calls.is_empty()
+        && u16::from(*obj) < fa.meta.num_params
+        && !fa
+            .insts
+            .iter()
+            .any(|i| op_use_def(i.op, fa.meta.num_regs).1.contains(*obj)))
+    .then_some(*obj)
+}
+
 /// Detect functions whose rest array / `arguments` object never escapes and is only read via
 /// `.length` and `[i]`, so typed code can keep arguments on the stack without allocating.
 pub(crate) fn vararg_info(fa: &FuncAnalysis) -> Option<VarargInfo> {
@@ -855,24 +901,32 @@ pub(crate) fn basic(fa: &FuncAnalysis, allow_upvals: bool, allow_varargs: bool) 
         && (!need_argc || (allow_varargs && vararg_info(fa).is_some()))
 }
 
-pub(crate) fn cold(fa: &FuncAnalysis, pos: usize) -> bool {
-    use crate::analyze::DecodedOp::*;
-    for (j, i) in fa.insts.iter().enumerate().skip(pos) {
-        match i.op {
-            Throw(_) => return true,
-            Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef => return false,
-            _ if j > pos && fa.label_pcs.contains(&i.pc) => return false,
-            _ => {}
-        }
+/// Per instruction: does every path from it throw? An unsupported one is fine there, it deopts.
+pub(crate) fn cold(fa: &FuncAnalysis) -> Vec<bool> {
+    let mut cold = vec![false; fa.insts.len()];
+    let mut after = false;
+    for (j, i) in fa.insts.iter().enumerate().rev() {
+        cold[j] = match i.op {
+            Throw(_) => true,
+            Ret(_) | RetUndef => false,
+            op => {
+                let jumps = matches!(op, Jmp { .. } | Jmp32 { .. });
+                (jumps || after)
+                    && op
+                        .jump_target()
+                        .is_none_or(|t| t > i.pc && cold[fa.pc_to_idx[&t]])
+            }
+        };
+        after = cold[j];
     }
-    false
+    cold
 }
 
 pub(crate) fn callee_site(fa: &FuncAnalysis, pos: usize, dst: u8, obj: u8) -> Option<usize> {
     use crate::analyze::{DecodedOp::*, op_use_def};
     for (j, i) in fa.insts.iter().enumerate().skip(pos + 1) {
         let (uses, defs) = op_use_def(i.op, fa.meta.num_regs);
-        if fa.label_pcs.contains(&i.pc) || defs.contains(obj) {
+        if i.op.jump_target().is_some() || fa.label_pcs.contains(&i.pc) || defs.contains(obj) {
             return None;
         }
         if uses.contains(dst) || defs.contains(dst) {
@@ -888,7 +942,7 @@ pub(crate) fn callee_only(fa: &FuncAnalysis, pos: usize, dst: u8) -> bool {
     use crate::analyze::{DecodedOp::*, op_use_def};
     for (j, i) in fa.insts.iter().enumerate().skip(pos + 1) {
         let (uses, defs) = op_use_def(i.op, fa.meta.num_regs);
-        if fa.label_pcs.contains(&i.pc) {
+        if i.op.jump_target().is_some() || fa.label_pcs.contains(&i.pc) {
             return false;
         }
         if uses.contains(dst) {
@@ -928,6 +982,8 @@ pub(crate) fn preds(fa: &FuncAnalysis) -> Vec<Vec<usize>> {
 
 pub(crate) fn global_def(fa: &FuncAnalysis, preds: &[Vec<usize>], at: usize, reg: u8) -> Option<u16> {
     use crate::analyze::{DecodedOp::*, op_use_def};
+    // Instruction zero also has the external entry as a predecessor.
+    if at == 0 { return None; }
     let (mut todo, mut seen, mut atom) = (preds[at].clone(), BTreeSet::new(), None);
     while let Some(i) = todo.pop() {
         if !seen.insert(i) {
@@ -952,7 +1008,6 @@ pub(crate) fn compute_batch_need(
     bodies: &BTreeMap<u32, Body>,
     all: &[Option<FuncAnalysis>],
     cyclic: &BTreeSet<u32>,
-    fe_ids: &BTreeSet<u32>,
 ) -> BTreeMap<u32, u32> {
     use crate::analyze::DecodedOp::*;
     fn calc(
@@ -960,20 +1015,19 @@ pub(crate) fn compute_batch_need(
         bodies: &BTreeMap<u32, Body>,
         all: &[Option<FuncAnalysis>],
         cyclic: &BTreeSet<u32>,
-        fe_ids: &BTreeSet<u32>,
-        memo: &mut BTreeMap<u32, Option<u32>>,
+            memo: &mut BTreeMap<u32, Option<u32>>,
     ) -> Option<u32> {
         if let Some(&v) = memo.get(&id) {
             return v;
         }
-        if cyclic.contains(&id) || fe_ids.contains(&id) || bodies[&id].has_dyn {
+        if cyclic.contains(&id) || bodies[&id].has_dyn {
             memo.insert(id, None);
             return None;
         }
         let fa = all[id as usize].as_ref()?;
         let mut max_callee = 0u32;
         for &c in &bodies[&id].callees {
-            max_callee = max_callee.max(calc(c, bodies, all, cyclic, fe_ids, memo)?);
+            max_callee = max_callee.max(calc(c, bodies, all, cyclic, memo)?);
         }
         let call_sites = fa
             .insts
@@ -992,18 +1046,16 @@ pub(crate) fn compute_batch_need(
         res
     }
     let pre_roots: Vec<u32> = bodies.keys().copied().filter(|&id| all[id as usize].as_ref().unwrap().has_loops).collect();
-    let mut root_reach: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for &r in &pre_roots {
-        let (mut tree, mut todo) = (BTreeSet::new(), vec![r]);
+    let roots: BTreeSet<u32> = pre_roots.iter().copied().collect();
+    let reach = |from: &mut dyn Iterator<Item = u32>| {
+        let (mut seen, mut todo): (BTreeSet<u32>, Vec<u32>) = (BTreeSet::new(), from.collect());
         while let Some(f) = todo.pop() {
-            if tree.insert(f) {
+            if seen.insert(f) {
                 todo.extend(&bodies[&f].callees);
             }
         }
-        for f in tree {
-            root_reach.entry(f).or_default().push(r);
-        }
-    }
+        seen
+    };
     // A nested loop can spend the caller's remaining credit on backedges,
     // even if its own body makes zero calls. Its refill must also cover the
     // caller's unchecked continuation. If another entry path cannot batch,
@@ -1011,50 +1063,52 @@ pub(crate) fn compute_batch_need(
     let mut memo = BTreeMap::new();
     let mut bounds = BTreeMap::new();
     for &r in &pre_roots {
-        if let Some(b) = calc(r, bodies, all, cyclic, fe_ids, &mut memo) {
+        if let Some(b) = calc(r, bodies, all, cyclic, &mut memo) {
             bounds.insert(r, b);
         }
     }
-    loop {
-        let before = bounds.len();
-        for r in &pre_roots {
-            let callers = &root_reach[r];
-            if callers.iter().any(|id| !bounds.contains_key(id)) {
-                for id in callers {
-                    bounds.remove(id);
-                }
-            }
+    // Trees of roots with a bound stay small, so only they are walked one by one.
+    let trees: BTreeMap<u32, BTreeSet<u32>> = bounds.keys().map(|&r| (r, reach(&mut [r].into_iter()))).collect();
+    let unbounded = loop {
+        let unbounded = reach(&mut pre_roots.iter().copied().filter(|r| !bounds.contains_key(r)));
+        // A root another root without a bound reaches makes every root that calls it lose its bound.
+        let shared: Vec<u32> = bounds.keys().copied().filter(|q| trees[q].iter().any(|f| roots.contains(f) && unbounded.contains(f))).collect();
+        if shared.is_empty() {
+            break unbounded;
         }
-        if before == bounds.len() {
-            break;
+        for q in shared {
+            bounds.remove(&q);
         }
-    }
+    };
     let mut out = BTreeMap::new();
-    for (f, roots) in root_reach {
-        if let Some(need) = roots.iter().try_fold(0, |n, r| Some(n.max(*bounds.get(r)?)))
-            && need > 0
-        {
-            out.insert(f, need);
+    for (q, &need) in &bounds {
+        for &f in &trees[q] {
+            if need > 0 && !unbounded.contains(&f) {
+                let e = out.entry(f).or_insert(0);
+                *e = need.max(*e);
+            }
         }
     }
     out
 }
 
-/// Ordinary code specializes this loop over two hoisted shapes (`splay_`), which beats the
-/// typed tier. The field loop only binds behind a `this.m()` guard at the top.
-fn field_loop(fa: &FuncAnalysis) -> bool {
-    matches!(fa.insts.get(..3).map(|i| (i[0].op, i[1].op, i[2].op)), Some((LoadThis(_), CallProp0 { .. }, JFalse { .. })))
-        && crate::loop_opt_fields::find(fa).is_some()
-}
-
-/// Emit the typed functions and, for each one with a loop (or calling a fast traversal),
-/// `ty_root_<fn>` plus the `TY_ROOT_<fn>` macro that makes the ordinary function try it first.
-/// Return the certified loop ID and whether its native graph entry is available.
-pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTreeSet<u32>, prefix: &str, whole: bool) -> Option<(u32, bool)> {
+/// Emit the typed functions, the copies of ordinary code they fall back to, and an entry for each
+/// one with a loop.
+pub(crate) fn helpers(
+    prefix: &str,
+    view: &ModuleView<'_>,
+    compiled: &[bool],
+    special_loop: impl Fn(&FuncAnalysis) -> bool,
+    ordinary: impl Fn() -> usize,
+    copy: impl Fn(u32, Start) -> String,
+    native_graph: bool,
+) -> Graph {
     let all: Vec<Option<FuncAnalysis>> = (0..view.header.num_functions).map(|id| analyze_function(view, id).ok()).collect();
+    // Ordinary code keeps a loop it already replaces with a faster one.
+    let usable = |fa: &FuncAnalysis| compiled[fa.fn_id as usize] && !(fa.has_loops && special_loop(fa));
     let mut classes = closed_world::classes(view, &all);
     if classes.len() > 30 {
-        return None;
+        return Graph::default();
     }
     for c in &mut classes {
         c.fields.truncate(48);
@@ -1073,7 +1127,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         !shared.contains(id)
             && all[*id as usize]
                 .as_ref()
-                .is_some_and(|fa| fa.meta.num_params <= 3 && basic(fa, false, false) && (!field_loop(fa) || fe_ty_ids.contains(id)))
+                .is_some_and(|fa| fa.meta.num_params <= 3 && basic(fa, false, false) && usable(fa))
     });
     let gfuns = closed_world::global_funcs(view, &all);
     let ctors: BTreeSet<u32> = classes.iter().map(|c| c.ctor).collect();
@@ -1081,7 +1135,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         .values()
         .copied()
         .filter(|f| !owner.contains_key(f) && !ctors.contains(f))
-        .filter(|&f| all.get(f as usize).and_then(|a| a.as_ref()).is_some_and(|fa| basic(fa, false, true) && !field_loop(fa)))
+        .filter(|&f| all.get(f as usize).and_then(|a| a.as_ref()).is_some_and(|fa| basic(fa, false, true) && usable(fa)))
         .collect();
     let mut closures = BTreeSet::new();
     for fa in all.iter().flatten() {
@@ -1091,7 +1145,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
                 if !owner.contains_key(&fid)
                     && !plain.contains(&fid)
                     && !ctors.contains(&fid)
-                    && all.get(fid as usize).and_then(|a| a.as_ref()).is_some_and(|cfa| basic(cfa, true, true) && !field_loop(cfa))
+                    && all.get(fid as usize).and_then(|a| a.as_ref()).is_some_and(|cfa| basic(cfa, true, true) && usable(cfa))
                 {
                     closures.insert(fid);
                 }
@@ -1099,7 +1153,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         }
     }
     if classes.is_empty() && plain.is_empty() && closures.is_empty() {
-        return None;
+        return Graph::default();
     }
     let all_ids = |owner: &BTreeMap<u32, usize>, plain: &BTreeSet<u32>, closures: &BTreeSet<u32>| -> Vec<u32> {
         owner.keys().chain(plain).chain(closures).copied().collect()
@@ -1118,7 +1172,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         }
     }
     let mut types = Types::infer(view, &all, &classes);
-    let flows = all.iter().flatten().map(|fa| (fa.fn_id, types.flow(view, &all, &classes, fa))).collect();
+    let flows = all.iter().flatten().map(|fa| (fa.fn_id, types.flow(view, &classes, fa))).collect();
     let mut writes: BTreeMap<u32, BTreeSet<&[u8]>> = BTreeMap::new();
     let mut calls: BTreeMap<u32, BTreeSet<&[u8]>> = BTreeMap::new();
     for id in all_ids(&owner, &plain, &closures) {
@@ -1172,14 +1226,6 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         .enumerate()
         .filter_map(|(c, class)| Some((c, ctor_inits(all.get(class.ctor as usize)?.as_ref()?, class)?)))
         .collect();
-    let fe_ids: BTreeSet<u32> = if varargs.is_empty() {
-        fe_ty_ids.iter().copied().filter(|id| owner.contains_key(id)).collect()
-    } else {
-        BTreeSet::new()
-    };
-    if !varargs.is_empty() {
-        owner.retain(|id, _| all[*id as usize].as_ref().is_some_and(|fa| !field_loop(fa)));
-    }
     let mut plan = Plan {
         view,
         consts: closed_world::global_consts(view, &all),
@@ -1200,11 +1246,9 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         ret_facts: BTreeMap::new(),
         param_facts: BTreeMap::new(),
         use_ctx: false,
-        native_graph: whole,
         root_cls: None,
         inits,
-        fe_ids,
-        prefix: prefix.to_owned(),
+        native_graph,
     };
     let mut bodies: BTreeMap<u32, Body>;
     loop {
@@ -1221,11 +1265,56 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
                 }
             }
         }
-        if bodies.len() == ids.len() {
+        if bodies.len() != ids.len() {
+            continue;
+        }
+        // A possible typed array hoist can also describe virtual arguments
+        // or a normal array. Preserve ordinary scalar loops even when called
+        // by another graph. Real typed arrays exit before the indexed access.
+        let scalar = |id: &u32| {
+            let b = &bodies[id];
+            b.classes == 0 && !b.has_dyn && plan.plain.contains(id) && !plan.varargs.contains_key(id)
+        };
+        let excluded: Vec<_> = bodies
+            .iter()
+            .filter_map(|(&id, b)| {
+                let fa = all[id as usize].as_ref()?;
+                (fa.has_loops
+                    && scalar(&id)
+                    && b.callees.iter().all(|c| scalar(c) && bodies[c].callees.is_empty())
+                    && !crate::ta_opt::plan_ta_opt(fa).loops.is_empty())
+                .then_some(id)
+            })
+            .collect();
+        if excluded.is_empty() {
             break;
         }
+        for id in excluded {
+            plan.plain.remove(&id);
+        }
     }
+
     let any_dyn = bodies.values().any(|b| b.has_dyn);
+    // A named call may itself dispatch through an argument or captured
+    // closure. Propagate its possible writes through the actual call edges,
+    // including directly resolved local closures absent from the name map.
+    let all_writes: BTreeSet<_> = plan.writes.values().flatten().copied().collect();
+    for (&id, b) in &bodies {
+        if b.has_dyn {
+            plan.writes.get_mut(&id).unwrap().extend(&all_writes);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (&id, b) in &bodies {
+            for callee in &b.callees {
+                let more: Vec<_> = plan.writes[callee].difference(&plan.writes[&id]).copied().collect();
+                changed |= !more.is_empty();
+                plan.writes.get_mut(&id).unwrap().extend(more);
+            }
+        }
+        if !changed { break; }
+    }
     let reaches = |from: u32, to: u32| {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![from]);
         while let Some(f) = todo.pop() {
@@ -1251,14 +1340,13 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
         })
         .collect();
     plan.cyclic = cyclic;
-    plan.batch_need = compute_batch_need(&bodies, &all, &plan.cyclic, &plan.fe_ids);
+    plan.batch_need = compute_batch_need(&bodies, &all, &plan.cyclic);
     let roots: Vec<u32> = bodies
         .keys()
         .copied()
         .filter(|&id| {
-            !plan.fe_ids.contains(&id)
-                && (all[id as usize].as_ref().unwrap().has_loops
-                    || bodies[&id].callees.iter().any(|c| plan.fe_ids.contains(c)))
+            let fa = all[id as usize].as_ref().unwrap();
+            fa.has_loops && fa.counted_loops.is_empty()
         })
         .collect();
     let root_set: BTreeSet<u32> = roots.iter().copied().collect();
@@ -1272,6 +1360,7 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
             plan.root_cls = top_cls.into_iter().next();
         }
     }
+    let mut converged = false;
     for _ in 0..4 {
         let mut next_ret = BTreeMap::new();
         for (&id, b) in &bodies {
@@ -1310,37 +1399,100 @@ pub(crate) fn helpers(out: &mut String, view: &ModuleView<'_>, fe_ty_ids: &BTree
             }
         }
         if next_ret == plan.ret_facts && next_param == plan.param_facts {
+            converged = true;
             break;
         }
-        let ret = std::mem::replace(&mut plan.ret_facts, next_ret);
-        let param = std::mem::replace(&mut plan.param_facts, next_param);
-        // Narrower facts can make a body fail to type: keep the last ones that all typed.
-        match all_ids(&plan.owner, &plan.plain, &plan.closures)
+        plan.ret_facts = next_ret;
+        plan.param_facts = next_param;
+        // The facts can show that a call finds no method and always throws. Go on without them then.
+        let Some(next) = all_ids(&plan.owner, &plan.plain, &plan.closures)
             .into_iter()
-            .map(|id| plan.body(all[id as usize].as_ref().unwrap(), None).map(|b| (id, b)))
-            .collect::<Option<_>>()
-        {
-            Some(b) => bodies = b,
-            None => {
-                (plan.ret_facts, plan.param_facts) = (ret, param);
-                break;
-            }
-        }
+            .map(|id| Some((id, plan.body(all[id as usize].as_ref().unwrap(), None)?)))
+            .collect()
+        else {
+            break;
+        };
+        bodies = next;
+    }
+    if !converged {
+        plan.ret_facts.clear();
+        plan.param_facts.clear();
     }
     bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
         .into_iter()
         .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
         .collect();
-    let cert = infer_cert(view, &all, &plan, &bodies, &roots);
-    let cbodies: BTreeMap<u32, Body> = cert
-        .as_ref()
-        .map(|cp| {
-            cp.tree
-                .iter()
-                .map(|&id| (id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).expect("certified in tree")))
-                .collect()
+    if roots.is_empty() {
+        return Graph::default();
+    }
+    // Text and cost of the copies of each function that can leave the tier.
+    let copies: BTreeMap<u32, (String, usize)> = bodies
+        .iter()
+        .filter(|(_, b)| !b.exits.is_empty())
+        .map(|(&id, b)| {
+            let mut text = copy(id, Start::Exits(b.exits.clone()));
+            let mut cost = text.len();
+            let headers = crate::emit::loop_headers(all[id as usize].as_ref().unwrap());
+            if !headers.is_empty() {
+                let loops = copy(id, Start::Headers(headers));
+                cost += loops.len() * 17 / 10;
+                text += &loops;
+            }
+            (id, (text, cost))
         })
-        .unwrap_or_default();
-    let graph = emit(out, view, &all, &plan, &bodies, roots, cert.as_ref().map(|cp| (cp, &cbodies)));
-    cert.map(|cp| (cp.root_id, graph))
+        .collect();
+    let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
+    let cert = infer_cert(view, &all, &plan, &bodies, &roots);
+    let cbodies: Option<BTreeMap<u32, Body>> = cert.as_ref().and_then(|cp| {
+        let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));
+        cp.tree.iter().map(body).collect()
+    });
+    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().zip(cbodies.as_ref()))
+}
+
+/// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
+/// ordinary C, a byte of the tier takes up to 1.5 times as long to compile, and a byte of a loop
+/// that starts in the middle up to 2.5 times. An empty module takes as long as 60,000 bytes.
+fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
+    // Each predicted cell target is already an edge in Body::callees.
+    // Other live functions remain available to the checked
+    // dispatch. Calls outside this set leave at the original call PC.
+    let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
+    let fits = bodies.keys().map(cost_of).sum::<usize>() <= left;
+    let dynamic: BTreeSet<u32> = if fits {
+        bodies.keys().copied().filter(|id| !plan.owner.contains_key(id)).collect()
+    } else {
+        BTreeSet::new()
+    };
+    // Put call chains before independent loops. Stable ordering keeps
+    // equally connected roots in module order.
+    let mut roots = roots;
+    if !fits {
+        roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
+    }
+    let mut live = BTreeSet::new();
+    let roots = roots
+        .into_iter()
+        .filter(|&id| {
+            let (mut new, mut todo, mut cost) = (BTreeSet::new(), vec![id], 0);
+            while let Some(f) = todo.pop() {
+                if live.contains(&f) || !new.insert(f) {
+                    continue;
+                }
+                todo.extend(&bodies[&f].callees);
+                if bodies[&f].has_dyn {
+                    todo.extend(&dynamic);
+                }
+                // Each body is emitted twice, for small integers and for every value.
+                cost += cost_of(&f);
+                if cost > left {
+                    return false;
+                }
+            }
+            left -= cost;
+            live.append(&mut new);
+            true
+        })
+        .collect();
+    (roots, live)
 }

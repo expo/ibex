@@ -1,7 +1,7 @@
 //! Cells no closure has captured yet. Until one does, only this activation can read or write
 //! the cell, so the typed tier keeps its value in a C local (`c<r>`, pending while `p<r>`) and
 //! writes it to the cell when a closure captures it or the function leaves typed code.
-//! @ref LLP 0024#24-private-cells-2026-12-13 — loop variables a later closure captures
+//! @ref LLP 0024#115-closures-and-arguments — loop variables a later closure captures
 
 use crate::analyze::{DecodedOp, DecodedOp::*, FuncAnalysis, op_use_def};
 use std::fmt::Write as _;
@@ -47,9 +47,10 @@ impl PrivateCells {
             }
         }
         let mut at: Vec<Option<u64>> = vec![None; len];
-        let (mut todo, mut bad) = (vec![0usize], 0u64);
+        let (mut todo, mut bad) = (Vec::new(), 0u64);
         if len > 0 {
             at[0] = Some(0);
+            todo.push(0);
         }
         while let Some(i) = todo.pop() {
             let op = fa.insts[i].op;
@@ -69,8 +70,12 @@ impl PrivateCells {
                     Some(x) if x == out => {}
                     Some(x) => {
                         bad |= x ^ out;
-                        at[s] = Some(x & out);
-                        todo.push(s);
+                        // A backedge can add a private cell to an already
+                        // empty entry. Revisit only when the meet changed.
+                        if x & out != x {
+                            at[s] = Some(x & out);
+                            todo.push(s);
+                        }
                     }
                     None => {
                         at[s] = Some(out);

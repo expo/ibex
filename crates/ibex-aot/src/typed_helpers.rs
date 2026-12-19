@@ -40,7 +40,18 @@ impl<'a> Plan<'_, 'a> {
         if self.fixed(c) {
             if self.use_ctx { format!("q{reg}==ctx->s[{c}]") } else { format!("q{reg}==S{c}") }
         } else {
-            format!("(q{reg}-H{c}_0<=K{c}_0||q{reg}-H{c}_1<=K{c}_1||q{reg}-H{c}_2<=K{c}_2||q{reg}-H{c}_3<=K{c}_3||ty_ec[ty_qe(q{reg})]=={}u)", c + 1)
+            format!("(rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(q{reg}-H{c}_0<=K{c}_0||q{reg}-H{c}_1<=K{c}_1||q{reg}-H{c}_2<=K{c}_2||q{reg}-H{c}_3<=K{c}_3||ty_ec[ty_qe(q{reg})]=={}u))", c + 1)
+        }
+    }
+
+    /// C condition: the object in `reg`, an instance of one of several known classes, is one of `c`.
+    /// Its shape decides. A class caches one header, and instances can differ in inline capacity.
+    pub(super) fn has_shape(&self, reg: u8, c: usize) -> String {
+        if self.fixed(c) {
+            let s = if self.use_ctx { format!("ctx->s[{c}]") } else { format!("S{c}") };
+            format!("(uint32_t)(q{reg}>>32)==(uint32_t)({s}>>32)")
+        } else {
+            format!("ty_ec[ty_map[(uint32_t)(q{reg}>>32)]]=={}u", c + 1)
         }
     }
 
@@ -60,7 +71,7 @@ impl<'a> Plan<'_, 'a> {
         let (_, mut e) = vals.pop().unwrap();
         for (c, v) in vals.into_iter().rev() {
             if v != e {
-                e = format!("({}?{v}:{e})", self.is(reg, c));
+                e = format!("({}?{v}:{e})", self.has_shape(reg, c));
             }
         }
         e
@@ -78,6 +89,10 @@ impl<'a> Plan<'_, 'a> {
         cands: u32,
         pc: usize,
     ) -> Option<u32> {
+        // Every check and dispatch is a chain over the classes. Like an inline cache, stop at 4.
+        if cands.count_ones() > 4 {
+            return None;
+        }
         *used |= cands;
         let full = |code: &mut String, no_q: &mut BTreeSet<u8>| {
             if self.use_ctx && cands.count_ones() == 1 {
@@ -85,7 +100,7 @@ impl<'a> Plan<'_, 'a> {
                 if self.root_cls == Some(c) && self.fixed(c) {
                     let _ = write!(
                         code,
-                        "if(__builtin_expect(r{reg}!=ctx->root_tv,0)){{if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};q{reg}=ty_shape(cage,r{reg});while(__builtin_expect(!(q{reg}==ctx->s[{c}]),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};ctx->s[{c}]=ty_s[{c}];}}}}"
+                        "if(__builtin_expect(r{reg}!=ctx->root_tv,0)){{if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};q{reg}=ty_header(cage,r{reg});while(__builtin_expect(!(q{reg}==ctx->s[{c}]),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};ctx->s[{c}]=ty_s[{c}];}}}}"
                     );
                     no_q.insert(reg);
                     return cands;
@@ -97,10 +112,11 @@ impl<'a> Plan<'_, 'a> {
                 "if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};{}while(__builtin_expect(!({}),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};{}}}",
                 match family {
                     Some(c) => load_shape(reg, c),
+                    None if bits(cands).all(|c| self.fixed(c)) => format!("q{reg}=ty_header(cage,r{reg});"),
                     None => format!("q{reg}=ty_shape(cage,r{reg});"),
                 },
                 match family {
-                    Some(c) => format!("y{reg}<4u||ty_ec[ty_qe(q{reg})]=={}u", c + 1),
+                    Some(c) => format!("rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(y{reg}<4u||ty_ec[ty_qe(q{reg})]=={}u)", c + 1),
                     None => self.among(reg, cands),
                 },
                 bits(cands)
@@ -143,7 +159,9 @@ impl<'a> Plan<'_, 'a> {
         (0..self.classes.len()).filter(|&c| has(c)).fold(0, |m, c| m | 1 << c)
     }
 
+    /// The method `n` of class `c`, unless some instance has an own property of that name.
     pub(super) fn method(&self, c: usize, n: &[u8]) -> Option<u32> {
+        self.slot(c, n).is_none().then_some(())?;
         self.classes[c].methods.get(n).map(|m| m.1).filter(|id| self.owner.get(id) == Some(&c))
     }
 

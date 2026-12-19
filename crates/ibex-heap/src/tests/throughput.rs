@@ -358,4 +358,18 @@ fn busy_majors_keep_the_retired_semi_space_until_majors_slow_down() {
     heap.last_major_end = Some(std::time::Instant::now() - gc::layout::RETAIN_OLD_WINDOW);
     heap.release_retained_old();
     assert_eq!(heap.retained_old, None);
+
+    // The survivors of the next major fill only a part of the space retained before.
+    let (a, b) = (heap.old_a_start, heap.old_b_start);
+    heap.last_major_end = Some(std::time::Instant::now());
+    heap.retire_old_space(a, 65536);
+    heap.old_ptr = a + 4096;
+    heap.retire_old_space(b, 4096);
+    assert_eq!((heap.retained_old, heap.old_tail), (Some((b, 4096)), a + 65536));
+    heap.old_ptr = b + 4096;
+    heap.retire_old_space(a, 8192);
+    assert_eq!((heap.retained_old, heap.old_tail), (Some((a, 65536)), b + 4096));
+    heap.last_major_end = Some(std::time::Instant::now() - gc::layout::RETAIN_OLD_WINDOW);
+    heap.release_retained_old();
+    assert_eq!((heap.retained_old, heap.old_tail), (None, 0));
 }

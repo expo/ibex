@@ -12,7 +12,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — GNU C11 AOT codegen
 //! @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 
-use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, RegSet, TopTest};
+use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, RegSet, Start, TopTest};
 use crate::dataview_opt::{
     DataViewOptPlan, emit_dv_decls, emit_dv_entry_reset, emit_dv_header_guard,
     emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
@@ -65,6 +65,7 @@ pub struct ModuleCallHints<'a> {
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
     pub selective_mode: bool,
+    pub graph_roots: BTreeMap<u32, bool>,
 }
 
 /// The public hints plus the module-wide facts behind the call specializations.
@@ -112,79 +113,6 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
 }
 
-/// Use the preceding load as a code-size hint. The generated C checks the actual callee.
-fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
-    use DecodedOp::*;
-    let name = |atom: u16| {
-        ctx.view
-            .string_entry(atom.into())
-            .filter(|s| !s.is_two_byte)
-            .map(|s| s.raw)
-    };
-    let origin = |reg| {
-        for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
-            let defs = crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1;
-            if defs.contains(reg) {
-                return Some(inst.op);
-            }
-            if ctx.fa.label_pcs.contains(&inst.pc) {
-                break;
-            }
-        }
-        None
-    };
-    let maximum = |atom, a0, a1| {
-        if name(atom)? != b"max" {
-            return None;
-        }
-        // For nonnegative IEEE doubles through positive infinity, unsigned bit
-        // order is numeric order. Other values use the ordinary native call.
-        Some((
-            "BID_MATH_MAX",
-            format!(
-                "r{a0} <= UINT64_C(0x7ff0000000000000) && r{a1} <= UINT64_C(0x7ff0000000000000) && ((_nret = r{a0} > r{a1} ? r{a0} : r{a1}), 1)"
-            ),
-        ))
-    };
-    match ctx.fa.insts[index].op {
-        CallProp1 { atom, a0, .. } => match name(atom)? {
-            b"toFixed" => Some((
-                "BID_NUMBER_TO_FIXED",
-                format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)"),
-            )),
-            b"isArray" => Some((
-                "BID_ARRAY_IS_ARRAY",
-                format!("inline_try_array_is_array(vm, cage, r{a0}, &_nret)"),
-            )),
-            _ => None,
-        },
-        Call1 { callee, a0, .. } => {
-            let GetGlobalById { atom, .. } = origin(callee)? else {
-                return None;
-            };
-            match name(atom)? {
-                b"Number" => Some((
-                    "BID_NUMBER_CTOR",
-                    format!("try_short_decimal(vm, r{a0}, &_nret)"),
-                )),
-                b"String" => Some((
-                    "BID_STRING_CTOR",
-                    format!("(r{a0} & PTAG_MASK) == PTAG_STRING && ((_nret = r{a0}), 1)"),
-                )),
-                _ => None,
-            }
-        }
-        CallProp2 { atom, a0, a1, .. } => maximum(atom, a0, a1),
-        CallThis2 { callee, a0, a1, .. } => {
-            let GetById { atom, .. } = origin(callee)? else {
-                return None;
-            };
-            maximum(atom, a0, a1)
-        }
-        _ => None,
-    }
-}
-
 /// Pack a call site for the `ibex_aot_compact_*` helpers (`AOT_SITE_*` in `dispatch_abi.h`).
 /// `x` is the argument count, the atom for `compact_get_id_slow`, or the slot for `store_slot_slow`.
 pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
@@ -194,6 +122,19 @@ pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
 }
 
 impl EmitCtx<'_> {
+    /// The code from a graph exit to the next backedge runs once. It keeps its property caches and
+    /// calls out of line, where they cost the same fuel.
+    pub(crate) fn after_exit(&self) -> bool {
+        matches!(self.fa.start, Start::Exits(_))
+    }
+
+    pub(crate) fn ic_kind(&self, ic: u8) -> Option<crate::pgo_feedback::IcFeedbackKind> {
+        if self.after_exit() {
+            return Some(crate::pgo_feedback::IcFeedbackKind::Cold);
+        }
+        self.feedback.and_then(|fb| fb.ic_kind(self.fa.fn_id, ic))
+    }
+
     /// Emit a liveness-filtered spill of `regs` and the fuel count for the `ibex_aot_compact_*`
     /// helpers, which publish `vm->fp` / `vm->cur_ip` themselves.
     pub(crate) fn spill_regs(&self, out: &mut String, regs: RegSet) {
@@ -321,8 +262,42 @@ impl EmitCtx<'_> {
             "if (__builtin_expect(budget == 0u || --budget == 0u, 0)) {{ vm->fp = fp; vm->cur_ip = fm->code + {target_pc}u; budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ "
         );
         self.spill(out, live_at_target, target_pc);
-        out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; } }");
+        out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; }");
+        let id = self.fa.fn_id;
+        if self.fa.start == Start::Entry && self.hints.graph_roots.contains_key(&id) {
+            let _ = write!(out, " ty_refill(&vm->funcs[{id}u]);");
+        }
+        out.push_str(" }");
+        if self.after_exit() {
+            out.push_str(" { ");
+            self.spill(out, live_at_target, target_pc);
+            let _ = write!(out, " return {}_loop_{id}(vm, fp, out_ret); }}", self.prefix);
+        }
     }
+}
+
+/// Targets of the backedges of `fa`.
+pub(crate) fn loop_headers(fa: &FuncAnalysis) -> BTreeSet<usize> {
+    fa.insts.iter().filter_map(|i| i.op.jump_target().filter(|&t| t <= i.pc)).collect()
+}
+
+/// Does ordinary code replace a loop of `fa` with a faster one? A method graph has no such loops.
+pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str) -> bool {
+    let mut grid = String::new();
+    for pc in &fa.cfg_label_pcs {
+        crate::append_loop::emit(&mut grid, &mut String::new(), module, fa, fa.pc_to_idx[pc], prefix);
+        crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+        let _ = crate::interval_search::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+    }
+    (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())
+        || !grid.is_empty()
+        || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
+        || !crate::indexed_walk::plan(fa).is_empty()
+        || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
+        || !loop_fast::plan(module, fa, prefix).is_empty()
+        // The field loop only binds behind a `this.m()` guard at the top.
+        || (matches!(fa.insts.get(..3).map(|i| (i[0].op, i[1].op, i[2].op)), Some((DecodedOp::LoadThis(_), DecodedOp::CallProp0 { .. }, DecodedOp::JFalse { .. })))
+            && crate::loop_opt_fields::find(fa).is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,25 +342,49 @@ pub(super) fn emit_function_inner(
     let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
-    let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
-    let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
-    let frame_backed = frame_backed(view, fa);
-    let field_loops = crate::loop_opt_fields::find_all(fa);
+    let field_loops = if fa.start == Start::Entry { crate::loop_opt_fields::find_all(fa) } else { Vec::new() };
     for fields in &field_loops {
-        fields.emit_helper(out, fa, prefix, fn_id, frame_backed);
+        fields.emit_helper(out, fa, prefix, fn_id, frame_backed(view, fa));
     }
+    let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512
+        || matches!(fa.start, Start::Exits(_));
+    let cold_attr = match fa.start {
+        // Its only caller is the cold copy, which would otherwise absorb the loop.
+        Start::Headers(_) => "__attribute__((noinline)) ",
+        _ if is_cold => "__attribute__((cold)) ",
+        _ => "",
+    };
+    // Frames that leave a method graph start in the middle, past the state these loops set up.
+    let at_entry = fa.start == Start::Entry;
     let _ = writeln!(
         out,
-        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_{}_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{",
+        match fa.start {
+            Start::Entry => "fn",
+            Start::Exits(_) => "resume",
+            Start::Headers(_) => "loop",
+        }
     );
-    // @ref LLP 0024#11-typed-tier-2026-12-12 — one entry check, else the ordinary body below
-    let _ = writeln!(
-        out,
-        "#ifdef TY_ROOT_{fn_id}\n    {{ int32_t _ty = ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}\n#endif"
-    );
-    if hints.spec_entries.is_some_and(|s| s.contains(&fn_id)) {
+    // @ref LLP 0024#33-static-whole-program-aot — one entry check, else the ordinary body below
+    if at_entry {
+        let _ = writeln!(
+            out,
+            "#ifdef WH_ROOT_{fn_id}\n    {{ int32_t _wh = wh_root_{fn_id}(vm, fp, out_ret); if (_wh != INT32_MIN) return _wh; }}\n#endif"
+        );
+    }
+    if at_entry && let Some(&sample_calls) = hints.graph_roots.get(&fn_id) {
+        if sample_calls {
+            let _ = writeln!(out, "    ty_call(&vm->funcs[{fn_id}u]);");
+        }
+        // @ref LLP 0024#11-typed-tier-2026-12-12 — nothing in the loops themselves looks for the graph
+        let _ = writeln!(out, "    if (__builtin_expect(TY_HOT(vm->funcs[{fn_id}u]), 0)) {{ int32_t _ty = {prefix}_ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}");
+    }
+    if at_entry && hints.spec_entries.is_some_and(|s| s.contains(&fn_id)) {
         crate::spec::emit_entry_hook(out, prefix, fn_id);
     }
+    let large_frame = frame_backed(view, fa);
+    // With registers in the frame, each of the many starts of this copy needs no reloads or PHIs.
+    let frame_backed = large_frame || matches!(fa.start, Start::Exits(_));
     let pgo_hot = feedback.is_some_and(|fb| {
         fb.ic_kinds
             .range((fn_id, 0)..=(fn_id, u8::MAX))
@@ -406,9 +405,9 @@ pub(super) fn emit_function_inner(
         && fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutByVal { .. }))
         && fa.insts.iter().any(|i| matches!(i.op, DecodedOp::Mul { .. } | DecodedOp::MulN { .. }
             | DecodedOp::Shl { .. } | DecodedOp::Shr { .. }));
-    let use_ool_helpers = frame_backed
-        || fa.meta.code_len > 4096
-        || (large_unselected && !indexed_loop && fa.meta.code_len > 128);
+    let use_ool_helpers = (large_unselected && !indexed_loop && fa.meta.code_len > 128)
+        || (!fa.has_loops && (large_frame || fa.meta.code_len > 4096))
+        || fa.meta.code_len > 8192;
     if use_ool_helpers {
         let _ = writeln!(out, "#define inline_truthy {prefix}_ool_truthy");
     }
@@ -491,7 +490,7 @@ pub(super) fn emit_function_inner(
         || call_count >= 10
         || fa.meta.code_len > 1536
         || (large_unselected && call_count >= 1);
-    let cse = plan_get_by_id_cse(fa, compact_ics, use_ool_helpers, feedback);
+    let cse = plan_get_by_id_cse(fa, compact_ics, use_ool_helpers || matches!(fa.start, Start::Exits(_)), feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
             out,
@@ -542,19 +541,39 @@ pub(super) fn emit_function_inner(
         entry_upval_regs: emit_call::compute_entry_upval_regs(fa),
     };
 
-    if let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
+    let starts = match &fa.start {
+        Start::Entry => &BTreeSet::new(),
+        Start::Exits(pcs) | Start::Headers(pcs) => pcs,
+    };
+    if fa.start != Start::Entry {
+        let _ = writeln!(out, "    switch (vm->cur_ip - vm->funcs[{fn_id}u].code) {{");
+        for &pc in starts {
+            let _ = write!(out, "        case {pc}: ");
+            let live = fa.live_in_at_pc(pc);
+            ctx.reload(out, live);
+            if !ctx.frame_backed {
+                // What the loop would know from the code before it.
+                for reg in live.iter().filter(|&reg| ctx.num_plan.is_num(fa.pc_to_idx[&pc], reg)) {
+                    let _ = write!(out, " if (r{reg} >= FIRST_TAG_BITS) __builtin_unreachable();");
+                }
+            }
+            let _ = writeln!(out, " goto start_{pc};");
+        }
+        out.push_str("        default: __builtin_unreachable();\n    }\n");
+    }
+    if fa.start == Start::Entry && let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
         crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
     }
 
     crate::recursive_literal::emit(out, view, fa);
-    let fold_call = crate::capture_group::argument_fold(out, &ctx);
-    if let Some(fields) = crate::loop_opt_fields::find(fa) { fields.entry(out, &ctx); }
+    let fold_call = if at_entry { crate::capture_group::argument_fold(out, &ctx) } else { None };
+    if at_entry && let Some(fields) = crate::loop_opt_fields::find(fa) { fields.entry(out, &ctx); }
     let field_resets = crate::loop_opt_fields::declare(out, &field_loops, &ctx);
     let mut scalar_done = None;
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
-        && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops && fold_call.is_none()
+        && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops && fold_call.is_none() && starts.is_empty()
         && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
     {
         2
@@ -625,6 +644,8 @@ pub(super) fn emit_function_inner(
                 walk.emit(out, &ctx);
             }
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
@@ -634,7 +655,7 @@ pub(super) fn emit_function_inner(
             if !captured {
                 emit_loop(out, cl, &mut helpers);
             }
-        } else if fa.has_loops && fa.label_pcs.contains(&pc) {
+        } else if at_entry && fa.has_loops && fa.label_pcs.contains(&pc) {
             crate::method_chain::region::emit(out, &ctx, inst_idx);
             crate::loop_opt::affine::packed::emit(out, &ctx, inst_idx);
             crate::loop_opt_regexp::emit(out, &ctx, inst_idx);
@@ -660,7 +681,11 @@ pub(super) fn emit_function_inner(
         for fields in &field_loops {
             fields.emit_at(out, fa, prefix, fn_id, frame_backed, inst, &field_resets);
         }
-        if scalar_done.is_none() && literal_end.is_none() && let Some((s, span)) = crate::scalar_object::at(&ctx,inst_idx)
+        if starts.contains(&pc) {
+            // Every cache above is still empty here, which its users check.
+            let _ = writeln!(out, "start_{pc}: ;");
+        }
+        if at_entry && scalar_done.is_none() && literal_end.is_none() && let Some((s, span)) = crate::scalar_object::at(&ctx,inst_idx)
             .or_else(|| crate::capture_group::at(&ctx, inst_idx)) {
             out.push_str(&s);
             scalar_done = Some((inst_idx,inst_idx+span));
@@ -1294,6 +1319,10 @@ fn emit_inst(
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }}");
             } else {
+                if bid == 254 && argc == 3 {
+                    let args = base + 2;
+                    let _ = write!(out, "    if (!ibex_aot_try_char_apply(vm, cage, r{base}, r{args}, &r{dst})) ");
+                }
                 let _ = write!(out, "    {{ ");
                 ctx.spill(out, live_in, pc);
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
