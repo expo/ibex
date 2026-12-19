@@ -1130,36 +1130,6 @@ int ibex_try_call_native_or_cap_fast(
     if (nbid == BID_INVOKE_HOST_CAP) {
         return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
     }
-    if (nbid == BID_MATH_SQRT && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(sqrt(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_ABS && argc == 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(fabs(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_FLOOR && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(floor(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_CEIL && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_TRUNC && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(trunc(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_IMUL && argc >= 2u && args[0] < FIRST_TAG_BITS && args[1] < FIRST_TAG_BITS) {
-        int32_t ia = js_to_i32(u64_to_f64(args[0])), ib = js_to_i32(u64_to_f64(args[1]));
-        *out_res = f64_to_u64((double)(int32_t)((uint32_t)ia * (uint32_t)ib));
-        return 1;
-    }
-    if (nbid == BID_MATH_CLZ32 && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        uint32_t u = (uint32_t)js_to_i32(u64_to_f64(args[0]));
-        *out_res = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
-        return 1;
-    }
     if ((nbid == BID_STRING_INDEX_OF || nbid == BID_STRING_INCLUDES) && argc == 1u) {
         /* @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — top-level 1-arg indexOf/includes */
         if (ibex_try_str_indexof_1(cage, nbid, tv, args[0], out_res)) return 1;
