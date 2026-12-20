@@ -14314,3 +14314,30 @@ The JIT can now return an own field after a verified method updates the object i
 Each mini ran 15 balanced three-build rounds of fixed work and 60 of applications. In a separate 36 rounds per mini, enabling both paths on the same binary cut Richards CPU by **5.14%** (−5.39 to −4.96%). Enabling the wrapper path on top of the direct path saved 1.92% (−2.06 to −1.71%). Retired instructions fell from 15.79 to 15.05 billion. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. The 95% intervals resample complete rotations within each host 4,000 times.
 
 RayTrace took 0.56% more CPU than on the parent. On 450b the application total was +0.03% (−0.12 to +0.38%). In 160 additional rounds with two copies of each build, none of the three applications rechecked showed a clear increase. See `armReturnedField` in the [raw results](results-js-engines-m6-jit-followup.json) and the [ARM64](../issues/20261219-recover-m6-regexp-and-application-time.md) and [Linux](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) regression logs.
+
+## Comparing enumerable fields on macOS ARM64
+
+The JIT can use the existing AOT check to compare fields on two records without allocating temporary key arrays. On React TSX, enabling this path reduced CPU by **2.69%** (95% interval −3.14 to −2.32%) in 126 balanced three-way rounds per mini. Retired instructions fell from 199.2 to 191.0 million on D and from 198.4 to 189.7 million on F. D had enough concurrent activity that its timing interval alone included zero.
+
+| Process CPU on two M6 minis | vs. parent `c6ee1eda` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| React TSX | −2.53% (−3.20 to −2.20%) | −2.54% (−2.92 to −1.91%) |
+| All 13 applications | −0.22% (−0.49 to −0.07%) | −0.53% (−0.77 to −0.30%) |
+| All eight fixed V8 workloads | −0.52% (−0.94 to −0.15%) | −9.13% (−9.45 to −8.78%) |
+
+Each mini ran 48 balanced application rounds and 12 fixed-work rounds with identical answers and fuel. NavierStokes used 0.62% more CPU than on the parent. Async SSE used 0.93% more than on the fixed baseline. The Linux x86-64 build on 450b passed 63 application rounds and 15 fixed rounds. No individual CPU increase over the parent excluded zero there. This path is disabled on x86-64, so small shifts there may reflect build layout. The [raw data](results-js-engines-m6-jit-followup.json) are under `armRecordComparison`.
+
+## Batching interpreter array and character scans on ARM64
+
+The interpreter can skip runs of nullish array entries and count or copy consecutive ASCII characters. Each row below measures process CPU with the JIT compiled out. Across 210 balanced three-build rounds, all 13 applications took **10.02% less CPU** than at the fixed baseline. The incremental improvement was 2.18%.
+
+| Workload | vs. parent `1c6e0565` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| GraphQL | −3.66% (−4.97 to −1.96%) | −7.86% (−9.85 to −6.51%) |
+| MessagePack, XML and CSV | −9.86% (−11.22 to −7.50%) | −9.57% (−11.21 to −8.43%) |
+| All 13 applications | −2.18% (−2.76 to −1.30%) | −10.02% (−10.57 to −8.88%) |
+| All eight fixed V8 workloads | −1.51% (−6.61 to +2.30%) | −0.32% (−2.96 to +0.78%) |
+
+The initial comparison ran 69 application rounds and six fixed V8 rounds on each of E and F. E repeated 72 and six. CPU reductions across the three application runs were 2.31%, 2.26% and 2.02%. The intervals use complete rotations within each run. Shared builds made the V8 results especially variable.
+
+In 52 separate four-way rounds on F the array scan alone reduced GraphQL CPU by 5.02%. The ASCII path alone reduced protocol CPU by 8.10%. With both enabled the median instruction counts fell from 587 to 561 million and from 906 to 812 million, respectively. All answers and fuel totals matched. JIT builds on the Mac and on Linux x86-64 remained byte-identical to their parent. See `interpreterArrayScans` in the [raw data](results-js-engines-m6-jit-followup.json).

@@ -332,6 +332,12 @@ L_jless_body: {
     if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
         if (u64_to_f64(a) < u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+            if (sh_rel <= -ASCII_PATH && ip[sh_rel] == OP_GET_BY_ID8 && !vm->gc_stress) {
+                const uint8_t *next = ascii_rows(vm, cage, ics, regs, ip, ip + sh_rel, &budget);
+                NEXT_AT(next);
+            }
+#endif
 #ifdef IBEX_JIT
             /* @ref LLP 0032.003#2.3 — dense reductions enter on the first successful
              * forward check. The method-loop backedge above already paid its tick. */
@@ -393,6 +399,14 @@ L_jstrict_eq_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0032.003#2.3 — forward entry before a pair of key scans. */
+        if (sh_rel > 0 && ip[sh_rel] == OP_GET_GLOBAL_BY_ID8 && vm->jit_loops) {
+            ip += sh_rel;
+            sh_u32 = fp->fn_id;
+            goto L_try_jit_region;
+        }
+#endif
         NEXT_AT(ip + sh_rel);
     }
 #ifdef IBEX_JIT

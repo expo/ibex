@@ -37,6 +37,7 @@ mod ascii_decode;
 mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
+pub use record_diff::record_comparison;
 pub mod loop_opt;
 pub mod loop_opt_call;
 mod interval_search;
