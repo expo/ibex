@@ -30,7 +30,12 @@ pub(crate) fn next_serial() -> u32 {
 pub unsafe extern "C" fn ibex_aot_ty_allowed(state: *const VmState, observe_args: u32) -> u32 {
     let vm = unsafe { &*((*state).vm_ptr.cast::<Vm>()) };
     if observable_boundary(vm) { return 0; }
-    if observe_args == 0 { return vm.aot_serial; }
+    if observe_args == 0 { vm.aot_serial } else { arguments_allowed(vm) }
+}
+
+#[cold]
+#[inline(never)]
+fn arguments_allowed(vm: &Vm) -> u32 {
     // TagArgumentsObj reads Array.prototype.values. A missing property,
     // inherited lookup or getter must run at the original instruction.
     let Some(atom) = vm.roots.atoms.lookup("values") else { return 0 };
@@ -64,6 +69,7 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
         return 0;
     }
     vm.slow_budget_cnt += 1;
+    vm.heap.release_stale_old_pages();
     let spent = vm.state.fuel_slice_granted.saturating_sub(budget);
     vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(spent as u64);
     vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;

@@ -744,6 +744,8 @@ impl Heap {
         if (template.len() & 7) != 0 || (old_bytes.len() & 7) != 0 {
             return Err(OutOfMemory);
         }
+        // The image may land in pages kept from the last major collection.
+        self.release_old_pages();
         unsafe {
             let base = self.cage.base_ptr();
             core::ptr::copy_nonoverlapping(template.as_ptr(), base, template.len());
@@ -753,6 +755,8 @@ impl Heap {
         self.old_in_b = old_in_b;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
+        self.direct = Default::default();
+        debug_assert_eq!(self.retained_old_bytes(), 0);
         self.reset_growth_after_compaction();
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
@@ -952,7 +956,8 @@ impl Heap {
         if self.is_poisoned() || ptr.is_null() || (off & 7) != 0 {
             return None;
         }
-        let live_np = if live_nursery_ptr >= self.nursery_start
+        let young = self.young_start();
+        let live_np = if live_nursery_ptr >= young
             && live_nursery_ptr <= self.nursery_end
             && (live_nursery_ptr & 7) == 0
         {
@@ -967,7 +972,7 @@ impl Heap {
             self.live_cells.borrow_mut().validate_in_regions(
                 base,
                 self.template_ptr,
-                self.nursery_start,
+                young,
                 nursery_lim,
                 old_start,
                 self.old_ptr,

@@ -498,3 +498,215 @@ fn adaptive_nursery_follows_survival_within_its_reserve() {
     heap.collect_major(&mut VecRoots(vec![])).unwrap();
     assert_eq!((size(&heap), heap.nursery_dirty_bytes()), (4 * MB, 0));
 }
+
+// @ref LLP 0004#direct-windows — whole windows stay in place while samples survive
+#[test]
+fn surviving_cells_are_born_in_the_old_space() {
+    let mut heap = Heap::new_with_adaptive_nursery(512 << 20).unwrap();
+    heap.gc_stress = false;
+    let mut roots = VecRoots(vec![]);
+    // Fill the current window with boxes and keep `keep` of every 8. Return whether it was direct.
+    let window = |heap: &mut Heap, roots: &mut VecRoots, keep: u32| {
+        let direct = heap.young_start() != heap.nursery_start;
+        let first = roots.0.len();
+        let mut n = 0;
+        while let Some(p) = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()) {
+            // SAFETY: this new cell has exactly this layout.
+            unsafe {
+                heap.ptr_to_raw(p).cast::<BoxedDoubleCell>().write(BoxedDoubleCell {
+                    header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                    value: f64::from(n) + 0.5,
+                });
+            }
+            assert_eq!(heap.is_nursery(p), !direct);
+            if n % 8 < keep {
+                roots.0.push(Value::from_cell(p));
+            }
+            n += 1;
+        }
+        let before = heap.charged_bytes();
+        let addresses: Vec<_> = roots.0[first..].iter().map(|v| v.raw()).collect();
+        heap.collect_minor(roots).unwrap();
+        if direct {
+            assert_eq!(heap.charged_bytes(), before);
+            assert!(roots.0[first..].iter().map(|v| v.raw()).eq(addresses));
+        }
+        let kept = (0..n).filter(|n| n % 8 < keep);
+        for (v, n) in roots.0[first..].iter().zip(kept) {
+            // SAFETY: the root names a live box written above.
+            let value = unsafe { (*heap.ptr_to_raw(v.as_ptr().unwrap()).cast::<BoxedDoubleCell>()).value };
+            assert_eq!(value, f64::from(n) + 0.5);
+        }
+        direct
+    };
+    // One sample pays for one window, the next for two, then four.
+    let seen: Vec<_> = (0..10).map(|_| window(&mut heap, &mut roots, 8)).collect();
+    assert_eq!(seen, [false, true, false, true, true, false, true, true, true, true]);
+    // The first sample that dies ends it.
+    assert!(!window(&mut heap, &mut roots, 1));
+    assert!((0..3).all(|_| !window(&mut heap, &mut roots, 1)));
+    assert!(!window(&mut heap, &mut roots, 8));
+    // A major collection in an open window moves its cells like any other.
+    let p = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()).unwrap();
+    assert!(!heap.is_nursery(p));
+    // SAFETY: this new cell has exactly this layout.
+    unsafe {
+        heap.ptr_to_raw(p).cast::<BoxedDoubleCell>().write(BoxedDoubleCell {
+            header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+            value: 7.5,
+        });
+    }
+    roots.0 = vec![Value::from_cell(p)];
+    heap.collect_major(&mut roots).unwrap();
+    assert_eq!(heap.young_start(), heap.nursery_start);
+    assert_eq!(heap.old_space_usage().0, size_of::<BoxedDoubleCell>());
+    let p = roots.0[0].as_ptr().unwrap();
+    // SAFETY: the major collection forwarded the root to the live copy.
+    assert_eq!(unsafe { (*heap.ptr_to_raw(p).cast::<BoxedDoubleCell>()).value }, 7.5);
+}
+
+// @ref LLP 0004#retired-old-space — only an adaptive heap with close major collections keeps pages
+#[test]
+fn close_major_collections_keep_the_pages_they_leave() {
+    for adaptive in [false, true] {
+        let mut heap = if adaptive { Heap::new_with_adaptive_nursery(64 << 20) } else { Heap::new(64 << 20) }.unwrap();
+        heap.gc_stress = false;
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            let p = heap.try_alloc_old(1 << 20).unwrap();
+            // SAFETY: the new allocation holds this header and its capacity.
+            unsafe {
+                heap.ptr_to_raw(p).cast::<DoubleArrayCell>().write(DoubleArrayCell {
+                    header: CellHeader::new(CellKind::DoubleArray, 0, 0, (1 << 17) - 2),
+                    len: 0,
+                    pad: 0,
+                });
+            }
+            heap.collect_major(&mut VecRoots(vec![])).unwrap();
+            kept.push(heap.retained_old_bytes() >= 1 << 20);
+        }
+        assert_eq!(kept, [false, adaptive, adaptive]);
+        heap.release_stale_old_pages();
+        assert_eq!(heap.retained_old_bytes() > 0, adaptive);
+        heap.release_old_pages();
+        assert_eq!(heap.retained_old_bytes(), 0);
+    }
+}
+
+fn retaining_heap() -> Heap {
+    let mut heap = Heap::new_with_adaptive_nursery(64 << 20).unwrap();
+    heap.gc_stress = false;
+    heap
+}
+
+fn old_box(heap: &mut Heap, value: f64) -> HeapPtr32 {
+    let p = heap.try_alloc_old(size_of::<BoxedDoubleCell>()).unwrap();
+    // SAFETY: the new allocation has exactly this layout.
+    unsafe {
+        heap.ptr_to_raw(p).cast::<BoxedDoubleCell>().write(BoxedDoubleCell { header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0), value });
+    }
+    p
+}
+
+// @ref LLP 0004#retired-old-space — busy majors keep what the last cycle used, not an earlier peak
+#[test]
+fn retained_pages_follow_the_last_cycle_down() {
+    let mut heap = retaining_heap();
+    let mut kept = Vec::new();
+    for mb in [8, 8, 1, 1, 1] {
+        for _ in 0..mb {
+            heap.try_alloc_old(1 << 20).unwrap();
+        }
+        heap.collect_major(&mut VecRoots(vec![])).unwrap();
+        kept.push(heap.retained_old_bytes() >> 20);
+    }
+    // Both spaces hold 8 MiB after the large cycles. Two small cycles later neither does.
+    assert!(kept[1] >= 8, "{kept:?}");
+    assert!(kept[4] <= 3, "{kept:?}");
+}
+
+// @ref LLP 0004#retired-old-space — a restored image must not lie in pages a later release drops
+#[test]
+fn restoring_an_image_returns_retained_pages_first() {
+    let mut heap = retaining_heap();
+    for _ in 0..2 {
+        heap.try_alloc_old(1 << 20).unwrap();
+        old_box(&mut heap, 1.5);
+        heap.collect_major(&mut VecRoots(vec![])).unwrap();
+    }
+    assert!(heap.retained_old_bytes() > 0);
+    let template = heap.template_snapshot().to_vec();
+    let image = BoxedDoubleCell { header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0), value: 2.25 };
+    // SAFETY: a plain value read as its bytes.
+    let bytes = unsafe { core::slice::from_raw_parts((&image as *const BoxedDoubleCell).cast::<u8>(), size_of::<BoxedDoubleCell>()) };
+    // The half the last major collection left, whose pages are kept.
+    let retired = heap.old_start_for(heap.old_ptr < heap.old_start_for(true));
+    let at = heap.restore_template_regions(&template, retired, bytes, &[]).unwrap();
+    assert_eq!(at, retired);
+    assert_eq!(heap.retained_old_bytes(), 0);
+    heap.release_stale_old_pages();
+    // SAFETY: the restored image starts with this cell.
+    assert_eq!(unsafe { (*heap.ptr_to_raw(HeapPtr32::new(at)).cast::<BoxedDoubleCell>()).value }, 2.25);
+}
+
+// @ref LLP 0004#direct-windows — a large cell joins the window, and the barrier still guards both after it closes
+#[test]
+fn window_cells_stay_old_and_keep_young_values_alive() {
+    let mut heap = Heap::new_with_adaptive_nursery(512 << 20).unwrap();
+    heap.gc_stress = false;
+    let reserve = heap.nursery_dirty_bytes().max(DEFAULT_NURSERY_BYTES as usize * 8);
+    // A nursery that survives whole opens a window.
+    let mut roots = VecRoots(vec![]);
+    while let Some(p) = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()) {
+        // SAFETY: this new cell has exactly this layout.
+        unsafe { heap.ptr_to_raw(p).cast::<BoxedDoubleCell>().write(BoxedDoubleCell { header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0), value: 0.5 }) };
+        roots.0.push(Value::from_cell(p));
+    }
+    heap.collect_minor(&mut roots).unwrap();
+    assert_ne!(heap.young_start(), heap.nursery_start, "no window opened");
+    assert!(heap.nursery_dirty_bytes() <= reserve);
+    roots.0.clear();
+    // Too large for the nursery: placed behind the cells of the window.
+    let cap = (heap.nursery_cell_limit() / 4) as u32 + 1024;
+    let window_top = heap.nursery_ptr;
+    let arr = heap.alloc_gc(sv_array_size(cap), &mut roots).unwrap();
+    assert!(arr.raw() >= window_top && !heap.is_nursery(arr));
+    // SAFETY: the new array has room for its header and `cap` values.
+    unsafe {
+        let raw = heap.ptr_to_raw(arr);
+        raw.cast::<SmallValueArrayCell>().write(SmallValueArrayCell { header: CellHeader::new(CellKind::SmallValueArray, 0, 0, cap), len: cap, pad: 0 });
+        let slots = raw.add(size_of::<SmallValueArrayCell>()).cast::<SmallValue>();
+        for i in 0..cap as usize { slots.add(i).write(SmallValue::NULL); }
+    }
+    let boxed = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()).unwrap();
+    assert!(boxed.raw() > arr.raw() && !heap.is_nursery(boxed));
+    // SAFETY: this new cell has exactly this layout.
+    unsafe { heap.ptr_to_raw(boxed).cast::<BoxedDoubleCell>().write(BoxedDoubleCell { header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0), value: 3.5 }) };
+    roots.0 = vec![Value::from_cell(arr), Value::from_cell(boxed)];
+    // Close the window. A cell kept in its first half lets the next sample decide on its own.
+    while heap.young_start() != heap.nursery_start {
+        heap.collect_minor(&mut roots).unwrap();
+    }
+    assert_eq!(roots.0.iter().map(|v| v.raw()).collect::<Vec<_>>(), [Value::from_cell(arr).raw(), Value::from_cell(boxed).raw()]);
+    // A young value stored into the old array survives through the remembered set alone.
+    let young = heap.try_alloc_nursery(size_of::<BoxedDoubleCell>()).unwrap();
+    assert!(heap.is_nursery(young));
+    // SAFETY: this new cell has exactly this layout, and slot 7 lies inside the array.
+    unsafe {
+        heap.ptr_to_raw(young).cast::<BoxedDoubleCell>().write(BoxedDoubleCell { header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0), value: 9.75 });
+        heap.ptr_to_raw(arr).add(size_of::<SmallValueArrayCell>()).cast::<SmallValue>().add(7).write(SmallValue::from_boxed_double(young));
+    }
+    heap.write_barrier_ptr(arr, young);
+    heap.collect_minor(&mut roots).unwrap();
+    // SAFETY: the array and the box did not move, and slot 7 holds the promoted copy.
+    unsafe {
+        let moved = heap.ptr_to_raw(arr).add(size_of::<SmallValueArrayCell>()).cast::<SmallValue>().add(7).read().as_ptr().unwrap();
+        assert!(!heap.is_nursery(moved));
+        assert_eq!((*heap.ptr_to_raw(moved).cast::<BoxedDoubleCell>()).value, 9.75);
+        assert_eq!((*heap.ptr_to_raw(boxed).cast::<BoxedDoubleCell>()).value, 3.5);
+        assert_eq!((*heap.ptr_to_raw(arr).cast::<SmallValueArrayCell>()).len, cap);
+    }
+    // The full first nursery was touched. A minor collection of the smaller sample does not make it clean.
+    assert!(heap.nursery_dirty_bytes() >= DEFAULT_NURSERY_BYTES as usize, "{}", heap.nursery_dirty_bytes());
+    assert!(heap.direct_windows > 0);
+}

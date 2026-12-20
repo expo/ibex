@@ -228,11 +228,6 @@ static uint8_t ty_xok[TY_NC+1], ty_iok[TY_NC+1];
 static uint8_t ty_map[TY_MAP], ty_ec[TY_NE], ty_sl[TY_NE][TY_NF], ty_ad[TY_NE][TY_NF];
 static uint16_t ty_en[TY_NE];
 static uint32_t ty_sh[TY_NE], ty_ne = 1;
-/* Four recently used shapes per family class, as masked-header key and tolerance (like
-   `ty_s`) plus slots: typed functions load them into locals and compare in registers. */
-static uint64_t ty_hs[TY_NC+1][4], ty_hk[TY_NC+1][4];
-static uint8_t ty_hl[TY_NC+1][4][TY_NF];
-static uint32_t ty_hr[TY_NC+1];
 /* Typed calls stop nesting at this frame. */
 static CallFrame *ty_top;
 ",
@@ -494,15 +489,23 @@ static CallFrame *ty_top;
             deps.len()
         );
         let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
+        // A full nursery has no room for fractional arguments. It is no wrong guess, so the next call tries again.
+        // As many arguments as entry takes: more than that, and it refuses anyway.
+        let params = if plan.varargs.contains_key(&id) { let lim = fa.meta.num_regs.min(16); format!("(fp->argc<{lim}u?fp->argc:{lim}u)") } else { fa.meta.num_params.to_string() };
+        // A pass of a loop costs one unit of fuel. The price of an entry was measured on walks of up to 16 instructions.
+        let pass = fa.insts.iter().filter_map(|i| {
+            let top = fa.insts.binary_search_by_key(&i.op.jump_target().filter(|&t| t <= i.pc)?, |j| j.pc).ok()?;
+            Some(fa.insts[top..].iter().take_while(|j| j.pc <= i.pc).count() / 8)
+        }).min().unwrap_or(1).clamp(1, 8);
         let _ = writeln!(
             out,
             "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
-    if(!TY_LOCK())return INT32_MIN;
+    if(ty_no_room(vm,fp->regs,{params})||!TY_LOCK())return INT32_MIN;
     uint64_t fuel=ty_fuel(vm);
     ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    ty_settle(&vm->funcs[{id}],st,ty_fuel(vm)-fuel);
+    ty_settle(&vm->funcs[{id}],st,(ty_fuel(vm)-fuel)*{pass}u);
     TY_UNLOCK();
     return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"
@@ -571,7 +574,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                     "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[16]; uint32_t argc=fp->argc;
     if(argc>{lim}u||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}))return INT32_MIN;
-    for(uint32_t i=0;i<argc;i++)if(!pack_sv_noalloc(fp->regs[i],&a[i]))return INT32_MIN;
+    for(uint32_t i=0;i<argc;i++)if(!try_pack_sv_fast(vm,vm->cage_base,fp->regs[i],&a[i]))return INT32_MIN;
     {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,argc):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,argc);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
@@ -580,7 +583,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                 );
             } else {
                 let np = fa.meta.num_params.max(1);
-                let args: String = (0..fa.meta.num_params).map(|k| format!("||!pack_sv_noalloc(fp->regs[{k}],&a[{k}])")).collect();
+                let args: String = (0..fa.meta.num_params).map(|k| format!("||!try_pack_sv_fast(vm,vm->cage_base,fp->regs[{k}],&a[{k}])")).collect();
                 let _ = writeln!(
                     out,
                     "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
@@ -596,7 +599,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
             }
             continue;
         }
-        let args: String = (0..fa.meta.num_params).map(|k| format!("||!pack_sv_noalloc(fp->regs[{k}],&a[{k}])")).collect();
+        let args: String = (0..fa.meta.num_params).map(|k| format!("||!try_pack_sv_fast(vm,vm->cage_base,fp->regs[{k}],&a[{k}])")).collect();
         let mut pchecks = String::new();
         if let Some(pfs) = plan.param_facts.get(&id) {
             for (k, &m) in pfs.iter().enumerate() {

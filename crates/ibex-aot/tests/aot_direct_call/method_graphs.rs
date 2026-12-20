@@ -1120,3 +1120,47 @@ fn method_graph_leaves_arrays_whose_stores_are_special() {
         "a = [1, 2, , 4]; Object.defineProperty(Array.prototype, 2, { configurable: true, get: function() { return 9; }, set: function(v) { log += v; } });",
     ), 0, 1);
 }
+
+// @ref LLP 0024#112-classes-and-allocation — two names of one object see a field that one of them adds
+#[test]
+fn method_graph_walks_nodes_that_grow_by_fractional_keys() {
+    check_graph("graph_fraction_keys", &(unused() + r#"
+        function Node(key) { this.key = key; }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+        function Tree() { this.root = new Node(0.5); }
+        Tree.prototype.add = function(key) {
+            var p = this.root, q = p;
+            while (true) {
+                if (key < p.key) {
+                    if (!p.left) { q.left = new Node(key); return p.left.key; }
+                    p = p.left; q = p;
+                } else if (key > p.key) {
+                    if (!p.right) { q.right = new Node(key); return p.right.key; }
+                    p = p.right; q = p;
+                } else return -1;
+            }
+        };
+        function shape(n) { return n ? "(" + Object.keys(n).join() + shape(n.left) + shape(n.right) + ")" : "-"; }
+        var t = new Tree(), x = 0.37;
+        for (var i = 0; i < 40; i++) { x = x * 3.7 * (1 - x); console.log(t.add(x), t.add(x)); }
+        console.log(t.add(NaN), t.add(0.5), t.add(2), t.add("0.75"), shape(t.root));
+    // Ordinary code makes each of the four transitions first. The string key is the fifth exit.
+    "#), 79, 5);
+}
+
+// @ref LLP 0024#111-entry — one unit of fuel pays for more work in a long loop body
+#[test]
+fn method_graph_entry_price_follows_the_loop_body() {
+    let credit = |body: &str| {
+        let source = format!("{}
+            function A() {{ this.n = 0; this.m = 0; }}
+            A.prototype.run = function(k) {{ while (this.n < k) {{ {body} }} return this.m; }};
+            console.log(new A().run(3));", unused());
+        let c = ibex_aot::emit_c_module(&compile_script(&source)).unwrap();
+        let (_, rest) = c.split_once("ty_fuel(vm)-fuel)*").unwrap();
+        rest.split_once('u').unwrap().0.parse::<u32>().unwrap()
+    };
+    assert_eq!(credit("this.n = this.n + 1;"), 1);
+    assert!(credit(&format!("this.n = this.n + 1; {}", "if (this.m < k) this.m = this.m + this.n;".repeat(5))) > 1);
+}
