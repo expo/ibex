@@ -216,7 +216,10 @@
                     _Static_assert((ETAG_SYMBOL | (UINT64_C(1) << 47)) == ETAG_HOST_CAP,
                                    "symbol and capability tags");
                     uint32x4_t ids = vceqq_u32(tags, vdupq_n_u32(STAG_SYM_OR_CAP));
-                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) break;
+                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) {
+                        ibex_expand_four(cage, src + (size_t)i * 4u, dst + i);
+                        continue;
+                    }
                     uint32x4_t cap = vshlq_n_u32(vandq_u32(values, vdupq_n_u32(8u)), 12);
                     uint32x4_t tag = vorrq_u32(vdupq_n_u32((uint32_t)(ETAG_SYMBOL >> 32)), cap);
                     high = vbslq_u32(ids, tag, high);
@@ -776,6 +779,20 @@
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
             }
+            /* @ref LLP 0007.019#2.5 — use the evaluated method and argument.
+             * The helper may already have reserved a box on a miss, so go
+             * straight to the normal Rust call without a second attempt. */
+            if ((uint8_t)header == CELL_NATIVE_FN && bid == BID_ARRAY_PUSH) {
+                uint64_t result;
+                if (ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
+            }
 #endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
@@ -787,7 +804,29 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
+            }
+        }
+#elif defined(IBEX_DIRECT_METHOD_CALLS)
+        /* @ref LLP 0007.019#2.5 — check the saved function after argument
+         * evaluation. A declined push may have reserved a number box. */
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && (bid == BID_OBJECT_KEYS || bid == BID_ARRAY_PUSH)) {
+                uint64_t result;
+                int hit = bid == BID_OBJECT_KEYS ?
+                    ibex_try_call_builtin_extra(vm, cage, bid, &a0, 1, &result) :
+                    ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result);
+                if (hit) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
             }
         }
 #endif
@@ -880,7 +919,7 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS2);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif

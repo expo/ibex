@@ -2,6 +2,191 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Interpreter builds on December 20, 2026
+
+The [Map key scan](js-engines-m6.md#scanning-map-keys-in-the-arm64-interpreter) passed both release VM library builds with Exact’s features listed below. The stripped Android CLI grew by 5,264 bytes to 3,582,312 bytes and retained 16 KiB alignment. We measured execution on the M6 Macs only.
+
+Both release VM libraries passed again with the [edit-distance loop](js-engines-m6.md#byte-backed-edit-distance-in-the-interpreter) and the same feature sets below. The stripped Android CLI grew by 6,208 bytes to 3,577,048 bytes. All load segments retained 16 KiB alignment. This measures the CLI separately from Exact. The MiniSearch timings are from macOS.
+
+With [reuse of completed bytecode checks](js-engines-m6.md#reusing-completed-bytecode-checks-in-the-interpreter), the same iOS and Android library builds passed again. The stripped Android CLI was 3,570,840 bytes with 16 KiB load segment alignment. The CLI size excludes Exact. No new device timings were collected.
+
+We cross-compiled the release VM with [native calls and literal suffixes](js-engines-m6.md#native-calls-and-literal-suffixes-without-a-jit) for `aarch64-apple-ios` and `aarch64-linux-android` with Rust 1.100.1, the iPhoneOS 27.3 SDK and the Android r27b NDK at API level 26. Both dependency trees selected `default`, `host-time-zone`, `laser-vm-simd` and `web-apis` for the VM. They excluded JIT, Node-API, libuv and the Ibex compiler. These checks cover library builds. The new Exact shop measurements were on macOS. The Android device results below still cover the earlier pin.
+
+## Exact at 3f34bf27
+
+[Exact updated both lockfiles](https://github.com/expo/exact/commit/f5af465403a588419edbc24fd94caeecae9633be) to [Ibex `3f34bf27`](https://github.com/expo/ibex/commit/3f34bf271f269bed55fb3bcfb6a7e9ec55186cf5). At [Exact `ddebe9cf`](https://github.com/expo/exact/commit/ddebe9cf638356db510d617293aa036adf70ffd3), we repeated the locked dependency check below. The Ibex packages and features matched the previous pin on both Android targets and the iOS session. All three still exclude the JIT, Node-API, libuv and the compiler. The Pixel timings below are for `eb230598`.
+
+## Android at Exact’s eb230598 pin
+
+**Keep the interpreter on Android for Exact rendering.** In a repeat at the version Exact adopted, the experimental JIT compiled zero functions for the shop page, native React TSX and React server rendering. For these three applications the JIT increased mean peak resident memory by 6.4% on Pixel 5 and 6.8% on Pixel 10a. Elapsed time rose by 3.3% on Pixel 5. The Pixel 10a estimate was +3.1%, with an interval spanning zero.
+
+On the shop page alone, enabling the JIT increased in-app time by 8.7% (+2.1 to +17.7%) and 3.7% (+1.5 to +5.8%), respectively. Across all 13 applications the JIT reduced total elapsed time by 5.0% and 4.0%. MiniSearch and Delaunay/RBush accounted for that gain. With those two workloads removed, elapsed time increased on Pixel 5 and the Pixel 10a result was inconclusive.
+
+[Exact #7223](https://github.com/expo/exact/pull/7223) moved both the workspace and Test262 lockfiles to [Ibex `eb230598`](https://github.com/expo/ibex/commit/eb230598adfbd4f3bef810cd5325392e8a751203). We checked the normal dependencies at the [merged revision](https://github.com/expo/exact/commit/117ec954ad7cee6b7cf87c5dc0d1e24906790c74) with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. We selected `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. Each includes the interpreter with SIMD, host time zones and web APIs. All three exclude the JIT, Node-API, libuv and the compiler.
+
+We repeated the dependency check at [Exact `570d1c4a`](https://github.com/expo/exact/commit/570d1c4a16c5d69a9ba41a264ec96912e099d8be) and [Exact `6c5f3184`](https://github.com/expo/exact/commit/6c5f3184072e4d38832b315f5e840b26880a4a6e). Both lockfiles still pin `eb230598`. The three targets use only `ibex-bc`, `ibex-heap`, `ibex-seam`, `ibex-value` and `ibex-vm` from Ibex, with the same features. The Pixel timings below are from the original measurement at `eb230598`.
+
+| Experimental JIT versus interpreter | Pixel 5, Android 14 | Pixel 10a, Android 16 |
+|---|---:|---:|
+| Shop and React, elapsed | +3.3% (+0.2 to +10.1) | +3.1% (−0.9 to +5.0) |
+| Shop and React, CPU | +1.8% (−1.0 to +8.6) | +3.8% (−0.4 to +5.0) |
+| Shop and React, mean peak RSS | +6.4% (+6.2 to +6.7) | +6.8% (+6.6 to +7.1) |
+| Shop and React, in-app time | +6.2% (+1.8 to +8.7) | +3.7% (−1.6 to +6.7) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.8% (−36.6 to −32.7) | −31.1% (−32.2 to −29.9) |
+| Remaining 11 applications, elapsed | +3.6% (+0.7 to +5.1) | +3.7% (−1.1 to +7.2) |
+| All 13 applications, elapsed | −5.0% (−7.4 to −4.0) | −4.0% (−6.9 to −1.5) |
+| All 13 applications, CPU | −5.3% (−7.9 to −4.1) | −4.6% (−6.7 to −3.2) |
+| All 13 applications, mean peak RSS | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.2) |
+
+### Elapsed time by application at eb230598
+
+The counts come from untimed JIT probes and were identical on the two phones. A negative change favors the JIT.
+
+| Application | Compiled functions | Pixel 5 | Pixel 10a |
+|---|---:|---:|---:|
+| async-sse-pipeline | 0 | −0.5% (−8.6 to +4.6) | +0.7% (−1.7 to +3.3) |
+| css-linter-postcss | 5 | +5.1% (+2.8 to +12.8) | +5.0% (+3.4 to +6.2) |
+| edge-api-hono | 0 | +2.7% (−6.5 to +6.0) | −1.0% (−5.8 to +3.3) |
+| exact3-shop-page | 0 | +8.7% (+0.5 to +17.6) | +1.7% (−1.6 to +3.5) |
+| graphql-engine | 2 | +4.6% (+0.7 to +9.1) | +3.0% (+1.5 to +4.5) |
+| prettier-format-js | 17 | +6.8% (+4.7 to +10.1) | +3.2% (+2.4 to +4.8) |
+| protocols-msgpack-xml-csv | 10 | −4.4% (−7.9 to −1.2) | −4.1% (−4.9 to −3.1) |
+| react-dom-ssr | 0 | +2.1% (−1.8 to +10.3) | +5.1% (+3.0 to +6.8) |
+| react-tsx-native | 0 | +5.5% (−1.7 to +9.2) | +3.2% (+2.2 to +4.8) |
+| search-etl-minisearch | 4 | −33.2% (−34.5 to −31.9) | −23.0% (−23.9 to −22.2) |
+| server-access-log | 0 | +2.2% (−3.4 to +9.7) | +3.1% (+0.5 to +60.2) |
+| server-position-feed | 1 | −0.9% (−4.1 to +4.5) | +1.3% (−1.5 to +7.1) |
+| spatial-delaunay-rbush | 25 | −31.6% (−34.1 to −28.1) | −28.9% (−29.7 to −27.3) |
+
+Both command-line runners used Rust 1.100.1, NDK r29, API 26 and the [December 18 build procedure](#android-interpreter-and-experimental-jit-on-december-18). The JIT runner used two temporary Android changes to enable installation and select the anonymous mapping flags. The stripped interpreter occupied 3,784,816 bytes and matched the interpreter from the previous three-way comparison byte for byte. The JIT build occupied 4,888,240 bytes, an increase of 1,103,424 bytes. These runs measure fresh processes. They leave APK size, frame latency and long-lived sessions unmeasured.
+
+We reused the timer and bytecode from the previous comparison. Each phone ran 36 paired rounds. We shuffled the applications and randomized the engine order per application, reversing it in the next round. All 1,872 timed launches matched the reference answers and fuel. Battery temperatures before rounds ranged from 24.0–24.5 °C on Pixel 5 and 40.5–40.9 °C on Pixel 10a.
+
+Entries show median percentage changes by round with central 95% intervals from 4,000 bootstrap resamples. Groups use sums for elapsed and CPU times, the mean of process peaks for memory and geometric means for in-app timings. The [data under `exactPinEb230598`](results-android-jit-trial.json) include runner hashes and each sample.
+
+## Exact at 37fe55ef
+
+On December 20, both lockfiles at [Exact `25496ac5`](https://github.com/expo/exact/commit/25496ac50bf61fb0b6b98cad5e64c57573d72134) pinned [Ibex `37fe55ef`](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). We checked the normal dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios` with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. All three include the VM with SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+## Android at `37fe55ef`
+
+**Keep the interpreter for Exact rendering.** The experimental JIT compiled zero functions for the shop page, native React TSX and React server rendering on both phones. For those three applications, enabling it raised mean peak resident memory by 6.54% on Pixel 5 and 6.71% on Pixel 10a. Elapsed time rose on Pixel 10a and the Pixel 5 interval includes zero. MiniSearch and Delaunay/RBush accounted for the overall speedup across 13 applications.
+
+We rechecked [Exact `de92cf13`](https://github.com/expo/exact/commit/de92cf136cc90b7bf97f7f3c1c1322d8425bca62) with the locked runtime dependency command above. Both lockfiles still pin [Ibex `37fe55ef`](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). The two Android packages and the iOS session still exclude the JIT, Node-API, libuv and the compiler.
+
+| Experimental JIT versus interpreter at the same pin | Pixel 5, Android 14 | Pixel 10a, Android 16 |
+|---|---:|---:|
+| Shop and React, elapsed | +1.02% (−3.31 to +3.68) | +2.37% (+0.61 to +6.36) |
+| Shop and React, CPU | +0.61% (−3.01 to +3.91) | +1.96% (−1.40 to +6.59) |
+| Shop and React, mean peak RSS | +6.54% (+6.21 to +6.76) | +6.71% (+6.65 to +6.84) |
+| Shop and React, in-app time | +1.98% (−2.81 to +6.70) | +3.69% (+2.53 to +8.45) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.61% (−36.15 to −34.15) | −32.52% (−33.46 to −31.83) |
+| Remaining 11 applications, elapsed | +2.81% (+0.12 to +4.01) | +1.01% (−0.60 to +3.44) |
+| All 13 applications, elapsed | −6.20% (−7.73 to −5.54) | −5.09% (−6.67 to −2.97) |
+| All 13 applications, CPU | −6.32% (−7.75 to −5.51) | −4.92% (−5.82 to −3.04) |
+| All 13 applications, mean peak RSS | +7.57% (+7.47 to +7.72) | +7.14% (+6.96 to +7.23) |
+
+The stripped interpreter runner was byte-for-byte identical to the one at `d35921cb` and occupied 3,773,368 bytes. The experimental JIT runner occupied 4,876,696 bytes, an increase of 1,103,328 bytes. Both used the [December 18 build and timing procedure](#android-interpreter-and-experimental-jit-on-december-18). The launcher accepted two additional runner names. The Android changes that enable the experimental JIT remained outside the shipping runtime.
+
+### ARM64 interpreter changes after the pin
+
+The third build in each application round used the interpreter at [d40c24c1](https://github.com/expo/ibex/commit/d40c24c1427b0eb0a5622653fbecacb6a5e8891f) with the [ARM64 RegExp filter](js-engines-m6.md#checking-two-regexp-prefix-bytes-on-arm64). It includes the [compact JSON record writer](js-engines-m6.md#writing-arrays-of-similar-records). Compared with the pinned interpreter, position-feed execution improved on both phones. The comparisons across the three rendering workloads and across all 13 applications leave the elapsed-time effect uncertain.
+
+| New interpreter versus pinned interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Position feed, in-app time | −7.17% (−9.79 to −2.44) | −4.10% (−5.44 to −1.58) |
+| Position feed, elapsed | −4.02% (−8.05 to −0.74) | −3.08% (−5.12 to −1.73) |
+| Shop and React, elapsed | −2.21% (−5.58 to +2.95) | −3.03% (−6.09 to +2.20) |
+| Shop and React, CPU | −2.29% (−5.30 to +2.84) | −3.42% (−8.52 to −1.00) |
+| Shop and React, mean peak RSS | −0.12% (−0.44 to +0.19) | +0.19% (−0.04 to +0.34) |
+| All 13 applications, elapsed | −0.17% (−1.11 to +2.64) | −1.19% (−2.30 to +1.08) |
+| Fixed RegExp, CPU | −2.84% (−5.95 to −0.98) | −3.60% (−3.91 to −3.00) |
+| Fixed RegExp, CPU versus d40c24c1 alone | −2.60% (−3.63 to −1.64) | −1.51% (−2.22 to −0.84) |
+
+For the separate fixed RegExp comparison, we ran three interpreter builds on each phone. Adding the filter to `d40c24c1` changed the stripped runner size from 3,784,560 to 3,784,816 bytes. Both builds and the pinned interpreter charged 356,668,085 fuel units on each run.
+
+Each phone ran 36 application rounds and 18 RegExp rounds. We shuffled the applications and used all six engine orders once per workload in each six-round block. Across both phones, 2,808 timed application launches and 108 timed RegExp launches matched the expected results and paired fuel counts. Battery temperatures before rounds ranged from 25.2–25.7 °C on Pixel 5 and 36.2–38.0 °C on Pixel 10a.
+
+Entries show median percentage changes by round and central 95% intervals from 4,000 bootstrap resamples. Groups use sums for elapsed and CPU times, the mean of process peaks for memory and geometric means for in-app timings. The [data under `exactPin37fe55ef`](results-android-jit-trial.json) include runner hashes and each fresh-process sample. These command-line runs leave APK size, frame latency and long-lived sessions unmeasured.
+
+## Android after Exact updated to d35921cb
+
+**Keep the interpreter on Android.** [Exact #6996](https://github.com/expo/exact/pull/6996) updated both lockfiles to [Ibex `d35921cb`](https://github.com/expo/ibex/commit/d35921cbd35b9859e72d8d1b95127e56ab347948). At [Exact `b21de897`](https://github.com/expo/exact/commit/b21de897fa4a3a6a748cbbe089b194b3d4c100f6), the locked runtime trees for both Android packages and the iOS session still include SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+The shop page, native React TSX and React server rendering each compiled zero functions on both phones. Enabling the JIT increased mean peak resident memory for those three workloads by about 7% on both phones, with no clear benefit in elapsed time. Across all 13 applications the JIT saved time, driven by MiniSearch and Delaunay/RBush. Removing those two left no clear elapsed-time difference on either phone.
+
+On the **Exact shop page alone**, the median process peak rose from 9,562 to 10,264 KiB on Pixel 5 and from 10,256 to 10,930 KiB on Pixel 10a. The median paired increases were 7.4% (6.9 to 7.7) and 6.8% (6.2 to 7.3). Elapsed time changed by +16.1% (−4.3 to +86.9) and +0.1% (−6.8 to +1.8). The Pixel 5 run in particular leaves considerable uncertainty about latency.
+
+We repeated the [locked dependency check](#android-interpreter-and-experimental-jit-on-december-18) at [Exact `af85d555`](https://github.com/expo/exact/commit/af85d5556f6c4d68771b6974403001cd9237c93a). Both lockfiles still pin `d35921cb`, and the three mobile targets retain the same VM features and exclusions. These figures use the same 36 paired rounds per phone.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +1.5% (−9.2 to +10.4) | +1.7% (−1.9 to +4.9) |
+| Exact shop and React, total CPU time | −1.5% (−11.1 to +11.0) | +2.2% (−1.7 to +5.1) |
+| Exact shop and React, mean peak resident memory | +6.7% (+6.4 to +6.8) | +6.8% (+6.6 to +7.1) |
+| Exact shop and React, in-app time | +11.8% (−3.7 to +26.8) | +3.9% (+0.2 to +5.8) |
+| MiniSearch and Delaunay/RBush, in-app time | −31.1% (−35.8 to −24.0) | −30.9% (−31.8 to −27.8) |
+| Remaining 11 applications, in-app time | +1.7% (−2.1 to +7.4) | −1.8% (−3.0 to +1.7) |
+| Remaining 11 applications, total elapsed time | +3.1% (−1.4 to +6.2) | −0.6% (−3.4 to +1.0) |
+| All 13 applications, total elapsed time | −3.0% (−8.7 to −1.4) | −7.0% (−8.7 to −4.1) |
+| All 13 applications, total CPU time | −6.6% (−8.6 to −2.5) | −5.4% (−8.4 to −3.2) |
+| All 13 applications, mean peak resident memory | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.3) |
+
+The stripped interpreter runner was byte-for-byte identical to the `fc1c13a4` runner (3,773,368 bytes). The experimental JIT runner was 4,874,536 bytes, an increase of 1,101,168 bytes. These are CLI measurements with SIMD and web APIs. The runners omit the host time zone feature. They measure fresh processes, so they cannot establish APK size, frame times or performance in a long-lived session.
+
+We repeated the same groups and 13 bytecode inputs with a new seed on each device. In each two-round block we randomized engine order per application and reversed it for the second round. Both phones completed 36 paired rounds. All 1,872 timed launches matched the expected answers and fuel. Battery temperatures ranged from 24.7–25.3 °C on Pixel 5 and 40.6–40.9 °C on Pixel 10a.
+
+Entries show the median change across rounds and a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison uses the geometric mean of application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinD35921cb` in the [per-launch data](results-android-jit-trial.json).
+
+### Android elapsed time and memory by application
+
+On both phones, only **MiniSearch, Delaunay/RBush and protocol parsing** had lower elapsed time with the JIT and a 95% interval below zero. PostCSS took longer with the JIT on both. On the Pixel 10a both React workloads also took longer, even though neither compiled a function. These application-level intervals are descriptive and have no correction for multiple comparisons.
+
+The table uses the same 36 paired rounds per phone at `d35921cb`. Each time cell shows the median percentage change in fresh-process elapsed time with the experimental JIT enabled and the 95% interval. Memory is the median paired change in peak RSS. The function count comes from the separate JIT probe. All changes are relative to the interpreter.
+
+| Application | Compiled functions | Pixel 5 time | Pixel 10a time | Pixel 5 memory | Pixel 10a memory |
+|---|---:|---:|---:|---:|---:|
+| exact3-shop-page | 0 | +16.1% (−4.3 to +86.9) | +0.1% (−6.8 to +1.8) | +7.4% | +6.8% |
+| react-tsx-native | 0 | +3.6% (−9.7 to +19.1) | +3.0% (+0.8 to +5.0) | +6.0% | +6.8% |
+| react-dom-ssr | 0 | +1.3% (−16.6 to +12.1) | +4.4% (+2.2 to +6.1) | +6.6% | +6.8% |
+| async-sse-pipeline | 0 | +10.3% (−9.7 to +31.1) | +0.9% (−14.1 to +2.7) | +4.0% | +3.1% |
+| css-linter-postcss | 5 | +15.4% (+2.3 to +27.7) | +5.5% (+4.7 to +8.0) | +9.4% | +8.6% |
+| edge-api-hono | 0 | −5.6% (−12.8 to +4.6) | −2.0% (−21.9 to +0.4) | +4.7% | +4.0% |
+| graphql-engine | 2 | +4.1% (−1.1 to +9.7) | +3.2% (−0.1 to +4.5) | +9.6% | +8.6% |
+| prettier-format-js | 17 | +3.3% (−1.4 to +8.5) | +3.2% (+0.9 to +4.4) | +7.0% | +6.5% |
+| protocols-msgpack-xml-csv | 10 | −8.4% (−15.0 to −4.9) | −4.9% (−5.5 to −3.0) | +8.5% | +8.1% |
+| search-etl-minisearch | 4 | −30.9% (−34.7 to −26.5) | −23.4% (−24.5 to −22.6) | +9.1% | +9.2% |
+| server-access-log | 0 | −1.9% (−11.9 to +29.1) | −1.1% (−3.4 to +1.5) | +3.5% | +3.3% |
+| server-position-feed | 1 | +0.8% (−22.9 to +24.3) | +1.7% (−1.2 to +2.7) | +7.2% | +5.2% |
+| spatial-delaunay-rbush | 25 | −23.7% (−34.2 to −13.3) | −27.7% (−28.7 to −19.7) | +15.7% | +15.5% |
+
+On December 20 we checked [Exact `bc0577a4`](https://github.com/expo/exact/commit/bc0577a409754a78848e5643734fe474ea613b6b) using the [locked dependency command](#android-interpreter-and-experimental-jit-on-december-18). Both lockfiles still pin `d35921cb`. After normalizing checkout paths, the two Android runtime trees and the iOS session tree matched the previous check at `ad735ef6` line for line. All three exclude JIT, Node-API, libuv and the compiler.
+
+## Android at Exact’s Ibex pin on December 19
+
+**Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
+
+[Exact `d406b25c`](https://github.com/expo/exact/commit/d406b25c333dd73d9016b7ec9d51f2c050181ef1) pins this revision in both lockfiles. We checked the two Android packages and the iOS session using the locked dependency command below. All three kept host time zones, SIMD and web APIs and excluded the JIT, Node-API, libuv and the compiler. We also resolved the same runtime trees at [the proposed `d35921cb` pin](https://github.com/expo/exact/pull/6996). Only the Ibex revision changed.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +4.4% (−2.9 to +13.8) | +5.2% (+0.5 to +7.7) |
+| Exact shop and React, total CPU time | +5.1% (+1.1 to +12.3) | +4.9% (+1.1 to +7.0) |
+| Exact shop and React, mean peak resident memory | +6.6% (+6.3 to +6.7) | +6.7% (+6.7 to +6.9) |
+| Exact shop and React, in-app time | +3.9% (−0.2 to +13.4) | +5.1% (−0.1 to +6.9) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.4% (−37.1 to −33.5) | −30.9% (−32.7 to −29.4) |
+| Remaining 11 applications, in-app time | +2.8% (−0.1 to +7.8) | +1.2% (−1.5 to +6.1) |
+| Remaining 11 applications, total elapsed time | +3.5% (+0.6 to +7.4) | +1.2% (−1.3 to +4.3) |
+| All 13 applications, total elapsed time | −5.7% (−8.3 to −3.0) | −4.2% (−7.8 to −3.0) |
+| All 13 applications, total CPU time | −6.2% (−8.0 to −2.4) | −4.8% (−7.6 to −2.9) |
+| All 13 applications, mean peak resident memory | +7.5% (+7.4 to +7.6) | +7.1% (+7.0 to +7.2) |
+
+The stripped interpreter runner was 3,773,368 bytes. The JIT runner was 4,872,456 bytes, an increase of 1,099,088 bytes. We reused the December 18 CLI build options, timer and 13 bytecode files. Both builds enabled web APIs and SIMD. The command-line runners omit Exact’s host time zone feature. These fresh-process measurements cannot establish the APK size difference, frame times or performance in a long-lived session.
+
+We chose the groups before the repeat. The rendering group is a subset of the 11 applications left after excluding MiniSearch and Delaunay/RBush. Each phone ran 36 paired rounds. With a new seed per phone, we randomized engine order per application at the start of each two-round block and reversed it in the second round. All 1,872 timed launches matched the reference answers and paired fuel counts. We discarded an interrupted attempt on both phones when the host ran out of disk space. We streamed the complete repeat to a separate machine. Battery temperatures were 23.9–24.2 °C on Pixel 5 and 41.1–41.3 °C on Pixel 10a.
+
+Entries show the median change across rounds, with a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison takes the geometric mean of the application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinRepeat` in the [per-launch data](results-android-jit-trial.json) for all 13 applications.
+
 ## Android interpreter and experimental JIT on December 18
 
 Keep the interpreter for the Exact mobile runtime. Across 13 applications the experimental JIT reduced total elapsed time on both phones. MiniSearch and Delaunay/RBush accounted for the gain. Excluding those two in a follow-up calculation, the remaining 11 together showed no clear improvement on either phone. The Exact shop page, native React TSX and React server rendering each compiled zero functions in the diagnostic runs.
@@ -25,14 +210,29 @@ We grouped the Exact shop and two React workloads after the run to assess render
 
 Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
 
-[Exact at `899edda1`](https://github.com/expo/exact/commit/899edda13aef8940094c45ab2673ae8ff6569c60) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+[Exact’s next update](https://github.com/expo/exact/commit/34ceb6a896196cbaa4ca64040e0c28b9732d052d) pinned the workspace and Test262 to [Ibex `838638dd`](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
 
-On December 19 we checked the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+On December 19 we checked [Exact at `7226f136`](https://github.com/expo/exact/commit/7226f13653d5888c00d78aae9d78400e0e268a3d) with this pin. We inspected the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
 
 ```sh
 cargo tree --locked -p "$package" --target "$target" --edges normal \
   --no-default-features --features ibex-carrier --format '{p} [{f}]'
 ```
+
+We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
+
+On December 19, [Exact `1c90907f`](https://github.com/expo/exact/commit/1c90907f875edd64cd1aed2e0093962e8f5ad757) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check at [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler.
+
+We compared the three locked dependency trees with both proposed updates on December 19. After normalizing checkout paths and the Ibex revision, each tree matched its counterpart line for line. The JIT, Node-API, libuv and compiler stayed out of both Android targets and the iOS session. The phone timings below still describe the December 18 runners.
+
+| Exact main with Ibex `ccef108d` | Proposed Ibex revision |
+|---|---|
+| [`cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) and [`66ccb6d3`](https://github.com/expo/exact/commit/66ccb6d3422382b96422fa14b3ed8c83857f60fd) | [`fc1c13a4` in #6824](https://github.com/expo/exact/pull/6824) |
+| [`365b454c`](https://github.com/expo/exact/commit/365b454cf691891d1fc5dda5017c66c935fcdce4) | [`bb199125` in #6863](https://github.com/expo/exact/pull/6863) |
+
+[Exact merged #6824](https://github.com/expo/exact/commit/ff90e010e74175a62c5211cfb64a200780d37624) on December 19. At [`497e1053`](https://github.com/expo/exact/commit/497e1053150a9a1280ab813bf8a5602103c1f3ed), both lockfiles pin Ibex `fc1c13a4`. We checked all three mobile targets again. The only Ibex crates in their runtime trees were `ibex-seam`, `ibex-vm`, `ibex-bc`, `ibex-heap` and `ibex-value`. Each tree still matched the [proposed update to `bb199125`](https://github.com/expo/exact/pull/6863) after normalizing paths and the revision.
+
+[Exact `a4f98875`](https://github.com/expo/exact/commit/a4f98875252da341834ee026e7ee9f4c2aa13a8a) still pinned `fc1c13a4`. We compared both Android runtime trees and the iOS session with the [proposed update to `d35921cb`](https://github.com/expo/exact/pull/6996). After normalizing checkout paths and revisions, all three matched their respective trees on main. The [compact pointer change](./js-engines-m6.md#reading-and-writing-compact-pointers-on-arm64) requires a macOS ARM64 build with JIT support. It leaves both mobile configurations unchanged. The phone timings below are from December 18.
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
@@ -70,6 +270,19 @@ The two workloads that benefited most from the experimental JIT also ran faster 
 | Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
 
 This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
+
+### Time inside and outside the measured code
+
+For the amount of work these scripts actually ran, the interpreter spent less time in the measured sections of the Exact shop and two React workloads combined. The experimental JIT saved time across the full suite. On both phones the intervals for time outside the measured sections include zero.
+
+| Experimental JIT change in summed time | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Shop and both React workloads, measured sections | +3.6% (+1.7 to +11.1) | +8.0% (+1.3 to +11.1) |
+| Shop and both React workloads, remaining time | +1.6% (−6.9 to +9.1) | +0.1% (−4.6 to +8.6) |
+| All 13 applications, measured sections | −8.9% (−10.6 to −7.5) | −6.6% (−10.7 to −2.9) |
+| All 13 applications, remaining time | +1.0% (−7.1 to +4.5) | +4.9% (−5.9 to +14.2) |
+
+This follow-up reuses the [December 18 launches](results-android-jit-trial.json). The [shop, access log and position feed](https://github.com/expo/ibex/blob/a803f777daa37e1f1f7ce843fdcc36472c924f24/bench/run.mjs#L232-L239) report an average per iteration. Multiply their `reportedMs` by eight and use the other ten applications’ `reportedMs` directly. Subtract that measured duration from each launch’s `elapsedMs` to estimate the remaining time. It includes startup, warmup, output, shutdown and timer error. Sum each part per engine and round, then apply the same paired comparison and bootstrap as for total elapsed time. The sums give more weight to longer workloads than the equal-weight comparison above. The rendering group was selected after the experiment.
 
 ### Exact shop page on Android
 
@@ -2754,3 +2967,7 @@ In a separate ARM64 macOS diagnostic, a checked read from the existing own-data 
 The correctness fixture uncovered a shared VM bug in which `null.length` and `undefined.length` could skip the required TypeError. Commit `31ff3c67` fixes the property-read slow path. The scanner fixture matches Node in ordinary, forced-typed and normal execution with four fuel settings, both with and without GC stress. The phones completed 84 additional checks in total on the corrected runtime, covering outputs, fuel and suspension counts. The timing screens and original study comparisons used runtime source at `2043541a`.
 
 Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the original JIT-less Ibex by point estimate, 7/13 clear that threshold at all four lower bounds, and 5/13 also have prior independent confirmation. The study recorded 940 timed launches. [Rebuild instructions, input checks and paired samples](timings-jitless-android-optional-closure.tar.gz)
+
+## Exact shop and decimal formatting on December 20
+
+On two ARM64 Macs running the interpreter, reusing canonical decimal strings reduced execution time on the [extended Exact shop workload](js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter) by 2.84% relative to the preceding interpreter and 6.82% relative to `4e00e064`. Both release VM builds for iOS and Android completed with the Exact feature set. These are macOS timing results. The earlier phone measurements cover different commits.

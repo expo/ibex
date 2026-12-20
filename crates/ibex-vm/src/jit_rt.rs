@@ -89,7 +89,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 7 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 9 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -249,6 +249,10 @@ pub enum JitHelperId {
     AsciiScan,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     ByteString,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    ByteReader,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RestIndex,
 }
 
 #[cfg(feature = "jit")]
@@ -261,19 +265,15 @@ mod string_fold;
 mod batch;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 mod tree;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod byte_reader;
 #[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.
 #[cfg(feature = "jit")]
-unsafe extern "C" fn try_old_batch(
-    state: *mut VmState,
-    tag: u64,
-    prefix: u32,
-    suffix: u32,
-    bytes: u32,
-) -> u64 {
+unsafe extern "C" fn try_old_batch(state: *mut VmState, tag: u64, prefix: u32, suffix: u32, bytes: u32) -> u64 {
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     reserve_batch::<false>(&mut vm, Value(tag), prefix, suffix, bytes, true)
 }
@@ -458,9 +458,8 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
-    // Hot-deopt adaptive recompile / eviction (`LLP 0032.000` §2.3):
-    // Evict stale JIT code after 8 speculation deopts (NEVER on fuel/budget pause or throw!),
-    // recording the deopting `bc_pc` so recompile de-speculates specifically that site!
+    // @ref LLP 0032.000#2.3 — only successful speculation exits count.
+    // The first eviction records failed PCs for the sole recompile.
     #[cfg(feature = "jit")]
     if reason == crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD
         && status != DISPATCH_BUDGET
@@ -515,7 +514,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
                     pcs.push(deopt_pc);
                 }
                 let hc = m.jit_hotness[fn_id as usize];
-                if hc > 0xFFF7 {
+                if crate::jit_exit::keep_after_guard(m, fn_id as usize) {
                     m.jit_hotness[fn_id as usize] = hc - 1;
                     None
                 } else {
@@ -606,18 +605,14 @@ pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     status
 }
 
-/// Cold runtime JIT hotness trigger called from `dispatch.c` when a function's `u16` hotness
-/// counter reaches zero (`#ifdef IBEX_JIT` only).
+/// Dispatch calls this hook when a function’s JIT hotness counter reaches zero.
 ///
 /// Never throws or mutates `fp->regs`; returns the newly compiled `IbexAotFn` or `NULL` (in which
 /// case `dispatch.c` continues interpreting and retires the probe unless the hook rearmed it).
 #[cfg(feature = "jit")]
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_jit_compile(
-    state: *mut VmState,
-    fn_id: u32,
-) -> Option<IbexAotFn> {
+pub unsafe extern "C" fn ibex_slow_jit_compile(state: *mut VmState, fn_id: u32) -> Option<IbexAotFn> {
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     let mod_id = vm.active_module;
@@ -1104,6 +1099,10 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(byte_reader::read as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_rest_index as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

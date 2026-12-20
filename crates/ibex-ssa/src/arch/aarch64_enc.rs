@@ -202,7 +202,12 @@ impl<'a> Arm64Asm<'a> {
     }
 
     pub fn eor_w(&mut self, rd: u32, rn: u32, rm: u32) {
-        self.ins(0x4A00_0000 | (rm << 16) | (rn << 5) | rd);
+        self.eor_w_lsl(rd, rn, rm, 0);
+    }
+
+    pub fn eor_w_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        assert!(shift < 32);
+        self.ins(0x4A00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd);
     }
 
     pub fn mvn_w(&mut self, rd: u32, rm: u32) {
@@ -252,6 +257,37 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xEB00_001F | (rm << 16) | (rn << 5));
     }
 
+    // TST Wn, #0x600. Rotate the two low bits right by 23.
+    pub fn tst_write_flags(&mut self, rn: u32) {
+        const { assert!(crate::abi::C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO == 0x600) }
+        self.ins(0x7217_041F | (rn << 5));
+    }
+
+    // @ref LLP 0032.001#2.1 — bias undefined to zero and null to bit 47.
+    // TST Xtmp, #0xffff7fffffffffff checks every other bit, including the payload.
+    pub fn test_nullish(&mut self, value: u32, tmp: u32) {
+        use crate::abi::{VAL_ETAG_NULL, VAL_ETAG_UNDEFINED};
+        const BIAS: u64 = VAL_ETAG_UNDEFINED.wrapping_neg();
+        const {
+            assert!(BIAS == 13 << 47);
+            assert!(VAL_ETAG_NULL.wrapping_add(BIAS) == 1 << 47);
+        }
+        debug_assert_ne!(value, tmp);
+        self.mov_imm64(tmp, BIAS >> 47);
+        self.add_x_lsl(tmp, value, tmp, 47);
+        self.ins(0xF250_F81F | (tmp << 5));
+    }
+
+    // ANDS WZR, Wn, Wm
+    pub fn tst_w(&mut self, rn: u32, rm: u32) {
+        self.ins(0x6A00_001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn ccmp_w(&mut self, rn: u32, rm: u32, nzcv: u32, cond: ArmCond) {
+        assert!(nzcv < 16);
+        self.ins(0x7A40_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv);
+    }
+
     pub fn cmp_w(&mut self, rn: u32, rm: u32) {
         // SUBS WZR, Wn, Wm
         self.ins(0x6B00_001F | (rm << 16) | (rn << 5));
@@ -279,6 +315,51 @@ impl<'a> Arm64Asm<'a> {
         // ASR Xtmp, Xn, #48 then CMN Wtmp, #magnitude. Only Z is consumed.
         self.ins(0x9370_FC00 | (rn << 5) | tmp);
         self.ins(0x3100_001F | (magnitude << 10) | (tmp << 5));
+    }
+
+    // @ref LLP 0032.001#2.3 — a successful check leaves the address in X_SCR2.
+    pub(super) fn guard_shape(
+        &mut self,
+        shape: u32,
+        min: u16,
+        exact: Option<u32>,
+        global: bool,
+        miss: Label,
+    ) {
+        use crate::abi::{CELL_OBJECT, VAL_PTAG_OBJECT};
+        // LoadGlobal supplies the tag. The live cell and its layout still need checking.
+        if !global {
+            self.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
+            self.b_cond(ArmCond::Ne, miss);
+        }
+        self.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        // @ref LLP 0032.001#2.3 — check kind and shape together. An
+        // exact layout includes the capacity in the same equality.
+        if exact.is_some_and(|cap| cap < u32::from(min) || cap > u32::from(u16::MAX)) {
+            self.b(miss);
+            return;
+        }
+        let expected = (u64::from(shape) << 32)
+            | (u64::from(exact.unwrap_or(0)) << 16)
+            | u64::from(CELL_OBJECT);
+        self.ldr_x(X_SCR1, X_SCR2, 0);
+        self.mov_imm64(X_SCR3, expected);
+        self.eor_x(X_SCR1, X_SCR1, X_SCR3);
+        if exact.is_some() {
+            self.ins(0xF270_DC1F | (X_SCR1 << 5)); // TST Xn, #0xffffffffffff00ff
+            self.b_cond(ArmCond::Ne, miss);
+            return;
+        }
+        self.ins(0xF260_9C1F | (X_SCR1 << 5)); // TST Xn, #0xffffffff000000ff
+        if min == 0 {
+            self.b_cond(ArmCond::Ne, miss);
+        } else {
+            // XOR left the live capacity in bits 16..31. Flags below
+            // it cannot satisfy a larger bound. A mismatch clears C.
+            self.movz_x(X_SCR3, min, 16);
+            self.ccmp_w(X_SCR1, X_SCR3, 0, ArmCond::Eq);
+            self.b_cond(ArmCond::Cc, miss);
+        }
     }
 
     pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
@@ -438,6 +519,11 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xA900_0000 | ((off / 8) << 15) | (t << 10) | (n << 5) | r);
     }
 
+    pub fn ldp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 256 && off & 3 == 0);
+        self.ins(0x2940_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
+    }
+
     pub fn stp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
         assert!(off < 256 && off & 3 == 0);
         self.ins(0x2900_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
@@ -543,6 +629,50 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn exact_header_skips_only_flags_and_rejects_impossible_capacities() {
+    let emit = |exact| {
+        let mut buf = CodeBuf::new();
+        let miss = buf.new_label();
+        Arm64Asm::new(&mut buf).guard_shape(0xabcd_1234, 2, exact, true, miss);
+        buf.bind(miss);
+        buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>()
+    };
+    let code = emit(Some(2));
+    // Load the header, materialize all four halfwords, XOR and mask.
+    assert_eq!(code[1], 0xf940_016a);
+    assert_eq!(code[2..6].iter().map(|w| (w >> 5) & 0xffff).collect::<Vec<_>>(),
+               [u32::from(crate::abi::CELL_OBJECT), 2, 0x1234, 0xabcd]);
+    assert_eq!(&code[6..8], &[0xca0c_014a, 0xf270_dd5f]);
+    assert!(!emit(None).contains(&0xf270_dd5f));
+    assert_eq!(emit(Some(1)).len(), 2);
+    assert_eq!(emit(Some(65536)), emit(Some(1)));
+}
+
+#[test]
+fn global_shape_guard_omits_only_the_tag_check() {
+    let emit = |global| {
+        let mut buf = CodeBuf::new();
+        let miss = buf.new_label();
+        Arm64Asm::new(&mut buf).guard_shape(0x1_0001, 2, Some(64), global, miss);
+        buf.bind(miss);
+        buf.hot
+    };
+    // ASR, CMN and the conditional branch.
+    assert_eq!(&emit(false)[3 * 4..], emit(true));
+}
+
+#[test]
+fn field_write_flags_and_prototype_lookup() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.tst_write_flags(10);
+    a.ldp_w(2, 3, 4, 4);
+    a.eor_w_lsl(0, 0, 1, 8);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0x7217_055f, 0x2940_8c82, 0x4a01_2000]));
 }
 
 #[test]

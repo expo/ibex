@@ -72,11 +72,13 @@ fn compile_c_probe(c_src: &str, name: &str) -> PathBuf {
 
 #[test]
 fn dispatch_abi_h_constants_and_ept_value_helpers_match_verified_rust_cores() {
+    let jit = if cfg!(feature = "jit") { "#define IBEX_JIT 1" } else { "" };
     let c_src = format!(
         r#"
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+{jit}
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {{ return unpack_sv(cage, sv); }}
@@ -469,10 +471,19 @@ int main(void) {{
             SmallValue::from_cell(ptr),
         ]
     });
-    for sv in unpack_values.into_iter().chain(pointers) {
+    for sv in unpack_values.into_iter().chain(pointers.clone()) {
         script.push_str(&format!("U {:08x}\n", sv.0));
         let v = sv.unpack_inline().expect("non-BoxedDouble SmallValue");
         expected_lines.push(format!("U {:016x} {:016x}", v.raw(), v.raw()));
+    }
+    for sv in pointers {
+        let bits = sv.unpack_inline().unwrap().raw();
+        script.push_str(&format!("P {bits:016x}\n"));
+        expected_lines.push(format!("P 1 {:08x}", sv.0));
+        for low in 1..=STAG_MASK {
+            script.push_str(&format!("P {:016x}\n", bits | u64::from(low)));
+            expected_lines.push("P 0 00000000".to_string());
+        }
     }
 
     let mut child = Command::new(&bin)

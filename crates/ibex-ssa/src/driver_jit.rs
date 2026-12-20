@@ -352,12 +352,18 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             let recompiling = !failed.is_empty();
             // @ref LLP 0032.003#2.3 — check complete entry paths before building SSA.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_))
-                || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts))
+            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)
+                | ibex_bc::decode::DecodedOp::NewRestArray { start: 2, .. })
+                || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts)
+                || crate::arch::byte_reader::candidate(&insts))
             {
                 let started = env_stats.then(std::time::Instant::now);
                 let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
                     ("record tree", crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts))
+                } else if matches!(insts[0].op, ibex_bc::decode::DecodedOp::NewRestArray { .. }) {
+                    ("rest index", crate::arch::rest::emit(vm, mod_id, fn_id, &insts))
+                } else if crate::arch::byte_reader::candidate(&insts) {
+                    ("byte reader", crate::arch::byte_reader::emit(vm, mod_id, fn_id, &insts))
                 } else if crate::arch::code_units::candidate(&insts) {
                     ("byte string", crate::arch::code_units::emit(&view, &meta, &insts))
                 } else {
@@ -435,7 +441,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !try_ssa && meta.exc_count == 0 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
                 && let Some(hints) = crate::snapshot::static_leaves(vm, mod_id, &insts)
             {
-                #[cfg(all(unix, target_arch = "x86_64"))]
+                #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
                 if threshold.is_none() && env_max_fn.is_none()
                     && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
                 {

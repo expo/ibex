@@ -38,6 +38,14 @@
 L_load_true_plain:
 #endif
         regs[ip[1]] = ETAG_TRUE;
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+        if (ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT || ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT8) {
+            vm->fuel_budget_left = budget;
+            const uint8_t *next = ibex_filter_keys_interp(vm, regs, ip);
+            budget = vm->fuel_budget_left;
+            NEXT_AT(next);
+        }
+#endif
         NEXT_AT(ip + OP_LEN_LOAD_TRUE);
     }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
@@ -127,6 +135,21 @@ L_load_true_plain:
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
+#ifdef IBEX_DIRECT_METHOD_CALLS
+        const uint8_t *load = ip + OP_LEN_ADD;
+        const uint8_t *sum = after_load_str8(load);
+        /* @ref LLP 0024.002#2.1 — the literal must survive, and the second
+         * addition must overwrite the only copy of the first sum. */
+        if (sum && load[1] != ip[1] && *sum == OP_ADD &&
+            sum[1] == ip[1] && sum[2] == ip[1] && sum[3] == load[1]) {
+            uint32_t lit = vm->mod_strings[load[2]];
+            if (ibex_add_literal_tail(vm, cage, a, b, lit, &cat)) {
+                regs[load[1]] = PTAG_STRING | lit;
+                regs[sum[1]] = cat;
+                NEXT_AT(sum + OP_LEN_ADD);
+            }
+        }
+#endif
         if (inline_short_ascii_concat(vm, cage, a, b, &cat)
             || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)
             || ibex_try_add_str_prim_fast(vm, cage, a, b, &cat)) {
@@ -496,6 +519,17 @@ L_add_after_one:
             if (u64_to_f64(a) < u64_to_f64(b)) {
                 int32_t rel = (int8_t)ip[3];
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+                if (rel == ROW_ENTER && ip[OP_LEN_JLESS8] == OP_JMP8 &&
+                    ip[OP_LEN_JLESS8 + 1] == ROW_EXIT) {
+                    const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget);
+                    NEXT_AT(next);
+                }
+                if (__builtin_expect(rel == -INTERVAL_LEN, 0)) {
+                    const uint8_t *next = search_interval(cage, regs, ip + rel, ip, &budget);
+                    NEXT_AT(next);
+                }
+#endif
                 NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_JLESS8);

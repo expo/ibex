@@ -9,7 +9,6 @@
 #ifndef IBEX_DISPATCH_CELL_LAYOUT_H
 #  include "dispatch_cell_layout.h"
 #endif
-
 #define CALL_FRAME_SUPER_FLAG 0x40000000u
 
 /* Dispatch statuses */
@@ -259,6 +258,9 @@ struct VmState {
 #endif
     uint64_t concat_keys[2];
     uint32_t concat_results[2];
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+    struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
+#endif
 #ifdef IBEX_JIT
     ForwardCache forward_cache;
     uint32_t method_hints[4][4];
@@ -327,13 +329,6 @@ _Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mi
 _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id offset mismatch");
 #endif
 
-#if defined(__clang__) || defined(__GNUC__)
-#  define IBEX_ALWAYS_INLINE static __attribute__((always_inline)) inline
-#  define IBEX_COLD __attribute__((cold))
-#else
-#  define IBEX_ALWAYS_INLINE static inline
-#  define IBEX_COLD
-#endif
 extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_COLD;
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
@@ -571,26 +566,27 @@ IBEX_ALWAYS_INLINE float f64_to_f32_safe(double dv) {
     return (float)dv;
 }
 
-/* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — exact unit fractions. */
-IBEX_ALWAYS_INLINE int sv_is_fraction(uint32_t sv) {
-    return (sv & 0x80000007u) == 0x80000007u && sv != 0x80000007u;
-}
-IBEX_ALWAYS_INLINE double sv_fraction(uint32_t sv) {
-    return (double)((sv & 0x7fffffffu) >> 3) * 0x1p-28;
-}
-
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
-    /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — expand aligned pointers without a per-tag indirect branch */
-    static const uint64_t pointer_tags[] = {
-        [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
-        [STAG_BIGINT] = PTAG_BIGINT,
-    };
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (tag == STAG_OBJECT) return PTAG_OBJECT | (uint64_t)sv;
 #endif
+    /* @ref LLP 0001#3.1 — expand aligned pointers without a per-tag indirect branch. */
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+        /* The low tag in sv cancels the subtraction, leaving the full unsigned offset. */
+        static const uint64_t pointer_bias[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING - STAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT - STAG_BIGINT,
+        };
+        return pointer_bias[tag] + (uint64_t)sv;
+#else
+        static const uint64_t pointer_tags[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT,
+        };
         return pointer_tags[tag] | (uint64_t)(sv & ~STAG_MASK);
+#endif
     }
     if (tag == STAG_SMI) {
         double d = (double)((int32_t)sv >> 3);
@@ -659,11 +655,24 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 #endif
         return 0;
     }
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+    /* @ref LLP 0001#3.1 — the four pointer tags are the last four high words. */
+    if (v >= PTAG_STRING) {
+        _Static_assert((PTAG_STRING >> 48) == 0xfffc && (PTAG_BIGINT >> 48) == 0xfffd &&
+                       (PTAG_OBJECT >> 48) == 0xfffe && (PTAG_CELL >> 48) == 0xffff,
+                       "pointer tag order must match the compact tag table");
+        static const uint8_t tags[] = { STAG_STRING, STAG_BIGINT, STAG_OBJECT, STAG_CELL };
+        if (__builtin_expect(((uint32_t)v & STAG_MASK) != 0u, 0)) return 0;
+        *out_sv = (uint32_t)v | tags[(v >> 48) & 3u];
+        return 1;
+    }
+#else
     uint64_t ptag = v & PTAG_MASK;
     if (ptag == PTAG_OBJECT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
     if (ptag == PTAG_STRING) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
     if (ptag == PTAG_BIGINT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
     if (ptag == PTAG_CELL)   { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+#endif
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }
@@ -1290,8 +1299,7 @@ extern int ibex_call_cap_fast_ool(
 );
 
 IBEX_ALWAYS_INLINE int inline_pic_get_obj(
-    const VmState *vm, const uint8_t *cage, uint64_t ov,
-    const Pic4 *pic, uint64_t *out_callee
+    const VmState *vm, const uint8_t *cage, uint64_t ov, const Pic4 *pic, uint64_t *out_callee
 ) {
     if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) {
         return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
@@ -1310,8 +1318,12 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
         else if (e[3].shape_id == sh) e += 3;
         else return 0;
     }
-    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv;
+    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv; /* @ref LLP 0030.002#4 — packed method guard. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (__builtin_expect(ke == ((vm->proto_epoch << 8) | PIC_PROTO_INLINE), 1)) {
+#else
     if (__builtin_expect(pkind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+#endif
         memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
         if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
             *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);

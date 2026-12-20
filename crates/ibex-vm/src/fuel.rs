@@ -1161,3 +1161,7 @@ mod tests;
 #[cfg(test)]
 #[path = "forwarded_call_tests.rs"]
 mod forwarded_call_tests;
+
+#[cfg(test)]
+#[path = "fuel_dispatch_tests.rs"]
+mod dispatch_tests;

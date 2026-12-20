@@ -7,6 +7,18 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.001#2.3 — a cached store after an inlined predicate
+    // can miss only at the caller's own write, after the charge.
+    pub(super) fn can_cache_store(&self, deopt: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        let predicate = !self.hir.type_frames.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let predicate = false;
+        self.direct_stores
+            || (predicate || self.result_branch || self.cold_calls && self.hir.factory_loop)
+                && self.can_store_field(deopt)
+    }
+
     // @ref LLP 0032.001#2.3 — a miss must never replay a charged inline body.
     pub(super) fn can_store_field(&self, deopt: u32) -> bool {
         self.direct_stores
@@ -25,6 +37,8 @@ impl Arm64Emitter<'_> {
 
     fn put_loaded_slot(&mut self, offset: u32, miss: Label) {
         let mut a = Arm64Asm::new(&mut self.buf);
+        // Only the helper needs the upper half of the receiver offset cleared.
+        a.mov_w(2, 2);
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(3, u64::from(offset));
@@ -56,24 +70,35 @@ impl Arm64Emitter<'_> {
     }
 
     // W2 holds the receiver. Preserve the value and clobber only X5..X7.
+    #[cold]
     fn check_reference(
         a: &mut Arm64Asm<'_>,
         value: u32,
         other: Label,
         unaligned: Label,
         slow: Label,
+        combine_bounds: bool,
     ) {
         const { assert!(SV_TAG_OBJECT == 0) }
-        let write = a.buf.new_label();
         a.cmp_pointer_tag(value, 5, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, other);
         a.and_w_low_three(5, value);
         a.cbnz_w(5, unaligned);
         // Use the same unsigned range test as check_write_barrier.
-        // An old-to-young edge needs the helper before any write.
+        // Only old-to-young edges need the remembered-set check.
         a.ldr_w(5, X_VM, VM_OFF_NURSERY_START as u32);
         a.ldr_w(6, X_VM, VM_OFF_NURSERY_SIZE as u32);
         a.sub_w(7, 2, 5);
+        if combine_bounds {
+            // @ref LLP 0032.002#2.3 — if the owner is young, set carry.
+            // For an old owner, the child comparison supplies carry instead.
+            a.sub_w(5, value, 5);
+            a.cmp_w(7, 6);
+            a.ccmp_w(5, 6, 2, ArmCond::Cs);
+            a.b_cond(ArmCond::Cc, slow);
+            return;
+        }
+        let write = a.buf.new_label();
         a.cmp_w(7, 6);
         a.b_cond(ArmCond::Cc, write);
         a.sub_w(7, value, 5);
@@ -84,10 +109,10 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.3 — the selected own data slot must still fit.
     // Leave X2 and X3 intact for CompactPutById on every miss.
-    fn store_pair(&mut self, pair: crate::hir::InlinePair, done: Label) {
+    fn store_pair(buf: &mut CodeBuf, pair: crate::hir::InlinePair, done: Label, inline_barrier: bool) {
         #[cfg(test)]
         PAIR_WRITE.set(true);
-        let mut a = Arm64Asm::new(&mut self.buf);
+        let mut a = Arm64Asm::new(buf);
         let slow = a.buf.new_label();
         let other = a.buf.new_label();
         let hit = a.buf.new_label();
@@ -103,7 +128,10 @@ impl Arm64Emitter<'_> {
         a.cmp_w(4, X_SCR1);
         a.b_cond(ArmCond::Cs, slow);
         a.add_x_imm(X_SCR2, X_SCR2, OBJ_OFF_SLOTS as u32);
-        Self::check_reference(&mut a, 3, other, slow, slow);
+        let barrier = if inline_barrier { a.buf.new_label() } else { slow };
+        Self::check_reference(&mut a, 3, other, slow, barrier, inline_barrier);
+        let write = a.buf.new_label();
+        a.buf.bind(write);
         a.str_w_scaled(3, X_SCR2, 4);
 
         a.buf.set_section(Section::Far);
@@ -114,6 +142,16 @@ impl Arm64Emitter<'_> {
         a.mov_imm64(5, u64::from(ibex_value::SmallValue::NULL.0));
         a.str_w_scaled(5, X_SCR2, 4);
         a.b(done);
+        if inline_barrier {
+            // @ref LLP 0032.002#2.3 — the remembered bit covers every field.
+            // No safepoint separates this header read from the store.
+            a.buf.bind(barrier);
+            a.add_x_uxtw(7, X_CAGE, 2);
+            a.ldr_w(7, 7, 0);
+            a.mov_imm64(5, u64::from(ibex_heap::FLAG_REMEMBERED));
+            a.tst_w(7, 5);
+            a.b_cond(ArmCond::Ne, write);
+        }
         a.buf.bind(slow);
     }
 
@@ -128,7 +166,9 @@ impl Arm64Emitter<'_> {
         self.load_gp(3, val);
         let done = self.inline_pair(ic).map(|pair| {
             let done = self.buf.new_label();
-            self.store_pair(pair, done);
+            let inline_barrier = cfg!(target_os = "macos")
+                && std::env::var_os("IBEX_JIT_NO_ARM_PAIR_BARRIER").is_none();
+            Self::store_pair(&mut self.buf, pair, done, inline_barrier);
             done
         });
         self.load_pic(5, ic);
@@ -165,19 +205,16 @@ impl Arm64Emitter<'_> {
         };
         self.writable_header(obj, false, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR3, u64::from(cap));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, cap);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(X_SCR1, X_SCR2, 4);
-        a.mov_imm64(X_SCR3, u64::from(shape_id));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(2, X_SCR2, OBJ_OFF_OVERFLOW as u32);
         a.cbz_w(2, miss);
         a.add_x(X_SCR0, X_CAGE, 2);
         a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-        a.mov_imm64(X_SCR3, u64::from(slot));
-        a.cmp_w(X_SCR1, X_SCR3);
+        a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
         a.b_cond(ArmCond::Ls, miss);
         self.put_slot(SVA_OFF_DATA as u32 + 4 * u32::from(slot), val, miss);
         #[cfg(test)]
@@ -196,8 +233,7 @@ impl Arm64Emitter<'_> {
         let miss = self.alloc_deopt_stub(deopt);
         self.load_field_bits(obj, slot, overflow.then_some(miss));
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
-        a.and_w(X_SCR1, X_SCR0, X_SCR1);
+        a.and_w_low_three(X_SCR1, X_SCR0);
         a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
         a.b_cond(ArmCond::Ne, miss);
         a.asr_w_imm(X_SCR0, X_SCR0, 3);
@@ -279,11 +315,21 @@ impl Arm64Emitter<'_> {
             } else {
                 slow
             };
-            Self::check_reference(&mut a, 4, other, miss, slow);
+            Self::check_reference(&mut a, 4, other, miss, slow, false);
             a.str_w(4, X_SCR2, offset);
             if self.use_jscvt {
                 a.buf.set_section(Section::Far);
                 a.buf.bind(other);
+                // @ref LLP 0032.001#2.3 — null is a frequent end of a link.
+                // Compare the entire tag before trying a numeric conversion.
+                let numeric = a.buf.new_label();
+                a.mov_imm64(5, VAL_ETAG_NULL);
+                a.cmp_x(4, 5);
+                a.b_cond(ArmCond::Ne, numeric);
+                a.mov_imm64(5, u64::from(ibex_value::SmallValue::NULL.0));
+                a.str_w(5, X_SCR2, offset);
+                a.b(done);
+                a.buf.bind(numeric);
                 Self::store_number(&mut a, offset, slow);
                 a.b(done);
                 a.buf.set_section(Section::Hot);
@@ -298,6 +344,19 @@ impl Arm64Emitter<'_> {
         true
     }
 
+    // @ref LLP 0032.001#2.3 — the guard must still describe the live object.
+    // Limit compile time on long blocks. Older guards use the full header check.
+    fn recent_shape_guard(&self, obj: ValId, prefix: &[InstId]) -> bool {
+        prefix
+            .iter()
+            .rev()
+            .take(16)
+            .map(|id| &self.hir.insts[id.0 as usize])
+            .filter(|inst| !inst.dead)
+            .take_while(|inst| inst.op.effect().is_pure_for_gvn())
+            .any(|inst| inst.val == obj)
+    }
+
     pub(super) fn store_field(
         &mut self,
         obj: ValId,
@@ -305,6 +364,7 @@ impl Arm64Emitter<'_> {
         val: ValId,
         deopt: u32,
         integer: bool,
+        prefix: &[InstId],
     ) {
         let miss = self.alloc_deopt_stub(deopt);
         let shape = match self.hir.inst(obj).op {
@@ -322,17 +382,30 @@ impl Arm64Emitter<'_> {
                 return;
             }
         };
-        self.writable_header(obj, shape.is_none(), miss);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_w(2, 2);
-        a.mov_imm64(X_SCR3, u64::from(slot));
-        a.cmp_w(X_SCR1, X_SCR3);
-        a.b_cond(ArmCond::Ls, miss);
-        if let Some(shape_id) = shape {
-            a.ldr_w(X_SCR1, X_SCR2, 4);
-            a.mov_imm64(X_SCR3, u64::from(shape_id));
-            a.cmp_w(X_SCR1, X_SCR3);
+        if shape.is_some() && self.recent_shape_guard(obj, prefix) {
+            // Only an adjacent guard leaves the address live. X2 must also
+            // contain the receiver for the barrier and the helper path.
+            let adjacent = self.checked_address(obj).is_some();
+            self.load_gp(2, obj);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            if !adjacent {
+                a.add_x_uxtw(X_SCR2, X_CAGE, 2);
+            }
+            a.ldr_w(X_SCR1, X_SCR2, 0);
+            a.tst_write_flags(X_SCR1);
             a.b_cond(ArmCond::Ne, miss);
+            #[cfg(all(test, target_os = "macos"))]
+            REUSED_GUARD.set(true);
+        } else {
+            self.writable_header(obj, shape.is_none(), miss);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
+            a.b_cond(ArmCond::Ls, miss);
+            if let Some(shape_id) = shape {
+                a.ldr_w(X_SCR1, X_SCR2, 4);
+                a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
+                a.b_cond(ArmCond::Ne, miss);
+            }
         }
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
         if integer {
@@ -387,6 +460,7 @@ thread_local! {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     static REFERENCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REUSED_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NUMBER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -483,7 +557,66 @@ fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() 
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn paired_store_checks_the_live_remembered_bit_before_writing() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let done = a.buf.new_label();
+    let exit = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    a.mov_x(X_CAGE, 1);
+    a.add_x_uxtw(X_SCR2, X_CAGE, 2);
+    a.mov_imm64(X_SCR1, 2);
+    Arm64Emitter::store_pair(&mut buf, [(17, 0), (5001, 1)], done, true);
+    let mut a = Arm64Asm::new(&mut buf);
+    a.mov_x(0, X_ZR);
+    a.b(exit);
+    a.buf.set_section(Section::Hot);
+    a.buf.bind(done);
+    a.mov_imm64(0, 1);
+    a.buf.bind(exit);
+    saved.leave(&mut a, 0);
+    a.ret();
+    let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: the stub preserves pinned registers. The only memory operands are the
+    // nursery bounds, the receiver header and two slots in the synthetic cage.
+    let probe: unsafe extern "C" fn(*const u32, *mut u32, u64, u64) -> u64 =
+        unsafe { core::mem::transmute(code) };
+    let mut state = [0u32; VM_OFF_NURSERY_SIZE / 4 + 1];
+    state[VM_OFF_NURSERY_START / 4] = 64;
+    state[VM_OFF_NURSERY_SIZE / 4] = 16;
+    let mut cage = [0u32; 32];
+    let receiver = VAL_PTAG_OBJECT | 8;
+    let first = 2 + OBJ_OFF_SLOTS / 4;
+    for (shape, slot) in [(17, 0), (5001, 1)] {
+        cage[3] = shape;
+        for flags in [0, ibex_heap::FLAG_REMEMBERED, 0] {
+            cage[2] = u32::from(CELL_OBJECT) | (2 << 16) | flags;
+            for child in [56, 64, 72, 80, 65] {
+                cage[first..first + 2].fill(u32::MAX);
+                let value = VAL_PTAG_OBJECT | child;
+                let hit = unsafe { probe(state.as_ptr(), cage.as_mut_ptr(), receiver, value) };
+                let store = child & 7 == 0 && (flags != 0 || !(64..80).contains(&child));
+                assert_eq!(hit, u64::from(store));
+                assert_eq!(cage[first + slot], if store { child as u32 } else { u32::MAX });
+                assert_eq!(cage[first + 1 - slot], u32::MAX);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn reference_barrier_only_defers_old_to_young_edges() {
+    for combine_bounds in [false, true] {
+        check_generation_bounds(combine_bounds);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn check_generation_bounds(combine_bounds: bool) {
     let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
     let mut buf = CodeBuf::new();
     let mut a = Arm64Asm::new(&mut buf);
@@ -492,7 +625,7 @@ fn reference_barrier_only_defers_old_to_young_edges() {
     let saved = exit::SavedPairs::new(&[], 0);
     saved.enter(&mut a, 0);
     a.mov_x(X_VM, 0);
-    Arm64Emitter::check_reference(&mut a, 3, slow, slow, slow);
+    Arm64Emitter::check_reference(&mut a, 3, slow, slow, slow, combine_bounds);
     a.mov_x(0, 3);
     a.b(done);
     a.buf.bind(slow);
@@ -547,21 +680,26 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
         key = update(row, item, key);
         print(row.next === item, row.next.id, row.last, key);
       }
-      var values = [row, null, void 0, true, -0, 0.25, 268435455, 268435456,
+      var values = [row, null, 0, null, void 0, false, row, true, -0, 0.25, 268435455, 268435456,
                     -268435456, -268435457, NaN, Infinity, "leaf", 21n, Symbol()];
       for (var j = 0; j < values.length; j++) {
         update(row, values[j], j);
         print(Object.is(row.next, values[j]), row.last);
       }
+      var frozen = Object.freeze({next:row, last:true});
+      try { update(frozen, null, key); } catch (e) { print(e.name); }
+      print(frozen.next === row, frozen.last);
       Object.defineProperty(row, "next", {set:function(x){ if (++hits === 2) throw x; }});
-      try { update(row, 99, key); } catch (e) { print(e, hits); }
+      try { update(row, null, key); } catch (e) { print(e, hits); }
     "#;
     for step in [1, 7, 19, 53, u64::MAX] {
         REFERENCE_WRITE.set(false);
+        REUSED_GUARD.set(false);
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
     if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
         assert!(REFERENCE_WRITE.get());
+        assert!(REUSED_GUARD.get());
     }
 }
 

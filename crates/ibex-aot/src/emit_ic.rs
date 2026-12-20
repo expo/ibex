@@ -518,7 +518,7 @@ pub(crate) fn emit_put_by_id(
         let _ = writeln!(out, "              uint32_t _ke = _pe->kind_epoch, _kd = _ke & 0xffu, _sl = _pe->slot;");
         let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) _hit = {store}(vm, cage, _off, 16u + _sl * 4u, r{val});");
         let _ = writeln!(out, "              else if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) _hit = ibex_aot_store_slot(vm, cage, _ov, 16u + _sl * 4u, r{val}); }}");
-        let _ = writeln!(out, "              else if (_kd == PIC_ADD_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _sl < _ic && aot_store_slot(vm, cage, _off, 16u + _sl * 4u, r{val})) {{");
+        let _ = writeln!(out, "              else if (_kd == PIC_ADD_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && _sl < _ic && aot_store_added(vm, cage, _off, 16u + _sl * 4u, r{val})) {{");
         // The shape changed: any other live slot may alias this object, and this one keeps the new header.
         let _ = write!(out, "                  memcpy(_o + 4, &_pe->aux_u32, 4); _hdr = (uint32_t)_hdr | ((uint64_t)_pe->aux_u32 << 32); _hit = 1;");
         emit_cse_inv(out, inv_mask, " ");

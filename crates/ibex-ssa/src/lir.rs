@@ -48,7 +48,17 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
     pub(crate) instance_row: Option<u8>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) transfer: Option<Box<crate::arch::aarch64::forward::transfer::Transfer>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) relay: Option<Box<crate::arch::aarch64::forward::Relay>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) selection: Option<Box<crate::arch::aarch64::forward::Selection>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) links: Vec<crate::arch::aarch64::forward::Append>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) bit_update: Option<crate::arch::aarch64::fields::BitUpdate>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) delegate: Option<Box<crate::arch::aarch64::forward::Forward>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) direct_step: Option<Box<crate::arch::x86_64_baseline::access::pairs::direct::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -753,7 +763,17 @@ pub fn allocate_registers_for_target(
         #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
         instance_row: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        transfer: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        relay: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        selection: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        links: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         bit_update: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        delegate: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         direct_step: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

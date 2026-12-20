@@ -165,6 +165,13 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
     memcpy(cage + off + slot_off, &sv, 4);
     return 1;
 }
+/* The store of an added field. A second inline copy at each site costs 300 bytes on Apple arm64. Clang
+ * merges the two on x86-64, where a call takes more. */
+#if IBEX_HAVE_JSCVT
+#define aot_store_added ibex_aot_store_slot
+#else
+#define aot_store_added aot_store_slot
+#endif
 
 /* Only current own data slots can be reused by an integer predicate. */
 IBEX_ALWAYS_INLINE int aot_read_smi(const uint8_t *cage, uint32_t obj, const Pic4 *pic, int32_t *out) {

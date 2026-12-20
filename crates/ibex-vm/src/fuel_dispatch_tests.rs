@@ -1,0 +1,304 @@
+use crate::{RunOutcome, Vm, VmConfig};
+use std::sync::{Arc, Mutex};
+
+// @ref LLP 0001#3.4 — a failed probe must resume before either indexed read.
+const SEARCH: &str = r#"
+    function band(key) {
+        let a = getTable();
+        let lo = 0, hi = a.length - 1, mid;
+        while (lo < hi) {
+            mid = lo + ((hi - lo) >> 1);
+            if (key < a[mid]) hi = mid - 1;
+            else if (key >= a[mid + 1]) lo = mid + 1;
+            else { lo = mid; break; }
+        }
+        print(lo, hi, mid);
+    }
+    function getTable() { return table; }
+    let table = [0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30];
+    for (let k = -1; k <= 32; ++k) band(k + 0.5);
+    band(-0); band(NaN); band(-Infinity); band(Infinity);
+    table[1] = '2'; band(3);
+    table[1] = 26; band(3);
+    table[1] = NaN; band(3);
+    delete table[1]; band(3);
+    Object.defineProperty(Array.prototype, '1', {
+        configurable: true, get() { print('inherited'); return 2; }
+    });
+    band(3);
+    delete Array.prototype[1];
+    table = [-2.5,-0,0,1.25,2.25,2.25,9,10,11,12,13,14,15,16,17,18];
+    band(2.25); band(-0);
+    table[2] = {valueOf() { print('coerce'); table[1] = 1; return 2; }};
+    band(1);
+    Object.defineProperty(table, '2', {get() { throw 42; }});
+    try { band(1); } catch (x) { print('caught', x); }
+    table = [0,1]; band(-1);
+    table = []; band(1);
+"#;
+
+fn run(source: &str, step: u64) -> (String, Vec<(u64, usize)>) {
+    let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        fuel_budget: step,
+        ..Default::default()
+    })
+    .unwrap();
+    let lines = Arc::new(Mutex::new(String::new()));
+    let log = lines.clone();
+    vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
+    let mut stops = Vec::new();
+    let mut outcome = vm.run_module_stepped(code).unwrap();
+    while matches!(outcome, RunOutcome::OutOfFuel) {
+        stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
+        assert!(stops.len() < 2000);
+        outcome = vm.resume_with_fuel(step).unwrap();
+    }
+    assert!(matches!(outcome, RunOutcome::Completed(_)));
+    stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
+    (lines.lock().unwrap().clone(), stops)
+}
+
+#[test]
+fn interval_search_preserves_order_bounds_and_fuel_pauses() {
+    // All midpoints here are small integers. The extra conversion keeps
+    // the reference loop on ordinary dispatch without changing its fuel.
+    let scalar = SEARCH.replace("hi = mid - 1", "hi = (mid - 1) | 0");
+    let expected = run(&scalar, u64::MAX);
+    for marker in ["inherited", "coerce", "caught 42"] {
+        assert_eq!(expected.0.matches(marker).count(), 1, "{marker}");
+    }
+    for step in [1, 2, 3, 7, u64::MAX] {
+        let actual = run(SEARCH, step);
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual, run(&scalar, step));
+    }
+}
+
+#[test]
+fn native_slices_formatters_and_saved_methods_preserve_effects() {
+    // @ref LLP 0007.019#2.5 — evaluate all arguments, then use the saved callee.
+    let src = r#"
+        function saved(o, arg) { return o.push(arg()); }
+        function keys(o, arg) { return o.keys(arg()); }
+        function slice(a, i, j) { return a.slice(i, j); }
+        function fixed(x, places) { return x.toFixed(places); }
+        function label(a, b) { return a + b + "-end"; }
+        const src = {first: 1, second: 2};
+        const original = Object.keys;
+        const methods = {keys: original};
+        const a = [];
+        for (let i = 0; i < 10; ++i) {
+            print(saved(a, () => i + 0.5));
+            print(keys(methods, () => src).join(','));
+            print(slice(a, i, i+1)[0], fixed(i + 0.25, 2));
+            print(label("left", "right"));
+        }
+        print(saved(a, () => { a.push = () => -1; return 43; }));
+        print(a[10], saved(a, () => 1));
+        print(keys(methods, () => { methods.keys = () => ['other']; return src; }).join(','));
+        print(keys(methods, () => src)[0]);
+        try { saved(Object.freeze([]), () => 1); } catch (x) { print(x instanceof TypeError); }
+        Object.defineProperty(a, 2, {get() { print('get'); return 7; }});
+        print(slice(a, 2, 3)[0]);
+        print(fixed(99.999, 2), fixed(1.005, 2), fixed(-0, 2));
+        print(fixed(3, {valueOf() { print('places'); return 2; }}));
+        print(label("é", "🐐"), label(1, 2), label("x", {toString() { print('literal'); return 'y'; }}));
+    "#;
+    let (out, fuel) = run(src, u64::MAX);
+    assert_eq!(out.matches("leftright-end").count(), 10);
+    assert_eq!(out.matches("first,second").count(), 11);
+    for marker in [
+        "43 -1",
+        "other",
+        "true",
+        "get",
+        "100.00 1.00 0.00",
+        "places",
+        "literal",
+        "é🐐-end 3-end xy-end",
+    ] {
+        assert_eq!(out.matches(marker).count(), 1, "{marker}: {out}");
+    }
+    for step in [1, 3, 7] {
+        let (actual, stops) = run(src, step);
+        assert_eq!(actual, out);
+        assert_eq!(stops.last(), fuel.last());
+    }
+}
+
+#[test]
+fn literal_suffix_cache_keeps_all_three_operands_and_ordinary_pairs_distinct() {
+    // @ref LLP 0024.002#2.1 — an intervening pair can evict part of a triple.
+    let src = r#"
+        function red(a, b) { return a + b + "-red"; }
+        function tan(a, b) { return a + b + "-tan"; }
+        function pair(a, b) { return a + b; }
+        let good = 0;
+        for (let i = 0; i < 40; ++i) {
+            let a = "tree" + i;
+            let b = "key" + i;
+            let both = pair(a, b);
+            let x = red(a, b);
+            let y = red(a, b);
+            let z = tan(a, b);
+            if (x === both + "-red" && x === y && z === both + "-tan"
+                && red(b, a) === pair(b, a) + "-red"
+                && red(a, b) !== red(a, a) && red(b, b) !== red(a, b)
+                && pair(a, b) === both) ++good;
+        }
+        print(good);
+    "#;
+    let (out, fuel) = run(src, u64::MAX);
+    assert_eq!(out.trim(), "40");
+    for step in [1, 7] {
+        let (actual, stops) = run(src, step);
+        assert_eq!(actual, out);
+        assert_eq!(stops.last(), fuel.last());
+    }
+}
+
+// @ref LLP 0032.003#2.2 — exercise both assignment orders against ordinary dispatch.
+#[test]
+fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
+    let source = r#"
+    function row(a, s, key, upper, lower, start, end, best) {
+        let i;
+        for (i = start; i < end; i++) {
+            let mismatch = key !== s[i];
+            let sub = a[upper + i] + (+mismatch);
+            let del = a[upper + i + 1] + 1;
+            let ins = a[lower + i] + 1;
+            let v = a[lower + i + 1] = Math.min(sub, del, ins);
+            if (v < best) best = v;
+        }
+        print(i, best, 1 / best, a.join(","));
+    }
+    const a = new Uint8Array(28).subarray(2, 26);
+    for (let i = 0; i < a.length; i++) a[i] = i;
+    for (let i = 0; i < 5; i++) row(a, "letters", "e", 0, 8, 0, 7, 300);
+    row(a, "letters", "e", 0, 8, 0, 7, -0);
+    a.fill(255);
+    row(a, "x", "z", 0, 8, 0, 1, 300);
+    a.fill(255);
+    row(a, "xxx", "z", 0, 8, 0, 3, 300);
+    row(a, "overlap", "p", 2, 1, 1, 7, 9);
+    row(a, "overlap", "e", 0, 2, 0, 7, 9);
+    row(a, "abécd", "b", 0, 8, 0, 5, 9);
+    row(a, "ab丼cd", "a", 0, 8, 0, 5, 9);
+    row(a, "abc", "ab", 0, 8, 0, 3, -0);
+    row(a, "abc", "a", 0, 8, 0, 4, 9);
+    row(a, "abc", "a", 0, 22, 0, 3, 9);
+    row(a, "abc", "a", 0, 1, 0.5, 3, 9);
+    row(a, "abc", "a", 0, 1, 0, 2.5, 9);
+    row(new Uint16Array(9), "abc", "a", 0, 4, 0, 3, 9);
+    const original = Math.min;
+    Math.min = original.bind(null, -5);
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+    Math.min = (x,y,z) => { print("replaced"); return 37; };
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+    Object.defineProperty(Math, "min", {configurable: true, get() {
+        print("read"); return original;
+    }});
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+"#;
+    let separate = source.replace(
+        "let v = a[lower + i + 1] = Math.min(sub, del, ins);",
+        "let v = Math.min(sub, del, ins); a[lower + i + 1] = v;",
+    );
+    // Mismatch is a boolean, so this conversion agrees for every cell.
+    let scalar = source.replace("(+mismatch)", "(mismatch ? 1 : 0)");
+    let expected = run(&scalar, u64::MAX).0;
+    for marker in ["1 256 ", "7 0 -Infinity", "3 -5 "] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for marker in ["replaced", "read"] {
+        assert_eq!(expected.matches(marker).count(), 3);
+    }
+    for step in [1, 2, 3, 5, 11, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        for src in [source, &separate] {
+            assert_eq!(run(src, step), reference, "step {step}");
+        }
+    }
+}
+
+// @ref LLP 0032.003#2.3 — the first unhandled key still owns its effects and fuel.
+#[test]
+fn map_key_scan_preserves_iterators_getters_and_fuel_pauses() {
+    let source = r#"
+    function probe(map, text, ignore) {
+        for (let i=0; i<text.length; i++) {
+            for (const key of map.keys()) {
+                if (key !== ignore && text[i] === key[0]) {
+                    return map.get(key);
+                }
+            }
+        }
+        return -1;
+    }
+    let m = new Map([['aa',0],['bb',1],['cc',2],['dd',3],['ee',4],['ff',5]]);
+    for (let i=0; i<3; i++) print(probe(m,'f',''));
+    m.delete('cc');
+    print(probe(m,'f',''), probe(m,'d','dd'),probe(m,'x',''));
+    let reads = 0;
+    const key = { get 0() { ++reads; return 'g'; } };
+    m.set(key, 6);
+    print(probe(m,'g',''), reads);
+    print(probe(m,'x',''), reads);
+    m.delete(key);
+    const cleared = new Map([['aa',3], ['bb',4], ['cc',5]]);
+    cleared.set({get 0() { cleared.clear(); cleared.set('zz', 27); return 'k'; }}, 10);
+    print('changed', probe(cleared,'z',''));
+    m.set('',17);
+    m.set(1,18);
+    m.set('é',7);
+    m.set('丼',8);
+    print(probe(m,'é',''), probe(m,'丼',''),probe(m,'b',''));
+    let n = new Map([['aa',11],['bb',12],['zz',19]]);
+    m.get = n.get.bind(n);
+    print(probe(m,'b',''));
+    m.keys = n.keys.bind(n);
+    print(probe(m,'z',''));
+    m.has = () => 'shadow';
+    print(m.has('aa'), n.has('aa'), new Set(['aa']).has('bb'));
+    const p = Object.getPrototypeOf(n.keys());
+    const next = p.next;
+    let steps = 0;
+    p.next = function() { ++steps; return next.call(this); };
+    print(probe(n,'z',''),steps);
+    p.next = next;
+    Object.defineProperty(n, 'keys', {get() { print('get keys'); return Map.prototype.keys; }});
+    print(probe(n,'x',''));
+"#;
+    let long = source.replace(
+        "return map.get(key);",
+        &format!(
+            "{}return map.get(key);",
+            "if (key === ignore) return 17;".repeat(20)
+        ),
+    );
+    // The indexed read always produces a string here. Concatenation
+    // keeps the reference loop on ordinary dispatch with identical fuel.
+    let scalar = source.replace("text[i] ===", r#"(text[i] + "") ==="#);
+    let expected = run(&scalar, u64::MAX).0;
+    for marker in [
+        "5 -1 -1",
+        "6 1",
+        "-1 2",
+        "changed 27",
+        "7 8 1",
+        "shadow true false",
+        "19 3",
+    ] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    assert_eq!(expected.matches("get keys").count(), 1);
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(run(source, step), reference, "short jumps, step {step}");
+        assert_eq!(run(&long, step), reference, "long jumps, step {step}");
+    }
+}

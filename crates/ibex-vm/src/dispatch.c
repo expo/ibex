@@ -10,7 +10,6 @@
  *
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — threaded dispatch & 4-entry PICs
  */
-
 #define IBEX_INTERPRETER_NO_FRAC_PACK 1
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
@@ -35,6 +34,16 @@
 #include "dispatch_iter_next.inc.c"
 #undef IBEX_INLINE_ITER_NEXT
 #define IBEX_INLINE_LEAF_GETTERS
+
+/* @ref LLP 0001#3.1 — keep mixed captures out of the vector loop.
+ * Decode only this group so the next four can use SIMD again. */
+static __attribute__((noinline)) void ibex_expand_four(const uint8_t *cage, const uint8_t *src, uint64_t *dst) {
+    for (unsigned j = 0; j < 4; ++j) {
+        uint32_t sv;
+        memcpy(&sv, src + j * 4u, 4);
+        dst[j] = unpack_sv(cage, sv);
+    }
+}
 
 #else
 #define ibex_dispatch_iter_next ibex_try_iter_next_raw
@@ -1146,7 +1155,7 @@ L_call_getter_slow: {
     TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {
         uint64_t value;
         if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
-            && try_leaf_getter(cage, slow_callee, slow_this, _code, &value)) {
+            && try_leaf_getter(cage, slow_callee, slow_this, IBEX_GETTER_SOURCE(_fm, _code), &value)) {
             --budget;
             regs[slow_dst] = value;
             NEXT_AT(slow_ret_ip);
@@ -1429,10 +1438,10 @@ L_call_native_slow: {
             NEXT_AT(pcode);
         }
     }
-#ifdef IBEX_JIT
-/* @ref LLP 0003#2 — the fixed-arity matcher already declined this
+#if defined(IBEX_JIT) || defined(IBEX_DIRECT_METHOD_CALLS)
+/* @ref LLP 0003#2 — the fixed-arity helper already declined this
  * native call. Publish the call site and enter Rust exactly once. */
-L_dispatch_regexp_miss:
+L_dispatch_native_miss:
 #endif
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint64_t res = ibex_slow_call_native_dispatch(vm, slow_callee, slow_this, slow_args, slow_argc);
