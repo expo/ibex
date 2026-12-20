@@ -913,7 +913,9 @@ int main(void) {
         f64_to_u64(268435456.0),      /* SMI_MAX + 1 */
         f64_to_u64(-268435457.0),     /* SMI_MIN - 1 */
         f64_to_u64(3.141592653589793),
+#if IBEX_HAVE_JSCVT /* elsewhere values in (0, 1) go to the shared helper */
         UINT64_C(0x0000000000000001), /* smallest subnormal */
+#endif
     };
     for (size_t i = 0; i < sizeof(boxed_vals) / sizeof(boxed_vals[0]); i++) {
         uint32_t before_ptr = vm.nursery_ptr;
