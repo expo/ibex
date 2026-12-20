@@ -1,5 +1,9 @@
 //! @ref LLP 0032.002#2.1 — keep the caller compiled across a compact call.
 use super::*;
+#[cfg(target_os = "macos")]
+pub(crate) mod mismatch;
+#[cfg(target_os = "macos")]
+pub(crate) mod composition;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
 fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
@@ -240,6 +244,14 @@ impl Arm64Emitter<'_> {
         } else {
             self.alloc_deopt_stub(deopt)
         };
+        #[cfg(target_os = "macos")]
+        if let Some(done) = self.compose(inst) {
+            if !self.compact_call(inst, miss) {
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            self.buf.bind(done);
+            return;
+        }
         if !self.compact_call(inst, miss) {
             Arm64Asm::new(&mut self.buf).b(miss);
         }
@@ -393,7 +405,25 @@ impl Arm64Emitter<'_> {
         #[cfg(target_os = "macos")]
         let mut selected = None;
         #[cfg(target_os = "macos")]
-        if let Some(p) = self
+        if let [lhs, rhs] = args && let Some(p) = self.lir.mismatch.as_deref().copied().filter(|p| p.pc == pc) {
+            let ready = a.buf.new_label();
+            let retry = a.buf.new_label();
+            a.mov_x(13, 5);
+            a.mov_x(14, 6);
+            self.load_gp(12, *lhs);
+            self.load_gp(2, *rhs);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, retry);
+            a.b(ready);
+            a.buf.bind(retry);
+            a.mov_x(5, 13);
+            a.mov_x(6, 14);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            selected = Some(ready);
+        } else if let Some(p) = self
             .lir
             .selection
             .as_deref()

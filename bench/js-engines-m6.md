@@ -14341,3 +14341,51 @@ The interpreter can skip runs of nullish array entries and count or copy consecu
 The initial comparison ran 69 application rounds and six fixed V8 rounds on each of E and F. E repeated 72 and six. CPU reductions across the three application runs were 2.31%, 2.26% and 2.02%. The intervals use complete rotations within each run. Shared builds made the V8 results especially variable.
 
 In 52 separate four-way rounds on F the array scan alone reduced GraphQL CPU by 5.02%. The ASCII path alone reduced protocol CPU by 8.10%. With both enabled the median instruction counts fell from 587 to 561 million and from 906 to 812 million, respectively. All answers and fuel totals matched. JIT builds on the Mac and on Linux x86-64 remained byte-identical to their parent. See `interpreterArrayScans` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Rejecting a recursive comparison on macOS ARM64
+
+The caller now checks whether a comparison of the first children of two records must fail. A hit saves two guest entries and charges their fuel. The [eligibility checks](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#24-simplify-profitability-gates-build_cfgrs) include both live bindings, ordinary type tests and the records' own data slots.
+
+On December 20, each of D and F ran 54 application rounds and 15 fixed V8 rounds in balanced triples. Each launch used the same bytecode and checked the answer and fuel. Values show process CPU change with 95% bootstrap intervals over complete rotations within each host. Totals compare the sum of times in a round.
+
+| Workload | vs. parent `9bfe6306` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| EarleyBoyer | −9.24% (−10.80 to −6.53%) | −10.92% (−13.94 to −9.17%) |
+| All eight fixed V8 workloads | −1.94% (−3.03 to −0.95%) | −11.76% (−13.00 to −10.37%) |
+| All 13 applications | −0.07% (−0.72 to +0.49%) | −0.98% (−1.32 to −0.64%) |
+
+In 24 more EarleyBoyer triples per host, enabling the comparison in the same binary cut CPU by 9.38% (7.38 to 12.60%). D measured 7.94% and F 11.54%. Retired instructions fell from about 34.4 billion to 30.8 billion on each. Both hosts were shared, with a one-minute load average above 80 on D during the comparison.
+
+On 450b the x86-64 build changed. Its fixed V8 and application CPU intervals against the parent included zero. [GraphQL still measured higher in the repeat](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#recursive-comparison-on-december-20). See `armRecursiveComparison` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Composing record factories on macOS ARM64
+
+The ARM64 JIT can now [combine three arithmetic operations on records](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#24-simplify-profitability-gates-build_cfgrs) and allocate only the final result. An unrelated property losing its shape guard used to rule out the whole caller. The new path checks the saved callee at the call site and rechecks the constructor, prototype, methods and native `apply` before doing any work.
+
+On December 20, each of D and F ran 15 balanced triples of fixed V8 work and 54 of applications. Each launch checked the same bytecode, answer and fuel. Values are median changes in process CPU with 95% bootstrap intervals over complete rotations within each host. Totals compare sums per round.
+
+| Workload | vs. parent `ab8fe66b` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| RayTrace | −8.69% (−11.97 to −6.29%) | −9.64% (−11.44 to −7.75%) |
+| All eight fixed V8 workloads | −2.17% (−2.90 to −0.80%) | −13.41% (−14.75 to −12.17%) |
+| All 13 applications | +0.29% (−0.24 to +0.61%) | −0.03% (−0.48 to +0.49%) |
+
+In 24 additional RayTrace triples per Mini, enabling composition in the same binary reduced CPU by 6.52% (6.04 to 10.01%). D measured −9.74% and F −6.18%, with F's interval crossing zero. Median instructions fell from 30.96 to 29.07 billion on D and from 30.85 to 28.98 billion on F. Both hosts also ran other builds. [Repeats on E](../issues/20261219-recover-m6-regexp-and-application-time.md#record-factories-on-december-20) put the individual slowdowns against the parent within measurement uncertainty.
+
+On 450b the existing x86-64 composition path saved 28.69% on RayTrace against the same executable with composition disabled. Against the parent, fixed V8 CPU changed by −0.15% and application CPU by −0.39%. An initial +0.77% on RegExp became +0.04% (−0.15 to +0.22%) in 60 repeats with two copies of each build. See `armRecordComposition` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Constructing numeric records on macOS ARM64
+
+**December 20, 2026.** A compiled caller can now allocate a three-field record directly when it has already evaluated the constructor and arguments. The guards from [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) check the saved constructor, its current forwarding method and the three numbers. A miss takes the existing construction path. In nine sampled RayTrace runs on Mini D, generated code accounted for 51.8% of samples, up from 44.9% in the preceding profile.
+
+Each of D and F ran 15 balanced triples of fixed V8 work and 54 of applications. Each launch checked the bytecode, answer and fuel. Values are median changes in process CPU with 95% bootstrap intervals over complete rotations within each host. Totals compare sums within each round.
+
+| Workload | vs. parent `6a91a657` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| RayTrace | −3.95% (−7.69 to −1.40%) | −12.94% (−14.28 to −10.54%) |
+| All eight fixed V8 workloads | −0.68% (−1.83 to +0.50%) | −13.94% (−14.55 to −12.92%) |
+| All 13 applications | −0.16% (−0.51 to +0.44%) | −0.24% (−0.94 to +0.33%) |
+
+In another 24 RayTrace triples per Mini, direct construction saved 4.30% CPU against the parent (3.32 to 5.31%) and 4.50% against the same binary with `IBEX_JIT_NO_ARM_TRIPLE=1` (3.35 to 5.78%). Median instructions fell from 29.01 to 27.79 billion on D and from 28.96 to 27.73 billion on F.
+
+Concurrent builds made timing variable. DeltaBlue changed by +2.06% against the parent in the full runs, then −1.47% (−3.25 to +0.35%) in 30 repeats on D with median instructions within 0.1%. [Application repeats](../issues/20261219-recover-m6-regexp-and-application-time.md#direct-three-field-construction) still show a cost on short access-log runs against the fixed baseline. The x86-64 release executable on 450b was byte-identical to the parent. See `armDirectRecord` in the [raw results](results-js-engines-m6-jit-followup.json).
