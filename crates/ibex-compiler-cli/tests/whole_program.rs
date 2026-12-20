@@ -850,7 +850,7 @@ fn whole_program_keeps_the_affine_array_entry() {
         ..Default::default()
     }).unwrap();
     let (before, _) = code.split_once("/* unit-stride affine array loop */").unwrap();
-    let (id, _) = before.rsplit_once("ibex_aot_fn_").unwrap().1.split_once('(').unwrap();
+    let (id, _) = before.rsplit_once("ibex_aot_fn_").unwrap().1.split_once('_').unwrap();
     assert!(id.parse::<u32>().is_ok());
     assert!(!code.contains(&format!("static int32_t wh_root_{id}(")));
 }

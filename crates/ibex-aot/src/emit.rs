@@ -1180,7 +1180,7 @@ fn emit_inst(
             } else {
                 // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
                 // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
-                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = aot_unpack_sized(cage, _sv, {}); }}", u8::from(ctx.use_ool_helpers));
             }
         }
         DecodedOp::StoreCell { cell, val } => {

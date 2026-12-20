@@ -90,8 +90,9 @@ IBEX_ALWAYS_INLINE int aot_instanceof_direct(
 }
 
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
- * arithmetic, let the CPU speculate through chains of property loads. */
-IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
+ * arithmetic, let the CPU speculate through chains of property loads. A `small` copy leaves the
+ * other values to the helper. */
+IBEX_ALWAYS_INLINE uint64_t aot_unpack_sized(const uint8_t *cage, uint32_t sv, int small) {
     uint32_t tag = sv & STAG_MASK;
     if (tag == STAG_SMI) {
         double d = (double)((int32_t)sv >> 3);
@@ -103,19 +104,20 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     /* A clear bit 1 now means STAG_STRING or STAG_CELL. */
     if ((sv & 2u) == 0u) return (tag == STAG_STRING ? PTAG_STRING : PTAG_CELL) | (uint64_t)(sv & ~7u);
     /* undefined, null, false and true (SV_UNDEFINED..SV_TRUE) are common field values. */
-    if (tag == STAG_IMMEDIATE && sv - SV_UNDEFINED <= SV_TRUE - SV_UNDEFINED) {
+    if (!small && tag == STAG_IMMEDIATE && sv - SV_UNDEFINED <= SV_TRUE - SV_UNDEFINED) {
         uint32_t imm = sv >> 3, t = imm == 4u;
         return FIRST_TAG_BITS + ((uint64_t)(imm - t) << 47) + t;
     }
     /* @ref LLP 0004#property-loops-2026-12-12 — keep numeric field reads
      * inline, including the canonical NaN required by register values. */
-    if (tag == STAG_BOXED_DOUBLE) {
+    if (!small && tag == STAG_BOXED_DOUBLE) {
         double d;
         memcpy(&d, cage + (sv & ~STAG_MASK) + OFF_BD_VALUE, 8);
         return f64_to_u64(d);
     }
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
+IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) { return aot_unpack_sized(cage, sv, 0); }
 
 /* ibex_aot_store_slot with objects, small integers, boxed doubles, null, undefined and false inline.
  * @ref LLP 0024.003#51-design — nursery BoxedDouble allocation and remembered-container barrier elision */
@@ -134,6 +136,12 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
         /* ETAG_EMPTY, undefined, null and false are consecutive, as are their SV_* forms. */
         if (v > ETAG_FALSE) return ibex_aot_store_slot(vm, cage, off, slot_off, v);
         sv = ((uint32_t)((v - FIRST_TAG_BITS) >> 47) << 3) | STAG_IMMEDIATE;
+#if !IBEX_HAVE_JSCVT
+    } else if (v - 1u < UINT64_C(0x3fefffffffffffff)) {
+        /* Packing a fraction inline would take too much code at every store. The range is the one
+           in pack_sv_noalloc, so the compiler drops that part below. */
+        return ibex_aot_store_slot(vm, cage, off, slot_off, v);
+#endif
     } else if (!pack_sv_noalloc(v, &sv)) {
         IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
         if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr <= vm->nursery_end

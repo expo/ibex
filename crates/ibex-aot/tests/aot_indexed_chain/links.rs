@@ -31,6 +31,8 @@ fn traversal_forwards_links_across_aliases_and_setter_bailout() {
 fn lazy_private_cells_and_varargs_unwind_under_nursery_pressure() {
     super::check_typed(
         r#"
+        // Only a function with a direct call gets typed code.
+        function same(x) { return x; }
         function Box(a, b) { this.a = a; this.b = b; }
         function run(n) {
             var acc = 0, fns = new Array(32), fn_i = 0;
@@ -44,7 +46,7 @@ fn lazy_private_cells_and_varargs_unwind_under_nursery_pressure() {
                     var pad = new Box(rest[0], rest[1]);
                     return pad.a + pad.b + local;
                 }
-                for (var i = 0; i < 6; i++) {
+                for (var i = same(0); i < 6; i++) {
                     cell = cell + 1;
                     acc += inner(i, 1);
                 }

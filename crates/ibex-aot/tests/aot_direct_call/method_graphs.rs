@@ -785,7 +785,7 @@ fn method_graph_waits_for_long_loops() {
         ("graph_misses", misses.to_owned(), 1..12),
         // Short runs that pay for themselves, and ones that long runs pay for.
         ("graph_short_paid", format!("{promote}{paid}"), 15000..30000),
-        ("graph_short_later", format!("{long}{short}"), 300..2000),
+        ("graph_short_later", format!("{promote}{long}{short}"), 300..2000),
         // While a witness lives in the nursery, and when two VMs take turns, each entry checks everything again.
         ("graph_short_nursery", paid.replace("40", "20"), 1..100),
         ("graph_short_vms", format!("{promote}{}", paid.replace("40", "20")), 1..100),

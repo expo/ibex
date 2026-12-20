@@ -361,8 +361,9 @@ fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_k
         let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[{k}].shape_id == _sh && (_pic->entries[{k}].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[{k}].slot < _ic, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[{k}].slot * 4u, 4); _gv = unpack_sv(cage, _sv); _hit = 1; }}");
     };
     if probes_own_key(fb_kind) {
+        let small = u8::from(ctx.use_ool_helpers);
         let _ = writeln!(out, "          uint64_t _key; memcpy(&_key, _pic, 8);");
-        let _ = writeln!(out, "          if (__builtin_expect(PIC_OWN_KEY(_hdr) == _key, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = unpack_sv(cage, _sv); _hit = 1; {set_cse} }}");
+        let _ = writeln!(out, "          if (__builtin_expect(PIC_OWN_KEY(_hdr) == _key, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = aot_unpack_sized(cage, _sv, {small}); _hit = 1; {set_cse} }}");
         // Large functions are limited by instruction cache misses: probe one entry and one kind.
         if !ctx.use_ool_helpers {
             let _ = writeln!(out, "          else if (((uint32_t)_hdr & 0xffu) == CELL_OBJECT) {{ {set_cse}");

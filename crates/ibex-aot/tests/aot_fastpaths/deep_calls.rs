@@ -10,7 +10,8 @@ const viaSome = n => n === 0 || [n].some(x => viaSome(x - 1));
 function viaCall(n) { return n === 0 ? 0 : 1 + viaCall.call(null, n - 1); }
 function viaApply(n) { return n === 0 ? 0 : 1 + viaApply.apply(null, [n - 1]); }
 "##;
-    let below = "let out = \"\"; for (const n of [1, 62, 63, 64, 65, 130, 200]) out += [viaMap(n), viaSome(n), viaCall(n), viaApply(n)] + \";\"; print(out);";
+    // A UBSan frame takes about 40 KB here, so 200 levels do not fit into the usual 8 MB stack.
+    let below = "let out = \"\"; for (const n of [1, 62, 63, 64, 65, 130, 170]) out += [viaMap(n), viaSome(n), viaCall(n), viaApply(n)] + \";\"; print(out);";
     super::in_op::check_parity("deep_calls", &format!("{functions}{below}"));
 
     let above = "for (const f of [viaMap, viaSome, viaCall, viaApply]) try { f(300); print(\"no error\"); } catch (e) { print(e.name); }";
