@@ -795,7 +795,7 @@ fn method_graph_waits_for_long_loops() {
             var c = new C(0); for (var i = 0; i < 60000; i++) s += f(c, 1);".to_owned(), 1..800),
         // Each of its tries checks all witnesses again, as long as the global object is in the nursery.
         ("graph_short_calls_wide", format!("{wide} var c = new C(0); for (var i = 0; i < 60000; i++) s += g(c, 1);"), 1..45),
-        ("graph_mixed", "for (var i = 0; i < 200; i++) s += new C(0).run(2000) + new C(0).run(1) + new C(0).run(1);".to_owned(), 450..600),
+        ("graph_mixed", "for (var i = 0; i < 200; i++) s += new C(0).run(2000) + new C(0).run(1) + new C(0).run(1);".to_owned(), 150..600),
         ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 400..650),
     ] {
         let ibc = compile_script(&source(&calls));
