@@ -1110,6 +1110,21 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
     return 0;
 }
 
+/* @ref LLP 0024#13-direct-regular-expression-calls-2026-12-19 — the property name at the call site chose this entry,
+ * the live callee decides. The C shortcuts come first because they charge nothing. */
+extern int ibex_regexp_direct(VmState *vm, uint32_t bid, uint64_t receiver, const uint64_t *args, uint32_t unused, uint64_t *out);
+int ibex_aot_call_regexp(VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint32_t unused, uint64_t *out) {
+    if ((cv & PTAG_MASK) != PTAG_OBJECT || vm->fuel_remaining_u64 != UINT64_MAX) return 0;
+    uint64_t head;
+    memcpy(&head, cage + (uint32_t)cv, 8);
+    uint32_t bid = (uint32_t)(head >> 32);
+    if ((uint8_t)head != CELL_NATIVE_FN) return 0;
+    if (argc != ((bid == BID_STRING_REPLACE) ? 2u : (bid == BID_REGEXP_EXEC || bid == BID_REGEXP_TEST) ? 1u : 0u)) return 0;
+    if (native_regexp(vm, cage, bid, tv, args, argc, out)) return 1;
+    uint64_t two[2] = { args[0], argc == 2u ? args[1] : ETAG_UNDEFINED };
+    return ibex_regexp_direct(vm, bid, tv, two, unused, out);
+}
+
 /* @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — pre-spill compact_ics native/cap/DataView leaf dispatch */
 int ibex_try_call_native_or_cap_fast(
     VmState *vm,

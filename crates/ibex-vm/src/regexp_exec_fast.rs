@@ -318,9 +318,10 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<FlatMatches, RegExpError>, usize) {
+        scratch.flat.clear();
         let fast_cost = input.len().max(1);
         if step_budget >= fast_cost {
-            if let Some(fm) = self.fast_matcher.try_exec_all_latin1(input, global, self.flags, self.num_captures) {
+            if let Some(fm) = self.fast_matcher.try_exec_all_latin1(input, global, self.flags, self.num_captures, &mut scratch.flat) {
                 return (Ok(fm), fast_cost);
             }
             if (self.flags & FLAG_Y) == 0
@@ -336,7 +337,7 @@ impl CompiledRegExp {
                 );
             }
         }
-        if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
+        if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget, &mut scratch.flat) { return r; }
         if let RegExpInput::Latin1(bytes) = input
             && global
             && self.flags & FLAG_Y == 0
@@ -348,7 +349,7 @@ impl CompiledRegExp {
         let unicode = (self.flags & FLAG_U) != 0;
         let stride = self.num_captures * 2;
         scratch.prepare(stride, self.num_progress_slots);
-        let mut out_caps = Vec::with_capacity(if global { stride * 8 } else { stride });
+        let mut out_caps = std::mem::take(&mut scratch.flat);
         let mut pos = 0usize;
         let mut steps_left = step_budget;
 
@@ -584,12 +585,12 @@ impl CompiledRegExp {
         // Unanchored Latin-1 required-literal + 1/2/3-byte SIMD start advancement (`LLP 0035` §2.1).
         // UTF-16 arm stays unit-indexed in the loop below; sticky/anchored never jump `pos`.
         // @ref LLP 0003#2 — a delimiter-shaped program keeps the general scan and its exact charge.
-        let delimiter_shaped = self.flags & (FLAG_I | FLAG_U | crate::regexp::FLAG_M) == 0
+        let delimiter_shaped = || self.flags & (FLAG_I | FLAG_U | crate::regexp::FLAG_M) == 0
             && self.fast_matcher.latin1_first_byte_mask().is_none()
             && self.delimiter_shape().is_some();
         if !sticky
             && !self.anchored_start
-            && !delimiter_shaped
+            && !delimiter_shaped()
             && let RegExpInput::Latin1(bytes) = input
         {
             if let Some(ref lit) = self.required_literal
@@ -945,25 +946,8 @@ impl CompiledRegExp {
         let len = input.len();
         let mut sp = start;
         match input {
-            RegExpInput::Latin1(b) if !icase && cc.specials == 0 && cc.unicode_props.is_empty() => {
-                let bits = cc.ascii_bits;
-                let neg = cc.negated;
-                let has_ranges = !cc.ranges.is_empty();
-                while sp < len {
-                    let ch = b[sp];
-                    let mut hit = if ch < 128 {
-                        ((bits[(ch >> 6) as usize] >> (ch & 63)) & 1) != 0
-                    } else if has_ranges {
-                        cc.matches_non_ascii(ch as u16, false)
-                    } else {
-                        false
-                    };
-                    if neg {
-                        hit = !hit;
-                    }
-                    if !hit {
-                        break;
-                    }
+            RegExpInput::Latin1(b) => {
+                while sp < len && cc.has_latin1(b[sp]) {
                     sp += 1;
                 }
             }

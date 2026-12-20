@@ -68,7 +68,7 @@ pub struct ModuleCallHints<'a> {
     pub graph_roots: BTreeMap<u32, bool>,
 }
 
-pub(crate) use emit_call::infer_upval_fn_hints;
+pub(crate) use emit_call::{emit_ordinary_call, infer_upval_fn_hints};
 
 pub(crate) struct EmitCtx<'a> {
     chunks: &'a [loop_fast::Chunk],
@@ -1482,7 +1482,8 @@ fn emit_inst(
 
 #[path = "emit_call.rs"]
 mod emit_call;
-use emit_call::{emit_call, emit_call_prop, emit_construct, emit_direct_call, resolve_call_hint_with_pgo};
+use crate::regexp_call::emit_direct_call;
+use emit_call::{emit_call, emit_call_prop, emit_construct, resolve_call_hint_with_pgo};
 
 pub(crate) fn frame_backed(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
     // Keep `frame_backed` for functions with high register pressure (> 48 regs, > 64 labels,

@@ -361,4 +361,7 @@ IBEX_ALWAYS_INLINE IbexAotRegFn aot_reg_entry(const VmState *vm, const uint8_t *
     return __builtin_expect(module == vm->cur_module_id, 1) ? entries[head >> 32] : NULL;
 }
 
+/* `exec`, `test` or `replace` with a regular expression, before any spill. Returns 0 when the ordinary call must run. */
+extern int ibex_aot_call_regexp(VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint32_t unused, uint64_t *out);
+
 #endif /* IBEX_DISPATCH_AOT_INLINE_H */

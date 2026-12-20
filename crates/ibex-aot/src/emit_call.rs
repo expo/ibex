@@ -958,7 +958,7 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "      }} }}");
 }
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_direct_call(
+pub(crate) fn emit_ordinary_call(
     out: &mut String,
     ctx: &EmitCtx<'_>,
     inst_idx: usize,
@@ -1363,7 +1363,7 @@ pub(super) fn emit_call_prop(
           }}
       }}");
     }
-    emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
+    crate::regexp_call::emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
         let _ = writeln!(out, "      }} }}");

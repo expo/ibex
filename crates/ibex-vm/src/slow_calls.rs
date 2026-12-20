@@ -240,7 +240,7 @@ unsafe fn call_native(
         let input = Value(unsafe { *args_ptr });
         let result = if header.extra == BuiltinId::RegExpExec as u32
             && Value(this_raw).is_object()
-            && let Some((hooks, trial)) = vm.regexp_trial
+            && let Some((hooks, trial, _)) = vm.regexp_trial
             && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, hooks))
         {
             let discard = unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };

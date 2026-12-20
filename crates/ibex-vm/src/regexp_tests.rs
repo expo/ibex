@@ -656,7 +656,7 @@ fn only_unused_native_results_can_skip_the_match_array() {
         }
         thread_local! { static SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
         SKIPPED.set(false);
-        let (hooks, _) = vm.regexp_trial.unwrap();
+        let (hooks, _, direct) = vm.regexp_trial.unwrap();
         vm.regexp_trial = Some((hooks, |vm, rx, s, discard| {
             let v = crate::regexp_es2024::try_exec(vm, rx, s, discard);
             if discard {
@@ -664,7 +664,7 @@ fn only_unused_native_results_can_skip_the_match_array() {
                 SKIPPED.set(true);
             }
             v
-        }));
+        }, direct));
         vm.run_module(bytes.clone()).unwrap();
         assert_eq!(SKIPPED.get(), jit);
         assert_eq!(vm.get_global("result").as_f64(), Some(505.0));

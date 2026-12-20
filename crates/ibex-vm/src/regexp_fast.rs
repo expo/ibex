@@ -130,6 +130,7 @@ impl FastMatcher {
         global: bool,
         flags: u32,
         num_captures: usize,
+        caps: &mut Vec<usize>,
     ) -> Option<FlatMatches> {
         let sticky = (flags & FLAG_Y) != 0;
         if sticky {
@@ -153,7 +154,7 @@ impl FastMatcher {
                 ascii_mask,
                 non_ascii_bail,
             } => {
-                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                let mut caps = std::mem::take(caps);
                 for (i, &b) in bytes.iter().enumerate() {
                     if b < 128 {
                         if mask_has(ascii_mask, b) {
@@ -176,7 +177,7 @@ impl FastMatcher {
                 ascii_mask,
                 non_ascii_bail,
             } => {
-                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                let mut caps = std::mem::take(caps);
                 let mut p = 0usize;
                 while p < len {
                     let b = bytes[p];
@@ -234,7 +235,7 @@ impl FastMatcher {
                 anchored_end: false,
             } if !pat.is_empty() => {
                 let plen = pat.len();
-                let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+                let mut caps = std::mem::take(caps);
                 let mut pos = 0usize;
                 let first = pat[0];
                 while pos + plen <= len {

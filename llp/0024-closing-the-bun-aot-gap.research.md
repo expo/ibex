@@ -233,3 +233,13 @@ A register qualifies if its only definition is a capture load in the entry block
 The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
 
 A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.
+
+## 13. Direct regular expression calls (2026-12-19)
+
+Half of the time of a short `re.exec(s)` was spent around the matcher: the general native call, rooted handles, and a match array that often nobody reads. A call site whose property is named `exec`, `test` or `replace` now first calls `ibex_aot_call_regexp` with the live callee, the receiver and the arguments. The name only picks the site. The runtime compares the callee with the built-in, and checks that the regular expression is ordinary, that `RegExp.prototype` is unchanged and that `lastIndex` is a small integer.
+
+The entry never collects, never calls guest code, and writes `lastIndex` and the fuel only after the result is final. So the caller does not spill its registers. Any doubt declines without a trace and the ordinary call runs: limited fuel, a deadline, a host interrupt, two-byte or long text, more than 4,096 steps, no room in the nursery.
+
+The compiler passes one fact from liveness, whether the result is read. An unread `exec` runs the matcher and updates `lastIndex`, but builds no array. An unread `replace` with a text template builds no text. Both pay the same fuel as the interpreter.
+
+Together with the undo log of the matcher (LLP 0003, section 2) V8 v7 RegExp goes from 7,531 to 12,586, marked gains 66%, lodash 35% and Preact server rendering 7%. The other programs and libraries stay within 3%. C code per literal was measured and left out: it would replace 21% of the remaining time of V8 v7 RegExp, and 7% of the matcher time of marked, which builds most of its patterns at run time.

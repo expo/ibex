@@ -877,6 +877,7 @@ pub(crate) fn try_dfa_exec_all_latin1(
     input: crate::regexp::RegExpInput<'_>,
     global: bool,
     step_budget: usize,
+    caps: &mut Vec<usize>,
 ) -> Option<(Result<crate::regexp_exec::FlatMatches, RegExpError>, usize)> {
     let dfa = c.dfa.as_ref()?;
     if !dfa.exact_end || c.num_captures != 1 || (c.flags & crate::regexp::FLAG_Y) != 0 {
@@ -890,7 +891,7 @@ pub(crate) fn try_dfa_exec_all_latin1(
         return None;
     }
     let mut steps_left = step_budget;
-    let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
+    let mut caps = std::mem::take(caps);
     let mut pos = 0usize;
     while pos <= hay.len() {
         let hit = match dfa.find_latin1(c, hay, pos, false, true, &mut steps_left)? {

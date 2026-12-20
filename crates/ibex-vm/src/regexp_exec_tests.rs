@@ -275,3 +275,33 @@ fn trial_buckets_match_only_full_keys_across_local_ranges() {
         assert_eq!(table.lookup(index, other), None);
     }
 }
+
+#[test]
+fn skipped_retries_charge_each_failed_attempt() {
+    // A run backs off to the unit the next literal needs, or to its minimum before `$`. A split
+    // rejects a first arm that starts with a class, a dot or a lookaround of one unit. The steps
+    // and captures are those of the engine that tried every position.
+    for (source, text, cost, caps) in [
+        (r"(\w*)cb", "acbx", 17, &[0, 3, 0, 1][..]),
+        (r"a\s*$|a", "a  b", 12, &[0, 1]),
+        (r"[ab]x|c", "c", 6, &[0, 1]),
+        (r".x|\n", "\n", 6, &[0, 1]),
+        (r"(?<=a)b|c", "c", 7, &[0, 1]),
+        (r"(?=a)a|(b)", "b", 9, &[0, 1, 0, 1]),
+    ] {
+        let re = crate::regexp::compile_regexp(source, 0).unwrap();
+        for budget in 0..=cost + 1 {
+            let mut state = ExecScratch::new(2 * re.num_captures, re.num_progress_slots);
+            let mut left = budget;
+            let hit = re.exec_ops(&re.ops, RegExpInput::Latin1(text.as_bytes()), 0, false, &mut state, &mut left);
+            if budget < cost {
+                assert!(matches!(hit, Err(RegExpError::BudgetExceeded)), "{source}");
+                assert_eq!(left, 0);
+            } else {
+                assert!(hit.unwrap(), "{source}");
+                assert_eq!(left, budget - cost, "{source}");
+                assert_eq!(state.caps, caps, "{source}");
+            }
+        }
+    }
+}

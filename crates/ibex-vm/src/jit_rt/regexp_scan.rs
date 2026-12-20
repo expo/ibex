@@ -74,7 +74,7 @@ impl ScanCosts {
 }
 
 fn eligible(vm: &Vm) -> Option<()> {
-    let (hooks, _) = vm.regexp_trial?;
+    let (hooks, ..) = vm.regexp_trial?;
     if !core::ptr::eq(vm.subsystems.regexp?, hooks)
         || vm.profiler.is_some()
         || vm.state.fuel_remaining_u64 != u64::MAX

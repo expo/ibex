@@ -718,3 +718,79 @@ console.log(keep.length);
         "expected OOM diagnostic on stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn llp0024_direct_regexp_calls_keep_every_visible_effect() {
+    // A loop per shape keeps the direct entry in use until the state of one call forbids it.
+    let src = r#"
+const out = [];
+const texts = ["", "ab", "xxab12", "abab", "caf\u00e9 ab", "\u0101ab", "a-b=c;d", "  pad  "];
+function scan(re) {
+  for (let i = 0; i < texts.length; i++) {
+    re.exec(texts[i]);
+    out.push(re.lastIndex, re.test(texts[i]), re.lastIndex);
+    const m = re.exec(texts[i]);
+    out.push(m === null ? "-" : m.index + ":" + m.join("|"), re.lastIndex);
+    texts[i].replace(re, "<$1$&>");
+    out.push(re.lastIndex, texts[i].replace(re, "<$1$&$$$`>"), re.lastIndex);
+  }
+}
+for (const re of [/ab/, /ab/g, /ab/y, /(a)(b)?/g, /^\s+|\s+$/g, /(\w)+(?=-)/, /[^a]*$/, /(?:)/g, /(?<x>a)b/, /\w+?b|abab/])
+  scan(re);
+const attempt = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+function touch(re, s) { re.exec(s); return re.test(s) + s.replace(re, "-") + re.lastIndex; }
+const frozen = Object.freeze(/ab/g), own = /ab/, object = /ab/g, deep = /^(?:(a)|b)*$/;
+own.exec = () => null;
+object.lastIndex = { valueOf() { out.push("valueOf"); return 1; } };
+for (const re of [/ab/g, frozen, own, object]) out.push(attempt(() => touch(re, "xabab")));
+out.push(attempt(() => touch(deep, "ab".repeat(40000))));
+out.push(attempt(() => touch({ exec: () => 1, test: () => 2, lastIndex: 3, [Symbol.replace]: () => 4 }, "q")));
+out.push(attempt(() => { const exec = /a/.exec; exec("a"); }));
+let calls = 0;
+const exec = RegExp.prototype.exec;
+for (let i = 0; i < 6; i++) {
+  out.push(touch(/a(b)/g, "abab"));
+  if (i === 3) RegExp.prototype.exec = function (s) { calls++; return exec.call(this, s); };
+}
+out.push(calls);
+console.log(out.join("\n"));
+"#;
+    // The second program reads the results in every position a value can take.
+    for (name, src) in [("effects", src), ("results", include_str!("fixtures/regexp_results.mjs"))] {
+        let ibc = compile_js(src);
+        let (exp, fuel) = run_interpreted(&ibc, false, false);
+        let c = ibex_aot::emit_c_module_with_options(&ibc, &EmitOptions::default()).unwrap();
+        assert!(c.contains("1u, 1u, &_rx)") && c.contains("2u, 0u, &_rx)"), "no direct regexp call");
+        let dir = TempDir::new("regexp");
+        let bin = compile_aot_ubsan(&ibc, dir.path(), name);
+        for stress in [false, true] {
+            assert_eq!(run_aot_bin(&bin, stress, true), exp, "{name}");
+        }
+        let run = Command::new(&bin).args(["--no-lockdown", "--print-fuel"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&run.stderr).contains(&format!("fuel_spent={fuel}\n")), "{name}: fuel differs from {fuel}");
+    }
+}
+
+#[test]
+fn llp0024_unread_regexp_replace_under_a_small_heap() {
+    // An unread replacement may skip only a result that could not have failed to allocate.
+    let src = r#"
+const s = "a".repeat(1400), out = [];
+for (let i = 0; i < 4; i++) { try { s.replace(/a/g, "$`"); out.push(s.replace(/a/g, "$`$`").length); } catch (e) { out.push(e.name); } }
+const t = "ab".repeat(200);
+for (let i = 0; i < 50; i++) t.replace(/b/g, "$`");
+console.log(out.join(","));
+"#;
+    let ibc = compile_js(src);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = logs.clone();
+    let mut cfg = VmConfig { lockdown: false, max_heap_bytes: 1 << 20, ..VmConfig::default() };
+    cfg.host_env.console = Some(HostConsole::new(move |_lvl, msg| sink.lock().unwrap().push(msg.to_owned())));
+    let mut vm = Vm::new(cfg).unwrap();
+    let _ = vm.run_module(ibc.clone());
+    let exp = logs.lock().unwrap().join("\n");
+    let dir = TempDir::new("regexp-heap");
+    let bin = compile_aot_ubsan(&ibc, dir.path(), "heap");
+    let out = Command::new(&bin).args(["--no-lockdown", "--max-heap-mb", "1"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), exp);
+}
