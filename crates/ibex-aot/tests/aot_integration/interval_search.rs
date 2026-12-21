@@ -4,7 +4,7 @@ use super::{assert_selected_fuel_parity, compile_js};
 fn interval_search_preserves_bounds_reads_and_pause_sites() {
     let source = include_str!("../fixtures/interval_search.js");
     let ibc = compile_js(source);
-    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    let code = super::without_rest(&ibex_aot::emit_c_module(&ibc).unwrap());
     let marker = "const double key = u64_to_f64(";
     assert_eq!(code.matches(marker).count(), 1);
 

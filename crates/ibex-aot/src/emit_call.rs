@@ -816,7 +816,6 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let word_call = crate::loop_opt::affine::word_call::emit(out, ctx, argc, base, dst);
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
     let use_inline_fl = !hint_is_non_leaf
@@ -870,9 +869,6 @@ pub(super) fn emit_call(
     let direct_args = argc <= 3 || (!ctx.frame_backed && argc <= 16);
     ctx.spill(out, if direct_args { live_after } else { live_in }, pc);
     out.push('\n');
-    if word_call {
-        out.push_str("              if (!_word) {\n");
-    }
     if direct_args {
         for i in 0..argc {
             let arg_r = base + 2 + i;
@@ -880,9 +876,6 @@ pub(super) fn emit_call(
         }
     } else {
         let _ = writeln!(out, "              for (uint32_t _i = 0; _i < {argc}u; _i++) _nr[_i] = fp->regs[{base}u + 2u + _i];");
-    }
-    if word_call {
-        out.push_str("              }\n");
     }
     let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
     let _ = writeln!(out, "              _nxt->saved_ip = fm->code + {post_pc}u; _nxt->saved_regs = fp->regs; _nxt->saved_ics = fm->ics;");
@@ -918,7 +911,7 @@ pub(super) fn emit_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if word_call || (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
+    if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);

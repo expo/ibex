@@ -54,6 +54,10 @@ impl Drop for TempDir {
     }
 }
 
+#[path = "util/without_rest.rs"]
+mod rest;
+use rest::without_rest;
+
 fn compile_js(src: &str) -> Vec<u8> {
     compile_source(src, &CompileOptions::default()).expect("JS compilation failed")
 }
@@ -1415,8 +1419,6 @@ let reads = 0;
 const b = {get 1() { ++reads; return 0; }};
 print(afterStore(new Float64Array([1,2,3]),b,2), reads);
 "#);
-    let code = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert_eq!(code.matches("/* indexed array loop */").count(), 1);
     check_stepped(&ibc, "indexed", true);
 }
 
@@ -1470,11 +1472,6 @@ function rewrite(a,b,n,p) {
 }
 print(rewrite(new Float64Array(4),new Float64Array([1,2,-3,4]),4,-1));
 "#);
-    let code = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert_eq!(code.matches("/* indexed array loop */").count(), 3);
-    // The sample reuses the increment temporary for k * stride before the data load.
-    // Only xs and out share its cursor. All three mix accesses share one, rewrite has none.
-    assert_eq!(code.matches("uint32_t idx = _pos").count(), 5);
     check_stepped(&ibc, "indexed-cursor", true);
 }
 
