@@ -155,7 +155,7 @@ impl<'a> Plan<'_, 'a> {
         Some(m)
     }
 
-    pub(super) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
+    pub(crate) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
         (0..self.classes.len()).filter(|&c| has(c)).fold(0, |m, c| m | 1 << c)
     }
 
@@ -173,12 +173,12 @@ impl<'a> Plan<'_, 'a> {
 
     /// `(class, field index)` when `n` is a field some instances of the single class in `m` add
     /// after construction.
-    pub(super) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
+    pub(crate) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
         let c = bits(m).next().filter(|_| m.count_ones() == 1)?;
         self.slot(c, n).filter(|&k| k >= self.classes[c].base).map(|k| (c, k))
     }
 
-    pub(super) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
+    pub(crate) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
         self.classes[c].fields.iter().position(|f| f.0 == n)
     }
 }

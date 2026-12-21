@@ -76,15 +76,57 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_aot_own_slot(state: *mut VmState, obj: u32, sid: u32) -> u32 {
     let vm = unsafe { crate::slow::vm_from_state(state) };
-    let atom = resolved_atom(&vm, sid).unwrap_or(u32::MAX);
-    let shape = unsafe { (vm.state.cage_base.add(obj as usize + 4) as *const u32).read_unaligned() };
-    if atom == u32::MAX || shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
-        return u32::MAX;
-    }
-    match vm.shapes.lookup(shape, atom) {
-        Some(d) if d.attrs & (crate::shape::PROP_ACCESSOR | crate::shape::PROP_WRITABLE) == crate::shape::PROP_WRITABLE => d.slot,
+    match own_slot(&vm, obj, resolved_atom(&vm, sid)) {
+        Some(Some(d)) if d.attrs & (crate::shape::PROP_ACCESSOR | crate::shape::PROP_WRITABLE) == crate::shape::PROP_WRITABLE => d.slot,
         _ => u32::MAX,
     }
+}
+
+/// The own property `atom` of the plain object `obj`, if its shape can tell.
+fn own_slot(vm: &crate::vm::Vm, obj: u32, atom: Option<u32>) -> Option<Option<crate::shape::PropDesc>> {
+    let shape = unsafe { (vm.state.cage_base.add(obj as usize + 4) as *const u32).read_unaligned() };
+    if shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
+        return None;
+    }
+    Some(vm.shapes.lookup(shape, atom?))
+}
+
+/// Like `ibex_aot_own_slot`, also for a property that cannot be written. `u32::MAX - 1` says that
+/// the object has no such property of its own.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_ty_read_slot(state: *mut VmState, obj: u32, sid: u32) -> u32 {
+    let vm = unsafe { crate::slow::vm_from_state(state) };
+    match own_slot(&vm, obj, resolved_atom(&vm, sid)) {
+        Some(Some(d)) if d.attrs & crate::shape::PROP_ACCESSOR == 0 => d.slot,
+        Some(None) => u32::MAX - 1,
+        _ => u32::MAX,
+    }
+}
+
+/// Cage address of the slot of `Function.prototype` that holds the builtin `apply`, or 0 when
+/// something else is there. Never allocates.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_ty_apply(state: *mut VmState) -> u32 {
+    let vm = unsafe { crate::slow::vm_from_state(state) };
+    let proto = vm.state.function_proto.offset();
+    let cage = vm.state.cage_base;
+    let word = |at: u32| unsafe { (cage.add(at as usize) as *const u32).read_unaligned() };
+    let Some(Some(d)) = own_slot(&vm, proto, vm.roots.atoms.lookup("apply")) else { return 0 };
+    if d.attrs & crate::shape::PROP_ACCESSOR != 0 { return 0 }
+    let slot = d.slot;
+    let cap = word(proto) >> 16;
+    let at = if slot < cap {
+        proto + 16 + 4 * slot
+    } else {
+        let more = word(proto + 8);
+        if more == 0 || slot - cap >= word(more + 8) { return 0 }
+        more + 16 + 4 * (slot - cap)
+    };
+    let f = word(at);
+    let native = f & 7 == 0 && f != 0 && word(f) & 0xff == ibex_heap::CellKind::NativeFn as u32 && word(f + 4) == crate::builtin_ids::BuiltinId::FunctionApply as u32;
+    if native { at } else { 0 }
 }
 
 /// Atom of module string `sid` if this module already resolved it. Never allocates.

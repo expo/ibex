@@ -13,6 +13,7 @@ mod typed;
 mod typed_cells;
 mod typed_cert;
 mod typed_emit;
+mod typed_num;
 pub mod dataview_opt;
 pub mod direct_call;
 pub mod emit;

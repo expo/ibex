@@ -39,14 +39,32 @@ fn ctor_fields<'a>(view: &ModuleView<'a>, fa: &FuncAnalysis) -> Vec<(&'a [u8], u
     order
 }
 
-/// A constructor the top-level script gives prototype methods: `C.prototype.m = function ...`,
-/// or `G.N.prototype.m = ...` for a constructor stored as `G.N = function ...`.
+/// The method a constructor hands all its work to: `this.m.apply(this, arguments)` and nothing else.
+pub(crate) fn forwards_to(view: &ModuleView<'_>, fa: &FuncAnalysis) -> Option<u16> {
+    use DecodedOp::*;
+    let ops: Vec<_> = fa.insts.iter().map(|i| i.op).collect();
+    let [NewRestArray { dst: rest, start: 0 }, LoadThis(this), Mov { dst: tmp, src }, CallBuiltin { dst: args, bid: 502, base, argc: 1 }, GetById { dst: m, obj: o, atom, .. }, GetById { dst: apply, obj: f, atom: ap, .. }, CallThis2 { callee, this_r, a0, a1, .. }, RetUndef] = ops[..]
+    else {
+        return None;
+    };
+    (src == rest && base == tmp && o == this && f == m && name(view, u32::from(ap)) == Some(b"apply") && (callee, this_r, a0, a1) == (apply, m, this, args) && this != args)
+        .then_some(atom)
+}
+
+/// A constructor the top-level script gives prototype methods: `C.prototype.m = function ...` or
+/// `C.prototype = { m: function ... }`, where `C` is a global or a property path from one.
 pub(crate) struct Class<'a> {
-    /// String ids of the global that holds the constructor, then of `N` for `G.N`.
+    /// String ids of the global that holds the constructor, then of the properties leading to it.
     pub path: Vec<u16>,
     /// String id of `prototype`, as the script spelled it for this class.
     pub proto_sid: u16,
     pub ctor: u32,
+    /// The function that fills a new instance: `ctor`, or the method it forwards to.
+    pub init: u32,
+    /// The class whose instance the prototype was made from.
+    pub parent: Option<usize>,
+    /// Found through an object literal or a nested path.
+    pub literal: bool,
     /// Instance fields: the constructor's in slot order, then the ones added later.
     pub fields: Vec<(&'a [u8], u16)>,
     /// How many of `fields` the constructor assigns.
@@ -71,6 +89,41 @@ enum Held {
     Str(u16),
     Fn(u32),
     Const,
+    /// Object literal, as an index into the table of their members. A call that gets a literal
+    /// counts as returning it, as `extend(new Base(), { ... })` does.
+    Lit(usize),
+    /// New instance of the constructor at this path.
+    Inst(Vec<u16>),
+}
+
+/// Keep only the classes not found through a literal or a nested path, with parents renumbered.
+pub(crate) fn drop_literal(classes: &mut Vec<Class<'_>>) {
+    let parents: Vec<Option<Vec<u16>>> = classes.iter().filter(|c| !c.literal).map(|c| c.parent.map(|p| classes[p].path.clone())).collect();
+    classes.retain(|c| !c.literal);
+    for (k, p) in parents.into_iter().enumerate() {
+        classes[k].parent = p.and_then(|p| classes.iter().position(|c| c.path == p));
+    }
+}
+
+/// The class that defines method `n` for instances of `c`, on the way up from `c`.
+pub(crate) fn defines(classes: &[Class<'_>], c: usize, n: &[u8]) -> Option<usize> {
+    let mut at = c;
+    for _ in 0..8 {
+        if classes[at].methods.contains_key(n) {
+            return Some(at);
+        }
+        at = classes[at].parent?;
+    }
+    None
+}
+
+/// The closure `f` returns when making it is all it does.
+fn returned_closure(all: &[Option<FuncAnalysis>], f: u32) -> Option<u32> {
+    let fa = all.get(f as usize)?.as_ref()?;
+    match (fa.insts.first()?.op, fa.insts.get(1)?.op) {
+        (DecodedOp::NewClosure { dst, fn_id, nuv: 0 }, DecodedOp::Ret(r)) if r == dst => Some(u32::from(fn_id)),
+        _ => None,
+    }
 }
 
 pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -> Vec<Class<'a>> {
@@ -78,11 +131,17 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
     let Some(Some(script)) = all.get(view.header.entry_func as usize) else {
         return out;
     };
-    // `G.N = function ...` -> (G, N) -> constructor, None when assigned more than once.
-    let mut nested: BTreeMap<(u16, u16), Option<u32>> = BTreeMap::new();
+    // Property path -> function stored there, None when assigned more than once.
+    let mut nested: BTreeMap<Vec<u16>, Option<u32>> = BTreeMap::new();
+    // Members of the object literals by slot, and the paths that hold one.
+    let mut lits: Vec<Vec<(u16, Option<Held>)>> = Vec::new();
+    let mut lit_at: BTreeMap<Vec<u16>, usize> = BTreeMap::new();
+    // Literal -> constructor of the object a call mixed it into, and class -> its parent's.
+    let mut mixed: BTreeMap<usize, Vec<u16>> = BTreeMap::new();
+    let mut parents: BTreeMap<Vec<u16>, Vec<u16>> = BTreeMap::new();
     // (class path, member, method or None for a data default), in script order. Large scripts
     // reach globals through `LoadGlobal` and keyed access, so both forms count.
-    let mut members: Vec<(Vec<u16>, u16, Option<u32>)> = Vec::new();
+    let mut members: Vec<(Vec<u16>, u16, Option<u32>, bool)> = Vec::new();
     let mut held: Vec<Option<Held>> = vec![None; 256];
     for inst in &script.insts {
         if script.label_pcs.contains(&inst.pc) {
@@ -90,7 +149,7 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
         }
         let h = |r: u8| held[r as usize].clone();
         let path = |r: u8, n: u16| match h(r) {
-            Some(Held::Path(mut p)) if p.len() < 3 => {
+            Some(Held::Path(mut p)) if p.len() < 6 => {
                 p.push(n);
                 Some(Held::Path(p))
             }
@@ -105,16 +164,53 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
             let v = h(val);
             if p.len() >= 2 && name(view, u32::from(p[p.len() - 1])) == Some(b"prototype") {
                 match v {
-                    Some(Held::Fn(f)) => members.push((p.clone(), n, Some(f))),
-                    Some(Held::Const) => members.push((p.clone(), n, None)),
+                    Some(Held::Fn(f)) => members.push((p.clone(), n, Some(f), false)),
+                    Some(Held::Const) => members.push((p.clone(), n, None, false)),
                     _ => {}
                 }
-            } else if let ([g], Some(Held::Fn(f))) = (&p[..], v) {
-                let e = nested.entry((*g, n)).or_insert(Some(f));
-                if *e != Some(f) {
-                    *e = None;
-                }
+                return;
             }
+            let mut at = p.clone();
+            at.push(n);
+            match v {
+                Some(Held::Fn(f)) => {
+                    let e = nested.entry(at).or_insert(Some(f));
+                    if *e != Some(f) {
+                        *e = None;
+                    }
+                }
+                Some(Held::Lit(l)) if !p.is_empty() && name(view, u32::from(n)) == Some(b"prototype") => {
+                    if let Some(base) = mixed.get(&l) {
+                        parents.insert(p.clone(), base.clone());
+                    }
+                    for (sid, m) in &lits[l] {
+                        match m {
+                            Some(Held::Fn(f)) => members.push((at.clone(), *sid, Some(*f), true)),
+                            Some(Held::Const) => members.push((at.clone(), *sid, None, true)),
+                            _ => {}
+                        }
+                    }
+                }
+                Some(Held::Lit(l)) => drop(lit_at.insert(at, l)),
+                Some(Held::Inst(base)) if name(view, u32::from(n)) == Some(b"prototype") => drop(parents.insert(p, base)),
+                _ => {}
+            }
+        };
+        // What a call returns: the closure its callee makes, or a literal it was given.
+        let called = |nested: &BTreeMap<Vec<u16>, Option<u32>>, lit_at: &BTreeMap<Vec<u16>, usize>, lits: &[Vec<(u16, Option<Held>)>], callee: Option<Held>, args: &[u8]| {
+            let f = match callee {
+                Some(Held::Fn(f)) => Some(f),
+                Some(Held::Path(p)) => nested.get(&p).copied().flatten().or_else(|| {
+                    let (&n, at) = p.split_last()?;
+                    match lits[*lit_at.get(at)?].iter().find(|m| m.0 == n)?.1 {
+                        Some(Held::Fn(f)) => Some(f),
+                        _ => None,
+                    }
+                }),
+                _ => None,
+            };
+            f.and_then(|f| returned_closure(all, f)).map(Held::Fn)
+                .or_else(|| args.iter().find_map(|&r| h(r).filter(|v| matches!(v, Held::Lit(_)))))
         };
         let value = match inst.op {
             DecodedOp::LoadGlobal(_) => Some(Held::Path(Vec::new())),
@@ -128,6 +224,42 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
                 store(obj, atom, val);
                 None
             }
+            DecodedOp::PutGlobalById { val, atom, .. } => {
+                match h(val) {
+                    Some(Held::Lit(l)) => drop(lit_at.insert(vec![atom], l)),
+                    Some(Held::Fn(f)) => drop(nested.entry(vec![atom]).and_modify(|e| *e = e.filter(|x| *x == f)).or_insert(Some(f))),
+                    _ => {}
+                }
+                None
+            }
+            DecodedOp::NewObjectWithBuffer { tid, .. } => view.obj_template(tid).map(|t| {
+                lits.push(t.into_iter().map(|(sid, _)| (u16::try_from(sid).unwrap_or(u16::MAX), Some(Held::Const))).collect());
+                Held::Lit(lits.len() - 1)
+            }),
+            DecodedOp::PutOwnBySlot { obj, slot, val } => {
+                let v = h(val);
+                if let Some(Held::Lit(l)) = h(obj)
+                    && let Some(m) = lits[l].get_mut(usize::from(slot))
+                {
+                    m.1 = v;
+                }
+                None
+            }
+            DecodedOp::Construct { base, .. } => match h(base) {
+                Some(Held::Path(p)) => Some(Held::Inst(p)),
+                _ => None,
+            },
+            DecodedOp::CallThis0 { callee, .. } => called(&nested, &lit_at, &lits, h(callee), &[]),
+            DecodedOp::Call { base, argc, .. } => called(&nested, &lit_at, &lits, h(base), &(0..argc).map(|k| base + 2 + k).collect::<Vec<_>>()),
+            DecodedOp::Call0 { callee, .. } => called(&nested, &lit_at, &lits, h(callee), &[]),
+            DecodedOp::Call1 { callee, a0, .. } => called(&nested, &lit_at, &lits, h(callee), &[a0]),
+            DecodedOp::Call2 { callee, a0, a1, .. } => called(&nested, &lit_at, &lits, h(callee), &[a0, a1]),
+            DecodedOp::Call3 { callee, a0, a1, a2, .. } => called(&nested, &lit_at, &lits, h(callee), &[a0, a1, a2]),
+            DecodedOp::CallProp0 { obj, atom, .. } => called(&nested, &lit_at, &lits, path(obj, atom), &[]),
+            DecodedOp::CallProp1 { obj, atom, a0, .. } => called(&nested, &lit_at, &lits, path(obj, atom), &[a0]),
+            DecodedOp::CallProp2 { obj, atom, a0, a1, .. } => called(&nested, &lit_at, &lits, path(obj, atom), &[a0, a1]),
+            DecodedOp::CallThis1 { callee, a0, .. } => called(&nested, &lit_at, &lits, h(callee), &[a0]),
+            DecodedOp::CallThis2 { callee, a0, a1, .. } => called(&nested, &lit_at, &lits, h(callee), &[a0, a1]),
             DecodedOp::PutByVal { obj, key: k, val } => {
                 if let Some(n) = key(k) {
                     store(obj, n, val);
@@ -137,11 +269,21 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
             op if is_const(op, crate::analyze::op_use_def(op, script.meta.num_regs).1.iter().next().unwrap_or(0)) => Some(Held::Const),
             _ => None,
         };
-        for r in crate::analyze::op_use_def(inst.op, script.meta.num_regs).1.iter() {
+        let (uses, defs) = crate::analyze::op_use_def(inst.op, script.meta.num_regs);
+        if let Some(Held::Lit(l)) = value
+            && let Some(base) = uses.iter().find_map(|r| match h(r) {
+                Some(Held::Inst(p)) => Some(p),
+                _ => None,
+            })
+        {
+            mixed.insert(l, base);
+        }
+        for r in defs.iter() {
             held[r as usize] = value.clone();
         }
     }
-    for (mut path, atom, method) in members {
+    let mut defaults = Vec::new();
+    for (mut path, atom, method, literal) in members {
         let proto_sid = path.pop().unwrap();
         let Some(field) = name(view, u32::from(atom)) else { continue };
         let k = match out.iter().position(|c| c.path == path) {
@@ -153,28 +295,51 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
                         let mut hits = all.iter().flatten().filter(|fa| cn.is_some() && name(view, fa.meta.name_str) == cn);
                         match (hits.next(), hits.next()) {
                             (Some(fa), None) => fa.fn_id,
-                            _ => continue,
+                            _ => match nested.get(&path) {
+                                Some(&Some(f)) => f,
+                                _ => continue,
+                            },
                         }
                     }
-                    [g, n] => match nested.get(&(g, n)) {
+                    _ => match nested.get(&path) {
                         Some(&Some(f)) => f,
                         _ => continue,
                     },
-                    _ => continue,
                 };
-                let Some(Some(fa)) = all.get(ctor as usize) else { continue };
-                let fields = ctor_fields(view, fa);
-                let base = fields.len();
-                out.push(Class { path, proto_sid, ctor, fields, base, defaults: BTreeSet::new(), methods: BTreeMap::new() });
+                let literal = literal || path.len() > 2;
+                out.push(Class { path, proto_sid, ctor, init: ctor, parent: None, literal, fields: Vec::new(), base: 0, defaults: BTreeSet::new(), methods: BTreeMap::new() });
                 out.len() - 1
             }
         };
         match method {
             Some(f) => drop(out[k].methods.insert(field, (atom, f))),
-            None => drop(out[k].defaults.insert(field)),
+            None => {
+                if !defaults.contains(&(k, atom)) {
+                    defaults.push((k, atom));
+                }
+            }
         }
-        if method.is_none() && !out[k].fields.iter().any(|f| f.0 == field) {
-            out[k].fields.push((field, atom));
+    }
+    for k in 0..out.len() {
+        out[k].parent = parents.get(&out[k].path).and_then(|p| out.iter().position(|c| c.path == *p)).filter(|&p| p != k);
+    }
+    for c in &mut out {
+        let Some(Some(fa)) = all.get(c.ctor as usize) else { continue };
+        if let Some(m) = forwards_to(view, fa).and_then(|m| name(view, u32::from(m))).and_then(|m| c.methods.get(m)) {
+            c.init = m.1;
+        }
+        if let Some(Some(fa)) = all.get(c.init as usize) {
+            c.fields = ctor_fields(view, fa);
+            c.base = c.fields.len();
+        }
+    }
+    // A default that the constructor always covers is never read.
+    for (k, atom) in defaults {
+        if let Some(n) = name(view, u32::from(atom))
+            && !out[k].fields.iter().any(|f| f.0 == n)
+        {
+            out[k].defaults.insert(n);
+            out[k].fields.push((n, atom));
         }
     }
     // Fields a method adds to its own instance after construction.
@@ -209,8 +374,45 @@ fn callee_name<'a>(view: &ModuleView<'a>, fa: &FuncAnalysis, idx: usize, mut reg
     None
 }
 
+/// The property path from a global that `reg` was loaded through just before `insts[idx]`.
+pub(crate) fn path_at(fa: &FuncAnalysis, idx: usize, reg: u8) -> Option<Vec<u16>> {
+    let at = def_before(fa, idx, reg)?;
+    match fa.insts[at].op {
+        DecodedOp::GetGlobalById { atom, .. } => Some(vec![atom]),
+        DecodedOp::GetById { obj, atom, .. } => {
+            let mut p = path_at(fa, at, obj)?;
+            p.push(atom);
+            Some(p)
+        }
+        DecodedOp::Mov { src, .. } => path_at(fa, at, src),
+        _ => None,
+    }
+}
+
+/// The instruction of the same block that last set `reg` before `insts[idx]`.
+pub(crate) fn def_before(fa: &FuncAnalysis, idx: usize, reg: u8) -> Option<usize> {
+    for at in (0..idx).rev() {
+        if fa.label_pcs.contains(&fa.insts[at + 1].pc) {
+            return None;
+        }
+        if crate::analyze::op_use_def(fa.insts[at].op, fa.meta.num_regs).1.contains(reg) {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The class whose prototype object the property path `path` names.
+pub(crate) fn proto_class(view: &ModuleView<'_>, classes: &[Class<'_>], path: &[u16]) -> Option<usize> {
+    let (&last, ctor) = path.split_last()?;
+    let p = classes.iter().position(|c| c.path == ctor)?;
+    (name(view, u32::from(last)) == Some(b"prototype")).then_some(p)
+}
+
 /// Marks a value that may be an instance of any class.
 pub(crate) const ANY: u32 = 1 << 31;
+/// Marks a number that arithmetic may have left without an integer value.
+pub(crate) const DBL: u32 = 1 << 30;
 
 /// Which classes reach each field, parameter, return value and global, as a bit per class.
 /// Only a prediction: typed code still checks every receiver, so a wrong guess costs a deopt.
@@ -224,6 +426,10 @@ pub(crate) struct Types<'a> {
     elems: BTreeMap<(usize, &'a [u8]), u32>,
     /// The function each name belongs to, `None` when several share it.
     named: BTreeMap<&'a [u8], Option<u32>>,
+    /// Predicted calls, caller first.
+    pub(crate) calls: BTreeSet<(u32, u32)>,
+    /// Functions with arithmetic on a number that may not be an integer.
+    pub(crate) doubles: BTreeSet<u32>,
     changed: bool,
 }
 
@@ -256,6 +462,16 @@ impl<'a> Types<'a> {
         self.changed |= changed;
     }
 
+    /// Every value seen at parameter `k` of `f`, or returned by it, is a number and some may not be
+    /// an integer.
+    pub(crate) fn num_param(&self, f: u32, k: usize) -> bool {
+        self.params.get(&(f, k)) == Some(&DBL)
+    }
+
+    pub(crate) fn num_ret(&self, f: u32) -> bool {
+        self.rets.get(&f) == Some(&DBL)
+    }
+
     /// The classes each register may hold before each instruction of `fa`.
     pub(crate) fn flow(
         &mut self,
@@ -266,13 +482,26 @@ impl<'a> Types<'a> {
         let n = fa.meta.num_regs as usize;
         let id = fa.fn_id;
         let owners = (0..classes.len())
-            .filter(|&c| classes[c].ctor == id || classes[c].methods.values().any(|m| m.1 == id))
+            .filter(|&c| {
+                let own = classes[c].methods.values().any(|m| m.1 == id);
+                classes[c].init == id || own || classes[c].parent.is_some_and(|p| classes[p].methods.iter().any(|(n, m)| m.1 == id && defines(classes, c, n) == Some(p)))
+            })
             .fold(0, |m, c| m | 1 << c);
         let this = if owners == 0 { ANY } else { owners };
         let entry: Vec<u32> = (0..n).map(|r| self.params.get(&(id, r)).copied().unwrap_or(0)).collect();
         let among = |ty: u32, has: &dyn Fn(usize) -> bool| -> Vec<usize> {
             (0..classes.len()).filter(|&c| (ty & ANY != 0 || ty >> c & 1 == 1) && has(c)).collect()
         };
+        // What the source names by a path from a global: a class prototype, or the `Math` object.
+        let named_at: Vec<(Option<usize>, bool)> = fa.insts.iter().enumerate().map(|(idx, i)| {
+            let recv = match i.op {
+                DecodedOp::GetById { obj, .. } | DecodedOp::CallProp0 { obj, .. } | DecodedOp::CallProp1 { obj, .. } | DecodedOp::CallProp2 { obj, .. } => obj,
+                DecodedOp::CallThis1 { this_r, .. } | DecodedOp::CallThis2 { this_r, .. } => this_r,
+                DecodedOp::Call { base, .. } => base + 1,
+                _ => return (None, false),
+            };
+            path_at(fa, idx, recv).map_or((None, false), |p| (proto_class(view, classes, &p), p.len() == 1 && name(view, u32::from(p[0])) == Some(b"Math")))
+        }).collect();
         let mut at: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         let mut out = vec![vec![ANY; n]; fa.insts.len()];
         loop {
@@ -296,6 +525,7 @@ impl<'a> Types<'a> {
                     }
                     let mut ret = 0;
                     for f in targets {
+                        this.changed |= this.calls.insert((id, f));
                         for (k, &ty) in args.iter().enumerate() {
                             this.join(|t| &mut t.params, (f, k), ty);
                         }
@@ -305,13 +535,27 @@ impl<'a> Types<'a> {
                 };
                 let methods = |ty: u32, n: Option<&[u8]>| -> Vec<u32> {
                     let Some(n) = n else { return Vec::new() };
-                    among(ty, &|c| classes[c].methods.contains_key(n)).into_iter().map(|c| classes[c].methods[n].1).collect()
+                    let has = among(ty, &|c| ty & ANY == 0 || classes[c].methods.contains_key(n));
+                    has.into_iter().filter_map(|c| defines(classes, c, n)).map(|c| classes[c].methods[n].1).collect()
                 };
                 let named = &self.named;
                 let function = |n: Option<&[u8]>| -> Vec<u32> { n.and_then(|n| named.get(n).copied().flatten()).into_iter().collect() };
                 let range = |s: &[u32], base: u8, argc: u8| s[base as usize + 2..][..argc as usize].to_vec();
                 let mut read = None;
+                let (proto, math) = named_at[idx];
+                let recv = |s: &[u32], r: u8| proto.map_or(s[r as usize], |c| 1 << c);
+                let number = |this: &mut Self, other: u32, args: &[u8]| {
+                    if args.iter().fold(other, |m, &r| m | s[r as usize]) & DBL == 0 { return ANY; }
+                    this.doubles.insert(id);
+                    DBL
+                };
                 let value = match inst.op {
+                    DecodedOp::LoadConstF64 { .. } => DBL,
+                    DecodedOp::Div { a, b, .. } | DecodedOp::DivN { a, b, .. } => number(self, DBL, &[a, b]),
+                    DecodedOp::Add { a, b, .. } | DecodedOp::AddN { a, b, .. } | DecodedOp::Sub { a, b, .. } | DecodedOp::SubN { a, b, .. }
+                    | DecodedOp::Mul { a, b, .. } | DecodedOp::MulN { a, b, .. } | DecodedOp::Mod { a, b, .. } => number(self, 0, &[a, b]),
+                    DecodedOp::Neg { src, .. } | DecodedOp::AddI8N { src, .. } => number(self, 0, &[src]),
+                    DecodedOp::CallProp1 { .. } | DecodedOp::CallProp2 { .. } | DecodedOp::CallThis1 { .. } | DecodedOp::CallThis2 { .. } if math => DBL,
                     DecodedOp::GetByVal { obj, .. } => from[obj as usize].map_or(ANY, |(cs, f): (u32, &[u8])| {
                         among(cs, &|_| true).iter().fold(0, |m, &c| m | self.elems.get(&(c, f)).copied().unwrap_or(0))
                     }),
@@ -352,30 +596,37 @@ impl<'a> Types<'a> {
                         let ctor = callee_name(view, fa, idx, base);
                         match classes.iter().position(|c| ctor.is_some() && name(view, u32::from(*c.path.last().unwrap())) == ctor) {
                             Some(c) => {
-                                call(self, 0, vec![classes[c].ctor], &range(&s, base, argc));
+                                call(self, 0, vec![classes[c].init], &range(&s, base, argc));
                                 1 << c
                             }
                             None => 0,
                         }
                     }
-                    DecodedOp::CallProp0 { obj, atom, .. } => call(self, s[obj as usize] & ANY, methods(s[obj as usize], name(view, u32::from(atom))), &[]),
+                    DecodedOp::CallProp0 { obj, atom, .. } => call(self, s[obj as usize] & ANY, methods(recv(&s, obj), name(view, u32::from(atom))), &[]),
                     DecodedOp::CallProp1 { obj, atom, a0, .. } => {
-                        call(self, s[obj as usize] & ANY, methods(s[obj as usize], name(view, u32::from(atom))), &[s[a0 as usize]])
+                        if let Some((cs, f)) = from[obj as usize]
+                            && name(view, u32::from(atom)) == Some(b"push")
+                        {
+                            for c in among(cs, &|_| true) {
+                                self.join(|t| &mut t.elems, (c, f), s[a0 as usize]);
+                            }
+                        }
+                        call(self, s[obj as usize] & ANY, methods(recv(&s, obj), name(view, u32::from(atom))), &[s[a0 as usize]])
                     }
                     DecodedOp::CallProp2 { obj, atom, a0, a1, .. } => {
-                        call(self, s[obj as usize] & ANY, methods(s[obj as usize], name(view, u32::from(atom))), &[s[a0 as usize], s[a1 as usize]])
+                        call(self, s[obj as usize] & ANY, methods(recv(&s, obj), name(view, u32::from(atom))), &[s[a0 as usize], s[a1 as usize]])
                     }
                     DecodedOp::CallThis1 { callee, this_r, a0, .. } => {
-                        call(self, s[this_r as usize] & ANY, methods(s[this_r as usize], callee_name(view, fa, idx, callee)), &[s[a0 as usize]])
+                        call(self, s[this_r as usize] & ANY, methods(recv(&s, this_r), callee_name(view, fa, idx, callee)), &[s[a0 as usize]])
                     }
                     DecodedOp::CallThis2 { callee, this_r, a0, a1, .. } => {
-                        call(self, s[this_r as usize] & ANY, methods(s[this_r as usize], callee_name(view, fa, idx, callee)), &[s[a0 as usize], s[a1 as usize]])
+                        call(self, s[this_r as usize] & ANY, methods(recv(&s, this_r), callee_name(view, fa, idx, callee)), &[s[a0 as usize], s[a1 as usize]])
                     }
                     // `base` holds the callee, `base + 1` the receiver. A method wins over a
                     // global function of the same name: both are only guesses.
                     DecodedOp::Call { base, argc, .. } => {
                         let n = callee_name(view, fa, idx, base);
-                        let mut targets = methods(s[base as usize + 1], n);
+                        let mut targets = methods(recv(&s, base + 1), n);
                         if targets.is_empty() {
                             targets = function(n);
                         }

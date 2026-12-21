@@ -63,6 +63,8 @@ pub(crate) struct Plan<'v, 'a> {
     /// Class -> what its constructor stores into each of its fields, when typed code can
     /// allocate the instance itself.
     pub(crate) inits: BTreeMap<usize, Vec<Src>>,
+    /// Functions whose bodies keep numbers in C locals (`typed_num.rs`).
+    pub(crate) num: BTreeMap<u32, crate::typed_num::NumFn>,
 }
 
 #[derive(Default)]
@@ -87,6 +89,8 @@ pub(crate) struct Body {
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
     /// Certified code only: some value may not fit the spec of the place it goes to.
     pub(crate) unproven: bool,
+    /// Present in bodies that keep numbers in C locals.
+    pub(crate) num: Option<crate::typed_num::NumBody>,
 }
 
 #[path = "typed_helpers.rs"]
