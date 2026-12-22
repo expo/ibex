@@ -1274,6 +1274,7 @@ IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
     return cst;
 }
 
+#include "dispatch_for_each.h"
 #include "dispatch_compact.inc.c"
 
 /*

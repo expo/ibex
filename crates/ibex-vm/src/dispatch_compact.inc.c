@@ -107,6 +107,19 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             uint64_t ab[2] = { a0, a1 };
             const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
             uint32_t nbid = (uint32_t)(cw0 >> 32);
+            if (nbid == BID_ARRAY_FOR_EACH && vm->fuel_remaining_u64 != UINT64_MAX
+                && vm->aot_depth < IBEX_AOT_MAX_DEPTH) {
+                vm->fp = fp;
+                vm->cur_ip = fm->code + pc;
+                if (try_for_each_frame(vm, fm->code + post_pc, dst, cv, tv, ap, argc)) {
+                    CallFrame *next = fp + 1;
+                    /* @ref LLP 0031.002#resumption — callback entry within
+                     * the traversal does not consume an ordinary call tick. */
+                    int32_t st = ibex_aot_enter_interp_prepared(vm, next, vm->funcs + next->fn_id, out_ret);
+                    if (st != DISPATCH_BUDGET) vm->fp = fp;
+                    return st;
+                }
+            }
             if (reg_args) {
                 if (argc >= 1u && inline_unary_math(nbid, a0, out_ret)) return DISPATCH_OK;
                 if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
@@ -623,7 +636,8 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
         if ((uint8_t)header == CELL_PROXY || ((uint8_t)header == CELL_NATIVE_FN
             && ((bid == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX)
                 || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY
-                || (bid == BID_BOUND_CALLBACK && vm->fuel_remaining_u64 != UINT64_MAX))))
+                || ((bid == BID_BOUND_CALLBACK || bid == BID_ARRAY_FOR_EACH)
+                    && vm->fuel_remaining_u64 != UINT64_MAX))))
             return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
     }
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));

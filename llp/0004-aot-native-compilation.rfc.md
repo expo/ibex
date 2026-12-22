@@ -479,6 +479,17 @@ When a C11 named property store misses its fast paths, publish the live input re
 
 When a named, length, indexed or computed read misses on a Proxy, C11 code publishes its live inputs, instruction pointer, remaining fuel and lazy captures. The compact miss path saves the live inputs once, including when a read overwrites its receiver. A graph exit without an inline property probe uses the compact probe directly. Finish the caller in the interpreter from the property instruction, before converting the key or looking up the trap. The interpreter owns the entry charge, pauses, exceptions and the post-trap descriptor check. It runs this trap invocation even if the callee also has a compiled entry. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md).
 
+### Array callback returns
+
+A [compact C11 call](../crates/ibex-vm/src/dispatch_compact.inc.c) can enter
+an interpreter frame for a verified, finite-fuel `forEach` callback.
+Preserve the destination and exact call continuation. Enter at the
+first instruction with the existing budget. A callback return reads
+the next element or returns `undefined` to the compiled caller.
+On a pause, preserve the innermost guest frame for interpreter
+resumption. See [LLP 0031.002](0031.002-larger-array-callbacks.rfc.md#resumption)
+for the traversal charge.
+
 ## Android standalone arguments
 
 The generated C main and SSA object entry can reach the static AOT runtime without Rust initializing its process arguments on Android. The standalone entry uses the Rust host arguments when available. Otherwise it reads the kernel’s NUL-delimited process argument vector from `/proc/self/cmdline` before starting the VM. It skips the program name, preserves empty arguments and whitespace, and rejects unreadable or malformed arguments. The full and trimmed packages share the existing CLI parser and fuel checks.

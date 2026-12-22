@@ -315,3 +315,42 @@ fn cold_construct_enters_the_guest_frame_before_the_first_pause() {
     assert_selected_fuel_parity(&ibc, &[b"make"], cases);
     assert_selected_fuel_parity(&ibc, &[b"make", b"Item"], cases);
 }
+
+// @ref LLP 0037.000#231 — the interrupted callback and the next Get
+// both unwind to the original forEach, including on an AOT return.
+#[test]
+fn for_each_resumes_nested_calls_and_throwing_index_reads() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0, total = 0, reads = 0;
+        function tick(v) {
+            for (let n = 0; n < v; ++n) ++total;
+        }
+        function visit(v, i, array) {
+            ++visits;
+            [v].forEach(tick);
+            if (i === 0) {
+                Object.defineProperty(array, 1, {get() {
+                    ++reads;
+                    if (v === 2) throw 41;
+                    return 3;
+                }});
+                delete array[2];
+                array.push(8);
+            }
+            if (v === 5) throw 43;
+            return {};
+        }
+        function invoke(n, last) {
+            try {
+                const result = [n, 99, 4, last].forEach(visit);
+                return result === undefined ? 1 : 0;
+            } catch (e) { return e; }
+        }
+        print(invoke(67001, 6), invoke(2, 6), invoke(7, 5), visits, reads, total);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 41 43 7 3 67027")];
+    assert_selected_fuel_parity(&ibc, &[b"invoke"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"invoke", b"visit", b"tick"], cases);
+}

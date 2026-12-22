@@ -106,10 +106,10 @@
 
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
-        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+        if (__builtin_expect(fp->mod_id >= CONTINUATION_FRAME, 0)) {
             if ((int32_t)fp->mod_id >= 0) {
                 slow_this = ret_v;
-                goto L_finish_proxy_get;
+                goto L_finish_continuation;
             }
             if ((ret_v & PTAG_MASK) != PTAG_OBJECT) {
                 if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
@@ -148,10 +148,10 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
-        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+        if (__builtin_expect(fp->mod_id >= CONTINUATION_FRAME, 0)) {
             if ((int32_t)fp->mod_id >= 0) {
                 slow_this = ETAG_UNDEFINED;
-                goto L_finish_proxy_get;
+                goto L_finish_continuation;
             }
             if ((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u) {
                 if (fp == vm->entry_fp) {

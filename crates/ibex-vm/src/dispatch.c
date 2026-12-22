@@ -179,10 +179,11 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     return 0;
 }
 
-/* @ref LLP 0001#8 — 01 in the existing return bits is a Proxy get.
- * 10 and 11 still denote construction and super. Neither argument
- * registers nor the proxy itself retain the original pair after guest code. */
-#define PROXY_GET_FRAME 0x40000000u
+#include "dispatch_for_each.h"
+/* @ref LLP 0001#8 — 01 returns through an interpreter continuation.
+ * The saved opcode distinguishes a Proxy get from an array call.
+ * 10 and 11 still denote construction and super. */
+#define CONTINUATION_FRAME 0x40000000u
 extern int32_t ibex_slow_begin_proxy_get(VmState *, uint64_t, uint64_t, int32_t, uint64_t *) IBEX_COLD;
 extern uint64_t ibex_slow_finish_proxy_get(VmState *, uint64_t, uint64_t, uint64_t) IBEX_COLD;
 
@@ -210,7 +211,7 @@ static inline void push_proxy_get(
     nxt->regs = args; nxt->closure = trap; nxt->this_val = handler;
     uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)count << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
     memcpy(&nxt->fn_id, &fmeta, 8);
-    nxt->argc = 3u; nxt->mod_id = mod | PROXY_GET_FRAME;
+    nxt->argc = 3u; nxt->mod_id = mod | CONTINUATION_FRAME;
 }
 
 static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(

@@ -260,7 +260,37 @@ L_call_proxy_get_slow: {
     if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(entry); }
     NEXT_AT(entry);
 }
-L_finish_proxy_get: {
+L_enter_for_each: {
+    /* @ref LLP 0031.002#resumption — charge the callback body and
+     * traversal, exactly as the synchronous iteration does. */
+    ++fp;
+    regs = fp->regs;
+    const FuncExecMeta *fm = vm->funcs + fp->fn_id;
+    ics = fm->ics;
+    NEXT_AT(fm->code);
+}
+L_finish_continuation: {
+    /* @ref LLP 0037.000#231 — only direct calls may have a pending
+     * array traversal. Ignore the callback result and read the next
+     * element with the caller published. The saved length never changes. */
+    const uint8_t *site = fp->saved_ip - fp->call_len;
+    if (for_each_call_length(*site)) {
+        const uint8_t *post = fp->saved_ip;
+        uint8_t dst = fp->dst_reg;
+        int boundary = fp == vm->entry_fp;
+        ip = site; regs = fp->saved_regs; ics = fp->saved_ics; --fp;
+        PREP_SLOW();
+        int more = ibex_advance_for_each(vm);
+        cage = vm->cage_base; budget = vm->fuel_budget_left;
+        if (more) goto L_enter_for_each;
+        if (boundary) {
+            vm->return_val = ETAG_UNDEFINED;
+            return vm->status;
+        }
+        CHECK_SLOW_STATUS();
+        regs[dst] = ETAG_UNDEFINED;
+        NEXT_AT(post);
+    }
     /* Pop before reporting an error. The caller catches at the original
      * property instruction, even after a pause or a nested get. */
     uint64_t target = regs[fp->num_regs - 2], key = regs[fp->num_regs - 1];
@@ -391,6 +421,11 @@ L_call_native_slow: {
             case BID_ARRAY_FOR_EACH: case BID_ARRAY_SOME: case BID_ARRAY_EVERY:
             case BID_ARRAY_FIND: case BID_ARRAY_FIND_INDEX: case BID_ARRAY_FIND_LAST:
             case BID_ARRAY_FLAT_MAP: case BID_SET_FOR_EACH: case BID_MAP_FOR_EACH: {
+                if (nbid == BID_ARRAY_FOR_EACH && vm->fuel_remaining_u64 != UINT64_MAX) {
+                    PREP_SLOW();
+                    if (try_for_each_frame(vm, slow_ret_ip, slow_dst, slow_callee,
+                                           slow_this, slow_args, slow_argc)) goto L_enter_for_each;
+                }
                 uint64_t hres = ETAG_UNDEFINED;
                 uint32_t _tb = budget; int hk = (nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
                     ? ibex_try_coll_foreach_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &hres)
