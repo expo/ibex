@@ -684,8 +684,9 @@ A miss continues after the completed call. Inside an unfinished child,
 resume with its last committed cursor. A 290-call test covers the
 256-call bound. Host probes over 82 grants and actions compared saved
 registers, output and fuel with interpreter and mixed registration.
-The [mixed pause reason](../issues/20261222-preserve-requested-pause-reasons-across-mixed.md)
-already differed on the baseline.
+The [mixed pause reason](../issues/closed/20261222-preserve-requested-pause-reasons-across-mixed.md)
+already differed on the baseline. [LLP 0037.000 §230](0037.000-true-bun-style-aot.rfc.md#230-honor-a-pause-across-a-mixed-call)
+restores the requested reason across guest frames.
 
 Separate diagnostics favor the document walkers for further Prettier work.
 On the M5, generating the document accounted for 16.44 ms of a 32.01 ms
