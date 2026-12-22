@@ -1361,68 +1361,10 @@ pub(crate) fn helpers(
             plan.root_cls = top_cls.into_iter().next();
         }
     }
-    let mut converged = false;
-    for _ in 0..4 {
-        let mut next_ret = BTreeMap::new();
-        for (&id, b) in &bodies {
-            if let Some(rf) = b.ret_fact {
-                next_ret.insert(id, rf);
-            }
-        }
-        let mut arg_acc: BTreeMap<u32, Vec<Option<u32>>> = BTreeMap::new();
-        for b in bodies.values() {
-            for (callee, a) in &b.call_args {
-                let fa_c = all[*callee as usize].as_ref().unwrap();
-                if (root_set.contains(callee) && (any_dyn || plan.is_var_abi(*callee, fa_c)))
-                    || (any_dyn && !plan.owner.contains_key(callee))
-                {
-                    continue;
-                }
-                let np = usize::from(all[*callee as usize].as_ref().unwrap().meta.num_params);
-                let slot = arg_acc.entry(*callee).or_insert_with(|| vec![Some(0); np]);
-                for (k, s) in slot.iter_mut().enumerate() {
-                    let v = a.get(k).copied().flatten().or_else(|| (k >= a.len()).then_some(UNDEF_BIT));
-                    *s = match (*s, v) {
-                        (Some(cur), Some(x)) => {
-                            let u = cur | x;
-                            single_fixed_or_null(&plan.classes, u).then_some(u)
-                        }
-                        _ => None,
-                    };
-                }
-            }
-        }
-        let mut next_param = BTreeMap::new();
-        for (id, v) in arg_acc {
-            let p: Vec<u32> = v.into_iter().map(|x| x.filter(|&m| (m & !NULLISH) != 0).unwrap_or(0)).collect();
-            if p.iter().any(|&m| m != 0) {
-                next_param.insert(id, p);
-            }
-        }
-        if next_ret == plan.ret_facts && next_param == plan.param_facts {
-            converged = true;
-            break;
-        }
-        plan.ret_facts = next_ret;
-        plan.param_facts = next_param;
-        // The facts can show that a call finds no method and always throws. Go on without them then.
-        let Some(next) = all_ids(&plan.owner, &plan.plain, &plan.closures)
-            .into_iter()
-            .map(|id| Some((id, plan.body(all[id as usize].as_ref().unwrap(), None)?)))
-            .collect()
-        else {
-            break;
-        };
-        bodies = next;
+    if roots.is_empty() && num.is_empty() {
+        return Graph::default();
     }
-    if !converged {
-        plan.ret_facts.clear();
-        plan.param_facts.clear();
-    }
-    bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
-        .into_iter()
-        .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
-        .collect();
+    plan.settle_facts(&all, &mut bodies, &root_set, any_dyn);
     let roots: Vec<u32> = num.keys().copied().filter(|&id| all[id as usize].as_ref().unwrap().has_loops).chain(roots).collect();
     bodies.extend(num);
     if roots.is_empty() {
@@ -1492,4 +1434,34 @@ fn affordable(bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usiz
         })
         .collect();
     (roots, live)
+}
+
+impl crate::PreparedModule<'_> {
+    pub(super) fn emit_typed(&self, prefix: &str, hints: &crate::emit::ModuleCallHints<'_>, feedback: Option<&crate::PgoFeedback>) -> Graph {
+        let emit = |fa: &FuncAnalysis, module| {
+            let mut out = String::new();
+            crate::emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
+            out
+        };
+        let mut graph = helpers(
+            prefix,
+            &self.view,
+            &self.compiled,
+            |fa| crate::emit::has_special_loop(self, fa, prefix),
+            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
+            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
+            |id, start| {
+                let mut fa = analyze_function(&self.view, id).expect("analyzed for the tier");
+                fa.start = start;
+                emit(&fa, None)
+            },
+        );
+        for (&id, leaf) in hints.leaves.fns.iter().filter(|(_, f)| !f.exits.is_empty()) {
+            let mut fa = self.analyses[id as usize].clone().expect("a leaf is compiled");
+            fa.start = Start::Headers(leaf.exits.clone());
+            let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_rest_{id}(VmState *, CallFrame *, uint64_t *);");
+            graph.code += &emit(&fa, None).replacen(&format!("{prefix}_loop_{id}("), &format!("{prefix}_rest_{id}("), 1);
+        }
+        graph
+    }
 }

@@ -799,7 +799,8 @@ console.log(checks.join("|"));
             "\"use strict\"; function noop() {{}} globalThis.f = function (o, s, n) {{ if (n) noop(); for (let i = 0; i < n; i++) {{ {stores} }} return o.v; }};"
         ));
         let nc = ibex_aot::emit_c_module_with_options(&nibc, &EmitOptions::default()).expect("emit narrow C");
-        assert!(nc.matches("_hit = aot_store_slot(vm, cage, _off").count() >= sites);
+        // Both the cached receiver and the direct register probe must inline the store.
+        assert!(nc.matches("_hit = aot_store_slot(vm, cage, ").count() >= sites);
         let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
         ibex_aot::measure_aot_object_text(&nibc, &opts, &EmitOptions::default())
             .expect("measure narrow .text")

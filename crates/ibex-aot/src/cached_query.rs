@@ -106,11 +106,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, index: usize) -> Option<
     let p = ctx.prefix;
     // The normal emitter decodes only In's operands here. GetByVal can
     // also use a capture that was never unpacked or has since moved.
-    out.push_str(&crate::lazy_captures::decode(
-        ctx.lazy,
-        &ops[3..4],
-        f.meta.num_regs,
-    ));
+    out.push_str(&crate::lazy_captures::decode(ctx.fa, ctx.lazy, &ops[3..4]));
     // Require the immediate prototype. A deeper chain might charge fuel
     // for the membership walk. The key is compared at runtime even if
     // another incoming edge bypasses the preceding literal load.

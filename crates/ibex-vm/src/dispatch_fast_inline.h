@@ -215,6 +215,28 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 1u, out_res);
 }
 
+/* @ref LLP 0004#named-native-calls — IEEE minimum/maximum propagate NaNs
+ * and order the signed zeros. C fmin/fmax can discard a single NaN. */
+#if __has_builtin(__builtin_elementwise_minimum) && __has_builtin(__builtin_elementwise_maximum)
+#  define IBEX_HAVE_IEEE_MINMAX 1
+#endif
+IBEX_ALWAYS_INLINE double ibex_js_min(double x, double y) {
+#ifdef IBEX_HAVE_IEEE_MINMAX
+    return __builtin_elementwise_minimum(x, y);
+#else
+    if (x != x || y != y) return NAN;
+    return (x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y;
+#endif
+}
+IBEX_ALWAYS_INLINE double ibex_js_max(double x, double y) {
+#ifdef IBEX_HAVE_IEEE_MINMAX
+    return __builtin_elementwise_maximum(x, y);
+#else
+    if (x != x || y != y) return NAN;
+    return (x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y;
+#endif
+}
+
 IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
     VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t *out_res
 ) {
@@ -251,15 +273,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
         uint64_t u; memcpy(&u, &d, 8); *out_res = u; return 1;
     } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 2-arg Math.min/max */
-        double x = u64_to_f64(a0), y = u64_to_f64(a1);
-        if (__builtin_expect((x == x) & (y == y), 1)) {
-            double r = (bid == BID_MATH_MIN)
-                ? ((x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y)
-                : ((x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y);
-            *out_res = f64_to_u64(r);
-            return 1;
-        }
-        *out_res = f64_to_u64(NAN);
+        *out_res = f64_to_u64((bid == BID_MATH_MIN ? ibex_js_min : ibex_js_max)(u64_to_f64(a0), u64_to_f64(a1)));
         return 1;
     }
     uint64_t ca[2] = { a0, a1 };
@@ -298,19 +312,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
     } else if ((bid == BID_MATH_MIN || bid == BID_MATH_MAX) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS)) {
         /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 3-arg Math.min/max */
         double x = u64_to_f64(a0), y = u64_to_f64(a1), z = u64_to_f64(a2);
-        if (__builtin_expect((x == x) & (y == y) & (z == z), 1)) {
-            double r;
-            if (bid == BID_MATH_MIN) {
-                r = (x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y;
-                r = (r < z || (r == 0.0 && z == 0.0 && signbit(r))) ? r : z;
-            } else {
-                r = (x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y;
-                r = (r > z || (r == 0.0 && z == 0.0 && !signbit(r))) ? r : z;
-            }
-            *out_res = f64_to_u64(r);
-            return 1;
-        }
-        *out_res = f64_to_u64(NAN);
+        *out_res = f64_to_u64(bid == BID_MATH_MIN ? ibex_js_min(ibex_js_min(x, y), z) : ibex_js_max(ibex_js_max(x, y), z));
         return 1;
     }
     uint64_t ca[3] = { a0, a1, a2 };

@@ -138,6 +138,301 @@ fn indexed_walk_loads_an_exit_only_capture_before_returning() {
 }
 
 #[test]
+fn constant_subscripts_check_view_bounds_and_keep_ordinary_lookups() {
+    let ibc = compile_js(r#"
+        function at(a) { return a[1]; }
+        const data = new Float64Array([99, 2.5, -0, NaN]);
+        const out = [at(data), 1 / at(data.subarray(1)), at(data.subarray(2)),
+            at(data.subarray(3)) === undefined, at(new Uint8Array([0, 250])),
+            at(new Int16Array([0, -42])), at([5, 6]), at("abc")];
+        const buf = new ArrayBuffer(16, {maxByteLength: 32});
+        const fixed = new Uint8Array(buf, 0, 8);
+        const tracking = new Uint8Array(buf);
+        tracking[1] = 27;
+        out.push(at(tracking));
+        buf.resize(1);
+        out.push(at(tracking) === undefined, at(fixed) === undefined);
+        buf.resize(8);
+        out.push(at(tracking), at(fixed));
+        buf.transfer();
+        out.push(at(fixed) === undefined, at(new Float32Array([0, 1.25])));
+        const big = new BigInt64Array(2);
+        big[1] = BigInt(71);
+        out.push(String(at(big)));
+        const buffer = typeof SharedArrayBuffer === "function" ? new SharedArrayBuffer(8) : new ArrayBuffer(8);
+        const view = new Uint32Array(buffer);
+        view[1] = 123;
+        out.push(at(view));
+        let hits = 0;
+        out.push(at({get 1() { hits++; return 11; }}), at(new Proxy(data, {
+            get(t, k) { ++hits; return k === "1" ? 9 : 0; }
+        })), hits);
+        print(out.join("|"));
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("_gbv_hit = ibex_aot_compact_get_by_val(vm, cage,"));
+    assert_selected_fuel_parity(&ibc, &[b"at"], &[(&[], "2.5|-Infinity|NaN|true|250|-42|6|b|27|true|true|0|0|true|1.25|71|123|11|9|2")]);
+}
+
+#[test]
+fn packed_array_literal_keeps_identity_and_observable_reads() {
+    let source = include_str!("../fixtures/packed_array.js");
+    let ibc = super::compile_js(source);
+    let marker = "/* packed array literal */";
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains(marker));
+    let interrupted = source.replace("source.value, a, b", "source.value, String(a), b");
+    assert!(
+        !ibex_aot::emit_c_module(&super::compile_js(&interrupted))
+            .unwrap()
+            .contains(marker)
+    );
+    let expected = concat!(
+        r#"true|true|true|[[null,"pair",2],[null,"pair",3],-1]|6|changed|false|"#,
+        r#"[null,null,3]|getter|stop|2|[3.5,1,2]|-Infinity|1.25"#
+    );
+    super::assert_selected_fuel_parity(
+        &ibc,
+        &[b"tuple"],
+        &[(&[], expected), (&["--no-lockdown"], expected)],
+    );
+}
+
+#[test]
+fn filtered_copy_preserves_observable_reads_and_fuel() {
+    let source = include_str!("../fixtures/filtered_copy.js");
+    let ibc = compile_js(source);
+    let marker = "&& ibex_aot_filtered_copy(";
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains(marker));
+    let escaped = source.replace("const out = {};", "const out = {}; observe(out);");
+    assert!(!ibex_aot::emit_c_module(&compile_js(&escaped)).unwrap().contains(marker));
+    let expected = "a,b 1.25\ngetter\n5 undefined\n0";
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"select"],
+        &[(&[], expected), (&["--no-lockdown"], expected)],
+    );
+}
+
+#[test]
+fn filtered_copy_rechecks_prototype_and_call_after_warmup() {
+    let source = include_str!("../fixtures/filtered_copy.js");
+    let warmup = source.split_once("console.log").unwrap().0;
+    let ibc = compile_js(&format!("{warmup}{}", r#"
+        let seen = 0;
+        Object.defineProperty(Object.prototype, "a", {
+            configurable: true, set(value) { seen += value; }
+        });
+        const after = select(source);
+        delete Object.prototype.a;
+        console.log(seen, after.a, after.b);
+        own.call = function () { return false; };
+        console.log(Object.keys(select(source)).length);
+        delete own.call;
+        console.log(select(source).a);
+    "#));
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"select"],
+        &[(&["--no-lockdown"], "9 undefined 3\n0\n9")],
+    );
+}
+
+#[test]
+fn compact_iterator_frames_preserve_calls_captures_and_catch_inputs() {
+    let source = r#"
+        function fold(input, combine) {
+            let total = 0;
+            const read = () => total;
+            try {
+                for (const row of input) {
+                    const [a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z] = row;
+                    total += combine(a, b, d, g, n, z);
+                }
+            } catch (error) {
+                return error.message + read();
+            }
+            return read();
+        }
+        function combine(a,b,d,g,n,z) {
+            if (a === 0) throw new Error("stop");
+            return a + b + d + g + n + (z === undefined ? 0 : z);
+        }
+        const row = Array.from({length:26}, (_, i) => i + 1);
+        console.log(fold([row, row.slice(0,14)], combine), fold([row, [0]], combine));
+    "#;
+    let ibc = compile_js(source);
+    assert_selected_fuel_parity(&ibc, &[b"fold", b"combine"], &[(&[], "82 stop54")]);
+}
+
+#[test]
+fn wide_captures_preserve_mutation_loop_edges_handlers_and_resume() {
+    let source = r#"
+        function make(seed) {
+            let state = seed;
+            const a = seed+1, b = seed+2, c = seed+3, d = seed+4, e = seed+5;
+            const f = seed+6, g = seed+7, h = seed+8, i = seed+9, j = seed+10;
+            const k = seed+11, l = seed+12, m = seed+13, n = seed+14, o = seed+15;
+            const p = seed+16, q = seed+17, r = seed+18, s = seed+19, t = seed+20;
+            const u = seed+21, v = seed+22, w = seed+23, x = seed+24, y = seed+25;
+            function change() { state += b; }
+            return function visit(flag) {
+                try {
+                    if (flag) {
+                        for (let count = 0; count < 3; count++) change();
+                        throw a + state;
+                    }
+                    return state + a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+q+r+s+t+u+v+w+x+y;
+                } catch (value) {
+                    return value + y + state;
+                }
+            };
+        }
+        const visit = make(1);
+        console.log(visit(false), visit(true), visit(false));
+    "#;
+    let ibc = compile_js(source);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let visit = (0..view.header.num_functions)
+        .map(|id| view.function_meta(id).unwrap())
+        .find(|meta| view.string_entry(meta.name_str).unwrap().raw == b"visit")
+        .unwrap();
+    assert!(visit.num_regs < visit.num_upvalues);
+    assert_selected_fuel_parity(&ibc, &[b"visit", b"change"], &[(&[], "351 48 360")]);
+}
+
+#[test]
+fn dense_probe_rechecks_storage_and_preserves_inherited_reads() {
+    let source = r#"
+        function gather(data, keys, touch) {
+            let out = "";
+            for (let i = 0; i < keys.length; i++) {
+                out += data[keys[i]] + ",";
+                touch(data, i);
+            }
+            return out;
+        }
+        let hits = 0;
+        const a = [10, 11, 12];
+        Object.setPrototypeOf(a, {get 1() { hits++; return 21; }});
+        a[1.5] = 15;
+        const ordinary = gather(a, [-0, 1, 2, "0", 1.5, 500], function(data, i) {
+            if (i === 0) delete data[1];
+            if (i === 1) data.length = 1;
+            if (i === 2) { data[500] = 50; data[0] = 30; }
+        });
+        const bytes = new Uint8Array(2);
+        bytes[0] = 7;
+        const typed = gather(bytes, [0, 1], function(data, i) {
+            if (i === 0) data.buffer.transfer();
+        });
+        console.log(ordinary + hits + "|" + typed);
+    "#;
+    let ibc = compile_js(source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("== CELL_TYPED_ARRAY && ibex_aot_ta_hoist_resolve(vm"));
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"gather"],
+        &[(&[], "10,21,undefined,30,15,50,1|7,undefined,")],
+    );
+}
+
+#[test]
+fn frame_backed_push_uses_the_callee_resolved_before_argument_effects() {
+    // Keep a wide argument window live across the method call.
+    let params = (0..60).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let source = format!(
+        r#"
+        function append(a, value, {}) {{
+            const n = a.push(value());
+            return n + ({} || 0);
+        }}
+        let calls = 0, reads = 0;
+        function value() {{ calls++; return 7; }}
+        const a = [];
+        const first = append(a, function() {{
+            a.push = function(x) {{ return x + 3; }};
+            return value();
+        }});
+        const next = append(a, value);
+        const b = [];
+        Object.defineProperty(b, "push", {{get() {{ reads++; return Array.prototype.push; }} }});
+        const last = append(b, value);
+        let caught = false;
+        try {{ append(Object.freeze([]), value); }} catch (e) {{ caught = true; }}
+        console.log([first,next,last,a[0],b[0],calls,reads,caught].join(","));
+        "#,
+        params.join(","),
+        params.join("+")
+    );
+    let ibc = compile_js(&source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("_nbid == BID_ARRAY_PUSH && !rd_u32"));
+    assert_selected_fuel_parity(&ibc, &[b"append"], &[(&[], "1,10,1,7,7,4,1,true")]);
+}
+
+#[test]
+fn mixed_register_storage_preserves_calls_exceptions_and_fuel() {
+    let mut source = String::from(
+        "function gather(o, f) { let total = 0; try { for (let i=0; i<2; i++) {",
+    );
+    for n in 0..80 {
+        source.push_str(&format!("if(o.active) total += f({n}); total = total | 0;"));
+    }
+    source.push_str(
+        "}} catch(e) { return total + e; } return total; }
+         const o = { get active() { return true; } };
+         console.log(gather(o, x=>x) + '|' + gather(o, x=>{
+             if(x===7) throw 100; return x;
+         }));",
+    );
+    let ibc = compile_js(&source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains(" = _fr["));
+    assert!(code.lines().any(|line| line.starts_with("#define r") && line.contains("(_fr[")));
+    let sparse = source.replace("total = total | 0;", "");
+    let frame_only = ibex_aot::emit_c_module(&compile_js(&sparse)).unwrap();
+    assert!(!frame_only.contains(" = _fr["));
+    assert_selected_fuel_parity(&ibc, &[b"gather"], &[(&[], "6320|121")]);
+}
+
+#[test]
+fn branch_heavy_dispatch_keeps_the_bytecode_and_state_machine_limits() {
+    let mut source = String::from("function classify(x) {");
+    for n in 0..300 {
+        source.push_str(&format!("if (x === {n}) return {n};"));
+    }
+    source.push_str("return -1;} console.log(classify(0), classify(278), classify(301));");
+    let ibc = compile_js(&source);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let report = ibex_aot::analyze_module_report(&ibc).unwrap();
+    let f = report.functions.iter().find(|f| f.name == "classify").unwrap();
+    assert!(f.aot_compiled);
+    use ibex_aot::analyze::{analyze_function, is_aot_eligible};
+    let mut body = analyze_function(&view, f.fn_id).unwrap();
+    assert!((257..=384).contains(&body.label_pcs.len()));
+    assert!(is_aot_eligible(&body));
+    let meta = body.meta;
+    for flag in [ibex_bc::FUNC_FLAG_ASYNC, ibex_bc::FUNC_FLAG_GENERATOR] {
+        body.meta.flags = meta.flags | flag;
+        assert!(!is_aot_eligible(&body));
+    }
+    body.meta = meta;
+    body.meta.num_regs = 49;
+    assert!(!is_aot_eligible(&body));
+    body.meta = meta;
+    body.label_pcs = (0..384).collect();
+    body.meta.code_len = 8192;
+    assert!(is_aot_eligible(&body));
+    body.label_pcs.insert(384);
+    assert!(!is_aot_eligible(&body));
+    body.label_pcs.remove(&384);
+    body.meta.code_len = 8193;
+    assert!(!is_aot_eligible(&body));
+    assert_selected_fuel_parity(&ibc, &[b"classify"], &[(&[], "0 278 -1")]);
+}
+
+#[test]
 fn indexed_stores_commit_only_paid_turns_in_source_order() {
     let source = include_str!("../fixtures/indexed_stores.js");
     let marker = "/* staged indexed buffer walk */";

@@ -39,6 +39,7 @@ mod virtual_rest;
 mod empty_pair;
 mod encode_region;
 mod single_map;
+mod registers;
 mod lazy_captures;
 mod literal;
 mod map_filter;
@@ -51,6 +52,7 @@ mod ascii_decode;
 mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
+mod filtered_copy;
 pub use record_diff::record_comparison;
 mod project_fields;
 mod method_targets;
@@ -183,9 +185,10 @@ struct PreparedModule<'a> {
 }
 
 impl PreparedModule<'_> {
-    fn call_hints<'a>(&'a self, leaves: &'a forms::Leaves, selective_mode: bool) -> emit::ModuleCallHints<'a> {
+    fn call_hints<'a>(&'a self, leaves: &'a forms::Leaves, indexed_leaves: &'a [u32], selective_mode: bool) -> emit::ModuleCallHints<'a> {
         emit::ModuleCallHints {
             leaves,
+            indexed_leaves,
             graph_roots: Default::default(),
             compiled_fns: &self.compiled_fns,
             dispatch_leaf_set: &self.dispatch_leaf_set,
@@ -197,34 +200,6 @@ impl PreparedModule<'_> {
             numeric_twins: &self.numeric_twins,
             selective_mode,
         }
-    }
-
-    fn emit_typed(&self, prefix: &str, hints: &emit::ModuleCallHints<'_>, feedback: Option<&pgo_feedback::PgoFeedback>) -> typed_emit::Graph {
-        let emit = |fa: &analyze::FuncAnalysis, module| {
-            let mut out = String::new();
-            emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
-            out
-        };
-        let mut graph = typed_emit::helpers(
-            prefix,
-            &self.view,
-            &self.compiled,
-            |fa| emit::has_special_loop(self, fa, prefix),
-            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
-            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
-            |id, start| {
-                let mut fa = analyze::analyze_function(&self.view, id).expect("analyzed for the tier");
-                fa.start = start;
-                emit(&fa, None)
-            },
-        );
-        for (&id, leaf) in hints.leaves.fns.iter().filter(|(_, f)| !f.exits.is_empty()) {
-            let mut fa = self.analyses[id as usize].clone().expect("a leaf is compiled");
-            fa.start = analyze::Start::Headers(leaf.exits.clone());
-            let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_rest_{id}(VmState *, CallFrame *, uint64_t *);");
-            graph.code += &emit(&fa, None).replacen(&format!("{prefix}_loop_{id}("), &format!("{prefix}_rest_{id}("), 1);
-        }
-        graph
     }
 }
 
@@ -246,7 +221,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let mut fast_ctors = Vec::new();
     let mut num_leaves: Vec<(u32, u16, Option<u64>)> = Vec::new();
     let mut numeric_twins: Vec<Option<direct_call::NumericTwinInfo>> = Vec::with_capacity(nf as usize);
-    for id in 0..nf {
+    for (id, demands) in (0..nf).zip(upval_demands) {
         let want_compile = opts
             .compile_mask
             .as_ref()
@@ -254,7 +229,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             .unwrap_or(true);
         if want_compile && (paths.is_none() || id != view.header.entry_func) {
             let mut fa = analyze::analyze_function(&view, id)?;
-            fa.upval_demands = upval_demands[id as usize];
+            fa.upval_demands = demands;
             let fn_name_raw = view
                 .string_entry(fa.meta.name_str)
                 .filter(|se| !se.is_two_byte)
@@ -440,6 +415,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     paths::methods::emit(out);
     out.push_str(include_str!("push_strings.c"));
     out.push_str(include_str!("forms.h"));
+    out.push_str(include_str!("char_code_at.c"));
+    out.push_str(include_str!("enum_key.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
@@ -647,7 +624,8 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     prep.virtuals.emit(&mut out, prep, prefix);
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| out += &f.code);
-    let mut call_hints = prep.call_hints(&leaves, selective_mode);
+    let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut out, &prep.view, &prep.analyses, prefix);
+    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
     let active_fb = opts
         .pgo_feedback
         .as_deref()
@@ -882,6 +860,9 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
         })
         .arg("-ffp-contract=off")
         .arg("-fno-fast-math")
+        // Clang merges sin(x) and cos(x) into one call with different rounding.
+        .arg("-fno-builtin-sin")
+        .arg("-fno-builtin-cos")
         .arg("-fno-unwind-tables")
         .arg("-fno-asynchronous-unwind-tables")
         .arg("-ffunction-sections")
@@ -1033,6 +1014,7 @@ fn compile_aot_sharded(
     prep.virtuals.emit(&mut hdr, prep, prefix);
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| hdr += &f.code);
+    let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut hdr, &prep.view, &prep.analyses, prefix);
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -1087,7 +1069,7 @@ fn compile_aot_sharded(
     }
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let mut call_hints = prep.call_hints(&leaves, selective_mode);
+    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
     let active_fb = emit_opts
         .pgo_feedback
         .as_deref()

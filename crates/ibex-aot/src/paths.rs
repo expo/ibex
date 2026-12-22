@@ -418,7 +418,7 @@ impl Caller<'_> {
         // A suspended child may return through the interpreter. Include
         // captures omitted by the ordinary lazy reload policy.
         ctx.spill_regs(out, ctx.fa.live_after[i]);
-        crate::lazy_captures::store_all(out, ctx.lazy);
+        crate::lazy_captures::store_all(out, ctx.fa, ctx.lazy);
         writeln!(
             out,
             " int32_t _cst = ib4_resume(vm, fp, _path_status-1u, &_path_out);"

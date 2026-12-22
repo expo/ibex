@@ -58,6 +58,7 @@ impl ShapeLookup {
 pub(crate) struct GetByIdCsePlan {
     lookup: ShapeLookup,
     pub num_slots: usize,
+    pub(crate) private_slots: Vec<Option<u8>>,
     pub roles: Vec<Option<CseRole>>,
     /// Bitmask of CSE slots `(0..num_slots)` that are live across instruction `inst_idx`
     /// and therefore must be invalidated (`_cse_hdr_{s} = 0u`) if `inst_idx` takes a slow path.
@@ -65,10 +66,12 @@ pub(crate) struct GetByIdCsePlan {
 }
 
 impl GetByIdCsePlan {
-    pub fn empty(n_insts: usize) -> Self {
+    fn empty(private_slots: Vec<Option<u8>>) -> Self {
+        let n_insts = private_slots.len();
         Self {
             lookup: ShapeLookup::configured(),
             num_slots: 0,
+            private_slots,
             roles: vec![None; n_insts],
             active_slots_at: vec![0; n_insts],
         }
@@ -93,6 +96,14 @@ pub(crate) fn emit_cold_ic_helpers(
     prefix: &str,
     has_dispatch_ctors: bool,
 ) {
+    // @ref LLP 0024#123-property-access — share the interpreter's leaf getter decoder.
+    use ibex_bc::Opcode;
+    let _ = writeln!(out, "enum {{ OP_RET = {}, OP_GET_UPVAL = {}, OP_GET_BY_IDX = {}, OP_LOAD_THIS = {},
+        IBEX_GETTER_EXCLUDED = {} }};",
+        Opcode::Ret as u8, Opcode::GetUpval as u8, Opcode::GetByIdx as u8, Opcode::LoadThis as u8,
+        ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR);
+    out.push_str(include_str!("../../ibex-vm/src/dispatch_leaf_getter.h"));
+    out.push_str(include_str!("method_getter.h"));
     let _ = writeln!(
         out,
         "static inline int {prefix}_try_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, uint64_t *out_val) {{ return ibex_aot_try_mega_get_key(vm, cage, o, sh, ic, (vm->cur_module_id << 16) | (uint32_t)atom_id, out_val); }}"
@@ -165,6 +176,99 @@ pub(crate) fn emit_cold_ic_helpers(
     }
 }
 
+/// @ref LLP 0004#private-literal-fields — track a template only while the
+/// receiver has never been observed outside its allocating register.
+fn private_fields(view: &ibex_bc::ModuleView<'_>, fa: &FuncAnalysis) -> Vec<Option<u8>> {
+    use DecodedOp::*;
+    let mut fields = vec![None; fa.insts.len()];
+    if !matches!(fa.start, crate::analyze::Start::Entry)
+        || !fa
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, NewObjectWithBuffer { .. }))
+    {
+        return fields;
+    }
+
+    // One forward pass. A backward predecessor contributes no facts, even
+    // when the prior iteration appears to have preserved the register.
+    let mut incoming = BTreeMap::<usize, BTreeMap<u8, u16>>::new();
+    // A throwing instruction may have already published the receiver. Treat
+    // every handler as an independent entry with unknown register contents.
+    for handler in &fa.handlers {
+        incoming.entry(handler.handler_pc as usize).or_default();
+    }
+    for inst in &fa.insts {
+        if let Some(t) = inst.op.jump_target()
+            && t <= inst.pc
+        {
+            incoming.entry(t).or_default();
+        }
+    }
+    let mut layouts = BTreeMap::<u16, Vec<u32>>::new();
+    let mut current = BTreeMap::<u8, u16>::new();
+    let mut falls_through = true;
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        if let Some(other) = incoming.remove(&inst.pc) {
+            if falls_through {
+                current.retain(|r, tid| other.get(r) == Some(tid));
+            } else {
+                current = other;
+            }
+        } else if !falls_through {
+            continue;
+        }
+        let (mut uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        // Keep only operations that cannot expose the receiver or change its
+        // shape. Passing it even as a stored value (including self) ends proof.
+        match inst.op {
+            GetById { obj, atom, .. } | PutById { obj, atom, .. } if !matches!(inst.op, PutById {val, ..} if val == obj) => {
+                if let Some(tid) = current.get(&obj)
+                    && let Some(keys) = layouts.get(tid)
+                    && let Some(slot) = keys.iter().position(|&id| id == u32::from(atom))
+                {
+                    fields[idx] = Some(slot as u8);
+                    uses.remove(obj);
+                }
+            }
+            PutOwnBySlot { obj, val, slot } if obj != val => {
+                if let Some(tid) = current.get(&obj)
+                    && usize::from(slot) < layouts[tid].len()
+                {
+                    fields[idx] = Some(slot);
+                    uses.remove(obj);
+                }
+            }
+            // Rest and forwarding builtins can read implicit frame arguments.
+            NewRestArray { .. } | CallBuiltin { .. } => current.clear(),
+            _ => {}
+        }
+        for r in uses.union(defs).iter() {
+            current.remove(&r);
+        }
+        if let NewObjectWithBuffer { dst, tid } = inst.op {
+            // Neither empty nor rejected templates prove any field.
+            let keys = layouts.entry(tid).or_insert_with(|| crate::literal::layout(view, tid).unwrap_or_default());
+            if !keys.is_empty() {
+                current.insert(dst, tid);
+            }
+        }
+        if let Some(t) = inst.op.jump_target()
+            && t > inst.pc
+        {
+            incoming
+                .entry(t)
+                .and_modify(|prior| prior.retain(|r, tid| current.get(r) == Some(tid)))
+                .or_insert_with(|| current.clone());
+        }
+        falls_through = !matches!(
+            inst.op,
+            Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef | Throw(_) | ThrowError { .. }
+        );
+    }
+    fields
+}
+
 /// Maximum concurrent Same-Object `GetById`/`PutById` CSE slots in `compact_ics` functions.
 const MAX_COMPACT_CSE_SLOTS: usize = 4;
 
@@ -172,14 +276,16 @@ const MAX_COMPACT_CSE_SLOTS: usize = 4;
 /// Reuses slots across disjoint basic blocks via linear-scan coloring so large
 /// switch-heavy functions cover every basic block with at most 4 local pointer/header pairs.
 pub(crate) fn plan_get_by_id_cse(
+    view: &ibex_bc::ModuleView<'_>,
     fa: &FuncAnalysis,
     compact_ics: bool,
     use_ool_helpers: bool,
     feedback: Option<&PgoFeedback>,
 ) -> GetByIdCsePlan {
     let n = fa.insts.len();
+    let private_slots = private_fields(view, fa);
     if use_ool_helpers || n == 0 {
-        return GetByIdCsePlan::empty(n);
+        return GetByIdCsePlan::empty(private_slots);
     }
 
     // Track candidate groups: (producer_idx, last_consumer_idx, consumer_indices).
@@ -195,6 +301,14 @@ pub(crate) fn plan_get_by_id_cse(
     for (idx, inst) in fa.insts.iter().enumerate() {
         if fa.label_pcs.contains(&inst.pc) {
             active.clear();
+        }
+        if private_slots[idx].is_some() {
+            if let DecodedOp::GetById { dst, .. } = inst.op {
+                active.remove(&dst);
+            } else {
+                active.clear();
+            }
+            continue;
         }
         match inst.op {
             DecodedOp::GetById { dst, obj, ic, .. } => {
@@ -326,6 +440,7 @@ pub(crate) fn plan_get_by_id_cse(
     GetByIdCsePlan {
         lookup: ShapeLookup::configured(),
         num_slots,
+        private_slots,
         roles,
         active_slots_at,
     }
@@ -347,7 +462,10 @@ fn emit_pic_entry_select(out: &mut String) {
 /// deleting from an `is_proto` shape bumps `proto_epoch`, so epoch-guarded prototype reads
 /// likewise never observe `SV_EMPTY`.
 fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_kind: Option<IcFeedbackKind>, set_cse: &str) {
-    let decode = crate::paths::classes::reader(ctx, inst_idx);
+    let decode = match crate::paths::classes::reader(ctx, inst_idx) {
+        "unpack_sv" => "aot_unpack_field",
+        other => other,
+    };
     let inline_at = |out: &mut String, k: usize| {
         let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[{k}].shape_id == _sh && (_pic->entries[{k}].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[{k}].slot < _ic, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[{k}].slot * 4u, 4); _gv = {decode}(cage, _sv); _hit = 1; }}");
     };
@@ -418,6 +536,54 @@ fn emit_pic_rest(out: &mut String, inst_idx: usize, lookup: ShapeLookup, decode:
     let _ = writeln!(out, "          }}");
 }
 
+// @ref LLP 0004#private-literal-fields — the first result is live through
+// LoadStr (including a moving collection) because the branch consumes it.
+// Strict equality cannot call user code. No pointer into the cage is cached.
+fn reuse_private_load(ctx: &EmitCtx<'_>, i: usize, slot: u8) -> bool {
+    use DecodedOp::*;
+    if i < 3 || ctx.cse.private_slots[i - 3] != Some(slot) {
+        return false;
+    }
+    let code = &ctx.fa.insts[i - 3..=i];
+    let GetById { obj, dst, atom, .. } = code[0].op else {
+        return false;
+    };
+    let LoadStr { dst: key, .. } = code[1].op else {
+        return false;
+    };
+    let (JStrictEq { a, b, target } | JStrictNeq { a, b, target }) = code[2].op else {
+        return false;
+    };
+    obj != dst
+        && key != obj
+        && key != dst
+        && target > code[2].pc
+        && ((a, b) == (dst, key) || (a, b) == (key, dst))
+        && matches!(code[3].op, GetById {obj: o, dst: d, atom: k, ..}
+            if (o, d, k) == (obj, dst, atom))
+        && !code[1..]
+            .iter()
+            .any(|inst| ctx.fa.label_pcs.contains(&inst.pc))
+}
+
+// A branch on the field or a comparison against undefined hints at
+// optional data. This only selects a probe and never establishes absence.
+pub(crate) fn optional_probe(fa: &FuncAnalysis, i: usize, dst: u8) -> bool {
+    use DecodedOp::*;
+    for (n, ins) in fa.insts[i + 1..].iter().take(6).enumerate() {
+        match ins.op {
+            JNullish { cond, .. } | JNotNullish { cond, .. }
+            | JFalse { cond, .. } | JTrue { cond, .. } => return cond == dst,
+            LoadUndef(v) => return matches!(fa.insts.get(i + n + 2).map(|ins| ins.op),
+                Some(JStrictEq { a, b, .. } | JStrictNeq { a, b, .. }
+                    | StrictEq { a, b, .. } | StrictNeq { a, b, .. }) if a == dst && b == v),
+            Mov { dst: r, .. } | LoadCell { dst: r, .. } if r != dst => (),
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_get_by_id(
     out: &mut String,
@@ -432,6 +598,14 @@ pub(crate) fn emit_get_by_id(
     live_after: RegSet,
 ) {
     let prefix = ctx.prefix;
+    if let Some(slot) = ctx.cse.private_slots[inst_idx] {
+        if reuse_private_load(ctx, inst_idx, slot) {
+            out.push_str("    /* reuse private literal load */\n");
+            return;
+        }
+        let _ = writeln!(out, "    {{ /* private literal load */ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{obj} + OFF_OBJ_SLOTS + {slot}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
+        return;
+    }
     let site = call_site(pc, len, dst, atom as usize);
     let fb_kind = ctx.ic_kind(ic);
     let role = ctx.cse.roles[inst_idx];
@@ -457,6 +631,14 @@ pub(crate) fn emit_get_by_id(
             if let Some(CseRole::Producer(slot)) = role {
                 let _ = writeln!(out, "      _cse_hdr_{slot} = 0u;");
             }
+            if role.is_none() {
+                let name = ctx.view.string_entry(atom.into()).filter(|s| !s.is_two_byte).map(|s| s.raw);
+                if crate::emit::named_native::static_method(name) {
+                    let _ = write!(out, "      if (aot_native_own(cage,r{obj},&ics[{ic}u],&_gv)) _hit = 1; else ");
+                } else if let Some(shape) = crate::emit::named_native::prototype(name) {
+                    let _ = write!(out, "      if (aot_proto_method(vm,cage,r{obj},{shape},&ics[{ic}u],&_gv)) _hit = 1; else ");
+                }
+            }
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
             let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8);");
             let set_cse = match role {
@@ -478,6 +660,17 @@ pub(crate) fn emit_get_by_id(
           int _kind = ibex_aot_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_probe);
           if (_kind != _hit || _probe != _gv) __builtin_trap();
       }}");
+        }
+        // A method call places its receiver immediately after its callee.
+        // This is a profitability hint. The getter probe proves the read.
+        if ctx.fa.needs_budget && dst.checked_add(1) == Some(obj)
+            && ctx.fa.insts[inst_idx + 1..].iter().take(128)
+                .any(|ins| matches!(ins.op, DecodedOp::Call { base, .. } if base == dst))
+        {
+            let _ = writeln!(out, "      if (!_hit && aot_method_getter(vm, fp, cage, r{obj}, &ics[{ic}], budget, &_gv)) {{ --budget; _hit = 1; }}");
+        }
+        if optional_probe(ctx.fa, inst_idx, dst) {
+            let _ = writeln!(out, "      if (!_hit) _hit = aot_absent_field(vm, cage, r{obj}, {atom}u, &ics[{ic}], &_gv);");
         }
         let _ = writeln!(out, "      if (__builtin_expect(!_hit, 0)) _hit = {compact};");
         let _ = write!(out, "      if (__builtin_expect(_hit != 1, 0)) {{ ");
@@ -508,11 +701,18 @@ pub(crate) fn emit_put_by_id(
     let fb_kind = ctx.ic_kind(ic);
     let inv_mask = ctx.cse.active_slots_at[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0;");
-    let own_probe = fb_kind != Some(IcFeedbackKind::Cold) && ctx.cse.roles[inst_idx].is_none();
+    let role = ctx.cse.roles[inst_idx];
+    // Producers still need to publish their header after a successful store. Consumers
+    // can compare the saved header directly, including the inline capacity in the key.
+    let own_probe = fb_kind != Some(IcFeedbackKind::Cold) && !matches!(role, Some(CseRole::Producer(_)));
     if own_probe {
         // The inline store takes about 500 bytes on x86-64, too much for every site of a large function.
         let store = if ctx.use_ool_helpers { "ibex_aot_store_slot" } else { "aot_store_slot" };
-        let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ uint64_t _hdr, _key; memcpy(&_hdr, cage + (uint32_t)r{obj}, 8); memcpy(&_key, &ics[{ic}u], 8);");
+        if let Some(CseRole::Consumer(slot)) = role {
+            let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{ uint64_t _hdr = _cse_hdr_{slot}, _key; memcpy(&_key, &ics[{ic}u], 8);");
+        } else {
+            let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ uint64_t _hdr, _key; memcpy(&_hdr, cage + (uint32_t)r{obj}, 8); memcpy(&_key, &ics[{ic}u], 8);");
+        }
         let _ = writeln!(out, "          if (__builtin_expect(PIC_OWN_KEY(_hdr) == _key, 1)) _hit = {store}(vm, cage, (uint32_t)r{obj}, 16u + ics[{ic}u].entries[0].slot * 4u, r{val}); }}");
     }
     if !ctx.use_ool_helpers && fb_kind != Some(IcFeedbackKind::Cold) {
@@ -558,11 +758,19 @@ pub(crate) fn emit_put_by_id(
     // `compact_put_by_id` can add a property and change the shape, so it ends every live CSE slot.
     let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{");
     emit_cse_inv(out, inv_mask, " ");
-    let _ = write!(out, " if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
+    let add = if ctx.use_ool_helpers
+        && ctx.fa.insts[..inst_idx].iter().rev().take(128)
+            .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { dst, .. } if dst == obj))
+    {
+        format!("!aot_young_add(vm, cage, r{obj}, r{val}, &ics[{ic}u]) && ")
+    } else {
+        String::new()
+    };
+    let _ = write!(out, " if (__builtin_expect({add}!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
     // @ref LLP 0004#cached-setter-calls — preserve both store operands on a resumable setter call.
     ctx.spill(out, ctx.fa.live_in[inst_idx], pc);
     let _ = write!(out, " if (ibex_aot_put_by_id_or_defer(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u])) {{ ");
-    crate::lazy_captures::store_all(out, ctx.lazy);
+    crate::lazy_captures::store_all(out, ctx.fa, ctx.lazy);
     let _ = write!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }} ");
     ctx.check_slow(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " }} }} }}");
@@ -641,6 +849,18 @@ pub(crate) fn emit_dense_array_load(out: &mut String, ctx: &EmitCtx<'_>, inst_id
     let _ = writeln!(out, "          }}");
 }
 
+fn follows_membership(fa: &FuncAnalysis, idx: usize, mut key: u8) -> bool {
+    for inst in fa.insts[..idx].iter().rev().take(32) {
+        match inst.op {
+            DecodedOp::Mov { dst, src } if dst == key => key = src,
+            DecodedOp::In { key: name, .. } if name == key => return true,
+            op if op_use_def(op, fa.meta.num_regs).1.contains(key) => break,
+            _ => {}
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_get_by_val(
     out: &mut String,
@@ -652,6 +872,16 @@ pub(crate) fn emit_get_by_val(
     key: u8,
     live_after: RegSet,
 ) {
+    // A prior membership test predicts a string key, even through a local copy.
+    // The live tags and property cache still have to match on every access.
+    if ctx.ta_plan.sites[inst_idx].is_some()
+        && !ctx.num_plan.is_num(inst_idx, key)
+        && follows_membership(ctx.fa, inst_idx, key)
+    {
+        let _ = writeln!(out, "    if (!inline_try_reflect_get_fast(vm, cage, (uint64_t[]){{r{obj},r{key}}}, 2u, &r{dst}))");
+        emit_get_by_val_generic(out, ctx, inst_idx, pc, dst, obj, key, live_after, false);
+        return;
+    }
     if let Some((lid, s)) = ctx.ta_plan.sites[inst_idx] {
         let prefix = ctx.prefix;
         let rw = if ctx.ta_plan.loops[lid].slots[s].needs_rw { 1 } else { 0 };
@@ -663,9 +893,13 @@ pub(crate) fn emit_get_by_val(
             format!("r{key} < FIRST_TAG_BITS")
         };
         let _ = writeln!(out, "    {{ int _tah_hit = 0;");
+        let _ = writeln!(out, "      if (!(_tah_ok_{lid} & {ok_bit}u)) {{ uint64_t _cr = ETAG_UNDEFINED;");
+        emit_array_probe(out, ctx, inst_idx, obj, key);
+        let _ = writeln!(out, "        if (_gbv_hit) {{ r{dst} = _cr; _tah_hit = 1; }} }}");
+        let _ = writeln!(out, "      if (!_tah_hit) {{");
         let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {tried_bit}u) == 0u, 0)) {{");
         let _ = writeln!(out, "          _tah_ok_{lid} |= {tried_bit}u;");
-        let _ = writeln!(out, "          if ({prefix}_ta_hoist_resolve(vm, cage, r{obj}, {rw}, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
+        let _ = writeln!(out, "          if ((r{obj} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{obj}] == CELL_TYPED_ARRAY && {prefix}_ta_hoist_resolve(vm, cage, r{obj}, {rw}, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
         let _ = writeln!(out, "      }}");
         let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {ok_bit}u) != 0u && ({key_ok}), 1)) {{");
         let _ = writeln!(out, "          double _kd = u64_to_f64(r{key});");
@@ -677,12 +911,25 @@ pub(crate) fn emit_get_by_val(
         let _ = writeln!(out, "          }}");
         let _ = writeln!(out, "      }}");
         let _ = writeln!(out, "      if (__builtin_expect(!_tah_hit, 0)) {{");
-        emit_get_by_val_generic(out, ctx, inst_idx, pc, dst, obj, key, live_after, !ctx.compact_ics);
+        emit_get_by_val_generic(out, ctx, inst_idx, pc, dst, obj, key, live_after, false);
+        out.push_str("      }\n");
         let _ = writeln!(out, "      }} }}");
         return;
     }
     // @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — inline dense CELL_ARRAY GetByVal probe
     emit_get_by_val_generic(out, ctx, inst_idx, pc, dst, obj, key, live_after, true);
+}
+
+// @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — probe current dense storage before resolving a typed view
+fn emit_array_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, obj: u8, key: u8) {
+    let key_is_num = if ctx.num_plan.is_num(inst_idx, key) { String::new() } else { format!(" & (r{key} < FIRST_TAG_BITS)") };
+    let _ = writeln!(out, "      int _gbv_hit = 0;");
+    let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_OBJECT){key_is_num}, 1)) {{");
+    let _ = writeln!(out, "          const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8); double _kd = u64_to_f64(r{key});");
+    let _ = writeln!(out, "          if (__builtin_expect(_kd >= 0.0 && _kd <= 2147483647.0, 1)) {{ uint32_t _idx = (uint32_t)(int32_t)_kd; if (__builtin_expect((double)(int32_t)_idx == _kd, 1)) {{");
+    emit_dense_array_load(out, ctx, inst_idx);
+    let _ = writeln!(out, "          }} }}");
+    let _ = writeln!(out, "      }}");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,14 +949,7 @@ fn emit_get_by_val_generic(
     if let Some(probe) = crate::paths::indexed::probe(ctx, inst_idx) {
         miss = format!("!{probe}(vm,cage,r{obj},r{key},&_cr) && {miss}");
     } else if inline_array {
-        let key_is_num = if ctx.num_plan.is_num(inst_idx, key) { String::new() } else { format!(" & (r{key} < FIRST_TAG_BITS)") };
-        let _ = writeln!(out, "      int _gbv_hit = 0;");
-        let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_OBJECT){key_is_num}, 1)) {{");
-        let _ = writeln!(out, "          const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8); double _kd = u64_to_f64(r{key});");
-        let _ = writeln!(out, "          if (__builtin_expect(_kd >= 0.0 && _kd <= 2147483647.0, 1)) {{ uint32_t _idx = (uint32_t)(int32_t)_kd; if (__builtin_expect((double)(int32_t)_idx == _kd, 1)) {{");
-        emit_dense_array_load(out, ctx, inst_idx);
-        let _ = writeln!(out, "          }} }}");
-        let _ = writeln!(out, "      }}");
+        emit_array_probe(out, ctx, inst_idx, obj, key);
         miss = format!("!_gbv_hit && {miss}");
     }
     let _ = write!(out, "      if (__builtin_expect({miss}, 0)) {{ ");
@@ -749,7 +989,7 @@ pub(crate) fn emit_put_by_val(
         let _ = writeln!(out, "    {{ int _tah_hit = 0;");
         let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {tried_bit}u) == 0u, 0)) {{");
         let _ = writeln!(out, "          _tah_ok_{lid} |= {tried_bit}u;");
-        let _ = writeln!(out, "          if ({prefix}_ta_hoist_resolve(vm, cage, r{obj}, 1, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
+        let _ = writeln!(out, "          if ((r{obj} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{obj}] == CELL_TYPED_ARRAY && {prefix}_ta_hoist_resolve(vm, cage, r{obj}, 1, &_tah_dp_{lid}_{s}, &_tah_len_{lid}_{s}, &_tah_tk_{lid}_{s})) _tah_ok_{lid} |= {ok_bit}u;");
         let _ = writeln!(out, "      }}");
         let _ = writeln!(out, "      if (__builtin_expect((_tah_ok_{lid} & {ok_bit}u) != 0u && ({key_ok}) && ({val_ok}), 1)) {{");
         let _ = writeln!(out, "          double _kd = u64_to_f64(r{key});");
@@ -827,7 +1067,7 @@ impl EmitCtx<'_> {
 /// calling this. A transfer must materialize any deferred captures.
 pub(crate) fn emit_proxy_read(out: &mut String, ctx: &EmitCtx<'_>, pc: usize, obj: u8) {
     let _ = write!(out, " AOT_PROXY_READ(r{obj}, {pc}u, ");
-    crate::lazy_captures::store_all(out, ctx.lazy);
+    crate::lazy_captures::store_all(out, ctx.fa, ctx.lazy);
     out.push_str("); ");
 }
 
@@ -845,6 +1085,9 @@ pub(crate) fn emit_get_by_idx(
     let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; uint32_t _idx = {idx}u; int _gbv_hit = 0;");
     let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8);");
     emit_dense_array_load(out, ctx, inst_idx);
+    // @ref LLP 0004#indexed-buffer-walks — share dynamic indexing's checked
+    // typed-array load without inlining every element kind at each site.
+    let _ = writeln!(out, "          if ((uint8_t)_oh == CELL_TYPED_ARRAY && _idx < (uint32_t)(_oh >> 32)) _gbv_hit = ibex_aot_compact_get_by_val(vm, cage, r{obj}, f64_to_u64({idx}.0), &_cr);");
     let _ = write!(out, "      }}\n      if (__builtin_expect(!_gbv_hit, 0)) {{ ");
     ctx.spill(out, ctx.fa.live_in[inst_idx], pc);
     emit_proxy_read(out, ctx, pc, obj);

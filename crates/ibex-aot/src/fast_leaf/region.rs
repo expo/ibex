@@ -340,7 +340,7 @@ impl Regions {
         }
         for id in &self.order {
             let f = fs[*id as usize].as_ref().unwrap();
-            emit_fast_leaf_inner(out, view, f, prefix, false, Some(&self.bodies[id]));
+            emit_fast_leaf_inner(out, view, f, prefix, super::LeafKind::Ordinary, Some(&self.bodies[id]));
         }
     }
 

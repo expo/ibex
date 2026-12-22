@@ -73,11 +73,7 @@ static inline uint32_t ib4_next_{owner}_{pc}(VmState *vm, CallFrame *fp, uint64_
         } else {
             // No guest call or safepoint. Only the non-exhausted successor
             // can reach this point. Its live set includes the new key.
-            out.push_str(&crate::lazy_captures::decode(
-                ctx.lazy,
-                &f.insts[i + 1..join],
-                f.meta.num_regs,
-            ));
+            out.push_str(&crate::lazy_captures::decode(ctx.fa, ctx.lazy, &f.insts[i + 1..join]));
             write!(out, "        uint64_t window[{}]={{", f.meta.num_regs).unwrap();
             for reg in f.live_in[i + 1].iter().chain(
                 ctx.lazy

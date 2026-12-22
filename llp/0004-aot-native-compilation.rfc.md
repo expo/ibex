@@ -90,7 +90,7 @@ What should `ibex-aot` lower aggressively in Phase 1?
 
 All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on the same core architecture and surfaced six P0 invariants that bind the implementation:
 
-1. **Backend (Fork 1A — GNU C11 + Clang):** Emit GNU C11 sharing `dispatch_abi.h` verbatim. Compile hot functions with `-O3 -ffp-contract=off -fno-fast-math` (mandatory so arm64 FMA cannot diverge from IEEE-754 JS semantics) and cold/init code with `-Os -ffp-contract=off`. Use `memcpy` exclusively for cage loads/stores (strict-aliasing clean), explicit finite range checks before any `(int32_t)` cast, and verify a module `.ibc` content hash + ABI version in `ibex_aot_register_module`.
+1. **Backend (Fork 1A — GNU C11 + Clang):** Emit GNU C11 sharing `dispatch_abi.h` verbatim. Compile hot functions with `-O3 -ffp-contract=off -fno-fast-math` (mandatory so arm64 FMA cannot diverge from IEEE-754 JS semantics, plus `-fno-builtin-sin -fno-builtin-cos` so Clang cannot merge the pair into a call that rounds differently) and cold/init code with `-Os -ffp-contract=off`. Use `memcpy` exclusively for cage loads/stores (strict-aliasing clean), explicit finite range checks before any `(int32_t)` cast, and verify a module `.ibc` content hash + ABI version in `ibex_aot_register_module`.
    ABI 7 introduced the compact call, construct, and getter helpers. ABI 8 adds [private number storage bounds](0031.020-record-number-storage.rfc.md#revised-ownership-boundary) to `VmState`. Rebuild AOT modules and their runtime together. The emitter packs the bytecode PC, instruction length, destination, and argument count into one argument. Speculative and framed AOT constructors use the same per-function inline slot capacity as interpreter construction. A speculative constructor rolls back its nursery allocation on bailout before framed execution resumes. Speculative zero-frame leaves and constructors (`fast_leaf.rs`) admit zero-fuel, GC-stress-guarded, unpublished-nursery allocations (`NewObjectWithBuffer`, all-numeric `NewArrayWithBuffer` with `len <= 16`, and zero-argument `GetGlobalById("Array")` `Construct`/`Call0` runtime-guarded against `vm->array_ctor`) alongside own-data `GetGlobalById` loads (monomorphic `Pic4` + dict `mega_get`), rolling back `vm->nursery_ptr` on any bailout without double-retrying `fast_ctor` on fallback; entry-block literal string-concat `Add` is filtered statically, while newly admitted constructors that bail dynamically on untyped string `+` pay a single speculative rollback plus `ibex_aot_compact_construct` instead of `inline_direct_ctor`.
    ABI 9 places those bounds after the extra VM epochs and before the JIT root stack. Reject earlier modules at registration because their VM field offsets differ.
    ABI 10 adds the register entry that compiled functions use to call each other ([LLP 0024 §12.1](0024-closing-the-bun-aot-gap.research.md#121-register-entries)). Runtime entry through `aot_fn` keeps its signature.
@@ -102,6 +102,8 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
    the function pointer table. ABI 13 reserves shared slots 60 and 61 for
    [string loops](0037.000-true-bun-style-aot.rfc.md#11-messagepack-and-short-strings).
    Keep the same descriptor layout. Rebuild the runtime and all native objects together.
+   A hinted four-argument call can also enter a read-only indexed leaf after checking the live closure, module, compiled entry, stack space and fuel. Inside the leaf, a two-argument method call must resolve to the unbound native Math.min or Math.max with Number operands. Any miss resumes the entire call through the regular frame path. Success charges one JS call entry. Up to eight indexed helpers per module use a separate signature from the three-argument dispatcher.
+
 2. **GC Rooting Invariant (Fork 2A — Complete Frame Materialization at Safepoints):** Before exposing a new frame, copy args and fill `fp->regs[argc..num_regs]` with `ETAG_UNDEFINED`. Inside safepoint-free regions/loops, keep live registers in C scalar locals (`uint64_t r*`, plus unboxed `double` when proven numeric). At **every** safepoint (any slow helper, `pack_sv`, JS call, throw, or `DISPATCH_BUDGET` exit), materialize ALL `r0..r{num_regs-1}` into `fp->regs` (re-boxing numerics via `f64_to_u64` canonical NaN), set `vm->fp = fp` and `vm->cur_ip = &fm->code[bc_pc]`, and reload `cage = vm->cage_base` + live registers + recompute derived pointers on return.
 3. **Mixed-Mode Interop & Exception Unwinding (Fork 3):**
    - `FuncExecMeta::aot_fn: Option<IbexAotFn>` where `typedef int32_t (*IbexAotFn)(VmState *vm, CallFrame *fp, uint64_t *out_ret);` (`sizeof(FuncExecMeta)` grows 32 → 40 bytes on 64-bit, locked by static asserts in both `abi.rs` and `dispatch_abi.h`).
@@ -141,7 +143,58 @@ Expanded unary calls can inline the interpreter's short Latin-1 decimal parser a
 
 ### Named native calls
 
-An expanded call can use its property name or a nearby callee load to predict a native operation. The emitter checks the actual native function ID and its unbound state after normal property resolution. A string passed to the native `String` constructor returns unchanged. The native `Array.isArray` call uses the runtime's ordinary array check and falls back on a proxy. For a two-argument native `Math.max`, two nonnegative doubles through positive infinity can be compared by unsigned bit order. Negative zero, negatives, NaNs and values requiring coercion take the existing call path. These three successful cases allocate nothing and preserve the ordinary fuel cost.
+The method name may select one inline probe for an array, function,
+regular expression or map. Require the exact cell kind, original prototype,
+no own property storage, and a matching synthetic shape and epoch in the
+first prototype cache entry. Load the live value before evaluating any
+following arguments. A mismatch retains the complete lookup, including
+deferred array fill checks. The resolved function still needs its own
+guards before any native operation.
+
+For a static method such as `Array.isArray` or `Object.keys`, a native
+function's own properties object can supply the live method directly.
+Require its current shape and a data slot in the first cache entry.
+Use the original lookup for inherited properties and accessors.
+Recheck the loaded function before taking a builtin shortcut.
+
+When a unary call through a capture immediately controls a branch,
+the compiler can predict `Array.isArray`. Check the live unbound native
+and use the shared array test. A proxy still requires the full operation,
+including the throw for a revoked proxy. For the one-argument internal
+`Object.assign` used before key enumeration, an object passes through
+unchanged. Primitives retain the ordinary conversion.
+
+Compact calls use arity-specific native leaf helpers for one through four arguments. The five- and six-argument register entries use the argument-vector native fallback after any named builtin attempt.
+
+After ordinary lookup confirms the unbound native `RegExp.prototype.exec`, an unlimited-fuel call can prove a miss using the runtime’s character masks. Require an ordinary RegExp with its original prototype, no added properties, integer lastIndex, neither global nor sticky flags, and a readable one-byte string. Scan groups of four when only low ASCII matters. A possible match, an uncertain non-ASCII character or any failed guard takes the ordinary call with the resolved callee and original arguments. The probe never updates lastIndex.
+
+For one string argument, a resolved unbound native array push may append to existing packed value storage with spare capacity. Check the clean prototype epoch, ordinary array prototype, element kind, mutability, absence of indexed descriptors and exact value packing before writing. Apply the storage write barrier and update both lengths. A miss leaves all state untouched for ordinary dispatch.
+
+A call with five to sixteen arguments can try a packed string append before spilling its operands.
+First check the entire tuple of tags and alignments, spare capacity, receiver
+and prototype. A single copy can then append all slots to young or already
+remembered storage. Publish both lengths after the copy. A mixed tuple,
+growth or an old buffer needing a barrier goes to the native append helper. Use a nearby `push` property load as a hint and check the resolved unbound native function. Argument expressions run once. The helper checks the receiver, prototype, element storage and available capacity before appending. A miss continues through ordinary dispatch with the original receiver and arguments.
+
+For a primitive string calling `includes` or `indexOf`, or a primitive number calling `toFixed`, use the existing synthetic prototype cache directly. A miss goes straight to the slow lookup. Limit this to names with a corresponding native specialization so unrelated calls do not pay for both primitive tests and the four-entry probe. Keep the epoch check and reload the current property from the holder. Cold sites and functions using out-of-line helpers keep the compact lookup. A one-argument string search can call the bounded Latin-1 search helper directly after checking the actual unbound native function. Arrays, getters, custom methods, conversions and unsupported strings retain the normal fallback.
+
+Expanded and compact calls can use the property name or a nearby callee load to predict a native operation. The emitter checks the actual native function ID and its unbound state after normal property resolution. A string passed to the native `String` constructor returns unchanged. The native `Array.isArray` call uses the runtime's ordinary array check and falls back on a proxy. Numeric `Math.sqrt`, `abs`, `floor`, `ceil`, `trunc`, `exp`, `sin` and `cos` use the resolved function and canonicalize the result with `f64_to_u64`. Use IEEE minimum and maximum for numeric extrema, including negative numbers, NaNs and signed zeros. Prefer compiler intrinsics when supported. The portable comparison checks both operands for NaN and breaks zero ties by sign. Fall back on operands requiring coercion. These successful cases allocate nothing and preserve the ordinary fuel cost. Large frame-backed functions can also try a predicted single-argument array `push` before preparing the next frame. Check the actual unbound function after evaluating the argument and reuse the original receiver. The native append helper checks array storage, the prototype epoch and available nursery space and performs the write barrier. A failed check must leave the append to ordinary dispatch. Keep the original argument registers and resume point for every miss.
+
+### Enumerated keys
+
+An indexed load immediately followed by `key in receiver` can use the enumeration cache for a positive membership result. Check the actual array and its packed storage bounds. The string at the requested index must match the cached own key at the same index for the receiver’s current nonzero ordinary-object shape. Any miss executes both original instructions. Recheck on each iteration because the body can delete a property or replace the receiver. A nearby membership check also predicts a string subscript in a loop. A predicted read still checks both value tags and the dynamic property cache before use. Known numeric indices keep the typed array path.
+
+### Literal dispatch
+
+For four or more forward strict comparisons against short nonempty ASCII literals, follow the unequal edge while the key and literal registers stay the same. A cached chain can dispatch inline one-byte strings by length and first byte. Compare remaining bytes within each bucket in source order. Restore the loaded literal register for the selected edge, including the last miss. Keep the ordinary bytecode sequence for cold literal caches, other representations, nonstrings and independent entries into the chain. Never skip a backward edge or a potentially allocating literal load.
+
+The unequal edge may reload the key from the same private data slot before the next comparison. Require the initial load to fall through into the dispatch with no other incoming edge. Each repeated load must use the same object register, atom, slot and destination. The literal register must be distinct from the object and key. This keeps getters and arbitrary property reads on the ordinary path.
+
+### String code units
+
+A one-argument `charCodeAt` call can run in a speculative leaf when the receiver is a primitive string and the cached prototype slot still holds the unbound native method. Use the same epoch and holder checks for inline and overflow slots. Read only a validated string view and check numeric bounds before converting the index. On a miss, bail from the leaf before any observable effects and let the ordinary call resolve the method and perform coercion. Ordinary AOT calls use the same guarded read.
+
+When a single-argument predicate consumes an indexed string read and the temporary dies at the call, the emitter may evaluate the predicate on the UTF-16 unit directly. Require an exact in-bounds numeric index, the expected closure and module, its installed AOT entry, room for its actual frame and enough fuel to charge the call without a pause. The predicate must first read `charCodeAt(0)` and then use only integer comparisons and forward boolean branches. Track the representation of every live register at each join. Reject incompatible inputs and any path that can return a non-boolean. If any guard fails, execute the original read and call in order.
 
 ### ASCII prefix loops
 
@@ -194,6 +247,31 @@ The [interpreter](../crates/ibex-vm/src/record_diff.rs) records the entry offset
 
 A compiled indexed loop can pass consecutive packed array elements to a method that appends its string argument to a captured string. Resolve an own data-property cache entry and check the live closure, module, installed entry and upvalue cell. Each successful call and backedge costs two ticks. Stop before a fuel boundary, a missing element, a coercion or an allocation that needs the collector. Publish the completed prefix with the ordinary write barrier and resume at the original loop header. The skipped scratch registers must be dead at that header.
 
+If the accumulator is the active [external append tip](0007.015-wave13-macro-fastpaths.rfc.md), consecutive inline chunks can share a single fresh result header. Check the external ID, handle, used bytes, width, capacity and nursery room first. Inline sources cannot alias the destination. Never modify a published string header. Stop before any chunk that needs widening of the accumulated text, a different representation or a larger buffer. Finish the successful prefix before handling the next chunk normally.
+
+An inline accumulator can start a run in unused nursery bytes. Copy
+inline elements until the next complete string would exceed the available
+space or the inline payload limit of 16 KiB less 32 bytes. On the first
+two-byte input, widen the unpublished prefix backwards. A one-byte
+accumulator can use a single byte cursor for consecutive inline pieces
+whose byte and code-unit lengths match. This also applies to an external
+append tip, up to both its byte capacity and the string length limit.
+Write the new
+header and advance the nursery pointer only for a nonempty addition.
+Limit each run to 2,048 elements and the available backedge and call
+budget. Indexed descriptors, holes and observable conversions retain the
+original reads and calls.
+
+### Typed array filters
+
+Report each selected filter as `typed_array_filter` and count it against the three chunks per function. A bottom-tested numeric filter can run its forward branches on unboxed numbers after checking numeric inputs and fixed, non-shared typed array views. Use resolved view lengths and element kinds for each access. Emit one guarded specialization for Uint32 and Float64 accesses and a shared version for all supported numeric views. Reads may alias the output. Preserve their order and perform the sole output store only after all guards for that iteration pass. Only scratch registers may change before the store. Advance the output cursor on a store and charge one tick per taken backedge. Leave the final iteration, the last fuel unit and any failed iteration to ordinary bytecode.
+
+### Private literal fields
+
+For a fresh object with a [known template layout](#literal-initialization-and-string-addition), AOT can read and write existing data fields at fixed offsets while the allocating register remains its only reference. At a join every predecessor must prove the same template. Drop the proof on a backward edge, overwrite, alias, escape, unrecognized use or implicit frame argument access. Begin each exception handler with no known layouts and skip alternate-entry functions. Recompute the address from the live register after any safepoint. Both initial slot writes and later named stores use the same packing and write barrier. Keep the receiver live on entry to the boxing helper so it can reload a moved object from the frame, with the original PC for slow allocation. Once the object escapes, subsequent accesses use ordinary property lookup.
+
+On fallthrough from a forward strict comparison with a string literal, reuse the private field value if the next read names the same receiver, field, slot and destination. The comparison keeps the value live through literal resolution, so a moving collection updates it. Reject any alternate entry after the first read or any intervening write to the receiver or result.
+
 ### Typed suffixes
 
 For a final straight-line block ending in a return, the [AOT emitter](../crates/ibex-aot/src/typed_suffix.rs) can combine at least eight indexed reads and writes with numeric operations. Scan back at most 384 instructions, stopping at a jump target or unsupported operation. Start at a read. Limit the region to four receiver registers, eight numeric inputs and 64 scalar temporaries. Exclude loops, handlers, generators, async functions and resumed entries.
@@ -214,6 +292,8 @@ Read-only inputs may also be ordinary packed double arrays. Check the receiver k
 
 ### Indexed buffer walks
 
+For a constant subscript (`GetByIdx`), keep the ordinary dense array load first. When the receiver is a typed array and the index fits the header length, ask the same compact helper as a dynamic subscript to validate the current view and backing buffer and load the value. The header alone never authorizes a read. Misses keep the ordinary lookup at the original instruction. Sharing the helper avoids copying all element conversions into every constant access.
+
 A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.
 
 Entry verifies numeric inputs and uses the typed-array hoist resolver to check the backing buffer, element kind and accessible length. Backward dataflow identifies loop arrays supplying subscripts. Guard those arrays as signed or unsigned 32-bit indices and other loop arrays as Float64 data. Arrays used only in the prefix can retain any numeric kind supported by the resolver. Every load checks that the subscript is integral and in bounds. The only call in the region is a live native `Math.pow` with numeric arguments and exponent two. It uses the runtime’s multiplication with FP contraction disabled. Cold branches, other callees, unsupported storage and GC stress run through the ordinary code.
@@ -231,6 +311,12 @@ Resolve destinations with write access. Save each checked index and numeric valu
 ### Indexed array loops
 
 The interpreter and AOT [recognize](../crates/ibex-bc/src/nullish_walk.rs) indexed loops that skip an absent entry. The active path may first check for a null state and may compare an undefined result to a non-undefined sentinel. Prove that each skipped iteration reaches a unit increment and exactly one backedge without a call or store. [Scan](../crates/ibex-vm/src/dispatch_nullish.h) at most 64 own tagged elements at a time. Recheck the bound array, the length of each backing store and the sentinel on entry. Stop at a hole, descriptor, callback or the last fuel unit. AOT requires dead scratch registers at the header. The interpreter can enter the comparison directly, so it checks the live length and publishes the final scratch values in order, including the refreshed length.
+For a fixed-index overwrite check the tagged representation, both lengths,
+the existing non-hole element and the absence of indexed descriptors or
+freezing. Object replacements retain the backing store's write barrier.
+Known non-pointer immediates can be packed directly here or in a capture
+cell. Preserve negative zero and all values requiring boxing on the usual
+store path. A hole still requires the prototype lookup.
 
 Numeric array loops with forward branches and data-dependent keys run as [loops on unboxed registers](./0024-closing-the-bun-aot-gap.research.md#13-loops-on-unboxed-registers-2026-12-19).
 
@@ -238,9 +324,30 @@ The interpreter and AOT share the [matcher](../crates/ibex-bc/src/interval_searc
 
 ### Literal initialization and string addition
 
-Expanded AOT code can initialize up to eight consecutive own slots while allocating a fresh template object. Require a ready template, sufficient inline capacity and nursery space, and values that pack without allocation. Copy the remaining template slots, including constants. On a miss, execute the original allocation and stores. The destination register cannot supply a field value.
+A literal that copies a contiguous prefix of at least three properties from one object can reuse the packed values. When source keys match the destination template in order, one comparison with its ready shape proves all copied slots. Require an ordinary object, enough inline capacity and a template of at most 32 distinct ordinary ASCII keys. Otherwise check every own-inline cache against the current header and expected slot before allocation. Reject boxed doubles, which may be updated in place. A read can also save its value to another register before the store. Neither destination may overwrite the source or new object. Restore each live register from its last copied slot after successful allocation. The skipped instructions must have no other entry. Reset cached headers on success. A miss runs the original allocation and reads in order.
+
+Single-element literals and empty literals whose first use looks up
+`push` can start with four tagged slots. This is a storage choice only.
+Initialize the slots to empty and publish an ordinary zero-length array
+before evaluating the element. Keep all method lookups, numeric boxing,
+mutation and collection on the existing array paths. A failed nursery
+reservation uses the ordinary allocating helper.
+
+Expanded AOT code can initialize up to eight consecutive own slots while allocating a fresh template object. Require a ready template, sufficient inline capacity and nursery space, and values that pack without allocation. For both prefix paths, check the runtime inline capacity against the template entry count rounded up to a minimum of four before allocating. This lets LLVM determine the remaining copy size and eliminate an empty copy. Copy the remaining template slots, including constants. On a miss, execute the original allocation and stores. The destination register cannot supply a field value.
+
+For a small array literal beginning with a cached own data property, an initial non-number would immediately replace the double storage. Allocate the ordinary four-slot packed storage and the array together when two to four consecutive pushes can pack without allocation. Require an ordinary receiver, no separate entry into the group, no reference to the pending array and room for both nursery cells. Initialize all slots before publishing the array, preserve the property result and invalidate cached headers. Getters, numeric first elements, GC stress and guard misses use the original instructions. Subsequent mutation, growth and tracing use the existing array representation.
 
 For two additions separated by a string literal load, copy the three operands into a single nursery string when they are flat Latin-1, the literal is resolved, and their combined length is at most 256 code units. Preserve the literal register as well as the sum. Both paths leave branch targets, instruction order on fallback and fuel accounting intact, and use ordinary execution under GC stress.
+
+An effect-free straight-line function returning a literal followed by
+at least two numeric interpolations can build a single inline string.
+The accumulator must be private until return. Guard every numeric input,
+data-property read and unbound Math callee at its original site. Accept
+only signed 32-bit integral substitutions and one-byte literals with a
+combined upper bound of 128 bytes. Format negative zero as zero. Check
+space before writing any bytes beyond the nursery cursor and advance
+it only after the final guard. No calls into JavaScript, allocations or
+safepoints intervene. On a miss, retry with the untouched entry arguments.
 
 ### Map value filters
 
@@ -349,3 +456,24 @@ When a named, length, indexed or computed read misses on a Proxy, C11 code publi
 ## Android standalone arguments
 
 The generated C main and SSA object entry can reach the static AOT runtime without Rust initializing its process arguments on Android. The standalone entry uses the Rust host arguments when available. Otherwise it reads the kernel’s NUL-delimited process argument vector from `/proc/self/cmdline` before starting the VM. It skips the program name, preserves empty arguments and whitespace, and rejects unreadable or malformed arguments. The full and trimmed packages share the existing CLI parser and fuel checks.
+
+### Filtered property copies
+
+AOT can bypass the temporary key array for a filtered for-in loop that
+checks a captured hasOwnProperty with .call and copies the surviving values
+into a private empty literal. The destination must be fresh on every incoming
+path. The loop temporaries must be dead at the exit. The ordinary bytecode
+path remains available for resumption and every failed guard.
+
+The VM caches up to four source slots in destination order and a final shape
+per module, site, source shape, prototype shape and epoch. Plans use existing
+default transitions only. The enumeration cache supplies the original count,
+including excluded names. Reset and module collection discard the plans.
+No plan contains heap pointers.
+
+Before publication, check the live methods, enumeration and prototype chain,
+exclude inherited setters, accessors and special names, and gather all values
+without allocation. Boxed doubles and non-nursery destinations take the
+ordinary path. A hit installs the slots and shape without a safepoint and
+charges one backedge per remaining key. A tight budget or GC stress retains
+the original loop.

@@ -389,6 +389,10 @@ console.log(out.join(","));
     assert!(c_src.contains("!ibex_aot_compact_put_by_id("));
     assert!(c_src.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
 
+    let update = extract_fn_body(&c_src, find_fn_id(&compile_js(src), "updateHot"));
+    assert!(update.contains("uint64_t _hdr = _cse_hdr_0, _key;"));
+    assert!(update.contains("PIC_OWN_KEY(_hdr) == _key, 1)) _hit = aot_store_slot("));
+
     // Verify PutById CSE stays sound under PGO `MonoAddInline` and `Cold` feedback.
     let pgo_src = r#"
 "use strict";
@@ -1472,3 +1476,6 @@ console.log(acc);
         assert!(stat("major_gcs=") > 0, "{tag}: expected major GCs in tight-heap run: {stderr}");
     }
 }
+
+#[path = "aot_pic_cse_fastpaths/indexed_loops.rs"]
+mod indexed_loops;

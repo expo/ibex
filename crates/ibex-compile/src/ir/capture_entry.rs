@@ -209,9 +209,231 @@ pub(super) fn split(ir: &mut Ir) {
     ir.spans.splice(branch + 1..branch + 1, spans);
 }
 
+// @ref LLP 0007.014#2.4 — read the closure slot, not the contents of a captured cell.
+pub(super) fn rematerialize(ir: &mut Ir, params: u16, temp_start: u16) {
+    use super::{branch_reg_count, operands};
+    if temp_start < params + 24 {
+        return;
+    }
+    // Only the entry prefix can dominate every use without a CFG walk.
+    // These are fixed slots, separate from the incoming arguments.
+    let mut captures = [None; 256];
+    let mut slots = Vec::new();
+    let mut prefix = 0;
+    for (i, inst) in ir.instructions.iter().enumerate() {
+        let Instruction::Bytes(b) = inst else { break };
+        if b.is_empty() {
+            continue;
+        }
+        if b[0] != Opcode::GetUpval as u8 {
+            break;
+        }
+        let r = b[1];
+        if u16::from(r) < params || u16::from(r) >= temp_start || captures[r as usize].is_some() {
+            return;
+        }
+        captures[r as usize] = Some(b[2]);
+        slots.push(r);
+        prefix = i + 1;
+    }
+    if slots.len() < 12 {
+        return;
+    }
+    // Keep the entry load of a capture read in a loop without calls. Reloading
+    // it there costs a large part of each iteration.
+    let mut labels = vec![0; ir.labels];
+    let mut last_call = 0;
+    for (i, inst) in ir.instructions.iter().enumerate() {
+        match inst {
+            Instruction::Label(label) => labels[label.0] = i,
+            Instruction::Bytes(b)
+                if b.first() == Some(&(Opcode::Call as u8))
+                    || b.first() == Some(&(Opcode::Construct as u8)) =>
+            {
+                last_call = i;
+            }
+            // An unbound target is ahead and still zero.
+            Instruction::Branch { target, .. } if labels[target.0] > last_call => {
+                for inst in &ir.instructions[labels[target.0]..=i] {
+                    match inst {
+                        Instruction::Bytes(b) if !b.is_empty() => {
+                            for &p in operands(b).0 {
+                                captures[b[p] as usize] = None;
+                            }
+                        }
+                        Instruction::Branch { op, regs, .. } => {
+                            for &r in &regs[..branch_reg_count(*op, regs.len())] {
+                                captures[r as usize] = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    slots.retain(|&r| captures[r as usize].is_some());
+    if slots.len() < 12 || ir.handlers.iter().any(|h| captures[h.3 as usize].is_some()) {
+        return;
+    }
+    // A closure slot is immutable. Its register must also have no other
+    // definition, and no use hidden in a register window or argument list.
+    for inst in &ir.instructions[prefix..] {
+        match inst {
+            Instruction::Bytes(b) if !b.is_empty() => {
+                if implicit_frame_read(b)
+                    || operands(b)
+                        .1
+                        .is_some_and(|p| captures[b[p] as usize].is_some())
+                {
+                    return;
+                }
+                match Opcode::from_u8(b[0]).unwrap() {
+                    Opcode::GetUpval | Opcode::GetUpvals => return,
+                    Opcode::Call | Opcode::Construct if u16::from(b[2]) < temp_start => return,
+                    Opcode::CallBuiltin if u16::from(b[4]) < temp_start => return,
+                    _ => {}
+                }
+            }
+            Instruction::Branch {
+                op: Opcode::IterNext | Opcode::IncAndJLessN,
+                regs,
+                ..
+            } if captures[regs[0] as usize].is_some() => return,
+            _ => {}
+        }
+    }
+    // Insert after labels, before the actual read. On a loop backedge the
+    // same loads run again. A suspended consumer resumes with its operands
+    // in the frame. Distinct inputs occupy distinct scratch registers.
+    let old = std::mem::take(&mut ir.instructions);
+    let spans = std::mem::take(&mut ir.spans);
+    ir.instructions.reserve(old.len());
+    ir.spans.reserve(spans.len());
+    for (i, (mut inst, span)) in old.into_iter().zip(spans).enumerate() {
+        if i < prefix {
+            if matches!(&inst, Instruction::Bytes(b) if !b.is_empty() && captures[b[1] as usize].is_none())
+            {
+                ir.instructions.push(inst);
+                ir.spans.push(span);
+            }
+            continue;
+        }
+        let mut scratch = slots.iter();
+        let mut rewrite = |r: &mut u8| {
+            if let Some(idx) = captures[*r as usize] {
+                *r = *scratch
+                    .next()
+                    .expect("capture prefix exceeds single instruction arity");
+                ir.instructions
+                    .push(Instruction::Bytes(vec![Opcode::GetUpval as u8, *r, idx]));
+                ir.spans.push(span);
+            }
+        };
+        match &mut inst {
+            Instruction::Bytes(b) if !b.is_empty() => {
+                for &p in operands(b).0 {
+                    rewrite(&mut b[p]);
+                }
+            }
+            Instruction::Branch { op, regs, .. } => {
+                let len = branch_reg_count(*op, regs.len());
+                for r in &mut regs[..len] {
+                    rewrite(r);
+                }
+            }
+            _ => {}
+        }
+        ir.instructions.push(inst);
+        ir.spans.push(span);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wide_entry() -> Ir {
+        let mut ir = Ir::default();
+        for index in 0..12 {
+            ir.emit(Opcode::GetUpval, &[12 + index, index]);
+        }
+        ir
+    }
+
+    #[test]
+    fn materializes_operands_after_labels_and_keeps_immediates() {
+        let mut ir = wide_entry();
+        let other = ir.label();
+        ir.branch(Opcode::JStrictEqI8, &[20, 23], other);
+        ir.emit(Opcode::Add, &[24, 21, 22]);
+        ir.emit(Opcode::Ret, &[24]);
+        ir.bind(other);
+        ir.emit(Opcode::LoadCell, &[24, 23]);
+        ir.emit(Opcode::Ret, &[24]);
+        rematerialize(&mut ir, 1, 25);
+        assert_eq!(ir.instructions.len(), ir.spans.len());
+        let Instruction::Branch { regs, .. } = &ir.instructions[1] else {
+            panic!()
+        };
+        assert_eq!(regs, &[12, 23]);
+        for (i, dst, idx) in [(0, 12, 8), (2, 12, 9), (3, 13, 10), (7, 12, 11)] {
+            assert!(matches!(&ir.instructions[i], Instruction::Bytes(b)
+                if b == &[Opcode::GetUpval as u8,dst,idx]));
+        }
+        assert!(matches!(&ir.instructions[6], Instruction::Label(_)));
+        assert!(matches!(&ir.instructions[8], Instruction::Bytes(b)
+            if b == &[Opcode::LoadCell as u8,24,12]));
+    }
+
+    #[test]
+    fn keeps_entry_loads_of_captures_read_in_a_loop_without_calls() {
+        let wide_loop = |call: bool| {
+            let mut ir = wide_entry();
+            ir.emit(Opcode::GetUpval, &[24, 12]);
+            let top = ir.label();
+            ir.bind(top);
+            ir.emit(Opcode::Add, &[30, 30, 20]);
+            if call {
+                ir.emit(Opcode::Call, &[30, 31, 0]);
+            }
+            ir.branch(Opcode::JTrue, &[0], top);
+            ir.emit(Opcode::Add, &[30, 30, 21]);
+            rematerialize(&mut ir, 1, 30);
+            ir
+        };
+        let ir = wide_loop(true);
+        assert!(matches!(&ir.instructions[0], Instruction::Label(_)));
+        let ir = wide_loop(false);
+        assert_eq!(ir.instructions.len(), 6);
+        assert!(matches!(&ir.instructions[0], Instruction::Bytes(b)
+            if b == &[Opcode::GetUpval as u8, 20, 8]));
+        assert!(matches!(&ir.instructions[2], Instruction::Bytes(b)
+            if b == &[Opcode::Add as u8, 30, 30, 20]));
+    }
+
+    #[test]
+    fn preserves_entry_when_a_capture_can_change_or_be_read_implicitly() {
+        for (op, args) in [
+            (Opcode::Mov, &[12, 0][..]),
+            (Opcode::Call, &[24, 11, 2]),
+            (Opcode::Construct, &[24, 11, 2]),
+            (Opcode::NewRestArray, &[24, 0]),
+            (Opcode::CallBuiltin, &[24, 159, 1, 25, 0]),
+        ] {
+            let mut ir = wide_entry();
+            ir.emit(op, args);
+            rematerialize(&mut ir, 1, 25);
+            assert_eq!(ir.instructions.len(), 13);
+        }
+        let mut ir = wide_entry();
+        let done = ir.label();
+        ir.branch_iter_next(12, 0, 1, done);
+        ir.bind(done);
+        rematerialize(&mut ir, 1, 25);
+        assert_eq!(ir.instructions.len(), 14);
+    }
 
     fn guarded_entry(test_reg: u8) -> Ir {
         let mut ir = Ir::default();

@@ -8,6 +8,7 @@
  */
 #include "dispatch_abi.h"
 #include "dispatch_direct.h"
+#include "ibex_isa_gen.h"
 /* Avoid a second call on compact AOT stores. Leave interpreter layout to Clang.
  * @ref LLP 0031.000#assessment — per-tier inlining costs */
 #define IBEX_ARRAY_STORE_INLINE IBEX_ALWAYS_INLINE
@@ -996,7 +997,6 @@ int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret) {
 }
 
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
-#include "ibex_isa_gen.h"
 
 #if defined(__linux__) && (defined(__clang__) || defined(__GNUC__))
 #include <immintrin.h>

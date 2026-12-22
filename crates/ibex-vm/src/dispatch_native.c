@@ -24,6 +24,66 @@ extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_thi
 extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_array_push_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
+/* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — bounded byte scans. */
+typedef uint8_t IbexBytes16 __attribute__((vector_size(16)));
+
+static inline uint64_t any_byte_bits(IbexBytes16 bytes) {
+    uint64_t words[2];
+    memcpy(words, &bytes, 16);
+    return words[0] | words[1];
+}
+
+/* Check both ends of 16 possible matches. No load crosses the last
+ * candidate's final byte. Confirm the interior in input order. */
+static __attribute__((noinline)) int32_t short_byte_search(const uint8_t *s, uint32_t n,
+                                         const uint8_t *q, uint32_t m) {
+    uint8_t first = q[0], last = q[m-1];
+    uint32_t i = 0, count = n - m + 1;
+    for (; i + 16 <= count; i += 16) {
+        IbexBytes16 a, b;
+        memcpy(&a, s + i, 16);
+        memcpy(&b, s + i + m - 1, 16);
+        IbexBytes16 hits = (IbexBytes16)((a == first) & (b == last));
+        if (any_byte_bits(hits)) {
+            for (uint32_t j = 0; j < 16; ++j)
+                if (hits[j] && !memcmp(s + i + j + 1, q + 1, m - 2)) return (int32_t)(i + j);
+        }
+    }
+    for (; i < count; ++i) {
+        if (s[i] == first && s[i + m - 1] == last && !memcmp(s + i + 1, q + 1, m - 2))
+            return (int32_t)i;
+    }
+    return -1;
+}
+
+/* The nursery cursor stays put until all input bytes have proved ASCII.
+ * A null output still lets a lowercase input reuse its original string. */
+static __attribute__((noinline)) int lower_ascii(const uint8_t *s, uint32_t n, uint8_t *out) {
+    uint32_t i = 0;
+    IbexBytes16 seen = {0}, changed = {0};
+    for (; i + 16 <= n; i += 16) {
+        IbexBytes16 bytes;
+        memcpy(&bytes, s + i, 16);
+        IbexBytes16 letters = (IbexBytes16)((bytes - (uint8_t)'A') < (uint8_t)26);
+        seen |= bytes;
+        changed |= letters;
+        if (out) {
+            IbexBytes16 lower = bytes | (letters & (uint8_t)32);
+            memcpy(out + i, &lower, 16);
+        }
+    }
+    if (any_byte_bits(seen) & UINT64_C(0x8080808080808080)) return -1;
+    int upper = any_byte_bits(changed) != 0;
+    for (; i < n; ++i) {
+        uint8_t ch = s[i];
+        if (ch >= 128) return -1;
+        int letter = ch >= 'A' && ch <= 'Z';
+        upper |= letter;
+        if (out) out[i] = (uint8_t)(ch | (letter << 5));
+    }
+    return upper;
+}
+
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 int ibex_try_str_indexof_1(
     const uint8_t *cage, uint32_t bid, uint64_t tv, uint64_t a0, uint64_t *out_res
@@ -37,6 +97,8 @@ int ibex_try_str_indexof_1(
     int32_t found = -1;
     if (lb == 0u) {
         found = 0;
+    } else if (lb >= 2 && lb <= 16 && la >= lb + 15) {
+        found = short_byte_search(sa + 16, la, sb + 16, lb);
     } else if (lb <= la) {
         const uint8_t *da = sa + 16, *db = sb + 16;
         uint8_t first = db[0];
@@ -322,36 +384,20 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
         uint32_t smeta; memcpy(&smeta, sc, 4);
         const uint8_t *sdata; uint32_t slen, sbytes;
         if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes) && slen <= 4096u) {
-            int has_upper = 0, has_non_ascii = 0;
-            for (uint32_t _i = 0; _i < slen; _i++) {
-                uint8_t ch = sdata[_i];
-                if (__builtin_expect(ch >= 0x80u, 0)) { has_non_ascii = 1; break; }
-                if (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') has_upper = 1;
+            uint32_t off = vm->nursery_ptr, sz = (16u + slen + 7u) & ~7u;
+            uint8_t *dst = !vm->gc_stress && slen <= 256u && off <= vm->nursery_end &&
+                sz <= vm->nursery_end - off ? cage + off : NULL;
+            int upper = lower_ascii(sdata, slen, dst ? dst + 16 : NULL);
+            if (!upper) {
+                *out_res = slow_this;
+                return 1;
             }
-            if (__builtin_expect(!has_non_ascii, 1)) {
-                if (!has_upper) {
-                    *out_res = slow_this;
-                    return 1;
-                }
-                if (!vm->gc_stress && slen <= 256u) {
-                    uint32_t sz = (16u + slen + 7u) & ~7u;
-                    if (__builtin_expect(vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
-                        uint32_t off = vm->nursery_ptr;
-                        vm->nursery_ptr = off + sz;
-                        uint8_t *dst = cage + off;
-                        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)slen << 32);
-                        uint64_t hdr1 = (uint64_t)slen << 32;
-                        memcpy(dst, &hdr0, 8);
-                        memcpy(dst + 8, &hdr1, 8);
-                        uint8_t *out = dst + 16;
-                        for (uint32_t _i = 0; _i < slen; _i++) {
-                            uint8_t ch = sdata[_i];
-                            out[_i] = (ch >= (uint8_t)'A' && ch <= (uint8_t)'Z') ? (uint8_t)(ch + 32u) : ch;
-                        }
-                        *out_res = PTAG_STRING | (uint64_t)off;
-                        return 1;
-                    }
-                }
+            if (upper > 0 && dst) {
+                uint64_t header[2] = {CELL_STRING_INLINE | ((uint64_t)slen << 32), (uint64_t)slen << 32};
+                memcpy(dst, header, 16);
+                vm->nursery_ptr = off + sz;
+                *out_res = PTAG_STRING | (uint64_t)off;
+                return 1;
             }
         }
     } break; case BID_STRING_INCLUDES: case BID_STRING_INDEX_OF: if (slow_argc == 1u && ibex_try_str_indexof_1(cage, bid, slow_this, slow_args[0], out_res)) return 1; if ((slow_argc == 1u || slow_argc == 2u)
@@ -1073,6 +1119,17 @@ int ibex_try_call_native_or_cap_fast(
     memcpy(&cw0, cl, 8);
     if (__builtin_expect(((uint32_t)cw0 & 0xffu) != CELL_NATIVE_FN, 0)) return 0;
     uint32_t nbid = (uint32_t)(cw0 >> 32);
+    /* Keep frequent collection operations out of the general native switch.
+     * Function.call forwards its first argument as this only for the checked target. */
+    if (nbid == BID_ARRAY_PUSH) return ibex_try_array_push_fast(vm, cage, tv, args, argc, out_res);
+    if (nbid == BID_FUNCTION_CALL && argc == 2u && (tv & PTAG_MASK) == PTAG_OBJECT) {
+        const uint8_t *fn = cage + (uint32_t)tv;
+        if (*fn == CELL_NATIVE_FN && rd_u32(fn + OFF_HDR_EXTRA) == BID_OBJECT_PROTO_HAS_OWN
+            && !rd_u32(fn + OFF_NF_BOUND_CAP))
+            return ibex_try_has_own_fast(vm, cage, args[0], args + 1, (BID_OBJECT_PROTO_HAS_OWN << 16) | 1u, out_res);
+    }
+    if (nbid == BID_MAP_GET && argc == 1u)
+        return ibex_try_coll_lookup_fast(vm, cage, tv, args, (BID_MAP_GET << 16) | 1u, out_res);
     if (nbid == BID_INVOKE_HOST_CAP) {
         return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
     }

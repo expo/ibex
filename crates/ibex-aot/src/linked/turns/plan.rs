@@ -174,11 +174,7 @@ impl Plan {
         let p = ctx.prefix;
         writeln!(out,"    if (budget>1u && fp->mod_id==vm->cur_module_id && fp->fn_id=={id}u && {id}u<vm->num_funcs && vm->funcs[{id}].aot_fn=={p}_fn_{id}) {{").unwrap();
         if !ctx.frame_backed {
-            out.push_str(&crate::lazy_captures::decode(
-                ctx.lazy,
-                &f.insts,
-                f.meta.num_regs,
-            ));
+            out.push_str(&crate::lazy_captures::decode(ctx.fa, ctx.lazy, &f.insts));
             for r in region.live.iter() {
                 writeln!(out, "        fp->regs[{r}]=r{r};").unwrap();
             }

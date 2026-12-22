@@ -71,3 +71,43 @@ fn private_cell_created_in_loop_does_not_change_the_external_entry() {
     ]);
     assert!(!crate::typed_cells::PrivateCells::new(&fa).is_cand(2));
 }
+
+#[test]
+fn propagate_receiver_through_calls_and_back_through_returns() {
+    // Four calls down, four returns up. A four-pass whole-graph solver
+    // discards all the facts just as the first return becomes known.
+    let emit = |additional_call: &str| {
+        let source = format!(
+            r#"
+            function Box(v) {{ this.v = v; }}
+            function end(x) {{ return x; }}
+            function relay(x) {{ return end(x); }}
+            function middle(x) {{ return relay(x); }}
+            function pass(x) {{ return middle(x); }}
+            Box.prototype.run = function(n, other) {{
+                var sum = 0;
+                while (n > 0) {{
+                    var box = pass(this);
+                    {additional_call}
+                    sum = sum + box.v;
+                    n = n - 1;
+                }}
+                return sum;
+            }};
+            print(new Box(7).run(200000, {{v: 9}}));
+            "#,
+        );
+        let ibc = compile_source(
+            &source,
+            &CompileOptions { is_script: true, ..Default::default() },
+        ).unwrap();
+        let c = crate::emit_c_module(&ibc).unwrap();
+        assert!(c.contains("ibex_aot_ty_root_6("));
+        c
+    };
+    // Both lean and general copies can load the field directly. Another
+    // call with an unknown argument must revoke that proof in both copies.
+    let direct = emit("");
+    assert!(!direct.contains("!=ctx->root_tv"));
+    assert_eq!(emit("if (n === 1) box = pass(other);").matches("!=ctx->root_tv").count(), 2);
+}

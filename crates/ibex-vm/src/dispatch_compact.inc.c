@@ -646,12 +646,45 @@ int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pi
         ov, (uint16_t)AOT_SITE_X(site), pic, AOT_SITE_DST(site), gk, io_cr);
 }
 
-/* @ref LLP 0037.000#49 — use the VM getter path on both first and repeated
+/* @ref LLP 0037.000#49 — keep the VM getter path for potential live export
  * keyed reads. Recognized export getters charge one runtime tick here.
  * The same decision depends on the live captured value at each read. */
 int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
     FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+    uint8_t *cage = vm->cage_base;
+    if ((ov & PTAG_MASK) == PTAG_OBJECT && (kv & PTAG_MASK) == PTAG_STRING) {
+        const uint8_t *o = cage + (uint32_t)ov;
+        uint64_t hdr, acc;
+        memcpy(&hdr, o, 8);
+        if ((uint8_t)hdr == CELL_OBJECT) {
+            const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, (uint32_t)(hdr >> 32), (uint32_t)kv);
+            if (be != NULL && be->slot_kind >> 24 == PIC_OWN_GETTER
+                && inline_read_own_slot(cage, o, (uint32_t)hdr >> 16, be->slot_kind & 0x00ffffffu, &acc)
+                && (acc & PTAG_MASK) == PTAG_CELL) {
+                uint32_t getter;
+                memcpy(&getter, cage + (uint32_t)acc + OFF_SVA_SLOTS, 4);
+                if (getter == SV_UNDEFINED) { *io_cr = ETAG_UNDEFINED; return DISPATCH_OK; }
+                uint64_t head;
+                uint32_t module;
+                memcpy(&head, cage + (getter & ~STAG_MASK), 8);
+                if ((getter & STAG_MASK) == STAG_OBJECT && (uint8_t)head == CELL_CLOSURE) {
+                    memcpy(&module, cage + (getter & ~STAG_MASK) + 20, 4);
+                    const FuncExecMeta *gm = module == vm->cur_module_id ? &vm->funcs[head >> 32] : NULL;
+                    /* @ref LLP 0032.003#2.1 — let the runtime recognize live export
+                     * getters on hits too. Those reads carry their own fuel charge. */
+                    if (gm != NULL && gm->code != NULL && gm->code[0] != OP_GET_UPVAL
+                        && fp + 1 < vm->frames_end && vm->aot_depth < IBEX_AOT_MAX_DEPTH
+                        && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= gm->num_regs
+                        && vm->fuel_remaining_u64 == UINT64_MAX) {
+                        vm->fuel_budget_left++; /* match the uncharged generic keyed call */
+                        return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, pc + AOT_SITE_LEN(site),
+                            PTAG_OBJECT | (uint64_t)getter, ov, NULL, 0u, AOT_SITE_DST(site), io_cr);
+                    }
+                }
+            }
+        }
+    }
     vm->fp = fp;
     vm->cur_ip = fm->code + pc;
     *io_cr = ibex_slow_get_by_val(vm, ov, kv);

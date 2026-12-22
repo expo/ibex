@@ -71,19 +71,15 @@ pub(crate) fn plan(fa: &FuncAnalysis) -> Option<(FuncAnalysis, LazyCaptures)> {
 }
 
 /// Decode the captures that `insts` read.
-pub(crate) fn decode(lazy: &LazyCaptures, insts: &[Inst], num_regs: u16) -> String {
+pub(crate) fn decode(fa: &FuncAnalysis, lazy: &LazyCaptures, insts: &[Inst]) -> String {
     let mut out = String::new();
     let mut done = LazyCaptures::new();
     for inst in insts {
-        let cell = match inst.op {
-            DecodedOp::LoadCell { cell, .. } | DecodedOp::StoreCell { cell, .. } => Some(cell),
-            _ => None,
-        };
-        for r in op_use_def(inst.op, num_regs).0.iter() {
+        for r in op_use_def(inst.op, fa.meta.num_regs).0.iter() {
             if let Some(&idx) = lazy.get(&r)
                 && done.insert(r, idx).is_none()
             {
-                load(&mut out, &format!("r{r}"), idx, cell == Some(r));
+                load(&mut out, fa, &format!("r{r}"), idx);
             }
         }
     }
@@ -91,31 +87,24 @@ pub(crate) fn decode(lazy: &LazyCaptures, insts: &[Inst], num_regs: u16) -> Stri
 }
 
 /// Store every skipped capture in the frame before the interpreter takes it over.
-pub(crate) fn store_all(out: &mut String, lazy: &LazyCaptures) {
+pub(crate) fn store_all(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures) {
     for (r, &idx) in lazy {
-        load(out, &format!("fp->regs[{r}]"), idx, false);
+        load(out, fa, &format!("fp->regs[{r}]"), idx);
     }
 }
 
 /// @ref LLP 0037.000#106 — verification follows cell uses through moves and child closures.
 /// Reconstruct the cell pointer only. Its contents can change at every call.
 /// Copy captures `start..start + count` to registers from `dst` on, except the lazy ones.
-pub(crate) fn load_others(
-    out: &mut String,
-    ctx: &crate::emit::EmitCtx<'_>,
-    dst: u8,
-    start: u8,
-    count: u8,
-) {
-    for j in (0..count).filter(|j| !ctx.lazy.contains_key(&(dst + j))) {
-        let cell = ctx.fa.upval_demands.cell.contains(start + j);
-        load(out, &format!("r{}", dst + j), start + j, cell);
+pub(crate) fn load_others(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures, dst: u8, start: u8, count: u8) {
+    for j in (0..count).filter(|j| !lazy.contains_key(&(dst + j))) {
+        load(out, fa, &format!("r{}", dst + j), start + j);
     }
 }
 
-/// The verifier guarantees that the register operand of a cell access holds a cell. Most other captures
-/// are functions and objects. Decoding the rest in place made React 15% slower to compile.
-pub(crate) fn load(out: &mut String, dst: &str, idx: u8, cell: bool) {
-    let value = if cell { "PTAG_CELL | (uint64_t)(_sv & ~STAG_MASK)" } else { "(_sv & STAG_MASK) == STAG_OBJECT ? PTAG_OBJECT | (uint64_t)_sv : ibex_aot_ool_unpack_sv(cage, _sv)" };
+/// @ref LLP 0024#122-captures-are-read-where-they-are-used — verified cell slots need no tag test.
+/// Most other captures are functions and objects. Decoding the rest in place made React 15% slower to compile.
+fn load(out: &mut String, fa: &FuncAnalysis, dst: &str, idx: u8) {
+    let value = if fa.upval_demands.cell.contains(idx) { "PTAG_CELL | (uint64_t)(_sv & ~STAG_MASK)" } else { "(_sv & STAG_MASK) == STAG_OBJECT ? PTAG_OBJECT | (uint64_t)_sv : ibex_aot_ool_unpack_sv(cage, _sv)" };
     let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); {dst} = {value}; }}");
 }

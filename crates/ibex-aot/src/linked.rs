@@ -224,11 +224,7 @@ impl Window {
         if ctx.frame_backed {
             out.push_str("    uint64_t *window=fp->regs;\n");
         } else {
-            out.push_str(&crate::lazy_captures::decode(
-                ctx.lazy,
-                &f.insts,
-                f.meta.num_regs,
-            ));
+            out.push_str(&crate::lazy_captures::decode(ctx.fa, ctx.lazy, &f.insts));
             out.push_str("    uint64_t window[]={");
             for reg in 0..f.meta.num_regs {
                 write!(out, "r{reg},").unwrap();

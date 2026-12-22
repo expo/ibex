@@ -209,3 +209,28 @@ fn proxy_get_traps_keep_their_entry_cost_after_rebinding() {
         }
     }
 }
+
+// @ref LLP 0004#proxy-reads — the interpreter takes over the frame even when fuel is unlimited,
+// so it needs operands that compiled code no longer uses after the read.
+#[test]
+fn unmetered_proxy_reads_publish_their_last_operands() {
+    let ibc = compile_ts(
+        r#"
+        const p = new Proxy({ a: 1, b: 20, c: 300 }, { get(t, k) { return t[k]; } });
+        const keys = ["a", "b", "c"];
+        function keyed(o, k) { const from = [o, o][k.length - 1], key = k + ""; return from[key]; }
+        function named(o, k) { const from = [o, o][k.length - 1]; return from.b; }
+        let sum = 0;
+        for (let i = 0; i < 6; i++) sum += keyed(p, keys[i % 3]) + named(p, keys[i % 3]);
+        console.log(sum, keyed({ a: 7 }, "a"));
+        "#,
+    );
+    let dir = TempDir::new("proxy_operands");
+    let bin = compile_native(&dir, &ibc);
+    let expected = interpret(&ibc, None, false);
+    assert_eq!(expected.0, "762 7");
+    for gc in [false, true] {
+        assert_eq!(run_native(&bin, &[], gc), expected, "gc={gc}");
+        assert_eq!(run_native(&bin, &["--step-fuel", "3"], gc), expected, "stepped gc={gc}");
+    }
+}

@@ -31,7 +31,7 @@ pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &Laz
     if !lazy.is_empty() {
         // The interpreter resumes a paused frame from `fp->regs`.
         out.push_str("    if (__builtin_expect(st == DISPATCH_BUDGET, 0)) {\n    const uint8_t *cage = vm->cage_base;\n");
-        store_all(out, lazy);
+        store_all(out, fa, lazy);
         out.push_str("    }\n");
     }
     out.push_str("    return (AotRes){ ret, st };\n}\n");

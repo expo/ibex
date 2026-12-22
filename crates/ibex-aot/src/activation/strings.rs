@@ -33,7 +33,7 @@ pub(super) fn plan(helpers: &mut String, ctx: &EmitCtx<'_>) -> Plan {
         if plan.branches.is_empty() {
             helpers.push_str(include_str!("strings.c"));
         }
-        let mut code = crate::lazy_captures::decode(ctx.lazy, &f.insts[i..end], f.meta.num_regs);
+        let mut code = crate::lazy_captures::decode(ctx.fa, ctx.lazy, &f.insts[i..end]);
         writeln!(code, "    do {{\n{body}").unwrap();
         ctx.reset_after_region(&mut code);
         writeln!(code, "        goto after_act_{end};\n    }} while (0);").unwrap();
