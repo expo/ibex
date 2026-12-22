@@ -1140,6 +1140,37 @@ fn branches_and_capture_ranges_invalidate_register_values() {
 }
 
 #[test]
+fn array_literals_create_own_elements_after_elisions() {
+    let source = r#"
+        let hits = 0;
+        function* make() { return [,, yield 4, ,]; }
+        Object.defineProperty(Array.prototype, "2", {
+            configurable: true, set(v) { hits += v; }
+        });
+        const assigned = [0, 1];
+        assigned[2] = 7;
+        const sparse = [1, , 3, , ,];
+        const spread = [...[9], , 6];
+        const it = make();
+        const first = it.next();
+        const resumed = it.next(8).value;
+        delete Array.prototype[2];
+        [hits, Object.hasOwn(assigned, 2), sparse.length, 1 in sparse, sparse[2],
+         3 in sparse, 4 in sparse, spread[2], first.value, resumed[2],
+         resumed.length, 0 in resumed].join("|");
+    "#;
+    let opts = crate::CompileOptions::classic_script();
+    let bytes = crate::compile_source(source, &opts).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let value = vm.run_module(bytes).unwrap();
+    assert_eq!(vm.format_value(value), "7|false|5|false|3|false|false|6|4|8|4|false");
+}
+
+#[test]
 fn duplicate_parameters_use_the_last_argument_in_classic_scripts() {
     let source = r#"
         function root(x, x) { return x + 1; }
