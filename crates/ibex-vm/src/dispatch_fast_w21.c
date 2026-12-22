@@ -1102,7 +1102,7 @@ int ibex_rt_instanceof_fast(
     uint64_t ph0; memcpy(&ph0, po, 8);
     uint32_t pmeta = (uint32_t)ph0, psh = (uint32_t)(ph0 >> 32);
     if ((pmeta & 0xffu) != CELL_OBJECT || psh == 0u) return 0;
-    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 63u];
+    const InstanceOfEntry *e = &vm->instanceof_cache[INSTANCEOF_CACHE_INDEX(psh)];
     if (__builtin_expect(
             e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch
                 || e->rhs_proto != rproto,

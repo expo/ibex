@@ -36,7 +36,7 @@ IBEX_ALWAYS_INLINE int aot_instanceof_direct(
     if (!props) return 0;
     const uint8_t *p = cage + props;
     uint32_t shape = rd_u32(p + OFF_HDR_EXTRA);
-    const InstanceOfEntry *e = &vm->instanceof_cache[(shape * 2654435761u) & 15u];
+    const InstanceOfEntry *e = &vm->instanceof_cache[INSTANCEOF_CACHE_INDEX(shape)];
     if (*p != CELL_OBJECT || !shape || e->rhs_props_shape != shape ||
         e->proto_epoch != vm->proto_epoch || e->proto_slot >= (rd_u32(p) >> 16)) return 0;
     if ((lhs & PTAG_MASK) != PTAG_OBJECT) {
