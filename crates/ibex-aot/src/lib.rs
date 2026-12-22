@@ -820,6 +820,9 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
         })
         .arg("-ffp-contract=off")
         .arg("-fno-fast-math")
+        // Clang merges sin(x) and cos(x) into one call with different rounding.
+        .arg("-fno-builtin-sin")
+        .arg("-fno-builtin-cos")
         .arg("-fno-unwind-tables")
         .arg("-fno-asynchronous-unwind-tables")
         .arg("-ffunction-sections")

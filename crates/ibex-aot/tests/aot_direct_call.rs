@@ -19,6 +19,8 @@ mod records;
 mod fields;
 #[path = "aot_direct_call/typed_functions.rs"]
 mod typed_functions;
+#[path = "aot_direct_call/indexed_leaf.rs"]
+mod indexed_leaf;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
 #[path = "aot_direct_call/number_graphs.rs"]

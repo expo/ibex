@@ -75,40 +75,35 @@ fn emit_hoisted_math_op(
         emit_unary_math(out, dst, a0, c_fn, indent);
     } else {
         let a1 = base.wrapping_add(3);
-        match c_fn {
-            "js_min" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ double _a = _d{a0}, _b = _d{a1}; _d{dst} = (_a != _a || _b != _b) ? NAN : ((_a < _b) ? _a : ((_b < _a) ? _b : ((_a == 0.0 && signbit(_a)) ? _a : _b))); }}"
-                );
-            }
-            "js_max" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ double _a = _d{a0}, _b = _d{a1}; _d{dst} = (_a != _a || _b != _b) ? NAN : ((_a > _b) ? _a : ((_b > _a) ? _b : ((_a == 0.0 && !signbit(_a)) ? _a : _b))); }}"
-                );
-            }
-            "js_pow" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ double _x = _d{a0}, _y = _d{a1}; _d{dst} = (_y != _y) ? NAN : ((_y == 0.0) ? 1.0 : ((_x != _x || (fabs(_x) == 1.0 && isinf(_y))) ? NAN : ((_y == 2.0) ? (_x * _x) : pow(_x, _y)))); }}"
-                );
-            }
-            "js_hypot" => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{ double _a = _d{a0}, _b = _d{a1}; _d{dst} = (isinf(_a) || isinf(_b)) ? INFINITY : hypot(_a, _b); }}"
-                );
-            }
-            "atan2" => {
-                let _ = writeln!(out, "{indent}_d{dst} = atan2(_d{a0}, _d{a1});");
-            }
-            _ => {
-                let _ = writeln!(
-                    out,
-                    "{indent}_d{dst} = (double)(int32_t)((uint32_t)js_to_i32(_d{a0}) * (uint32_t)js_to_i32(_d{a1}));"
-                );
-            }
+        emit_binary_math(out, dst, a0, a1, c_fn, indent);
+    }
+}
+
+pub(crate) fn emit_binary_math(out: &mut String, dst: u8, a0: u8, a1: u8, c_fn: &str, indent: &str) {
+    match c_fn {
+        "js_min" | "js_max" => {
+            let _ = writeln!(out, "{indent}_d{dst} = ibex_{c_fn}(_d{a0}, _d{a1});");
+        }
+        "js_pow" => {
+            let _ = writeln!(
+                out,
+                "{indent}{{ double _x = _d{a0}, _y = _d{a1}; _d{dst} = (_y != _y) ? NAN : ((_y == 0.0) ? 1.0 : ((_x != _x || (fabs(_x) == 1.0 && isinf(_y))) ? NAN : ((_y == 2.0) ? (_x * _x) : pow(_x, _y)))); }}"
+            );
+        }
+        "js_hypot" => {
+            let _ = writeln!(
+                out,
+                "{indent}{{ double _a = _d{a0}, _b = _d{a1}; _d{dst} = (isinf(_a) || isinf(_b)) ? INFINITY : hypot(_a, _b); }}"
+            );
+        }
+        "atan2" => {
+            let _ = writeln!(out, "{indent}_d{dst} = atan2(_d{a0}, _d{a1});");
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "{indent}_d{dst} = (double)(int32_t)((uint32_t)js_to_i32(_d{a0}) * (uint32_t)js_to_i32(_d{a1}));"
+            );
         }
     }
 }
