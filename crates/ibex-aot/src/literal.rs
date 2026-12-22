@@ -160,9 +160,6 @@ pub(crate) fn emit_group(
     match insts[0].op {
         DecodedOp::NewArray { .. } => packed_array(out, fa, index, slots),
         NewObjectWithBuffer { dst, tid } => {
-            if matches!(insts.get(1)?.op, DecodedOp::GetById { .. }) {
-                return copy_prefix(out, view, fa, index, slots);
-            }
             // No allocation or write may precede the last guard. Keeping the
             // destination out of the inputs also excludes self-references.
             let fields: Vec<u8> = insts[1..]
@@ -254,6 +251,15 @@ pub(crate) fn emit_at(
             None
         }
         (DecodedOp::Call1 { .. }, Some(m)) => crate::single_map::emit(out, helpers, ctx, m, index),
+        // @ref LLP 0037.000#74 — try the single-source bulk copy before
+        // building a record one field at a time. Mixed inputs can recover
+        // at the first observable getter using the general record plan.
+        (DecodedOp::NewObjectWithBuffer { .. }, _)
+            if matches!(ctx.fa.insts.get(index + 1)?.op, DecodedOp::GetById { .. }) =>
+        {
+            copy_prefix(out, ctx.view, ctx.fa, index, ctx.cse.num_slots)
+                .or_else(|| record::emit(out, ctx, index, resumes))
+        }
         _ => record::emit(out, ctx, index, resumes).or_else(|| emit_group(out, ctx.view, ctx.fa, index, ctx.cse.num_slots)),
     }
 }
@@ -339,6 +345,7 @@ fn copy_prefix(
     }
     let live = fa.live_in.get(next)?;
     let end = fa.insts[next].pc;
+    let cap = template_capacity(view, tid)?;
     writeln!(
         out,
         "    do {{ /* packed literal copy */
@@ -348,7 +355,6 @@ fn copy_prefix(
         if ((uint8_t)_h != CELL_OBJECT || !(_h >> 32) || (uint16_t)(_h >> 16) < {count}u) break;"
     )
     .ok()?;
-    let cap = template_capacity(view, tid)?;
     let same_layout = layout(view, tid).is_some_and(|keys| {
         keys.len() >= count && sites.iter().zip(keys).all(|(&(_, atom), key)| atom == key)
     });

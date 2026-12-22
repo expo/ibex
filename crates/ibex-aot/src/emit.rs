@@ -652,6 +652,8 @@ pub(super) fn emit_function_inner(
             && let Some(DecodedOp::In { dst: found, key: name, obj: receiver }) =
                 fa.insts.get(inst_idx + 1).map(|i| i.op)
             && name == dst && receiver != dst && !ctx.lazy.contains_key(&receiver)
+            // @ref LLP 0037.000#102 — let the longer proof consume In before the callback.
+            && crate::project_fields::owned_read(&ctx, inst_idx + 1).is_none()
         {
             pair_end = Some(inst_idx + 1);
             let _ = writeln!(out, "    if (ibex_aot_enum_key(vm, cage, r{obj}, r{key}, r{receiver}, &r{dst})) {{ r{found} = ETAG_TRUE; goto pair_done_{}; }}", inst_idx + 1);

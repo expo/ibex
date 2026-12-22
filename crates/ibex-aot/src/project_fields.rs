@@ -268,13 +268,21 @@ fn recognize(fa: &FuncAnalysis, start: usize) -> Option<Projection> {
 
 // @ref LLP 0037.000#102 — fuse a presence check, own check and read without
 // removing the snapshot that survives mutation, throw, allocation or pause.
-fn read_owned(
-    out: &mut String,
-    helpers: &mut String,
-    ctx: &EmitCtx<'_>,
-    start: usize,
-    resumes: &mut std::collections::BTreeSet<usize>,
-) -> Option<()> {
+pub(super) struct OwnedRead {
+    holder: u8,
+    source: u8,
+    current: u8,
+    predicate: u8,
+    atom: u16,
+    ic: u8,
+    present: u8,
+    key: u8,
+    owned: u8,
+    value: u8,
+    resume: usize,
+}
+
+pub(super) fn owned_read(ctx: &EmitCtx<'_>, start: usize) -> Option<OwnedRead> {
     let fa = ctx.fa;
     let mut ops = fa.insts[start..].iter().map(|inst| inst.op);
     let In {
@@ -347,14 +355,9 @@ fn read_owned(
         return None;
     }
 
-    include_helpers(helpers);
-    resumes.insert(resume);
-    let _ = writeln!(out, "    {{ uint64_t field;
-        if (r{holder} == r{source} && ibex_aot_read_owned(vm, cage, r{source}, r{current}, r{predicate}, {atom}u, &ics[{ic}u], &field)) {{
-            r{present} = ETAG_TRUE; r{key} = r{current}; r{owned} = ETAG_TRUE; r{value} = field;");
-    ctx.reset_after_region(out);
-    let _ = writeln!(out, "            goto restore_record_{resume}; }} }}");
-    Some(())
+    Some(OwnedRead {
+        holder, source, current, predicate, atom, ic, present, key, owned, value, resume,
+    })
 }
 
 fn include_helpers(helpers: &mut String) {
@@ -371,7 +374,16 @@ pub(crate) fn emit(
     resumes: &mut std::collections::BTreeSet<usize>,
 ) {
     if matches!(ctx.fa.insts[start].op, In { .. }) {
-        let _ = read_owned(out, helpers, ctx, start, resumes);
+        let Some(OwnedRead {
+            holder, source, current, predicate, atom, ic, present, key, owned, value, resume,
+        }) = owned_read(ctx, start) else { return };
+        include_helpers(helpers);
+        resumes.insert(resume);
+        let _ = writeln!(out, "    {{ uint64_t field;
+        if (r{holder} == r{source} && ibex_aot_read_owned(vm, cage, r{source}, r{current}, r{predicate}, {atom}u, &ics[{ic}u], &field)) {{
+            r{present} = ETAG_TRUE; r{key} = r{current}; r{owned} = ETAG_TRUE; r{value} = field;");
+        ctx.reset_after_region(out);
+        let _ = writeln!(out, "            goto restore_record_{resume}; }} }}");
         return;
     }
     let Some(p) = recognize(ctx.fa, start) else {

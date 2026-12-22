@@ -184,6 +184,8 @@ Expanded and compact calls can use the property name or a nearby callee load to 
 
 An indexed load immediately followed by `key in receiver` can use the enumeration cache for a positive membership result. Check the actual array and its packed storage bounds. The string at the requested index must match the cached own key at the same index for the receiver’s current nonzero ordinary-object shape. Any miss executes both original instructions. Recheck on each iteration because the body can delete a property or replace the receiver. A nearby membership check also predicts a string subscript in a loop. A predicted read still checks both value tags and the dynamic property cache before use. Known numeric indices keep the typed array path.
 
+When the same membership check begins a [guarded own-property read](0037.000-true-bun-style-aot.rfc.md#one-proof-per-enumerated-property), give the longer sequence priority. Jumping past the membership check would also jump past its checks for the live methods and field. Reconsider the source shape and key after every callback.
+
 ### Literal dispatch
 
 For four or more forward strict comparisons against short nonempty ASCII literals, follow the unequal edge while the key and literal registers stay the same. A cached chain can dispatch inline one-byte strings by length and first byte. Compare remaining bytes within each bucket in source order. Restore the loaded literal register for the selected edge, including the last miss. Keep the ordinary bytecode sequence for cold literal caches, other representations, nonstrings and independent entries into the chain. Never skip a backward edge or a potentially allocating literal load.
@@ -325,6 +327,8 @@ The interpreter and AOT share the [matcher](../crates/ibex-bc/src/interval_searc
 ### Literal initialization and string addition
 
 A literal that copies a contiguous prefix of at least three properties from one object can reuse the packed values. When source keys match the destination template in order, one comparison with its ready shape proves all copied slots. Require an ordinary object, enough inline capacity and a template of at most 32 distinct ordinary ASCII keys. Otherwise check every own-inline cache against the current header and expected slot before allocation. Reject boxed doubles, which may be updated in place. A read can also save its value to another register before the store. Neither destination may overwrite the source or new object. Restore each live register from its last copied slot after successful allocation. The skipped instructions must have no other entry. Reset cached headers on success. A miss runs the original allocation and reads in order.
+
+Try this single-source copy before the [general record plan](0037.000-true-bun-style-aot.rfc.md#74-recover-a-partially-initialized-record-before-an-observable-read). A failed layout or packing check leaves every original read in place. Records with mixed inputs can still publish a completed prefix before a getter.
 
 Single-element literals and empty literals whose first use looks up
 `push` can start with four tagged slots. This is a storage choice only.
