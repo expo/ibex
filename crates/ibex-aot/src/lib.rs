@@ -46,6 +46,7 @@ pub mod report;
 pub mod select;
 mod select_measure;
 pub mod ta_opt;
+mod typed_suffix;
 pub mod trim;
 
 pub use pgo_feedback::{IcFeedbackKind, PgoFeedback, load_pgo_feedback, parse_pgo_feedback};

@@ -609,6 +609,7 @@ pub(super) fn emit_function_inner(
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
     let mut literal_end = None;
+    let typed = crate::typed_suffix::plan(fa);
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if literal_end == Some(inst_idx) {
@@ -701,8 +702,7 @@ pub(super) fn emit_function_inner(
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
         }
-        let uses_at = out.len();
-        let mut uses_end = inst_idx + 1;
+        let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
             literal_end = crate::literal::emit_group(out, fa, inst_idx);
             uses_end = literal_end.unwrap_or(uses_end);

@@ -7,6 +7,8 @@
 
 #[path = "aot_integration_opt/fast_leaf_fields.rs"]
 mod fast_leaf_fields;
+#[path = "aot_integration_opt/typed_suffix.rs"]
+mod typed_suffix;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, IBEX_AOT_ABI_VERSION, compile_aot_binary,
