@@ -549,6 +549,7 @@ pub(super) fn emit_function_inner(
     let mut run_end = 0;
     let mut literal_end = None;
     let mut record_resumes = BTreeSet::new();
+    let typed = crate::typed_suffix::plan(fa);
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         activation.resume(out, inst_idx);
@@ -652,11 +653,10 @@ pub(super) fn emit_function_inner(
         if record_resumes.remove(&inst_idx) { let _ = writeln!(out, "restore_record_{inst_idx}: ;"); }
         if let Some(r) = &region { r.resume(out, inst_idx); }
         activation.emit(out, inst_idx);
-        let uses_at = out.len();
-        let mut uses_end = inst_idx + 1;
+        let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
             literal_end = crate::literal::emit_at(out, &mut helpers.code, &ctx, module, inst_idx, &mut record_resumes);
-            uses_end = literal_end.unwrap_or(uses_end);
+            if let Some(end) = literal_end { uses_end = uses_end.max(end); }
         }
         let branch = crate::literal::emit_branch(out, view, fa, inst_idx, false);
         if !branch && runs_left > 0 && inst_idx >= run_end

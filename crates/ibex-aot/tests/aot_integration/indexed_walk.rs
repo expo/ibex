@@ -90,3 +90,49 @@ print(leave(one),gets,log.join(""));
         &[(&[], "end 10100100 call\nend 2 callcall")],
     );
 }
+
+#[test]
+fn indexed_walk_proves_unsigned_remainder_and_keeps_signed_zero() {
+    let ibc = compile_js(include_str!("../fixtures/indexed_integers.js"));
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    // Only route has already used the dividend as an in-bounds index.
+    // remainder must still produce -0 for the freshly loaded -3.
+    assert_eq!(c.matches("/* read-only indexed buffer walk */").count(), 3);
+    assert_eq!(c.matches(" % wi").count(), 1);
+    assert_eq!(c.matches("aot_fmod(w").count(), 1);
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"route", b"remainder", b"join"],
+        &[(
+            &[],
+            "5 4294967295 2 NaN\n-Infinity 0\n-Infinity -Infinity 2",
+        )],
+    );
+}
+
+#[test]
+fn indexed_walk_loads_an_exit_only_capture_before_returning() {
+    let ibc = compile_js(
+        r#"
+        function make(sentinel) {
+          return function captured(next, w, pos) {
+            do {
+              if (w[pos] === 0) return pos;
+              pos = next[pos];
+            } while (pos !== -1);
+            return sentinel;
+          };
+        }
+        const obj = { value: 83 };
+        const traverse = make(obj);
+        const next = new Int32Array([1, 2, -1]);
+        const weights = new Float64Array([3, 0, 1]);
+        console.log(traverse(next, weights, 0), traverse(next, weights, 2) === obj);
+        weights[1] = 2;
+        console.log(traverse(next, weights, 0) === obj);
+        "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("/* read-only indexed buffer walk */"));
+    assert_selected_fuel_parity(&ibc, &[b"captured"], &[(&[], "1 true\ntrue")]);
+}
