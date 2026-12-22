@@ -300,7 +300,13 @@ fn stat_value(
     #[cfg(not(unix))]
     let fields = [
         ("size", meta.len()),
-        ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
+        ("mode", if meta.is_symlink() {
+            0o120777
+        } else if meta.is_dir() {
+            0o40755
+        } else {
+            0o100644
+        }),
     ];
     let time = |value: io::Result<std::time::SystemTime>| -> i128 {
         let Ok(value) = value else { return 0 };

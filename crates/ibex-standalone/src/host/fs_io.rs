@@ -61,6 +61,9 @@ fn create_junction(target: &str, link: &str) -> io::Result<()> {
 }
 
 pub(super) enum Descriptor {
+    #[cfg(windows)]
+    Disk(Mutex<File>),
+    #[cfg(not(windows))]
     Disk(File),
     Asset {
         vfs: Arc<EmbeddedVfs>,
@@ -125,13 +128,24 @@ fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
     })
 }
 
+// Windows seek_read/seek_write also move the shared file pointer. The
+// descriptor lock covers the operation and restoration, even on failure.
+#[cfg(windows)]
+fn positioned(mut file: &File, op: impl FnOnce(&File) -> io::Result<usize>) -> io::Result<usize> {
+    use std::io::{Seek, SeekFrom};
+    let position = file.stream_position()?;
+    let result = op(file);
+    file.seek(SeekFrom::Start(position))?;
+    result
+}
+
 fn read_disk(mut file: &File, dest: &mut [u8], pos: Option<u64>) -> io::Result<usize> {
     match pos {
         None => file.read(dest),
         #[cfg(unix)]
         Some(pos) => std::os::unix::fs::FileExt::read_at(file, dest, pos),
         #[cfg(windows)]
-        Some(pos) => std::os::windows::fs::FileExt::seek_read(file, dest, pos),
+        Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_read(f, dest, pos)),
         #[cfg(not(any(unix, windows)))]
         Some(_) => Err(io::ErrorKind::Unsupported.into()),
     }
@@ -159,6 +173,12 @@ fn read_all(file: &File, text: bool, fresh: bool) -> io::Result<Output> {
 }
 
 impl Descriptor {
+    fn disk(file: File) -> Self {
+        #[cfg(windows)]
+        let file = Mutex::new(file);
+        Self::Disk(file)
+    }
+
     fn run(&self, op: FileOp<'_>) -> io::Result<Output> {
         if let Self::Asset { vfs, path, cursor } = self {
             let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
@@ -181,6 +201,10 @@ impl Descriptor {
         let Self::Disk(file) = self else {
             unreachable!()
         };
+        #[cfg(windows)]
+        let guard = file.lock().unwrap();
+        #[cfg(windows)]
+        let file = &*guard;
         let mut file = file;
         match op {
             FileOp::Stat(big) => return file.metadata().map(|meta| Output::Stat(meta, big)),
@@ -203,7 +227,7 @@ impl Descriptor {
                     #[cfg(unix)]
                     Some(pos) => std::os::unix::fs::FileExt::write_at(file, &bytes, pos)?,
                     #[cfg(windows)]
-                    Some(pos) => std::os::windows::fs::FileExt::seek_write(file, &bytes, pos)?,
+                    Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_write(f, &bytes, pos))?,
                     #[cfg(not(any(unix, windows)))]
                     Some(_) => return Err(io::ErrorKind::Unsupported.into()),
                 };
@@ -443,14 +467,14 @@ impl Operation<'_> {
                 self.execute(path, "", vfs, syscall)
             }
             Access(0 | 4) if vfs.exists(path) => Ok(Output::Done),
-            Realpath if vfs.exists(path) => Ok(Output::Path(EmbeddedVfs::normalize_path(path))),
+            Realpath if let Some(key) = vfs.realpath(path) => Ok(Output::Path(key)),
             _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
-                .map(|f| Output::File(self::Descriptor::Disk(f))),
+                .map(|f| Output::File(self::Descriptor::disk(f))),
             ReadFile(text, flags) => read_all(&p.open(path, flags, 0o666)?, text, true),
             WriteFile(bytes, flags, mode) => {
-                self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
+                self::Descriptor::disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
             }
             #[cfg(target_os = "macos")]
             Exists | Stat { .. } => match p.metadata(path) {
@@ -484,7 +508,7 @@ impl Operation<'_> {
             #[cfg(unix)]
             Rmdir => p.remove_lock_dir(path).map(|_| Output::Done),
             #[cfg(unix)]
-            Times(times, true) => self::Descriptor::Disk(p.open_lock_dir(path)?)
+            Times(times, true) => self::Descriptor::disk(p.open_lock_dir(path)?)
                 .run(FileOp::Times(times)),
             Access(0 | 4) => read().map(|_| Output::Done),
             // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK
@@ -539,7 +563,7 @@ impl Operation<'_> {
                         cursor: Mutex::new(0),
                     }));
                 }
-                return Ok(Output::File(Descriptor::Disk(open(path, flags, mode)?)));
+                return Ok(Output::File(Descriptor::disk(open(path, flags, mode)?)));
             }
             Self::ReadStdin(allowed) => {
                 let mut bytes = Vec::new();
@@ -554,7 +578,7 @@ impl Operation<'_> {
                 }
                 if matches!(vfs.stat(path), Some((_, true))) {
                     *syscall = "read";
-                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                    return Err(io::ErrorKind::IsADirectory.into());
                 }
                 let file = open(path, flags, 0o666)?;
                 *syscall = "read";
@@ -563,7 +587,7 @@ impl Operation<'_> {
             Self::WriteFile(bytes, flags, mode) => {
                 let file = open(path, flags, mode)?;
                 *syscall = "write";
-                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes));
+                return Descriptor::disk(file).run(FileOp::WriteAll(bytes));
             }
             Self::Exists => {
                 return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));
@@ -591,7 +615,7 @@ impl Operation<'_> {
                         .map(|(n, p, f, d)| (n, p, f, d, false))
                         .collect();
                 } else if vfs.read_file(path).is_some() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    return Err(io::ErrorKind::NotADirectory.into());
                 } else {
                     if !types && !recursive {
                         let mut names = Vec::new();
@@ -655,7 +679,7 @@ impl Operation<'_> {
                     }
                     Ok(meta) if meta.is_dir() => {
                         *syscall = "rm";
-                        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                        return Err(io::ErrorKind::IsADirectory.into());
                     }
                     Ok(_) => {
                         *syscall = "unlink";
@@ -679,11 +703,11 @@ impl Operation<'_> {
             }
             Self::Rmdir => fs::remove_dir(path)?,
             Self::Realpath => {
-                if vfs.exists(path) {
-                    return Ok(Output::Path(EmbeddedVfs::normalize_path(path)));
+                if let Some(key) = vfs.realpath(path) {
+                    return Ok(Output::Path(key));
                 }
                 return Ok(Output::Path(
-                    fs::canonicalize(path)?.to_string_lossy().into_owned(),
+                    dunce::canonicalize(path)?.to_string_lossy().into_owned(),
                 ));
             }
             Self::Rename => fs::rename(path, dest)?,

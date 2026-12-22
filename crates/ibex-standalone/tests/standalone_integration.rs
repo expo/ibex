@@ -139,14 +139,16 @@ fn shim_test(src:&str)->String {
     let module=|source:&str,name:&str|source.replacen("export function init(", &format!("function {name}("), 1);
     let mut result=module(include_str!("../js/cli_buffer.js"),"buffers");
     result.push_str(&module(include_str!("../js/cli_events.js"),"events"));
+    result.push_str(&module(include_str!("../js/cli_env.js"),"envNames"));
     result.push_str(&module(include_str!("../js/cli_core.js"),"core"));
     result.push_str(&module(include_str!("../js/cli_fs_path.js"),"files"));
     result.push_str(&module(include_str!("../js/cli_url.js"),"urls"));
     result.push_str(r#"
 function init(host,handle) {
   host.setTimeZone=()=>{};
+  host.signalWatch ??= ()=>{};
   host.constants=()=>({O_RDONLY:0});
-  if (!handle) return core(host,true,buffers(true),events());
+  if (!handle) return core(host,true,buffers(true),events(),envNames());
   const c=handle._ctx;
   c.proc.cwd ||= host.cwd;
   c.proc.platform ||= c.getOsInfo().platform;
@@ -170,12 +172,23 @@ function check(cwd, entry, expected, path) {
                 getOsInfo: () => ({ platform: "win32" }) };
   init({ cwd: () => cwd }, { _ctx: ctx });
   const url = ctx.modules["node:url"];
+  const virtual = "/__ibex_hooks/0.mjs";
+  if (ctx.graphURL(virtual) !== "file://" + virtual || ctx.graphFile(ctx.graphURL(virtual)) !== virtual)
+    throw Error("hook path");
+  if (ctx.graphURL("C:\\path\\main.js") !== "file:///C:/path/main.js") throw Error("drive path");
+  const bridge = "file:///__ibex_node/node:fs.mjs";
+  if (ctx.graphFile(bridge) !== "/__ibex_node/node:fs.mjs") throw Error("bridge path");
+  let code;
+  try { url.fileURLToPath(bridge); } catch (e) { code = e.code; }
+  if (code !== "ERR_INVALID_FILE_URL_PATH") throw Error("public path check");
   const href = url.pathToFileURL(entry).href;
   if (href !== expected || globalThis.__ibex_main_url !== expected) {
     throw Error(entry + " from " + cwd + " resolved to " + href + ", expected " + expected);
   }
   if (url.fileURLToPath(href) !== path) throw Error("wrong Windows path for " + href);
 }
+check("C:\\work", "C:\\", "file:///C:/", "C:\\");
+check("C:\\work", "\\\\?\\C:\\work\\main.mjs", "file:///C:/work/main.mjs", "C:\\work\\main.mjs");
 check("C:\\work", "C:module.ts", "file:///C:/work/module.ts", "C:\\work\\module.ts");
 check("C:\\work", "c:..\\file #1.ts", "file:///c:/file%20%231.ts", "c:\\file #1.ts");
 check("C:\\work", "D:module.ts", "file:///D:/module.ts", "D:\\module.ts");
@@ -307,6 +320,7 @@ const path = modules["node:path"];
 const url = modules["node:url"];
 proc.chdir("F:\\src");
 proc.chdir("sub");
+if (modules["node:fs"].readFileSync("f:file","utf8") !== "f:file") throw Error("expanded before VFS");
 proc.chdir("C:\\work");
 try { proc.chdir("F:\\missing"); } catch {}
 if (path.resolve("F:file") !== "F:\\src\\sub\\file") throw Error(path.resolve("F:file"));
@@ -320,7 +334,15 @@ if (Object.keys(proc.env).includes("=F:")) throw Error("enumerable drive");
 proc.chdir("f:next");
 if (cwd !== "F:\\src\\sub\\next") throw Error("drive-relative chdir");
 proc.chdir("C:\\work");
+const watches = new Set();
+host.signalWatch = (name, active) => active ? watches.add(name) : watches.delete(name);
+proc.once("SIGINT", () => {});
+proc.once("SIGBREAK", () => {});
+proc.stdout.on("resize", () => {});
+watches.clear();
 handle.refreshRuntime();
+for (const name of ["SIGINT","SIGBREAK","SIGWINCH"])
+  if (!watches.has(name)) throw Error("missing restored watch " + name);
 if (path.resolve("F:file") !== "F:\\file") throw Error("stale snapshot drive");
 globalThis.__test_out = "ok";
 "#,
