@@ -310,6 +310,12 @@ A walk with writes can use a single view and a copied index. Require ordinary en
 
 Resolve destinations with write access. Save each checked index and numeric value before the guest reuses either register. Finish all checks, including those on the next header's index, before applying any write. A taken backedge commits the stores in bytecode order and pays one tick. Overlapping views are valid because every read is complete and the next turn sees every committed write. If the final branch falls through after staging stores, replay that unpaid turn in ordinary code so it performs its writes exactly once. A return before the first store can still use the current result directly.
 
+The [caller](../crates/ibex-aot/src/indexed_walk/caller.rs) can keep these views across repeated two- or three-argument calls. Require a staged walk at child PC zero, with only arguments live there, no captures or argument introspection, and a numeric return before the store tail. A predicted target selects the code. Check the live closure, module, function id, compiled entry, register count, frame capacity and depth before using it. This site uses ordinary framed dispatch even if the caller otherwise uses compact loop calls.
+
+Treat a successful child return as the next recovery point. Compute the caller suffix, taken counted backedge and next prefix in private numeric registers, with at most 32 operations around the call. Allow arithmetic, copies and checked reads of the same views. Keep the callee and array registers unchanged. If any check fails, or the branch falls through, continue after the completed call. Otherwise publish the caller changes and charge one tick for its backedge. Stop after 256 calls or before a refill.
+
+A selected repeated walk takes precedence over the single-call register entry. Each child entry also costs one tick. On a partial child exit, pass the saved header arguments to ordinary frame setup, preserving the caller's registers at that call. Refund just the entry tick that frame setup will charge again. The child resumes at PC zero with its prior writes and backedge charges intact. No cached pointer crosses a pause, callback or ordinary call.
+
 ### Indexed array loops
 
 The interpreter and AOT [recognize](../crates/ibex-bc/src/nullish_walk.rs) indexed loops that skip an absent entry. The active path may first check for a null state and may compare an undefined result to a non-undefined sentinel. Prove that each skipped iteration reaches a unit increment and exactly one backedge without a call or store. [Scan](../crates/ibex-vm/src/dispatch_nullish.h) at most 64 own tagged elements at a time. Recheck the bound array, the length of each backing store and the sentinel on entry. Stop at a hole, descriptor, callback or the last fuel unit. AOT requires dead scratch registers at the header. The interpreter can enter the comparison directly, so it checks the live length and publishes the final scratch values in order, including the refreshed length.
@@ -320,9 +326,15 @@ Known non-pointer immediates can be packed directly here or in a capture
 cell. Preserve negative zero and all values requiring boxing on the usual
 store path. A hole still requires the prototype lookup.
 
-Numeric array loops with forward branches and data-dependent keys run as [loops on unboxed registers](./0024-closing-the-bun-aot-gap.research.md#13-loops-on-unboxed-registers-2026-12-19).
+Numeric array loops with forward branches and data-dependent keys run as [loops on unboxed registers](./0024-closing-the-bun-aot-gap.research.md#19-loops-on-unboxed-registers-2026-12-19).
 
 The interpreter and AOT share the [matcher](../crates/ibex-bc/src/interval_search.rs) and [loop](../crates/ibex-vm/src/dispatch_interval.h) for a read-only interval search. Test adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Check the branch destinations, distinct inputs and effective length for both reads. Leave negative zero to ordinary execution. AOT requires dead intermediate registers at the backedge and exit. The interpreter writes them in instruction order so even a live midpoint survives either exit. Publish the endpoints after each chunk, charge one backward branch per iteration including an early match, and leave the last unit of fuel for the original branch.
+
+### Indexed integer views
+
+An unboxed loop can open a fixed `Int32Array` or `Uint32Array` for output when the view is invariant and no element load uses its open local, even through a copied register. Leave integer reads to the [indexed buffer walks](#indexed-buffer-walks) or ordinary execution. Require a writable, unshared, non-resizable live backing store and a matching external pointer table entry. Bound every store by both the view length and the remaining bytes after the offset.
+
+Store the low 32 bits of an exact integer or use JavaScript `ToInt32` for a double. Both views write the same bytes. Preserve branch, store and fuel order even for overlapping views. A failed check resumes at the unfinished instruction, preserving earlier stores. Discard the open views at a pause.
 
 ### Literal initialization and string addition
 

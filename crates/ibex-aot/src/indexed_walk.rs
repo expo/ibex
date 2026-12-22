@@ -7,6 +7,8 @@ use std::fmt::Write;
 
 use DecodedOp::*;
 
+pub(crate) mod caller;
+
 fn supported(op: DecodedOp) -> bool {
     matches!(
         op,
@@ -454,13 +456,18 @@ impl Walk {
         plan
     }
 
-    fn edge(&self, ctx: &EmitCtx<'_>, from: usize, to: usize) -> String {
-        let fa = ctx.fa;
-        let top = self.top;
-        if from == self.back && to == top {
+    fn edge(
+        &self,
+        ctx: &EmitCtx<'_>,
+        fa: &FuncAnalysis,
+        top: usize,
+        from: usize,
+        to: usize,
+    ) -> String {
+        if from == self.back && to == self.top {
             return format!("goto walk_commit_{top};");
         }
-        if from < to && to <= self.back && self.active[to - top] {
+        if from < to && to <= self.back && self.active[to - self.top] {
             return format!("goto walk_{top}_{to};");
         }
         // A conditional backedge can fall through to Ret after staging
@@ -477,6 +484,16 @@ impl Walk {
                 && let Some(&index) = fa.pc_to_idx.get(&target)
             {
                 op = fa.insts[index].op;
+            }
+            if top != self.top {
+                if let Ret(r) = op
+                    && self.numbers.contains(r)
+                {
+                    return format!(
+                        "budget -= turns; walk_answer = f64_to_u64(w{r}); goto walk_return_{top};"
+                    );
+                }
+                return format!("goto walk_restore_{top};");
             }
             // An exit-only capture may first be decoded at the ordinary Ret.
             // Replay the final turn so that decode runs before reading it.
@@ -507,7 +524,6 @@ impl Walk {
         {
             return;
         }
-        let prefix = ctx.prefix;
         let top = self.top;
         let mode = if self.stores.is_empty() {
             "read-only"
@@ -531,12 +547,24 @@ impl Walk {
             );
         }
         let index_arrays = self.index_arrays(fa);
-        let integers = self.integer_plan(fa, index_arrays);
+        self.emit_views(out, ctx.prefix, top, index_arrays, "r");
+        self.emit_turns(out, ctx, fa, top, index_arrays);
+        let _ = writeln!(out, "      walk_end_{top}: ;\n    }}");
+    }
+
+    fn emit_views(
+        &self,
+        out: &mut String,
+        prefix: &str,
+        top: usize,
+        index_arrays: RegSet,
+        args: &str,
+    ) {
         for r in self.arrays.iter() {
             let rw = u8::from(self.stores.iter().any(|&(_, obj)| obj == r));
             let _ = writeln!(
                 out,
-                "      uint8_t *data{r}; uint32_t len{r}; uint16_t kind{r};\n      if (!{prefix}_ta_hoist_resolve(vm, cage, r{r}, {rw}, &data{r}, &len{r}, &kind{r})) goto walk_end_{top};"
+                "      uint8_t *data{r}; uint32_t len{r}; uint16_t kind{r};\n      if (!{prefix}_ta_hoist_resolve(vm, cage, {args}{r}, {rw}, &data{r}, &len{r}, &kind{r})) goto walk_end_{top};"
             );
             if !self.loop_arrays.contains(r) {
                 continue;
@@ -550,6 +578,19 @@ impl Walk {
                 let _ = writeln!(out, "      if (kind{r} != 8u) goto walk_end_{top};");
             }
         }
+    }
+
+    // Nested walks use a label outside the caller's instruction range.
+    fn emit_turns(
+        &self,
+        out: &mut String,
+        ctx: &EmitCtx<'_>,
+        fa: &FuncAnalysis,
+        top: usize,
+        index_arrays: RegSet,
+    ) {
+        let prefix = ctx.prefix;
+        let integers = self.integer_plan(fa, index_arrays);
         let mut shadows = self.index_regs;
         for (dst, _) in integers.writes.values() {
             shadows.insert(*dst);
@@ -565,11 +606,11 @@ impl Walk {
             }
         }
         for i in self.entry..=self.back {
-            if i == top {
+            if i == self.top {
                 for r in self.initial.iter() {
                     let _ = writeln!(out, "      r{r} = f64_to_u64(w{r});");
                 }
-                if self.entry != top {
+                if self.entry != self.top {
                     for n in 0..ctx.cse.num_slots {
                         let _ = writeln!(out, "      _cse_hdr_{n} = 0u;");
                     }
@@ -586,12 +627,12 @@ impl Walk {
                 }
                 let _ = writeln!(out, "      for (; turns < limit; ++turns) {{");
             }
-            if i >= top && !self.active[i - top] {
+            if i >= self.top && !self.active[i - self.top] {
                 continue;
             }
             let op = fa.insts[i].op;
             let _ = writeln!(out, "      walk_{top}_{i}: ;");
-            let miss = if i < top { "end" } else { "restore" };
+            let miss = if i < self.top { "end" } else { "restore" };
             let mut index = String::new();
             if let GetByVal { obj, key, .. } | PutByVal { obj, key, .. } = op {
                 if integers.keys.contains(&i) {
@@ -647,7 +688,7 @@ impl Walk {
                 }
                 branch => {
                     let target = fa.pc_to_idx[&branch.jump_target().unwrap()];
-                    let then = self.edge(ctx, i, target);
+                    let then = self.edge(ctx, fa, top, i, target);
                     let cond = match branch {
                         Jmp { .. } | Jmp32 { .. } => {
                             let _ = writeln!(out, "        {then}");
@@ -660,7 +701,7 @@ impl Walk {
                         JStrictNeqI8 { a, imm, .. } => format!("w{a} != {imm}"),
                         _ => unreachable!(),
                     };
-                    let otherwise = self.edge(ctx, i, i + 1);
+                    let otherwise = self.edge(ctx, fa, top, i, i + 1);
                     let _ = writeln!(
                         out,
                         "        if ({cond}) {{ {then} }} else {{ {otherwise} }}"
@@ -694,10 +735,9 @@ impl Walk {
             let _ = writeln!(out, "        _cse_hdr_{n} = 0u;");
         }
         out.push_str("      }\n");
-        if self.entry != top {
+        if self.entry != self.top {
             let _ = writeln!(out, "      goto L_pc_{};", fa.insts[top].pc);
         }
-        let _ = writeln!(out, "      walk_end_{top}: ;\n    }}");
     }
 }
 

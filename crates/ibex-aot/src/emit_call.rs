@@ -946,7 +946,8 @@ pub(crate) fn emit_ordinary_call(
     let argc = args.len();
     // Keep unhinted callback dispatch and specialized leaf paths intact.
     let loop_call = ctx.compact_loop_calls && hint.is_some_and(|id| !ctx.hints.dispatch_leaf_set.contains(&id));
-    if (ctx.compact_calls || ctx.after_exit() || loop_call) && argc <= 4 {
+    let walk = crate::indexed_walk::caller::emit(ctx, inst_idx, args, hint);
+    if (ctx.compact_calls || ctx.after_exit() || (loop_call && walk.is_none())) && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,
@@ -1001,7 +1002,9 @@ pub(crate) fn emit_ordinary_call(
         let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
-    let direct = register_call::begin(out, ctx, inst_idx, dst, "_tv", args, live_after, hint);
+    // @ref LLP 0004#indexed-buffer-walks — the walk can advance the child
+    // arguments. Its fallback enters the ordinary frame with that cursor.
+    let direct = walk.is_none() && register_call::begin(out, ctx, inst_idx, dst, "_tv", args, live_after, hint);
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
@@ -1017,10 +1020,18 @@ pub(crate) fn emit_ordinary_call(
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
+    // @ref LLP 0004#indexed-buffer-walks — a partial walk resumes in this frame.
+    if let Some(code) = &walk {
+        out.push_str(code);
+    }
     let _ = write!(out, "              ");
     ctx.spill(out, live_after, pc);
     out.push('\n');
     for (i, &ar) in args.iter().enumerate() {
+        if walk.is_some() {
+            let _ = writeln!(out, "              _nr[{i}u] = walk_arg{i};");
+            continue;
+        }
         let _ = writeln!(out, "              _nr[{i}u] = r{ar};");
     }
     let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
@@ -1043,6 +1054,9 @@ pub(crate) fn emit_ordinary_call(
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
     register_call::invoke_prepared(out, ctx, hint, pc, dst, live_after);
+    if walk.is_some() {
+        let _ = writeln!(out, "              walk_done_{inst_idx}: ;");
+    }
     if direct { out.push_str("}\n"); }
     let _ = writeln!(out, "              }}");
     if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {

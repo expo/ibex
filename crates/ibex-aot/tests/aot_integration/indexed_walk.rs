@@ -464,3 +464,34 @@ fn indexed_stores_commit_only_paid_turns_in_source_order() {
                     3483 3210 41,321,3121,31120,31110";
     assert_selected_fuel_parity(&ibc, &[b"halve", b"bump"], &[(&[], expected)]);
 }
+
+#[test]
+fn repeated_walk_preserves_caller_and_partial_child_on_misses() {
+    let source = include_str!("../fixtures/repeated_walk.js");
+    let marker = "/* repeated indexed walk */";
+    let ibc = compile_js(source);
+    assert_eq!(
+        ibex_aot::emit_c_module(&ibc)
+            .unwrap()
+            .matches(marker)
+            .count(),
+        1
+    );
+    // The caller cannot replay a store after returning from a child.
+    let effect = source.replace("sum += consume", "tally[i] = 3; sum += consume");
+    assert!(
+        !ibex_aot::emit_c_module(&compile_js(&effect))
+            .unwrap()
+            .contains(marker)
+    );
+    // Cross the chunk limit, miss partway through a chain and on a caller
+    // read, throw with an updated child cursor, and fall back on ordinary
+    // arrays and a coercing input. The final views overlap on the first store.
+    let expected = "1233 -1,-1,-1,-1,-1,-1,-1,-1 1,1,1,0,1,1,1,0\n\
+                    NaN -1,-1,-1,-1,5,6,7,-1 1,1\n\
+                    throw 3 -1,-1,-1,99 0,1,1,0\n\
+                    12 -1,-1,-1,-1 1,1,1,0\n\
+                    7 -1,-1,-1,-1 1,1,1,0\n\
+                    throw 1 0,1072693248 1,0";
+    assert_selected_fuel_parity(&ibc, &[b"consume", b"scan"], &[(&[], expected)]);
+}
