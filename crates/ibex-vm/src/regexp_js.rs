@@ -1159,7 +1159,7 @@ fn call_flat_replacer<'a>(
     }
 }
 
-fn expand_replacement_latin1_flat(
+pub(crate) fn expand_replacement_latin1_flat(
     template: &[u8],
     full: &[u8],
     compiled: &CompiledRegExp,

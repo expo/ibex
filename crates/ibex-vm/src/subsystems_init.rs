@@ -285,6 +285,7 @@ fn init_regexp_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         project: crate::regexp_trial::projected_replace,
         replace: crate::regexp_trial::discard_replace,
         split: crate::regexp_trial::discard_split,
+        direct: crate::regexp_direct::direct,
         scan: crate::regexp_dfa::split_into_offsets,
     });
     let op = vm.roots.intrinsics.object_proto;

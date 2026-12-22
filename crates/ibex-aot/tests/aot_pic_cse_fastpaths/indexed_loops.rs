@@ -1,4 +1,4 @@
-use super::{compile_js, verify_aot_parity};
+use super::{compile_js, extract_fn_body, find_fn_id, verify_aot_parity};
 
 #[test]
 fn typed_filter_preserves_aliases_bounds_and_fuel() {

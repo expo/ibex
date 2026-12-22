@@ -68,6 +68,7 @@ pub mod pgo_feedback;
 mod paths;
 pub mod program;
 mod recursive_entry;
+mod regexp_call;
 mod recursive_literal;
 pub mod report;
 pub mod select;

@@ -264,6 +264,7 @@ pub(crate) struct RegExpTrial {
     pub(crate) project: fn(&mut Vm, Value, Value, Value) -> Option<Value>,
     pub(crate) replace: fn(&mut Vm, Value, Value, Value) -> Option<()>,
     pub(crate) split: fn(&mut Vm, Value, Value) -> Option<()>,
+    pub(crate) direct: fn(&mut Vm, u32, Value, [Value; 2], bool) -> Option<Value>,
     pub(crate) scan: fn(&crate::regexp::CompiledRegExp, &[u8], &mut SplitOffsets, &mut SplitOffsets) -> u32,
 }
 
