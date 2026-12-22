@@ -2,6 +2,723 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Interpreter builds on December 20, 2026
+
+The [string writer change](js-engines-m6.md#string-writes-in-the-arm64-interpreter) passed release builds for ARM64 iOS and Android with Exact’s features. The dependency trees matched the preceding builds and excluded the JIT, compiler, Node-API and libuv. The React DOM and Exact shop results are macOS measurements. Neither device has been retimed with this change.
+
+The [Map key scan](js-engines-m6.md#scanning-map-keys-in-the-arm64-interpreter) passed both release VM library builds with Exact’s features listed below. The stripped Android CLI grew by 5,264 bytes to 3,582,312 bytes and retained 16 KiB alignment. We measured execution on the M6 Macs only.
+
+Both release VM libraries passed again with the [edit-distance loop](js-engines-m6.md#byte-backed-edit-distance-in-the-interpreter) and the same feature sets below. The stripped Android CLI grew by 6,208 bytes to 3,577,048 bytes. All load segments retained 16 KiB alignment. This measures the CLI separately from Exact. The MiniSearch timings are from macOS.
+
+With [reuse of completed bytecode checks](js-engines-m6.md#reusing-completed-bytecode-checks-in-the-interpreter), the same iOS and Android library builds passed again. The stripped Android CLI was 3,570,840 bytes with 16 KiB load segment alignment. The CLI size excludes Exact. No new device timings were collected.
+
+We cross-compiled the release VM with [native calls and literal suffixes](js-engines-m6.md#native-calls-and-literal-suffixes-without-a-jit) for `aarch64-apple-ios` and `aarch64-linux-android` with Rust 1.100.1, the iPhoneOS 27.3 SDK and the Android r27b NDK at API level 26. Both dependency trees selected `default`, `host-time-zone`, `laser-vm-simd` and `web-apis` for the VM. They excluded JIT, Node-API, libuv and the Ibex compiler. These checks cover library builds. The new Exact shop measurements were on macOS. The Android device results below still cover the earlier pin.
+
+## Exact at 3f34bf27
+
+[Exact updated both lockfiles](https://github.com/expo/exact/commit/f5af465403a588419edbc24fd94caeecae9633be) to [Ibex `3f34bf27`](https://github.com/expo/ibex/commit/3f34bf271f269bed55fb3bcfb6a7e9ec55186cf5). At [Exact `ddebe9cf`](https://github.com/expo/exact/commit/ddebe9cf638356db510d617293aa036adf70ffd3), we repeated the locked dependency check below. The Ibex packages and features matched the previous pin on both Android targets and the iOS session. All three still exclude the JIT, Node-API, libuv and the compiler. The Pixel timings below are for `eb230598`.
+
+## Android at Exact’s eb230598 pin
+
+**Keep the interpreter on Android for Exact rendering.** In a repeat at the version Exact adopted, the experimental JIT compiled zero functions for the shop page, native React TSX and React server rendering. For these three applications the JIT increased mean peak resident memory by 6.4% on Pixel 5 and 6.8% on Pixel 10a. Elapsed time rose by 3.3% on Pixel 5. The Pixel 10a estimate was +3.1%, with an interval spanning zero.
+
+On the shop page alone, enabling the JIT increased in-app time by 8.7% (+2.1 to +17.7%) and 3.7% (+1.5 to +5.8%), respectively. Across all 13 applications the JIT reduced total elapsed time by 5.0% and 4.0%. MiniSearch and Delaunay/RBush accounted for that gain. With those two workloads removed, elapsed time increased on Pixel 5 and the Pixel 10a result was inconclusive.
+
+[Exact #7223](https://github.com/expo/exact/pull/7223) moved both the workspace and Test262 lockfiles to [Ibex `eb230598`](https://github.com/expo/ibex/commit/eb230598adfbd4f3bef810cd5325392e8a751203). We checked the normal dependencies at the [merged revision](https://github.com/expo/exact/commit/117ec954ad7cee6b7cf87c5dc0d1e24906790c74) with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. We selected `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. Each includes the interpreter with SIMD, host time zones and web APIs. All three exclude the JIT, Node-API, libuv and the compiler.
+
+We repeated the dependency check at [Exact `570d1c4a`](https://github.com/expo/exact/commit/570d1c4a16c5d69a9ba41a264ec96912e099d8be) and [Exact `6c5f3184`](https://github.com/expo/exact/commit/6c5f3184072e4d38832b315f5e840b26880a4a6e). Both lockfiles still pin `eb230598`. The three targets use only `ibex-bc`, `ibex-heap`, `ibex-seam`, `ibex-value` and `ibex-vm` from Ibex, with the same features. The Pixel timings below are from the original measurement at `eb230598`.
+
+| Experimental JIT versus interpreter | Pixel 5, Android 14 | Pixel 10a, Android 16 |
+|---|---:|---:|
+| Shop and React, elapsed | +3.3% (+0.2 to +10.1) | +3.1% (−0.9 to +5.0) |
+| Shop and React, CPU | +1.8% (−1.0 to +8.6) | +3.8% (−0.4 to +5.0) |
+| Shop and React, mean peak RSS | +6.4% (+6.2 to +6.7) | +6.8% (+6.6 to +7.1) |
+| Shop and React, in-app time | +6.2% (+1.8 to +8.7) | +3.7% (−1.6 to +6.7) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.8% (−36.6 to −32.7) | −31.1% (−32.2 to −29.9) |
+| Remaining 11 applications, elapsed | +3.6% (+0.7 to +5.1) | +3.7% (−1.1 to +7.2) |
+| All 13 applications, elapsed | −5.0% (−7.4 to −4.0) | −4.0% (−6.9 to −1.5) |
+| All 13 applications, CPU | −5.3% (−7.9 to −4.1) | −4.6% (−6.7 to −3.2) |
+| All 13 applications, mean peak RSS | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.2) |
+
+### Elapsed time by application at eb230598
+
+The counts come from untimed JIT probes and were identical on the two phones. A negative change favors the JIT.
+
+| Application | Compiled functions | Pixel 5 | Pixel 10a |
+|---|---:|---:|---:|
+| async-sse-pipeline | 0 | −0.5% (−8.6 to +4.6) | +0.7% (−1.7 to +3.3) |
+| css-linter-postcss | 5 | +5.1% (+2.8 to +12.8) | +5.0% (+3.4 to +6.2) |
+| edge-api-hono | 0 | +2.7% (−6.5 to +6.0) | −1.0% (−5.8 to +3.3) |
+| exact3-shop-page | 0 | +8.7% (+0.5 to +17.6) | +1.7% (−1.6 to +3.5) |
+| graphql-engine | 2 | +4.6% (+0.7 to +9.1) | +3.0% (+1.5 to +4.5) |
+| prettier-format-js | 17 | +6.8% (+4.7 to +10.1) | +3.2% (+2.4 to +4.8) |
+| protocols-msgpack-xml-csv | 10 | −4.4% (−7.9 to −1.2) | −4.1% (−4.9 to −3.1) |
+| react-dom-ssr | 0 | +2.1% (−1.8 to +10.3) | +5.1% (+3.0 to +6.8) |
+| react-tsx-native | 0 | +5.5% (−1.7 to +9.2) | +3.2% (+2.2 to +4.8) |
+| search-etl-minisearch | 4 | −33.2% (−34.5 to −31.9) | −23.0% (−23.9 to −22.2) |
+| server-access-log | 0 | +2.2% (−3.4 to +9.7) | +3.1% (+0.5 to +60.2) |
+| server-position-feed | 1 | −0.9% (−4.1 to +4.5) | +1.3% (−1.5 to +7.1) |
+| spatial-delaunay-rbush | 25 | −31.6% (−34.1 to −28.1) | −28.9% (−29.7 to −27.3) |
+
+Both command-line runners used Rust 1.100.1, NDK r29, API 26 and the [December 18 build procedure](#android-interpreter-and-experimental-jit-on-december-18). The JIT runner used two temporary Android changes to enable installation and select the anonymous mapping flags. The stripped interpreter occupied 3,784,816 bytes and matched the interpreter from the previous three-way comparison byte for byte. The JIT build occupied 4,888,240 bytes, an increase of 1,103,424 bytes. These runs measure fresh processes. They leave APK size, frame latency and long-lived sessions unmeasured.
+
+We reused the timer and bytecode from the previous comparison. Each phone ran 36 paired rounds. We shuffled the applications and randomized the engine order per application, reversing it in the next round. All 1,872 timed launches matched the reference answers and fuel. Battery temperatures before rounds ranged from 24.0–24.5 °C on Pixel 5 and 40.5–40.9 °C on Pixel 10a.
+
+Entries show median percentage changes by round with central 95% intervals from 4,000 bootstrap resamples. Groups use sums for elapsed and CPU times, the mean of process peaks for memory and geometric means for in-app timings. The [data under `exactPinEb230598`](results-android-jit-trial.json) include runner hashes and each sample.
+
+## Exact at 37fe55ef
+
+On December 20, both lockfiles at [Exact `25496ac5`](https://github.com/expo/exact/commit/25496ac50bf61fb0b6b98cad5e64c57573d72134) pinned [Ibex `37fe55ef`](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). We checked the normal dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios` with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. All three include the VM with SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+## Android at `37fe55ef`
+
+**Keep the interpreter for Exact rendering.** The experimental JIT compiled zero functions for the shop page, native React TSX and React server rendering on both phones. For those three applications, enabling it raised mean peak resident memory by 6.54% on Pixel 5 and 6.71% on Pixel 10a. Elapsed time rose on Pixel 10a and the Pixel 5 interval includes zero. MiniSearch and Delaunay/RBush accounted for the overall speedup across 13 applications.
+
+We rechecked [Exact `de92cf13`](https://github.com/expo/exact/commit/de92cf136cc90b7bf97f7f3c1c1322d8425bca62) with the locked runtime dependency command above. Both lockfiles still pin [Ibex `37fe55ef`](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). The two Android packages and the iOS session still exclude the JIT, Node-API, libuv and the compiler.
+
+| Experimental JIT versus interpreter at the same pin | Pixel 5, Android 14 | Pixel 10a, Android 16 |
+|---|---:|---:|
+| Shop and React, elapsed | +1.02% (−3.31 to +3.68) | +2.37% (+0.61 to +6.36) |
+| Shop and React, CPU | +0.61% (−3.01 to +3.91) | +1.96% (−1.40 to +6.59) |
+| Shop and React, mean peak RSS | +6.54% (+6.21 to +6.76) | +6.71% (+6.65 to +6.84) |
+| Shop and React, in-app time | +1.98% (−2.81 to +6.70) | +3.69% (+2.53 to +8.45) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.61% (−36.15 to −34.15) | −32.52% (−33.46 to −31.83) |
+| Remaining 11 applications, elapsed | +2.81% (+0.12 to +4.01) | +1.01% (−0.60 to +3.44) |
+| All 13 applications, elapsed | −6.20% (−7.73 to −5.54) | −5.09% (−6.67 to −2.97) |
+| All 13 applications, CPU | −6.32% (−7.75 to −5.51) | −4.92% (−5.82 to −3.04) |
+| All 13 applications, mean peak RSS | +7.57% (+7.47 to +7.72) | +7.14% (+6.96 to +7.23) |
+
+The stripped interpreter runner was byte-for-byte identical to the one at `d35921cb` and occupied 3,773,368 bytes. The experimental JIT runner occupied 4,876,696 bytes, an increase of 1,103,328 bytes. Both used the [December 18 build and timing procedure](#android-interpreter-and-experimental-jit-on-december-18). The launcher accepted two additional runner names. The Android changes that enable the experimental JIT remained outside the shipping runtime.
+
+### ARM64 interpreter changes after the pin
+
+The third build in each application round used the interpreter at [d40c24c1](https://github.com/expo/ibex/commit/d40c24c1427b0eb0a5622653fbecacb6a5e8891f) with the [ARM64 RegExp filter](js-engines-m6.md#checking-two-regexp-prefix-bytes-on-arm64). It includes the [compact JSON record writer](js-engines-m6.md#writing-arrays-of-similar-records). Compared with the pinned interpreter, position-feed execution improved on both phones. The comparisons across the three rendering workloads and across all 13 applications leave the elapsed-time effect uncertain.
+
+| New interpreter versus pinned interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Position feed, in-app time | −7.17% (−9.79 to −2.44) | −4.10% (−5.44 to −1.58) |
+| Position feed, elapsed | −4.02% (−8.05 to −0.74) | −3.08% (−5.12 to −1.73) |
+| Shop and React, elapsed | −2.21% (−5.58 to +2.95) | −3.03% (−6.09 to +2.20) |
+| Shop and React, CPU | −2.29% (−5.30 to +2.84) | −3.42% (−8.52 to −1.00) |
+| Shop and React, mean peak RSS | −0.12% (−0.44 to +0.19) | +0.19% (−0.04 to +0.34) |
+| All 13 applications, elapsed | −0.17% (−1.11 to +2.64) | −1.19% (−2.30 to +1.08) |
+| Fixed RegExp, CPU | −2.84% (−5.95 to −0.98) | −3.60% (−3.91 to −3.00) |
+| Fixed RegExp, CPU versus d40c24c1 alone | −2.60% (−3.63 to −1.64) | −1.51% (−2.22 to −0.84) |
+
+For the separate fixed RegExp comparison, we ran three interpreter builds on each phone. Adding the filter to `d40c24c1` changed the stripped runner size from 3,784,560 to 3,784,816 bytes. Both builds and the pinned interpreter charged 356,668,085 fuel units on each run.
+
+Each phone ran 36 application rounds and 18 RegExp rounds. We shuffled the applications and used all six engine orders once per workload in each six-round block. Across both phones, 2,808 timed application launches and 108 timed RegExp launches matched the expected results and paired fuel counts. Battery temperatures before rounds ranged from 25.2–25.7 °C on Pixel 5 and 36.2–38.0 °C on Pixel 10a.
+
+Entries show median percentage changes by round and central 95% intervals from 4,000 bootstrap resamples. Groups use sums for elapsed and CPU times, the mean of process peaks for memory and geometric means for in-app timings. The [data under `exactPin37fe55ef`](results-android-jit-trial.json) include runner hashes and each fresh-process sample. These command-line runs leave APK size, frame latency and long-lived sessions unmeasured.
+
+## Android after Exact updated to d35921cb
+
+**Keep the interpreter on Android.** [Exact #6996](https://github.com/expo/exact/pull/6996) updated both lockfiles to [Ibex `d35921cb`](https://github.com/expo/ibex/commit/d35921cbd35b9859e72d8d1b95127e56ab347948). At [Exact `b21de897`](https://github.com/expo/exact/commit/b21de897fa4a3a6a748cbbe089b194b3d4c100f6), the locked runtime trees for both Android packages and the iOS session still include SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+The shop page, native React TSX and React server rendering each compiled zero functions on both phones. Enabling the JIT increased mean peak resident memory for those three workloads by about 7% on both phones, with no clear benefit in elapsed time. Across all 13 applications the JIT saved time, driven by MiniSearch and Delaunay/RBush. Removing those two left no clear elapsed-time difference on either phone.
+
+On the **Exact shop page alone**, the median process peak rose from 9,562 to 10,264 KiB on Pixel 5 and from 10,256 to 10,930 KiB on Pixel 10a. The median paired increases were 7.4% (6.9 to 7.7) and 6.8% (6.2 to 7.3). Elapsed time changed by +16.1% (−4.3 to +86.9) and +0.1% (−6.8 to +1.8). The Pixel 5 run in particular leaves considerable uncertainty about latency.
+
+We repeated the [locked dependency check](#android-interpreter-and-experimental-jit-on-december-18) at [Exact `af85d555`](https://github.com/expo/exact/commit/af85d5556f6c4d68771b6974403001cd9237c93a). Both lockfiles still pin `d35921cb`, and the three mobile targets retain the same VM features and exclusions. These figures use the same 36 paired rounds per phone.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +1.5% (−9.2 to +10.4) | +1.7% (−1.9 to +4.9) |
+| Exact shop and React, total CPU time | −1.5% (−11.1 to +11.0) | +2.2% (−1.7 to +5.1) |
+| Exact shop and React, mean peak resident memory | +6.7% (+6.4 to +6.8) | +6.8% (+6.6 to +7.1) |
+| Exact shop and React, in-app time | +11.8% (−3.7 to +26.8) | +3.9% (+0.2 to +5.8) |
+| MiniSearch and Delaunay/RBush, in-app time | −31.1% (−35.8 to −24.0) | −30.9% (−31.8 to −27.8) |
+| Remaining 11 applications, in-app time | +1.7% (−2.1 to +7.4) | −1.8% (−3.0 to +1.7) |
+| Remaining 11 applications, total elapsed time | +3.1% (−1.4 to +6.2) | −0.6% (−3.4 to +1.0) |
+| All 13 applications, total elapsed time | −3.0% (−8.7 to −1.4) | −7.0% (−8.7 to −4.1) |
+| All 13 applications, total CPU time | −6.6% (−8.6 to −2.5) | −5.4% (−8.4 to −3.2) |
+| All 13 applications, mean peak resident memory | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.3) |
+
+The stripped interpreter runner was byte-for-byte identical to the `fc1c13a4` runner (3,773,368 bytes). The experimental JIT runner was 4,874,536 bytes, an increase of 1,101,168 bytes. These are CLI measurements with SIMD and web APIs. The runners omit the host time zone feature. They measure fresh processes, so they cannot establish APK size, frame times or performance in a long-lived session.
+
+We repeated the same groups and 13 bytecode inputs with a new seed on each device. In each two-round block we randomized engine order per application and reversed it for the second round. Both phones completed 36 paired rounds. All 1,872 timed launches matched the expected answers and fuel. Battery temperatures ranged from 24.7–25.3 °C on Pixel 5 and 40.6–40.9 °C on Pixel 10a.
+
+Entries show the median change across rounds and a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison uses the geometric mean of application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinD35921cb` in the [per-launch data](results-android-jit-trial.json).
+
+### Android elapsed time and memory by application
+
+On both phones, only **MiniSearch, Delaunay/RBush and protocol parsing** had lower elapsed time with the JIT and a 95% interval below zero. PostCSS took longer with the JIT on both. On the Pixel 10a both React workloads also took longer, even though neither compiled a function. These application-level intervals are descriptive and have no correction for multiple comparisons.
+
+The table uses the same 36 paired rounds per phone at `d35921cb`. Each time cell shows the median percentage change in fresh-process elapsed time with the experimental JIT enabled and the 95% interval. Memory is the median paired change in peak RSS. The function count comes from the separate JIT probe. All changes are relative to the interpreter.
+
+| Application | Compiled functions | Pixel 5 time | Pixel 10a time | Pixel 5 memory | Pixel 10a memory |
+|---|---:|---:|---:|---:|---:|
+| exact3-shop-page | 0 | +16.1% (−4.3 to +86.9) | +0.1% (−6.8 to +1.8) | +7.4% | +6.8% |
+| react-tsx-native | 0 | +3.6% (−9.7 to +19.1) | +3.0% (+0.8 to +5.0) | +6.0% | +6.8% |
+| react-dom-ssr | 0 | +1.3% (−16.6 to +12.1) | +4.4% (+2.2 to +6.1) | +6.6% | +6.8% |
+| async-sse-pipeline | 0 | +10.3% (−9.7 to +31.1) | +0.9% (−14.1 to +2.7) | +4.0% | +3.1% |
+| css-linter-postcss | 5 | +15.4% (+2.3 to +27.7) | +5.5% (+4.7 to +8.0) | +9.4% | +8.6% |
+| edge-api-hono | 0 | −5.6% (−12.8 to +4.6) | −2.0% (−21.9 to +0.4) | +4.7% | +4.0% |
+| graphql-engine | 2 | +4.1% (−1.1 to +9.7) | +3.2% (−0.1 to +4.5) | +9.6% | +8.6% |
+| prettier-format-js | 17 | +3.3% (−1.4 to +8.5) | +3.2% (+0.9 to +4.4) | +7.0% | +6.5% |
+| protocols-msgpack-xml-csv | 10 | −8.4% (−15.0 to −4.9) | −4.9% (−5.5 to −3.0) | +8.5% | +8.1% |
+| search-etl-minisearch | 4 | −30.9% (−34.7 to −26.5) | −23.4% (−24.5 to −22.6) | +9.1% | +9.2% |
+| server-access-log | 0 | −1.9% (−11.9 to +29.1) | −1.1% (−3.4 to +1.5) | +3.5% | +3.3% |
+| server-position-feed | 1 | +0.8% (−22.9 to +24.3) | +1.7% (−1.2 to +2.7) | +7.2% | +5.2% |
+| spatial-delaunay-rbush | 25 | −23.7% (−34.2 to −13.3) | −27.7% (−28.7 to −19.7) | +15.7% | +15.5% |
+
+On December 20 we checked [Exact `bc0577a4`](https://github.com/expo/exact/commit/bc0577a409754a78848e5643734fe474ea613b6b) using the [locked dependency command](#android-interpreter-and-experimental-jit-on-december-18). Both lockfiles still pin `d35921cb`. After normalizing checkout paths, the two Android runtime trees and the iOS session tree matched the previous check at `ad735ef6` line for line. All three exclude JIT, Node-API, libuv and the compiler.
+
+## Android at Exact’s Ibex pin on December 19
+
+**Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
+
+[Exact `d406b25c`](https://github.com/expo/exact/commit/d406b25c333dd73d9016b7ec9d51f2c050181ef1) pins this revision in both lockfiles. We checked the two Android packages and the iOS session using the locked dependency command below. All three kept host time zones, SIMD and web APIs and excluded the JIT, Node-API, libuv and the compiler. We also resolved the same runtime trees at [the proposed `d35921cb` pin](https://github.com/expo/exact/pull/6996). Only the Ibex revision changed.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +4.4% (−2.9 to +13.8) | +5.2% (+0.5 to +7.7) |
+| Exact shop and React, total CPU time | +5.1% (+1.1 to +12.3) | +4.9% (+1.1 to +7.0) |
+| Exact shop and React, mean peak resident memory | +6.6% (+6.3 to +6.7) | +6.7% (+6.7 to +6.9) |
+| Exact shop and React, in-app time | +3.9% (−0.2 to +13.4) | +5.1% (−0.1 to +6.9) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.4% (−37.1 to −33.5) | −30.9% (−32.7 to −29.4) |
+| Remaining 11 applications, in-app time | +2.8% (−0.1 to +7.8) | +1.2% (−1.5 to +6.1) |
+| Remaining 11 applications, total elapsed time | +3.5% (+0.6 to +7.4) | +1.2% (−1.3 to +4.3) |
+| All 13 applications, total elapsed time | −5.7% (−8.3 to −3.0) | −4.2% (−7.8 to −3.0) |
+| All 13 applications, total CPU time | −6.2% (−8.0 to −2.4) | −4.8% (−7.6 to −2.9) |
+| All 13 applications, mean peak resident memory | +7.5% (+7.4 to +7.6) | +7.1% (+7.0 to +7.2) |
+
+The stripped interpreter runner was 3,773,368 bytes. The JIT runner was 4,872,456 bytes, an increase of 1,099,088 bytes. We reused the December 18 CLI build options, timer and 13 bytecode files. Both builds enabled web APIs and SIMD. The command-line runners omit Exact’s host time zone feature. These fresh-process measurements cannot establish the APK size difference, frame times or performance in a long-lived session.
+
+We chose the groups before the repeat. The rendering group is a subset of the 11 applications left after excluding MiniSearch and Delaunay/RBush. Each phone ran 36 paired rounds. With a new seed per phone, we randomized engine order per application at the start of each two-round block and reversed it in the second round. All 1,872 timed launches matched the reference answers and paired fuel counts. We discarded an interrupted attempt on both phones when the host ran out of disk space. We streamed the complete repeat to a separate machine. Battery temperatures were 23.9–24.2 °C on Pixel 5 and 41.1–41.3 °C on Pixel 10a.
+
+Entries show the median change across rounds, with a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison takes the geometric mean of the application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinRepeat` in the [per-launch data](results-android-jit-trial.json) for all 13 applications.
+
+## V8 Benchmark Suite v7 on four physical devices, December 19
+
+The development interpreter scored **2.49× QuickJS**. Its score changed by **+1.1%** relative to stock JIT-less Ibex on the [V8 3.29.81 suite](https://github.com/v8/v8/tree/cd697a038d173b960e8a1b3c8867fb2b19cd80bf/benchmarks). Higher scores are better. Parentheses show multiples of QuickJS on the same device.
+
+| Device | JIT-less Ibex | JIT-less `f94cace0` | Change | Ibex AOT | Hermes | QuickJS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2,116 (2.58×) | 2,130 (2.60×) | -0.7% | 3,722 (4.54×) | 1,218 (1.49×) | 820 (1.00×) |
+| Pixel 10a | 1,851 (2.63×) | 1,851 (2.63×) | +0.0% | 3,537 (5.02×) | 983 (1.39×) | 705 (1.00×) |
+| iPad Pro | 4,906 (2.36×) | 4,799 (2.31×) | +2.2% | 10,659 (5.13×) | 3,011 (1.45×) | 2,079 (1.00×) |
+| iPhone SE | 3,774 (2.39×) | 3,665 (2.32×) | +3.0% | 7,925 (5.02×) | 2,313 (1.47×) | 1,578 (1.00×) |
+| Geometric mean | 2.49× | 2.46× | +1.1% | 4.92× | 1.45× | 1.00× |
+
+Each phone and tablet used normal OS scheduling. Each of the five completing engines ran once in each of five blocks. Each engine occupied all five positions once. Every trial used a fresh process and the original driver’s eight timed tests. We took the median of its five printed suite scores, then divided by the corresponding QuickJS median. Each device has equal weight. No full-suite trials crossed the rejection thresholds.
+
+The Pixel 10a changed speed during the test. QuickJS ranged from 694–1,445, stock JIT-less Ibex from 1,841–3,941 and the development interpreter from 1,847–1,853. The faster runs occurred late in the series. We kept every accepted run. CPU frequency and core placement can affect these scores, and this run cannot distinguish their contributions.
+
+The JIT-less candidate is the working build at the start of this rerun, with the interpreter changes applied to `f94cace0` for a matched comparison. Later experiments are excluded. Both JIT-less builds used the same PGO inputs. All Ibex builds used a 512 MiB heap limit and allowed prototype edits for DeltaBlue. Ibex AOT at `f94cace0` compiled 810 of 811 functions. The top-level script ran in the interpreter. Hermes 260318099.0.9 and QuickJS 2026-06-04 used the same runtimes as the December 19 Exact and React Native comparison.
+
+One’s Bun AOT 1.4.6 failed on all four devices before scoring. DeltaBlue adds `inheritsFrom` to `Object.prototype`, which the compiled executable makes read-only. In a **separate modified run**, we moved that helper to a standalone function and changed six setup calls. This alters the prototype visible to the suite. The five-run medians were Pixel 5 18,366, Pixel 10a 34,186, iPad Pro 50,275, iPhone SE 37,468. They are excluded from the original comparison.
+
+### Fixed-core sensitivity check on Android
+
+We repeated the five-engine rotation on each Pixel with every benchmark process restricted to CPU 7. Each launch checked the allowed CPU list. The device still controlled clock speed and temperature. These 50 scores form a separate comparison with their own QuickJS baselines. On Pixel 10a, the five JIT-less runs ranged from 3,253–4,268. The median rose from 1,851 to 4,238 on CPU 7. The phone also ran cooler through much of the repeat, so the change cannot be attributed solely to CPU placement.
+
+| Device | JIT-less Ibex | JIT-less `f94cace0` | Change | Ibex AOT | Hermes | QuickJS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2,115 (2.58×) | 2,129 (2.60×) | -0.7% | 3,715 (4.53×) | 1,194 (1.46×) | 820 (1.00×) |
+| Pixel 10a | 4,238 (2.69×) | 3,957 (2.52×) | +7.1% | 8,136 (5.17×) | 2,122 (1.35×) | 1,573 (1.00×) |
+
+### Change in JIT-less score by test
+
+Each cell compares the median score for one test against the stock interpreter. These percentages use the individual tests. The overall score above comes directly from the suite.
+
+| Test | Pixel 5 | Pixel 10a | iPad Pro | iPhone SE | All four |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | -3.2% | -2.0% | -0.7% | +0.8% | -1.3% |
+| DeltaBlue | +1.9% | +7.8% | +7.9% | +12.7% | +7.5% |
+| Crypto | -0.4% | +2.5% | +7.8% | +7.9% | +4.4% |
+| RayTrace | -3.2% | -3.5% | -1.6% | -1.0% | -2.3% |
+| EarleyBoyer | -2.2% | -1.2% | -0.5% | -0.6% | -1.1% |
+| RegExp | +4.1% | +5.2% | +2.9% | +2.2% | +3.6% |
+| Splay | -1.5% | -1.0% | -0.5% | -0.7% | -0.9% |
+| NavierStokes | -0.9% | -6.9% | +4.7% | +5.6% | +0.5% |
+
+[Download the complete results](timings-v8-v7-mobile-20261219.tar.gz) including an offline report, trial order, thermal readings, scores, medians and SHA-256 hashes. The inputs follow [the existing driver](v8-v7.mjs). This suite measures JavaScript execution separately from the Exact and React Native replays.
+
+## Exact and React Native on four physical devices, December 19
+
+[Explore the results](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/) · [Summary CSV](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/summary-f94cace0.csv) · [Individual rounds](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/rounds-f94cace0.csv) · [Measurements, hashes and reproduction steps](timings-exact-rn-mobile.tar.gz) · [Mac interpreter results](#jit-less-interpreter-on-m1-max-december-19)
+
+With **QuickJS at 1.00×**, JIT-less Ibex achieved **2.42×** throughput overall. It led QuickJS on 32 of the 32 device and workload pairs. One’s Bun AOT led the five engines on 27 pairs. The five Exact cases and three React cases use the [same inputs and replay units](#what-the-tests-execute) as on December 18.
+
+We rebuilt the compiler and both production Ibex runtimes at [f94cace0](https://github.com/expo/ibex/commit/f94cace0c960dddc95e256d242babc54fd7ec644) after Ibex AOT started passing arguments in registers and reading captures at their use sites. The bytecode matched the earlier run exactly. All eight C outputs changed. Two emissions agreed byte for byte. The C11 AOT build compiled 832 of 833 functions. The Fabric initializer still ran in the interpreter. The two JIT-less builds used the same training profiles as before. LLVM discarded some counters after control flow changed.
+
+### Paired throughput relative to QuickJS
+
+Higher is better. For each batch, divide the QuickJS time by the engine time. Take the geometric mean, weighting each workload and device equally. Parentheses show 95% intervals from 4,000 bootstrap samples of whole rounds on the same device. The primary comparison used the OS scheduler, 36 balanced rounds, the same six engine positions and the same output checks. The local development build occupied the sixth position.
+
+| Device | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2.66× (2.65–2.67) | 3.38× (3.36–3.40) | 1.70× (1.69–1.70) | 1.00× | 14.35× (14.19–14.47) |
+| Pixel 10a | 2.22× (2.15–2.29) | 2.75× (2.62–2.86) | 1.52× (1.50–1.54) | 1.00× | 7.33× (6.65–8.02) |
+| iPad Pro | 2.35× (2.31–2.39) | 3.45× (3.37–3.52) | 1.63× (1.61–1.64) | 1.00× | 13.95× (13.46–14.40) |
+| iPhone SE | 2.45× (2.43–2.47) | 3.58× (3.54–3.61) | 1.69× (1.68–1.70) | 1.00× | 15.19× (14.99–15.40) |
+| All devices | 2.42× | 3.27× | 1.63× | 1.00× | 12.22× |
+| Exact | 2.26× | 3.07× | 1.64× | 1.00× | 13.98× |
+| React and RN | 2.70× | 3.64× | 1.62× | 1.00× | 9.77× |
+
+### Median milliseconds per replay
+
+Lower is better. Each Vim replay covers 53 keystrokes. Throughput uses all paired batches, so the ratio of these medians can differ from the published throughput ratio.
+
+**Pixel 5**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.7292 | 0.6679 | 2.5307 | 3.2896 | 0.8050 |
+| List height index | 76.4900 | 67.2744 | 104.9576 | 169.1232 | 4.5088 |
+| Spring and drag | 43.0756 | 54.9783 | 45.0133 | 76.0737 | 5.8148 |
+| Typed feed | 16.9144 | 6.5749 | 17.0308 | 34.5176 | 0.9649 |
+| Vim trace | 0.0594 | 0.0492 | 0.0868 | 0.1926 | 0.0095 |
+| TSX dashboard | 27.8044 | 22.6648 | 63.1456 | 90.5943 | 12.2462 |
+| RN list window | 14.0591 | 9.4398 | 21.5713 | 36.8300 | 2.5518 |
+| RN Fabric cart | 12.1990 | 11.8942 | 18.7519 | 31.4785 | 3.0336 |
+
+**Pixel 10a**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 1.1547 | 1.0595 | 2.7478 | 3.6731 | 1.6494 |
+| List height index | 80.3813 | 69.7998 | 126.8037 | 168.3063 | 7.3672 |
+| Spring and drag | 46.6571 | 55.9617 | 48.4740 | 75.9124 | 5.7580 |
+| Typed feed | 17.8323 | 7.1047 | 19.3823 | 31.6412 | 1.3527 |
+| Vim trace | 0.0697 | 0.0557 | 0.0980 | 0.2033 | 0.0202 |
+| TSX dashboard | 27.7297 | 21.1238 | 72.2369 | 98.0469 | 22.2813 |
+| RN list window | 14.1285 | 10.7148 | 24.8984 | 36.1370 | 4.3506 |
+| RN Fabric cart | 14.0128 | 12.2525 | 22.2365 | 36.4094 | 5.0071 |
+
+**iPad Pro**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.2761 | 0.2267 | 0.9388 | 1.2628 | 0.2469 |
+| List height index | 34.8115 | 26.7201 | 41.1741 | 67.1859 | 3.3486 |
+| Spring and drag | 22.5248 | 23.2533 | 19.1789 | 29.4711 | 2.2943 |
+| Typed feed | 9.1887 | 2.8399 | 8.5637 | 12.9903 | 0.4433 |
+| Vim trace | 0.0227 | 0.0151 | 0.0333 | 0.0729 | 0.0024 |
+| TSX dashboard | 10.2750 | 7.1454 | 23.4132 | 34.4397 | 3.1772 |
+| RN list window | 5.0113 | 3.2727 | 7.6235 | 14.1543 | 1.0241 |
+| RN Fabric cart | 5.2200 | 3.3903 | 7.0526 | 12.9245 | 0.7406 |
+
+**iPhone SE**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.3542 | 0.2940 | 1.1982 | 1.7266 | 0.3137 |
+| List height index | 45.2507 | 38.2040 | 52.9672 | 87.1043 | 3.9614 |
+| Spring and drag | 30.8462 | 29.8176 | 26.1040 | 39.3172 | 3.1076 |
+| Typed feed | 11.5467 | 4.0310 | 10.4454 | 16.5758 | 0.5601 |
+| Vim trace | 0.0277 | 0.0186 | 0.0416 | 0.0995 | 0.0034 |
+| TSX dashboard | 13.7680 | 9.7620 | 30.8726 | 47.7905 | 4.3422 |
+| RN list window | 6.5604 | 4.3206 | 9.7768 | 17.9580 | 1.2624 |
+| RN Fabric cart | 6.8928 | 4.6208 | 9.0967 | 16.7054 | 0.9849 |
+
+### CPU placement and heat
+
+The separate Pixel comparison pinned each process to CPU 7 for 24 fresh rounds. It contributes no observations to the table for the OS scheduler.
+
+| Device | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2.70× (2.70–2.71) | 3.47× (3.46–3.47) | 1.70× (1.70–1.71) | 1.00× | 15.47× (15.39–15.54) |
+| Pixel 10a | 2.12× (2.07–2.19) | 2.61× (2.52–2.73) | 1.66× (1.64–1.69) | 1.00× | 8.41× (7.82–9.21) |
+
+All devices finished. Five iPhone SE groups reached the thermal limit. We discarded them and reran each entire group in the original order. All other accepted groups stayed below the discard thresholds. Both Pixels used a persistent ADB connection and a fresh process per engine throughout the run. We added cooling time between groups on the Pixel 10a and SE.
+
+The Pixel 10a sped up late in the OS-scheduled run. Looking separately at the first 24 and final 12 complete rounds, JIT-less Ibex scored 2.37× and 1.95× relative to QuickJS, and One scored 8.90× and 4.98×. The cause is uncertain. All 36 rounds count. Compare versions cautiously because execution conditions can change across runs.
+
+### Development build in the same six positions
+
+The [development build](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/?dev=1) scored 3.09× relative to QuickJS. Against the stock interpreter in the same groups, it reached 1.28× overall, 1.42× on Exact and 1.07× on React. It ran Spring more slowly than stock on both Apple devices. The measurements here preserve the build tested throughout the five-engine comparison.
+
+Run `python3 quickjs_report.py` in the archive to reproduce the public tables. The December 19 study is under `latest/`. The two earlier studies and the paired interpreter comparison are in their original directories. Archive SHA-256 is `775a28457bf52e375cb8558451cf8532ba5e50a0cac95f187df18a5ddeef4663`.
+
+### Follow-up on one-argument method calls, December 19
+
+The Spring regression on Apple came from a paired stack store in the property call handler. We measured eight versions of the interpreter on each Apple device in eight shuffled, balanced rounds. Replacing just that store with two 8-byte stores reduced median batch time from 396.6 to 220.9 ms on iPad Pro and from 508.3 to 306.7 ms on iPhone SE. The JavaScript results matched every time. Changing the caller’s stack layout also removed the slowdown, so avoid extrapolating the cost of this instruction to a different build.
+
+The C change reads the argument register after property lookup and gives the number formatter its own addressable copy. A second run compared four JIT-less builds over all eight workloads on all four devices. Each workload ran for 24 fresh, balanced rounds under the OS scheduler. All 768 groups passed the output and thermal checks. The figures below use **stock JIT-less Ibex at f94cace0 as 1.00×**. These rounds did not include QuickJS.
+
+The development build with both changes reached **1.32×** overall, 1.49× on the five Exact workloads and 1.09× on the three React workloads. The typed feed exceeded 2× on every device. Shop page was within 3% of stock on every device and slower on both Pixels.
+
+| Workload | Pixel 5 | Pixel 10a | iPad Pro | iPhone SE | Overall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All eight | 1.34× | 1.22× | 1.37× | 1.37× | 1.32× |
+| Shop page | 0.98× | 0.97× | 1.02× | 1.03× | 1.00× |
+| List height index | 1.13× | 1.06× | 1.19× | 1.18× | 1.14× |
+| Spring and drag | 1.65× | 1.46× | 1.61× | 1.55× | 1.57× |
+| Typed feed | 3.43× | 2.38× | 4.06× | 4.29× | 3.45× |
+| Vim trace | 1.21× | 1.13× | 1.24× | 1.19× | 1.19× |
+| TSX dashboard | 1.11× | 1.08× | 1.08× | 1.10× | 1.09× |
+| RN list window | 1.21× | 1.10× | 1.11× | 1.12× | 1.13× |
+| RN Fabric cart | 1.05× | 1.02× | 1.04× | 1.05× | 1.04× |
+
+| Device | Both changes vs stock | Both changes vs the earlier development build |
+| --- | ---: | ---: |
+| Pixel 5 | 1.34× (1.33–1.36) | 1.00× (1.00–1.01) |
+| Pixel 10a | 1.22× (1.20–1.24) | 1.01× (0.99–1.02) |
+| iPad Pro | 1.37× (1.31–1.43) | 1.09× (1.05–1.13) |
+| iPhone SE | 1.37× (1.35–1.39) | 1.08× (1.06–1.09) |
+
+Intervals use 4,000 bootstrap samples of whole rounds. The archive includes the checked groups, variant patches, manifests and two analysis scripts under `call-argument/`. Run `python3 compare.py` for the full follow-up and `python3 check-spring.py` for the Spring diagnostic.
+
+### Follow-up on indexed sums, December 19
+
+With the later property lookup and a shortcut for bounded sums over typed records, the JIT-less development build reached **1.39×** the throughput of stock JIT-less Ibex at f94cace0. The five Exact workloads averaged 1.60× and the three React workloads averaged 1.09×. The geometric mean gives each device and workload equal weight. The overall 2× target remains open. Only the typed feed cleared 2× on all four devices.
+
+We ran 24 new rounds per device and workload, balancing the four interpreters for order and immediate predecessor. All 768 groups passed the result and temperature checks. This comparison uses **stock JIT-less Ibex at 1.00×**. It has no QuickJS arm and uses independent observations from the public five-engine table.
+
+| Workload | Pixel 5 | Pixel 10a | iPad Pro | iPhone SE | Overall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All eight | 1.39× | 1.33× | 1.42× | 1.42× | 1.39× |
+| Shop page | 1.00× | 1.11× | 1.04× | 1.04× | 1.05× |
+| List height index | 1.46× | 1.33× | 1.53× | 1.53× | 1.46× |
+| Spring and drag | 1.66× | 1.53× | 1.60× | 1.53× | 1.58× |
+| Typed feed | 3.43× | 3.08× | 4.08× | 4.29× | 3.69× |
+| Vim trace | 1.20× | 1.14× | 1.24× | 1.20× | 1.19× |
+| TSX dashboard | 1.10× | 1.09× | 1.10× | 1.10× | 1.10× |
+| RN list window | 1.23× | 1.12× | 1.12× | 1.12× | 1.15× |
+| RN Fabric cart | 1.04× | 1.03× | 1.04× | 1.05× | 1.04× |
+
+The shortcut checks the live view, index and method before computing a bounded sum. It can return an argument early on a matching record field. To isolate this change, compare the new build with the property-call fix alone in the **same rounds**. The list height index averaged 1.29× in this comparison. The shop page on Pixel 5 was within 0.2% of stock.
+
+| Device | All eight vs stock | All eight vs previous build | List height index vs previous build |
+| --- | ---: | ---: | ---: |
+| Pixel 5 | 1.39× (1.38–1.40) | 1.05× (1.04–1.06) | 1.35× (1.32–1.38) |
+| Pixel 10a | 1.33× (1.32–1.34) | 1.04× (1.03–1.05) | 1.25× (1.25–1.26) |
+| iPad Pro | 1.42× (1.38–1.46) | 1.03× (1.00–1.07) | 1.28× (1.26–1.29) |
+| iPhone SE | 1.42× (1.39–1.44) | 1.03× (1.01–1.06) | 1.29× (1.26–1.32) |
+
+The 95% intervals use 4,000 whole-round resamples per device. Run `python3 compare.py` in `indexed-sum/` in the [archive](timings-exact-rn-mobile.tar.gz) to reproduce the figures, including per-workload median batch times. The same directory contains the four raw timing files, build hashes and source patch.
+
+## Exact and React Native on four physical devices, December 18
+
+[Explore the December 18 timings](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/?rev=5719c67d) or [download the measurements, hashes and reproduction steps](timings-exact-rn-mobile.tar.gz).
+
+The chart and five-engine tables use **QuickJS at 1.00×**. The rates and 95% intervals use paired QuickJS times for every round. Across four devices the results were **2.34× for JIT-less Ibex, 3.05× for Ibex AOT, 1.67× for Hermes and 11.98× for One’s Bun AOT**. JIT-less Ibex led QuickJS on all 32 device and workload pairs. Run `python3 quickjs_report.py` in the archive to reproduce the [summary CSV](https://ibex-mobile-benchmarks.silkyhippo2048.chatgpt.site/summary-5719c67d.csv).
+
+On eight workloads, **JIT-less Ibex reached 1.40× the throughput of Hermes** with normal OS scheduling. Ibex AOT reached 1.83×, QuickJS 0.60× and One’s Bun AOT 7.19×. Each device and workload has equal weight. JIT-less Ibex led Hermes in 26 of 32 workload and device pairs. Its throughput relative to Hermes averaged 1.34× on the five Exact workloads and 1.52× on the three React workloads.
+
+The test used a Pixel 5 on Android 14, Pixel 10a on Android 16, 12.9-inch iPad Pro (5th generation, M1) on iPadOS 27.2.1 and iPhone SE (2nd generation) on iOS 27.2.1. The primary results use [5719c67d](https://github.com/expo/ibex/commit/5719c67d58053a4dc6af2d0dee730b469182275c). An earlier comparison at [cf108830](https://github.com/expo/ibex/commit/cf10883093fd86232b85c5290309a39f94f2ade4) finished as the new adaptive nursery for AOT landed. We repeated all four devices with the changed runtime and the same inputs. The site and archive keep each study separate.
+
+### Throughput relative to QuickJS
+
+Divide the QuickJS time by each engine’s time for the same batch. Higher scores mean greater throughput. Each workload has equal weight. Parentheses give 95% intervals from resampling whole rounds.
+
+| Device | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2.28× (2.19–2.38) | 2.85× (2.71–3.00) | 1.83× (1.78–1.88) | 1.00× | 11.26× (10.61–11.94) |
+| Pixel 10a | 2.26× (2.22–2.30) | 2.70× (2.65–2.75) | 1.52× (1.50–1.54) | 1.00× | 8.54× (8.37–8.73) |
+| iPad Pro | 2.35× (2.31–2.39) | 3.29× (3.23–3.36) | 1.63× (1.61–1.64) | 1.00× | 14.00× (13.54–14.42) |
+| iPhone SE | 2.46× (2.44–2.47) | 3.40× (3.36–3.44) | 1.70× (1.68–1.71) | 1.00× | 15.28× (15.02–15.53) |
+
+| Group and device | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT | AOT / JIT-less Ibex |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exact, Pixel 5 | 2.43× | 2.93× | 1.89× | 1.00× | 13.32× | 1.20× |
+| Exact, Pixel 10a | 2.17× | 2.66× | 1.57× | 1.00× | 10.58× | 1.22× |
+| Exact, iPad Pro | 2.14× | 3.09× | 1.60× | 1.00× | 14.91× | 1.44× |
+| Exact, iPhone SE | 2.25× | 3.18× | 1.67× | 1.00× | 16.41× | 1.42× |
+| React and RN, Pixel 5 | 2.06× | 2.72× | 1.73× | 1.00× | 8.52× | 1.32× |
+| React and RN, Pixel 10a | 2.40× | 2.77× | 1.45× | 1.00× | 5.98× | 1.16× |
+| React and RN, iPad Pro | 2.75× | 3.67× | 1.68× | 1.00× | 12.62× | 1.33× |
+| React and RN, iPhone SE | 2.85× | 3.80× | 1.75× | 1.00× | 13.55× | 1.33× |
+
+### Median milliseconds per replay
+
+Lower is better. Bold marks the lowest observed median, including close results. Each Vim replay covers 53 keys. The ratios above compare paired times and can differ from ratios of the medians below.
+
+**Pixel 5**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.681 | **0.677** | 2.424 | 3.253 | 0.806 |
+| List height index | 75.938 | 68.034 | 104.880 | 168.072 | **10.808** |
+| Spring and drag | 42.605 | 54.497 | 44.663 | 76.130 | **5.673** |
+| Typed feed | 16.894 | 6.175 | 17.318 | 34.539 | **0.931** |
+| Vim trace | 0.0555 | 0.0460 | 0.0872 | 0.193 | **0.0088** |
+| TSX dashboard | 28.152 | 22.763 | 63.253 | 89.873 | **12.833** |
+| RN list window | 14.739 | 9.234 | 21.372 | 35.635 | **2.378** |
+| RN Fabric cart | 18.030 | 16.557 | 17.401 | 31.500 | **2.866** |
+
+**Pixel 10a**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 1.440 | **1.304** | 2.829 | 4.618 | 1.791 |
+| List height index | 84.480 | 75.744 | 129.456 | 170.244 | **9.390** |
+| Spring and drag | 50.409 | 59.112 | 51.199 | 78.840 | **8.871** |
+| Typed feed | 20.340 | 9.364 | 21.146 | 33.844 | **1.512** |
+| Vim trace | 0.0994 | 0.0804 | 0.103 | 0.247 | **0.0209** |
+| TSX dashboard | 33.383 | 25.355 | 73.505 | 99.572 | **24.981** |
+| RN list window | 20.011 | 16.373 | 30.056 | 41.161 | **5.058** |
+| RN Fabric cart | 21.506 | 24.277 | 22.479 | 39.617 | **5.901** |
+
+**iPad Pro**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.276 | 0.249 | 0.934 | 1.262 | **0.246** |
+| List height index | 34.899 | 26.867 | 41.298 | 67.160 | **3.353** |
+| Spring and drag | 22.492 | 23.656 | 19.241 | 29.423 | **2.305** |
+| Typed feed | 9.179 | 2.717 | 8.548 | 13.000 | **0.445** |
+| Vim trace | 0.0227 | 0.0155 | 0.0334 | 0.0728 | **0.0025** |
+| TSX dashboard | 10.301 | 6.882 | 23.339 | 34.413 | **3.177** |
+| RN list window | 5.031 | 3.369 | 7.627 | 14.122 | **1.025** |
+| RN Fabric cart | 5.228 | 4.666 | 7.022 | 12.900 | **0.735** |
+
+**iPhone SE**
+
+| Workload | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shop page | 0.375 | **0.303** | 1.251 | 1.772 | 0.324 |
+| List height index | 51.581 | 47.250 | 60.590 | 98.104 | **4.740** |
+| Spring and drag | 34.982 | 33.333 | 30.036 | 45.129 | **3.361** |
+| Typed feed | 12.828 | 4.317 | 11.442 | 18.783 | **0.648** |
+| Vim trace | 0.0295 | 0.0209 | 0.0444 | 0.101 | **0.0035** |
+| TSX dashboard | 15.037 | 10.702 | 35.462 | 52.363 | **4.760** |
+| RN list window | 6.947 | 4.701 | 10.122 | 19.123 | **1.353** |
+| RN Fabric cart | 7.183 | 6.433 | 9.383 | 17.413 | **1.015** |
+
+### Android CPU scheduling check
+
+A separate 24 rounds on each Pixel restricted each benchmark process to CPU 7 with `taskset 80`. The unpinned results above use the default OS scheduler. The two experiments use the same binaries, inputs, checks and balanced order design. The repeat used a fresh seed and a pause between groups at moderate heat.
+
+| Pinned to CPU 7 | JIT-less Ibex | Ibex AOT | Hermes | QuickJS | One’s Bun AOT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 5 | 2.71× (2.71–2.71) | 3.27× (3.27–3.28) | 1.70× (1.70–1.70) | 1.00× | 15.65× (15.59–15.71) |
+| Pixel 10a | 2.55× (2.55–2.56) | 3.19× (3.18–3.20) | 1.52× (1.52–1.53) | 1.00× | 13.76× (13.70–13.83) |
+
+By paired throughput, One led 28 of 32 cases. JIT-less Ibex led on the Pixel 5 shop page. Ibex AOT led on the Pixel 10a shop page and dashboard and the iPhone SE shop page. Ranking by median time changes two of these outcomes. On the Pixel 5 shop page, Ibex AOT recorded 0.677 ms and JIT-less Ibex 0.681 ms. On the Pixel 10a dashboard, One recorded 24.981 ms and Ibex AOT 25.355 ms.
+
+Hermes led JIT-less Ibex on two Apple kernels, spring and drag and the typed feed, on both devices. On the Pixel 5 it led on the typed feed and Fabric cart. All eight paired estimates on the Pixel 10a favored JIT-less Ibex. Close results and differences between phones deserve caution. The Pixel 5 showed especially large scheduling variation. On the Pixel 5, pinning to CPU 7 moved JIT-less Ibex from 2.28× to 2.71× QuickJS and One from 11.26× to 15.65×. On the Pixel 10a, pinning to CPU 7 moved JIT-less Ibex from 2.26× to 2.55× QuickJS and One from 8.54× to 13.76×. These separate runs show how much the ratios depend on scheduling. We kept the default scheduling results as the primary comparison.
+
+### Development interpreter
+
+The sixth slot measured a separate local interpreter that included the math call and typed array changes available at test time. It reached 1.08× the throughput of stock JIT-less Ibex. These percentages compare the two interpreters within each group. Positive numbers favor the development build.
+
+| Workload | Pixel 5 | Pixel 10a | iPad Pro | iPhone SE |
+| --- | ---: | ---: | ---: | ---: |
+| All eight | +8.6% (+1.3 to +16.2) | +4.2% (+1.7 to +6.5) | +10.1% (+7.8 to +12.5) | +9.4% (+8.2 to +10.7) |
+| Shop page | -10.8% (-33.8 to +19.6) | +1.4% (-6.0 to +9.2) | +0.4% (-10.7 to +13.8) | +0.6% (-5.3 to +6.9) |
+| List height index | -1.1% (-8.2 to +5.9) | +1.2% (+0.3 to +2.2) | +2.9% (+2.5 to +3.2) | +3.9% (+1.1 to +6.9) |
+| Spring and drag | +46.3% (+32.3 to +60.9) | +41.4% (+39.2 to +43.7) | +57.0% (+55.6 to +58.4) | +50.6% (+46.9 to +54.8) |
+| Typed feed | +9.2% (-1.4 to +21.0) | +4.3% (+1.7 to +7.0) | +29.1% (+27.4 to +31.0) | +27.2% (+23.4 to +30.9) |
+| Vim trace | -3.1% (-26.8 to +30.5) | -6.6% (-13.0 to +0.3) | +2.4% (-7.2 to +12.7) | +0.5% (-2.7 to +3.8) |
+| TSX dashboard | -6.4% (-18.0 to +6.1) | -2.2% (-5.5 to +1.4) | -0.7% (-3.1 to +2.0) | -0.3% (-2.9 to +2.5) |
+| RN list window | +17.8% (-2.5 to +43.1) | -1.6% (-7.7 to +5.1) | +0.8% (-5.2 to +7.2) | +0.8% (-0.9 to +2.3) |
+| RN Fabric cart | +28.9% (-8.4 to +80.4) | +1.9% (-6.2 to +10.8) | +0.3% (-5.9 to +6.7) | +1.6% (-0.3 to +3.4) |
+
+### Paired follow-up on JIT-less Ibex
+
+A separate run compared two JIT-less interpreters on the same devices and inputs. Each used the default scheduler and identical profile settings. The reference was stock `5719c67d`. The development build included the earlier changes plus typed array filtering, callback and property reads, literal copies and character comparisons. The six-way study above used an earlier development build.
+
+Each workload ran in 36 pairs per device. Each successive pair of rounds put each build first once. The table gives development throughput relative to stock, computed from paired times with 95% intervals from 4,000 whole-round resamples. These tests have their own baseline. The archive’s `followup/results/per-replay.csv` contains both sets of absolute timings.
+
+The geometric mean across 32 comparisons was **1.29×**. Exact reached 1.48× and React and React Native reached 1.03×. The point estimate favored the development build in 26 cases. In 18 of them the interval was entirely above 1.00×.
+
+| Workload | Pixel 5 | Pixel 10a | iPad Pro | iPhone SE | Overall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All eight | 1.29× (1.27–1.30) | 1.25× (1.24–1.27) | 1.32× (1.27–1.36) | 1.31× (1.29–1.33) | 1.29× |
+| Exact | 1.45× (1.44–1.46) | 1.42× (1.39–1.44) | 1.53× (1.46–1.59) | 1.52× (1.49–1.54) | 1.48× |
+| React and RN | 1.05× (1.02–1.07) | 1.03× (1.01–1.04) | 1.03× (0.98–1.08) | 1.03× (1.02–1.04) | 1.03× |
+| Shop page | 0.99× (0.96–1.02) | 1.04× (0.98–1.10) | 1.02× (0.87–1.19) | 1.01× (0.92–1.09) | 1.01× |
+| List height index | 1.10× (1.08–1.12) | 1.05× (1.05–1.05) | 1.17× (1.16–1.17) | 1.14× (1.13–1.15) | 1.11× |
+| Spring and drag | 1.59× (1.55–1.63) | 1.53× (1.52–1.54) | 1.57× (1.55–1.59) | 1.50× (1.48–1.52) | 1.55× |
+| Typed feed | 3.37× (3.31–3.43) | 3.04× (2.97–3.12) | 3.84× (3.62–4.07) | 4.25× (4.19–4.32) | 3.60× |
+| Vim trace | 1.11× (1.09–1.13) | 1.12× (1.08–1.15) | 1.15× (0.99–1.34) | 1.09× (1.03–1.14) | 1.12× |
+| TSX dashboard | 1.00× (0.94–1.04) | 0.99× (0.97–1.00) | 1.00× (0.96–1.05) | 0.99× (0.98–1.00) | 1.00× |
+| RN list window | 1.19× (1.17–1.23) | 1.10× (1.07–1.13) | 1.08× (0.98–1.21) | 1.10× (1.07–1.12) | 1.12× |
+| RN Fabric cart | 0.97× (0.92–1.00) | 1.00× (0.96–1.03) | 1.00× (0.90–1.11) | 1.01× (0.99–1.03) | 0.99× |
+
+### What the tests execute
+
+The five Exact cases use the JavaScript data path and kernels from the [Android Exact study](timings-exact-hermes-android.tar.gz) and [Vim study](timings-exact-vim-hermes-android.tar.gz). One shop replay parses eight pages of 24 products and rebuilds the displayed cards and rows. The height index builds a 16,384-row sum tree, updates every height, looks up a scrolling offset and computes the prefix position. Spring and drag estimates velocity and samples 500 trajectories. The typed feed filters a 25,000-row slab ten times. Vim runs [Exact’s TypeScript reducer](https://github.com/expo/exact3/blob/6af62003e042e6ef7ee85559199fc510be8125cb/apps/vim/app.ts) on a 53-key trace.
+
+The React group includes the existing MiniReact TSX dashboard update, diff and HTML workload and two new [React Native 0.89.1](https://github.com/facebook/react-native/tree/v0.89.1) workloads. The list uses the real ListMetricsAggregator and computeWindowedRenderLimits to handle 512 scroll updates over 2,048 measured rows. The shopping cart runs 32 commits on 48 keyed rows using React 19.3, the production Fabric renderer, the native attribute diff and an in-memory host with a synchronous task queue. Each replay checks 377 creates, 186 clones, 291 final nodes and a tree digest. These are JavaScript execution measurements. They exclude process launch, compilation, loading, warmup, network I/O, native layout and display time.
+
+### Builds and checks
+
+* Both Ibex modes ran with JIT disabled. Both used the existing Android or iOS simulator Rust and Clang [profiles](profiles-jitless-arm-symbol-captures.tar.gz). The original compiler at `7adff147` generated the measured inputs. A fresh compiler at `5719c67d` reproduced all eight bytecode files, generated C sources and compilation reports byte for byte. Ordinary C11 AOT with `-O2` compiled 832 of 833 functions. The Fabric module initializer exceeded the code length limit and ran as bytecode.
+* [Hermes](https://github.com/facebook/hermes/tree/hermes-v260318099.0.9) used the 260318099.0.9 lean MinSizeRel runtime and matching `hermesc -O -Xes6-block-scoping -emit-binary`. [QuickJS](https://bellard.org/quickjs/) used the 2026-06-04 release with `-O3 -flto -fwrapv`.
+* [One’s Bun AOT](https://github.com/onejs/bun-engine) used matching 1.4.6 compilers and embedded engines, including the [Apple release](https://github.com/onejs/bun-engine/releases/tag/v0.2.12-canary.upstream-main). A production image bundled the eight inputs behind a workload selector before execution. Both compilers reported 1,620 proven call targets out of 2,169 call sites. This diagnostic counts static call sites.
+
+We randomized workload order and balanced engine positions and adjacent pairs in six-round squares. A sixth slot tested an intermediate local interpreter, kept separate from the release columns. Android ran fresh processes for each engine. Apple ran the engines in sequence with fresh runtimes inside a new app process per workload. The same two high-resolution clock calls bracketed each timed loop. Every timed run matched Node 22.23.2 on the complete result sequence. The 36 rounds per device give 5,760 checked timings for the five requested engines.
+
+The numerator of each throughput ratio is the reference engine’s elapsed time for the same batch. Take the geometric mean over paired ratios, then over workloads and devices. Intervals use 4,000 bootstrap samples of complete rounds per device. They describe variation during these runs. With one physical unit per model there is no estimate of variation across different units.
+
+At Android severe or Apple serious thermal status we discarded and retried the group. Checks before a group on Android can also delay a run without recording a timing. The harness added idle time on warm devices. The iPhone SE also paused for 125 seconds before a retry.
+
+| Schedule and device | Accepted groups | Timed groups retried | Cooling checks without a run |
+| --- | ---: | ---: | ---: |
+| Default, Pixel 5 | 288 | 0 | 0 |
+| Default, Pixel 10a | 288 | 0 | 0 |
+| Default, iPad Pro | 288 | 0 | 0 |
+| Default, iPhone SE | 288 | 4 | 0 |
+| CPU 7, Pixel 5 | 192 | 0 | 0 |
+| CPU 7, Pixel 10a | 192 | 0 | 0 |
+
+Android host launches slowed during the newer run. After 153 Pixel 5 CPU 7 groups and 150 Pixel 10a default groups we switched to a persistent ADB shell, checked all 38 files per phone and kept a fresh process for each timing. All valid timings contribute to the primary results. Dropping whole rounds where any group took over 25 seconds including launch checks the effect of the extra idle time.
+
+* On the Pixel 10a with normal scheduling, the largest change was 0.22% after dropping rounds 18 and 19.
+* On the Pixel 5 pinned to CPU 7, the largest change was 0.07% after dropping rounds 18, 19 and 20.
+
+During the initial study, a short display sleep helped the Pixel 10a cool. Dropping the full round near wake-up changed the QuickJS-relative scores by up to 0.23%. The display was awake before the new study started.
+
+## JIT-less interpreter on M1 Max, December 19
+
+The default interpreter delivered **1.128×** the throughput of `652fa599` across 27 applications and libraries and **1.448×** on eight mobile workloads replayed separately on the Mac. With profile-guided optimization (PGO), those ratios were **1.195×** and **1.452×**. These results use process CPU time. The four-device study above timed the JavaScript batch on each device. Both studies fell short of the 2× overall goal.
+
+The default build improved 25 of the 27 point estimates and all eight mobile replays. The largest gains came from the typed feed (3.951×) and spring simulation (1.900×). A longer repeat confirmed a small cost on the access log. The PGO build improved every one of the 35 CPU ratios, even against a control that used the updated training recipe. Relative to the December 18 development build, the new default measured 1.100× for the 27 and 1.430× for the eight replays.
+
+The ARM64 interpreter handles more typed array operations, property reads and short calls without returning to the main dispatch loop. Each specialized path checks its inputs and preserves the program's fuel charges. Other changes reduce work in string handling, regular expressions, JSON, array methods and bytecode verification.
+
+The default and PGO columns use the corresponding builds from `652fa599`. The last column applies the changes independently to `f94cace0`, the revision on the public site, and compares it with the unmodified default interpreter from that revision. Each ratio divides the original time by the new time. Higher is faster. Parentheses show 95% bootstrap intervals.
+
+| Workloads | Default CPU | Default wall | In-process timer | PGO CPU | Default CPU on `f94cace0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 13 applications | 1.071× (1.068–1.074) | 1.068× | 1.080× | 1.120× (1.114–1.124) | 1.070× (1.061–1.075) |
+| 14 libraries | 1.183× (1.179–1.186) | 1.173× | 1.229× | 1.270× (1.267–1.274) | 1.187× (1.178–1.196) |
+| All 27 | 1.128× (1.126–1.130) | 1.122× | 1.155× | 1.195× (1.192–1.198) | 1.129× (1.123–1.134) |
+| 5 Exact replays | 1.717× (1.711–1.724) | 1.709× | 1.747× | 1.704× (1.691–1.713) | 1.729× (1.723–1.733) |
+| 3 React and RN replays | 1.089× (1.087–1.091) | 1.088× | 1.092× | 1.113× (1.110–1.115) | 1.088× (1.083–1.093) |
+| All 8 replays | 1.448× (1.444–1.451) | 1.443× | 1.465× | 1.452× (1.445–1.457) | 1.453× (1.449–1.457) |
+
+### Individual workloads
+
+The first two numeric columns give median process CPU times for the default builds based on `652fa599`. Each mobile replay row represents a full batch. The reported speedups use paired runs, so dividing the medians can give a slightly different result.
+
+| Workload | Original CPU ms | New CPU ms | Default CPU | PGO CPU | Default CPU on `f94cace0` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `async-sse-pipeline` | 21.56 | 21.72 | 1.005× (0.993–1.019) | 1.058× | 1.003× |
+| `css-linter-postcss` | 76.78 | 65.58 | 1.159× (1.149–1.168) | 1.216× | 1.150× |
+| `edge-api-hono` | 21.90 | 21.72 | 1.017× (1.007–1.036) | 1.141× | 1.033× |
+| `exact3-shop-page` | 14.66 | 14.49 | 1.016× (0.988–1.033) | 1.032× | 1.020× |
+| `graphql-engine` | 117.22 | 106.04 | 1.102× (1.093–1.104) | 1.125× | 1.098× |
+| `prettier-format-js` | 250.27 | 248.27 | 1.010× (1.003–1.013) | 1.027× | 1.006× |
+| `protocols-msgpack-xml-csv` | 156.46 | 143.92 | 1.085× (1.079–1.094) | 1.126× | 1.096× |
+| `react-dom-ssr` | 88.77 | 85.72 | 1.021× (1.019–1.032) | 1.058× | 1.029× |
+| `react-tsx-native` | 37.45 | 35.14 | 1.065× (1.054–1.074) | 1.095× | 1.070× |
+| `search-etl-minisearch` | 207.31 | 133.42 | 1.547× (1.535–1.559) | 1.539× | 1.470× |
+| `server-access-log` | 25.74 | 25.87 | 0.988× (0.983–1.000) | 1.117× | 0.992× |
+| `server-position-feed` | 36.40 | 36.25 | 0.999× (0.992–1.009) | 1.055× | 1.008× |
+| `spatial-delaunay-rbush` | 119.72 | 118.08 | 1.012× (1.010–1.022) | 1.054× | 1.007× |
+| `acorn` | 120.98 | 119.20 | 1.012× (1.005–1.018) | 1.027× | 1.027× |
+| `deltablue` | 49.41 | 39.48 | 1.255× (1.246–1.261) | 1.222× | 1.257× |
+| `diff` | 37.92 | 37.02 | 1.020× (1.008–1.030) | 1.086× | 1.007× |
+| `fflate` | 148.00 | 102.57 | 1.476× (1.466–1.487) | 1.425× | 1.493× |
+| `immer` | 32.13 | 19.54 | 1.649× (1.606–1.688) | 1.781× | 1.635× |
+| `js-yaml` | 199.80 | 176.15 | 1.131× (1.126–1.135) | 1.179× | 1.145× |
+| `marked` | 169.26 | 131.97 | 1.297× (1.286–1.302) | 1.402× | 1.280× |
+| `mustache` | 26.80 | 25.55 | 1.046× (1.035–1.056) | 1.129× | 1.072× |
+| `noble-sha256` | 125.80 | 76.28 | 1.675× (1.645–1.704) | 2.554× | 1.639× |
+| `preact-ssr` | 68.97 | 67.47 | 1.022× (1.018–1.027) | 1.098× | 1.041× |
+| `qs` | 62.40 | 60.67 | 1.031× (1.026–1.037) | 1.081× | 1.035× |
+| `richards` | 196.98 | 167.43 | 1.175× (1.170–1.177) | 1.221× | 1.170× |
+| `semver` | 61.71 | 60.09 | 1.030× (1.024–1.033) | 1.084× | 1.034× |
+| `zod` | 38.46 | 37.89 | 1.017× (1.007–1.027) | 1.092× | 1.040× |
+| Shop page | 74.71 | 72.72 | 1.031× (1.027–1.035) | 1.053× | 1.025× |
+| List height index | 754.71 | 489.65 | 1.536× (1.526–1.545) | 1.550× | 1.532× |
+| Spring and drag | 1091.07 | 579.18 | 1.900× (1.887–1.913) | 1.786× | 1.896× |
+| Typed feed | 712.24 | 177.60 | 3.951× (3.901–4.023) | 3.869× | 4.041× |
+| Vim trace | 115.30 | 91.77 | 1.257× (1.253–1.259) | 1.273× | 1.283× |
+| TSX dashboard | 345.31 | 317.96 | 1.087× (1.083–1.091) | 1.124× | 1.099× |
+| RN list window | 169.16 | 148.92 | 1.139× (1.133–1.142) | 1.148× | 1.115× |
+| RN Fabric cart | 160.25 | 152.82 | 1.044× (1.041–1.048) | 1.067× | 1.052× |
+
+### Repeating the close results
+
+Four of the 27 CPU intervals included 1.00× on `652fa599`. Eight did on `f94cace0`. For each revision those workloads ran another 128 rounds in a fresh randomized order. A dash indicates a workload outside that repeat. The first runs determine the main table. The archive lists the repeats as `default-repeat` and `integrated-repeat`.
+
+The access-log repeat measured 0.986× on `652fa599` and 1.000× on `f94cace0`. The position feed was close to parity on both. On the original checkout with PGO, the access log measured 1.117× (1.105–1.122) and the position feed 1.055×.
+
+| Workload | `652fa599` first 40 | `652fa599` next 128 | `f94cace0` first 24 | `f94cace0` next 128 |
+| --- | ---: | ---: | ---: | ---: |
+| `async-sse-pipeline` | 1.005× (0.993–1.019) | 1.014× (1.008–1.022) | 1.003× (0.969–1.023) | 1.014× (0.998–1.031) |
+| `diff` | 1.020× (1.008–1.030) | — | 1.007× (0.981–1.028) | 1.017× (1.012–1.021) |
+| `edge-api-hono` | 1.017× (1.007–1.036) | — | 1.033× (0.992–1.058) | 1.032× (1.014–1.050) |
+| `exact3-shop-page` | 1.016× (0.988–1.033) | 1.006× (1.000–1.015) | 1.020× (0.970–1.053) | 1.008× (0.994–1.022) |
+| `react-dom-ssr` | 1.021× (1.019–1.032) | — | 1.029× (0.990–1.043) | 1.029× (1.021–1.035) |
+| `server-access-log` | 0.988× (0.983–1.000) | 0.986× (0.981–0.991) | 0.992× (0.977–1.014) | 1.000× (0.991–1.012) |
+| `server-position-feed` | 0.999× (0.992–1.009) | 1.003× (0.998–1.009) | 1.008× (0.986–1.023) | 1.004× (0.996–1.012) |
+| `spatial-delaunay-rbush` | 1.012× (1.010–1.022) | — | 1.007× (1.000–1.021) | 1.014× (1.011–1.020) |
+
+### Build and memory costs
+
+All default builds used `cargo build --release --locked -p ibex-cli`. LLVM reported mismatched control-flow hashes for 13 functions in the original PGO build. The new build had none. The training and final binaries now use the same VM calling convention. The final build also changes LLVM's inlining policy on Apple ARM64.
+
+The C and Rust profiling stages each ran 42 invocations using `scripts/build-pgo.sh` with `IBEX_PGO_REAL_APPS=1` and `IBEX_PGO_REAL_APPS_DIR` pointing to the cached bytecode. Ten application inputs were part of training. To isolate the build changes, a second control rebuilt the old source with just the updated build script. Against that control the PGO candidate measured 1.165× (1.162–1.168) across the 27 and 1.426× (1.422–1.434) on the eight replays.
+
+The default executable grew from 3,335,008 to 3,434,400 bytes (3.0% larger). The PGO executable grew from 3,467,008 to 3,567,248 bytes (2.9% larger). Peak resident memory is in MiB. For each workload take the median of eight fresh processes under `/usr/bin/time -l`, then average the workloads. These separate runs do not contribute to the timings.
+
+| Workloads | Original default | New default | Original PGO | New PGO |
+| --- | ---: | ---: | ---: | ---: |
+| 27 apps and libraries | 10.57 | 10.71 | 10.85 | 10.37 |
+| 8 replays | 8.94 | 9.00 | 9.08 | 8.69 |
+
+The largest observed increase in the eight-round study came from the position feed. The default build's median peak resident memory went from 11.17 to 12.38 MiB. A separate 64-round repeat gave 11.64 and 11.77 MiB, respectively. The median of the paired differences was +0.28 MiB (95% interval +0.04 to +0.72 MiB). The PGO build's paired difference was −0.03 MiB (−0.41 to +0.20 MiB). The repeat is listed separately as `position-memory` and excluded from the suite means.
+
+### Additional Preact pages
+
+The last change speeds up a common loop for escaping text. When a loop checks a string's length, calls the original `charCodeAt` and switches on ASCII constants, the interpreter can scan up to 256 code units that take the default branch. It stops before a matching character, restores the visible registers and charges each completed iteration. The previous builds in this table predate the scan, as does the physical follow-up on indexed sums.
+
+Across the standard 27 workloads this change alone measured 0.999× for the default build and 1.000× for PGO. The eight Mac replays measured 0.998× and 0.994×, respectively. Its benefit was concentrated in the following text-heavy pages.
+
+The Preact server renderer escaped and rendered sections of `README.md`, `bench/real-apps.mjs` and `crates/ibex-compile/src/scope.rs` from `652fa599` inside code blocks. Each input was split on blank lines. Each iteration rendered the full article again and checked it against its first render. The complete output also matched Node outside the timer. These 24-round results are separate from both main suites.
+
+| Input | Default vs original | Default vs previous | PGO vs original | PGO vs previous |
+| --- | ---: | ---: | ---: | ---: |
+| README | 1.091× | 1.115× (1.092–1.132) | 1.170× | 1.102× |
+| Application benchmark runner | 1.461× | 1.529× (1.493–1.556) | 1.532× | 1.544× |
+| Scope analysis | 2.116× | 2.201× (2.160–2.276) | 2.166× | 2.167× |
+| All three | 1.500× | 1.554× (1.537–1.571) | 1.572× | 1.545× |
+
+### Isolated operations
+
+Repeated calls to tiny functions and some object allocations slowed down. The ten `micro` workloads in `bench/workloads.mjs` measured 0.966× overall for the default build and 0.991× for PGO in 20 rounds. The largest default slowdown was the repeated method call at 0.914×. These isolated operations are separate from the application scores and the public site.
+
+| Repeated operation | Default | PGO |
+| --- | ---: | ---: |
+| `m-alloc-arr4` | 0.980× (0.972–0.989) | 1.010× (1.002–1.025) |
+| `m-alloc-closure` | 0.995× (0.984–1.004) | 0.995× (0.987–1.001) |
+| `m-alloc-concat` | 1.043× (1.023–1.058) | 1.041× (1.035–1.056) |
+| `m-alloc-obj0` | 0.921× (0.914–0.927) | 0.938× (0.934–0.948) |
+| `m-alloc-obj4` | 0.984× (0.981–0.988) | 0.984× (0.977–0.990) |
+| `m-call-method` | 0.914× (0.904–0.922) | 0.930× (0.926–0.938) |
+| `m-call0` | 0.938× (0.930–0.945) | 0.937× (0.931–0.942) |
+| `m-call1` | 0.926× (0.923–0.934) | 0.931× (0.917–0.938) |
+| `m-call3` | 0.973× (0.967–0.983) | 0.968× (0.959–0.975) |
+| `m-loop` | 0.998× (0.965–1.014) | 1.210× (1.178–1.233) |
+| All ten | 0.966× (0.962–0.969) | 0.991× (0.987–0.996) |
+
+### Measurement and data
+
+Every timed run launched a fresh `ibex3 --print-fuel` process on an Apple M1 Max with macOS 27.2.1, Rust 1.99.1 and Apple Clang 21. CPU time sums child user and system time. Wall time covers the entire subprocess call. The in-process timer uses the interval reported by the guest program.
+
+The 35 main inputs came from `bench/real-apps.mjs`, the shop, access log and position feed in `bench/run.mjs`, `bench/real-corpus.mjs` and the eight Exact and React programs described above. The final compiler emitted byte-identical inputs for all 35 when given the original filenames. Every run matched its expected answer and fuel totals agreed for each workload, including 1,213,507 ticks on all 352 timed Fabric runs.
+
+The original-revision comparisons used 40 rounds with four default builds and 36 with four PGO builds, after the compiler and test jobs finished. The separate `f94cace0` comparison used 24 rounds with two builds. That comparison, its repeat and the supplemental pages and loops overlapped validation on the same machine.
+
+Each round shuffled workload order. Within a block, each build ran once in every position per workload. Take the median paired ratio across rounds for each workload, then the geometric mean with equal weight per workload. The intervals resample whole rounds with replacement 5,000 times within each experiment. They describe run-to-run variation on this machine.
+
+[Download the Mac measurements](timings-jitless-mac-20261219.tar.gz) for 16,624 timed executions and 1,376 memory measurements. The archive contains `timings.csv`, `memory.csv`, `ratios.csv` and `builds.csv`. Round and position start at one. Match rows by experiment, suite, workload and round. The timing and memory files identify the bytecode by SHA-256. The build table identifies each executable and its size.
+
+## Default interpreter on M1 Max, December 18
+
+On an Apple M1 Max running macOS, the default interpreter improved end-to-end throughput by **2.5% across 27 workloads** relative to `652fa599`. This falls well short of 2×. First entry reuses complete child verification results from the same module. The RegExp engine saves captures and loop counters independently on the first write after a branch. ARM64 skips the NaN check when the compiler proves a result cannot be NaN.
+
+| Workloads | Process wall time speedup | Process CPU time speedup | In-process timer speedup |
+| --- | ---: | ---: | ---: |
+| 13 applications | 1.014× | 1.015× | 1.017× |
+| 14 libraries | 1.035× | 1.035× | 1.037× |
+| All 27 | 1.025× | 1.025× | 1.027× |
+
+The largest wall time gains came from Marked (1.164×), noble SHA-256 (1.112×), js-yaml (1.054×) and fflate (1.043×). Hono and PostCSS led the applications at 1.043× and 1.039×. Three workloads measured slightly slower. Spatial indexing, MiniSearch and the position feed were all within 0.1% of baseline.
+
+Both builds used `cargo build --release --locked -p ibex-cli`, Rust 1.99.1 and Apple Clang 21. The same compiler produced one bytecode file per workload from `real-apps.mjs`, the shop, access log and position feed from `run.mjs`, and `real-corpus.mjs`. Each round shuffled workloads and ran both versions in fresh processes with `--print-fuel`. Each two-round block randomized the order for each workload and then reversed it. All 2,160 timed processes matched the expected answers and paired fuel.
+
+The first 20 rounds overlapped other builds (1.027× wall). Another 20 rounds after those builds finished used a fresh random seed and a rebuilt candidate with identical machine code (1.024× wall). The table gives the equal-weight geometric mean of per-workload median paired ratios over all 40 rounds, dividing baseline time by candidate time. Resampling the twenty two-round blocks 5,000 times gave a 95% interval of 1.023–1.028× for overall wall time and 1.024–1.027× for CPU time. These intervals describe variation on this Mac. The changes still need phone measurements.
+
+The table excludes two rounds with instruction counters and two follow-up checks of small differences. In 24 separate rounds the access log, position feed, spatial indexing, MiniSearch, Preact SSR and Immer measured 0.996–1.010× on CPU time. Preact SSR wall time varied from 0.950× in that check to 1.004× in 48 pairs after the builds finished. The shop and access log also stayed within 0.5% of baseline wall time in the latter check.
+
 ## Android interpreter and experimental JIT on December 18
 
 Keep the interpreter for the Exact mobile runtime. Across 13 applications the experimental JIT reduced total elapsed time on both phones. MiniSearch and Delaunay/RBush accounted for the gain. Excluding those two in a follow-up calculation, the remaining 11 together showed no clear improvement on either phone. The Exact shop page, native React TSX and React server rendering each compiled zero functions in the diagnostic runs.
@@ -25,14 +742,29 @@ We grouped the Exact shop and two React workloads after the run to assess render
 
 Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
 
-[Exact at `899edda1`](https://github.com/expo/exact/commit/899edda13aef8940094c45ab2673ae8ff6569c60) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+[Exact’s next update](https://github.com/expo/exact/commit/34ceb6a896196cbaa4ca64040e0c28b9732d052d) pinned the workspace and Test262 to [Ibex `838638dd`](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
 
-On December 19 we checked the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+On December 19 we checked [Exact at `7226f136`](https://github.com/expo/exact/commit/7226f13653d5888c00d78aae9d78400e0e268a3d) with this pin. We inspected the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
 
 ```sh
 cargo tree --locked -p "$package" --target "$target" --edges normal \
   --no-default-features --features ibex-carrier --format '{p} [{f}]'
 ```
+
+We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
+
+On December 19, [Exact `1c90907f`](https://github.com/expo/exact/commit/1c90907f875edd64cd1aed2e0093962e8f5ad757) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check at [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler.
+
+We compared the three locked dependency trees with both proposed updates on December 19. After normalizing checkout paths and the Ibex revision, each tree matched its counterpart line for line. The JIT, Node-API, libuv and compiler stayed out of both Android targets and the iOS session. The phone timings below still describe the December 18 runners.
+
+| Exact main with Ibex `ccef108d` | Proposed Ibex revision |
+|---|---|
+| [`cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) and [`66ccb6d3`](https://github.com/expo/exact/commit/66ccb6d3422382b96422fa14b3ed8c83857f60fd) | [`fc1c13a4` in #6824](https://github.com/expo/exact/pull/6824) |
+| [`365b454c`](https://github.com/expo/exact/commit/365b454cf691891d1fc5dda5017c66c935fcdce4) | [`bb199125` in #6863](https://github.com/expo/exact/pull/6863) |
+
+[Exact merged #6824](https://github.com/expo/exact/commit/ff90e010e74175a62c5211cfb64a200780d37624) on December 19. At [`497e1053`](https://github.com/expo/exact/commit/497e1053150a9a1280ab813bf8a5602103c1f3ed), both lockfiles pin Ibex `fc1c13a4`. We checked all three mobile targets again. The only Ibex crates in their runtime trees were `ibex-seam`, `ibex-vm`, `ibex-bc`, `ibex-heap` and `ibex-value`. Each tree still matched the [proposed update to `bb199125`](https://github.com/expo/exact/pull/6863) after normalizing paths and the revision.
+
+[Exact `a4f98875`](https://github.com/expo/exact/commit/a4f98875252da341834ee026e7ee9f4c2aa13a8a) still pinned `fc1c13a4`. We compared both Android runtime trees and the iOS session with the [proposed update to `d35921cb`](https://github.com/expo/exact/pull/6996). After normalizing checkout paths and revisions, all three matched their respective trees on main. The [compact pointer change](./js-engines-m6.md#reading-and-writing-compact-pointers-on-arm64) requires a macOS ARM64 build with JIT support. It leaves both mobile configurations unchanged. The phone timings below are from December 18.
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
@@ -70,6 +802,19 @@ The two workloads that benefited most from the experimental JIT also ran faster 
 | Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
 
 This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
+
+### Time inside and outside the measured code
+
+For the amount of work these scripts actually ran, the interpreter spent less time in the measured sections of the Exact shop and two React workloads combined. The experimental JIT saved time across the full suite. On both phones the intervals for time outside the measured sections include zero.
+
+| Experimental JIT change in summed time | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Shop and both React workloads, measured sections | +3.6% (+1.7 to +11.1) | +8.0% (+1.3 to +11.1) |
+| Shop and both React workloads, remaining time | +1.6% (−6.9 to +9.1) | +0.1% (−4.6 to +8.6) |
+| All 13 applications, measured sections | −8.9% (−10.6 to −7.5) | −6.6% (−10.7 to −2.9) |
+| All 13 applications, remaining time | +1.0% (−7.1 to +4.5) | +4.9% (−5.9 to +14.2) |
+
+This follow-up reuses the [December 18 launches](results-android-jit-trial.json). The [shop, access log and position feed](https://github.com/expo/ibex/blob/a803f777daa37e1f1f7ce843fdcc36472c924f24/bench/run.mjs#L232-L239) report an average per iteration. Multiply their `reportedMs` by eight and use the other ten applications’ `reportedMs` directly. Subtract that measured duration from each launch’s `elapsedMs` to estimate the remaining time. It includes startup, warmup, output, shutdown and timer error. Sum each part per engine and round, then apply the same paired comparison and bootstrap as for total elapsed time. The sums give more weight to longer workloads than the equal-weight comparison above. The rendering group was selected after the experiment.
 
 ### Exact shop page on Android
 
@@ -2754,3 +3499,13 @@ In a separate ARM64 macOS diagnostic, a checked read from the existing own-data 
 The correctness fixture uncovered a shared VM bug in which `null.length` and `undefined.length` could skip the required TypeError. Commit `31ff3c67` fixes the property-read slow path. The scanner fixture matches Node in ordinary, forced-typed and normal execution with four fuel settings, both with and without GC stress. The phones completed 84 additional checks in total on the corrected runtime, covering outputs, fuel and suspension counts. The timing screens and original study comparisons used runtime source at `2043541a`.
 
 Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the original JIT-less Ibex by point estimate, 7/13 clear that threshold at all four lower bounds, and 5/13 also have prior independent confirmation. The study recorded 940 timed launches. [Rebuild instructions, input checks and paired samples](timings-jitless-android-optional-closure.tar.gz)
+
+## Exact shop and decimal formatting on December 20
+
+On two ARM64 Macs running the interpreter, reusing canonical decimal strings reduced execution time on the [extended Exact shop workload](js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter) by 2.84% relative to the preceding interpreter and 6.82% relative to `4e00e064`. Both release VM builds for iOS and Android completed with the Exact feature set. These are macOS timing results. The earlier phone measurements cover different commits.
+
+## ARM64 interpreter array and character scans on December 20
+
+The [application comparison](js-engines-m6.md#batching-interpreter-array-and-character-scans-on-arm64) used ARM64 macOS. In 93 more balanced rounds with 128 timed iterations per launch on E, Exact shop execution took 7.58% less time than on `4e00e064` (95% interval −8.18 to −7.00%). Against the parent `1c6e0565`, the difference was −0.15% (−0.60 to +0.12%). The cumulative gain comes mostly from earlier changes. The standard short launch measured +2.23% process CPU versus the parent (−0.09 to +4.50%).
+
+Release VM libraries cross-built for arm64 iOS and Android with the same normal dependencies as the previous mobile check. Neither included the JIT, Node-API, libuv or the compiler. These are build checks. Device timings above still describe their original revisions.

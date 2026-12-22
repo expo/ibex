@@ -16,24 +16,25 @@ impl Arm64Emitter<'_> {
         let miss = self.alloc_deopt_stub(deopt);
         let done = self.buf.new_label();
         let other = self.buf.new_label();
-        let base = match self.lir.val_loc[obj.0 as usize] {
-            Loc::GpReg(r) => ALLOC_GP[r as usize],
-            _ => {
-                self.load_gp(X_SCR0, obj);
-                X_SCR0
+        let address = self.checked_address(obj).unwrap_or_else(|| {
+            let base = match self.lir.val_loc[obj.0 as usize] {
+                Loc::GpReg(r) => ALLOC_GP[r as usize],
+                _ => {
+                    self.load_gp(X_SCR0, obj);
+                    X_SCR0
+                }
+            };
+            if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
+                return base;
             }
-        };
+            Arm64Asm::new(&mut self.buf).add_x_uxtw(X_SCR0, X_CAGE, base);
+            X_SCR0
+        });
         let fp = match self.lir.val_loc[dst.0 as usize] {
             Loc::FpReg(r) => ALLOC_FP[r as usize],
             _ => D_SCR0,
         };
         let mut a = Arm64Asm::new(&mut self.buf);
-        let address = if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
-            base
-        } else {
-            a.add_x_uxtw(X_SCR0, X_CAGE, base);
-            X_SCR0
-        };
         a.ldr_w(
             X_SCR0,
             address,
@@ -82,13 +83,19 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
-        // @ref LLP 0032.002#2.3 — capture the live next property once.
-        // The iterator step checks the captured value before using it.
-        if self.iterators
-            && self.method_pic(ic)
-            && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. })
-        {
-            self.method(obj, atom, ic, miss);
+        // @ref LLP 0032.002#2.3 — a nearby use predicts a method read.
+        // Capture the current value here, before evaluating any arguments.
+        let next = self.hir.val_to_inst[dst.0 as usize].0 as usize + 1;
+        let saved_method = self.hir.insts[next..].iter().take(16).any(|i| {
+            !i.dead && matches!(i.op, HirOp::Call { callee, this_val, .. } if callee == dst && this_val == obj)
+        });
+        let iterator_next = self.iterators && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. });
+        if (saved_method || iterator_next) && self.method_pic(ic) {
+            #[cfg(test)]
+            if saved_method {
+                EMITTED.set(EMITTED.get() | 64);
+            }
+            self.method(obj, atom, ic, miss, None);
             self.store_gp(dst, 5);
             return;
         }
@@ -151,25 +158,46 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
-    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
+    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, call_pc: Option<u32>) {
         let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
             let slow = self.buf.new_label();
             self.load_gp(6, obj);
+            #[cfg(target_os = "macos")]
+            let cached = self.lir.method_cache
+                .filter(|p| p.ic == ic && p.atom == atom && Some(p.pc) == call_pc);
+            #[cfg(target_os = "macos")]
+            if let Some(p) = cached {
+                p.probe(&mut Arm64Asm::new(&mut self.buf), slow, done);
+            }
             self.load_pic(4, ic);
             method_hit(&mut Arm64Asm::new(&mut self.buf), slow);
+            #[cfg(target_os = "macos")]
+            if cached.is_some() {
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.cbz_w(5, slow);
+                super::forward::roots::remember(&mut a);
+            }
             self.buf.set_section(Section::Far);
             self.buf.bind(slow);
         }
         self.probe_field(obj, atom, ic, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(5, X_SP, 0);
+        if call_pc.is_some() {
+            // @ref LLP 0032.002#2.3 — match method_hit after the helper.
+            // A prototype hit already constructed an object and preserved X6.
+            a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
+            a.b_cond(ArmCond::Ne, miss);
+            self.load_gp(6, obj);
+        }
         if direct {
+            let mut a = Arm64Asm::new(&mut self.buf);
             a.b(done);
             a.buf.set_section(Section::Hot);
         }
-        a.buf.bind(done);
+        self.buf.bind(done);
     }
 
     // @ref LLP 0032.002#2.3 — the first entry can warm after compilation.
@@ -283,6 +311,52 @@ impl Arm64Emitter<'_> {
     }
 }
 
+// @ref LLP 0032.002#2.3 — two exact shapes can supply the slot index directly.
+pub(super) struct Adjacent {
+    first: u32,
+    reverse: bool,
+    pub(super) slot: u16,
+    pub(super) shift: u32,
+}
+
+impl Adjacent {
+    pub(super) fn select(entries: &[(u32, u16)]) -> Option<Self> {
+        let &[(a, left), (b, right)] = entries else {
+            return None;
+        };
+        let distance = a.abs_diff(b);
+        if !cfg!(target_os = "macos")
+            || left.abs_diff(right) != 1
+            || !distance.is_power_of_two()
+            || a.max(b) >= 4096
+            || left.max(right) >= 4096 - (OBJ_OFF_SLOTS / 4) as u16
+            || std::env::var_os("IBEX_JIT_NO_INDEXED_SHAPE").is_some()
+        {
+            return None;
+        }
+        let (first, second) = if left < right { (a, b) } else { (b, a) };
+        Some(Self {
+            first,
+            reverse: first > second,
+            slot: left.min(right),
+            shift: distance.trailing_zeros(),
+        })
+    }
+
+    // Subtraction modulo 2^32 is one-to-one. The only possible hits
+    // are zero (lower slot) and the one-bit distance (higher slot).
+    pub(super) fn difference(&self, a: &mut Arm64Asm<'_>, out: u32, shape: u32, miss: Label) {
+        if self.reverse {
+            a.mov_imm64(X_TMP, u64::from(self.first));
+            a.sub_w(out, X_TMP, shape);
+        } else {
+            a.sub_w_imm(out, shape, self.first);
+        }
+        a.tst_except_bit(out, self.shift);
+        a.b_cond(ArmCond::Ne, miss);
+    }
+}
+
 // @ref LLP 0032.002#2.3 — return the packed slot, or for a numeric group
 // return the object address shifted by the matched layout's displacement.
 // Check the highest accessed slot against this object's live capacity.
@@ -300,20 +374,43 @@ fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, l
         return;
     };
     let offset = OBJ_OFF_SLOTS as u32;
-    let shared = entries.iter().all(|&(_, slot)| slot == first);
-    let found = a.buf.new_label();
-    for (i, &(shape, slot)) in entries.iter().enumerate() {
-        if !shared {
-            a.mov_imm64(X_SCR3, u64::from(slot));
-        }
-        a.cmp_w_const(X_SCR2, X_TMP, shape);
-        if i + 1 == entries.len() {
-            a.b_cond(ArmCond::Ne, miss);
-        } else {
-            a.b_cond(ArmCond::Eq, found);
-        }
+    if last.is_none()
+        && let Some(pair) = Adjacent::select(entries)
+        && pair.shift <= 2
+    {
+        // Either slot may be selected. If only one fits, take the
+        // original recovery path before loading from the object.
+        a.cmp_w_imm(X_SCR1, u32::from(pair.slot) + 1);
+        a.b_cond(ArmCond::Ls, miss);
+        pair.difference(a, X_SCR2, X_SCR2, miss);
+        a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 2 - pair.shift);
+        a.ldr_w(X_SCR0, X_SCR0, offset + 4 * u32::from(pair.slot));
+        return;
     }
-    a.buf.bind(found);
+    let shared = entries.iter().all(|&(_, slot)| slot == first);
+    if cfg!(target_os = "macos") && shared && entries.len() >= 2 {
+        // @ref LLP 0032.002#2.3 — a match preserves Z through the remaining shapes.
+        a.cmp_w_const(X_SCR2, X_TMP, entries[0].0);
+        for &(shape, _) in &entries[1..] {
+            a.mov_imm64(X_TMP, u64::from(shape));
+            a.ccmp_w(X_SCR2, X_TMP, 4, ArmCond::Ne);
+        }
+        a.b_cond(ArmCond::Ne, miss);
+    } else {
+        let found = a.buf.new_label();
+        for (i, &(shape, slot)) in entries.iter().enumerate() {
+            if !shared {
+                a.mov_imm64(X_SCR3, u64::from(slot));
+            }
+            a.cmp_w_const(X_SCR2, X_TMP, shape);
+            if i + 1 == entries.len() {
+                a.b_cond(ArmCond::Ne, miss);
+            } else {
+                a.b_cond(ArmCond::Eq, found);
+            }
+        }
+        a.buf.bind(found);
+    }
     if shared {
         let slot = u32::from(first);
         a.cmp_w_const(X_SCR1, X_TMP, slot + u32::from(last.unwrap_or(0)));
@@ -346,7 +443,7 @@ thread_local! {
 
 // @ref LLP 0032.002#2.3 — X6 is the receiver, X4 its live Pic4.
 // Return the tagged callee in X5, leaving all allocated values intact.
-fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
+pub(super) fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
     const {
         assert!(SIZE_PIC4 == 4 * SIZE_PIC_ENTRY);
         assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA && SV_TAG_OBJECT == 0);
@@ -378,10 +475,9 @@ fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
     // XOR leaves just the low kind byte iff the packed epoch is current.
     a.ldr_w(0, 4, PIC_OFF_KIND_EPOCH as u32);
     a.ldr_w(1, X_VM, VM_OFF_PROTO_EPOCH as u32);
-    a.lsl_w_imm(1, 1, 8);
-    a.eor_w(0, 0, 1);
-    a.ldr_w(2, 4, PIC_OFF_AUX_U32 as u32);
-    a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+    a.eor_w_lsl(0, 0, 1, 8);
+    const { assert!(PIC_OFF_SLOT == PIC_OFF_AUX_U32 + 4) }
+    a.ldp_w(2, 3, 4, PIC_OFF_AUX_U32 as u32);
     a.cbz_w(2, slow);
     a.add_x(2, X_CAGE, 2);
     let slot = a.buf.new_label();
@@ -613,6 +709,34 @@ fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn adjacent_field_addresses_expire_before_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+        function sum(a, b) {
+            let total = 0;
+            for (let i=0; i<2; ++i) total += a.next.x * b.next.x + a.next.y * b.next.y;
+            return total;
+        }
+        let calls = 0, a = {next:{x:1.5, y:3}}, b = {next:{x:4, y:5}};
+        for (let i=0; i<80; ++i) print(sum(a,b));
+        Object.defineProperty(b.next, "x", {get() {
+            a.next = {pad:1, x:7, y:9};
+            if (++calls === 3) throw 31;
+            return 6;
+        }});
+        try { print(sum(a,b),calls); sum(a,b); } catch (e) { print(e,calls); }
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none() {
+        assert_ne!(EMITTED.get() & 128, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn numeric_layouts_replay_changed_fields_once() {
     use super::packed::tests::run;
     let src = r#"
@@ -691,7 +815,7 @@ pub(crate) struct BitUpdate {
     pub(super) regs: u16,
     target: u32,
     receiver: u32,
-    field: u16,
+    pub(super) field: u16,
     global: u32,
     capacity: u32,
     mask: u16,
@@ -708,60 +832,149 @@ impl BitUpdate {
         snap: &crate::snapshot::FeedbackSnapshot,
     ) -> Option<Self> {
         use crate::snapshot::IcHint::*;
+
+        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::CallProp {
+                args, ic, bc_pc, ..
+            } = &i.op
+            else {
+                return None;
+            };
+            let ProtoJsMethod {
+                recv_shape_id: receiver,
+                fn_id: target,
+                ..
+            } = *snap.ic_hints.get(ic)?
+            else {
+                return None;
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            Self::prove(vm, module, view, snap, *bc_pc, target, receiver)
+        })
+    }
+
+    pub(super) fn prove(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        view: &ibex_bc::format::ModuleView<'_>,
+        snap: &crate::snapshot::FeedbackSnapshot,
+        pc: u32,
+        target: u32,
+        receiver: u32,
+    ) -> Option<Self> {
+        use crate::snapshot::IcHint::*;
         use ibex_bc::decode::{DecodedOp::*, decode_all, distinct_inline_caches};
         let m = vm.modules.get(module as usize)?;
-        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
-            let HirOp::CallProp { args, ic, bc_pc, .. } = &i.op else { return None };
-            let ProtoJsMethod { recv_shape_id: receiver, fn_id: target, .. } = *snap.ic_hints.get(ic)?
-            else { return None };
-            let entry = m.funcs.get(target as usize)?;
-            if !args.is_empty() || !vm.shapes.is_valid_id(receiver) || vm.shapes.is_dict(receiver)
-                || !vm.shapes.all_own_props_writable(receiver)
-                || vm.shapes.is_immutable_proto(receiver) || vm.shapes.is_frozen(receiver)
-                || vm.shapes.is_proto(receiver) || entry.code.is_null() || entry.aot_fn.is_some()
-                || !m.jit_despec_pcs.get(target as usize)?.is_empty()
-            {
-                return None;
-            }
-            let meta = view.function_meta(target)?;
-            if meta.num_regs > 255 || meta.code_len > 32 || meta.flags != 0 || meta.exc_count != 0
-                || meta.num_params != 0 || meta.num_upvalues != 0
-            {
-                return None;
-            }
-            let bytes = view.function_code(&meta)?;
-            let ops = decode_all(bytes).ok()?;
-            let [me, read, key, change, write, end] = ops.as_slice() else { return None };
-            let LoadThis(base) = me.op else { return None };
-            let GetById { obj, dst: old, atom, ic: load } = read.op else { return None };
-            let GetGlobalById { dst: mask_reg, ic: binding, .. } = key.op else { return None };
-            let (op, dst, x, y) = match change.op {
-                BitAnd { dst, a, b } => (IntBinOp::BitAnd, dst, a, b),
-                BitOr { dst, a, b } => (IntBinOp::BitOr, dst, a, b),
-                BitXor { dst, a, b } => (IntBinOp::BitXor, dst, a, b),
-                _ => return None,
-            };
-            let PutById { obj: to, val, atom: name, ic: save } = write.op else { return None };
-            if base != obj || base != to || [old, mask_reg, dst].contains(&base)
-                || old == mask_reg || (x, y) != (old, mask_reg) || val != dst || atom != name
-                || !matches!(end.op, RetUndef) || !distinct_inline_caches(bytes, &ops)
-            {
-                return None;
-            }
-            let hint = |ic| snap.callee_ic_hints.get(&(target, ic)).copied();
-            let MonoOwnInline { shape_id, slot: field } = hint(load)? else { return None };
-            let MonoOwnOverflow { shape_id: global, ov_slot: mask } = hint(binding)? else { return None };
-            if shape_id != receiver || hint(load)? != hint(save)? || receiver == global
-                || OBJ_OFF_SLOTS / 4 + usize::from(field) >= 4096
-                || SVA_OFF_DATA / 4 + usize::from(mask) >= 4096
-            {
-                return None;
-            }
-            let caches = m.ics_storage.get(target as usize)?;
-            let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
-            Some(Self {
-                pc: *bc_pc, regs: meta.num_regs, target, receiver, field, global, capacity, mask, op,
-            })
+        let entry = m.funcs.get(target as usize)?;
+        if !vm.shapes.is_valid_id(receiver)
+            || vm.shapes.is_dict(receiver)
+            || !vm.shapes.all_own_props_writable(receiver)
+            || vm.shapes.is_immutable_proto(receiver)
+            || vm.shapes.is_frozen(receiver)
+            || vm.shapes.is_proto(receiver)
+            || entry.code.is_null()
+            || entry.aot_fn.is_some()
+            || !m.jit_despec_pcs.get(target as usize)?.is_empty()
+        {
+            return None;
+        }
+        let meta = view.function_meta(target)?;
+        if meta.num_regs > 255
+            || meta.code_len > 32
+            || meta.flags != 0
+            || meta.exc_count != 0
+            || meta.num_params != 0
+            || meta.num_upvalues != 0
+        {
+            return None;
+        }
+        let bytes = view.function_code(&meta)?;
+        let ops = decode_all(bytes).ok()?;
+        let [me, read, key, change, write, end] = ops.as_slice() else {
+            return None;
+        };
+        let LoadThis(base) = me.op else { return None };
+        let GetById {
+            obj,
+            dst: old,
+            atom,
+            ic: load,
+        } = read.op
+        else {
+            return None;
+        };
+        let GetGlobalById {
+            dst: mask_reg,
+            ic: binding,
+            ..
+        } = key.op
+        else {
+            return None;
+        };
+        let (op, dst, x, y) = match change.op {
+            BitAnd { dst, a, b } => (IntBinOp::BitAnd, dst, a, b),
+            BitOr { dst, a, b } => (IntBinOp::BitOr, dst, a, b),
+            BitXor { dst, a, b } => (IntBinOp::BitXor, dst, a, b),
+            _ => return None,
+        };
+        let PutById {
+            obj: to,
+            val,
+            atom: name,
+            ic: save,
+        } = write.op
+        else {
+            return None;
+        };
+        if base != obj
+            || base != to
+            || [old, mask_reg, dst].contains(&base)
+            || old == mask_reg
+            || (x, y) != (old, mask_reg)
+            || val != dst
+            || atom != name
+            || !matches!(end.op, RetUndef)
+            || !distinct_inline_caches(bytes, &ops)
+        {
+            return None;
+        }
+        let hint = |ic| snap.callee_ic_hints.get(&(target, ic)).copied();
+        let MonoOwnInline {
+            shape_id,
+            slot: field,
+        } = hint(load)?
+        else {
+            return None;
+        };
+        let MonoOwnOverflow {
+            shape_id: global,
+            ov_slot: mask,
+        } = hint(binding)?
+        else {
+            return None;
+        };
+        if shape_id != receiver
+            || hint(load)? != hint(save)?
+            || receiver == global
+            || OBJ_OFF_SLOTS / 4 + usize::from(field) >= 4096
+            || SVA_OFF_DATA / 4 + usize::from(mask) >= 4096
+        {
+            return None;
+        }
+        let caches = m.ics_storage.get(target as usize)?;
+        let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
+        Some(Self {
+            pc,
+            regs: meta.num_regs,
+            target,
+            receiver,
+            field,
+            global,
+            capacity,
+            mask,
+            op,
         })
     }
 
@@ -797,6 +1010,35 @@ impl BitUpdate {
         a.b_cond(ArmCond::Ls, slow);
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.field);
         a.ldr_w(2, 0, offset);
+        self.combine(a, slow);
+        a.sub_w_imm(fuel, fuel, 1);
+        a.str_w(2, 0, offset);
+        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+
+    pub(super) fn matches_global(self, global: u32, capacity: u16) -> bool {
+        self.global == global && self.capacity == u32::from(capacity)
+    }
+
+    // @ref LLP 0032.003#2.1 — the wrapper checked the same global shape,
+    // capacity and backing store before staging the integer. No intervening
+    // calls or stores. Check the last method and the mask's own index.
+    pub(super) fn combine_pending(self, a: &mut Arm64Asm<'_>, staged: u32, slow: Label) {
+        a.cmp_w_const(3, 0, self.target);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(1, 1, OBJ_OFF_OVERFLOW as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(2, 1, SVA_OFF_LEN as u32);
+        a.cmp_w_imm(2, u32::from(self.mask));
+        a.b_cond(ArmCond::Ls, slow);
+        a.ldr_w(2, X_SP, staged);
+        self.combine(a, slow);
+    }
+
+    // W2 is the current packed field. X1 points to global overflow storage.
+    fn combine(self, a: &mut Arm64Asm<'_>, slow: Label) {
         a.ldr_w(3, 1, SVA_OFF_DATA as u32 + 4 * u32::from(self.mask));
         for reg in [2, 3] {
             a.and_w_low_three(4, reg);
@@ -813,8 +1055,86 @@ impl BitUpdate {
             }
             _ => unreachable!(),
         }
-        a.sub_w_imm(fuel, fuel, 1);
-        a.str_w(2, 0, offset);
-        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_slot_requires_a_matching_shape_and_the_entire_span() {
+    let entries = [(11, 1), (4099, 1), (5005, 1), (0x1234_5678, 1)];
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    for count in 1..=entries.len() {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_imm64(X_SCR0, VAL_PTAG_OBJECT | 8);
+        load_inline_slot(&mut a, &entries[..count], miss, Some(2));
+        a.mov_imm64(0, 1);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this AAPCS64 stub preserves pinned registers. It reads
+        // only the two header words at byte offset 8 of the synthetic cage.
+        let probe: unsafe extern "C" fn(*const u32) -> u64 =
+            unsafe { core::mem::transmute(code) };
+        let mut cage = [0u32; 32];
+        for shape in [11, 4099, 5005, 0x1234_5678, 0x5678, 12] {
+            cage[3] = shape;
+            for capacity in [3, 4] {
+                cage[2] = u32::from(CELL_OBJECT) | (capacity << 16);
+                let hit = entries[..count].contains(&(shape, 1)) && capacity >= 4;
+                assert_eq!(unsafe { probe(cage.as_ptr()) }, u64::from(hit));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shape_guard_checks_the_full_kind_shape_and_capacity() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let shape = 0x8123_4567;
+    for (min, exact) in [(0, None), (6, None), (65535, None), (6, Some(7))] {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_imm64(X_SCR0, VAL_PTAG_OBJECT | 8);
+        a.guard_shape(shape, min, exact, false, miss);
+        a.mov_x(0, X_SCR2);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this AAPCS64 stub only reads the eight bytes at cage + 8.
+        let probe: unsafe extern "C" fn(*const u64) -> usize = unsafe { core::mem::transmute(code) };
+        for cap in [0_u16, 5, 6, 7, 8, 65534, 65535] {
+            for flags in [0_u64, 255] {
+                let header = (u64::from(shape) << 32)
+                    | (u64::from(cap) << 16)
+                    | (flags << 8)
+                    | u64::from(CELL_OBJECT);
+                for diff in [0, 1, 128, 1 << 32, 1 << 63] {
+                    let cage = [0, header ^ diff];
+                    let hit = diff == 0 && cap >= min && exact.is_none_or(|n| n == u32::from(cap));
+                    let expected = if hit { cage.as_ptr() as usize + 8 } else { 0 };
+                    assert_eq!(unsafe { probe(cage.as_ptr()) }, expected);
+                }
+            }
+        }
     }
 }

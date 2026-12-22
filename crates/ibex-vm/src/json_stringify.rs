@@ -54,7 +54,7 @@ struct CachedProp {
 }
 
 impl CachedProp {
-    #[inline(never)]
+    #[inline(always)]
     fn write_short_text(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool, raw: &[u8]) -> bool {
         if self.prefix_len > 16 || !short_plain_ascii(raw) {
             return false;
@@ -190,13 +190,6 @@ fn release_stringify_scratch(mut s: FastStringifyScratch) {
     });
 }
 
-#[derive(Clone, Copy, Default)]
-struct QuotedField {
-    string: HeapPtr32,
-    start: usize,
-    end: usize,
-}
-
 pub(super) struct FastStringifyCtx {
     a_to_json: u32,
     cached_proto_epoch: u32,
@@ -210,7 +203,6 @@ pub(super) struct FastStringifyCtx {
     entries: Vec<CachedProp>,
     shape_inline: [(u32, CachedShape); SHAPE_INLINE_CAP],
     shape_inline_used: u8,
-    quoted_fields: [QuotedField; 8],
     shape_overflow: Option<Vec<CachedShape>>,
     visiting: Vec<usize>,
 }
@@ -236,7 +228,6 @@ impl FastStringifyCtx {
             entries,
             shape_inline: [(u32::MAX, CachedShape::Unknown); SHAPE_INLINE_CAP],
             shape_inline_used: 0,
-            quoted_fields: [QuotedField::default(); 8],
             shape_overflow: None,
             visiting,
         };
@@ -473,9 +464,7 @@ pub fn json_stringify_full(
                 scratch.visiting,
             );
             let plain = val_live.is_object()
-                && json_stringify_obj::write_plain(
-                    scope.vm_ref(), val_live, &mut buf, &mut ctx, &mut [HeapPtr32::NULL; 32], 0,
-                );
+                && json_stringify_obj::write_plain(scope.vm_ref(), val_live, &mut buf, &mut ctx);
             // A failed plain walk can still have populated the cache.
             if ctx.wrote_pair {
                 scope.vm().caches_dirty |= crate::abi::JsonPair::DIRTY;
@@ -758,7 +747,16 @@ pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_
         if short_plain_ascii(raw) {
             out.reserve(raw.len() + 2);
             out.push(b'"');
-            out.extend_from_slice(raw);
+            if (4..=8).contains(&raw.len()) {
+                // @ref LLP 0007.011#2.1 — two fixed-width copies, just as
+                // in the scan. The tail rewrites any overlap identically.
+                let start = out.len();
+                out.extend_from_slice(&raw[..4]);
+                out.truncate(start + raw.len() - 4);
+                out.extend_from_slice(&raw[raw.len() - 4..]);
+            } else {
+                out.extend_from_slice(raw);
+            }
             out.push(b'"');
         } else if crate::simd::is_ascii_simd(raw) {
             write_escaped_ascii(out, raw);
@@ -938,6 +936,49 @@ mod tests {
     }
 
     #[test]
+    fn short_strings_preserve_both_ends_and_adjacent_output() {
+        let text = "abcdefghijklmnopq";
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let strings = (0..=text.len()).map(|n| format!(r#""{}""#, &text[..n])).collect::<Vec<_>>();
+        let expected = format!("[{}]", strings.join(","));
+        let source = format!("globalThis.output = JSON.stringify({expected});");
+        vm.run_module(ibex_compile::compile_source(&source, &Default::default()).unwrap()).unwrap();
+        let output = vm.get_global("output");
+        assert_eq!(vm.format_value(output), expected);
+    }
+
+    // @ref LLP 0007.011#2.1 — the same string can require a different field prefix.
+    #[test]
+    fn repeated_fields_preserve_names_and_commas() {
+        let source = r#"
+            const s = "same", rows = [];
+            for (let i = 0; i < 32; ++i) {
+                rows.push({skip:undefined, value:s}, {skip:1, value:s}, {skip:1, value:s},
+                          {skip:undefined, value:s}, {a:s,b:s,c:s,d:s,e:s,f:s,g:s,h:s,i:s,j:s});
+            }
+            globalThis.rows = rows;
+        "#;
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        let mut out = Vec::new();
+        let rows = vm.get_global("rows");
+        assert!(json_stringify_obj::write_plain(&vm, rows, &mut out, &mut ctx));
+        let first = r#"{"value":"same"}"#;
+        let second = r#"{"skip":1,"value":"same"}"#;
+        let fields = ('a'..='j').map(|key| format!(r#""{key}":"same""#)).collect::<Vec<_>>().join(",");
+        let block = format!("{first},{second},{second},{first},{{{fields}}}");
+        let expected = format!("[{}]", vec![block; 32].join(","));
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+        // A second output can share the shape table, but has its own byte ranges.
+        let mut fresh = Vec::new();
+        assert!(json_stringify_obj::write_plain(&vm, rows, &mut fresh, &mut ctx));
+        assert_eq!(String::from_utf8(fresh).unwrap(), expected);
+        assert!(ctx.all_ascii);
+    }
+
+    #[test]
     fn repeated_quoted_fields_survive_growth_and_slot_replacement() {
         let source = r#"
             const a = 'x"\n🚏', b = 'y\\é';
@@ -952,9 +993,8 @@ mod tests {
         let atom = vm.roots.atoms.intern("toJSON");
         let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
         let mut out = Vec::new();
-        let mut parents = [HeapPtr32::NULL; 32];
         let rows = vm.get_global("rows");
-        assert!(json_stringify_obj::write_plain(&vm, rows, &mut out, &mut ctx, &mut parents, 0));
+        assert!(json_stringify_obj::write_plain(&vm, rows, &mut out, &mut ctx));
         let ab = r#"{"a":"x\"\n🚏","b":"y\\é"}"#;
         let ba = r#"{"a":"y\\é","b":"x\"\n🚏"}"#;
         let block = [ab, ba, ba, ab, ab].join(",");
@@ -978,6 +1018,9 @@ mod tests {
             obj.n = null;
             obj.str = "é\n";
             obj.inner = {a: 1};
+            // @ref LLP 0007.011#2.1 — arrays retain positions that an object omits.
+            obj.list = [obj.skip, obj.sym, obj.lo, obj.f, obj.nan, obj.t, obj.b, obj.n,
+                        obj.str, obj.inner, obj.inner, []];
             globalThis.tree = obj;
         "#;
         let mut vm = Vm::new(VmConfig::default()).unwrap();
@@ -985,13 +1028,13 @@ mod tests {
         let atom = vm.roots.atoms.intern("toJSON");
         let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
         let mut out = vec![];
-        let mut parents = [HeapPtr32::NULL; 32];
         let val = vm.get_global("tree");
-        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx, &mut parents, 0));
+        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx));
         assert!(!ctx.all_ascii);
         assert_eq!(String::from_utf8(out).unwrap(), concat!(
             r#"{"lo":-268435456,"hi":268435455,"f":0.125,"zero":0,"nan":null,"inf":null,"#,
-            r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1}}"#,
+            r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1},"#,
+            r#""list":[null,null,-268435456,0.125,null,true,false,null,"é\n",{"a":1},{"a":1},[]]}"#,
         ));
     }
 
@@ -1036,8 +1079,7 @@ mod tests {
         let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
         for depth in 1..=6 {
             let cycle = vm.get_global(&format!("cycle{depth}"));
-            let mut parents = [HeapPtr32::NULL; 32];
-            assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx, &mut parents, 0));
+            assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx));
         }
     }
 
@@ -1046,7 +1088,11 @@ mod tests {
         let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
         let source = r#"
             const child = {z: "café", 7: -0, drop: undefined, x: [1.25, NaN, Infinity]};
-            globalThis.tree = [child, child, null, false, undefined];
+            globalThis.tree = [child, child, null, false, undefined, "x", Symbol(), true, 1, 2.5, []];
+            globalThis.holed = [child, , 3];
+            const short = [child];
+            short.length = 16;
+            globalThis.short = short;
             const cycle = {head: child};
             cycle.tail = cycle;
             globalThis.looping = cycle;
@@ -1055,14 +1101,22 @@ mod tests {
         let atom = vm.roots.atoms.intern("toJSON");
         let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
         let mut out = vec![];
-        let mut parents = [HeapPtr32::NULL; 32];
         let val = vm.get_global("tree");
-        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx, &mut parents, 0));
+        assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx));
         assert!(!ctx.all_ascii);
         let expected = r#"{"7":0,"z":"café","x":[1.25,null,null]}"#;
-        assert_eq!(String::from_utf8(out).unwrap(), format!("[{expected},{expected},null,false,null]"));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(r#"[{expected},{expected},null,false,null,"x",null,true,1,2.5,[]]"#)
+        );
+        // Quoted-field offsets belong to a single output buffer.
+        for name in ["holed", "short", "looping"] {
+            let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+            let value = vm.get_global(name);
+            assert!(!json_stringify_obj::write_plain(&vm, value, &mut vec![], &mut ctx));
+        }
         let cycle = vm.get_global("looping");
-        assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx, &mut parents, 0));
+        assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx));
         assert!(json_stringify(&mut vm, cycle).is_err());
     }
 

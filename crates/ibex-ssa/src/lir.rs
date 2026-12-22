@@ -48,7 +48,31 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
     pub(crate) instance_row: Option<u8>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) transfers: Vec<crate::arch::aarch64::forward::transfer::Transfer>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) relay: Option<Box<crate::arch::aarch64::forward::Relay>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) pairs: Vec<crate::arch::aarch64::call::composition::linked::Pair>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) compositions: Vec<crate::arch::aarch64::call::composition::Plan>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) mismatch: Option<Box<crate::arch::aarch64::call::mismatch::Mismatch>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) indexed_updates: Vec<crate::arch::aarch64::forward::indexed::Call>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) selection: Option<Box<crate::arch::aarch64::forward::Selection>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) links: Vec<crate::arch::aarch64::forward::Append>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) method_cache: Option<crate::arch::aarch64::forward::roots::Method>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) choice_call: Option<crate::arch::aarch64::call::composition::choice::Site>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) readers: Vec<crate::arch::aarch64::call::readers::Read>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) bit_update: Option<crate::arch::aarch64::fields::BitUpdate>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) delegate: Option<Box<crate::arch::aarch64::forward::Forward>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) direct_step: Option<Box<crate::arch::x86_64_baseline::access::pairs::direct::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -91,8 +115,8 @@ pub struct LirFunction {
     pub(crate) indexed_select: Option<Box<crate::arch::x86_64_update::conditional::branch::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) conditional: Option<Box<crate::arch::x86_64_update::conditional::Plan>>,
-    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    pub(crate) repeated: Option<Box<crate::arch::x86_64_update::batch::Repeat>>,
+    #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+    pub(crate) repeated: Option<Box<crate::arch::copy_walk::Repeat>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) update: Option<crate::arch::x86_64_update::Update>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -753,7 +777,31 @@ pub fn allocate_registers_for_target(
         #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
         instance_row: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        transfers: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        relay: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        pairs: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        compositions: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        mismatch: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        indexed_updates: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        selection: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        links: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        method_cache: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        choice_call: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        readers: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         bit_update: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        delegate: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         direct_step: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -790,7 +838,7 @@ pub fn allocate_registers_for_target(
         indexed_select: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         conditional: None,
-        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         repeated: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         update: None,

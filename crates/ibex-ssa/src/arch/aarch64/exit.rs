@@ -147,6 +147,38 @@ fn each_allocated_register_pair_is_saved_once_and_restored_in_reverse() {
 }
 
 #[test]
+fn entry_initializes_only_the_reserved_roots() {
+    use crate::hir::ValueType;
+    use crate::lir::{NUM_ALLOC_FP_ARM64, allocate_registers_for_target};
+
+    let mut hir = HirFunction::new(0, 1, 0);
+    let bb = hir.new_block(0);
+    let v = hir.emit(bb, 0, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
+    hir.blocks[0].term = Terminator::Return(v);
+    let mut lir = allocate_registers_for_target(&hir, false, NUM_ALLOC_FP_ARM64);
+    for count in [0, 1, 2, 3, 63, 64, 65, 66] {
+        lir.num_root_slots = count;
+        let code = emit_aarch64(&hir, &lir, false).unwrap();
+        let mut slots = Vec::new();
+        let mut loads = 0;
+        for &bytes in code.bytes[..code.hot_len].as_chunks::<4>().0 {
+            // LDR x22 from the VM, STP x10,x10 and STR x10 based at x22.
+            let word = u32::from_le_bytes(bytes);
+            if word & 0xffc0_03ff == 0xf940_0276 {
+                loads += 1;
+            } else if word & 0xffc0_7fff == 0xa900_2aca {
+                let first = (word >> 15) & 127;
+                slots.extend([first, first + 1]);
+            } else if word & 0xffc0_03ff == 0xf900_02ca {
+                slots.push((word >> 10) & 4095);
+            }
+        }
+        assert_eq!(loads, u32::from(count > 0));
+        assert_eq!(slots, (0..u32::from(count)).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn keep_root_and_spill_stores_and_reload_across_jumps_and_calls() {
     use crate::hir::ValueType;
     use crate::lir::{NUM_ALLOC_FP_ARM64, allocate_registers_for_target};
@@ -219,6 +251,28 @@ fn keep_root_and_spill_stores_and_reload_across_jumps_and_calls() {
 }
 
 impl Arm64Emitter<'_> {
+    pub(super) fn emit_epilogue_return_w0(&mut self) {
+        let nroots = self.lir.num_root_slots as u32;
+        let clobber = self.lir.clobber_dead;
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if nroots > 0 {
+            if clobber {
+                a.mov_imm64(X_SCR1, CLOBBER_DEAD_SENTINEL);
+                for s in 0..nroots {
+                    a.str_x(X_SCR1, X_ROOTS, s * 8);
+                }
+            }
+            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+        }
+        self.restore_frame();
+    }
+
+    pub(super) fn restore_frame(&mut self) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        self.saved.leave(&mut a, self.frame_bytes);
+        a.ret();
+    }
+
     pub(super) fn alloc_deopt_stub(&mut self, deopt_id: u32) -> Label {
         self.exit_stub(deopt_id, ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD)
     }

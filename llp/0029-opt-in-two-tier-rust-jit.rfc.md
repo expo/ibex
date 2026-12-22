@@ -80,6 +80,8 @@ Every codebase-verified mechanical bug caught across both 5-seat panel passes is
   - `VmRoots::visit_roots` scans `jit_root_stack[..active_len]` alongside `reg_stack` — **zero native-stack GC walker**, zero collision with `argc`/`OP_NEW_REST_ARRAY`/`ibex_try_push_setter_frame`.
   - Unboxed non-pointers (`i32`, `f64`, loop indices) live in hardware registers or native OS stack spill slots across non-allocating regions. **No raw `cage_base + off` or EPT data pointer may survive any GC-capable call.**
 
+**Entry roots on AArch64 (2026-12-19).** A function without root slots leaves the root stack pointer alone. Otherwise, load the previous pointer, check the entire reservation and publish it as before. Initialize pairs of consecutive slots to undefined using one `STP` per pair for up to 32 pairs. The final pair starts at byte 496. Use single stores for any remaining slots. Complete initialization before the first safepoint. The fixed save area and all exit paths stay the same.
+
 **Entry roots on Unix x86-64 (2026-12-15).** Use this optimization for a planned direct recursive call, a live `AllocCell` initialized with constant undefined (LLP 0032.003 §2.3), or a body with forwarded constructor checks and no private leaf copy. Set `IBEX_JIT_NO_EMPTY_CELLS=1` or `IBEX_JIT_NO_FACTORY_ROOTS=1` to disable the cell or constructor case, respectively. When the ordinary entry has no predecessors and there are at most 64 roots, use the leading `EntryReg` loads assigned to root slots to initialize those slots. Stop at the first other live instruction. Check the capacity first, copy the frame arguments, fill the remaining slots with undefined and publish the new stack pointer. No safepoint separates these steps. An exhausted stack resumes the unchanged entry frame. OSR and entries with incoming branches use ordinary initialization. Set `IBEX_JIT_NO_ENTRY_ROOTS=1` to disable fusion.
 
 ### 3.2 Explicit Deopt Trampoline, OSR Entry, Leaf-Entry Fuel, & `jit_depth` Fallback
@@ -207,6 +209,8 @@ crates/ibex-ssa/src/
 ---
 
 ## 5. Verification Along the Way (Honest TCB + Continuous Formal/Symbolic Checks)
+
+On macOS ARM64, [the comparison test](../crates/ibex-ssa/src/arch/aarch64/type_test.rs) checks all six numeric relations against zero. Both signed zeros compare equal. Only inequality holds for NaN. The JIT and interpreter must agree on every result, fuel pause and final charge. The unbounded run also checks that the function compiled. See [the December 20 trials](../bench/js-engines-m6.md#numeric-branches-and-avx2-record-copies).
 
 - **Honest `TCB.md` boundary:** Emitted native code (both Arm A `.o` and Arm B `--features jit`) is explicitly **OUTSIDE** `TCB.md`'s formally verified `T1b`/`T3` boundary (matching `ibex-aot` at `TCB.md:16`). Default verified & `ibex-agent` hardened profiles compile with `--features jit` off (`0 B` linked).
 - **Zero 6th blocking check:** `rules/RULES.md`'s 5 blocking checks (`build`, `test`, `lint`, `caps`, `ref-check`) remain untouched; formal proofs run asynchronously via `./scripts/verify-proofs.sh`.

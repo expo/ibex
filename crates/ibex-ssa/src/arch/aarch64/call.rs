@@ -1,8 +1,14 @@
 //! @ref LLP 0032.002#2.1 — keep the caller compiled across a compact call.
 use super::*;
+#[cfg(target_os = "macos")]
+pub(crate) mod mismatch;
+#[cfg(target_os = "macos")]
+pub(crate) mod composition;
+#[cfg(target_os = "macos")]
+pub(crate) mod readers;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
-fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
+pub(in crate::arch) fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
     let len = u8::try_from(post_pc.checked_sub(pc)?).ok()?;
     let argc = u16::try_from(argc).ok()?;
     if len == 0 {
@@ -78,6 +84,11 @@ fn ordinary_instance(a: &mut Arm64Asm<'_>, row: u8, slow: Label, done: Label) {
 fn same_module_closure(a: &mut Arm64Asm<'_>, miss: Label) {
     a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
     a.b_cond(ArmCond::Ne, miss);
+    closure_from_object(a, miss);
+}
+
+// X5 has the object tag. The offset, cell kind and module are still unchecked.
+fn closure_from_object(a: &mut Arm64Asm<'_>, miss: Label) {
     a.cbz_w(5, miss);
     a.add_x_uxtw(X_SCR2, X_CAGE, 5);
     a.ldrb_w(X_SCR1, X_SCR2, 0);
@@ -104,7 +115,7 @@ fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
 // @ref LLP 0032.002#2.2 — fill [base + argc * 8, end) before publishing
 // the frame. For four to eight slots, the first and last groups cover
 // the window even when they overlap. Clobbers X0, X2 and end.
-fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
+pub(super) fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
     let filled = a.buf.new_label();
     a.mov_imm64(0, VAL_ETAG_UNDEFINED);
     if paired {
@@ -151,7 +162,7 @@ fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32,
 // @ref LLP 0032.003#2.1 — inlining still has to observe stack exhaustion.
 // The closure has been checked and X9–X11 are now scratch.
 #[cfg(target_os = "macos")]
-fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
+pub(super) fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
     a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
     a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
     a.cmp_x(X_SCR0, X_SCR1);
@@ -204,7 +215,7 @@ impl Arm64Emitter<'_> {
             && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
         {
             let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-            self.method(*obj, *atom, *ic, miss);
+            self.method(*obj, *atom, *ic, miss, None);
             self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
             self.load_gp(0, *arg);
             let mut a = Arm64Asm::new(&mut self.buf);
@@ -227,6 +238,10 @@ impl Arm64Emitter<'_> {
             && self.hir.insts.iter().any(|i| !i.dead && i.bc_pc < inst.bc_pc
                 && matches!(i.op, HirOp::PutByVal { val, .. }
                     if matches!(self.hir.inst(val).op, HirOp::LoadPackedValuesElem { .. })));
+        // A neighbouring call can miss even when the guarded reads hit.
+        #[cfg(target_os = "macos")]
+        let filter_tail = filter_tail || (!self.lir.readers.is_empty()
+            && matches!(inst.op, HirOp::Call { .. } | HirOp::CallProp { .. }));
         // @ref LLP 0032.001#2.2 — an unsupported call can leave the loop installed.
         let miss = if filter_tail || (matches!(inst.op, HirOp::Call { .. })
             && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls()))
@@ -235,6 +250,18 @@ impl Arm64Emitter<'_> {
         } else {
             self.alloc_deopt_stub(deopt)
         };
+        #[cfg(target_os = "macos")]
+        if let Some(done) = self.reader(inst)
+            .or_else(|| self.choice_call(inst))
+            .or_else(|| self.construct_pair(inst))
+            .or_else(|| self.compose(inst))
+        {
+            if !self.compact_call(inst, miss) {
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            self.buf.bind(done);
+            return;
+        }
         if !self.compact_call(inst, miss) {
             Arm64Asm::new(&mut self.buf).b(miss);
         }
@@ -325,7 +352,38 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
-        // @ref LLP 0032.003#2.1 — same_module_closure checked X5 and the
+        #[cfg(target_os = "macos")]
+        let indexed = if let [item] = args && let Some(p) = self.lir.indexed_updates.iter().find(|p| p.pc == pc) {
+            // @ref LLP 0032.003#2.1 — include both nested calls in the
+            // preflight. X5 stays live and X13 saves the outer receiver.
+            let ready = a.buf.new_label();
+            let basic = a.buf.new_label();
+            a.mov_x(13, 6);
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            for depth in [2, X_SCR1] {
+                a.cmp_w_imm(depth, C_AOT_MAX_DEPTH - 2);
+                a.b_cond(ArmCond::Cs, basic);
+            }
+            a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, basic);
+            check_child_space(&mut a, p.regs, basic);
+            self.load_gp(7, *item);
+            a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, basic);
+            a.b(ready);
+            a.buf.bind(basic);
+            a.mov_x(6, 13);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            Some(ready)
+        } else {
+            None
+        };
+        // @ref LLP 0032.003#2.1 — closure_from_object checked X5 and the
         // caller checked JIT depth. Preserve X5 and X6 for the compact helper.
         #[cfg(target_os = "macos")]
         if let Some(p) = self.lir.bit_update.filter(|p| p.pc == pc && argc == 0) {
@@ -344,25 +402,122 @@ impl Arm64Emitter<'_> {
             a.b(ready);
             return Some(ready);
         }
+        #[cfg(target_os = "macos")]
+        if let [head] = args && let Some(p) = self.lir.links.iter().find(|p| p.pc == pc).copied() {
+            let ready = a.buf.new_label();
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            self.load_gp(7, *head);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, FID, FUEL, slow);
+            a.b(ready);
+            return Some(ready);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self
+            .lir
+            .relay
+            .as_deref()
+            .filter(|p| p.pc == pc && argc == 0)
+            .copied()
+        {
+            let ready = a.buf.new_label();
+
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.add_x_imm(0, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            p.emit(&mut a, slow, 0);
+            a.b(ready);
+            return Some(ready);
+        }
+        // The guard miss can still use the installed entry. Restore the
+        // four volatile inputs it expects, preserving the saved X5 and X6.
+        #[cfg(not(target_os = "macos"))]
+        let selected = None;
+        #[cfg(target_os = "macos")]
+        let mut selected = indexed;
+        #[cfg(target_os = "macos")]
+        if let [lhs, rhs] = args && let Some(p) = self.lir.mismatch.as_deref().copied().filter(|p| p.pc == pc) {
+            let ready = a.buf.new_label();
+            let retry = a.buf.new_label();
+            a.mov_x(13, 5);
+            a.mov_x(14, 6);
+            self.load_gp(12, *lhs);
+            self.load_gp(2, *rhs);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, retry);
+            a.b(ready);
+            a.buf.bind(retry);
+            a.mov_x(5, 13);
+            a.mov_x(6, 14);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            selected = Some(ready);
+        } else if let Some(p) = self
+            .lir
+            .selection
+            .as_deref()
+            .filter(|p| p.pc == pc && argc == 2)
+            .copied()
+        {
+            let ready = a.buf.new_label();
+            let basic = a.buf.new_label();
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.add_x_imm(0, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            self.load_gp(7, args[p.input as usize]);
+            self.load_gp(8, args[p.peer as usize]);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, FID, FUEL, basic);
+            a.b(ready);
+            a.buf.bind(basic);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            selected = Some(ready);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0 && p.can_defer()) {
+            let returned = a.buf.new_label();
+            debug_assert_eq!(space, 32);
+            p.defer(&mut a, returned, slow, self.hir.fn_id, next, dst);
+            Self::invoke(&mut a, None);
+            a.buf.bind(returned);
+            return selected;
+        }
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
         a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
         a.cbz_x(ENTRY, slow);
+        a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
+        // @ref LLP 0032.002#2.2 — form 48 * id as (3 * id) << 4 while
+        // the live entry loads. The checked ID is zero-extended.
+        const { assert!(SIZE_FUNC_EXEC_META == 48) }
+        a.add_x_lsl(META, FID, FID, 1);
+        a.add_x_lsl(META, FUNCS, META, 4);
         a.ldr_x_scaled(ENTRY, ENTRY, FID);
         a.cbz_x(ENTRY, slow);
-        a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
-        a.madd_x(META, FID, REGS, FUNCS);
-        a.ldr_x(REGS, META, FM_OFF_CODE as u32);
-        a.cbz_x(REGS, slow);
-        a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
-        a.cbnz_x(REGS, slow);
-        a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
-        // Shift out every flag except the low constructor bit.
-        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
-        a.lsl_w_imm(REGS, REGS, 31);
-        a.cbnz_w(REGS, slow);
         a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
         a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
         a.b_cond(ArmCond::Cs, slow);
@@ -373,6 +528,15 @@ impl Arm64Emitter<'_> {
         a.ldr_x(2, X_VM, VM_OFF_FRAMES_END as u32);
         a.cmp_x(CHILD, 2);
         a.b_cond(ArmCond::Cs, slow);
+        a.ldr_x(REGS, META, FM_OFF_CODE as u32);
+        a.cbz_x(REGS, slow);
+        a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
+        a.cbnz_x(REGS, slow);
+        a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
+        // Shift out every flag except the low constructor bit.
+        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
+        a.lsl_w_imm(REGS, REGS, 31);
+        a.cbnz_w(REGS, slow);
         const COUNT: u32 = META;
         a.ldrh_w(COUNT, META, FM_OFF_NUM_REGS as u32);
         if argc != 0 {
@@ -441,10 +605,25 @@ impl Arm64Emitter<'_> {
         a.str_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.add_x_imm(X_SCR1, X_SCR1, 1);
         a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        let returned = a.buf.new_label();
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0) {
+            p.emit(&mut a, paired, returned, false);
+        }
+        Self::invoke(&mut a, Some(returned));
+        selected
+    }
+
+    // A folded call with a published frame still owes the native depth
+    // decrement. A deferred one joins after this whole sequence instead.
+    fn invoke(a: &mut Arm64Asm<'_>, returned: Option<Label>) {
         a.mov_x(0, X_VM);
-        a.mov_x(1, CHILD);
+        a.mov_x(1, 14);
         a.add_x_imm(2, X_SP, 24);
-        a.blr(ENTRY);
+        a.blr(X_SCR2);
+        if let Some(label) = returned {
+            a.buf.bind(label);
+        }
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
         a.ldr_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.sub_w_imm(1, 1, 1);
@@ -455,11 +634,18 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Eq, paused);
         a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
         a.buf.bind(paused);
-        None
     }
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
         let iterator_call = self.iterators && iteration::calls() && matches!(inst.op, HirOp::Call { .. });
+        // @ref LLP 0032.002#2.2 — a caller with guarded reads can also
+        // resume after a saved call. Reuse its exact call-site snapshot.
+        #[cfg(target_os = "macos")]
+        let reader_call = matches!(&inst.op, HirOp::Call { args, .. } if args.len() <= 2)
+            && !self.lir.readers.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_READER_CALL").is_none();
+        #[cfg(not(target_os = "macos"))]
+        let reader_call = false;
         if (self.hir.has_exc_handlers && !iterator_call) || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some() {
             return false;
         }
@@ -473,8 +659,16 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if (self.cold_calls && args.len() <= 5 || self.indexed_calls && args.len() <= 6
-                || iterator_call && args.len() <= 8)
+                || reader_call || iterator_call && args.len() <= 8)
                 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
+                #[cfg(all(test, target_os = "macos"))]
+                if self.cold_calls && args.len() == 1 && crate::build_calls::repeated_collection_reads(self.hir) {
+                    SAVED_VISIT.set(true);
+                }
+                #[cfg(all(test, target_os = "macos"))]
+                if reader_call && args.len() == 2 {
+                    readers::SAVED.set(true);
+                }
                 self.load_gp(5, *callee);
                 (Some(*this_val), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
             }
@@ -503,7 +697,7 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
-                self.method(*obj, *atom, *ic, miss);
+                self.method(*obj, *atom, *ic, miss, Some(*bc_pc));
                 #[cfg(test)]
                 METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
@@ -531,6 +725,7 @@ impl Arm64Emitter<'_> {
             && self.hir.power_calls.contains(&bc_pc);
         #[cfg(not(target_os = "macos"))]
         let power = false;
+        let method_call = matches!(inst.op, HirOp::CallProp { .. });
         if power {
             #[cfg(all(test, target_os = "macos"))]
             POWER_SITE.set(true);
@@ -539,6 +734,9 @@ impl Arm64Emitter<'_> {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.ldr_w(X_SCR1, X_SCR2, crate::abi::NF_OFF_BOUND_CAP as u32);
             a.cbnz_w(X_SCR1, miss);
+        } else if method_call {
+            // @ref LLP 0032.002#2.3 — the probe left tagged X5 and receiver X6.
+            closure_from_object(&mut Arm64Asm::new(&mut self.buf), miss);
         } else {
             same_module_closure(&mut Arm64Asm::new(&mut self.buf), miss);
         }
@@ -548,7 +746,9 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Cs, miss);
         // Both entry paths load arguments before moving SP past the spills.
         if let Some(receiver) = this_val {
-            self.load_gp(6, receiver);
+            if !method_call {
+                self.load_gp(6, receiver);
+            }
             #[cfg(test)]
             CALL_ARITIES.set(CALL_ARITIES.get() | (1 << args.len()));
         }
@@ -697,6 +897,8 @@ impl Arm64Emitter<'_> {
 #[cfg(test)]
 thread_local! {
     #[cfg(target_os = "macos")]
+    static SAVED_VISIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(target_os = "macos")]
     static BIT_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "macos")]
     static POWER_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -727,6 +929,51 @@ pub(super) fn assert_call_arity(argc: u32) {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn saved_comparisons_keep_lookup_order_and_charge_once_before_stores() {
+    use super::packed::tests::run;
+    let src = r#"
+        function Order() {}
+        Order.less = function(a,b) { return a.key < b.key; };
+        Order.more = function(a,b) { return a.key > b.key; };
+        function update(out, a, b) {
+            if (Order.less(a.left, b.right)) out.rank = 1;
+            else out.rank = 2;
+            if (Order.more(a.left, b.right)) out.rank = 3;
+            else out.rank = 4;
+            return out.rank;
+        }
+        var a = {left:{key:1}}, b = {right:{key:2}}, x = {rank:0}, y = {pad:0, rank:0};
+        for (let i=0; i<36; i++) {
+            b.right.key = i & 1 ? 2 : 0;
+            print(update(i & 2 ? x : y, a, b));
+        }
+        var seen = 0;
+        Object.defineProperty(x, "rank", {
+            set(v) { seen++; print(v); }, get() { return seen; }
+        });
+        print(update(x,a,b));
+        Object.defineProperty(a,"left",{get() {
+            Order.less = function() { print("changed"); return false; };
+            print("arg");
+            return {key:1};
+        }});
+        print(update(x,a,b),update(x,a,b));
+        Object.defineProperty(Order,"more",{get() { print("get"); throw 42; }});
+        try { update(x,a,b); } catch (e) { print(e,seen); }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        TYPE_LEAF.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_STATIC_LEAF").is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_CLOSURE").is_none()
+    {
+        assert!(TYPE_LEAF.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn odd_argument_tail_survives_refills_and_callee_replacement() {
     use super::packed::tests::run;
     let src = r#"
@@ -742,13 +989,15 @@ fn odd_argument_tail_survives_refills_and_callee_replacement() {
             }
         }
         function fewer(a) { return a; }
+        class NeedsNew {}
         for (var n = 0; n < 72; ++n) {
-            try { fill(n === 55 ? fewer : part, n, last); }
-            catch (e) { print(e === last, calls); }
+            var op = n === 55 ? fewer : n === 57 ? NeedsNew : part;
+            try { fill(op, n, last); }
+            catch (e) { print(e === last, e instanceof TypeError, calls); }
             if (n >= 52) print(out.join(), calls);
         }
     "#;
-    for step in [1, 7, 53, u64::MAX] {
+    for step in [1, 2, 3, 7, 53, u64::MAX] {
         reset_call_arities();
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
@@ -807,6 +1056,67 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
     {
         assert_ne!(CALL_ARITIES.get() & (1 << 2), 0);
         assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 2), 0);
+    }
+}
+
+// @ref LLP 0032.003#2.1 — a callback can change the next lookup, but
+// the enclosing call still uses the method saved before the callback.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn repeated_bounds_keep_the_saved_method_through_argument_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+        function Bag(a){ this.items=a; }
+        Bag.prototype.count=function(){ return this.items.length; };
+        Bag.prototype.get=function(i){ return this.items[i]; };
+        function visit(first,second,skip,sink) {
+            var n=0;
+            for(var i=0;i<first.count();++i){
+                var a=first.get(i);
+                if(a!=skip){ sink.add(a.value()); ++n; }
+            }
+            for(var j=0;j<second.count();++j){
+                var b=second.get(j);
+                if(b!=skip){ sink.add(b.value()); ++n; }
+            }
+            return n;
+        }
+        var x={value:function(){ return 2; }}, skip={};
+        var a=new Bag([x,skip]), b=new Bag([skip,x]);
+        var proto={add:function(n){ this.total+=n; }};
+        var sink=Object.create(proto);
+        sink.total=0;
+        for(var i=0;i<40;i++) visit(a,b,skip,sink);
+        a.items[0]={value:function(){
+            proto.add=function(n){ this.total+=10*n; };
+            return 3;
+        }};
+        print(visit(a,b,skip,sink),sink.total);
+        b.items[1]={value:function(){ throw 97; }};
+        try { visit(a,b,skip,sink); } catch(e) { print(e,sink.total); }
+        var reads=0;
+        Object.defineProperty(sink,"add",{get:function(){ reads++; throw 95; }});
+        try { visit(a,b,skip,sink); } catch(e) { print("getter",e,reads,sink.total); }
+    "#;
+    SAVED_VISIT.set(false);
+    super::fields::EMITTED.set(0);
+    let own = src.replace("Object.create(proto)", "proto");
+    for program in [src, own.as_str()] {
+        for step in [1, 7, 17, 19, 53, u64::MAX] {
+            let expected = run(program, step, false);
+            assert!(expected.0.contains("183") && expected.0.contains("213"));
+            assert!(expected.0.contains("getter 95 1 213"));
+            assert_eq!(run(program, step, true), expected, "step {step}");
+        }
+    }
+    if ["IBEX_JIT_NO_REPEATED_BOUNDS", "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_CALL",
+        "IBEX_JIT_NO_INDEX_EQ", "IBEX_JIT_NO_ARRAY_ACCESSOR"]
+        .iter().all(|name| std::env::var_os(name).is_none())
+    {
+        assert!(SAVED_VISIT.get());
+        if super::fields::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none() {
+            assert_ne!(super::fields::EMITTED.get() & 64, 0);
+        }
     }
 }
 
@@ -877,8 +1187,9 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
       Point.prototype.init=function(x,y,z){ this.x=x||0; this.y=y||0; this.z=z||0; };
       function scale(p,b){ return new Point(p.x*b,p.y*b,p.z*b); }
       var p={x:1.25,y:-2.5,z:0.125}, sum=0, calls=0;
+      var dec={x:1.1,y:-2.2,z:1.1};
       for(var i=1;i<=80;i++){
-        var a=scale(p,i);
+        var a=scale(i%2 ? dec : p,i);
         sum+=a.x+a.y+a.z;
       }
       var b=scale({x:-0,y:NaN,z:Infinity},1);
@@ -887,6 +1198,15 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
       for(var j=0;j<40;j++) sum+=scale(p,j).z;
       var c=scale({x:-0,y:NaN,z:-Infinity},1);
       print(sum,Object.is(c.x,-0),Number.isNaN(c.y),c.z);
+      var d=scale(dec,1);
+      d.x=8.75;
+      print(d.x,d.y,d.z);
+      Point.prototype.init=function(x,y,z){ this.x=x; this.y=y||0; this.z=z; };
+      for(var k=0;k<40;k++) d=scale(dec,1);
+      d.z=9.5;
+      print(d.x,d.y,d.z);
+      var e=scale({x:-0,y:NaN,z:-0},1);
+      print(Object.is(e.x,-0),e.y,Object.is(e.z,-0));
       Object.defineProperty(Point.prototype,"z",{set:function(v){ ++calls; throw this.y+v; }});
       try{ scale(p,2); }catch(e){ print(e,calls); }
       Point.prototype.init.apply=function(obj,args){ ++calls; obj.x=args[2]+10; };
@@ -896,6 +1216,8 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
     for step in [1, 7, 19, 53, u64::MAX] {
         let expected = run(src, step, false);
         assert!(expected.0.contains("10.375"));
+        assert!(expected.0.contains("8.75 -2.2 1.1"));
+        assert!(expected.0.contains("1.1 -2.2 9.5"));
         assert_eq!(run(src, step, true), expected, "step {step}");
     }
     if std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
@@ -1096,6 +1418,14 @@ fn compiled_field_calls_preserve_mutation_and_resume_boundaries() {
       var p={list:new List(rows),skip:rows[2]}, out=new List([]);
       for(var i=0;i<80;i++) copy(p,out);
       print(out.size(),out.at(0).k);
+      var saved=List.prototype.size;
+      List.prototype.size=function(){return this.items.length-1;};
+      var short=new List([]);
+      copy(p,short);
+      print(short.items.length,short.items[0].k);
+      List.prototype.size=17;
+      try{copy(p,short);}catch(e){print(e instanceof TypeError);}
+      List.prototype.size=saved;
       mode.left=0;
       copy(p,out);
       print(out.size(),out.items[out.size()-1].k);

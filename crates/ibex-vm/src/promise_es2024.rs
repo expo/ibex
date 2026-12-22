@@ -20,13 +20,11 @@ pub struct PromiseCap {
     pub reject: Value,
 }
 
-/// `private` helpers never reach user code, which could otherwise read their `length`.
 fn alloc_bound_helper(
     vm: &mut Vm,
     target_bid: BuiltinId,
     this_arg: Value,
     preset_args: &[Value],
-    private: bool,
 ) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_arg);
@@ -52,9 +50,6 @@ fn alloc_bound_helper(
             preset_args: pa,
         },
     );
-    if private {
-        return Ok(scope.get(h_wrap));
-    }
     let spec_len = match target_bid {
         BuiltinId::PromiseCapExecutor => 2.0,
         BuiltinId::PromiseFinallyHandler | BuiltinId::PromiseCombCallback => 1.0,
@@ -140,7 +135,7 @@ pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Va
     array_set(scope.vm(), ap, 1, Value::UNDEFINED)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let arr_v = scope.get(h_arr);
-    let exec = alloc_bound_helper(scope.vm(), BuiltinId::PromiseCapExecutor, arr_v, &[], false)?;
+    let exec = alloc_bound_helper(scope.vm(), BuiltinId::PromiseCapExecutor, arr_v, &[])?;
     let h_exec = scope.root(exec);
     let c = scope.get(h_ctor);
     let ex = scope.get(h_exec);
@@ -506,6 +501,24 @@ pub fn builtin_promise_catch_es2024(
     scope.vm().call_value(then_fn, t, &[Value::UNDEFINED, r])
 }
 
+// @ref LLP 0007.010#3 — exact default constructor and species with the
+// ordinary then method. Recheck after each guest call.
+fn direct_chain(vm: &mut Vm, this: Value) -> bool {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        return false;
+    }
+    !cfg!(feature = "jit")
+        && !vm.heap.gc_stress
+        && vm.state.gc_stress == 0
+        && vm.profiler.is_none()
+        && vm.deadline.is_none()
+        && vm.interrupt_handle().is_none()
+        && vm.state.fuel_remaining_u64 == u64::MAX
+        && is_plain_promise_cell(vm, this)
+        && crate::object_fast::is_promise_combinator_clean(vm)
+}
+
 /// ES2024 §27.2.5.3 `Promise.prototype.finally(onFinally)` (generic + `SpeciesConstructor`).
 pub fn builtin_promise_finally_es2024(
     vm: &mut Vm,
@@ -515,19 +528,15 @@ pub fn builtin_promise_finally_es2024(
     if !this.is_object() {
         return Err(vm.make_type_error("Promise.prototype.finally called on non-object"));
     }
+    if direct_chain(vm, this) {
+        return crate::promise::builtin_promise_finally(vm, this, args, 0);
+    }
     let on_fin = args.first().copied().unwrap_or(Value::UNDEFINED);
     let mut scope = vm.root_scope();
     let h_this = scope.root(this);
     let h_fin = scope.root(on_fin);
     let default_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
-    // Then `then` and the species are the built-in ones, and nothing can see the helpers.
-    let clean = is_plain_promise_cell(scope.vm_ref(), this)
-        && crate::object_fast::is_promise_combinator_clean(scope.vm());
-    let c = if clean {
-        default_ctor
-    } else {
-        crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?
-    };
+    let c = crate::regexp_es2024::species_constructor(scope.vm(), this, default_ctor)?;
     let h_c = scope.root(c);
     let (then_fin, catch_fin) = if !is_callable(scope.vm_ref(), scope.get(h_fin)) {
         (scope.get(h_fin), scope.get(h_fin))
@@ -539,7 +548,6 @@ pub fn builtin_promise_finally_es2024(
             BuiltinId::PromiseFinallyHandler,
             Value::UNDEFINED,
             &[cv, fv, Value::FALSE],
-            clean,
         )?;
         let h_tf = scope.root(tf);
         let cv = scope.get(h_c);
@@ -549,17 +557,12 @@ pub fn builtin_promise_finally_es2024(
             BuiltinId::PromiseFinallyHandler,
             Value::UNDEFINED,
             &[cv, fv, Value::TRUE],
-            clean,
         )?;
         (scope.get(h_tf), cf)
     };
     let h_tf = scope.root(then_fin);
     let h_cf = scope.root(catch_fin);
     let t = scope.get(h_this);
-    if clean {
-        let (tf, cf) = (scope.get(h_tf), scope.get(h_cf));
-        return builtin_promise_then_es2024(scope.vm(), t, &[tf, cf]);
-    }
     let a_then = scope.vm().roots.atoms.intern("then");
     let then_fn = get_prop_result(scope.vm(), t, a_then, None)?;
     let t = scope.get(h_this);
@@ -599,9 +602,10 @@ pub fn builtin_promise_finally_handler(vm: &mut Vm, args: &[Value]) -> Result<Va
     );
     let h_cont = scope.root(Value::from_object(cont));
     let pv = scope.get(h_p);
-    if is_plain_promise_cell(scope.vm_ref(), pv) && crate::object_fast::is_promise_combinator_clean(scope.vm()) {
-        let cv_fn = scope.get(h_cont);
-        return builtin_promise_then_es2024(scope.vm(), pv, &[cv_fn]);
+    // The cleanup ran user code. Its result may have its own then method.
+    if direct_chain(scope.vm(), pv) {
+        let f = scope.get(h_cont);
+        return crate::promise::builtin_promise_then(scope.vm(), pv, &[f]);
     }
     let a_then = scope.vm().roots.atoms.intern("then");
     let then_fn = get_prop_result(scope.vm(), pv, a_then, None)?;
@@ -1041,7 +1045,6 @@ pub fn builtin_promise_combinator_es2024(
                         BuiltinId::PromiseCombCallback,
                         st,
                         &[Value::from_f64(index as f64), Value::FALSE, cbv],
-                        false,
                     )?;
                     (f, scope.get(h_cap_rej))
                 }
@@ -1058,7 +1061,6 @@ pub fn builtin_promise_combinator_es2024(
                         BuiltinId::PromiseCombCallback,
                         st,
                         &[Value::from_f64(index as f64), Value::FALSE, cbv],
-                        false,
                     )?;
                     let h_f = scope.root(f);
                     let st = scope.get(h_state);
@@ -1068,7 +1070,6 @@ pub fn builtin_promise_combinator_es2024(
                         BuiltinId::PromiseCombCallback,
                         st,
                         &[Value::from_f64(index as f64), Value::TRUE, cbv],
-                        false,
                     )?;
                     (scope.get(h_f), r)
                 }
@@ -1086,7 +1087,6 @@ pub fn builtin_promise_combinator_es2024(
                         BuiltinId::PromiseCombCallback,
                         st,
                         &[Value::from_f64(index as f64), Value::TRUE, cbv],
-                        false,
                     )?;
                     (scope.get(h_cap_res), r)
                 }
