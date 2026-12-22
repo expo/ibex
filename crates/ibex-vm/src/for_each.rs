@@ -48,6 +48,16 @@ unsafe extern "C" fn ibex_begin_for_each(
     call_len: u8,
 ) -> bool {
     let mut vm = unsafe { vm_from_state(state) };
+    // @ref LLP 0032.003#2.3 — an OSR return uses the ordinary destination.
+    // Even an interpreter-only module has a jit_fns table in a JIT build.
+    #[cfg(feature = "jit")]
+    if vm.state.jit_depth != 0
+        || !vm.state.jit_loops.is_null()
+        || vm.jit_compile_hook.is_some()
+        || vm.jit_osr_hook.is_some()
+    {
+        return false;
+    }
     if vm.nested_rust_depth != 0
         || vm.profiler.is_some()
         || vm.state.status != DISPATCH_OK

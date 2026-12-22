@@ -21,9 +21,6 @@ static inline uint8_t for_each_call_length(uint8_t op) {
 
 static inline int try_for_each_frame(VmState *vm, const uint8_t *post, uint8_t dst,
     uint64_t callee, uint64_t array, const uint64_t *args, uint32_t argc) {
-#ifdef IBEX_JIT
-    if (vm->jit_fns) return 0;
-#endif
     const uint8_t *ip = vm->cur_ip;
     uint8_t len = for_each_call_length(*ip);
     if (!len || ip + len != post || ip[1] != dst || !args || argc < 1 || argc > 2) return 0;
