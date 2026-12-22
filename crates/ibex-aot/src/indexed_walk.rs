@@ -1,6 +1,6 @@
-//! Keep a read-only walk through indexed numeric buffers in native registers.
+//! Keep a walk through indexed numeric buffers in native registers.
 //! @ref LLP 0004#indexed-buffer-walks — replay only the unfinished iteration.
-use crate::analyze::{DecodedOp, FuncAnalysis, RegSet, op_normal_succs, op_use_def};
+use crate::analyze::{DecodedOp, FuncAnalysis, RegSet, Start, op_normal_succs, op_use_def};
 use crate::emit::EmitCtx;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -21,6 +21,7 @@ fn supported(op: DecodedOp) -> bool {
             | Mul { .. }
             | Mod { .. }
             | GetByVal { .. }
+            | PutByVal { .. }
             | Call2 { .. }
             | Jmp { .. }
             | Jmp32 { .. }
@@ -167,6 +168,7 @@ pub(crate) struct Walk {
     back: usize,
     active: Vec<bool>,
     arrays: RegSet,
+    stores: Vec<(usize, u8)>,
     pow: RegSet,
     numbers: RegSet,
     inputs: RegSet,
@@ -200,13 +202,45 @@ impl Walk {
         if !active[0] {
             return None;
         }
+        // @ref LLP 0004#indexed-buffer-walks — require a single store tail.
+        // No edge can skip a staged write or load an alias after it. A failed
+        // check can therefore discard the entire turn, even with overlapping views.
+        let mut stores = Vec::new();
+        for i in top..=back {
+            if !active[i - top] {
+                continue;
+            }
+            let inst = &fa.insts[i];
+            if !stores.is_empty()
+                && (fa.cfg_label_pcs.contains(&inst.pc)
+                    || (i != back && inst.op.jump_target().is_some())
+                    || matches!(inst.op, GetByVal { .. }))
+            {
+                return None;
+            }
+            if let PutByVal { obj, .. } = inst.op {
+                stores.push((i, obj));
+            }
+        }
+        if !stores.is_empty()
+            && (stores.len() > 4
+                || fa.start != Start::Entry
+                || !fa.handlers.is_empty()
+                || fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) != 0)
+        {
+            return None;
+        }
         // A straight-line block feeding this loop can share its views and
         // numeric registers. Incoming jumps still have the ordinary header.
         let mut entry = top;
         let mut has_read = false;
         for i in (top.saturating_sub(32)..top).rev() {
             let inst = &fa.insts[i];
-            if !supported(inst.op) || inst.op.jump_target().is_some() {
+            if !stores.is_empty()
+                || !supported(inst.op)
+                || matches!(inst.op, PutByVal { .. })
+                || inst.op.jump_target().is_some()
+            {
                 break;
             }
             has_read |= matches!(inst.op, GetByVal { .. });
@@ -245,6 +279,20 @@ impl Walk {
                         indices.insert(key);
                     }
                 }
+                PutByVal { obj, key, val } => {
+                    if obj == key || obj == val {
+                        return None;
+                    }
+                    arrays.insert(obj);
+                    loop_arrays.insert(obj);
+                    indices.insert(key);
+                    uses.remove(obj);
+                }
+                // A copied subscript is a selection hint. Entry and backedge
+                // guards still establish its numeric representation.
+                Mov { dst, src } if !stores.is_empty() && loaded.contains(src) => {
+                    loaded.insert(dst);
+                }
                 Call2 { callee, a0, a1, .. } => {
                     if callee == a0 || callee == a1 {
                         return None;
@@ -266,7 +314,8 @@ impl Walk {
         let live = fa.live_in[top];
         // The next iteration must use a loaded index. Ordinary strided loops
         // already have cheaper bounds and induction specializations.
-        if loop_arrays.len() < 2
+        if (stores.is_empty() && loop_arrays.len() < 2)
+            || (!stores.is_empty() && !pow.is_empty())
             || loaded.intersect(indices).intersect(live).is_empty()
             || !arrays.union(pow).intersect(numbers).is_empty()
             || !arrays.intersect(pow).is_empty()
@@ -274,6 +323,7 @@ impl Walk {
             return None;
         }
         Some(Self {
+            stores,
             index_regs: loaded.intersect(indices).intersect(live),
             entry,
             initial: initial.intersect(live),
@@ -319,6 +369,8 @@ impl Walk {
                     if used {
                         result.insert(obj);
                     }
+                    needed.insert(key);
+                } else if let PutByVal { key, .. } = op {
                     needed.insert(key);
                 } else if used && !matches!(op, Call2 { .. }) {
                     needed.union_with(uses);
@@ -411,6 +463,11 @@ impl Walk {
         if from < to && to <= self.back && self.active[to - top] {
             return format!("goto walk_{top}_{to};");
         }
+        // A conditional backedge can fall through to Ret after staging
+        // stores. Replay that unpaid final turn before returning.
+        if self.stores.first().is_some_and(|&(i, _)| from >= i) {
+            return format!("goto walk_restore_{top};");
+        }
         // A forward return can use the current shadow registers. Other exits
         // replay from the last paid header with its original boxed values.
         if let Some(inst) = fa.insts.get(to).filter(|_| to > from) {
@@ -443,7 +500,7 @@ impl Walk {
         let fa = ctx.fa;
         // A capture used only by the prefix may be absent from entry liveness.
         // Leave its first use and decode together on the ordinary path.
-        if self.entry != self.top
+        if (self.entry != self.top || !self.stores.is_empty())
             && ctx.lazy.keys().any(|&r| {
                 self.numbers.contains(r) || self.arrays.contains(r) || self.pow.contains(r)
             })
@@ -452,9 +509,14 @@ impl Walk {
         }
         let prefix = ctx.prefix;
         let top = self.top;
+        let mode = if self.stores.is_empty() {
+            "read-only"
+        } else {
+            "staged"
+        };
         let _ = writeln!(
             out,
-            "    {{ /* read-only indexed buffer walk */\n      if (vm->gc_stress || budget < 2u) goto walk_end_{top};"
+            "    {{ /* {mode} indexed buffer walk */\n      if (vm->gc_stress || budget < 2u) goto walk_end_{top};"
         );
         for r in self.inputs.iter() {
             let _ = writeln!(
@@ -471,9 +533,10 @@ impl Walk {
         let index_arrays = self.index_arrays(fa);
         let integers = self.integer_plan(fa, index_arrays);
         for r in self.arrays.iter() {
+            let rw = u8::from(self.stores.iter().any(|&(_, obj)| obj == r));
             let _ = writeln!(
                 out,
-                "      uint8_t *data{r}; uint32_t len{r}; uint16_t kind{r};\n      if (!{prefix}_ta_hoist_resolve(vm, cage, r{r}, 0, &data{r}, &len{r}, &kind{r})) goto walk_end_{top};"
+                "      uint8_t *data{r}; uint32_t len{r}; uint16_t kind{r};\n      if (!{prefix}_ta_hoist_resolve(vm, cage, r{r}, {rw}, &data{r}, &len{r}, &kind{r})) goto walk_end_{top};"
             );
             if !self.loop_arrays.contains(r) {
                 continue;
@@ -530,7 +593,7 @@ impl Walk {
             let _ = writeln!(out, "      walk_{top}_{i}: ;");
             let miss = if i < top { "end" } else { "restore" };
             let mut index = String::new();
-            if let GetByVal { obj, key, .. } = op {
+            if let GetByVal { obj, key, .. } | PutByVal { obj, key, .. } = op {
                 if integers.keys.contains(&i) {
                     let _ = writeln!(
                         out,
@@ -544,6 +607,14 @@ impl Walk {
                     );
                     index = format!("(uint32_t)w{key}");
                 }
+            }
+            if let PutByVal { val, .. } = op {
+                // Both guest registers can be reused before the backedge.
+                let _ = writeln!(
+                    out,
+                    "        uint32_t at{i} = {index}; double value{i} = u64_to_f64(f64_to_u64(w{val}));"
+                );
+                continue;
             }
             if let Some((dst, expr)) = integers.writes.get(&i) {
                 let _ = writeln!(out, "        wi{dst} = {expr}; w{dst} = (double)wi{dst};");
@@ -602,6 +673,12 @@ impl Walk {
         let _ = writeln!(out, "      walk_commit_{top}: ;");
         for r in integers.recheck.iter() {
             guard_word(out, r, top);
+        }
+        for &(i, obj) in &self.stores {
+            let _ = writeln!(
+                out,
+                "        {prefix}_ta_hoist_store(data{obj}, kind{obj}, at{i}, value{i});"
+            );
         }
         for r in self.carried.iter() {
             let _ = writeln!(out, "        saved{r} = w{r};");

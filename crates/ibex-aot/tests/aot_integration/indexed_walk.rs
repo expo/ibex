@@ -388,3 +388,36 @@ fn branch_heavy_dispatch_keeps_the_bytecode_and_state_machine_limits() {
     assert!(!is_aot_eligible(&body));
     assert_selected_fuel_parity(&ibc, &[b"classify"], &[(&[], "0 278 -1")]);
 }
+
+#[test]
+fn indexed_stores_commit_only_paid_turns_in_source_order() {
+    let source = include_str!("../fixtures/indexed_stores.js");
+    let marker = "/* staged indexed buffer walk */";
+    let ibc = compile_js(source);
+    assert_eq!(
+        ibex_aot::emit_c_module(&ibc)
+            .unwrap()
+            .matches(marker)
+            .count(),
+        2
+    );
+    // A read could see the first store, and a branch could skip the second.
+    for body in ["b[i] = a[i] * 10;", "if (j !== 1) b[i] = x * 10;"] {
+        let changed = compile_js(&source.replace("b[i] = x * 10;", body));
+        assert_eq!(
+            ibex_aot::emit_c_module(&changed)
+                .unwrap()
+                .matches(marker)
+                .count(),
+            1
+        );
+    }
+    // The short second view fails on turn three. Replaying a committed
+    // increment, swapping overlapping writes or skipping the final turn changes a.
+    let expected = "5 2,2,4,4,5,5 7,4,11,6,7,0\n\
+                    20 2,4,6,8,9\n\
+                    3456 3,31,311,3111,31110\n\
+                    3460 40,320,3120,31120,31110\n\
+                    3483 3210 41,321,3121,31120,31110";
+    assert_selected_fuel_parity(&ibc, &[b"halve", b"bump"], &[(&[], expected)]);
+}

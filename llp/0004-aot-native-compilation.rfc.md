@@ -283,6 +283,10 @@ Propagate exact integers through copies, addition, subtraction and multiplicatio
 
 Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. A return of a lazily decoded capture must replay the final iteration so the normal return loads it. Skip a walk whose prefix would use such a capture before decoding it. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
 
+A walk with writes can use a single view and a copied index. Require ordinary entry without handlers, async or generator state. Start at the header without a prefix and exclude calls and lazily decoded inputs. Require one to four indexed stores in a straight-line tail. All reads precede the first store. No jump can enter the middle of that tail and only the final backedge can branch out of it.
+
+Resolve destinations with write access. Save each checked index and numeric value before the guest reuses either register. Finish all checks, including those on the next header's index, before applying any write. A taken backedge commits the stores in bytecode order and pays one tick. Overlapping views are valid because every read is complete and the next turn sees every committed write. If the final branch falls through after staging stores, replay that unpaid turn in ordinary code so it performs its writes exactly once. A return before the first store can still use the current result directly.
+
 ### Indexed array loops
 
 The interpreter and AOT [recognize](../crates/ibex-bc/src/nullish_walk.rs) indexed loops that skip an absent entry. The active path may first check for a null state and may compare an undefined result to a non-undefined sentinel. Prove that each skipped iteration reaches a unit increment and exactly one backedge without a call or store. [Scan](../crates/ibex-vm/src/dispatch_nullish.h) at most 64 own tagged elements at a time. Recheck the bound array, the length of each backing store and the sentinel on entry. Stop at a hole, descriptor, callback or the last fuel unit. AOT requires dead scratch registers at the header. The interpreter can enter the comparison directly, so it checks the live length and publishes the final scratch values in order, including the refreshed length.
@@ -409,6 +413,12 @@ For a spread call lowered to the three-argument Reflect.apply builtin, resume th
 For a native `String.fromCharCode` target, compiled `Reflect.apply` can use the VM’s dense Latin-1 argument handler. Check the actual unbound builtin, the ordinary array prototype and argument budget. The VM validates dense storage and character values before allocating the string. Charge the argument count only after success. Leave getters, sparse arrays, coercions, collection and fuel boundaries to the ordinary call. Keep the bound-target predicate compatible with its instrumented guest profile. Clang assigned different profile hashes to implicit and explicit nonzero tests in this handler.
 
 For finite grants, an expanded dynamic call to a bound function also uses the compact call helper. It publishes the bound target’s frame before charging entry fuel, so a pause resumes with the original receiver, bound arguments and return site.
+
+### Rest forwarding
+
+On ARM64 without the JIT, an ordinary C11 function entry may use the [interpreter’s rest forwarding proof](0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md). Classify preverified bodies at binding. Leave host-supplied child entries in place. Drop child proofs when restoring compiled entries from a realm template, since the saved pointers can predate a rebind. A two-parameter wrapper can select a method via `call` and forward its rest array via `apply`. Require the current selector and relative index reader to have the proved bodies in this module. Recheck each builtin, property cache and capture. The selector may return its capture directly or read its current element zero. The latter requires a present own value in ordinary array storage. Read a present element of the current ordinary array, even when a previous read used the same index.
+
+Keep the original rest allocation. Both children must fit in the spare frame and register space. With more than two ticks, charge both entries and return the element. A miss leaves registers, nursery and fuel unchanged for the ordinary compiled body. Resuming mid-function skips this entry check.
 
 ### Super constructor calls
 

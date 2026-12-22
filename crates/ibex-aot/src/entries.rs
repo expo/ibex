@@ -14,6 +14,12 @@ pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &Laz
     let nregs = fa.meta.num_regs as usize;
     let slots = nregs.max(4);
     let _ = writeln!(out, "static __attribute__((noinline)) {cold}AotRes {name}_run(VmState *vm, CallFrame *fp, {ARGS}) {{");
+    // @ref LLP 0004#rest-forwarding — only at framed entry, never on resume or a backedge.
+    if fa.meta.num_params == 2 && fa.meta.num_ics == 2 && fa.handlers.is_empty()
+        && fa.insts.first().is_some_and(|i| matches!(i.op, crate::analyze::DecodedOp::NewRestArray { start: 2, .. }))
+    {
+        out.push_str("#if defined(__aarch64__)\n    extern int ibex_aot_rest_index(VmState *, CallFrame *, uint64_t *);\n    uint64_t item;\n    if (ibex_aot_rest_index(vm, fp, &item)) return (AotRes){ item, DISPATCH_OK };\n#endif\n");
+    }
     let _ = writeln!(out, "    uint64_t ret = ETAG_UNDEFINED; int32_t st = {name}_body(vm, fp, &ret, a0, a1, a2, a3);");
     if !lazy.is_empty() {
         // The interpreter resumes a paused frame from `fp->regs`.
