@@ -55,6 +55,7 @@ pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
     pub leaves: &'a crate::forms::Leaves,
+    pub indexed_leaves: &'a [u32],
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,

@@ -514,6 +514,42 @@ pub(crate) fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
     let _ = writeln!(out, "    else {{ FL_BAIL(); }}");
 }
 
+// Keep four-argument helpers out of the three-argument dispatcher. Only
+// statically hinted sites call these, and only after checking the live closure.
+// @ref LLP 0004#settled-decisions-post-blind-panel — read-only speculative leaves
+pub(crate) fn emit_indexed_leaves(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    analyses: &[Option<FuncAnalysis>],
+    prefix: &str,
+) -> Vec<u32> {
+    analyses.iter().flatten().filter(|fa| {
+        fa.meta.num_params == 4 && (4..=MAX_FAST_LEAF_REGS).contains(&fa.meta.num_regs)
+            && fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC
+                | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
+            && !fa.has_loops && fa.handlers.is_empty() && fa.meta.code_len <= MAX_FAST_LEAF_CODE_LEN
+            && fa.insts.iter().any(|i| matches!(i.op, DecodedOp::GetByVal { .. }))
+            && fa.insts.iter().all(|i| {
+                !op_allocates_in_fast_leaf(&i.op)
+                    && (is_fast_leaf_op(&i.op, i.pc) || matches!(i.op, DecodedOp::CallThis2 { .. }))
+            })
+    }).take(MAX_INLINE_FAST_LEAVES).map(|fa| {
+        emit_fast_leaf_inner(out, view, fa, prefix, LeafKind::Indexed);
+        fa.fn_id
+    }).collect()
+}
+
+pub(crate) fn emit_indexed_call(out: &mut String, prefix: &str, id: u32, base: u8, dst: u8) {
+    let _ = write!(out, "              if (_cfid == {id}u && vm->funcs[{id}u].aot_fn == {prefix}_fn_{id} &&
+                  vm->funcs[{id}u].code && budget > 1u && vm->aot_depth < IBEX_AOT_MAX_DEPTH &&
+                  fp + 1 < vm->frames_end && vm->reg_stack_end - (fp->regs + fp->num_regs) >= {MAX_FAST_LEAF_REGS} &&
+                  {prefix}_fast_leaf_{id}(vm, cage, (uint32_t)_cv, vm->funcs[{id}u].ics");
+    for r in 1..=5 {
+        let _ = write!(out, ", r{}", u16::from(base) + r);
+    }
+    let _ = writeln!(out, ", &r{dst})) {{ --budget; _called = 1; }} else {{");
+}
+
 /// Emit an always-inline speculative fast-leaf helper.
 ///
 /// Returns `1` and writes `*out_ret` on fast-path completion, or returns `0` immediately
@@ -550,6 +586,7 @@ pub fn emit_fast_ctor_helper(
 enum LeafKind {
     Ordinary,
     Constructor,
+    Indexed,
 }
 
 /// Shared by the leaf emitters. Only reads and scalar operations
@@ -795,7 +832,8 @@ fn emit_fast_leaf_inner(
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
     let has_alloc = fa.insts.iter().any(|i| op_allocates_in_fast_leaf(&i.op));
-    let always_inline = !is_ctor && is_always_inline_leaf(fa);
+    let indexed = matches!(kind, LeafKind::Indexed);
+    let always_inline = !is_ctor && (indexed || is_always_inline_leaf(fa));
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
     } else {
@@ -811,9 +849,10 @@ fn emit_fast_leaf_inner(
             "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2; (void)a3;"
         );
     } else {
+        let extra = if indexed { "uint64_t a3, " } else { "" };
         let _ = writeln!(
             out,
-            "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+            "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, {extra}uint64_t *out_ret) {{"
         );
         let _ = writeln!(
             out,
@@ -831,7 +870,7 @@ fn emit_fast_leaf_inner(
             0 => "a0",
             1 => "a1",
             2 => "a2",
-            3 if is_ctor => "a3",
+            3 if is_ctor || indexed => "a3",
             _ => "ETAG_UNDEFINED",
         };
         let _ = writeln!(out, "    uint64_t r{r} = {init};");

@@ -573,8 +573,10 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| out += &f.code);
+    let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut out, &prep.view, &prep.analyses, prefix);
     let mut call_hints = emit::ModuleCallHints {
         leaves: &leaves,
+        indexed_leaves: &indexed_leaves,
         graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
@@ -971,6 +973,7 @@ fn compile_aot_sharded(
     }
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| hdr += &f.code);
+    let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut hdr, &prep.view, &prep.analyses, prefix);
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -1027,6 +1030,7 @@ fn compile_aot_sharded(
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let mut call_hints = emit::ModuleCallHints {
         leaves: &leaves,
+        indexed_leaves: &indexed_leaves,
         graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
