@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn typed_reductions_keep_javascript_addition_order_across_chunks() {
+    let ibc = compile_js(
+        r#"
+        function single(a, bias) {
+            let total = 0;
+            for (let i = 0; i < a.length; i++) total += a[i] * 1.25 + bias;
+            return total;
+        }
+        function pair(a, b) {
+            let total = 0;
+            for (let i = 0; i < a.length; i++) total += a[i] * 1.25 + b[i];
+            return total;
+        }
+        for (const n of [17, 256, 8192]) {
+            const a = new Float64Array(n);
+            const b = new Float32Array(n);
+            for (let i = 0; i < n; i++) {
+                a[i] = i % 4 === 0 ? 1e20 : i % 4 === 2 ? -1e20 : 1;
+                b[i] = 0.375;
+            }
+            // Splitting the sum into lanes changes which small terms survive.
+            a[0] = 0;
+            print(single(a, 0.375), pair(a, b));
+        }
+        const sparse = new Float64Array(8192).fill(1);
+        sparse[40] = 1e20;
+        sparse[41] = -1e20;
+        print(single(sparse, 0.375));
+        "#,
+    );
+    check_stepped(&ibc, "ordered-typed-reductions", false);
+}
+
+#[test]
 fn typed_transforms_preserve_views_registers_and_fuel() {
     let ibc = compile_js(
         r#"
@@ -506,3 +540,24 @@ fn frame_free_countdown_resumes_after_the_last_store() {
     check_stepped(&ibc, "word-call", true);
 }
 
+
+#[test]
+fn countdown_keeps_an_argument_carried_into_the_next_pass() {
+    let ibc = compile_js(
+        r#"
+        function scale(a,b,i,j,n,k,c) {
+            let x = c & 4095;
+            while (--n >= 0) {
+                let p = (a[i++] & 4095) * x + c;
+                c = p >>> 12;
+                b[j++] = p & 4095;
+            }
+            return c;
+        }
+        const b = [3,4];
+        print(scale([1,2],b,0,0,2,3,4), b.join());
+        print(scale([4095,4095],b,0,0,2,3,4095), b.join());
+        "#,
+    );
+    check_stepped(&ibc, "countdown-carry", true);
+}

@@ -3,7 +3,7 @@
 //! `SIGN` and `VALUE` are facts: without `SIGN` nothing can tell -0 from 0, and without `VALUE` only
 //! `ToInt32` of the number matters. The other bits describe the uses and only help to guess a form.
 //!
-//! @ref LLP 0024#13-loops-on-unboxed-registers-2026-12-19 — guesses come from the uses
+//! @ref LLP 0024#14-loops-on-unboxed-registers-2026-12-19 — guesses come from the uses
 
 use crate::analyze::{DecodedOp, DecodedOp::*, FuncAnalysis, op_normal_succs, op_use_def};
 
@@ -80,7 +80,8 @@ fn plain_zeros(fa: &FuncAnalysis) -> Vec<[bool; 2]> {
             Mov { src, .. } => known[src as usize],
             BitAnd { .. } | BitOr { .. } | BitXor { .. } | Shl { .. } | Shr { .. } | UShr { .. } | BitNot { .. } => true,
             BitAndI8N { .. } | BitAndU16N { .. } | ShlI8 { .. } | ShrI8 { .. } | UShrI8 { .. } => true,
-            LoadZero(_) | LoadI8 { .. } | LoadI32 { .. } | GetLength { .. } => true,
+            // Not `GetLength`: an object can have an own `length` of -0.
+            LoadZero(_) | LoadI8 { .. } | LoadI32 { .. } => true,
             _ => false,
         };
         for r in op_use_def(inst.op, fa.meta.num_regs).1.iter() {

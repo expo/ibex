@@ -31,6 +31,7 @@ mod ascii_decode;
 mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
+pub use record_diff::record_comparison;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
@@ -359,7 +360,6 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
         out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
-    out.push_str(include_str!("fixed_two.c"));
     out.push_str(include_str!("char_apply.c"));
     out.push_str(include_str!("forms.h"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)

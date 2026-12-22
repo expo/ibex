@@ -281,3 +281,7 @@ function lngs(a, n) { var s = 0; for (var i = 0; i < n; i++) { if (i & 1) s = (s
 show('slices', lngs([1, 2, 3, 4, 5, 6, 7, 8], 12));
 function typeofs(a, n) { var s = 0; for (var i = 0; i < n; i++) { var v = a[i & 3]; if (typeof v === 'number') s += v; else if (typeof v === 'boolean') s += 100; else if (typeof v === 'object') s += 1000; } return s; }
 show('typeof', typeofs([1.5, true, null, 2], 9), typeofs([{}, 'x', undefined, 1], 9), typeofs([1, 2, 3, 4], '8'));
+// The sign of -0 counts when an own `length` is -0 too.
+function lengths(list, a, n) { for (var i = 0; i < n; i++) { var o = list[i], x = i * -1; a[i] = 1 / (x + o.length); } return a.join(); }
+var short = new Float64Array(2); Object.defineProperty(short, 'length', { value: -0 });
+show('lengths', lengths([{ length: -0 }, [1], [1, 2]], [1, 2, 3], 3), lengths([short, [1], 'ab'], [1, 2, 3], 3));

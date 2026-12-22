@@ -5,7 +5,7 @@ fn interval_search_preserves_bounds_reads_and_pause_sites() {
     let source = include_str!("../fixtures/interval_search.js");
     let ibc = compile_js(source);
     let code = super::without_rest(&ibex_aot::emit_c_module(&ibc).unwrap());
-    let marker = "const double key = u64_to_f64(";
+    let marker = "if (ibex_interval_search(";
     assert_eq!(code.matches(marker).count(), 1);
 
     let live_mid = source.replace("return 1 / low;", "return mid;");

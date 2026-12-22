@@ -95,7 +95,7 @@ impl Arm64Emitter<'_> {
             if saved_method {
                 EMITTED.set(EMITTED.get() | 64);
             }
-            self.method(obj, atom, ic, miss, false);
+            self.method(obj, atom, ic, miss, None);
             self.store_gp(dst, 5);
             return;
         }
@@ -158,21 +158,34 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
-    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, for_call: bool) {
+    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, call_pc: Option<u32>) {
         let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
             let slow = self.buf.new_label();
             self.load_gp(6, obj);
+            #[cfg(target_os = "macos")]
+            let cached = self.lir.method_cache
+                .filter(|p| p.ic == ic && p.atom == atom && Some(p.pc) == call_pc);
+            #[cfg(target_os = "macos")]
+            if let Some(p) = cached {
+                p.probe(&mut Arm64Asm::new(&mut self.buf), slow, done);
+            }
             self.load_pic(4, ic);
             method_hit(&mut Arm64Asm::new(&mut self.buf), slow);
+            #[cfg(target_os = "macos")]
+            if cached.is_some() {
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.cbz_w(5, slow);
+                super::forward::roots::remember(&mut a);
+            }
             self.buf.set_section(Section::Far);
             self.buf.bind(slow);
         }
         self.probe_field(obj, atom, ic, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(5, X_SP, 0);
-        if for_call {
+        if call_pc.is_some() {
             // @ref LLP 0032.002#2.3 — match method_hit after the helper.
             // A prototype hit already constructed an object and preserved X6.
             a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
@@ -298,6 +311,52 @@ impl Arm64Emitter<'_> {
     }
 }
 
+// @ref LLP 0032.002#2.3 — two exact shapes can supply the slot index directly.
+pub(super) struct Adjacent {
+    first: u32,
+    reverse: bool,
+    pub(super) slot: u16,
+    pub(super) shift: u32,
+}
+
+impl Adjacent {
+    pub(super) fn select(entries: &[(u32, u16)]) -> Option<Self> {
+        let &[(a, left), (b, right)] = entries else {
+            return None;
+        };
+        let distance = a.abs_diff(b);
+        if !cfg!(target_os = "macos")
+            || left.abs_diff(right) != 1
+            || !distance.is_power_of_two()
+            || a.max(b) >= 4096
+            || left.max(right) >= 4096 - (OBJ_OFF_SLOTS / 4) as u16
+            || std::env::var_os("IBEX_JIT_NO_INDEXED_SHAPE").is_some()
+        {
+            return None;
+        }
+        let (first, second) = if left < right { (a, b) } else { (b, a) };
+        Some(Self {
+            first,
+            reverse: first > second,
+            slot: left.min(right),
+            shift: distance.trailing_zeros(),
+        })
+    }
+
+    // Subtraction modulo 2^32 is one-to-one. The only possible hits
+    // are zero (lower slot) and the one-bit distance (higher slot).
+    pub(super) fn difference(&self, a: &mut Arm64Asm<'_>, out: u32, shape: u32, miss: Label) {
+        if self.reverse {
+            a.mov_imm64(X_TMP, u64::from(self.first));
+            a.sub_w(out, X_TMP, shape);
+        } else {
+            a.sub_w_imm(out, shape, self.first);
+        }
+        a.tst_except_bit(out, self.shift);
+        a.b_cond(ArmCond::Ne, miss);
+    }
+}
+
 // @ref LLP 0032.002#2.3 — return the packed slot, or for a numeric group
 // return the object address shifted by the matched layout's displacement.
 // Check the highest accessed slot against this object's live capacity.
@@ -315,6 +374,19 @@ fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, l
         return;
     };
     let offset = OBJ_OFF_SLOTS as u32;
+    if last.is_none()
+        && let Some(pair) = Adjacent::select(entries)
+        && pair.shift <= 2
+    {
+        // Either slot may be selected. If only one fits, take the
+        // original recovery path before loading from the object.
+        a.cmp_w_imm(X_SCR1, u32::from(pair.slot) + 1);
+        a.b_cond(ArmCond::Ls, miss);
+        pair.difference(a, X_SCR2, X_SCR2, miss);
+        a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 2 - pair.shift);
+        a.ldr_w(X_SCR0, X_SCR0, offset + 4 * u32::from(pair.slot));
+        return;
+    }
     let shared = entries.iter().all(|&(_, slot)| slot == first);
     if cfg!(target_os = "macos") && shared && entries.len() >= 2 {
         // @ref LLP 0032.002#2.3 — a match preserves Z through the remaining shapes.
@@ -938,6 +1010,35 @@ impl BitUpdate {
         a.b_cond(ArmCond::Ls, slow);
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.field);
         a.ldr_w(2, 0, offset);
+        self.combine(a, slow);
+        a.sub_w_imm(fuel, fuel, 1);
+        a.str_w(2, 0, offset);
+        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+
+    pub(super) fn matches_global(self, global: u32, capacity: u16) -> bool {
+        self.global == global && self.capacity == u32::from(capacity)
+    }
+
+    // @ref LLP 0032.003#2.1 — the wrapper checked the same global shape,
+    // capacity and backing store before staging the integer. No intervening
+    // calls or stores. Check the last method and the mask's own index.
+    pub(super) fn combine_pending(self, a: &mut Arm64Asm<'_>, staged: u32, slow: Label) {
+        a.cmp_w_const(3, 0, self.target);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(1, 1, OBJ_OFF_OVERFLOW as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(2, 1, SVA_OFF_LEN as u32);
+        a.cmp_w_imm(2, u32::from(self.mask));
+        a.b_cond(ArmCond::Ls, slow);
+        a.ldr_w(2, X_SP, staged);
+        self.combine(a, slow);
+    }
+
+    // W2 is the current packed field. X1 points to global overflow storage.
+    fn combine(self, a: &mut Arm64Asm<'_>, slow: Label) {
         a.ldr_w(3, 1, SVA_OFF_DATA as u32 + 4 * u32::from(self.mask));
         for reg in [2, 3] {
             a.and_w_low_three(4, reg);
@@ -954,9 +1055,6 @@ impl BitUpdate {
             }
             _ => unreachable!(),
         }
-        a.sub_w_imm(fuel, fuel, 1);
-        a.str_w(2, 0, offset);
-        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
 }
 
