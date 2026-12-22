@@ -260,14 +260,17 @@ try { append(Object.freeze([]), 2); } catch (e) { console.log(e.name); }
 #[test]
 fn compact_collection_calls_check_the_live_functions() {
     let source = r#"
-const a = [], m = new Map([["x", 4]]);
-m.x = 1;
-const has = Object.prototype.hasOwnProperty;
-console.log(a.push(1, "x", null, 2), a.push(3), a.join(":"));
-console.log(m.get("x"), m.get("missing"), has.call(m, "x"), has.call(m, "missing"));
-console.log(has.bind({}).call(m,"x"), ({call(){return true;}}).call(m, "x"));
-console.log(has.call(m, { toString() { return "x"; } }));
-try { Object.freeze([]).push(1,2,3,4); } catch (e) { console.log(e.name); }
+function runCollections() {
+    const a = [], m = new Map([["x", 4]]);
+    m.x = 1;
+    const has = Object.prototype.hasOwnProperty;
+    console.log(a.push(1, "x", null, 2), a.push(3), a.join(":"));
+    console.log(m.get("x"), m.get("missing"), has.call(m, "x"), has.call(m, "missing"));
+    console.log(has.bind({}).call(m,"x"), ({call(){return true;}}).call(m, "x"));
+    console.log(has.call(m, { toString() { return "x"; } }));
+    try { Object.freeze([]).push(1,2,3,4); } catch (e) { console.log(e.name); }
+}
+runCollections();
 "#;
     let c = verify_aot_parity("compact_collections", source, 5);
     assert!(c.contains("ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, _na, 4u"));
