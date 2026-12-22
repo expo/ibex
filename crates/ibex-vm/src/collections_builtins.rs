@@ -509,6 +509,9 @@ fn populate_collection_es2024(
                 .map_err(|_| Value::UNDEFINED)?;
         }
         steps += 1;
+        // @ref LLP 0031.017#execution-mode — keep the iterator and adder
+        // across steps, but drop this step's roots after insertion or close.
+        let mut scope = scope.sub_scope();
         let nf = scope.get(h_next);
         let it = scope.get(h_iter);
         let step = scope.vm().call_value(nf, it, &[])?;

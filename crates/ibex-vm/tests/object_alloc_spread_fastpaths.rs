@@ -1489,3 +1489,6 @@ fn wide_enumeration_advances_once_on_a_short_grant() {
         }
     }
 }
+
+#[path = "object_alloc_spread_fastpaths/iterables.rs"]
+mod iterables;

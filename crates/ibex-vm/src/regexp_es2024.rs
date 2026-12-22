@@ -971,7 +971,9 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
 pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "match")?;
     if this_val.is_string() && is_plain_fast_regexp(vm, arg) {
-        return crate::regexp_js::string_match_regexp(vm, this_val, arg);
+        return crate::regexp_retry::after_lookup(vm, |vm| {
+            crate::regexp_js::string_match_regexp(vm, this_val, arg)
+        });
     }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
