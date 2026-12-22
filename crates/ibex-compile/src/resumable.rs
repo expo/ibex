@@ -1208,10 +1208,6 @@ impl<'a> Lower<'_, '_, 'a> {
     pub(crate) fn resumable_array(&mut self, array: &ArrayExpression<'a>, dst: u8) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
-        let holes = array
-            .elements
-            .iter()
-            .any(|e| matches!(e, ArrayExpressionElement::Elision(_)));
         let spread = array
             .elements
             .iter()
@@ -1227,14 +1223,9 @@ impl<'a> Lower<'_, '_, 'a> {
         for (index, element) in array.elements.iter().enumerate() {
             match element {
                 ArrayExpressionElement::Elision(_) => {
-                    if spread {
-                        let a = self.alloc()?;
-                        self.load_spill(a, arr_slot)?;
-                        let len = self.alloc()?;
-                        self.emit(Opcode::GetLength, &[len, a]);
-                        self.emit(Opcode::AddI8N, &[len, len, 1]);
-                        self.put_id(a, "length", len)?;
-                    }
+                    let a = self.alloc()?;
+                    self.load_spill(a, arr_slot)?;
+                    self.array_elision(a, array, index, spread)?;
                 }
                 ArrayExpressionElement::SpreadElement(s) => {
                     let v = self.expr(&s.argument)?;
@@ -1246,24 +1237,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     let v = self.expr(e.to_expression())?;
                     let a = self.alloc()?;
                     self.load_spill(a, arr_slot)?;
-                    if holes && !spread {
-                        let key = self.alloc()?;
-                        self.number(key, index as f64)?;
-                        self.emit(Opcode::PutByVal, &[a, key, v]);
-                    } else {
-                        self.emit(Opcode::ArrayPush, &[a, v]);
-                    }
+                    self.emit(Opcode::ArrayPush, &[a, v]);
                 }
             }
             self.release(mark);
         }
         self.load_spill(dst, arr_slot)?;
-        if holes && !spread {
-            let len = self.alloc()?;
-            self.number(len, array.elements.len() as f64)?;
-            self.put_id(dst, "length", len)?;
-            self.release(mark);
-        }
         self.release_spill(spill_mark);
         Ok(())
     }

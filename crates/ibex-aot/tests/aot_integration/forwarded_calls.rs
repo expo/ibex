@@ -1,6 +1,155 @@
 use super::{assert_selected_fuel_parity, compile_js};
 
 #[test]
+fn optional_data_reads_recheck_shape_and_prototype_after_cached_misses() {
+    let ibc = compile_js(
+        r#"
+        function field(o) { return o.extra === undefined ? "missing" : o.extra; }
+        function truthy(o) { if (o.extra) return 1; return 0; }
+        function fn() {}
+        function second() {}
+        second.label = 5;
+        const xs = [{a:1}, {b:2}, {c:3}, {d:4}, {e:5}, {f:6}, {g:7}, {h:8}];
+        for (let i=0; i<10; i++) {
+            for (const x of xs) { field(x); truthy(x); }
+            truthy("a"); truthy(fn); truthy(second);
+        }
+        print(field(xs[5]), truthy("a"), truthy(fn));
+        xs[5].extra = 6;
+        fn.extra = true;
+        String.prototype.extra = "yes";
+        print(field(xs[5]), truthy("a"), truthy(fn));
+        let hits = 0;
+        Object.defineProperty(Object.prototype, "extra", {
+            get() { ++hits; return 11; }, configurable: true
+        });
+        const pair = [field(xs[6]), truthy(xs[7])];
+        delete Object.prototype.extra;
+        delete String.prototype.extra;
+        print(pair[0], pair[1], hits, field(xs[6]), truthy("a"));
+        print(truthy(second));
+        Object.setPrototypeOf(second, {extra: "yes"});
+        print(truthy(second));
+        "#,
+    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("if (!_hit) _hit = aot_absent_field("));
+    let expected = "missing 0 0\n6 1 1\n11 1 3 missing 0\n0\n1";
+    assert_selected_fuel_parity(&ibc, &[b"field", b"truthy"], &[(&["--no-lockdown"], expected)]);
+}
+
+#[test]
+fn young_property_additions_recheck_inherited_setters() {
+    let mut source = String::from(r#"
+        function record(v, wide) {
+            const r = {};
+            if (wide) print("#);
+    source.push_str(&"v,".repeat(55));
+    source.push_str(r#"
+            1);
+            r.item = v;
+            return r;
+        }
+        for (let i=0; i<10; ++i) record(i, false);
+        const a = record({n:5}, false);
+        let hits = 0;
+        Object.defineProperty(Object.prototype, "item", {
+            set(v) { hits += v.n; }, configurable: true
+        });
+        const b = record({n:7}, false);
+        delete Object.prototype.item;
+        print(a.item.n, b.item, hits, record("ok", false).item);
+    "#);
+    let ibc = compile_js(&source);
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains("!aot_young_add(vm,"));
+    assert_selected_fuel_parity(&ibc, &[b"record"], &[(&["--no-lockdown"], "5 undefined 7 ok")]);
+}
+
+#[test]
+fn captured_array_predicate_preserves_proxies_and_user_calls() {
+    let ibc = compile_js(r#"
+        function choose(predicate) {
+            return function isList(x) {
+                if (predicate(x)) return "a";
+                return "-";
+            };
+        }
+        const test = choose(Array.isArray), custom = choose(x => x === 17);
+        const proxy = new Proxy([], {});
+        const rev = Proxy.revocable([], {});
+        print(test([]), test({}), test(Array.prototype), test(proxy), custom([]), custom(17));
+        rev.revoke();
+        try { test(rev.proxy); } catch (e) { print(e.name); }
+    "#);
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains("== BID_ARRAY_IS_ARRAY &&"));
+    assert_selected_fuel_parity(&ibc, &[b"isList"], &[(&[], "a - a a - a\nTypeError")]);
+}
+
+#[test]
+fn branchy_field_reads_spill_the_live_receiver_across_getters() {
+    let mut source = String::new();
+    for (name, expr) in [("fields", "o.x + o.y + o.z"), ("sparse", "n + 1")] {
+        source.push_str(&format!("function {name}(o,n) {{\n"));
+        for i in 0..70 {
+            source.push_str(&format!("if (n === {i}) return {expr} + {i};\n"));
+        }
+        source.push_str("return -1; }\n");
+    }
+    source.push_str(r#"
+        let hits = 0;
+        const o = {x: 2, get y() { ++hits; this.z = 8; return 3; }, z: 0};
+        print(fields(o, 0), fields(o, 69), fields(o, -1), hits, sparse(o, 10));
+        try { fields({x: 1, get y() { throw 7; }}, 34); } catch (e) { print(e); }
+    "#);
+    let ibc = compile_js(&source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    let report = ibex_aot::analyze_module_report(&ibc).unwrap();
+    for (name, promoted) in [("fields", true), ("sparse", false)] {
+        let f = report.functions.iter().find(|f| f.name == name).unwrap();
+        let signature = format!("_fn_{}_body(VmState", f.fn_id);
+        let body = code.split_once(&signature).unwrap().1.split("\n}").next().unwrap();
+        assert_eq!(body.contains("uint64_t * const _fr = fp->regs;"), !promoted, "{name}");
+    }
+    assert_selected_fuel_parity(&ibc, &[b"fields", b"sparse"], &[(&[], "13 82 -1 2 21\n7")]);
+}
+
+#[test]
+fn fixed_index_replacement_preserves_holes_descriptors_and_negative_zero() {
+    let ibc = compile_js(
+        r#"
+        let captured = null, calls = 0;
+        function put(a, x) { a[0] = x; return a[0]; }
+        function reset(a) { a[0] = false; captured = 1; return a[0]; }
+        function clear() { captured = null; }
+        function zero() { captured = -0; }
+        let a = [{}], o = {};
+        print(put(a, o) === o, reset(a), captured);
+        zero(); print(1 / captured, 1 / put(a, -0));
+        clear(); print(captured);
+        const desc = { get() { return 7; }, set(x) { ++calls; }, configurable: true };
+        Object.defineProperty(a, 0, desc);
+        print(put(a, o), calls, reset(a), calls);
+        let hole = new Array(1);
+        Object.defineProperty(Array.prototype, 0, desc);
+        let v = put(hole, o);
+        delete Array.prototype[0];
+        print(v, calls, 0 in hole);
+        let frozen = Object.freeze([o]);
+        try { reset(frozen); } catch (e) {}
+        print(frozen[0] === o);
+        "#,
+    );
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("!aot_replace_at("));
+    let expected = "true false 1\n-Infinity -Infinity\nnull\n7 1 7 2\n7 3 false\ntrue";
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"put", b"reset", b"clear", b"zero"],
+        &[(&["--no-lockdown"], expected)],
+    );
+}
+
+#[test]
 fn apply_methods_keep_the_forwarded_frame_with_finite_grants() {
     let ibc = compile_js(
         r#"
@@ -49,4 +198,77 @@ fn bound_method_preserves_receiver_arguments_and_entry_fuel() {
         "#,
     );
     assert_selected_fuel_parity(&ibc, &[b"invoke"], &[(&[], "68")]);
+}
+
+#[test]
+fn prototype_method_checks_live_own_fields_holder_and_lookup_order() {
+    let source = r#"
+        function append(a, produce) { return a.push(produce()); }
+        function reTest(re, v) { return re.exec(v) !== null; }
+        function lookup(m) { return m.get("x"); }
+        function invoke(f, v) { return f.call(v); }
+        function one() { return 1; }
+        const items = [], re = /a/, m = new Map([["x", 5]]);
+        for (let i=0; i<10; ++i) {
+            if (append(items, one) !== i + 1 || !reTest(re, "a") ||
+                    lookup(m) !== 5 || invoke(one, m) !== 1) throw "warm";
+        }
+        const saved = Array.prototype.push;
+        function replace() { Array.prototype.push = function() { return 92; }; return 5; }
+        const first = append(items, replace);
+        const second = append(items, one);
+        Array.prototype.push = saved;
+        print(first, items[10], second);
+        let seen = 0;
+        Object.defineProperty(items, "push", {get() { ++seen; return () => 99; }});
+        re.exec = function() { return null; };
+        m.get = function() { return 6; };
+        one.call = function() { return 8; };
+        print(append(items, one), seen, reTest(re, "a"), lookup(m), invoke(one, m));
+        const other = [];
+        Object.setPrototypeOf(other, { push() { return 7; } });
+        print(append(other, one));
+    "#;
+    let ibc = compile_js(source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("if (aot_proto_method("));
+    assert!(code.contains("!aot_proto_method("));
+    let expected = "11 5 92\n99 1 false 6 8\n7";
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"append", b"reTest", b"lookup", b"invoke"],
+        &[(&["--no-lockdown"], expected)],
+    );
+}
+
+#[test]
+fn native_static_method_observes_replacement_and_argument_order() {
+    let source = r#"
+        function check(x) { return Array.isArray(x); }
+        function names(make) { return Object.keys(make()); }
+        function item() { return {x: 4}; }
+        for (let i=0; i<10; ++i) {
+            if (!check([]) || check({}) || names(item)[0] !== "x") throw "warm";
+        }
+        const old = Object.keys;
+        const first = names(function() { Object.keys = () => ["replaced"]; return {a:1}; });
+        const second = names(item);
+        Object.keys = old;
+        let hits = 0;
+        Array.isArray = () => 42;
+        print(first[0], second[0], check([]));
+        Object.defineProperty(Array, "isArray", {
+            get() { ++hits; return function(v) { return this === Array ? v : 0; }; }
+        });
+        print(check(17), hits);
+    "#;
+    let ibc = compile_js(source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("if (aot_native_own("));
+    assert!(code.contains("!aot_native_own("));
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"check", b"names"],
+        &[(&["--no-lockdown"], "a replaced 42\n17 1")],
+    );
 }

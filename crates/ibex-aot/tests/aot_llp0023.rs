@@ -972,3 +972,12 @@ console.log(match(x,y),events);
     assert!(!limit.status.success());
     assert!(String::from_utf8_lossy(&limit.stderr).contains("budget exceeded"));
 }
+
+#[test]
+fn object_rest_with_three_exclusions_fills_four_argument_slots() {
+    let ibc = compile_js("function omit(o) { const {a,b,c,...rest} = o; return rest; } print(omit({a:1,b:2,c:3,d:4}).d);");
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("ibex_try_object_rest_fast(vm, cage, _ra, 4u,"));
+    let init = code.split("uint64_t _ra[4] = {").nth(1).unwrap().split('}').next().unwrap();
+    assert_eq!(init.trim().trim_end_matches(',').split(',').count(), 4);
+}

@@ -74,6 +74,7 @@ mod record_diff;
 pub mod object;
 pub mod object_es2024;
 mod object_fast;
+mod filtered_copy;
 pub mod promise;
 pub mod promise_es2024;
 pub mod proxy;

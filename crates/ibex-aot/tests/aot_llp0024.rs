@@ -681,7 +681,8 @@ console.log(checks.join("|"));
             "\"use strict\"; function noop() {{}} globalThis.f = function (o, s, n) {{ if (n) noop(); for (let i = 0; i < n; i++) {{ {stores} }} return o.v; }};"
         ));
         let nc = ibex_aot::emit_c_module_with_options(&nibc, &EmitOptions::default()).expect("emit narrow C");
-        assert!(nc.matches("_hit = aot_store_slot(vm, cage, _off").count() >= sites);
+        // Both the cached receiver and the direct register probe must inline the store.
+        assert!(nc.matches("_hit = aot_store_slot(vm, cage, ").count() >= sites);
         let opts = CompileAotOptions { no_cache: true, ..CompileAotOptions::default() };
         ibex_aot::measure_aot_object_text(&nibc, &opts, &EmitOptions::default())
             .expect("measure narrow .text")
@@ -825,7 +826,7 @@ fn llp0024_20_unread_results_still_run_out_of_memory() {
 /// Loops on unboxed registers: guesses that fail in the middle, aliases, holes, accessors, -0,
 /// replaced methods, callees that stop half-way and fuel slices that end inside them.
 #[test]
-fn llp0024_18_loops_on_unboxed_registers() {
+fn llp0024_19_loops_on_unboxed_registers() {
     let src = include_str!("fixtures/forms.js");
     let ibc = compile_js(src);
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
@@ -888,7 +889,7 @@ fn counted_run(ibc: &[u8], dir: &Path) -> (String, String, [u64; 3]) {
 
 /// The tests above pass even if the risky paths never run. Count that they do.
 #[test]
-fn llp0024_18_typed_loops_take_their_rare_paths() {
+fn llp0024_19_typed_loops_take_their_rare_paths() {
     let ibc = compile_js(include_str!("fixtures/forms.js"));
     let dir = TempDir::new("forms-counted");
     let (want, fuel) = run_interpreted(&ibc, false, false);
@@ -900,7 +901,7 @@ fn llp0024_18_typed_loops_take_their_rare_paths() {
 
 /// A walk over properties keeps ordinary code. Element and number work gets the typed copy.
 #[test]
-fn llp0024_18_property_walks_keep_ordinary_code() {
+fn llp0024_19_property_walks_keep_ordinary_code() {
     let walk = "function f(n) { var s = 0; while (n) { s = s + n.v; n = n.next; } return s; } f({ v: 1, next: null });";
     let elements = "function f(a, n) { var s = 0; while (--n >= 0) { if (a[n] > 2) s += a[n]; else a[n] = s; } return s; } f([1, 2, 3], 3);";
     for (src, typed) in [(walk, false), (elements, true)] {

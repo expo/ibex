@@ -206,6 +206,8 @@ The stack limit counts every activation, also a closure that calls itself last, 
 
 The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 3,200 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
 
+Argument and return proofs can travel through a chain of small functions. When a parameter proof changes, regenerate its function. When a return proof changes, regenerate its callers. Limit these intermediate rebuilds to four times the graph’s instruction count and scan summaries at most 16 times. Before emitting unchecked field loads, regenerate every body with the final calling convention and write sets and confirm the same argument and return summaries. If any summary differs, a body is rejected or the solver runs out of budget, discard the interprocedural proofs and emit guarded bodies.
+
 ### 11.8 Numbers in registers
 
 Bodies of 11.3 hold raw slots, where a number that is not a small integer is a pointer to a box. Methods that compute with such numbers get another kind of body (`typed_num.rs`), and so do the methods that call them or are called by them. `closed_world.rs` follows where a constant, a division or `Math` can produce one.
@@ -230,6 +232,8 @@ A table of register entries per module, indexed by function id, replaces the loa
 
 The table is fixed when the module is built. A host that leaves `aot_fn` empty for a function keeps the runtime from entering its native code, but compiled callers still call it directly.
 
+In full builds of non-entry functions with a loop and at least four call sites, use register entries for direct calls to predicted non-leaf functions. Keep the existing policy for unknown callbacks, leaves, constructors and calls with contiguous argument frames. Selective builds and profile-hot functions retain the previous thresholds. Count calls across the function because the expanded frame setup contributes to the whole body’s size. Changing all sites together more than doubled the time of a four-callback loop on ARM64. Selecting sites individually left the callback and constructor controls byte-identical in generated C and removed four expanded recursive calls from MiniReact.
+
 Calls with more than four arguments keep the older path.
 
 Calls from compiled code through `map`, `some`, `call` and similar natives used to lose their fast path after 64 nested native frames. React server rendering nests deeper than that and gains 7 to 8% from keeping the fast path up to the limit of 256, which applies to every compiled call. Results, fuel and the depth of the `RangeError` do not change. On macOS ARM64 254 levels of `map` and `call` fit in a native stack of 192 KB, as before.
@@ -238,13 +242,42 @@ Calls from compiled code through `map`, `some`, `call` and similar natives used 
 
 A function used to copy all its captured values to registers at entry. On the React list 84% of them were never read on the path that ran. A capture slot does not change after its closure is created, so a register that holds one capture for the whole function can be read from the closure at each use. It then needs no spills or reloads. Only cells and objects are decoded in place, because a function can read its captures in hundreds of places.
 
+The AOT compiler keeps the verifier’s cell mask for each function. A slot required to hold a cell can be expanded directly, including when a closure only forwards the cell to another function. This applies to entry copies, reads at the point of use and frame reconstruction on a pause. The slot holds the cell pointer, and the mutable value inside the cell is still read separately. Slots without that proof retain the object tag check and general unpack fallback.
+
 A register qualifies if its only definition is a capture load in the entry block, and neither a loop nor a call that takes its arguments from the frame reads it. Before the interpreter takes over a frame, for a fuel pause or a call that it has to finish, the skipped captures are written to the frame. Async functions and generators keep the copy at entry, and so do the copies of a function that resume after a graph exit.
 
 ### 12.3 Property access
 
+A named property cache hit decodes objects, small integers and strings inline. The object test comes first for chains of reads. The shared unpack helper handles every other tag. Unlike a closure slot, a JS property cannot hold an internal upvalue cell, so these sites can omit the string-versus-cell selection.
+
 The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
 
 A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.
+
+For a named read the getter costs one entry tick. A cached same-module
+getter compiled by AOT may return its receiver or a present tagged array
+element from a capture through the interpreter's verified leaf probe.
+Read the live capture on each hit, retain the guest stack and depth limits
+and leave at least one tick for the continuation. Keep the ordinary frame
+for an indexed descriptor, a hole, collection stress or a refill.
+
+An immediate branch on a named read or comparison to undefined can
+select a negative cache probe. Require a live absence entry for the
+receiver's shape and prototype epoch. For a megamorphic read, also match
+the module and atom. Strings and functions use their synthetic shapes
+only with the ordinary prototype rules. A failed test always continues
+to the full lookup, including getters.
+
+Check the first matching entry of all four even if the first entry at
+the site was a hit. For a function with its own properties object and
+the standard function prototype, use the properties shape tagged with
+bit 30, as in the shared property lookup.
+
+After a literal allocation a compact property write can check the first
+two transitions inline. The allocation only selects the probe. Require
+an ordinary object still in the nursery, the current shape and prototype
+epoch, an inline addition and enough slot space before updating the
+value and shape. A nursery destination needs no old-to-young barrier.
 
 ## 13. Where specialization paid off in five application studies (2026-12-22)
 
@@ -521,17 +554,66 @@ rebuilt on `505aed87` reproduced both results. Ibex took 2.393 and
 still spanning one. All 16 generated C files were byte-identical to
 the earlier candidate. See `target/bun-aot-0038.009/confirm/`.
 
-## 18. Loops on unboxed registers (2026-12-19)
+## 18. Calls inside getters and stores at loop backedges (2026-12-22)
+
+Two compiler changes reduce work in ordinary JavaScript. Both use
+local bytecode proofs and check current values at runtime. Neither
+requires a workload profile.
+
+**Rest forwarding on ARM64.** Prettier calls a selector through
+`call` and invokes the selected relative-index reader through `apply`.
+The selector loads element zero of a captured array. Returning the
+capture directly would miss every call at the hot wrapper. Checking
+the current element lets the [entry guard](0004-aot-native-compilation.rfc.md#rest-forwarding)
+replace two child calls. It keeps the getter, live stack read, rest
+allocation and two ticks. The full-text witness matched Node on
+handlers, classes and JSX, including newlines.
+
+| Eight paired processes per input | Instructions before → after | Paired saving, 95% interval | Cycles saved |
+|---|---:|---:|---:|
+| Handlers, 30 calls | 41.07 → 36.08 billion | 12.16% [12.14, 12.17] | 10.76% |
+| Classes, 5 calls | 3.89 → 3.28 billion | 15.56% [15.54, 15.59] | 12.63% |
+
+Compare fuel within each grant. Even before the change, unlimited
+handlers spent 72,816,062 units and a finite grant of 100 million
+spent 73,492,891 without pausing. A separate 12-block run reproduced
+the instruction saving. The paired warm time ratio against compiled
+Bun was still 5.24 [4.27, 6.94]. Host load was high enough for the
+new/old time interval to include one. Hono was the only other program
+in the ten-app suite with a new entry check. Its instruction ratio was
+1.0002 [0.9997, 1.0013].
+
+**Indexed writes.** On a taken backedge, the [walk](0004-aot-native-compilation.rfc.md#indexed-buffer-walks)
+can commit one to four staged stores in order after all reads and
+checks. It can reuse the checked views for up to 256 paid turns.
+Tests cover overlapping buffers, a later miss, cooperative interrupts
+and edits while paused. A single-turn limit made sparse worse than
+disabling the walk.
+
+| New JS kernels, calls 2–16 | Previous Ibex | New Ibex | Compiled Bun | Paired iPhone SE saving vs previous Ibex |
+|---|---:|---:|---:|---:|
+| Weighted disjoint sets | 4.967 ms | 2.250 ms | 0.633 ms | 55.62% |
+| Sparse linked vector | 2.331 ms | 1.305 ms | 0.835 ms | 45.83% |
+
+Mac timings include setup and checksum. We compared 20 fresh blocks
+on Apple arm64 with `4dbeab1a` and Bun `1.5.1-canary.1+eb769f9e4`
+using `--compile --aot`. The phone used 12 balanced foreground
+pairs. Spatial still emits identical C. It has reads between writes
+and multiple backedges. Separate phase measurements attribute 81%
+of the remaining weighted gap to queries and 92% of the sparse gap
+to setup. See `target/bun-aot-0038.010/` for raw data and replay.
+
+## 19. Loops on unboxed registers (2026-12-19)
 
 Ordinary code keeps every register as a boxed value and opens an array again at each access. Special loop emitters avoid that for single loops of a few known shapes. This pass works on any loop nest without exception handlers. It emits a second copy of the nest, in which a register is an `int64_t` with a known range, a `double`, a condition or a boxed value, and an array is a base, a length and an element kind.
 
-### 18.1 Forms
+### 19.1 Forms
 
 One walk over the nest computes the form of every register at every label and repeats until nothing changes. Ranges widen in steps. A branch or a passed bounds check narrows them. Integer arithmetic whose range stays within 2^53 needs no test. Wider results become doubles, unless a use asks for an integer. Those are tested once.
 
 Guesses come from the uses in the whole function: an index, an operand of a bit operator and a counter ask for an integer, other arithmetic for a double. Two facts come from the same analysis. If no use can tell -0 from 0, a product needs no test for it. If only bit operators use an element, it is loaded with `ToInt32`.
 
-### 18.2 Guesses and exits
+### 19.2 Guesses and exits
 
 Nothing in the copy can start a collection or run other JavaScript, so arrays stay open and prototypes stay as they are. A value that does not fit its form leaves for ordinary code at the start of the same instruction, with all registers boxed again. Nothing is undone or repeated. Property reads use the caches of ordinary code and leave where those do not match. Stores into an array may append within its capacity or fill a hole where no inherited setter can run, because the storage stays in place. Everything is checked before such a store, so it never runs twice. Others leave. An array that fails to open has length 0, so every access to it leaves.
 
@@ -543,7 +625,7 @@ A nest needs at least one element access or typed call, and at least as many ele
 
 If Clang can vectorize a loop in the nest through another emitter, or rows can be interleaved, the nest keeps ordinary code around that loop. On shifted reads and unit-stride cursors that code is about ten times as fast as a typed copy, whose exits prevent vectorization.
 
-### 18.3 Calls
+### 19.3 Calls
 
 A function with a loop and no calls that a nest may call gets a typed copy of its whole body, with unboxed parameters and result and no frame. Smaller functions gain too little for the copies they need. The target is a guess from the method name, the global name, a function in the same or an enclosing scope, or a method that a function installs from its parameter, resolved through the direct calls of that function. The code compares the function id of the actual callee.
 

@@ -44,10 +44,10 @@ pub(crate) fn classify(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: 
         }
         (Opcode::LoadThis, 0, 2) if f.flags & !FLAGS == 0 && f.num_regs <= 16 => {
             if let Ok(ins) = decode_all(code)
-                && let Some(slot) = array_selector(&ins)
+                && let Some((slot, indexed)) = selector_result(&ins)
             {
                 f.pad0 = SELECTOR;
-                f.pad1 = u32::from(slot);
+                f.pad1 = u32::from(slot) | (u32::from(indexed) << 8);
             }
         }
         (Opcode::LoadThis, 1, 0) if f.flags & !FLAGS == 0 && f.num_regs <= 16 => {
@@ -60,6 +60,31 @@ pub(crate) fn classify(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: 
         _ => {}
     }
 }
+// @ref LLP 0004#rest-forwarding — preverified entries skip ensure_verified_in.
+// Skip unrelated plans and never overwrite another use of the metadata.
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+pub(crate) fn bind(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: u16) {
+    use ibex_bc::Opcode;
+    if f.pad0 == 0
+        && matches!(
+            code.first().and_then(|&op| Opcode::from_u8(op)),
+            Some(Opcode::LoadThis | Opcode::NewRestArray)
+        )
+    {
+        classify(f, code, handlers);
+    }
+}
+
+// An embedding may supply arbitrary function pointers, unlike the authenticated
+// C11 table. Do not replace a host-provided selector or relative read.
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+pub(crate) fn clear_child(f: &mut crate::abi::FuncExecMeta) {
+    if matches!(f.pad0, SELECTOR | RELATIVE) {
+        f.pad0 = 0;
+        f.pad1 = 0;
+    }
+}
+
 // Follow the path for a numeric first argument, an array receiver and a
 // successful selector. Track values through register reuse. Off-path code
 // must leave both lookup caches private to the calls being forwarded.
@@ -146,6 +171,14 @@ pub fn forward_path(ins: &[DecodedInst]) -> Option<u8> {
 // On an actual array, a call to the original Array.isArray returns true.
 // The other branch never runs and must not share the two property caches.
 pub fn array_selector(ins: &[DecodedInst]) -> Option<u8> {
+    // The JIT passes only a capture index.
+    let (slot, indexed) = selector_result(ins)?;
+    (!indexed).then_some(slot)
+}
+
+// @ref LLP 0004#rest-forwarding — the module may keep the selected function
+// in element zero of an array. The runtime checks that element on each call.
+fn selector_result(ins: &[DecodedInst]) -> Option<(u8, bool)> {
     let [this, capture, global, member, call, test, tail @ ..] = ins else {
         return None;
     };
@@ -180,20 +213,27 @@ pub fn array_selector(ins: &[DecodedInst]) -> Option<u8> {
     let JTrue { cond, target } = test.op else {
         return None;
     };
-    (this != method
-        && ![this, method].contains(&owner)
-        && ![this, method, owner].contains(&check)
-        && obj == owner
-        && callee == check
-        && this_r == owner
-        && a0 == this
-        && dst != method
-        && cond == dst
-        && tail
-            .iter()
-            .all(|i| matches!(i.op, JTypeOf { .. } | Ret(_) | RetUndef))
-        && tail.iter().any(|i| i.pc == target && i.op == Ret(method)))
-    .then_some(idx)
+    if this == method
+        || [this, method].contains(&owner)
+        || [this, method, owner].contains(&check)
+        || obj != owner
+        || callee != check
+        || this_r != owner
+        || a0 != this
+        || dst == method
+        || cond != dst
+        || !tail.iter().all(|i| matches!(i.op, JTypeOf { .. } | Ret(_) | RetUndef | GetByIdx { .. }))
+    {
+        return None;
+    }
+    let hit = tail.iter().position(|i| i.pc == target)?;
+    match tail[hit].op {
+        Ret(r) if r == method => Some((idx, false)),
+        GetByIdx { dst, obj, idx: 0 } if obj == method && tail.get(hit + 1)?.op == Ret(dst) => {
+            Some((idx, true))
+        }
+        _ => None,
+    }
 }
 
 // Prove both arms of this[i < 0 ? this.length + i : i]. The index

@@ -134,6 +134,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_nullish.h");
     println!("cargo:rerun-if-changed=src/dispatch_record_diff.h");
     println!("cargo:rerun-if-changed=src/dispatch_copy.h");
+    println!("cargo:rerun-if-changed=src/dispatch_leaf_getter.h");
     println!("cargo:rerun-if-changed=src/dispatch_map_lookup.h");
     println!("cargo:rerun-if-changed=src/dispatch_key_filter.h");
     println!("cargo:rerun-if-changed=src/dispatch_assign.h");

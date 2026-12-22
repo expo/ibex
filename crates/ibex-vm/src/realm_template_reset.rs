@@ -271,6 +271,10 @@ impl Vm {
                 }
                 for (fi, &aot_fn) in tm.aot_fns.iter().enumerate() {
                     if aot_fn.is_some() {
+                        // @ref LLP 0004#rest-forwarding — the template can restore a host
+                        // entry over a child proved after the checkpoint.
+                        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+                        crate::rest_index::clear_child(&mut m.funcs[fi]);
                         m.funcs[fi].aot_fn = aot_fn;
                     }
                 }
@@ -910,6 +914,7 @@ impl crate::abi::VmCaches {
         }
         if dirty & 128 != 0 {
             self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+            self.filtered_copies.fill(Default::default());
         }
         if dirty & 256 != 0 {
             self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());

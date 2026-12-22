@@ -588,6 +588,8 @@ impl Vm {
             m.funcs[idx].ics = ics.as_mut_ptr();
             m.ics_storage[idx] = ics;
         }
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        crate::rest_index::bind(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
         m.funcs[idx].code = code.as_ptr();
         m.funcs[idx].aot_fn = Some(aot_fn);
         m.verified[idx] = true;
