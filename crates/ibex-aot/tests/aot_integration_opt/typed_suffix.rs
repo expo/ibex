@@ -217,3 +217,108 @@ fn typed_arguments_publish_only_after_the_last_read_and_call_once() {
     let c = ibex_aot::emit_c_module(&compile_js(&split)).unwrap();
     assert!(!c.contains(marker));
 }
+
+#[test]
+fn typed_branch_preserves_alias_order_late_misses_and_loop_fuel() {
+    let src = r#"
+        function mix(y, x, i, j, last, n) {
+            let seen = 0;
+            for (let k = 0; k < n; k++) {
+                const a = y[i], b = y[i+1], c = y[i+2], d = y[i+3];
+                const p = x[j], q = x[j+1], r = x[j+2], s = x[j+3];
+                y[i] = a * p;
+                y[i+1] = b + q;
+                y[i+2] = c - r;
+                y[last] = d / s;
+                if (k === 1) seen = a + c;
+            }
+            return seen;
+        }
+        const coeff = [1.5, 2.5, -0.5, 2.0];
+        const out = new Float64Array([-0, 2, Infinity, NaN]);
+        print(mix(out, coeff, 0, 0, 3, 2), 1/out[0], out.join());
+        const a = new Float64Array([2,3,4,5,6]);
+        print(mix(a.subarray(1), a, 0, 0, 3, 3), a.join());
+        print(mix(a, a, -0, 0, 0, 2), a.join());
+        const b = new Float64Array([2, 4, 6, 8]);
+        // A partial replay would scale the first element twice.
+        mix(b, coeff, 0, 0, 4, 1);
+        print("short", b.join());
+        mix(b, coeff, 0, 0, 2.5, 1);
+        print(b.join());
+        mix(b, coeff, 0, 0, {valueOf() { print("key", b[0]); return 3; }}, 1);
+        const getter = [0.5,1,2,3];
+        Object.defineProperty(getter, "3", {get() { print("get"); throw 27; }});
+        try { mix(b, getter, 0, 0, 3, 1); } catch(e) { print(e, b.join()); }
+        const short = [0.5, 1.25, 2.75];
+        mix(b, short, 0, 0, 3, 1);
+        print(b.join());
+        mix(b, new Uint32Array([2,3,4,5]), 0, 0, 3, 1);
+        print(b.join());
+    "#;
+    let marker = "/* guarded typed branch */";
+    let ibc = compile_js(src);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let (_, block) = c.split_once(marker).expect("missing branch guards");
+    let (fast, _) = block.split_once("goto typed_branch_done;").unwrap();
+    let (guards, commit) = fast.split_once("_ta_hoist_store(").unwrap();
+    assert!(guards.contains("FLAG_ARRAY_HAS_INDEX_PROPS"));
+    assert_eq!(guards.matches("_ta_hoist_load(").count(), 8);
+    assert_eq!(commit.matches("_ta_hoist_store(").count(), 3);
+    assert!(!commit.contains("break;"));
+    assert!(!fast.contains("--budget"));
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert!(expected.contains("short 3,6.5,6.5,8"), "{expected}");
+    assert_suffix_execution(&ibc, &expected, fuel);
+
+    // The read can alias the preceding write through another view. A
+    // deferred-store region must decline the entire sequence.
+    let interleaved = src.replace("d / s", "d / x[j+3]");
+    assert!(
+        !ibex_aot::emit_c_module(&compile_js(&interleaved))
+            .unwrap()
+            .contains(marker)
+    );
+}
+
+#[test]
+fn typed_branch_resets_the_next_loops_cached_view_at_its_entry_jump() {
+    // Each then arm jumps into the same loop with a different y. Skipping the
+    // jump-site reset reuses a on the second visit, yielding 100 instead of 550.
+    let src = r#"
+        function mix(a, b, i, yes) {
+            let sum = 0;
+            for (let k = 0; k < 2; k++) {
+                const y = k ? b : a;
+                let count = 5;
+                if (yes) {
+                    const p = y[i], q = y[i+1], r = y[i+2], s = y[i+3];
+                    const t = y[i+4], u = y[i+5], v = y[i+6], w = y[i+7];
+                    y[i] = p + q + r + s;
+                    y[i+1] = t + u + v + w;
+                } else {
+                    sum = 9;
+                }
+                do {
+                    sum += y[i];
+                    count = count - 1;
+                } while (count);
+            }
+            return sum;
+        }
+        print(mix(new Float64Array([1,2,3,4,5,6,7,8]),
+                  new Float64Array([10,20,30,40,50,60,70,80]), 0, true));
+    "#;
+    let ibc = compile_js(src);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let (_, join) = c.split_once("typed_branch_done: ;").unwrap();
+    assert!(
+        join.split_once("goto L_pc_")
+            .unwrap()
+            .0
+            .contains("_tah_ok_")
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected.trim(), "550");
+    assert_suffix_execution(&ibc, &expected, fuel);
+}

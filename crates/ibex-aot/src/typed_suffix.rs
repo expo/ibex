@@ -1,4 +1,4 @@
-//! Preflight typed views for a straight-line block ending at a call or return.
+//! Preflight typed views for a straight-line block ending at a call, branch or return.
 //! @ref LLP 0004#typed-suffixes — all guards precede the first effect.
 
 use crate::analyze::{DecodedOp, FuncAnalysis, RegSet, Start, op_use_def};
@@ -12,7 +12,25 @@ struct View {
     writable: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Return,
+    Call,
+    Branch,
+}
+
+impl Exit {
+    fn join(self) -> Option<&'static str> {
+        match self {
+            Self::Return => None,
+            Self::Call => Some("typed_args_done"),
+            Self::Branch => Some("typed_branch_done"),
+        }
+    }
+}
+
 pub(crate) struct Region {
+    exit: Exit,
     end: usize,
     index_views: RegSet,
     staged: RegSet,
@@ -35,23 +53,34 @@ pub(crate) fn plan(fa: &FuncAnalysis) -> Option<Region> {
 
     if !fa.has_loops
         && matches!(ret.op, Ret(_) | RetUndef)
-        && let Some(region) = block(fa, body.len(), false)
+        && let Some(region) = block(fa, body.len(), Exit::Return)
     {
         return Some(region);
     }
-    // Bound duplication to one region. Stop before the ordinary call.
+    // Bound duplication to one region. Prefer a return, then a call.
+    for (end, inst) in body.iter().enumerate() {
+        if matches!(inst.op, Call { .. })
+            && let Some(region) = block(fa, end, Exit::Call)
+        {
+            return Some(region);
+        }
+    }
+    if !fa.has_loops {
+        return None;
+    }
     body.iter()
         .enumerate()
-        .filter(|(_, inst)| matches!(inst.op, Call { .. }))
-        .find_map(|(end, _)| block(fa, end, true))
+        .filter(|(_, inst)| inst.op.jump_target().is_some())
+        .find_map(|(end, _)| block(fa, end, Exit::Branch))
 }
 
-fn block(fa: &FuncAnalysis, end: usize, call: bool) -> Option<Region> {
+fn block(fa: &FuncAnalysis, end: usize, exit: Exit) -> Option<Region> {
     use DecodedOp::*;
     let body = &fa.insts[..end];
+    let call = exit == Exit::Call;
     // Rejoining at a loop header would skip its entry cache resets.
-    if call
-        && (fa.label_pcs.contains(&fa.insts[end].pc) || !matches!(body.last()?.op, GetByVal { .. }))
+    if (exit != Exit::Return && fa.label_pcs.contains(&fa.insts[end].pc))
+        || (call && !matches!(body.last()?.op, GetByVal { .. }))
     {
         return None;
     }
@@ -62,7 +91,7 @@ fn block(fa: &FuncAnalysis, end: usize, call: bool) -> Option<Region> {
         .iter()
         .enumerate()
         .rev()
-        .take(if call { 96 } else { 384 })
+        .take(if exit == Exit::Return { 384 } else { 96 })
     {
         match inst.op {
             GetByIdx { .. } | GetByVal { .. } => first = Some(i),
@@ -178,6 +207,7 @@ fn block(fa: &FuncAnalysis, end: usize, call: bool) -> Option<Region> {
     }
     // Bound both entry checks and temporary doubles, even in large frames.
     if accesses < 8
+        || (exit == Exit::Branch && (!dynamic || stores < 2 || accesses - stores < 8))
         || (dynamic && (read_after_write || stores > 16))
         || views.len() > 4
         || inputs.len() > 8
@@ -187,6 +217,7 @@ fn block(fa: &FuncAnalysis, end: usize, call: bool) -> Option<Region> {
         return None;
     }
     Some(Region {
+        exit,
         end,
         index_views,
         staged,
@@ -198,6 +229,17 @@ fn block(fa: &FuncAnalysis, end: usize, call: bool) -> Option<Region> {
     })
 }
 
+/// A jump into another loop resets its hoisted caches at the jump site.
+/// Rejoin before those resets, even when the jump has no incoming edges.
+pub(crate) fn emit_join(out: &mut String, region: Option<&Region>, i: usize) {
+    if let Some(region) = region
+        && i == region.end
+        && let Some(label) = region.exit.join()
+    {
+        let _ = writeln!(out, "{label}: ;");
+    }
+}
+
 pub(crate) fn emit_at(
     out: &mut String,
     ctx: &EmitCtx<'_>,
@@ -207,9 +249,6 @@ pub(crate) fn emit_at(
     let Some(region) = region else {
         return (out.len(), i + 1);
     };
-    if i == region.end && !region.index_views.is_empty() {
-        out.push_str("typed_args_done: ;\n");
-    }
     let start = out.len();
     let end = region.emit_at(out, ctx, i).unwrap_or(i + 1);
     (start, end)
@@ -229,16 +268,15 @@ impl Region {
         let prefix = ctx.prefix;
         let ret = &ctx.fa.insts[self.end];
         let body = &ctx.fa.insts[..self.end];
-        let call = !self.index_views.is_empty();
-        if call {
-            out.push_str(
-                "    do { /* guarded typed arguments */\n        if (vm->gc_stress) break;\n",
-            );
-        } else {
-            out.push_str(
-                "    do { /* guarded typed suffix */\n        if (vm->gc_stress) break;\n",
-            );
-        }
+        let marker = match self.exit {
+            Exit::Return => "guarded typed suffix",
+            Exit::Call => "guarded typed arguments",
+            Exit::Branch => "guarded typed branch",
+        };
+        let _ = writeln!(
+            out,
+            "    do {{ /* {marker} */\n        if (vm->gc_stress) break;"
+        );
         for r in self.inputs.iter() {
             let _ = writeln!(out, "        if (r{r} >= FIRST_TAG_BITS) break;");
         }
@@ -248,6 +286,20 @@ impl Region {
             let last = view.last_index;
             let kind = self.kind(r);
             let _ = writeln!(out, "        uint8_t *_data{r};");
+            if self.exit == Exit::Branch && !view.writable {
+                // A read-only input may be an ordinary packed double array.
+                // No allocation, callback or GC can move its storage here.
+                let _ = writeln!(out, "        if ((r{r} & PTAG_MASK) == PTAG_OBJECT && (rd_u32(cage + (uint32_t)r{r}) & 0xffu) == CELL_ARRAY) {{
+            uint8_t *_arr = cage + (uint32_t)r{r};
+            uint32_t _m = rd_u32(_arr), _st = rd_u32(_arr + OFF_ARR_STORAGE);
+            if ((_m >> 16) != 0u || (_m & FLAG_ARRAY_HAS_INDEX_PROPS) || !_st || rd_u32(_arr + OFF_ARR_PROPS)) break;
+            _len = rd_u32(_arr + OFF_HDR_EXTRA);
+            uint32_t _dl = rd_u32(cage + _st + OFF_DA_LEN);
+            if (_dl < _len) _len = _dl;
+            if (_len <= {last}u) break;
+            _data{r} = cage + _st + OFF_DA_ELEMS;
+        }} else");
+            }
             let _ = writeln!(
                 out,
                 "        if (!{prefix}_ta_hoist_resolve(vm, cage, r{r}, {rw}, &_data{r}, &_len, &_kind) || _kind != {kind}u || _len <= {last}u) break;"
@@ -323,14 +375,14 @@ impl Region {
             }
         }
         out.push_str(&commit);
-        if call {
+        if let Some(label) = self.exit.join() {
             for r in self.staged.iter() {
                 let _ = writeln!(out, "        r{r} = _v{r};");
             }
             for r in self.written.iter() {
                 let _ = writeln!(out, "        r{r} = f64_to_u64(_d{r});");
             }
-            out.push_str("        goto typed_args_done;\n    } while (0);\n");
+            let _ = writeln!(out, "        goto {label};\n    }} while (0);");
             return Some(self.end);
         }
         let result = match ret.op {
