@@ -1005,26 +1005,54 @@ pub(crate) fn try_fast_split_latin1(
     compiled: &CompiledRegExp,
     limit: usize,
 ) -> Result<bool, ibex_value::Value> {
+    use crate::regexp_fast::FastMatcher;
     let s_ptr = vm.root_at(s_root).as_ptr().unwrap();
-    let avail_fuel = vm.available_fuel();
-    let (spans, scan_len) = {
-        let (raw, tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, s_ptr) };
-        if tb || raw.is_empty() {
-            return Ok(false);
+    // SAFETY: the rooted string stays live and no VM calls occur while raw is in use.
+    let (raw, tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, s_ptr) };
+    if tb || raw.is_empty() {
+        return Ok(false);
+    }
+    // @ref LLP 0037.000#122 — a class consumes at least one byte per
+    // successful span. Its private counter is independent of guest fuel.
+    let class = match compiled.fast_matcher {
+        FastMatcher::ClassRun { non_ascii_bail, .. }
+        | FastMatcher::SingleClass { non_ascii_bail, .. }
+            if compiled.num_captures == 1 && raw.len() <= crate::regexp::MAX_BACKTRACK_STEPS =>
+        {
+            Some(non_ascii_bail)
         }
-        let est_charge = ((raw.len() >> 3).max(1)) as u64;
-        if avail_fuel != u64::MAX && avail_fuel < est_charge {
-            return Ok(false);
-        }
-        let mut out = Vec::new();
-        let budget = avail_fuel.min(crate::regexp::MAX_BACKTRACK_STEPS as u64) as usize;
-        if split_latin1_spans(compiled, raw, limit, budget, |_, lo, hi| out.push((lo, hi))).is_none() {
-            return Ok(false);
-        }
-        (out, raw.len())
+        _ => None,
     };
-    let charge = ((scan_len >> 3).max(1)) as u64;
-    if vm.charge_runtime_fuel(charge).is_err() {
+    let charge = (raw.len() >> 3).max(1) as u64;
+    let available = vm.available_fuel();
+    let budget = if class.is_some() {
+        raw.len()
+    } else {
+        available.min(crate::regexp::MAX_BACKTRACK_STEPS as u64) as usize
+    };
+    let prepaid = available < charge;
+    if prepaid {
+        // Pay early only if no fallback is possible. A synchronous
+        // split can follow a getter, so never replay it for a short grant.
+        if !class.is_some_and(|bail| !bail || raw.is_ascii()) {
+            return Ok(false);
+        }
+        let paid = if vm.runtime_charge == crate::fuel::RuntimeCharge::OneShot {
+            vm.charge_runtime_fuel(charge)
+        } else {
+            vm.charge_synchronous_fuel(charge)
+        };
+        paid.map_err(|_| ibex_value::Value::UNDEFINED)?;
+    }
+    let s_ptr = vm.root_at(s_root).as_ptr().unwrap();
+    // SAFETY: reacquire after charging and finish scanning before allocating in the VM.
+    let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, s_ptr) };
+    let mut spans = Vec::new();
+    if split_latin1_spans(compiled, raw, limit, budget, |_, lo, hi| spans.push((lo, hi))).is_none() {
+        debug_assert!(!prepaid);
+        return Ok(false);
+    }
+    if !prepaid && vm.charge_runtime_fuel(charge).is_err() {
         if vm.nested_rust_depth > 0 {
             vm.overdraw_exceeded = true;
         }

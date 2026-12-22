@@ -148,7 +148,7 @@ impl Vm {
                 } else {
                     let live_this = self.root_at(saved + 1);
                     if matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply) {
-                        self.continue_apply(|vm| {
+                        self.continue_after_effects(|vm| {
                             vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
                         })
                     } else {

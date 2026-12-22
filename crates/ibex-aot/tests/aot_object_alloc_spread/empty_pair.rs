@@ -57,7 +57,7 @@ print(log.join(","));
 #[test]
 fn captured_array_read_precedes_typeof_and_can_throw() {
     // Creating the function after storage captures the array directly.
-    // Naming the predicate keeps the value-producing typeof sequence.
+    // The short-circuit predicate can lower to a fused typeof branch.
     check_pair(
         r#"
 const storage=[17];
@@ -129,7 +129,10 @@ fn check_pair(source: &str, answers: &str, captured: bool) {
             build.insts
         );
         assert!(
-            matches!(read.insts[0].op, DecodedOp::TypeOf { .. }),
+            matches!(
+                read.insts[0].op,
+                DecodedOp::TypeOf { .. } | DecodedOp::JTypeOf { .. }
+            ),
             "{:?}",
             read.insts
         );

@@ -87,15 +87,9 @@ impl Vm {
             let f = &mut m.funcs[idx];
             if super::limit::limit_guard(f, code) {
                 f.pad0 = super::limit::LIMIT_GUARD;
-            } else if let Some((kind, data)) = super::leaf::classify(&m.func_metas[idx], code)
-                .or_else(|| super::append::classify(f, code))
-                .or_else(|| super::reverse::classify(f, code))
-            {
+            } else if let Some((kind, data)) = verified_method(&m.func_metas[idx], f, code) {
                 f.pad0 = kind;
                 f.pad1 = data;
-            } else if let Some(plan) = super::nullish::classify(code) {
-                f.pad0 = super::nullish::NULLISH_SCAN;
-                f.pad1 = plan;
             }
         }
         m.funcs[idx].code = ptr;
@@ -143,5 +137,33 @@ impl Vm {
         m.funcs[idx].aot_fn = Some(aot_fn);
         m.verified[idx] = true;
         Ok(())
+    }
+}
+
+// @ref LLP 0037.000#219 — rest forwarding, captured append and nullish
+// scans can also have ordinary interpreter plans. The two formats differ.
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
+fn verified_method(meta: &ibex_bc::FunctionMeta, f: &crate::abi::FuncExecMeta, code: &[u8]) -> Option<(u8, u32)> {
+    super::leaf::classify(meta, code)
+        .or_else(|| super::append::classify(f, code))
+        .or_else(|| super::reverse::classify(f, code))
+        .or_else(|| super::nullish::classify(code).map(|plan| (super::nullish::NULLISH_SCAN, plan)))
+}
+
+#[cfg(all(test, not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
+impl Vm {
+    // Exercise the exact production fallback even when a new interpreter
+    // shortcut takes priority. The tests also run normal selection unchanged.
+    pub(super) fn select_alternate_methods(&mut self) {
+        let m = self.current_module_mut().unwrap();
+        for (i, meta) in m.func_metas.iter().enumerate() {
+            if meta.exc_count == 0 {
+                let code = m.view().function_code(meta).unwrap();
+                if let Some((kind, data)) = verified_method(meta, &m.funcs[i], code) {
+                    m.funcs[i].pad0 = kind;
+                    m.funcs[i].pad1 = data;
+                }
+            }
+        }
     }
 }

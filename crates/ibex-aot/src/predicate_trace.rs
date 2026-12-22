@@ -44,6 +44,7 @@ enum Op {
     Global(Site),
     RequireObject(Value),
     NotNullish(Value),
+    DifferentObject(Value, Value),
     Falsy(Value),
     Guard(Value, u32),
     Method(Value, Site),
@@ -132,6 +133,12 @@ impl Trace {
                 }
                 RequireObject { src } => {
                     self.put(Op::RequireObject(r[src as usize]));
+                }
+                // @ref LLP 0037.000#222 — object identity can decide
+                // strict inequality without coercion, allocation or a call.
+                JStrictNeq { a, b, target } => {
+                    self.put(Op::DifferentObject(r[a as usize], r[b as usize]));
+                    jump = Some(target);
                 }
                 JNullish { cond, .. } => {
                     self.put(Op::NotNullish(r[cond as usize]));
@@ -260,6 +267,9 @@ impl Trace {
                     }
                 }
                 Op::RequireObject(v) => format!("TR((v{v}&PTAG_MASK)==PTAG_OBJECT);"),
+                Op::DifferentObject(a, b) => {
+                    format!("TR((v{a}&PTAG_MASK)==PTAG_OBJECT && v{a}!=v{b});")
+                }
                 Op::NotNullish(v) => format!("TR(v{v}!=ETAG_NULL && v{v}!=ETAG_UNDEFINED);"),
                 Op::Falsy(v) => format!("TR(!inline_truthy(vm,cage,v{v}));"),
                 Op::Guard(v, id) => format!("TR(tr_cl(vm,v{v},{id},{prefix}_fn_{id}));"),

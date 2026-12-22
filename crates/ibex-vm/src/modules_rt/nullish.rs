@@ -115,20 +115,23 @@ mod tests {
     #[test]
     fn nullish_scan_preserves_getters_callbacks_and_pauses() {
         let bytes = ibex_compile::compile_source(SOURCE, &Default::default()).unwrap();
-        let run = |step, enable: bool| {
+        let run = |step, alternate: Option<bool>| {
             let mut vm =
                 Vm::new(VmConfig { fuel_budget: step, lockdown: false, ..VmConfig::default() }).unwrap();
             vm.load_module(bytes.clone()).unwrap();
             vm.verify_all_modules().unwrap();
-            let f = vm
-                .current_module_mut()
-                .unwrap()
-                .funcs
-                .iter_mut()
-                .find(|f| f.pad0 == NULLISH_SCAN)
-                .expect("missing nullish path");
-            if !enable {
-                f.pad0 = 0;
+            if let Some(enable) = alternate {
+                vm.select_alternate_methods();
+                let f = vm
+                    .current_module_mut()
+                    .unwrap()
+                    .funcs
+                    .iter_mut()
+                    .find(|f| f.pad0 == NULLISH_SCAN)
+                    .expect("missing nullish path");
+                if !enable {
+                    f.pad0 = 0;
+                }
             }
             let mut outcome = vm.run_loaded_module_stepped().unwrap();
             let mut pauses = Vec::new();
@@ -142,7 +145,9 @@ mod tests {
             (vm.fuel_spent(), pauses)
         };
         for step in [1, 3, 9, u64::MAX] {
-            assert_eq!(run(step, true), run(step, false));
+            let plain = run(step, Some(false));
+            assert_eq!(run(step, Some(true)), plain);
+            assert_eq!(run(step, None), plain);
         }
     }
 

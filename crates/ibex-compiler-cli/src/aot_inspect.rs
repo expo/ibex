@@ -879,6 +879,14 @@ mod tests {
             "macos:14.0".into(),
         ];
         let invoke = |argv: &[OsString]| run(arguments(argv.iter().cloned()).unwrap().unwrap());
+        if !ibex_ssa::BLOCK_PROFILES {
+            // Feature unification with the JIT selects the extended helper
+            // table. Reject the app-linked ABI before publishing an object.
+            let error = invoke(&args).unwrap_err();
+            assert!(error.message.contains("without the ibex-ssa/jit feature"));
+            assert!(!obj.exists() && !bundle.exists());
+            return;
+        }
         invoke(&args).unwrap();
         let ordinary = fs::read(&obj).unwrap();
         args.extend(["--aot-inspect".into(), bundle.clone().into_os_string()]);

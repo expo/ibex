@@ -46,7 +46,6 @@ fn ordered_cases_preserve_duplicate_order_and_rebinding() {
     let ibc = compile_js(
         r#"
 let a="cat", b="dog", c="fox", d="cat", e="é", f="文", g="", h=1n;
-let long="a".repeat(80);
 function which(x) {
     switch (x) {
         case a:return 1; case b:return 2; case c:return 3; case d:return 4;
@@ -54,6 +53,10 @@ function which(x) {
         case long:return 9; default:return 0;
     }
 }
+// A match before the uninitialized case succeeds. Reaching the case throws.
+print(which("dog"));
+try { which("later"); } catch (e) { print(e.name); }
+let long="a".repeat(80);
 print(which(["c","at"].join("")),which("dog"),which("fox"),which("fog"));
 a="ant"; b=1; c=undefined;
 print(which("cat"),which(["文","字"].join("").slice(0,1)),which("é"),which(""));
@@ -69,7 +72,7 @@ print(which((prefix+"a").slice(1)),which((prefix+"b").slice(1)));
         code,
         "/* ordered cell comparisons */",
         "(r0&PTAG_MASK)==PTAG_STRING && (rd_u32(cage+(uint32_t)r0)&FLAG_TWO_BYTE) && rd_u32(cage+(uint32_t)r0+OFF_HDR_EXTRA)==80u",
-        "1 2 3 0\n4 6 5 7\n2 3 8 0 1\n9 0",
+        "2\nReferenceError\n1 2 3 0\n4 6 5 7\n2 3 8 0 1\n9 0",
     );
 }
 

@@ -22,6 +22,7 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, first: usize) -> Option<String> {
         "    if ((r{a}&PTAG_MASK)==PTAG_STRING) {{ /* ordered cell comparisons */
         uint32_t units=rd_u32(cage+(uint32_t)r{a}+OFF_HDR_EXTRA);\n"
     );
+    let before_cases = out.len();
     for n in 0..24 {
         let i = first - 1 + n * 2;
         let load = code.get(i)?;
@@ -36,6 +37,23 @@ pub(super) fn emit(ctx: &EmitCtx<'_>, first: usize) -> Option<String> {
             return None;
         };
         let branch = code.get(i + 1)?;
+        // @ref LLP 0037.000#222 — an initialization flag can interrupt a
+        // string case chain. Hand the rest back to the original block.
+        // A false flag retries from the first comparison with its operand
+        // restored so the original throw and its source location survive.
+        if let JTrue { cond, target } = branch.op {
+            if n < 4 || target <= branch.pc || cond != dst || dst == a || cell == a || cell == b {
+                return None;
+            }
+            let slot = ctx.lazy.get(&cell)?;
+            out.insert_str(before_cases, &format!("        uint64_t first_case=r{b};\n"));
+            writeln!(out, "        uint32_t flag_cell=rd_u32(cage+(uint32_t)fp->closure+OFF_CL_UPVALS+4u*{slot}u)&~STAG_MASK;
+        uint64_t flag=unpack_sv(cage,rd_u32(cage+flag_cell+OFF_UPVAL_VALUE));
+        if (inline_truthy(vm,cage,flag)) {{ r{dst}=flag; goto L_pc_{target}; }}
+        r{b}=first_case;
+    }}").ok()?;
+            return Some(out);
+        }
         let JStrictEq {
             a: key,
             b: cmp,

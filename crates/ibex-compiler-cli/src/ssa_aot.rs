@@ -336,7 +336,7 @@ mod tests {
             .unwrap();
             let f = &report.functions[caller as usize];
             assert!(f.selected);
-            let expect = pc == last
+            let expect = ibex_ssa::BLOCK_PROFILES && pc == last
                 && callee == target
                 && std::env::var_os("IBEX_AOT_NO_ARM_PROFILE_CALLS").is_none();
             let calls: Vec<_> = f
@@ -1013,7 +1013,7 @@ mod tests {
         let (site, last) = callback_site(&view, caller);
         let feedback =
             ibex_aot::parse_pgo_feedback(&format!("call {caller} {last} {target} 3\n")).unwrap();
-        let profiled = std::env::var_os("IBEX_AOT_NO_ARM_PROFILE_CALLS").is_none();
+        let profiled = ibex_ssa::BLOCK_PROFILES && std::env::var_os("IBEX_AOT_NO_ARM_PROFILE_CALLS").is_none();
         let build = |name: &str, selection: &str, expected: usize| {
             let manifest = parse_selection_manifest(selection).unwrap();
             let (obj, report) = compile(

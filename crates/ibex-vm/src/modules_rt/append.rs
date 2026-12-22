@@ -358,7 +358,7 @@ mod tests {
             globalThis.answer = [n, text.slice(prefix.length), converted, reads, replacement].join("/");
         "#;
         let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
-        let run = |step, enabled: bool| {
+        let run = |step, alternate: Option<bool>| {
             let mut vm = Vm::new(VmConfig {
                 fuel_budget: step,
                 lockdown: false,
@@ -367,6 +367,9 @@ mod tests {
             .unwrap();
             vm.load_module(bytes.clone()).unwrap();
             vm.verify_all_modules().unwrap();
+            if alternate.is_some() {
+                vm.select_alternate_methods();
+            }
             let mut seen = [false; 4];
             for f in vm.current_module_mut().unwrap().funcs.iter_mut() {
                 match f.pad0 {
@@ -376,11 +379,13 @@ mod tests {
                     crate::abi::aot_kind::APPEND_LOOP => seen[2 + (f.pad1 >> 24) as usize] = true,
                     _ => continue,
                 }
-                if !enabled {
+                if alternate == Some(false) {
                     f.pad0 = 0;
                 }
             }
-            assert_eq!(seen, [true; 4]);
+            if alternate.is_some() {
+                assert_eq!(seen, [true; 4]);
+            }
             let mut output = vm.run_loaded_module_stepped().unwrap();
             let mut pauses = Vec::new();
             while matches!(output, RunOutcome::OutOfFuel) {
@@ -393,7 +398,9 @@ mod tests {
             (vm.fuel_spent(), pauses)
         };
         for step in [u64::MAX, 1, 3, 9] {
-            assert_eq!(run(step, true), run(step, false));
+            let plain = run(step, Some(false));
+            assert_eq!(run(step, Some(true)), plain);
+            assert_eq!(run(step, None), plain);
         }
     }
 }

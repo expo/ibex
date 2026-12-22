@@ -868,12 +868,12 @@ fn comparing_cold_fields_preserves_left_to_right_effects() {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, feature = "jit", target_arch = "aarch64", target_os = "macos"))]
 thread_local! {
     static REPEATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn guarded_readers_compare_updated_fields_once() {
     use super::packed::tests::run;

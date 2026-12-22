@@ -327,17 +327,25 @@ mod tests {
             };
             *then_backedge = true;
             assert!(plan(&h).is_none());
-            let Terminator::Branch {
-                then_backedge,
-                else_args,
-                then_args,
-                ..
-            } = &mut h.blocks[0].term
-            else {
+            let Terminator::Branch { then_backedge, .. } = &mut h.blocks[0].term else {
                 panic!()
             };
             *then_backedge = false;
-            let carried = then_args.iter_mut().chain(else_args).next().unwrap();
+            // Direct lowering may keep the first comparison in control
+            // flow only. Corrupt the edge which actually supplies a value.
+            let carried = h
+                .blocks
+                .iter_mut()
+                .find_map(|b| match &mut b.term {
+                    Terminator::Branch {
+                        then_args,
+                        else_args,
+                        ..
+                    } => then_args.iter_mut().chain(else_args).next(),
+                    Terminator::Jump { args, .. } => args.first_mut(),
+                    _ => None,
+                })
+                .expect("a comparison result reaches the return block");
             *carried = ValId(1);
             assert!(plan(&h).is_none());
         }

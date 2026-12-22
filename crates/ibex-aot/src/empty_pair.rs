@@ -125,6 +125,26 @@ fn object_guard(ctx: &EmitCtx<'_>, f: &FuncAnalysis) -> Option<(usize, Option<u8
     if matches!(f.insts.first()?.op, GetById { .. }) {
         return Some((0, None, String::new()));
     }
+    // @ref LLP 0037.000#222 — a fused typeof branch has no string to allocate.
+    if let [
+        JTypeOf {
+            src,
+            tag,
+            target: other,
+        },
+        LoadNull(nil),
+        JStrictNeq { a, b, target },
+    ] = ops(f, 0)?
+    {
+        use ibex_bc::spec::{TYPEOF_TAG_NEGATE, TYPEOF_TAG_OBJECT};
+        let next = *f.pc_to_idx.get(&target)?;
+        return (tag == (TYPEOF_TAG_NEGATE | TYPEOF_TAG_OBJECT)
+            && (a, b) == (src, nil)
+            && u16::from(nil) >= f.meta.num_params
+            && other > f.insts[2].pc
+            && next > 2)
+            .then(|| (next, Some(src), String::new()));
+    }
     let [
         TypeOf { dst: ty, src },
         LoadStr { dst: text, sid },
@@ -197,7 +217,7 @@ fn consumer(ctx: &EmitCtx<'_>, f: &FuncAnalysis, args: &[Input]) -> Option<Strin
     };
     // Function.prototype can be an ordinary object cell but has callable typeof.
     if guard.is_some() {
-        writeln!(s, "        if ((uint32_t)r{source}==vm->function_proto) break;").ok()?;
+        writeln!(s, "        if ((r{source}&PTAG_MASK)!=PTAG_OBJECT || cage[(uint32_t)r{source}]!=CELL_OBJECT || (uint32_t)r{source}==vm->function_proto) break;").ok()?;
     }
     writeln!(
         s,

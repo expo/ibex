@@ -532,3 +532,52 @@ fn split_class_cost_is_independent_of_match_density_and_grants() {
         assert_eq!(strict.get_global("answer").as_f64(), Some(expected));
     }
 }
+
+// @ref LLP 0037.000#221 — re-entering the native call would repeat the getter.
+#[test]
+fn split_species_keeps_the_first_constructor_across_small_grants() {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
+    let source = r#"
+        globalThis.reads = 0;
+        const x = /[ ]+/;
+        Object.defineProperty(x, "constructor", {
+            get() {
+                if (++globalThis.reads !== 1) throw Error("constructor repeated");
+                return RegExp;
+            }
+        });
+        globalThis.answer = "a b c d e f g h i j k".split(x).length;
+    "#;
+    let bytes = ibex_compile::compile_source(source, &ibex_compile::CompileOptions::classic_script()).unwrap();
+    let create = |fuel_budget| Vm::new(VmConfig { lockdown: false, fuel_budget, ..VmConfig::default() }).unwrap();
+    let mut reference = create(u64::MAX);
+    reference.run_module(bytes.clone()).unwrap();
+    let cost = reference.fuel_spent();
+    assert_eq!(cost, 23);
+    for stress in [false, true] {
+        for grant in [1, 2, 5, 7, cost - 1, cost, cost + 1, u64::MAX] {
+            let mut vm = create(grant);
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(bytes.clone()).unwrap();
+            let mut paused = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                paused += 1;
+                assert!(paused <= cost, "grant {grant}");
+                result = vm.resume_with_fuel(grant).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.fuel_spent(), cost, "grant {grant}");
+            assert_eq!(vm.get_global("reads").as_f64(), Some(1.0));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(11.0));
+        }
+    }
+    let mut strict = create(5);
+    assert!(matches!(strict.run_module(bytes.clone()), Err(VmError::BudgetExceeded)));
+    assert!(strict.get_global("answer").is_undefined());
+    let mut bounded = create(5);
+    bounded.nested_overdraw_cap = 2;
+    assert!(matches!(bounded.run_module_stepped(bytes), Err(VmError::BudgetExceeded)));
+    assert_eq!(bounded.get_global("reads").as_f64(), Some(1.0));
+    assert!(bounded.get_global("answer").is_undefined());
+}

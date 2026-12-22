@@ -791,6 +791,7 @@ fn split(
             | Op::Falsy(x)
             | Op::Guard(x, _)
             | Op::Method(x, _) => vec![x],
+            Op::DifferentObject(a, b) => vec![a, b],
             Op::Builtin(c, r, x) => vec![c, r, x],
         };
         if deps.iter().any(|&j| Some(j) == ranked) {

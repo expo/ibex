@@ -7,6 +7,7 @@ struct Projection {
     source: u8,
     output: u8,
     predicate: u8,
+    distinct: Option<(u8, u8)>,
     index: Option<u16>,
     method: u16,
     ic: u8,
@@ -140,6 +141,20 @@ fn recognize(fa: &FuncAnalysis, start: usize) -> Option<Projection> {
     {
         return None;
     }
+    // @ref LLP 0037.000#222 — early-lexical reads test the binding against
+    // an identity sentinel. Take the normal edge only after proving it.
+    let distinct = if let Some(&JStrictNeq { a, b, target }) = iter.peek() {
+        iter.next();
+        let ThrowError { .. } = iter.next()? else {
+            return None;
+        };
+        if fa.insts.get(fa.insts.len() - iter.len())?.pc != target {
+            return None;
+        }
+        Some((a, b))
+    } else {
+        None
+    };
     let capture = if let Some(&GetByIdx { dst, obj, idx }) = iter.peek() {
         iter.next();
         Some((dst, obj, idx))
@@ -229,9 +244,10 @@ fn recognize(fa: &FuncAnalysis, start: usize) -> Option<Projection> {
         }
         written.union_with(defs);
     }
-    if [source, predicate, output]
-        .iter()
-        .any(|&r| written.contains(r))
+    if distinct.is_some_and(|(a, b)| written.contains(a) || written.contains(b))
+        || [source, predicate, output]
+            .iter()
+            .any(|&r| written.contains(r))
         || !written.intersect(fa.live_in[end]).is_empty()
         || !private_output(fa, start, end, output)
     {
@@ -241,6 +257,7 @@ fn recognize(fa: &FuncAnalysis, start: usize) -> Option<Projection> {
         source,
         output,
         predicate,
+        distinct,
         index: index_in_cell,
         method,
         ic,
@@ -360,6 +377,15 @@ pub(crate) fn emit(
     let Some(p) = recognize(ctx.fa, start) else {
         return;
     };
+    if let Some((a, b)) = p.distinct {
+        if ctx.lazy.contains_key(&a) || ctx.lazy.contains_key(&b) {
+            return;
+        }
+        let _ = writeln!(
+            out,
+            "    if ((r{a}&PTAG_MASK)==PTAG_OBJECT && r{a}!=r{b}) {{"
+        );
+    }
     include_helpers(helpers);
     let index = p.index.map_or(-1, i32::from);
     let mut skips = String::from("NULL");
@@ -382,4 +408,7 @@ pub(crate) fn emit(
     );
     ctx.reset_after_region(out);
     let _ = writeln!(out, "        goto L_pc_{}; }}", p.exit);
+    if p.distinct.is_some() {
+        out.push_str("    }\n");
+    }
 }

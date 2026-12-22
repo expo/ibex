@@ -817,18 +817,8 @@ uint32_t ibex_skip_nullish_rows(const uint8_t *, uint64_t *, const uint8_t *, ui
 int ibex_compare_prefix(VmState *, uint64_t *, uint64_t);
 #endif
 
-#include "dispatch_map_lookup.h"
+#include "dispatch_map_method.h"
 #include "dispatch_key_filter.h"
-
-IBEX_ALWAYS_INLINE int try_cached_map_lookup(
-    VmState *vm, uint8_t *cage, const PicEntry *first, uint64_t receiver,
-    uint64_t key, uint64_t *result
-) {
-    uint32_t bid = cached_map_method(vm, cage, first, receiver);
-    if (bid != BID_MAP_GET && bid != BID_MAP_HAS) return 0;
-    if (try_map_key(vm, cage, receiver, key, bid, result)) return 1;
-    return ibex_try_coll_lookup_fast(vm, cage, receiver, &key, (bid << 16) | 1u, result);
-}
 
 #endif
 

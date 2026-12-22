@@ -652,19 +652,24 @@ mod tests {
 
     fn compare(source: &str, answer: f64, expected: &[u8]) {
         for step in [1, 2, 3, 4, 5, 9, u64::MAX] {
-            let run = |enabled: bool| {
+            let run = |alternate: Option<bool>| {
                 let mut vm = fixture(step, source);
+                if alternate.is_some() {
+                    vm.select_alternate_methods();
+                }
                 let mut kinds = Vec::new();
                 for f in &mut vm.modules[0].funcs {
                     if matches!(f.pad0, INDEXED..=RELATIVE_INDEX | RELATIVE_GETTER) {
                         kinds.push(f.pad0);
-                        if !enabled {
+                        if alternate == Some(false) {
                             f.pad0 = 0;
                         }
                     }
                 }
                 kinds.sort_unstable();
-                assert_eq!(kinds, expected);
+                if alternate.is_some() {
+                    assert_eq!(kinds, expected);
+                }
                 let mut status = vm.run_loaded_module_stepped().unwrap();
                 let mut pauses = Vec::new();
                 while matches!(status, RunOutcome::OutOfFuel) {
@@ -675,7 +680,9 @@ mod tests {
                 assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
                 (pauses, vm.fuel_spent())
             };
-            assert_eq!(run(true), run(false));
+            let plain = run(Some(false));
+            assert_eq!(run(Some(true)), plain);
+            assert_eq!(run(None), plain);
         }
     }
 
@@ -687,7 +694,8 @@ mod tests {
                 ARRAY_RETURN | REST_APPLY => FORWARD,
                 _ => SOURCE,
             };
-            let vm = fixture(u64::MAX, source);
+            let mut vm = fixture(u64::MAX, source);
+            vm.select_alternate_methods();
             let module = &vm.modules[0];
             let (id, _) = module.funcs.iter().enumerate().find(|(_, f)| f.pad0 == kind).unwrap();
             let f = &module.func_metas[id];

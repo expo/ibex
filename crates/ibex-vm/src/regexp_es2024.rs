@@ -576,7 +576,7 @@ pub fn builtin_regexp_symbol_split(
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.split] requires an object"));
     }
-    if arg_s.is_string()
+    let (rx, arg_s) = if arg_s.is_string()
         && (arg_lim.is_undefined()
             || arg_lim
                 .as_f64()
@@ -591,23 +591,41 @@ pub fn builtin_regexp_symbol_split(
         }
         let cid = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra };
         let compiled = vm.regexps.get(cid).unwrap().clone();
+        // Fast matching can decline after allocation. Preserve both values
+        // if the nursery moves them before the full species lookup.
         let saved = vm.push_root(arg_s);
-        let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let receiver = vm.push_root(rx);
+        let arr = match alloc_array(vm, 4, ElementsKind::PackedValues) {
+            Ok(arr) => arr,
+            Err(_) => {
+                vm.pop_roots(saved);
+                return Err(vm.make_range_error("Out of memory"));
+            }
+        };
         let arr_root = vm.push_root(Value::from_object(arr));
-        match crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit) {
-            Ok(true) => {
-                let out = vm.root_at(arr_root);
-                vm.pop_roots(saved);
-                return Ok(out);
-            }
-            Ok(false) => vm.pop_roots(saved),
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
+        let result = crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit);
+        let live = (vm.root_at(receiver), vm.root_at(saved));
+        let output = vm.root_at(arr_root);
+        vm.pop_roots(saved);
+        if result? {
+            return Ok(output);
         }
+        live
+    } else {
+        (rx, arg_s)
+    };
+
+    // @ref LLP 0037.000#221 — coercion, species constructors and exec
+    // can run arbitrary guest code. A pause must not restart the call.
+    let split = |vm: &mut Vm| split_with_species(vm, rx, arg_s, arg_lim);
+    if vm.runtime_charge == crate::fuel::RuntimeCharge::OneShot {
+        split(vm)
+    } else {
+        vm.continue_after_effects(split)
     }
+}
+
+fn split_with_species(vm: &mut Vm, rx: Value, arg_s: Value, arg_lim: Value) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);
     let h_lim = scope.root(arg_lim);
