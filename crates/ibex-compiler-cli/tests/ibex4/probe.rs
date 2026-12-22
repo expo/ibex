@@ -103,6 +103,15 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     if cfg!(target_os = "linux") {
         cc.args(["-lm", "-ldl", "-lpthread"]);
     }
+    // @ref LLP 0037.000#208 — exercise the checked prologue on the
+    // same pair of helpers used by the optimized property reader.
+    if mode == "props" && cfg!(target_os = "macos") {
+        cc.args([
+            "-fsanitize=undefined",
+            "-fsanitize-trap=undefined",
+            "-DIBEX_AOT_CHECK_FACTS",
+        ]);
+    }
     let build = cc.output().unwrap();
     assert!(
         build.status.success(),
