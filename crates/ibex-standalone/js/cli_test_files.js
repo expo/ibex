@@ -277,6 +277,8 @@ export function init(host, handle) {
     if (files !== undefined && !Array.isArray(files))
       throw Object.assign(new TypeError("files must be an array"),{code:"ERR_INVALID_ARG_TYPE"});
     const entries = new Set();
+    // Patterns use forward slashes. Compare Windows paths in that form.
+    const slashes = path.sep === "/" ? s => s : s => s.replaceAll("\\","/");
     function walk(dir, all, glob) {
       for (const item of fs.readdirSync(dir,{withFileTypes:true})) {
         const name = item.name;
@@ -284,7 +286,7 @@ export function init(host, handle) {
         if (item.isDirectory()) {
           if (name !== "node_modules" && name !== ".git") walk(filename,all || name === "test",glob);
         } else if (item.isFile()) {
-          if (glob ? glob.test(filename) :
+          if (glob ? glob.test(slashes(filename)) :
             (/\.[cm]?[jt]s$/.test(name) && (all || /^(?:test(?:-.+)?|.+[._-]test)\.[cm]?[jt]s$/.test(name))))
             entries.add(filename);
         }
@@ -292,13 +294,14 @@ export function init(host, handle) {
     }
     if (files === undefined) walk(cwd,path.basename(cwd) === "test");
     else for (const file of files) {
-      const full = path.resolve(cwd,file);
+      let full = path.resolve(cwd,file);
       if (/[*?]/.test(full)) {
+        full = slashes(full);
         const base = full.slice(0,full.search(/[*?]/));
         const expr = full.replace(/[.+^$\x7b\x7d()|[\]\\]/g,"\\$&")
           .replace(/\*\*\/|\*\*|\*|\?/g, part => part === "**/" ? "(?:.*/)?" :
             part === "**" ? ".*" : part === "*" ? "[^/]*" : "[^/]");
-        walk(base.slice(0,base.lastIndexOf("/")) || "/",false,new RegExp("^" + expr + "$"));
+        walk(base.slice(0,base.lastIndexOf("/") + 1),false,new RegExp("^" + expr + "$"));
       } else if (fs.statSync(full).isDirectory()) walk(full,true);
       else entries.add(full);
     }

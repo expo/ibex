@@ -1,6 +1,7 @@
 # 31 standalone tests still fail on Windows
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Keep path spelling as Node does, add a message channel for `fork`, refuse loopback connections without retries, compare file identity in `copyFile`, and correct the tests that assumed Unix paths. Clippy had 14 errors on Windows and is fixed too.
 **Systems:** ibex-standalone
 **Author:** Claude
 **Date:** 2026-12-22
@@ -17,3 +18,11 @@ These groups cover only the failures whose message shows the difference:
 - **Socket behavior.** `failed_attempts_keep_the_resolved_addresses` gets `ETIMEDOUT` where it expects `ECONNREFUSED`. `retry_preserves_the_request_body` sees no `::1` attempt. `destroy_from_attempt_listener_stops_fallback` reports a connection after `destroy`.
 
 The other failures need a look at their full output. Some may be test expectations and some are product bugs. The verbatim path is one that applications can see.
+
+## What each group turned out to be
+
+- **Product bugs.** In a directory with a short (8.3) name, `ibex -p 1+1` printed nothing and exited 0. `copyFile` onto a hard link of the source emptied the file. A refused loopback connection took about two seconds. `fork`, and so `ibex --test`, did not work at all. Source maps under `node_modules` ignored their setting. Test globs with a directory did not match.
+- **Not a bug.** Node 24 also returns a `\\?\` path from `findPackageJSON` for a relative or URL lookup. Only a lookup by package name returns an ordinary path, and Ibex now does the same.
+- **Test expectations.** Path separators, the line endings OpenSSL writes, and a file URL without a drive.
+
+Clippy never ran in CI because the job stopped at the test failures. This ticket first said that it passed, which was wrong.

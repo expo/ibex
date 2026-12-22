@@ -390,7 +390,7 @@ export function init(host, handle, files) {
       const base = fileURLToPath(parent);
       const owner = scope(base.endsWith(sep) ? base : dirname(base));
       if (owner?.config?.name === name && owner.config.exports != null)
-        return toNamespacedPath(owner.path);
+        return owner.path;
       // Retain URL semantics for fragment and query delimiters. Only
       // the directory must exist, even for a package without a manifest.
       let dir = new URL(".", parent);
@@ -400,7 +400,7 @@ export function init(host, handle, files) {
         const path = fileURLToPath(candidate);
         const root = path.slice(0, -suffix.length);
         if (stat(root)?.isDirectory()) {
-          if (name) return toNamespacedPath(path);
+          if (name) return path;
           const index = join(root, "index.js");
           if (stat(index)?.isFile()) return toNamespacedPath(scope(root)?.path ?? index);
           throw Object.assign(new Error("Cannot find package '" + index + "' imported from " + base),

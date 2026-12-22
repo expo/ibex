@@ -12,6 +12,7 @@ pub mod function_text;
 pub mod host;
 #[cfg(feature = "builder")]
 pub mod native_resolver;
+pub mod paths;
 #[cfg(feature = "builder")]
 pub mod stubs_fetch;
 pub mod trailer;
