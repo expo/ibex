@@ -178,6 +178,12 @@ impl<'a> Plan<'_, 'a> {
         self.slot(c, n).filter(|&k| k >= self.classes[c].base).map(|k| (c, k))
     }
 
+    /// Whether a property leads to a constructor. An object that holds one can be an instance
+    /// itself, and `ty_enter` checks constructors only at entry, so ordinary code does the store.
+    pub(crate) fn on_path(&self, atom: u16) -> bool {
+        self.classes.iter().any(|c| c.path[1..].contains(&atom))
+    }
+
     pub(crate) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
         self.classes[c].fields.iter().position(|f| f.0 == n)
     }

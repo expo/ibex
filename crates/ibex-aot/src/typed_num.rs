@@ -302,6 +302,9 @@ impl<'a> Cx<'_, '_, 'a> {
             let k = self.plan.slot(c, nm).filter(|&k| k < self.plan.classes[c].base && self.this_regs().contains(&obj))?;
             return Some(format!("f{k}=r{val};g{k}=d{val};h{k}=k{val};"));
         }
+        if self.plan.on_path(atom) {
+            return None;
+        }
         let m = self.narrow(pos, obj, self.plan.mask(|c| self.plan.slot(c, nm).is_some()));
         let family = bits(m).any(|c| !self.plan.fixed(c));
         if m == 0 || m.count_ones() > if family { 1 } else { 4 } {

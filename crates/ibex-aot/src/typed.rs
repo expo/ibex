@@ -1099,7 +1099,7 @@ impl<'a> Plan<'_, 'a> {
                         "{{uint32_t x=rd_u32(cage+r{obj}+OFF_OBJ_SLOTS+4u*{slot});IBEX_ASSERT(x!=SV_EMPTY);r{dst}=x;}}"
                     ))
                 }),
-                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).and_then(|nm| {
+                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).filter(|_| !self.on_path(atom)).and_then(|nm| {
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
                     // The element address of an array in the root is cached for the whole run.
                     b.unproven |= cert.is_some_and(|cp| bits(m).any(|c| {

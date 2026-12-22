@@ -214,6 +214,8 @@ A register is a slot and a double in C locals. While the slot holds a reserved v
 
 Classes can also be made by a function that returns a closure, can sit under a longer property path, and can get their prototype as one literal, also one that passes through a call such as `extend(new Base(), {...})`. `new` runs the constructor on C locals and allocates the object last. A failed check inside the constructor repeats the whole `new` in ordinary code, because nothing outside has seen the object. This also holds for a constructor that only does `this.m.apply(this, arguments)`. Entry then checks that `m` has no own properties, that `apply` is the builtin, and that ordinary code has already built an arguments object of that length.
 
+An object on the path to a class can itself be an instance of a class. Entry checks each path once, so a store to a property named on any path goes to ordinary code, like a store to a global that names a class.
+
 These bodies come once, since they compare numbers of every kind inline.
 
 ## 12. Calls, captures and property access in ordinary code (2026-12-18)

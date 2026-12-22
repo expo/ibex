@@ -343,3 +343,33 @@ fn number_graph_charges_fuel_only_for_the_new_that_ran() {
         for (var r = 0; r < 3; r++) console.log(w.run(2000, -1), w.run(2000, 1));
     "#), 1, 0);
 }
+
+// @ref LLP 0024#118-numbers-in-registers — entry checks a class's path once, so typed code must not store to it
+#[test]
+fn number_graph_leaves_a_store_to_a_constructors_holder_to_ordinary_code() {
+    check_number("numbers_store_to_holder", &format!("{KEEP}{}", r#"
+        function Lib() { this.P = null; this.k = 0.5; }
+        var ns = new Lib();
+        ns.P = function(x) { this.x = x; }; ns.P.prototype.get = function() { return this.x * 0.5; };
+        function Other(x) { this.x = x + 100; } Other.prototype.get = function() { return this.x * 3.5; };
+        var First = ns.P;
+        Lib.prototype.run = function(n, f) { var t = 0.5; for (var i = 0; i < n; i++) { var v = new ns.P(i * 0.5); t += v.get(); if (i == 500) this.P = f; } return t; };
+        for (var r = 0; r < 20; r++) { ns.P = First; console.log(ns.run(2000, First)); }
+        ns.P = First; console.log(ns.run(2000, Other));
+        ns.P = First; console.log(ns.run(2000, Other));
+    "#), 1, 0);
+    // The same with integers, through a method that only makes the store.
+    check_number("numbers_store_to_holder_int", &format!("{KEEP}{}", r#"
+        function Lib() { this.P = null; this.k = 1; }
+        var ns = new Lib();
+        ns.P = function(x) { this.x = x; }; ns.P.prototype.get = function() { return this.x + 1; };
+        function Other(x) { this.x = x + 100; } Other.prototype.get = function() { return this.x + 7; };
+        var First = ns.P;
+        Lib.prototype.one = function(i) { return new ns.P(i).get(); };
+        Lib.prototype.set = function(f) { this.P = f; return 1; };
+        Lib.prototype.run = function(n, f) { var t = 0; for (var i = 0; i < n; i++) { t = t + this.one(i); if (i == 500) this.set(f); } return t; };
+        for (var r = 0; r < 20; r++) { ns.P = First; console.log(ns.run(2000, First)); }
+        ns.P = First; console.log(ns.run(2000, Other));
+        ns.P = First; console.log(ns.run(2000, Other));
+    "#), 1, 0);
+}
