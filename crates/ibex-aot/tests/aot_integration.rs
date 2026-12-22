@@ -972,8 +972,10 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
             const obj = { k1: a, k2: b, k3: c };
             return obj.k1 * 2 + obj.k2 * 3 + obj.k3 * 5;
         }
-        const h = hotKernel(4000);
-        console.log(h, coldOne(3), coldTwo(5), coldThree(2, 4, 6));
+        function runKernels() {
+            console.log(hotKernel(4000), coldOne(3), coldTwo(5), coldThree(2, 4, 6));
+        }
+        runKernels();
     "#;
     let ibc = compile_source(
         src,
@@ -993,6 +995,14 @@ fn aot_selective_manifest_cpuprofile_and_text_budget() {
     let full_report =
         ibex_aot::plan_selective_aot(&ibc, None, None, &opts, &EmitOptions::default()).unwrap();
     assert!(full_report.compiled_count() >= 5);
+    // @ref LLP 0037.000.000#4 — count all five guests separately from module entry.
+    let entry = ibex_bc::verify_module_header(&ibc).unwrap().header.entry_func as usize;
+    assert!(full_report.entries.iter().all(|e| e.fn_id as usize == entry || e.compiled));
+    match std::env::var("IBEX_AOT_IBEX4").as_deref() {
+        Err(_) => assert!(full_report.compile_mask[entry]),
+        Ok("restart" | "check-restart") => assert!(!full_report.compile_mask[entry]),
+        _ => {}
+    }
     assert!(full_report.total_text_bytes > 0);
 
     // 2. Explicit JSON manifest selecting only `hotKernel`.
