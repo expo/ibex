@@ -582,6 +582,7 @@ pub(super) fn emit_function_inner(
     if fa.start == Start::Entry && let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
         crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
     }
+
     crate::recursive_literal::emit(out, view, fa);
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
@@ -608,7 +609,7 @@ pub(super) fn emit_function_inner(
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
     let mut literal_end = None;
-    let suffix = crate::typed_suffix::plan(fa);
+    let typed = crate::typed_suffix::plan(fa);
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if literal_end == Some(inst_idx) {
@@ -701,8 +702,7 @@ pub(super) fn emit_function_inner(
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
         }
-        let uses_at = out.len();
-        let mut uses_end = suffix.as_ref().and_then(|s| s.emit_at(out, &ctx, inst_idx)).unwrap_or(inst_idx + 1);
+        let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
             literal_end = crate::literal::emit_group(out, fa, inst_idx);
             uses_end = literal_end.unwrap_or(uses_end);

@@ -183,6 +183,10 @@ If the block has a computed subscript, require all reads to precede all writes a
 
 Keep the arithmetic in doubles and canonicalize NaNs at loads, stores and numeric returns. Preserve the order of accesses even across distinct receivers, since two views may overlap. After the guards there are no callbacks, allocations, exits or fuel charges before the return. Both frame-backed and scalar code return directly with the current budget.
 
+An interior block immediately before a `Call` can use the same guards for a read-only sequence of at most 96 instructions ending in a computed load. This can occur inside a loop. Reject a call that is itself a jump target so the shortcut cannot bypass loop entry resets. Trace subscript dependencies backwards to select Uint32 for views supplying indices and Float64 for data. Check those kinds at entry. A store, jump target or unsupported operation ends the backwards scan. Prefer a return suffix when available and emit at most one region per function.
+
+Keep results private through the last subscript check. A move from an unchanged input or an undefined receiver can be saved as a boxed call argument if the block never reads or overwrites its destination again. Publish every written register on success and rejoin before the ordinary call, including its capture decoding, fuel charge, exception handling and reloads. A miss starts at the first ordinary load. Recheck the views on each visit because even a single intervening call can change them.
+
 ### Indexed buffer walks
 
 A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.

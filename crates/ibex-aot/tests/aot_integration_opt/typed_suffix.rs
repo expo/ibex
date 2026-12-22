@@ -196,3 +196,24 @@ fn computed_suffix_defers_all_writes_until_the_last_index_is_safe() {
     let c = ibex_aot::emit_c_module(&compile_js(&interleaved)).unwrap();
     assert!(!c.contains(MARKER));
 }
+
+#[test]
+fn typed_arguments_publish_only_after_the_last_read_and_call_once() {
+    let src = include_str!("../fixtures/typed_arguments.js");
+    let ibc = compile_js(src);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let marker = "/* guarded typed arguments */";
+    let (_, block) = c.split_once(marker).expect("missing argument guards");
+    let (fast, _) = block.split_once("goto typed_args_done;").unwrap();
+    assert_eq!(fast.matches("_ta_hoist_load(").count(), 12);
+    assert!(fast.contains("_kind != 6u") && fast.contains("_kind != 8u"));
+    assert!(!fast.contains("_ta_hoist_store("));
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected, "73 2\nNaN 4\nNaN 6\n85 8\n89 10 2\nstop 10");
+    assert_suffix_execution(&ibc, &expected, fuel);
+
+    // No region can cross this store. Only four reads remain on its far side.
+    let split = src.replace("xy[c*2],", "(xy[0]=7,xy[c*2]),");
+    let c = ibex_aot::emit_c_module(&compile_js(&split)).unwrap();
+    assert!(!c.contains(marker));
+}

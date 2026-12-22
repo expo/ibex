@@ -422,3 +422,33 @@ Node. A separate return-path test exposed a captured value that had
 never been loaded. The walk now replays the final iteration when a
 return depends on that lazy load. The local observations and checks
 are in `target/bun-aot-0038.008/`.
+
+## 16. Stop the read-only region at the call (2026-12-22)
+
+A separate automatic pass recognizes a group of indexed reads used
+to prepare arguments. In Spatial it selects four triangle indices
+and eight coordinates before `inCircle`. It checks all views and
+subscripts before publishing any registers, then runs the ordinary
+call. This preserves callback effects and avoids a rollback buffer.
+The compiler needs no knowledge of the function or source names.
+
+We ran another 12 balanced blocks per input, now comparing four
+executables on unchanged Spatial. Percentages are medians of ratios
+within blocks. Each process ran 30 calls and matched Node. All three
+Ibex builds agreed on fuel.
+
+| Measure | Original | Alternate | Third |
+|---|---:|---:|---:|
+| Extra cycles saved over integer walks alone | 11.10% | 10.94% | 11.29% |
+| Both changes, cycles saved vs stock | 16.44% | 18.76% | 17.48% |
+| Both changes, instructions saved vs stock | 15.85% | 16.00% | 15.36% |
+| Both changes, calls 2–30 time saved vs stock | 17.70% | 20.60% | 18.64% |
+| Both changes, calls 2–30 time / compiled Bun | 4.54× | 4.48× | 4.65× |
+
+Every pair saved cycles and instructions against both Ibex controls.
+The combined executable grew 1,536 text bytes over stock. In separate
+diagnostic runs, all 3,596,130 attempts reached the call through
+the new path. The last ten calls were especially noisy on the shared
+host. The 95% paired bootstrap intervals for their savings over stock
+were 0.75–15.33%, 10.09–56.65% and 12.28–44.48%. The local records
+are in `target/bun-aot-0038.008/interior/`.
