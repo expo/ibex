@@ -265,6 +265,50 @@ impl Descriptor {
     }
 }
 
+#[cfg(windows)]
+fn windows_chmod(path: &str, mode: u32) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        SetFileInformationByHandle,
+    };
+    // Follow links once and update the same handle, including for directories.
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let attrs = file.metadata()?.file_attributes();
+    let mut flags = attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY);
+    if mode & 0o200 == 0 {
+        flags |= FILE_ATTRIBUTE_READONLY;
+    }
+    // Zero means "leave unchanged". Clearing the last attribute needs NORMAL.
+    let info = FILE_BASIC_INFO {
+        FileAttributes: if flags == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            flags
+        },
+        ..Default::default()
+    };
+    // SAFETY: the live handle has FILE_WRITE_ATTRIBUTES and the buffer matches
+    // FileBasicInfo. The zero timestamps leave all file times unchanged.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(super) enum Operation<'a> {
     Descriptor(Option<Arc<Descriptor>>, FileOp<'a>),
     Open(i32, u32),
@@ -765,8 +809,6 @@ impl Operation<'_> {
             }
             Self::Link => fs::hard_link(path, dest)?,
             Self::Access(mode) => {
-                #[cfg(not(unix))]
-                let _ = mode;
                 if vfs.exists(path) {
                     return Ok(Output::Done);
                 }
@@ -779,10 +821,18 @@ impl Operation<'_> {
                     }
                 }
                 #[cfg(not(unix))]
-                fs::metadata(path)?;
+                {
+                    let meta = fs::metadata(path)?;
+                    // W_OK. The read-only flag of a directory does not restrict writes.
+                    if mode & 2 != 0 && !meta.is_dir() && meta.permissions().readonly() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                }
             }
             Self::Chmod(mode) => {
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                windows_chmod(path, mode)?;
+                #[cfg(not(any(unix, windows)))]
                 let _ = mode;
                 #[cfg(unix)]
                 {

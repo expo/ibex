@@ -19,6 +19,9 @@ pub(crate) fn throw_errno(
         _ if err.raw_os_error() == Some(32) => ("EBUSY", -4082),
         #[cfg(windows)]
         _ if err.raw_os_error() == Some(1314) => ("EPERM", -4048),
+        // libuv reports a read-only W_OK denial, which has no OS error, as EPERM.
+        #[cfg(windows)]
+        io::ErrorKind::PermissionDenied if syscall == "access" && err.raw_os_error().is_none() => ("EPERM", -4048),
         io::ErrorKind::NotFound => ("ENOENT", -2),
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),

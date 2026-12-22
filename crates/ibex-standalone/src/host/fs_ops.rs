@@ -300,13 +300,14 @@ fn stat_value(
     #[cfg(not(unix))]
     let fields = [
         ("size", meta.len()),
+        // @ref LLP 0019#4-compatibility-scope--explicit-non-goals — Windows mode bits
         ("mode", if meta.is_symlink() {
-            0o120777
+            0o120000
         } else if meta.is_dir() {
-            0o40755
+            0o040000
         } else {
-            0o100644
-        }),
+            0o100000
+        } | if meta.permissions().readonly() { 0o444 } else { 0o666 }),
     ];
     let time = |value: io::Result<std::time::SystemTime>| -> i128 {
         let Ok(value) = value else { return 0 };
