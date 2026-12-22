@@ -305,8 +305,9 @@ pub struct FuncExecMeta {
     pub code: *const u8,
     /// Pointer to this function's mutable `Pic4` side table.
     pub ics: *mut Pic4,
-    /// Pointer to this function's f64 constant pool (module-wide).
-    pub consts: *const f64,
+    /// Verified register indices or the low 64 bits of a predicate mask.
+    /// The active module supplies its constant pool through VmState::consts.
+    pub loop_operands: [u8; size_of::<usize>()],
     /// Optional ahead-of-time compiled native entry point (`None` = interpreted `.ibc`).
     pub aot_fn: Option<IbexAotFn>,
     pub num_regs: u16,
@@ -321,12 +322,17 @@ pub struct FuncExecMeta {
     /// one or two calls forwarding an object to a method (11),
     /// a parent call (12), return append (13), a unary test (14), a JIT
     /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16). On ARM64 without the JIT, 32–34 mark a
-    /// verified rest wrapper, selector or relative read (see rest_index).
+    /// tail await executor (16). Without the JIT, ARM64 uses 27..=32
+    /// for read-only methods, 33..=35 for loops, 36..=44 for callbacks
+    /// and tests, 45..=51 for record, array and return plans, 52..=54 for
+    /// rest forwarding, 55 for a captured append and 56..=58 for a pair
+    /// of field-backed key loops with zero to two fused backedges.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
-    /// Two lookup atoms, a zero-default mask, one nibble per nested argument,
+    /// Tags 43 and 44 store bits 64..96 of the predicate mask here.
+    /// Tag 46 stores two sentinels, an addend register and a bound register.
+    /// Other tags store two lookup atoms, a zero-default mask, one nibble per nested argument,
     /// a return or resume PC, or four bytes for the update PC, field count,
     /// arithmetic flags and optional factory lookup depth. Bit 16 selects
     /// a second record, bit 17 groups three factory results, and bit 18
@@ -337,6 +343,8 @@ pub struct FuncExecMeta {
     /// Tail await executors store the fulfillment callback function index.
     /// Mixed constructors encode one nibble per field.
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
+    /// Edit rows store the header PC and two byte-sized property cache sites.
+    /// A record comparison stores the first return PC, remaining span and counter register.
     pub pad1: u32,
 }
 
@@ -345,7 +353,7 @@ impl Default for FuncExecMeta {
         Self {
             code: core::ptr::null(),
             ics: core::ptr::null_mut(),
-            consts: core::ptr::null(),
+            loop_operands: [0; size_of::<usize>()],
             aot_fn: None,
             num_regs: 0,
             num_params: 0,
@@ -428,7 +436,7 @@ pub struct CallFrame {
     pub dst_reg: u8,
     pub call_len: u8,
     pub argc: u32,
-    /// Defining `LoadedModule` index in bits `0..31` plus `CALL_FRAME_CONSTRUCT_FLAG` in bit 31
+    /// Defining `LoadedModule` index in bits `0..30` plus a two-bit return kind
     /// (`0` bytes added; enables OOM-safe stack capture without heap derefs AND fast construct returns).
     ///
     /// @ref LLP 0014.000#21-zero-byte-callframemod_id--oom-safe-stack-capture — CallFrame.mod_id
@@ -437,7 +445,9 @@ pub struct CallFrame {
 
 /// Bit 31 of `CallFrame::mod_id` marks fast-path `new Ctor(...)` frames so `Ret`/`RetUndef`
 /// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..30`.
-/// Bit 30 marks fast-path `super(...)` frames so `GetNewTarget` walks to the enclosing `new` frame.
+/// With bit 31 set, bit 30 marks `super(...)` so `GetNewTarget` walks to the enclosing `new`.
+/// Alone, bit 30 marks an interpreter Proxy get continuation, an ordinary call for `new.target`.
+/// @ref LLP 0001#8 — preserve the module index and the 64-byte frame
 pub const CALL_FRAME_CONSTRUCT_FLAG: u32 = 0x8000_0000;
 pub const CALL_FRAME_SUPER_FLAG: u32 = 0x4000_0000;
 pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x3fff_ffff;
@@ -455,7 +465,7 @@ impl CallFrame {
 
     #[inline(always)]
     pub const fn is_super_call(&self) -> bool {
-        (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
+        self.is_construct() && (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
     }
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]
@@ -831,7 +841,7 @@ impl LiteralCache {
 }
 
 /// @ref LLP 0007.019#2.5 — two recent canonical decimal inputs, weak until heap sync.
-#[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+#[cfg(any(feature = "jit", target_arch = "aarch64"))]
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct DecimalInputs {
@@ -1011,7 +1021,7 @@ pub struct VmState {
     pub rest_cache: *mut ObjectRestEntry,
     /// 64-entry direct-mapped C cache for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
     pub gen_proto_cache: *mut GenProtoEntry,
-    /// 16-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
+    /// 64-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
     pub instanceof_cache: *const InstanceOfEntry,
     /// Cached `Map.prototype` shape ID + inline slot for live `Map.prototype.set` check (`LLP 0007.027`).
     pub map_proto_shape: u32,
@@ -1056,7 +1066,7 @@ pub struct VmState {
     pub jit_hotness: *mut u16,
     #[cfg(feature = "jit")]
     pub jit_depth: u32,
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
     /// Last Map.keys entry index, a hint only. The packed key is rechecked on every lookup.
     pub map_key_slot: u32,
     /// @ref LLP 0032.003#2.3 — null until first publication, then num_funcs
@@ -1066,8 +1076,6 @@ pub struct VmState {
     /// @ref LLP 0024.002#2.1 — weak inline concatenations valid until the next heap sync.
     pub concat_keys: [u64; 2],
     pub concat_results: [u32; 2],
-    #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "jit")]
     pub forward_cache: ForwardCache,
     /// @ref LLP 0032.002#2.2 — weak predictions for prototype overflow reads.
@@ -1132,8 +1140,13 @@ pub struct VmState {
     /// @ref LLP 0032.002#2.4 — width key and three weak ordinary object offsets.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub factory_owners: [[u32; 4]; 4],
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
+    /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_window: [usize; 3],
 }
 
 impl VmState {
@@ -1170,7 +1183,7 @@ impl VmState {
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.invalidate_forward_proofs();
         self.concat_keys = [0; 2];
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        #[cfg(any(feature = "jit", target_arch = "aarch64"))]
         {
             self.decimals.strings = [0; 2];
         }
@@ -1257,6 +1270,24 @@ pub struct VmCaches {
     // @ref LLP 0007.011#2.1 — only the numeric bits and compact JSON,
     // never the array or its backing storage. A zero length is empty.
     pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
+    // @ref LLP 0007.011#2.1 — cleared together with json_pred.
+    pub(crate) json_layout: JsonLayout,
+    // @ref LLP 0007.003#2.3 — numeric positions only. Shape zero means vacant.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) byte_slots: [core::cell::Cell<ByteSlot>; 128],
+}
+
+#[cfg(not(feature = "jit"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ByteSlot {
+    pub epoch: u64,
+    pub shape: u32,
+    pub slot: u32,
+}
+
+#[cfg(not(feature = "jit"))]
+impl ByteSlot {
+    pub const DIRTY: u16 = 16384;
 }
 
 #[repr(C)]
@@ -1282,6 +1313,21 @@ pub struct JsonKeyPredEntry {
     pub raw_len: u8,
     pub pad: u8,
     pub raw_bytes: [u8; 28],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonLayout {
+    pub shape: u32,
+    pub count: u8,
+    pub heads: [JsonHead; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonHead {
+    pub first: u64,
+    pub last: u64,
+    pub length: u8,
+    pub quoted: u8,
 }
 
 impl VmCaches {

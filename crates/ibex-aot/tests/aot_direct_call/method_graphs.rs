@@ -1,15 +1,19 @@
 use super::*;
 
-fn compile_script(source: &str) -> Vec<u8> {
+pub(super) fn compile_script(source: &str) -> Vec<u8> {
     compile_source(source, &CompileOptions { is_script: true, ..Default::default() }).unwrap()
 }
 
 /// Ordinary code, for a graph that is too large next to its own small script.
-fn unused() -> String {
-    format!("function unused(o) {{ {} }}", "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(40))
+pub(super) fn graph_context(copies: usize) -> String {
+    format!("function unused(o) {{ {} }}", "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(copies))
 }
 
-fn roots(source: &str) -> usize {
+fn unused() -> String {
+    graph_context(40)
+}
+
+pub(super) fn roots(source: &str) -> usize {
     ibex_aot::emit_c_module(&compile_script(source)).unwrap().matches("__attribute__((noinline)) int32_t ibex_aot_ty_root_").count()
 }
 
@@ -17,7 +21,7 @@ fn roots(source: &str) -> usize {
 /// must agree, also when fuel runs out inside the graph. The graph must finish `hits` and leave
 /// `exits` activations. The C as emitted, which waits for long loops, must agree too. Returns how
 /// many activations entered the graph there.
-fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
+pub(super) fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let ibc = compile_script(source);
     check_graph_c(name, &ibc, ibex_aot::emit_c_module(&ibc).unwrap(), hits, exits)
 }
@@ -93,7 +97,7 @@ fn method_graph_preserves_effects_across_polymorphic_calls_and_pauses() {
         var w = new Walk(new A(2), new B(1));
         function report(n) { console.log(w.run(n), w.n, w.a.hits, w.b.hits); }
         report(100);
-        w.a.v = 1.5;
+        w.a.v = parseFloat("1.5"); // The analysis sees no double, so the body holds slots.
         report(200);
         w.a.v = 2684354;
         report(400);
@@ -123,7 +127,8 @@ fn method_graph_guards_an_argument_that_shares_a_register_with_this() {
 // @ref LLP 0024#11-typed-tier-2026-12-12 — `put` writes to the prototype that supplies `step`
 #[test]
 fn method_graph_without_checks_reads_the_method_before_its_argument() {
-    let source = r#"
+    // Keep the checked graph inside its code budget with compact global declarations.
+    let source = &(graph_context(6) + r#"
         function A() { this.x = 1; this.y = null; }
         A.prototype.f = function(v) { return v; };
         function B() { this.y = null; this.x = 2; }
@@ -143,7 +148,7 @@ fn method_graph_without_checks_reads_the_method_before_its_argument() {
             if (k == 3) Object.defineProperty(B.prototype, 'f', { get: function() { console.log("lookup"); throw 9; } });
             try { console.log(r.run()); } catch (e) { console.log(e, r.i); }
         }
-    "#;
+    "#);
     assert!(ibex_aot::emit_c_module(&compile_script(source)).unwrap().contains(" TyRet tycr_"));
     check_graph("graph_certified", source, 3, 0);
 }
@@ -243,7 +248,7 @@ fn method_graph_without_checks_knows_every_object_it_can_reach() {
             return this.s;
         };
         function t(x) { var r = new R(new A(1), new B(1)); r.cur = new A(x); console.log(r.run()); }
-        t(1); t(2); t(1.5); t(0.25); t(1);
+        t(1); t(2); t(parseFloat("1.5")); t(parseFloat("0.25")); t(1);
     "#)), 3, 2);
 }
 
@@ -777,8 +782,8 @@ fn method_graph_waits_for_long_loops() {
     let classes: String = (0..12).map(|c| format!("function K{c}() {{ this.k{c} = 1; }} K{c}.prototype.m{c} = function() {{ return 1; }};\n")).collect();
     let rare: String = (0..12).map(|c| format!("new K{c}().m{c}();")).collect();
     let wide = format!("{classes} function g(o, n) {{ while (n > 0) {{ if (n > 100) return g(o, n - 100); n = n - 1; o.inc(); if (o.v < 0) {{ {rare} }} }} return o.v; }} {}", unused());
-    // The graph cannot hold 0.5, so it leaves at the first store.
-    let misses = "for (var i = 0; i < 200; i++) s += new C(0.5).run(2000);";
+    // A graph that expects no double cannot hold 0.5, so it leaves at the first store.
+    let misses = "for (var i = 0; i < 200; i++) s += new C(parseFloat('0.5')).run(2000);";
     for (name, calls, entered) in [
         ("graph_long", long.to_owned(), 150..200),
         ("graph_short", short.to_owned(), 1..40),
@@ -1119,4 +1124,48 @@ fn method_graph_leaves_arrays_whose_stores_are_special() {
     check_graph("graph_array_hole", &source(
         "a = [1, 2, , 4]; Object.defineProperty(Array.prototype, 2, { configurable: true, get: function() { return 9; }, set: function(v) { log += v; } });",
     ), 0, 1);
+}
+
+// @ref LLP 0024#112-classes-and-allocation — two names of one object see a field that one of them adds
+#[test]
+fn method_graph_walks_nodes_that_grow_by_fractional_keys() {
+    check_graph("graph_fraction_keys", &(unused() + r#"
+        function Node(key) { this.key = key; }
+        Node.prototype.left = null;
+        Node.prototype.right = null;
+        function Tree() { this.root = new Node(0.5); }
+        Tree.prototype.add = function(key) {
+            var p = this.root, q = p;
+            while (true) {
+                if (key < p.key) {
+                    if (!p.left) { q.left = new Node(key); return p.left.key; }
+                    p = p.left; q = p;
+                } else if (key > p.key) {
+                    if (!p.right) { q.right = new Node(key); return p.right.key; }
+                    p = p.right; q = p;
+                } else return -1;
+            }
+        };
+        function shape(n) { return n ? "(" + Object.keys(n).join() + shape(n.left) + shape(n.right) + ")" : "-"; }
+        var t = new Tree(), x = 0.37;
+        for (var i = 0; i < 40; i++) { x = x * 3.7 * (1 - x); console.log(t.add(x), t.add(x)); }
+        console.log(t.add(NaN), t.add(0.5), t.add(2), t.add("0.75"), shape(t.root));
+    // Ordinary code makes each of the four transitions first. The string key is the fifth exit.
+    "#), 79, 5);
+}
+
+// @ref LLP 0024#111-entry — one unit of fuel pays for more work in a long loop body
+#[test]
+fn method_graph_entry_price_follows_the_loop_body() {
+    let credit = |body: &str| {
+        let source = format!("{}
+            function A() {{ this.n = 0; this.m = 0; }}
+            A.prototype.run = function(k) {{ while (this.n < k) {{ {body} }} return this.m; }};
+            console.log(new A().run(3));", unused());
+        let c = ibex_aot::emit_c_module(&compile_script(&source)).unwrap();
+        let (_, rest) = c.split_once("ty_fuel(vm)-fuel)*").unwrap();
+        rest.split_once('u').unwrap().0.parse::<u32>().unwrap()
+    };
+    assert_eq!(credit("this.n = this.n + 1;"), 1);
+    assert!(credit(&format!("this.n = this.n + 1; {}", "if (this.m < k) this.m = this.m + this.n;".repeat(5))) > 1);
 }

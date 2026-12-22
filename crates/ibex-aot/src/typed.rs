@@ -63,6 +63,8 @@ pub(crate) struct Plan<'v, 'a> {
     /// Class -> what its constructor stores into each of its fields, when typed code can
     /// allocate the instance itself.
     pub(crate) inits: BTreeMap<usize, Vec<Src>>,
+    /// Functions whose bodies keep numbers in C locals (`typed_num.rs`).
+    pub(crate) num: BTreeMap<u32, crate::typed_num::NumFn>,
 }
 
 #[derive(Default)]
@@ -87,11 +89,13 @@ pub(crate) struct Body {
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
     /// Certified code only: some value may not fit the spec of the place it goes to.
     pub(crate) unproven: bool,
+    /// Present in bodies that keep numbers in C locals.
+    pub(crate) num: Option<crate::typed_num::NumBody>,
 }
 
 #[path = "typed_helpers.rs"]
 mod typed_helpers;
-use typed_helpers::{hot_slot, load_shape};
+use typed_helpers::{classifies, field_slot, load_shape};
 
 impl<'a> Plan<'_, 'a> {
     /// Recompute facts until the assumptions at each label match every incoming
@@ -172,7 +176,6 @@ impl<'a> Plan<'_, 'a> {
         let mut globs = BTreeMap::<u8, usize>::new();
         let mut ctors = BTreeMap::<u8, usize>::new();
         let mut lclos = BTreeMap::<u8, u32>::new();
-        let mut hot = BTreeSet::<(usize, usize)>::new();
         let mut null_cmp = BTreeMap::<u8, (u8, bool)>::new();
         let mut inst_cmp = BTreeMap::<u8, (u8, usize)>::new();
         let (ctx_p, ctx_a, ys_init) = if self.use_ctx {
@@ -193,7 +196,7 @@ impl<'a> Plan<'_, 'a> {
                 } else {
                     "SV_UNDEFINED".into()
                 };
-                let _ = writeln!(b.code, "    uint32_t r{r}={init}, y{r}=4u; uint64_t q{r}=0u;");
+                let _ = writeln!(b.code, "    uint32_t r{r}={init}, y{r}=0u; uint64_t q{r}=0u;");
             }
         } else {
             let hdr_vars = if cert.is_some() {
@@ -210,7 +213,7 @@ impl<'a> Plan<'_, 'a> {
             );
             for r in 0..n {
                 let init = if r < fa.meta.num_params { format!("a{r}") } else { "SV_UNDEFINED".into() };
-                let _ = writeln!(b.code, "    uint32_t r{r}={init}, y{r}=4u; uint64_t q{r}=0u;");
+                let _ = writeln!(b.code, "    uint32_t r{r}={init}, y{r}=0u; uint64_t q{r}=0u;");
             }
         }
         // Write the frame's registers: live ones boxed (virtual varargs patched at root exit), rest cleared.
@@ -1053,16 +1056,15 @@ impl<'a> Plan<'_, 'a> {
                     }
                     if let Some(&src) = st.fields.get(&(obj, nm)) {
                         copy = Some(src);
-                        return Some(if dst == src { String::new() } else { format!("r{dst}=r{src};q{dst}=q{src};") });
+                        return Some(if dst == src { String::new() } else { format!("r{dst}=r{src};q{dst}=q{src};y{dst}=y{src};") });
                     }
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
                     if let Some((c, k)) = self.extra(m, nm) {
                         let absent = if self.classes[c].defaults.contains(nm) { format!("x=ty_pd[{c}][{k}];") } else { format!("goto D{pc};") };
-                        hot.insert((c, k));
-                        let q = if st.ents.insert(obj) { load_shape(obj, c) } else { String::new() };
+                        let q = if st.ents.insert(obj) && !classifies(&pre, obj) { load_shape(obj) } else { String::new() };
                         return Some(format!(
                             "{q}{{uint32_t s={},x;if(s<254u){{x=rd_u32(cage+r{obj}+OFF_OBJ_SLOTS+4u*s);IBEX_ASSERT(x!=SV_EMPTY);}}else if(s==255u){absent}else goto D{pc};r{dst}=x;}}",
-                            hot_slot(obj, c, k)
+                            field_slot(obj, c, k)
                         ));
                     }
                     if bits(m).any(|c| self.slot(c, nm).unwrap() >= self.classes[c].base) {
@@ -1095,7 +1097,7 @@ impl<'a> Plan<'_, 'a> {
                         "{{uint32_t x=rd_u32(cage+r{obj}+OFF_OBJ_SLOTS+4u*{slot});IBEX_ASSERT(x!=SV_EMPTY);r{dst}=x;}}"
                     ))
                 }),
-                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).and_then(|nm| {
+                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).filter(|_| !self.on_path(atom)).and_then(|nm| {
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
                     // The element address of an array in the root is cached for the whole run.
                     b.unproven |= cert.is_some_and(|cp| bits(m).any(|c| {
@@ -1110,16 +1112,15 @@ impl<'a> Plan<'_, 'a> {
                         format!("if(__builtin_expect(r{obj}-young>=span,0)){{if(r{val}-young<span&&!(rd_u32(cage+r{obj})&FLAG_REMEMBERED))ty_barrier(vm,r{obj},r{val});}}")
                     };
                     if let Some((c, k)) = self.extra(m, nm) {
-                        hot.insert((c, k));
-                        let q = if st.ents.contains(&obj) { String::new() } else { load_shape(obj, c) };
-                        let reload = load_shape(obj, c);
-                        st.ents.clear();
+                        let q = if st.ents.contains(&obj) || classifies(&pre, obj) { String::new() } else { load_shape(obj) };
+                        // Only an added field changes a shape, and any register may hold the same object.
                         st.ents.insert(obj);
+                        let reload: String = st.ents.iter().map(|&r| load_shape(r)).collect();
                         return Some(format!(
                             "{q}{{uint32_t s={};
     if(__builtin_expect(s>=254u,0)){{if(s==254u||(s=ty_add(vm,r{obj},{c},{k}))==254u)goto D{pc};{reload}}}
     memcpy(cage+r{obj}+OFF_OBJ_SLOTS+4u*s,&r{val},4);{barrier}}}",
-                            hot_slot(obj, c, k)
+                            field_slot(obj, c, k)
                         ));
                     }
                     if bits(m).any(|c| self.slot(c, nm).unwrap() >= self.classes[c].base) {
@@ -1152,7 +1153,7 @@ impl<'a> Plan<'_, 'a> {
             };
             // A check that classified a shape leaves the register's header word current.
             if line.is_some() {
-                st.ents.extend((0..n as u8).filter(|r| pre.contains(&format!("q{r}=ty_shape(cage,r{r});y{r}="))));
+                st.ents.extend((0..n as u8).filter(|&r| classifies(&pre, r)));
             }
             let typed = line.is_some();
             let line = match line {
@@ -1236,14 +1237,10 @@ impl<'a> Plan<'_, 'a> {
                 LoadUndef(d) => { st.facts.insert(d, UNDEF_BIT); st.no_q.insert(d); }
                 _ => {}
             }
-            if let Mov { dst, src } = i.op {
-                if st.ents.contains(&src) {
-                    st.ents.insert(dst);
-                } else {
-                    st.ents.remove(&dst);
-                }
-            } else {
-                st.ents.retain(|r| !defs.contains(*r));
+            let known_shape = copy.is_some_and(|src| st.ents.contains(&src));
+            st.ents.retain(|r| !defs.contains(*r));
+            if known_shape {
+                st.ents.extend(defs.iter());
             }
             if matches!(
                 i.op,
@@ -1425,21 +1422,11 @@ impl<'a> Plan<'_, 'a> {
             b.code.push_str("D: vm->fp=fp; vm->fuel_budget_left=budget; ty_cur->misses++;\n    return (TyRet){0u,1u,budget,0u};\n");
         }
         b.code.push_str("}\n");
-        let mut shapes: String = if self.use_ctx {
+        let shapes: String = if self.use_ctx {
             String::new()
         } else {
             bits(b.classes).filter(|&c| self.fixed(c)).map(|c| format!("uint64_t S{c}=ty_s[{c}];")).collect()
         };
-        for c in bits(b.classes).filter(|&c| !self.fixed(c)) {
-            for i in 0..4 {
-                let _ = write!(shapes, "uint64_t H{c}_{i}=ty_hs[{c}][{i}],K{c}_{i}=ty_hk[{c}][{i}];");
-            }
-        }
-        for (c, k) in hot {
-            for i in 0..4 {
-                let _ = write!(shapes, "{}(uint32_t)ty_hl[{c}][{i}][{k}]<<{}{}", if i == 0 { format!("uint32_t LT{c}_{k}=") } else { String::new() }, 8 * i, if i == 3 { ";" } else { "|" });
-            }
-        }
         b.code = b.code.replacen("/*S*/", &shapes, 1);
         Some((b, outs))
     }

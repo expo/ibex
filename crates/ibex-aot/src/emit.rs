@@ -18,8 +18,8 @@ use crate::dataview_opt::{
     emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
 };
 use crate::emit_ic::{
-    GetByIdCsePlan, emit_array_push, emit_dense_array_load, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
-    emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
+    GetByIdCsePlan, emit_array_push, emit_get_by_idx, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
+    emit_proxy_read, emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
 };
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop_with_helpers};
 use crate::num_opt::{
@@ -55,7 +55,7 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
-    pub word_calls: &'a [(u32, u16, u16)],
+    pub leaves: &'a crate::forms::Leaves,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -340,14 +340,14 @@ pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnal
     for pc in &fa.cfg_label_pcs {
         crate::append_loop::emit(&mut grid, &mut String::new(), module, fa, fa.pc_to_idx[pc], prefix);
         crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
-        let _ = crate::interval_search::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+        let _ = crate::interval_search::emit(&mut grid, &mut String::new(), fa, fa.pc_to_idx[pc]);
     }
     (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())
         || !grid.is_empty()
         || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
         || !crate::indexed_walk::plan(fa).is_empty()
         || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
-        || !loop_fast::plan(module, fa, prefix).is_empty()
+        || loop_fast::plan(module, fa, prefix).iter().any(|c| c.kind != "property_loop")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,17 +604,24 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
         }
     }
-    let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
+    let nests = if frame_backed || module.is_none() { Vec::new() } else { crate::forms::plan(&ctx) };
+    for nest in &nests {
+        let _ = writeln!(out, "    unsigned _tries_f{} = 4u;", nest.entry);
+    }
+    let misses: BTreeSet<_> =
+        chunks.iter().flat_map(|c| c.misses.iter().copied()).chain(nests.iter().flat_map(|n| n.misses.iter().copied())).collect();
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
     let mut literal_end = None;
+    let typed = crate::typed_suffix::plan(fa);
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if literal_end == Some(inst_idx) {
             let _ = writeln!(out, "literal_end_{pc}: ;");
             literal_end = None;
         }
+        crate::typed_suffix::emit_join(out, typed.as_ref(), inst_idx);
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
@@ -643,6 +650,9 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if let Some(nest) = nests.iter().find(|n| n.entry == inst_idx) {
+            nest.emit(out, &ctx);
+        }
         if fa.has_loops && counted.is_none() {
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
@@ -651,7 +661,7 @@ pub(super) fn emit_function_inner(
                 crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
             }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
-            let _ = crate::interval_search::emit(out, fa, inst_idx);
+            let _ = crate::interval_search::emit(out, &mut helpers.code, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
             }
@@ -674,20 +684,7 @@ pub(super) fn emit_function_inner(
             } else {
                 let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
                 if !chunk.misses.is_empty() {
-                    // An interior exit can skip a header producer in ordinary code.
-                    for slot in 0..ctx.cse.num_slots {
-                        let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
-                    }
-                    // Direct exits also bypass the jump-site resets for adjacent loops.
-                    for id in 0..ctx.glicm_plan.loops.len() {
-                        let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.ta_plan.loops.len() {
-                        let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.dv_plan.loops.len() {
-                        let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
-                    }
+                    crate::forms::reset_caches(out, &ctx);
                 }
                 let _ = writeln!(out, "        --_tries_{pc};");
                 out.push_str(&chunk.code);
@@ -701,8 +698,7 @@ pub(super) fn emit_function_inner(
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
         }
-        let uses_at = out.len();
-        let mut uses_end = inst_idx + 1;
+        let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
             literal_end = crate::literal::emit_group(out, fa, inst_idx);
             uses_end = literal_end.unwrap_or(uses_end);
@@ -1095,12 +1091,7 @@ fn emit_inst(
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         }
         DecodedOp::GetByIdx { dst, obj, idx } => {
-            let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; uint32_t _idx = {idx}u; int _gbv_hit = 0;");
-            let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8);");
-            emit_dense_array_load(out);
-            let _ = write!(out, "      }}\n      if (__builtin_expect(!_gbv_hit, 0)) {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_cr = ibex_slow_get_by_val(vm, r{obj}, f64_to_u64({idx}.0));"), "");
-            let _ = writeln!(out, " }} r{dst} = _cr; }}");
+            emit_get_by_idx(out, ctx, inst_idx, pc, dst, obj, idx, live_after);
         }
         DecodedOp::PutByIdx { obj, val, idx } => {
             let key = format!("UINT64_C(0x{:x})", f64::from(idx).to_bits());
@@ -1131,6 +1122,7 @@ fn emit_inst(
             // @ref LLP 0032.003#2.1 — resolve and enter a custom length getter as a resumable JS call.
             let site = call_site(pc, len, dst, 0);
             ctx.spill(out, live_in, pc);
+            emit_proxy_read(out, ctx, pc, obj);
             let _ = write!(out, " uint64_t _getter = 0; _lv = ibex_slow_get_length_dispatch(vm, r{obj}, &_getter); int32_t _cst = vm->status; ");
             let _ = write!(out, "if (_getter && _cst == DISPATCH_OK) _cst = ibex_aot_compact_call_noleaf(vm, fp, _getter, _lv, NULL, {site}, &_lv); ");
             ctx.check_call(out, inst_idx, pc, live_after);
@@ -1388,9 +1380,13 @@ fn emit_inst(
         }
 
         DecodedOp::NewRestArray { dst, start } => {
-            // Fast path matching `dispatch_call.inc.c`: allocate rest array in nursery directly
-            // from `fp->regs[start..fp->argc]` without spills or Rust FFI. On fallback, do NOT
-            // clear dead slots in `fp->regs`: incoming args in `fp->regs[start..fp->argc]` stay live.
+            // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — both rest
+            // helpers read the current window. Only a single-entry prologue still has it in fp.
+            if !ctx.frame_backed && (pc != 0 || ctx.fa.cfg_label_pcs.contains(&0)) {
+                for r in u16::from(start)..ctx.fa.meta.num_regs {
+                    let _ = write!(out, "    fp->regs[{r}] = r{r}; ");
+                }
+            }
             let _ = writeln!(out, "    {{ uint64_t _r;");
             let _ = write!(out, "      if (__builtin_expect(!ibex_try_new_rest_array_fast(vm, cage, fp, {start}u, &_r), 0)) {{ ");
             if !ctx.frame_backed {

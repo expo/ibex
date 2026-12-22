@@ -61,6 +61,9 @@ fn create_junction(target: &str, link: &str) -> io::Result<()> {
 }
 
 pub(super) enum Descriptor {
+    #[cfg(windows)]
+    Disk(Mutex<File>),
+    #[cfg(not(windows))]
     Disk(File),
     Asset {
         vfs: Arc<EmbeddedVfs>,
@@ -125,13 +128,24 @@ fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
     })
 }
 
+// Windows seek_read/seek_write also move the shared file pointer. The
+// descriptor lock covers the operation and restoration, even on failure.
+#[cfg(windows)]
+fn positioned(mut file: &File, op: impl FnOnce(&File) -> io::Result<usize>) -> io::Result<usize> {
+    use std::io::{Seek, SeekFrom};
+    let position = file.stream_position()?;
+    let result = op(file);
+    file.seek(SeekFrom::Start(position))?;
+    result
+}
+
 fn read_disk(mut file: &File, dest: &mut [u8], pos: Option<u64>) -> io::Result<usize> {
     match pos {
         None => file.read(dest),
         #[cfg(unix)]
         Some(pos) => std::os::unix::fs::FileExt::read_at(file, dest, pos),
         #[cfg(windows)]
-        Some(pos) => std::os::windows::fs::FileExt::seek_read(file, dest, pos),
+        Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_read(f, dest, pos)),
         #[cfg(not(any(unix, windows)))]
         Some(_) => Err(io::ErrorKind::Unsupported.into()),
     }
@@ -159,6 +173,12 @@ fn read_all(file: &File, text: bool, fresh: bool) -> io::Result<Output> {
 }
 
 impl Descriptor {
+    fn disk(file: File) -> Self {
+        #[cfg(windows)]
+        let file = Mutex::new(file);
+        Self::Disk(file)
+    }
+
     fn run(&self, op: FileOp<'_>) -> io::Result<Output> {
         if let Self::Asset { vfs, path, cursor } = self {
             let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
@@ -181,6 +201,10 @@ impl Descriptor {
         let Self::Disk(file) = self else {
             unreachable!()
         };
+        #[cfg(windows)]
+        let guard = file.lock().unwrap();
+        #[cfg(windows)]
+        let file = &*guard;
         let mut file = file;
         match op {
             FileOp::Stat(big) => return file.metadata().map(|meta| Output::Stat(meta, big)),
@@ -203,7 +227,7 @@ impl Descriptor {
                     #[cfg(unix)]
                     Some(pos) => std::os::unix::fs::FileExt::write_at(file, &bytes, pos)?,
                     #[cfg(windows)]
-                    Some(pos) => std::os::windows::fs::FileExt::seek_write(file, &bytes, pos)?,
+                    Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_write(f, &bytes, pos))?,
                     #[cfg(not(any(unix, windows)))]
                     Some(_) => return Err(io::ErrorKind::Unsupported.into()),
                 };
@@ -239,6 +263,50 @@ impl Descriptor {
         }
         Ok(Output::Done)
     }
+}
+
+#[cfg(windows)]
+fn windows_chmod(path: &str, mode: u32) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+        SetFileInformationByHandle,
+    };
+    // Follow links once and update the same handle, including for directories.
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let attrs = file.metadata()?.file_attributes();
+    let mut flags = attrs & !(FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_READONLY);
+    if mode & 0o200 == 0 {
+        flags |= FILE_ATTRIBUTE_READONLY;
+    }
+    // Zero means "leave unchanged". Clearing the last attribute needs NORMAL.
+    let info = FILE_BASIC_INFO {
+        FileAttributes: if flags == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            flags
+        },
+        ..Default::default()
+    };
+    // SAFETY: the live handle has FILE_WRITE_ATTRIBUTES and the buffer matches
+    // FileBasicInfo. The zero timestamps leave all file times unchanged.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) enum Operation<'a> {
@@ -309,6 +377,8 @@ impl Request<'_> {
 }
 
 fn open(path: &str, flags: i32, mode: u32) -> io::Result<File> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut opts = OpenOptions::new();
     let access = flags & (libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR);
     opts.read(access == libc::O_RDONLY || access == libc::O_RDWR)
@@ -441,14 +511,14 @@ impl Operation<'_> {
                 self.execute(path, "", vfs, syscall)
             }
             Access(0 | 4) if vfs.exists(path) => Ok(Output::Done),
-            Realpath if vfs.exists(path) => Ok(Output::Path(EmbeddedVfs::normalize_path(path))),
+            Realpath if let Some(key) = vfs.realpath(path) => Ok(Output::Path(key)),
             _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
-                .map(|f| Output::File(self::Descriptor::Disk(f))),
+                .map(|f| Output::File(self::Descriptor::disk(f))),
             ReadFile(text, flags) => read_all(&p.open(path, flags, 0o666)?, text, true),
             WriteFile(bytes, flags, mode) => {
-                self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
+                self::Descriptor::disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
             }
             #[cfg(target_os = "macos")]
             Exists | Stat { .. } => match p.metadata(path) {
@@ -482,7 +552,7 @@ impl Operation<'_> {
             #[cfg(unix)]
             Rmdir => p.remove_lock_dir(path).map(|_| Output::Done),
             #[cfg(unix)]
-            Times(times, true) => self::Descriptor::Disk(p.open_lock_dir(path)?)
+            Times(times, true) => self::Descriptor::disk(p.open_lock_dir(path)?)
                 .run(FileOp::Times(times)),
             Access(0 | 4) => read().map(|_| Output::Done),
             // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK
@@ -537,7 +607,7 @@ impl Operation<'_> {
                         cursor: Mutex::new(0),
                     }));
                 }
-                return Ok(Output::File(Descriptor::Disk(open(path, flags, mode)?)));
+                return Ok(Output::File(Descriptor::disk(open(path, flags, mode)?)));
             }
             Self::ReadStdin(allowed) => {
                 let mut bytes = Vec::new();
@@ -552,7 +622,7 @@ impl Operation<'_> {
                 }
                 if matches!(vfs.stat(path), Some((_, true))) {
                     *syscall = "read";
-                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                    return Err(io::ErrorKind::IsADirectory.into());
                 }
                 let file = open(path, flags, 0o666)?;
                 *syscall = "read";
@@ -561,7 +631,7 @@ impl Operation<'_> {
             Self::WriteFile(bytes, flags, mode) => {
                 let file = open(path, flags, mode)?;
                 *syscall = "write";
-                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes));
+                return Descriptor::disk(file).run(FileOp::WriteAll(bytes));
             }
             Self::Exists => {
                 return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));
@@ -589,7 +659,7 @@ impl Operation<'_> {
                         .map(|(n, p, f, d)| (n, p, f, d, false))
                         .collect();
                 } else if vfs.read_file(path).is_some() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    return Err(io::ErrorKind::NotADirectory.into());
                 } else {
                     if !types && !recursive {
                         let mut names = Vec::new();
@@ -617,6 +687,8 @@ impl Operation<'_> {
                 return Ok(Output::Entries(entries, types));
             }
             Self::Mkdir(recursive, mode) => {
+                #[cfg(not(unix))]
+                let _ = mode;
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -651,7 +723,7 @@ impl Operation<'_> {
                     }
                     Ok(meta) if meta.is_dir() => {
                         *syscall = "rm";
-                        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                        return Err(io::ErrorKind::IsADirectory.into());
                     }
                     Ok(_) => {
                         *syscall = "unlink";
@@ -675,11 +747,11 @@ impl Operation<'_> {
             }
             Self::Rmdir => fs::remove_dir(path)?,
             Self::Realpath => {
-                if vfs.exists(path) {
-                    return Ok(Output::Path(EmbeddedVfs::normalize_path(path)));
+                if let Some(key) = vfs.realpath(path) {
+                    return Ok(Output::Path(key));
                 }
                 return Ok(Output::Path(
-                    fs::canonicalize(path)?.to_string_lossy().into_owned(),
+                    dunce::canonicalize(path)?.to_string_lossy().into_owned(),
                 ));
             }
             Self::Rename => fs::rename(path, dest)?,
@@ -749,9 +821,19 @@ impl Operation<'_> {
                     }
                 }
                 #[cfg(not(unix))]
-                fs::metadata(path)?;
+                {
+                    let meta = fs::metadata(path)?;
+                    // W_OK. The read-only flag of a directory does not restrict writes.
+                    if mode & 2 != 0 && !meta.is_dir() && meta.permissions().readonly() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                }
             }
             Self::Chmod(mode) => {
+                #[cfg(windows)]
+                windows_chmod(path, mode)?;
+                #[cfg(not(any(unix, windows)))]
+                let _ = mode;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -888,12 +970,14 @@ fn mkdtemp(prefix: &str) -> io::Result<String> {
             rnd_val = ts ^ ((pid as u64).wrapping_mul(2654435761)) ^ seq;
         }
         let cand = format!("{prefix}{:06x}", (rnd_val ^ seq) & 0xffffff);
-        let mut db = fs::DirBuilder::new();
+        let db = fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let db = {
+            let mut db = db;
             use std::os::unix::fs::DirBuilderExt;
             db.mode(0o700);
-        }
+            db
+        };
         match db.create(&cand) {
             Ok(()) => return Ok(cand),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

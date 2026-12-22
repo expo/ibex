@@ -15,16 +15,16 @@
 ### 1.1 Zero-FFI `inline_truthy` (`crates/ibex-vm/src/dispatch_abi.h`)
 In `ibex3`'s NaN-boxing layout, all `PTAG_OBJECT` values (`>= PTAG_OBJECT`) are truthy, and among pointer tags below `PTAG_OBJECT` only `PTAG_STRING` (empty vs non-empty length check) and `PTAG_BIGINT` (`0n` vs non-zero) can be falsy. `inline_truthy` now returns `1u` directly for `v >= PTAG_OBJECT` and for any non-BigInt pointer tag, calling `ibex_slow_to_bool` strictly for `PTAG_BIGINT`.
 
-### 1.2 16-Entry Shape-Keyed `InstanceOfCache`
-Added a 16-entry `InstanceOfEntry` table (`VmState::instanceof_cache`, `sizeof(InstanceOfEntry) == 16`, bumping `IBEX_AOT_ABI_VERSION` from `2` to `3`) shared by both the C interpreter (`OP_INSTANCE_OF` in `dispatch_call.inc.c`) and AOT (`DecodedOp::InstanceOf` in `crates/ibex-aot/src/emit.rs`), implemented in `ibex_rt_instanceof_fast` (`crates/ibex-vm/src/dispatch_fast_w21.c`) and populated on fallback in `es2024_instanceof` (`crates/ibex-vm/src/object_es2024.rs`).
+### 1.2 Shape-Keyed `InstanceOfCache`
+The original 16-entry table (ABI v3) now has 64 entries of 16 bytes each. Both C readers use `INSTANCEOF_CACHE_INDEX` to match the Rust writer’s shape hash and mask (`INSTANCEOF_CACHE_LEN - 1`). The table is shared by both the C interpreter (`OP_INSTANCE_OF` in `dispatch_call.inc.c`) and AOT (`DecodedOp::InstanceOf` in `crates/ibex-aot/src/emit.rs`), implemented in `ibex_rt_instanceof_fast` (`crates/ibex-vm/src/dispatch_fast_w21.c`) and populated on fallback in `es2024_instanceof` (`crates/ibex-vm/src/object_es2024.rs`).
 
 Soundness invariants enforced by `ibex_rt_instanceof_fast`:
-- Accepts `CELL_CLOSURE` or non-`BoundCallback` (`bid != 160u`) `CELL_NATIVE_FN` whose `proto == vm->function_proto` and whose own-properties shape and `proto_epoch` match the cached entry (so any `Symbol.hasInstance` override or prototype mutation invalidates immediately).
+- Accepts `CELL_CLOSURE` or non-`BoundCallback` (`bid != 160u`) `CELL_NATIVE_FN` whose `rhs_proto`, own-properties shape and `proto_epoch` match the cached entry (so any `Symbol.hasInstance` override or prototype mutation invalidates immediately).
 - Checks `(lhs & PTAG_MASK) != PTAG_OBJECT` **before** reading `rhs.prototype`, preserving ES2024 evaluation order (`null instanceof C` returns `false` without invoking a `.prototype` getter).
-- Reads live `rhs.prototype` from `props_off + 16 + proto_slot * 4` on every hit (so dynamic `C.prototype = newProto` reassignments stay sound without invalidating the shape entry).
+- For object inputs, reads live `rhs.prototype` from the inline or bounds-checked overflow slot on every hit (so dynamic `C.prototype = newProto` reassignments stay sound without invalidating the shape entry).
 - Walks up to 8 prototype hops in C and bails to `ibex_slow_instanceof` on deeper chains or any `CELL_PROXY` along the chain.
 - Cleared via `caches_dirty & 2048` in `reset_from_template` and `clear_ephemeral_caches`.
-- Non-OOL AOT `DecodedOp::InstanceOf` sites also read `InstanceOfEntry` inline via `aot_instanceof_direct` (`crates/ibex-vm/src/dispatch_aot_inline.h`, `LLP 0004#inline-direct-instanceof-probe-2026-12-14`) for `CELL_CLOSURE` constructors (primitive `lhs` plus an unroll-disabled 8-hop prototype walk over `CELL_OBJECT` and the offset-8 prototype cell kinds), keeping the exact same shape/epoch/slot guards in lockstep with `ibex_rt_instanceof_fast` and `record_instanceof_cache`.
+- Non-OOL AOT `DecodedOp::InstanceOf` sites also read `InstanceOfEntry` inline via `aot_instanceof_direct` (`crates/ibex-vm/src/dispatch_aot_inline.h`, `LLP 0004#inline-direct-instanceof-probe-2026-12-14`) for `CELL_CLOSURE` constructors (primitive `lhs` plus an unroll-disabled 8-hop prototype walk over `CELL_OBJECT` and the offset-8 prototype cell kinds), using the same shape and epoch checks. Inline AOT requires `vm->function_proto` and an inline slot. Other cases fall through to `ibex_rt_instanceof_fast`.
 
 ---
 
@@ -72,9 +72,11 @@ Implemented a zero-JIT offline profile-guided AOT feedback pipeline:
 ## 5. Build-Time PGO Upgrades and Rejected Experiments
 
 ### 5.1 Kept Build-Time PGO Upgrades (`bench/pgo-train.mjs`, `scripts/build-pgo.sh`)
+- The final build includes `ibex-aot-rt`, so Cargo enables `ibex-vm/ssa-abi` on the shared interpreter. Enable it explicitly for both interpreter training passes and the Linux interpreter BOLT build. Differences in control flow otherwise cause LLVM to discard profiles for affected functions. This feature preserves the shared ABI without enabling the JIT.
 - Added `--real-apps` / `--real-apps-dir <dir>` training support to `bench/pgo-train.mjs` and auto-detection in `scripts/build-pgo.sh` (controlled by `IBEX_PGO_REAL_APPS` / `IBEX_PGO_REAL_APPS_DIR`, Bash 3.2 `set -u` safe when empty).
 - Added Rust LLVM PGO inliner tuning flags in `scripts/build-pgo.sh` step 3:
   `-Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0`.
+- On Apple Silicon macOS, keep these thresholds and disable LLVM's additional inliner cost-benefit analysis in the final Rust PGO pass. With the same 42 training runs the stripped CLI shrank from 4.23 MB to 3.53 MB. Ten paired rounds on M1 Max put the change in CPU throughput at 1.008× (95% interval 0.998–1.014) across 27 apps and libraries and 1.003× (0.999–1.006) on eight local Exact and React replays. Keep other hosts on their existing settings.
 
 On Linux x86-64, `scripts/build-pgo.sh --bolt file.ibc ...` also produces `target/pgo-release/ibex3-bolt`. It adds the supplied bytecode to the canonical C and Rust training workloads, then runs that bytecode through an instrumented copy of the profile-guided interpreter to train LLVM BOLT. The optimized interpreter retains its ELF sections and symbols. Stripping the rewritten executable with LLVM 18 caused it to exit on every 450b validation fixture. Each supplied input must run successfully on the final binary before it is installed. `LLVM_BOLT` and `MERGE_FDATA` select the installed tools. The [450b report](../bench/js-engines-linux-450b.md) records the held-out application results.
 

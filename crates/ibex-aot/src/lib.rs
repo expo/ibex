@@ -13,6 +13,7 @@ mod typed;
 mod typed_cells;
 mod typed_cert;
 mod typed_emit;
+mod typed_num;
 pub mod dataview_opt;
 pub mod direct_call;
 pub mod emit;
@@ -25,6 +26,8 @@ mod lazy_captures;
 mod literal;
 mod map_filter;
 mod edit_distance;
+mod forms;
+mod forms_demand;
 mod ascii_decode;
 mod nullish_walk;
 mod indexed_walk;
@@ -47,6 +50,7 @@ pub mod report;
 pub mod select;
 mod select_measure;
 pub mod ta_opt;
+mod typed_suffix;
 pub mod trim;
 
 pub use pgo_feedback::{IcFeedbackKind, PgoFeedback, load_pgo_feedback, parse_pgo_feedback};
@@ -150,7 +154,7 @@ impl PreparedModule<'_> {
             emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
             out
         };
-        typed_emit::helpers(
+        let mut graph = typed_emit::helpers(
             prefix,
             &self.view,
             &self.compiled,
@@ -162,7 +166,14 @@ impl PreparedModule<'_> {
                 fa.start = start;
                 emit(&fa, None)
             },
-        )
+        );
+        for (&id, leaf) in hints.leaves.fns.iter().filter(|(_, f)| !f.exits.is_empty()) {
+            let mut fa = self.analyses[id as usize].clone().expect("a leaf is compiled");
+            fa.start = analyze::Start::Headers(leaf.exits.clone());
+            let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_rest_{id}(VmState *, CallFrame *, uint64_t *);");
+            graph.code += &emit(&fa, None).replacen(&format!("{prefix}_loop_{id}("), &format!("{prefix}_rest_{id}("), 1);
+        }
+        graph
     }
 }
 
@@ -352,8 +363,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
         out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
-    out.push_str(include_str!("fixed_two.c"));
     out.push_str(include_str!("char_apply.c"));
+    out.push_str(include_str!("forms.h"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
@@ -554,9 +565,10 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     }
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
+    let leaves = forms::leaves(prep, prefix);
+    leaves.fns.values().for_each(|f| out += &f.code);
     let mut call_hints = emit::ModuleCallHints {
-        word_calls: &word_calls,
+        leaves: &leaves,
         graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
@@ -815,7 +827,8 @@ pub(crate) fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
         .arg("-Wno-unused-function");
     if opts.ubsan {
         cmd.arg("-fsanitize=undefined")
-            .arg("-fsanitize-trap=undefined");
+            .arg("-fsanitize-trap=undefined")
+            .arg("-DIBEX_AOT_CHECK_FACTS");
     }
     // Apple clang outlines repeated machine code on arm64 even at -O2, which puts extra calls on
     // hot paths: V8-v7 Crypto and EarleyBoyer lose about 25%.
@@ -947,7 +960,8 @@ fn compile_aot_sharded(
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
         }
     }
-    let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
+    let leaves = forms::leaves(prep, prefix);
+    leaves.fns.values().for_each(|f| hdr += &f.code);
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -1003,7 +1017,7 @@ fn compile_aot_sharded(
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let mut call_hints = emit::ModuleCallHints {
-        word_calls: &word_calls,
+        leaves: &leaves,
         graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,

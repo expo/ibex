@@ -101,6 +101,8 @@ pub struct Heap {
     moderate_survival: bool,
     adaptive_nursery: bool,
     low_survival: u8,
+    direct: gc_direct::Direct,
+    retired: layout::RetiredOld,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     next_nursery_batch: core::cell::Cell<u32>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -146,6 +148,8 @@ pub struct Heap {
     /// Debug stress mode: collect on every allocation check.
     pub gc_stress: bool,
     pub minor_gcs: u64,
+    /// Windows of the old space that took the place of the nursery.
+    pub direct_windows: u64,
     pub major_gcs: u64,
     minor_telemetry: PauseTelemetry,
     major_telemetry: PauseTelemetry,
@@ -239,6 +243,8 @@ impl Heap {
             moderate_survival: false,
             adaptive_nursery: false,
             low_survival: 0,
+            direct: Default::default(),
+            retired: Default::default(),
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             next_nursery_batch: core::cell::Cell::new(u32::MAX),
             old_limit: layout.old_a_start + layout.old_space_size,
@@ -269,6 +275,7 @@ impl Heap {
             evac_fault: None,
             gc_stress,
             minor_gcs: 0,
+            direct_windows: 0,
             major_gcs: 0,
             minor_telemetry: PauseTelemetry::default(),
             major_telemetry: PauseTelemetry::default(),
@@ -291,7 +298,7 @@ impl Heap {
         assert!(
             self.nursery_start == TEMPLATE_END
                 && (self.nursery_ptr & 7) == 0
-                && self.nursery_ptr >= self.nursery_start
+                && self.nursery_ptr >= self.young_start()
                 && self.nursery_ptr <= self.nursery_end,
             "Heap nursery invariant violated: start={} ptr={} end={}",
             self.nursery_start,
@@ -299,7 +306,7 @@ impl Heap {
             self.nursery_end
         );
         assert!(
-            self.nursery_end <= self.old_a_start
+            self.nursery_end <= if self.direct.active { self.old_limit } else { self.old_a_start }
                 && self.old_a_start.checked_add(self.old_space_size) == Some(self.old_b_start)
                 && (self.old_b_start as usize).saturating_add(self.old_space_size as usize)
                     <= self.cage.len(),
@@ -342,9 +349,9 @@ impl Heap {
             && self.template_ptr <= TEMPLATE_END
             && self.nursery_start == TEMPLATE_END
             && (self.nursery_ptr & 7) == 0
-            && self.nursery_ptr >= self.nursery_start
+            && self.nursery_ptr >= self.young_start()
             && self.nursery_ptr <= self.nursery_end
-            && self.nursery_end <= self.old_a_start
+            && self.nursery_end <= if self.direct.active { self.old_limit } else { self.old_a_start }
             && self.old_a_start.wrapping_add(self.old_space_size) == self.old_b_start
             && (self.old_ptr & 7) == 0
             && self.old_ptr >= active_old_start
@@ -502,7 +509,7 @@ impl Heap {
             let off = ptr.raw();
             let old_start = self.active_old_start();
             let in_active = (off >= 8 && off < self.template_ptr)
-                || (off >= self.nursery_start && off < self.nursery_ptr)
+                || (off >= self.young_start() && off < self.nursery_ptr)
                 || (off >= old_start && off < self.old_ptr);
             assert!(
                 !ptr.is_null() && (off & 7) == 0 && in_active,
@@ -550,7 +557,7 @@ impl Heap {
     /// Unified realm byte accounting (live cage + external >16 KiB + HostArena + aux tables).
     #[inline]
     pub fn charged_bytes(&self) -> usize {
-        let nursery_used = (self.nursery_ptr - self.nursery_start) as usize;
+        let nursery_used = (self.nursery_ptr - self.young_start()) as usize;
         let (old_used, _) = self.old_space_usage();
         let arena_bytes = self
             .host_arena
@@ -680,22 +687,12 @@ impl Heap {
         }
     }
 
-    /// Optional old-generation allocation. Never collects or latches OOM.
-    pub fn try_alloc_old(&mut self, size: usize) -> Option<HeapPtr32> {
-        let size = u32::try_from(size.checked_add(7)?).ok()? & !7;
-        if self.is_poisoned() || self.gc_stress || self.remembered_overflow || size == 0 { return None; }
-        if self.charged_bytes().checked_add(size as usize)? > self.max_heap_bytes { return None; }
-        let ptr = self.alloc_old_raw(size as usize)?;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        if self.old_gc_target != 0 || self.old_a_start > self.nursery_start + DEFAULT_NURSERY_BYTES {
-            self.old_reserved += size;
-        }
-        Some(ptr)
-    }
-
     /// Allocate directly in old gen (used during GC evacuation or for cells > nursery size).
     fn alloc_old_raw(&mut self, size: usize) -> Option<HeapPtr32> {
         let size = align8(size) as u32;
+        if self.direct.active {
+            return self.extend_direct_window(size).map(HeapPtr32::new);
+        }
         let next = self.old_ptr.checked_add(size)?;
         if next <= self.old_limit {
             let off = self.old_ptr;
@@ -755,7 +752,8 @@ impl Heap {
     }
 
     /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
-    /// strings copy-on-promote into old gen, then drops the arena cleanly.
+    /// strings copy-on-promote into old gen, then drops the arena cleanly. In a direct window that is
+    /// a major collection, the only one to reach its cells; rare, as no window opens during an arena.
     pub fn end_host_arena(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
         if self.is_poisoned() {
             self.host_arena = None;
@@ -780,12 +778,6 @@ impl Heap {
             self.old_gc_target = GROWTH_FLOOR.max(live.saturating_mul(2));
             self.old_reserved = 0;
         }
-    }
-
-    /// Keep the large-cell cutoff independent of growth and collection history.
-    #[inline]
-    pub fn nursery_cell_limit(&self) -> usize {
-        (self.nursery_end - self.nursery_start).min(DEFAULT_NURSERY_BYTES) as usize / 4
     }
 
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
@@ -884,6 +876,9 @@ impl Heap {
         let t0 = Instant::now();
         if self.remembered_overflow {
             return self.collect_major_inner(roots, false, t0).map(|_| ());
+        }
+        if self.direct.active {
+            return self.collect_direct_window(roots, t0);
         }
         // Clear `marked` on young external slots before minor evacuation so promoted nursery
         // cells mark their owned external payloads (and unpromoted dead ones are swept below).
@@ -1066,7 +1061,7 @@ impl Heap {
         // Reset nursery bump pointer! Dead nursery cells cost zero work.
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison evacuated nursery
         let old_nursery_ptr = self.nursery_ptr;
-        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.old_a_start);
         self.nursery_ptr = self.nursery_start;
         self.live_cells.get_mut().reset_nursery(self.nursery_start);
         if cfg!(debug_assertions) || self.gc_stress {
@@ -1081,10 +1076,11 @@ impl Heap {
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.consider_nursery_growth(old_nursery_ptr, scan_start);
         self.adapt_nursery(old_nursery_ptr, scan_start);
+        self.sample_survival(old_nursery_ptr - self.nursery_start, self.old_ptr - scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
-            self.nursery_ptr == self.nursery_start
+            self.nursery_ptr == self.young_start()
                 && self.remembered.is_empty()
                 && !self.remembered_overflow,
             "post-minor GC invariants violated"
@@ -1124,6 +1120,8 @@ impl Heap {
             return Err(OutOfMemory);
         }
         self.assert_structural_invariants();
+        self.close_direct_window();
+        self.direct.left = 0;
         self.major_gcs += 1;
         let (to_start, from_start) = if self.old_in_b {
             (self.old_a_start, self.old_b_start)
@@ -1440,21 +1438,20 @@ impl Heap {
         // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
         // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space
         let old_nursery_ptr = self.nursery_ptr;
-        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.old_a_start);
         self.nursery_ptr = self.nursery_start;
         self.live_cells.get_mut().reset_nursery_and_old(self.nursery_start, to_start);
         if cfg!(debug_assertions) || self.gc_stress {
             self.poison_range(from_start, prev_old_ptr);
             self.poison_range(self.nursery_start, old_nursery_ptr);
             self.nursery_hwm = self.nursery_start;
+            self.retire_old_space(from_start, release_end); // as in release builds, so debug tests see it
         } else {
-            if release_end > from_start {
-                self.cage.advise_dontneed(from_start as usize, (release_end - from_start) as usize);
-            }
+            self.retire_old_space(from_start, release_end);
             let nursery_len = self
                 .nursery_hwm
                 .saturating_sub(self.nursery_start)
-                .min(self.nursery_end.saturating_sub(self.nursery_start))
+                .min(self.old_a_start.saturating_sub(self.nursery_start))
                 as usize;
             if nursery_len >= 256 * 1024 {
                 self.cage
@@ -1488,6 +1485,8 @@ impl Heap {
 pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 
 
+#[path = "gc_direct.rs"]
+mod gc_direct;
 #[path = "gc_compact.rs"]
 mod gc_compact;
 #[path = "gc_snapshot.rs"]

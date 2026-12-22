@@ -158,15 +158,37 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
     Ok(has_prop_by_atom(vm, obj, atom))
 }
 
+// @ref LLP 0007.020#2.2 — freezing marks the array as having indexed
+// properties even when the side object contains only its length.
+pub(crate) fn only_array_length(vm: &Vm, props: HeapPtr32) -> bool {
+    if props.is_null() {
+        return true;
+    }
+    // SAFETY: array auxiliary properties reside in an ordinary object.
+    let id = unsafe { (*(vm.heap.ptr_to_raw(props) as *const CellHeader)).extra };
+    let shape = vm.shapes.get(id);
+    if vm.shapes.is_dict(id) {
+        // Changing the length descriptor can move the properties to a
+        // dictionary. Its slot count can include deleted keys.
+        shape
+            .prop_map
+            .as_ref()
+            .is_some_and(|map| map.len() == 1 && map.contains_key(&vm.wk.length))
+    } else {
+        shape.prop_count == 1 && shape.key == vm.wk.length
+    }
+}
+
 pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
     if let Some(ptr) = is_array_cell(vm, obj)
         && idx <= u32::MAX as u64
     {
         let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-        if props.is_null() && array_has(vm, ptr, idx as usize) {
-            return Ok(array_get(vm, ptr, idx as usize));
-        }
-        if !props.is_null() {
+        if only_array_length(vm, props) {
+            if let Some(v) = crate::array::array_get_dense(vm, ptr, idx as usize) {
+                return Ok(v);
+            }
+        } else {
             let atom = vm.roots.atoms.intern(&idx.to_string());
             let ps = unsafe {
                 (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
@@ -874,11 +896,17 @@ pub fn builtin_array_index_of_or_includes(
     for i in start..len {
         charge_loop_fuel(scope.vm(), i - start)?;
         let tv = scope.get(h_this);
-        if !is_includes && !elem_has(scope.vm(), tv, i)? {
-            continue;
-        }
-        let tv = scope.get(h_this);
-        let v = elem_get(scope.vm(), tv, i)?;
+        let dense = is_array_cell(scope.vm_ref(), tv).filter(|&ptr| unsafe {
+            (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props.is_null()
+        });
+        let v = match dense.and_then(|ptr| crate::array::array_get_dense(scope.vm_ref(), ptr, i as usize)) {
+            Some(v) => v,
+            None if !is_includes && !elem_has(scope.vm(), tv, i)? => continue,
+            None => {
+                let tv = scope.get(h_this);
+                elem_get(scope.vm(), tv, i)?
+            }
+        };
         let needle = scope.get(h_needle);
         let eq = if is_includes && needle.is_number() && v.is_number() {
             let a = needle.as_f64_unchecked();

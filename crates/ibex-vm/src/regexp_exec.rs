@@ -8,10 +8,10 @@
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — RegExp execution engine
 
 use crate::regexp::{
-    CharClass, CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, MAX_BT_STACK, Op, RegExpError, RegExpInput,
+    CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, MAX_BT_STACK, Op, RegExpError, RegExpInput,
     is_digit, is_digit_cp, is_line_term, is_line_term_cp, is_space, is_space_cp, units_eq,
 };
-use crate::regexp_exec_fast::utf16_matches_ascii;
+use crate::regexp_exec_fast::{skip_retries, utf16_matches_ascii};
 
 pub(crate) const UNSET: usize = usize::MAX;
 
@@ -60,37 +60,34 @@ impl FlatMatches {
     }
 }
 
-/// An open choice: continue at `pc` from `sp`, then from each shorter position down to `min`.
-/// A branch has one position. `undo` is the length of the undo log when the choice was opened.
 #[derive(Copy, Clone)]
-struct Choice {
+struct BtEntry {
     pc: usize,
     sp: usize,
-    min: usize,
-    undo: usize,
+    // A single alternative has sp_min == sp. A greedy run retries down to sp_min.
+    sp_min: usize,
+    caps_off: usize,
+    prog_off: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct ExecScratch {
+    pub(super) short: crate::regexp_exec_fast::ShortMatches,
     pub(crate) caps: Vec<usize>,
     pub(crate) prog: Vec<usize>,
-    bt: Vec<Choice>,
-    /// Overwritten slots and their old values, progress slots after the captures.
-    undo: Vec<(usize, usize)>,
+    bt: Vec<BtEntry>,
+    bt_caps: Vec<usize>,
+    bt_prog: Vec<usize>,
     sub_pool: Option<Box<ExecScratch>>,
+    costs: TrialCosts,
     /// Output buffer of a direct replacement.
     pub(crate) text: Vec<u8>,
-    /// Empty storage for the next `FlatMatches`. A caller may put it back after use.
-    pub(crate) flat: Vec<usize>,
-    #[cfg(feature = "jit")]
-    costs: TrialCosts,
     #[cfg(feature = "jit")]
     pub(crate) scans: crate::jit_rt::regexp_scan::ScanCosts,
 }
 
 // @ref LLP 0003#2 — retain the charge and, for indexed exec, the end.
 // Neither the immutable subject nor any match is rooted.
-#[cfg(feature = "jit")]
 #[derive(Default)]
 struct TrialCosts {
     epoch: u64,
@@ -101,7 +98,6 @@ struct TrialCosts {
     entries: Box<[[u64; 2]]>,
 }
 
-#[cfg(feature = "jit")]
 #[derive(Clone, Copy)]
 pub(crate) enum Trial {
     Exec,
@@ -110,7 +106,6 @@ pub(crate) enum Trial {
     ExecAt,
 }
 
-#[cfg(feature = "jit")]
 impl Trial {
     // @ref LLP 0003#2 — keep zero-start keys unchanged. For a nonzero
     // start, split the program field instead of truncating either value.
@@ -129,7 +124,6 @@ impl Trial {
     }
 }
 
-#[cfg(feature = "jit")]
 impl TrialCosts {
     const BUCKETS: usize = 8192;
     const KEY_MASK: u64 = (1 << 48) - 1;
@@ -237,10 +231,8 @@ impl TrialCosts {
     }
 }
 
-#[cfg(feature = "jit")]
 pub(crate) const TRIAL_MIN_HEAP: usize = 64 * 1024 * 1024;
 
-#[cfg(feature = "jit")]
 impl ExecScratch {
     // @ref LLP 0003#2 — replay only an exact hit from the current heap
     // epoch. On a miss the caller still runs all trial admission checks.
@@ -395,51 +387,58 @@ impl ExecScratch {
 }
 
 impl ExecScratch {
-    #[inline(always)]
-    fn choose(&mut self, pc: usize, sp: usize, min: usize) -> Result<(), RegExpError> {
+    #[inline]
+    fn branch(&mut self, pc: usize, sp: usize, sp_min: usize) -> Result<(), RegExpError> {
         if self.bt.len() >= MAX_BT_STACK {
             return Err(RegExpError::StackOverflow);
         }
-        self.bt.push(Choice { pc, sp, min, undo: self.undo.len() });
+        self.bt.push(BtEntry {
+            pc,
+            sp,
+            sp_min,
+            caps_off: self.bt_caps.len(),
+            prog_off: self.bt_prog.len(),
+        });
         Ok(())
     }
 
-    /// Without an open choice nothing can come back to the old value.
-    #[inline(always)]
-    fn set_cap(&mut self, slot: usize, value: usize) {
-        let old = std::mem::replace(&mut self.caps[slot], value);
-        if !self.bt.is_empty() {
-            self.undo.push((slot, old));
-        }
-    }
-
-    #[inline(always)]
-    fn set_prog(&mut self, slot: usize, value: usize) {
-        let old = std::mem::replace(&mut self.prog[slot], value);
-        if !self.bt.is_empty() {
-            self.undo.push((self.caps.len() + slot, old));
-        }
-    }
-
-    /// Return to the latest choice with the captures and progress it was opened with.
-    #[inline(always)]
-    fn backtrack(&mut self, width: impl Fn(usize) -> usize) -> Option<(usize, usize)> {
-        let top = self.bt.last_mut()?;
-        let (pc, sp, mark) = (top.pc, top.sp, top.undo);
-        if sp > top.min {
-            top.sp = sp - width(sp);
-        } else {
-            self.bt.pop();
-        }
-        while self.undo.len() > mark
-            && let Some((slot, old)) = self.undo.pop()
+    // @ref LLP 0003#2 — branches share a checkpoint until the first write.
+    // Save the two arrays independently. Restoring a checkpoint also removes
+    // its copy, so another write on a shorter retry will save it again.
+    #[inline]
+    fn captures_mut(&mut self) -> &mut [usize] {
+        if self
+            .bt
+            .last()
+            .is_some_and(|b| b.caps_off == self.bt_caps.len())
         {
-            match slot.checked_sub(self.caps.len()) {
-                None => self.caps[slot] = old,
-                Some(slot) => self.prog[slot] = old,
+            self.bt_caps.extend_from_slice(&self.caps);
+        }
+        &mut self.caps
+    }
+
+    // @ref LLP 0003#2 — save one old counter until the branch writes a second.
+    // A slice of two words is a (slot, value) pair only for longer arrays.
+    #[inline]
+    fn progress_mut(&mut self, slot: usize) -> &mut usize {
+        if let Some(b) = self.bt.last() {
+            let offset = b.prog_off;
+            let saved = &mut self.bt_prog;
+            if saved.len() == offset {
+                if self.prog.len() > 2 {
+                    saved.extend_from_slice(&[slot, self.prog[slot]]);
+                } else {
+                    saved.extend_from_slice(&self.prog);
+                }
+            } else if self.prog.len() > 2 && saved.len() == offset + 2 && saved[offset] != slot {
+                let first = saved[offset];
+                let old = saved[offset + 1];
+                saved.truncate(offset);
+                saved.extend_from_slice(&self.prog);
+                saved[offset + first] = old;
             }
         }
-        Some((pc, sp))
+        &mut self.prog[slot]
     }
 
     pub(crate) fn new(num_cap_slots: usize, num_prog_slots: usize) -> Self {
@@ -447,12 +446,12 @@ impl ExecScratch {
             caps: vec![UNSET; num_cap_slots],
             prog: vec![UNSET; num_prog_slots],
             bt: Vec::with_capacity(32),
-            undo: Vec::with_capacity(32),
+            bt_caps: Vec::with_capacity(num_cap_slots * 8),
+            bt_prog: Vec::with_capacity(num_prog_slots * 8),
             sub_pool: None,
-            text: Vec::new(),
-            flat: Vec::new(),
-            #[cfg(feature = "jit")]
+            short: Default::default(),
             costs: TrialCosts::default(),
+            text: Vec::new(),
             #[cfg(feature = "jit")]
             scans: Default::default(),
         }
@@ -463,20 +462,24 @@ impl ExecScratch {
         self.caps.clear();
         self.prog.clear();
         self.bt.clear();
-        self.undo.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
         self.sub_pool = None;
+        self.short = Default::default();
+        self.costs = TrialCosts::default();
         self.text = Vec::new();
-        self.flat = Vec::new();
         #[cfg(feature = "jit")]
         {
-            self.costs = TrialCosts::default();
             self.scans = Default::default();
         }
         if self.bt.capacity() > 4096 {
             self.bt.shrink_to(256);
         }
-        if self.undo.capacity() > 4096 {
-            self.undo.shrink_to(256);
+        if self.bt_caps.capacity() > 4096 {
+            self.bt_caps.shrink_to(256);
+        }
+        if self.bt_prog.capacity() > 4096 {
+            self.bt_prog.shrink_to(256);
         }
     }
 
@@ -487,7 +490,8 @@ impl ExecScratch {
         self.prog.clear();
         self.prog.resize(num_prog_slots, UNSET);
         self.bt.clear();
-        self.undo.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
     }
 
     #[inline(always)]
@@ -497,12 +501,102 @@ impl ExecScratch {
             self.prog.fill(UNSET);
         }
         self.bt.clear();
-        self.undo.clear();
+        self.bt_caps.clear();
+        self.bt_prog.clear();
     }
 }
 
 
 impl CompiledRegExp {
+    // @ref LLP 0003#2 — a new assertion has no pending alternatives. Only skip arms that
+    // fail at the current unit. Count the split and every visited atom.
+    #[inline]
+    fn assertion_miss(&self, ops: &[Op], input: RegExpInput<'_>, sp: usize) -> Option<usize> {
+        let len = input.len();
+        let icase = self.flags & FLAG_I != 0;
+        let unicode = self.flags & FLAG_U != 0;
+        let word = |p| {
+            p < len
+                && crate::regexp_canon::is_word_cp_mode(u32::from(input.unit(p)), icase, unicode)
+        };
+        let class = |p, id: u16| {
+            p < len && self.classes[id as usize].matches_at(input, p, icase, unicode)
+        };
+        let mut pc = 0;
+        let mut cost = 0;
+        for _ in 0..6 {
+            let next = match ops[pc] {
+                Op::Split(a, b) if b > pc => {
+                    pc = a;
+                    cost += 1;
+                    Some(b)
+                }
+                _ => None,
+            };
+            if matches!(ops[pc], Op::SetCounter(..)) {
+                pc += 1;
+                cost += 1;
+            }
+            cost += 1;
+            let hit = match &ops[pc] {
+                Op::Lit(u) => sp < len && units_eq(input.unit(sp), *u, icase, unicode),
+                Op::LitBytes(lit) => sp < len && input.unit(sp) == u16::from(lit[0]),
+                Op::Class(id) => class(sp, *id),
+                Op::AnchorEnd => {
+                    sp == len || (self.flags & FLAG_M != 0 && is_line_term(input.unit(sp)))
+                }
+                Op::WordBoundary(neg) => (word(sp.wrapping_sub(1)) != word(sp)) != *neg,
+                Op::Lookaround(id, positive, behind) => {
+                    let p = if *behind { sp.wrapping_sub(1) } else { sp };
+                    let found = match self.sub_progs[*id as usize].ops.as_slice() {
+                        [Op::Class(i), Op::Match] => class(p, *i),
+                        [Op::Lit(u), Op::Match] => {
+                            p < len && units_eq(input.unit(p), *u, icase, unicode)
+                        }
+                        _ => return None,
+                    };
+                    cost += 1 + usize::from(*behind && found);
+                    found == *positive
+                }
+                _ => return None,
+            };
+            if hit {
+                return None;
+            }
+            let Some(target) = next else {
+                return Some(cost);
+            };
+            pc = target;
+        }
+        None
+    }
+
+    // @ref LLP 0003#2 — these assertions cannot write captures. Whether one holds at `sp`, and
+    // its steps. Existing single-atom lookahead costs one even on success.
+    // Lookbehind and alternation also owe Match on success.
+    #[inline(always)]
+    fn quick_look(
+        &self, id: u16, behind: bool, input: RegExpInput<'_>, sp: usize, icase: bool, unicode: bool,
+    ) -> Option<(bool, usize)> {
+        let ops = self.sub_progs[id as usize].ops.as_slice();
+        let pos = if behind { sp.wrapping_sub(1) } else { sp };
+        let len = input.len();
+        let literal = |u| pos < len && units_eq(input.unit(pos), u, icase, unicode);
+        let class = |id: u16| pos < len && self.classes[id as usize].matches_at(input, pos, icase, unicode);
+        let atom = |hit| (hit, 1 + usize::from(behind && hit));
+        match ops {
+            [Op::Lit(u), Op::Match] => Some(atom(literal(*u))),
+            [Op::Class(id), Op::Match] => Some(atom(class(*id))),
+            [Op::Split(1, 3), Op::Class(id), Op::Jump(4), Op::Lit(u), Op::Match] => {
+                // Split, class, then either jump or literal.
+                let hit = class(*id) || literal(*u);
+                Some((hit, 3 + usize::from(hit)))
+            }
+            _ if !behind => self.assertion_miss(ops, input, sp).map(|cost| (false, cost)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn exec_ops(
         &self,
         ops: &[Op],
@@ -520,25 +614,6 @@ impl CompiledRegExp {
             }
             _ => self.run_ops(ops, input, start_sp, reverse, folds, scratch, steps_left),
         }
-    }
-
-    /// Whether a lookaround of one literal or class holds at `sp`, and its steps. `None` for others.
-    #[inline(always)]
-    fn look_at_unit(
-        &self, sub: u16, behind: bool, input: RegExpInput<'_>, sp: usize, icase: bool, unicode: bool,
-    ) -> Option<(bool, usize)> {
-        let [op @ (Op::Lit(_) | Op::Class(_)), Op::Match] = self.sub_progs[sub as usize].ops.as_slice() else {
-            return None;
-        };
-        // Out of range on either side, as no input has a unit at `usize::MAX`.
-        let at = if behind { sp.wrapping_sub(1) } else { sp };
-        let hit = at < input.len()
-            && match op {
-                Op::Lit(u) => units_eq(input.unit(at), *u, icase, unicode),
-                Op::Class(cid) => class_has(&self.classes[*cid as usize], input, at, icase, unicode),
-                _ => false,
-            };
-        Some((hit, if behind { 1 + usize::from(hit) } else { 1 }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -679,7 +754,7 @@ impl CompiledRegExp {
                         depth += 1;
                         if candidates.first().is_some_and(|word| word.len() == depth) {
                             if matched {
-                                scratch.choose(pc + 1, sp, sp)?;
+                                scratch.branch(pc + 1, sp, sp)?;
                             }
                             sp = cursor;
                             matched = true;
@@ -695,7 +770,7 @@ impl CompiledRegExp {
                     let cc = &self.classes[*cid as usize];
                     if !unicode_utf16 {
                         if !reverse {
-                            if sp < len && class_has(cc, input, sp, icase, unicode) {
+                            if sp < len && cc.matches_at(input, sp, icase, unicode) {
                                 sp += 1;
                                 pc += 1;
                                 true
@@ -797,7 +872,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            scratch.choose(pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -825,7 +900,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            scratch.choose(pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -855,7 +930,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            scratch.choose(pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -891,7 +966,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            scratch.choose(pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -921,7 +996,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            scratch.choose(pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -1200,16 +1275,12 @@ impl CompiledRegExp {
                     }
                 }
                 Op::Save(slot) => {
-                    scratch.set_cap(*slot as usize, sp);
+                    scratch.captures_mut()[*slot as usize] = sp;
                     pc += 1;
                     true
                 }
                 Op::ClearCaptures(lo, hi) => {
-                    for slot in (*lo as usize) * 2..=(*hi as usize) * 2 + 1 {
-                        if scratch.caps[slot] != UNSET {
-                            scratch.set_cap(slot, UNSET);
-                        }
-                    }
+                    scratch.captures_mut()[*lo as usize * 2..*hi as usize * 2 + 2].fill(UNSET);
                     pc += 1;
                     true
                 }
@@ -1222,20 +1293,38 @@ impl CompiledRegExp {
                         return Err(RegExpError::StackOverflow);
                     }
                     // @ref LLP 0003#2 — an immediate failure on the first
-                    // alternative would undo its capture and progress writes.
+                    // alternative would undo its capture, progress and counter writes.
                     // Keep the stack overflow check above and bound the probe.
                     if !reverse {
                         let mut probe = *first;
                         while probe - *first < 4
                             && matches!(
                                 ops[probe],
-                                Op::Save(_) | Op::ClearCaptures(_, _) | Op::MarkProgress(_)
+                                Op::Save(_)
+                                    | Op::ClearCaptures(_, _)
+                                    | Op::MarkProgress(_)
+                                    | Op::DecCounter(_)
                             )
                         {
                             probe += 1;
                         }
                         let mut look = 0;
                         let miss = match &ops[probe] {
+                            Op::Class(cid) if !unicode_utf16 => {
+                                let hit = sp < len
+                                    && self.classes[*cid as usize].matches_at(input, sp, icase, unicode);
+                                if hit && probe == *first {
+                                    // No preceding writes to replay. Save the original
+                                    // position for the second arm before consuming one unit.
+                                    scratch.branch(*second, sp, sp)?;
+                                    charge_steps(steps_left, 1)?;
+                                    sp += 1;
+                                    pc = probe + 1;
+                                    continue;
+                                }
+                                !hit
+                            }
+                            Op::Dot => sp == len || (!dot_all && is_line_term(input.unit(sp))),
                             Op::Lit(u) => {
                                 sp == len || !units_eq(input.unit(sp), *u, icase, unicode)
                             }
@@ -1256,13 +1345,11 @@ impl CompiledRegExp {
                             Op::AnchorStart => {
                                 sp != 0 && !(multiline && is_line_term(input.unit(sp - 1)))
                             }
-                            Op::Dot => sp == len || (!dot_all && is_line_term(input.unit(sp))),
-                            Op::Class(cid) if !unicode_utf16 => {
-                                sp == len
-                                    || !class_has(&self.classes[*cid as usize], input, sp, icase, unicode)
+                            Op::AnchorEnd => {
+                                sp != len && !(multiline && is_line_term(input.unit(sp)))
                             }
                             Op::Lookaround(sub, positive, behind) if !unicode_utf16 => {
-                                match self.look_at_unit(*sub, *behind, input, sp, icase, unicode) {
+                                match self.quick_look(*sub, *behind, input, sp, icase, unicode) {
                                     Some((hit, cost)) if hit != *positive => {
                                         look = cost;
                                         true
@@ -1278,12 +1365,12 @@ impl CompiledRegExp {
                             continue;
                         }
                     }
-                    scratch.choose(*second, sp, sp)?;
+                    scratch.branch(*second, sp, sp)?;
                     pc = *first;
                     true
                 }
                 Op::MarkProgress(slot) => {
-                    scratch.set_prog(*slot as usize, sp);
+                    *scratch.progress_mut(*slot as usize) = sp;
                     pc += 1;
                     true
                 }
@@ -1296,18 +1383,18 @@ impl CompiledRegExp {
                     }
                 }
                 Op::SetCounter(slot, val) => {
-                    scratch.set_prog(*slot as usize, *val);
+                    *scratch.progress_mut(*slot as usize) = *val;
                     pc += 1;
                     true
                 }
                 Op::DecCounter(slot) => {
-                    scratch.set_prog(*slot as usize, scratch.prog[*slot as usize] - 1);
+                    *scratch.progress_mut(*slot as usize) -= 1;
                     pc += 1;
                     true
                 }
                 Op::DecAndJnz(slot, target) => {
                     let v = scratch.prog[*slot as usize] - 1;
-                    scratch.set_prog(*slot as usize, v);
+                    *scratch.progress_mut(*slot as usize) = v;
                     pc = if v > 0 { *target } else { pc + 1 };
                     true
                 }
@@ -1317,70 +1404,65 @@ impl CompiledRegExp {
                 }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
-                    if !unicode_utf16
-                        && let Some((hit, cost)) = self.look_at_unit(*sub_id, *behind, input, sp, icase, unicode)
-                    {
+                    let quick = if unicode_utf16 { None } else { self.quick_look(*sub_id, *behind, input, sp, icase, unicode) };
+                    let hit = if let Some((hit, cost)) = quick {
                         charge_steps(steps_left, cost)?;
-                        if hit == *positive { pc += 1; true } else { false }
+                        hit
                     } else {
                         let mut sub_s = scratch.sub_pool.take().unwrap_or_default();
                         sub_s.prepare(cap_len, prog_len);
                         sub_s.caps.copy_from_slice(&scratch.caps);
                         let res = self.exec_ops(&sub.ops, input, sp, *behind, &mut sub_s, steps_left);
-                        let hit = match res {
-                            Ok(h) => { if h && *positive { for (i, &v) in sub_s.caps.iter().enumerate() { if scratch.caps[i] != v { scratch.set_cap(i, v); } } } scratch.sub_pool = Some(sub_s); h }
-                            Err(e) => { scratch.sub_pool = Some(sub_s); return Err(e); }
-                        };
-                        if hit == *positive { pc += 1; true } else { false }
+                        if *positive && matches!(res, Ok(true)) {
+                            scratch.captures_mut().copy_from_slice(&sub_s.caps);
+                        }
+                        scratch.sub_pool = Some(sub_s);
+                        res?
+                    };
+                    if hit == *positive {
+                        pc += 1;
+                        true
+                    } else {
+                        false
                     }
                 }
             };
 
             if !matched {
-                // Shorter runs that end before another unit than the next literal all fail alike.
-                if folds == 0
-                    && let Some(top) = scratch.bt.last_mut()
-                    && top.sp > top.min
-                    && let Some((cost, unit)) = next_literal(ops, top.pc, multiline)
-                {
-                    let from = top.sp;
-                    match unit {
-                        Some(unit) => {
-                            while top.sp > top.min && input.unit(top.sp) != unit {
-                                top.sp -= 1;
-                            }
-                        }
-                        None => top.sp = top.min,
-                    }
-                    charge_steps(steps_left, cost * (from - top.sp))?;
-                }
-                let width = |at| if unicode_utf16 { input.decode_backward(at, true).1 } else { 1 };
-                let Some(next) = scratch.backtrack(width) else {
+                let Some(entry) = scratch.bt.last_mut() else {
                     return Ok(false);
                 };
-                (pc, sp) = next;
+                if folds == 0 && !reverse && entry.sp > entry.sp_min {
+                    entry.sp = skip_retries(ops, input, entry.pc, entry.sp, entry.sp_min, multiline, steps_left)?;
+                }
+                pc = entry.pc;
+                sp = entry.sp;
+                if entry.caps_off != scratch.bt_caps.len() {
+                    scratch
+                        .caps
+                        .copy_from_slice(&scratch.bt_caps[entry.caps_off..]);
+                    scratch.bt_caps.truncate(entry.caps_off);
+                }
+                if entry.prog_off != scratch.bt_prog.len() {
+                    let saved = &scratch.bt_prog[entry.prog_off..];
+                    if saved.len() == 2 && scratch.prog.len() > 2 {
+                        scratch.prog[saved[0]] = saved[1];
+                    } else {
+                        scratch.prog.copy_from_slice(saved);
+                    }
+                    scratch.bt_prog.truncate(entry.prog_off);
+                }
+                if sp > entry.sp_min {
+                    entry.sp -= if unicode_utf16 {
+                        input.decode_backward(sp, true).1
+                    } else {
+                        1
+                    };
+                } else {
+                    scratch.bt.pop();
+                }
             }
         }
-    }
-}
-
-/// The unit that must follow at `pc`, or `None` for the end of the input, and the steps of a failure.
-fn next_literal(ops: &[Op], pc: usize, multiline: bool) -> Option<(usize, Option<u16>)> {
-    let saves = ops[pc..].iter().take_while(|op| matches!(op, Op::Save(_))).count();
-    let unit = match &ops[pc + saves] {
-        Op::Lit(unit) => Some(*unit),
-        Op::LitBytes(bytes) => Some(u16::from(bytes[0])),
-        Op::AnchorEnd if !multiline => None,
-        _ => return None,
-    };
-    Some((saves + 1, unit))
-}
-
-#[inline(always)]
-fn class_has(class: &CharClass, input: RegExpInput<'_>, at: usize, icase: bool, unicode: bool) -> bool {
-    match input {
-        RegExpInput::Latin1(b) => class.has_latin1(b[at]),
-        RegExpInput::Utf16(_) => class.matches_mode(input.unit(at), icase, unicode),
     }
 }
 

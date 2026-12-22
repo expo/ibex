@@ -38,6 +38,12 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
 
+    // Reserve room for debug spread-call frames to reach the VM recursion
+    // guard on MSVC. Only the stack reserve changes, not its initial commit.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+
     // @ref LLP 0019.003#61-native-addons — keep just the C ABI visible to dlopen in the source CLI.
     if env::var_os("CARGO_FEATURE_NODE_API").is_some() {
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -88,6 +94,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_v8.js", "cli_v8.ibc");
     compile_shim(&out_dir, "js/cli_buffer.js", "cli_buffer.ibc");
     compile_shim(&out_dir, "js/cli_events.js", "cli_events.ibc");
+    compile_shim(&out_dir, "js/cli_env.js", "cli_env.ibc");
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");
     compile_shim(&out_dir, "js/cli_timers.js", "cli_timers.ibc");
     compile_shim(&out_dir, "js/cli_pipe.js", "cli_pipe.ibc");

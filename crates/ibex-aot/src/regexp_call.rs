@@ -1,6 +1,6 @@
 //! `re.exec(s)`, `re.test(s)` and `s.replace(re, t)` without a spill.
 //!
-//! @ref LLP 0024#13-direct-regular-expression-calls-2026-12-19 — direct calls and unread results
+//! @ref LLP 0024#20-direct-regular-expression-calls-2026-12-19 — direct calls and unread results
 
 use crate::emit::EmitCtx;
 use ibex_bc::DecodedOp::*;

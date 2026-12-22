@@ -21,6 +21,8 @@ mod fields;
 mod typed_functions;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
+#[path = "aot_direct_call/number_graphs.rs"]
+mod number_graphs;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
@@ -346,6 +348,58 @@ fn call_leaf_loop_direct_method_arity_and_step_fuel_parity() {
         .unwrap();
     assert!(gc.status.success());
     assert_eq!(String::from_utf8_lossy(&gc.stdout).trim(), interp_out);
+}
+
+#[test]
+fn call_leaf_loop_checks_the_lexical_target_only_on_entry() {
+    let ibc = compile_ts(r#"
+        const keep: any[] = [];
+        function init(f: any) {
+            console.log(sum(0));
+            try { sum(20); } catch (e: any) { console.log(e.name); }
+            keep.push(f);
+            return keep[0];
+        }
+        const value = init(function () { return 4; });
+        function sum(n: number) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += value();
+            return s;
+        }
+        console.log(sum(20));
+    "#);
+    assert_eq!(run_interpreted(&ibc).0, "0\nReferenceError\n80");
+    check_chunks(&ibc, "call_leaf", 1, true);
+}
+
+#[test]
+fn call_leaf_loop_rejects_variant_markers_and_other_control_edges() {
+    use ibex_aot::analyze::{DecodedOp::*, Inst};
+    use ibex_aot::loop_opt::detect_counted_loops;
+    use ibex_bc::spec::ERROR_KIND_REFERENCE;
+    use std::collections::BTreeSet;
+
+    let accepts = |marker, ready, labels: &[usize]| {
+        let ops = [
+            Mov { dst: 3, src: 2 },
+            JStrictNeq { a: 4, b: marker, target: ready },
+            ThrowError { kind: ERROR_KIND_REFERENCE, msg: 0 },
+            Call0 { dst: 6, callee: 4 },
+            Add { dst: 2, a: 3, b: 6 },
+            IncAndJLessN { ra: 0, rb: 1, target: 0 },
+        ];
+        let body: Vec<_> = ops.into_iter().enumerate()
+            .map(|(pc, op)| Inst { pc, len: 1, op })
+            .collect();
+        let mut labels = BTreeSet::from_iter(labels.iter().copied());
+        detect_counted_loops(&body, &mut labels).contains_key(&0)
+    };
+    assert!(accepts(5, 3, &[0, 3]));
+    for marker in [0, 1, 2, 3, 4, 6] {
+        assert!(!accepts(marker, 3, &[0, 3]));
+    }
+    assert!(!accepts(5, 4, &[0, 4]));
+    assert!(!accepts(5, 3, &[0, 2, 3]));
 }
 
 #[test]
@@ -736,7 +790,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         unique_fn_by_name: &Default::default(),
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
-        word_calls: &[],
+        leaves: &Default::default(),
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,
