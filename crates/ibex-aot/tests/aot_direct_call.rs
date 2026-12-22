@@ -19,6 +19,8 @@ mod records;
 mod fields;
 #[path = "aot_direct_call/typed_functions.rs"]
 mod typed_functions;
+#[path = "aot_direct_call/indexed_leaf.rs"]
+mod indexed_leaf;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
 #[path = "aot_direct_call/number_graphs.rs"]
@@ -791,6 +793,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
         leaves: &Default::default(),
+        indexed_leaves: &[],
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,

@@ -1258,6 +1258,7 @@ pub struct VmCaches {
     pub mega_put: [MegaGetEntry; 1024],
     pub regexp_ctor_cache: [RegExpCtorEntry; 256],
     pub for_in_cache: [ForInCacheEntry; 256],
+    pub(crate) filtered_copies: [crate::filtered_copy::Plan; 64],
     pub assign_cache: [ObjectAssignEntry; ASSIGN_CACHE_LEN],
     pub rest_cache: [ObjectRestEntry; 64],
     pub gen_proto_cache: [GenProtoEntry; 64],

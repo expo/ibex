@@ -287,3 +287,252 @@ pub(crate) fn emit_ta_invalidate(out: &mut String, plan: &TaOptPlan, inst_idx: u
         let _ = write!(out, " _tah_ok_{id} = 0u;");
     }
 }
+
+// @ref LLP 0004#typed-array-filters — execute only complete, taken backedges.
+// A predicate can read multiple views, including views sharing the output buffer.
+// Only scratch registers change before the final store, so a failed bounds check
+// can retry the current iteration without rolling back effects or live values.
+pub(crate) fn emit_filter(
+    out: &mut String,
+    fa: &FuncAnalysis,
+    top: usize,
+    prefix: &str,
+) -> Option<()> {
+    use crate::analyze::{DecodedOp::*, RegSet};
+    let pc = fa.insts[top].pc;
+    let back = fa.insts[top..]
+        .iter()
+        .take(48)
+        .position(|i| matches!(i.op, IncAndJLessN { target, .. } if target == pc))?
+        + top;
+    let IncAndJLessN { ra, rb, .. } = fa.insts[back].op else {
+        return None;
+    };
+    if back < top + 3 || !fa.handlers.is_empty() || ra == rb {
+        return None;
+    }
+    let PutByVal {
+        obj: output,
+        key: count,
+        val,
+    } = fa.insts[back - 2].op
+    else {
+        return None;
+    };
+    if !matches!(fa.insts[back-1].op, AddI8N { dst, src, imm: 1 } if dst == count && src == count)
+        || fa.label_pcs.contains(&fa.insts[back - 1].pc)
+        || count == ra
+        || count == rb
+    {
+        return None;
+    }
+    let mut arrays = RegSet::EMPTY;
+    arrays.insert(output);
+    let mut ordered = RegSet::EMPTY;
+    let mut numbers = RegSet::EMPTY;
+    let mut scratch = RegSet::EMPTY;
+    let live = fa.live_in[top];
+    let mut body = String::new();
+    let mut labels = BTreeSet::new();
+    let mut guards = String::new();
+    for idx in top..back {
+        let inst = &fa.insts[idx];
+        if let Some(t) = inst.op.jump_target() {
+            if t <= inst.pc || t > fa.insts[back].pc {
+                return None;
+            }
+            labels.insert(t);
+        }
+        let (mut uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        if idx < back - 2 && !defs.intersect(live).is_empty() {
+            return None;
+        }
+        if let GetByVal { obj, key, dst } = inst.op {
+            // Predict the common representation once per chunk. A miss
+            // still uses the same filter with runtime element kinds.
+            if matches!(fa.insts[idx+1].op,
+                Ge {a,..} | Gt {a,..} | Le {a,..} | Lt {a,..} | JLess {a,..} if a == dst) {
+                ordered.insert(obj);
+            }
+            if obj == key {
+                return None;
+            }
+            uses.remove(obj);
+            arrays.insert(obj);
+        }
+        if idx == back - 2 {
+            uses.remove(output);
+        }
+        numbers.union_with(uses);
+        scratch.union_with(defs);
+    }
+    numbers.insert(ra);
+    numbers.insert(rb);
+    numbers.insert(count);
+    numbers.insert(val);
+    if arrays.len() < 2
+        || arrays.len() > 4
+        || !arrays.intersect(numbers.union(scratch)).is_empty()
+    {
+        return None;
+    }
+    let inputs = numbers.intersect(live);
+    if !inputs.contains(ra)
+        || !inputs.contains(rb)
+        || !inputs.contains(count)
+        || !numbers.difference(inputs.union(scratch)).is_empty()
+    {
+        return None;
+    }
+    let index_store = if val == ra {
+        format!("if (k{output} == 6u) memcpy(p{output} + (size_t)x{count} * 4u, &x{ra}, 4); else ")
+    } else {
+        String::new()
+    };
+    for idx in top..back - 1 {
+        let inst = &fa.insts[idx];
+        let here = inst.pc;
+        if labels.contains(&here) {
+            writeln!(body, "filter_{pc}_{here}: ;").ok()?;
+        }
+        match inst.op {
+            LoadI8 {dst,imm} => writeln!(body, "      x{dst} = {imm};"),
+            LoadZero(dst) => writeln!(body, "      x{dst} = 0;"),
+            MulN {dst,a,b} => writeln!(body, "      x{dst} = (double)x{a} * x{b};"),
+            AddI8N {dst,src,imm} => writeln!(body, "      x{dst} = (double)x{src} + ({imm});"),
+            GetByVal {dst,obj,key} => {
+                let (stride, offset) = filter_index(fa, top, idx, ra, key)?;
+                writeln!(guards, "      if ((uint64_t)(stop - 1u) * {stride}u + {offset}u >= n{obj}) break;").ok()?;
+                writeln!(body, "      if (k{obj} == 8u) memcpy(&x{dst}, p{obj} + ((size_t)x{ra} * {stride}u + {offset}u) * 8u, 8);
+      else x{dst} = u64_to_f64({prefix}_ta_hoist_load(p{obj}, k{obj}, x{ra} * {stride}u + {offset}u));")
+            }
+            Ge {dst,a,b} | Gt {dst,a,b} | Le {dst,a,b} | Lt {dst,a,b} if matches!(fa.insts[idx+1].op, JFalse {cond,..} if cond == dst)
+                && !fa.live_after[idx+1].contains(dst) && !fa.label_pcs.contains(&fa.insts[idx+1].pc) =>
+                {
+                let cmp = match inst.op { Ge {..} => ">=", Gt {..} => ">", Le {..} => "<=", _ => "<" };
+                writeln!(body, "      x{dst} = x{a} {cmp} x{b};")
+            },
+            JFalse {cond,target} if idx > top && matches!(fa.insts[idx-1].op, Ge {dst,..} | Gt {dst,..} | Le {dst,..} | Lt {dst,..} if dst == cond) =>
+                writeln!(body, "      if (!x{cond}) goto filter_{pc}_{target};"),
+            Shl {dst,a,b} => writeln!(body, "      x{dst} = (int32_t)((uint32_t)js_to_i32(x{a}) << ((uint32_t)js_to_i32(x{b}) & 31u));"),
+            BitAnd {dst,a,b} => writeln!(body, "      x{dst} = js_to_i32(x{a}) & js_to_i32(x{b});"),
+            JStrictEqI8 {a,imm,target} => writeln!(body, "      if ((double)x{a} == {imm}) goto filter_{pc}_{target};"),
+            JLess {a,b,target} => writeln!(body, "      if (x{a} < x{b}) goto filter_{pc}_{target};"),
+            Jmp {target} => writeln!(body, "      goto filter_{pc}_{target};"),
+            PutByVal {..} if idx == back-2 => writeln!(body, "      if (x{count} >= n{output}) break;
+      {index_store}{prefix}_ta_hoist_store(p{output}, k{output}, x{count}, u64_to_f64(f64_to_u64(x{val})));
+      x{count} += 1;"),
+            _ => return None,
+        }.ok()?;
+    }
+    let end = fa.insts[back].pc;
+    if !labels.contains(&end) {
+        return None;
+    }
+    writeln!(
+        out,
+        "    do {{ /* typed array filter */
+      if (budget <= 1u || vm->gc_stress) break;"
+    )
+    .ok()?;
+    for r in inputs.iter() {
+        if [ra, rb, count].contains(&r) {
+            // The unsigned bit comparison also rejects negative zero and NaN.
+            writeln!(
+                out,
+                "      if (r{r} > UINT64_C(0x41dfffffffc00000)) break;
+      uint32_t x{r} = (uint32_t)u64_to_f64(r{r});
+      if ((double)x{r} != u64_to_f64(r{r})) break;"
+            )
+            .ok()?;
+        } else {
+            writeln!(
+                out,
+                "      if (r{r} >= FIRST_TAG_BITS) break;
+      double x{r} = u64_to_f64(r{r});"
+            )
+            .ok()?;
+        }
+    }
+    for r in scratch.difference(inputs).iter() {
+        writeln!(out, "      double x{r} = 0;").ok()?;
+    }
+    let mut checks = Vec::new();
+    let mut constants = String::new();
+    for r in arrays.iter() {
+        let kind = if ordered.contains(r) { 8 } else { 6 };
+        checks.push(format!("k{r} == {kind}u"));
+        writeln!(constants, "        const uint16_t k{r} = {kind}u;").ok()?;
+        let rw = u8::from(r == output);
+        writeln!(out,"      uint8_t *p{r}; uint32_t n{r}; uint16_t k{r};
+      if (!{prefix}_ta_hoist_resolve(vm, cage, r{r}, {rw}, &p{r}, &n{r}, &k{r})) break;").ok()?;
+    }
+    let check = checks.join(" && ");
+    let run = format!("      while (x{ra} < stop) {{
+{body}filter_{pc}_{end}: x{ra} += 1;
+      }}");
+    // C labels are scoped to the function, even across nested blocks.
+    let specialized = run.replace(&format!("filter_{pc}_"), &format!("filter_fixed_{pc}_"));
+    writeln!(
+        out,
+        "      if (x{ra} + 1u >= x{rb}) break;
+      uint32_t start = x{ra}, stop = x{rb} - 1u;
+      if (budget <= stop - start) stop = start + (uint32_t)budget - 1u;
+{guards}      if ({check}) {{
+{constants}{specialized}
+      }} else {{
+{run}
+      }}
+      budget -= x{ra} - start;
+      r{ra} = f64_to_u64((double)x{ra}); r{count} = f64_to_u64((double)x{count});
+    }} while (0);"
+    )
+    .ok()?;
+    Some(())
+}
+
+/// Match i * stride + offset within one basic block. The loop bound proves
+/// every matched index fits the view, including when a branch skips the load.
+fn filter_index(
+    fa: &FuncAnalysis,
+    top: usize,
+    idx: usize,
+    counter: u8,
+    key: u8,
+) -> Option<(u8, u8)> {
+    use crate::analyze::DecodedOp::*;
+    if key == counter {
+        return Some((1, 0));
+    }
+    let (mul, product, offset) = match fa.insts[idx.checked_sub(1)?].op {
+        AddI8N { dst, src, imm } if dst == key && imm >= 0 => (idx.checked_sub(2)?, src, imm as u8),
+        _ => (idx - 1, key, 0),
+    };
+    if mul <= top
+        || fa.insts[mul..=idx]
+            .iter()
+            .any(|i| fa.label_pcs.contains(&i.pc))
+    {
+        return None;
+    }
+    let MulN { dst, a, b } = fa.insts[mul].op else {
+        return None;
+    };
+    if dst != product || a != counter {
+        return None;
+    }
+    // A previous access may already have loaded the same stride.
+    for j in (top..mul).rev() {
+        let inst = &fa.insts[j];
+        if op_use_def(inst.op, fa.meta.num_regs).1.contains(b) {
+            let LoadI8 { imm, .. } = inst.op else {
+                return None;
+            };
+            return (imm > 0).then_some((imm as u8, offset));
+        }
+        if fa.label_pcs.contains(&inst.pc) {
+            return None;
+        }
+    }
+    None
+}

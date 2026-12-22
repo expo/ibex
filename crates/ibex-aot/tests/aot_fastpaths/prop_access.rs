@@ -32,3 +32,46 @@ print(out);
 "##;
     super::in_op::check_parity("prop_access", src);
 }
+
+#[test]
+fn named_leaf_getters_recheck_the_capture_and_charge_each_entry() {
+    super::in_op::check_parity("named_leaf", r#"
+        function make(box) {
+            return {get value() { return box[1]; }, get execute() { return box[2]; }};
+        }
+        function read(o) { print(o.value, o.execute(o, 1, 2, 3)); }
+        const box = [0, "a", function(target) { return this === target; }];
+        const p = make(box), child = Object.create(p);
+        for (let i = 0; i < 10; ++i) {
+            box[1] = "item" + i;
+            read(p);
+            read(child);
+        }
+        box[2] = function() { return "new"; };
+        delete box[1];
+        read(p);
+        let hits = 0;
+        Object.defineProperty(box, 1, {get() { return ++hits; }});
+        Object.defineProperty(box, 2, {get() { ++hits; return () => 99; }});
+        read(p);
+        read(child);
+        Object.defineProperty(p, "value", {get() { throw 7; }});
+        try { read(p); } catch (e) { print(e, hits); }
+    "#);
+}
+
+#[test]
+fn cached_keyed_export_getters_charge_the_same_fuel_as_cold_reads() {
+    super::in_op::check_parity("keyed_export", r#"
+        const api = {}, box = [0];
+        let current = 0;
+        Object.defineProperty(api, "left", { get: () => box[0] });
+        Object.defineProperty(api, "right", { get: () => current });
+        function read(o, key) { return o[key]; }
+        for (let i = 0; i < 10; ++i) {
+            current = 10 - i;
+            box[0] = i;
+            print(read(api, "left"), read(api, "right"));
+        }
+    "#);
+}
