@@ -2,7 +2,7 @@
 #define IBEX_AOT_VIRTUAL_REST
 /* @ref LLP 0037.000#87 — the verified roles from modules_rt/leaf.rs
  * describe bytecode, never the identity of a captured function. */
-enum { VR_ARRAY_RETURN = 37, VR_REST_APPLY = 38, VR_RELATIVE_INDEX = 39 };
+/* @ref LLP 0037.000#219 — use the VM ABI tags for all three roles. */
 
 IBEX_ALWAYS_INLINE const FuncExecMeta *vr_role(const VmState *vm, uint64_t cv, uint8_t role) {
     if (!WL_TAG(cv, PTAG_OBJECT)) return NULL;
@@ -28,7 +28,7 @@ IBEX_ALWAYS_INLINE int vr_is_array(const VmState *vm, const uint8_t *cage, const
 IBEX_ALWAYS_INLINE int vr_forward(const VmState *vm, const FuncExecMeta *f, uint64_t closure,
     uint64_t array, size_t space) {
     const uint8_t *cage = vm->cage_base;
-    WL_REQUIRE(f->init_kind == VR_REST_APPLY && f->code && space >= f->num_regs &&
+    WL_REQUIRE(f->init_kind == IBEX_REST_APPLY && f->code && space >= f->num_regs &&
         !vm->gc_stress && (uint64_t)vm->nursery_ptr + 48u <= vm->nursery_end &&
         WL_TAG(array, PTAG_OBJECT) && cage[(uint32_t)array] == CELL_ARRAY);
     space -= f->num_regs;
@@ -38,7 +38,7 @@ IBEX_ALWAYS_INLINE int vr_forward(const VmState *vm, const FuncExecMeta *f, uint
     uint32_t sv = rd_u32(cl + OFF_CL_UPVALS + 4u * idx);
     WL_REQUIRE(sv && (sv & STAG_MASK) == STAG_OBJECT);
     uint64_t selector = PTAG_OBJECT | sv, method, target;
-    const FuncExecMeta *select = vr_role(vm, selector, VR_ARRAY_RETURN);
+    const FuncExecMeta *select = vr_role(vm, selector, IBEX_ARRAY_RETURN);
     WL_REQUIRE(select && space >= select->num_regs &&
         inline_pic_get_obj(vm, cage, selector, f->ics, &method) &&
         wl_builtin(cage, method, BID_FUNCTION_CALL) && vr_is_array(vm, cage, select->ics));
@@ -48,7 +48,7 @@ IBEX_ALWAYS_INLINE int vr_forward(const VmState *vm, const FuncExecMeta *f, uint
     uint32_t box = rd_u32(sel + OFF_CL_UPVALS + 4u * idx);
     WL_REQUIRE(box && (box & STAG_MASK) == STAG_OBJECT && cage[box] == CELL_ARRAY &&
         wl_index(cage, PTAG_OBJECT | box, select->init_data >> 8, &target));
-    const FuncExecMeta *child = vr_role(vm, target, VR_RELATIVE_INDEX);
+    const FuncExecMeta *child = vr_role(vm, target, IBEX_RELATIVE_INDEX);
     return child && space >= child->num_regs &&
         inline_pic_get_obj(vm, cage, target, f->ics + 1, &method) &&
         wl_builtin(cage, method, BID_FUNCTION_APPLY);
