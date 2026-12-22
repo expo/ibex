@@ -278,6 +278,8 @@ mod text_loops;
 mod map_value_filter;
 #[path = "aot_integration/numeric_text.rs"]
 mod numeric_text;
+#[path = "aot_integration/rejections.rs"]
+mod rejections;
 
 #[test]
 fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {

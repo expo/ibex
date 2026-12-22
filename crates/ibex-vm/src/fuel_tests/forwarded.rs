@@ -217,3 +217,38 @@ fn preverification_preserves_base_constructor_fuel() {
         assert_eq!(compare(&source, 6.0, 3.0), 6);
     }
 }
+
+// @ref LLP 0031.017 — every 1,024 elements cost the same on each sort path, and a short grant
+// must not restart the traversal.
+#[test]
+fn sorting_charges_the_same_on_every_path() {
+    for (compare, reversed) in [
+        ("(a, b) => a - b", false),
+        ("(a, b) => { ++reads; return b - a; }", true),
+        ("() => { ++reads; throw 0; }", false),
+    ] {
+        for n in [1023, 1024, 2049] {
+            let source = format!(
+                "let reads = 0; const a = []; for (let i = 0; i < {n}; i++) a.push(i);
+                try {{ a.sort({compare}); }} catch {{}}
+                globalThis.ok = a[0] === {} && a.length === {n};",
+                if reversed { n - 1 } else { 0 }
+            );
+            let code = ibex_compile::compile_source(&source, &Default::default()).unwrap();
+            let mut total = None;
+            for budget in [u64::MAX, 1 << 40, 4096, 31] {
+                let mut vm = Vm::new(VmConfig { fuel_budget: budget, ..Default::default() }).unwrap();
+                let mut outcome = vm.run_module_stepped(code.clone()).unwrap();
+                let mut pauses = 0;
+                while matches!(outcome, RunOutcome::OutOfFuel) {
+                    pauses += 1;
+                    assert!(pauses < 10_000, "{compare} {n} {budget}");
+                    outcome = vm.resume_with_fuel(budget).unwrap();
+                }
+                assert_eq!(vm.get_global("ok"), Value::TRUE, "{compare} {n} {budget}");
+                let spent = vm.fuel_spent();
+                assert_eq!(spent, *total.get_or_insert(spent), "{compare} {n} {budget}");
+            }
+        }
+    }
+}
