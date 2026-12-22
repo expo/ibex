@@ -357,7 +357,7 @@ pub(crate) fn classes<'a>(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>]) -
 }
 
 /// The global or property name `reg` was loaded from just before `insts[idx]`.
-fn callee_name<'a>(view: &ModuleView<'a>, fa: &FuncAnalysis, idx: usize, mut reg: u8) -> Option<&'a [u8]> {
+pub(crate) fn callee_name<'a>(view: &ModuleView<'a>, fa: &FuncAnalysis, idx: usize, mut reg: u8) -> Option<&'a [u8]> {
     for prev in fa.insts[..idx].iter().rev() {
         match prev.op {
             DecodedOp::GetGlobalById { dst, atom, .. } | DecodedOp::GetById { dst, atom, .. } if dst == reg => {

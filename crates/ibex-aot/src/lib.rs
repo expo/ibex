@@ -46,6 +46,7 @@ mod loop_opt_typed;
 pub mod num_opt;
 pub mod pgo_feedback;
 mod recursive_entry;
+mod regexp_call;
 mod recursive_literal;
 pub mod report;
 pub mod select;

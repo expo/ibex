@@ -11,7 +11,7 @@ use crate::regexp::{
     CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, MAX_BT_STACK, Op, RegExpError, RegExpInput,
     is_digit, is_digit_cp, is_line_term, is_line_term_cp, is_space, is_space_cp, units_eq,
 };
-use crate::regexp_exec_fast::utf16_matches_ascii;
+use crate::regexp_exec_fast::{skip_retries, utf16_matches_ascii};
 
 pub(crate) const UNSET: usize = usize::MAX;
 
@@ -80,6 +80,8 @@ pub(crate) struct ExecScratch {
     bt_prog: Vec<usize>,
     sub_pool: Option<Box<ExecScratch>>,
     costs: TrialCosts,
+    /// Output buffer of a direct replacement.
+    pub(crate) text: Vec<u8>,
     #[cfg(feature = "jit")]
     pub(crate) scans: crate::jit_rt::regexp_scan::ScanCosts,
 }
@@ -449,6 +451,7 @@ impl ExecScratch {
             sub_pool: None,
             short: Default::default(),
             costs: TrialCosts::default(),
+            text: Vec::new(),
             #[cfg(feature = "jit")]
             scans: Default::default(),
         }
@@ -464,6 +467,7 @@ impl ExecScratch {
         self.sub_pool = None;
         self.short = Default::default();
         self.costs = TrialCosts::default();
+        self.text = Vec::new();
         #[cfg(feature = "jit")]
         {
             self.scans = Default::default();
@@ -516,7 +520,7 @@ impl CompiledRegExp {
                 && crate::regexp_canon::is_word_cp_mode(u32::from(input.unit(p)), icase, unicode)
         };
         let class = |p, id: u16| {
-            p < len && self.classes[id as usize].matches_mode(input.unit(p), icase, unicode)
+            p < len && self.classes[id as usize].matches_at(input, p, icase, unicode)
         };
         let mut pc = 0;
         let mut cost = 0;
@@ -567,6 +571,32 @@ impl CompiledRegExp {
         None
     }
 
+    // @ref LLP 0003#2 — these assertions cannot write captures. Whether one holds at `sp`, and
+    // its steps. Existing single-atom lookahead costs one even on success.
+    // Lookbehind and alternation also owe Match on success.
+    #[inline(always)]
+    fn quick_look(
+        &self, id: u16, behind: bool, input: RegExpInput<'_>, sp: usize, icase: bool, unicode: bool,
+    ) -> Option<(bool, usize)> {
+        let ops = self.sub_progs[id as usize].ops.as_slice();
+        let pos = if behind { sp.wrapping_sub(1) } else { sp };
+        let len = input.len();
+        let literal = |u| pos < len && units_eq(input.unit(pos), u, icase, unicode);
+        let class = |id: u16| pos < len && self.classes[id as usize].matches_at(input, pos, icase, unicode);
+        let atom = |hit| (hit, 1 + usize::from(behind && hit));
+        match ops {
+            [Op::Lit(u), Op::Match] => Some(atom(literal(*u))),
+            [Op::Class(id), Op::Match] => Some(atom(class(*id))),
+            [Op::Split(1, 3), Op::Class(id), Op::Jump(4), Op::Lit(u), Op::Match] => {
+                // Split, class, then either jump or literal.
+                let hit = class(*id) || literal(*u);
+                Some((hit, 3 + usize::from(hit)))
+            }
+            _ if !behind => self.assertion_miss(ops, input, sp).map(|cost| (false, cost)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn exec_ops(
         &self,
         ops: &[Op],
@@ -576,11 +606,33 @@ impl CompiledRegExp {
         scratch: &mut ExecScratch,
         steps_left: &mut usize,
     ) -> Result<bool, RegExpError> {
+        let folds = self.flags & (FLAG_I | FLAG_U);
+        match input {
+            // The ordinary case gets its own copy without the tests for the others.
+            RegExpInput::Latin1(b) if folds == 0 && !reverse => {
+                self.run_ops(ops, RegExpInput::Latin1(b), start_sp, false, 0, scratch, steps_left)
+            }
+            _ => self.run_ops(ops, input, start_sp, reverse, folds, scratch, steps_left),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_ops(
+        &self,
+        ops: &[Op],
+        input: RegExpInput<'_>,
+        start_sp: usize,
+        reverse: bool,
+        folds: u32,
+        scratch: &mut ExecScratch,
+        steps_left: &mut usize,
+    ) -> Result<bool, RegExpError> {
         let len = input.len();
-        let icase = (self.flags & FLAG_I) != 0;
+        let icase = (folds & FLAG_I) != 0;
         let multiline = (self.flags & FLAG_M) != 0;
         let dot_all = (self.flags & FLAG_S) != 0;
-        let unicode = (self.flags & FLAG_U) != 0;
+        let unicode = (folds & FLAG_U) != 0;
         let unicode_utf16 = unicode && matches!(input, RegExpInput::Utf16(_));
 
         let mut pc = 0usize;
@@ -718,7 +770,7 @@ impl CompiledRegExp {
                     let cc = &self.classes[*cid as usize];
                     if !unicode_utf16 {
                         if !reverse {
-                            if sp < len && cc.matches_mode(input.unit(sp), icase, unicode) {
+                            if sp < len && cc.matches_at(input, sp, icase, unicode) {
                                 sp += 1;
                                 pc += 1;
                                 true
@@ -1256,14 +1308,11 @@ impl CompiledRegExp {
                         {
                             probe += 1;
                         }
+                        let mut look = 0;
                         let miss = match &ops[probe] {
                             Op::Class(cid) if !unicode_utf16 => {
                                 let hit = sp < len
-                                    && self.classes[*cid as usize].matches_mode(
-                                        input.unit(sp),
-                                        icase,
-                                        unicode,
-                                    );
+                                    && self.classes[*cid as usize].matches_at(input, sp, icase, unicode);
                                 if hit && probe == *first {
                                     // No preceding writes to replay. Save the original
                                     // position for the second arm before consuming one unit.
@@ -1299,10 +1348,19 @@ impl CompiledRegExp {
                             Op::AnchorEnd => {
                                 sp != len && !(multiline && is_line_term(input.unit(sp)))
                             }
+                            Op::Lookaround(sub, positive, behind) if !unicode_utf16 => {
+                                match self.quick_look(*sub, *behind, input, sp, icase, unicode) {
+                                    Some((hit, cost)) if hit != *positive => {
+                                        look = cost;
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            }
                             _ => false,
                         };
                         if miss {
-                            charge_steps(steps_left, probe - *first + 1)?;
+                            charge_steps(steps_left, probe - *first + 1 + look)?;
                             pc = *second;
                             continue;
                         }
@@ -1346,43 +1404,7 @@ impl CompiledRegExp {
                 }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
-                    // @ref LLP 0003#2 — these assertions cannot write captures.
-                    // Existing single-atom lookahead costs one even on success.
-                    // Lookbehind and alternation also owe Match on success.
-                    let pos = if *behind { sp.wrapping_sub(1) } else { sp };
-                    let quick = if !unicode_utf16 {
-                        let literal = |u| pos < len && units_eq(input.unit(pos), u, icase, unicode);
-                        let class = |id: u16| {
-                            pos < len
-                                && self.classes[id as usize].matches_mode(
-                                    input.unit(pos),
-                                    icase,
-                                    unicode,
-                                )
-                        };
-                        let atom = |hit| (hit, 1 + usize::from(*behind && hit));
-                        match sub.ops.as_slice() {
-                            [Op::Lit(u), Op::Match] => Some(atom(literal(*u))),
-                            [Op::Class(id), Op::Match] => Some(atom(class(*id))),
-                            [
-                                Op::Split(1, 3),
-                                Op::Class(id),
-                                Op::Jump(4),
-                                Op::Lit(u),
-                                Op::Match,
-                            ] => {
-                                // Split, class, then either jump or literal.
-                                let hit = class(*id) || literal(*u);
-                                Some((hit, 3 + usize::from(hit)))
-                            }
-                            _ if !*behind => self
-                                .assertion_miss(&sub.ops, input, sp)
-                                .map(|cost| (false, cost)),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
+                    let quick = if unicode_utf16 { None } else { self.quick_look(*sub_id, *behind, input, sp, icase, unicode) };
                     let hit = if let Some((hit, cost)) = quick {
                         charge_steps(steps_left, cost)?;
                         hit
@@ -1410,6 +1432,9 @@ impl CompiledRegExp {
                 let Some(entry) = scratch.bt.last_mut() else {
                     return Ok(false);
                 };
+                if folds == 0 && !reverse && entry.sp > entry.sp_min {
+                    entry.sp = skip_retries(ops, input, entry.pc, entry.sp, entry.sp_min, multiline, steps_left)?;
+                }
                 pc = entry.pc;
                 sp = entry.sp;
                 if entry.caps_off != scratch.bt_caps.len() {

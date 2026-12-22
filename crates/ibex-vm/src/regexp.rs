@@ -153,6 +153,8 @@ impl<'a> RegExpInput<'a> {
 pub struct CharClass {
     pub negated: bool,
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
+    /// The whole answer for units below 256 under the flags of the program.
+    latin1: [u64; 4],
     pub ranges: Vec<(u16, u16)>,
     pub astral_ranges: Vec<(u32, u32)>,
     /// Sorted, disjoint canonical code-point ranges (`>= 128`) built once at compile time for `/i` and `/iu`.
@@ -168,6 +170,7 @@ impl CharClass {
         Self {
             negated,
             ascii_bits: [0, 0],
+            latin1: [0; 4],
             ranges: Vec::new(),
             astral_ranges: Vec::new(),
             folded_ranges: Vec::new(),
@@ -274,6 +277,28 @@ impl CharClass {
             crate::regexp_canon::ranges_contains(&self.folded_ranges, fc)
         } else {
             self.ranges.iter().any(|&(lo, hi)| u >= lo && u <= hi)
+        }
+    }
+
+    fn fill_latin1(&mut self, icase: bool, unicode: bool) {
+        for u in 0..256u16 {
+            if self.matches_mode(u, icase, unicode) {
+                self.latin1[usize::from(u >> 6)] |= 1 << (u & 63);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_latin1(&self, b: u8) -> bool {
+        (self.latin1[usize::from(b >> 6)] >> (b & 63)) & 1 != 0
+    }
+
+    /// Whether the unit at `at`, which must be in range, is in the class.
+    #[inline(always)]
+    pub(crate) fn matches_at(&self, input: RegExpInput<'_>, at: usize, icase: bool, unicode: bool) -> bool {
+        match input {
+            RegExpInput::Latin1(b) => self.has_latin1(b[at]),
+            RegExpInput::Utf16(_) => self.matches_mode(input.unit(at), icase, unicode),
         }
     }
 
@@ -768,7 +793,7 @@ impl RegExpCache {
             )
             .saturating_add(set_bytes(&compiled.ops))
             .saturating_add(compiled.sub_progs.iter().fold(0usize, |n, p| n.saturating_add(set_bytes(&p.ops))))
-            .saturating_add(compiled.classes.capacity().saturating_mul(64))
+            .saturating_add(compiled.classes.capacity().saturating_mul(96))
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
@@ -1353,6 +1378,9 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     ops.push(Op::Save(1));
     ops.push(Op::Match);
     optimize_possessive(&mut ops, &compiler.classes, flags);
+    for class in &mut compiler.classes {
+        class.fill_latin1(flags & FLAG_I != 0, flags & FLAG_U != 0);
+    }
 
     let (fast_matcher, required_ascii_byte) = crate::regexp_fast::analyze_fast_matcher(
         &ast,
