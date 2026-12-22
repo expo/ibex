@@ -53,5 +53,9 @@ pub(crate) fn emit_with_layout(
         hot_len,
         num_root_slots: lir.num_root_slots,
         deopt_stubs,
+        #[cfg(not(feature = "jit"))]
+        block_calls: Vec::new(),
+        #[cfg(not(feature = "jit"))]
+        block_ranges: Vec::new(),
     })
 }

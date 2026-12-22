@@ -1,4 +1,4 @@
-//! Compress the byte-at-a-time arm of a loop that appends ASCII values to an array.
+//! Batch checked byte comparisons and ASCII appends in the C11 backend.
 use crate::{
     analyze::{DecodedOp::*, RegSet},
     emit::EmitCtx,
@@ -125,4 +125,136 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, to
         out,
         "      if (n) {{ r{index} = f64_to_u64(u64_to_f64(r{index}) + n); budget -= n - 1u; goto L_pc_{latch}; }} }}"
     );
+}
+
+// @ref LLP 0037.000#63 — advance two byte views to the first mismatch.
+// Preserve the three temporary values too, even if a successor reads them.
+pub(crate) fn compare_bytes(out: &mut String, ctx: &EmitCtx<'_>, top: usize) {
+    let Some(ByteCompare {
+        l,
+        left,
+        idx,
+        addr,
+        offset,
+        r,
+        right,
+        limit,
+        miss,
+        done,
+    }) = byte_compare(ctx.fa, top)
+    else {
+        return;
+    };
+    let p = ctx.prefix;
+    writeln!(
+        out,
+        "    do {{
+        /* Unsigned order rejects negative zero, other negatives, NaNs and tags. */
+        const uint64_t max = f64_to_u64(2147483647.0);
+        if (r{idx} > max || r{offset} > max || r{limit} > max || r{idx} >= r{limit}) break;
+        double i = u64_to_f64(r{idx}), off = u64_to_f64(r{offset}), n = u64_to_f64(r{limit});
+        uint32_t start = (uint32_t)i, base = (uint32_t)off, end = (uint32_t)n;
+        if (i != start || off != base || n != end || budget <= end - start) break;
+        uint8_t *a,*b;
+        uint32_t len_a,len_b;
+        uint16_t k_a,k_b;
+        if (!{p}_ta_hoist_resolve(vm,cage,r{left},0,&a,&len_a,&k_a) ||
+            (k_a != 0 && k_a != 2) || end > len_a ||
+            !{p}_ta_hoist_resolve(vm,cage,r{right},0,&b,&len_b,&k_b) ||
+            (k_b != 0 && k_b != 2) || base + end > len_b) break;
+        uint32_t j = start;
+        while (a[j] == b[base+j] && j+1u < end) ++j;
+        int same = a[j] == b[base+j];
+        r{l} = f64_to_u64((double)a[j]);
+        r{addr} = f64_to_u64((double)(base+j));
+        r{r} = f64_to_u64((double)b[base+j]);
+        r{idx} = f64_to_u64((double)(j+same));
+        budget -= j-start;"
+    )
+    .unwrap();
+    for slot in 0..ctx.cse.num_slots {
+        writeln!(out, "        _cse_hdr_{slot} = 0u;").unwrap();
+    }
+    writeln!(
+        out,
+        "        if (same) goto L_pc_{done};\n        goto L_pc_{miss};\n    }} while (0);"
+    )
+    .unwrap();
+}
+
+// @ref LLP 0037.000#86 — both lowering paths consume the same checked data flow.
+pub(crate) struct ByteCompare {
+    pub(crate) l: u8,
+    pub(crate) left: u8,
+    pub(crate) idx: u8,
+    pub(crate) addr: u8,
+    pub(crate) offset: u8,
+    pub(crate) r: u8,
+    pub(crate) right: u8,
+    pub(crate) limit: u8,
+    pub(crate) miss: usize,
+    pub(crate) done: usize,
+}
+
+pub(crate) fn byte_compare(fa: &crate::analyze::FuncAnalysis, top: usize) -> Option<ByteCompare> {
+    let ops = fa.insts[top..].first_chunk::<7>()?;
+    let [
+        GetByVal {
+            dst: l,
+            obj: left,
+            key: idx,
+        },
+        Add {
+            dst: addr,
+            a: offset,
+            b: step,
+        },
+        GetByVal {
+            dst: r,
+            obj: right,
+            key,
+        },
+        JStrictEq {
+            a,
+            b,
+            target: equal,
+        },
+        Jmp { target: miss },
+        IncAndJLessN {
+            ra,
+            rb: limit,
+            target: head,
+        },
+        Jmp { target: done },
+    ] = ops.each_ref().map(|i| i.op)
+    else {
+        return None;
+    };
+    let mut regs = RegSet::EMPTY;
+    for reg in [l, left, idx, addr, offset, r, right, limit] {
+        if regs.contains(reg) {
+            return None;
+        }
+        regs.insert(reg);
+    }
+    if (step, key, a, b, ra) != (idx, addr, l, r, idx)
+        || head != ops[0].pc
+        || equal != ops[5].pc
+        || miss <= ops[6].pc
+        || done <= ops[6].pc
+    {
+        return None;
+    }
+    Some(ByteCompare {
+        l,
+        left,
+        idx,
+        addr,
+        offset,
+        r,
+        right,
+        limit,
+        miss,
+        done,
+    })
 }

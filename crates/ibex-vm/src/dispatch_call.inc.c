@@ -578,6 +578,7 @@
     }
 
     OP_LABEL(OP_CALL, call) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
@@ -625,6 +626,7 @@
     }
 
     OP_LABEL(OP_CONSTRUCT, construct) {
+        PROFILE_CALL(regs[ip[2]], 0);
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         CallFrame *cnxt = NULL;
         const uint8_t *ccode = NULL;
@@ -745,8 +747,9 @@
                     if (forwarded == 1) snxt->call_len = OP_LEN_CALL_BUILTIN;
                 }
             } else if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT) {
-                forwarded = ibex_try_call_super_fast(vm, cage, fp, regs, ics, ret_ip, dst,
-                                                     bid, base, argc, &snxt, &scode);
+                forwarded = ibex_try_call_super_fast(vm, cage, fp, regs, ics, ip, budget, ret_ip,
+                                                     dst, bid, base, argc, &snxt, &scode);
+                if (forwarded < 0) return vm->status;
             }
             if (forwarded) {
                 FuncExecMeta *sfm = &vm->funcs[snxt->fn_id];
@@ -854,6 +857,7 @@
 #endif
 
     OP_LABEL(OP_CALL0, call0) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL0, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
@@ -889,6 +893,7 @@
 #define TRY_UNARY_PREDICATE(ret_) ((void)0)
 #endif
     OP_LABEL(OP_CALL1, call1) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL1, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready && !entry.target) {
@@ -947,6 +952,7 @@
 #endif
 
     OP_LABEL(OP_CALL2, call2) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL2, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready && !entry.target) {
@@ -986,6 +992,7 @@
 #undef TRY_PORTABLE_PROJECTION
 
     OP_LABEL(OP_CALL3, call3) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL3, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
@@ -1010,6 +1017,7 @@
     }
 
     OP_LABEL(OP_CALL_THIS0, call_this0) {
+        PROFILE_CALL(regs[ip[2]], 1);
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS0, dst, OP_LEN_CALL_THIS0, 0u, 1, {});
@@ -1019,7 +1027,22 @@
         goto L_call_native_slow;
     }
 
+/* @ref LLP 0037.000#12 — TRY_CALL_CLOSURE checked the resolved closure
+ * and both stack limits. Only a completed early return spends the tick. */
+/* @ref LLP 0037.000#33 — fused methods can hide a nested call. */
+#if defined(IBEX_INTERP_LIMIT_GUARD) && !defined(IBEX_PGO_CALLS)
+#define TRY_LIMIT_RETURN(receiver_, next_) do { \
+    if (__builtin_expect(_fm->init_kind == IBEX_INTERP_LIMIT_GUARD || _fm->init_kind == LEAF_WRITE_ADVANCE, 0) && !_fm->aot_fn) { \
+        uint32_t ticks = try_limit_return(vm, cage, _fm, receiver_, a0, budget, _nxt, new_regs); \
+        if (ticks) { budget -= ticks; regs[dst] = ETAG_UNDEFINED; NEXT_AT(next_); } \
+    } \
+} while (0)
+#else
+#define TRY_LIMIT_RETURN(receiver_, next_) ((void)0)
+#endif
+
     OP_LABEL(OP_CALL_THIS1, call_this1) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
 #define TRY_SAVED_FIELD() do { \
@@ -1035,6 +1058,18 @@
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
         uint64_t a0 = regs[ip[4]];
+#ifdef IBEX_REVERSE_PUSH
+        if (direct_view_id(vm, callee_v) == BID_ARRAY_PUSH) {
+            const FuncExecMeta *f = vm->funcs + fp->fn_id;
+            if (f->init_kind == IBEX_REVERSE_PUSH && ip == f->code + (uint16_t)f->init_data) {
+                uint32_t n = try_reverse_push(vm, cage, f, regs, ip, budget);
+                if (n) {
+                    budget -= n - 1u;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1 + OP_LEN_ADD_I8_N);
+                }
+            }
+        }
+#endif
 #ifdef IBEX_FAST_NUMERIC_STEPS
         uint32_t bid = interp_native_id(cage, callee_v);
         /* @ref LLP 0007.019#2.5 — the callee and receiver are already
@@ -1068,16 +1103,7 @@
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
             uint32_t bid = (uint32_t)(header >> 32);
-            if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_GET_INT8 &&
-                bid <= BID_DATAVIEW_GET_FLOAT64 && vm->direct_view) {
-                uint64_t result;
-                if (ibex_try_call_dataview_fast(vm, cage, bid, this_v, &a0, 1u, &result)) {
-                    regs[dst] = result;
-                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
-                }
-            }
             /* @ref LLP 0007.019#2.5 — use the evaluated method and argument.
              * The helper may already have reserved a box on a miss, so go
              * straight to the normal Rust call without a second attempt. */
@@ -1136,6 +1162,7 @@
         }
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
+            TRY_LIMIT_RETURN(this_v, ip + OP_LEN_CALL_THIS1);
             new_regs[0] = a0;
             TRY_SAVED_FIELD();
         });
@@ -1158,6 +1185,7 @@
 #undef TRY_SAVED_FIELD
 
     OP_LABEL(OP_CALL_THIS2, call_this2) {
+        PROFILE_CALL(regs[ip[2]], 1);
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #define TRY_ARG_SELECT() do { \
     if (_fm->init_kind == ARG_SELECT && budget > 2u && \
@@ -1198,7 +1226,6 @@
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
             uint32_t bid = (uint32_t)(header >> 32);
             if ((uint8_t)header == CELL_NATIVE_FN && inline_min_max(bid, regs[ip[4]], regs[ip[5]], regs + dst))
                 NEXT_AT(ip + OP_LEN_CALL_THIS2);
@@ -1262,6 +1289,29 @@
                 budget -= 2u;
                 regs[ret[1]] = value;
                 NEXT_AT(ret);
+            }
+        }
+#endif
+#ifdef IBEX_VERIFIED_METHODS
+        const FuncExecMeta *outer = &vm->funcs[fp->fn_id];
+        if (__builtin_expect(outer->init_kind == LEAF_REST_APPLY, 0) && !outer->aot_fn && budget > 2u && ip == outer->code) {
+            uint64_t target, value;
+            int action = forward_rest(vm, cage, outer, fp, regs, &target, &value);
+            if (action) {
+                const uint8_t *call = ip + (outer->init_data >> 8);
+                uint8_t len = OP_LENGTHS[*call];
+                if (action == 2) {
+                    budget -= 2u;
+                    regs[call[1]] = value;
+                    NEXT_AT(call + len);
+                }
+                /* Commit only inside the successful frame check. Preserve
+                 * the actual apply instruction for throws and resumption. */
+                TRY_CALL_CLOSURE(target, regs[1], call + len, call[1], len, 1u, 0, {
+                    ip = call;
+                    --budget;
+                    new_regs[0] = regs[2];
+                });
             }
         }
 #endif

@@ -648,14 +648,30 @@ fn dispatch_c_handlers_match_opcode_specs_lengths_and_labels() {
         );
         seen_labels.insert(full_label);
 
-        // Verify every `NEXT_AT(ip + ...)` in this handler matches `spec.byte_len`.
+        // @ref LLP 0037.000#16 — reverse::select requires a CallThis1
+        // immediately followed by AddI8N. Only the successful batch
+        // advances over both. Remember the location of that second token
+        // so the slow call and every other advance still use one opcode.
+        let mut fused_add = None;
         let mut cursor = 0;
         while let Some(p) = body[cursor..].find("NEXT_AT(") {
             let arg_start = cursor + p + "NEXT_AT(".len();
             let arg_end = body[arg_start..].find(')').unwrap() + arg_start;
             let expr = body[arg_start..arg_end].trim();
             if let Some(rhs) = expr.strip_prefix("ip +") {
-                let rhs = rhs.trim();
+                let mut rhs = rhs.trim();
+                if let Some((call, next)) = rhs.split_once(" + ") {
+                    assert_eq!(op_const, "CALL_THIS1");
+                    let (_, batch) = body[..cursor + p]
+                        .rsplit_once("try_reverse_push(")
+                        .expect("only the reverse push batch may skip an addition");
+                    assert!(batch.contains("if (n) {") && !batch.contains('}'));
+                    assert_eq!(call, "OP_LEN_CALL_THIS1");
+                    assert_eq!(next, "OP_LEN_ADD_I8_N");
+                    let next_start = arg_start + body[arg_start..arg_end].rfind(next).unwrap();
+                    assert!(fused_add.replace(next_start).is_none());
+                    rhs = call;
+                }
                 if rhs != "rel" {
                     let actual_len = if let Some(&l) = len_by_macro.get(rhs) {
                         assert_eq!(
@@ -695,7 +711,8 @@ fn dispatch_c_handlers_match_opcode_specs_lengths_and_labels() {
             );
         }
         let expected_len_macro = format!("OP_LEN_{}", spec.c_const);
-        // Verify every `OP_LEN_*` identifier token in this handler body matches this opcode's macro
+        assert_eq!(fused_add.is_some(), body.contains("try_reverse_push("));
+        // Verify every remaining `OP_LEN_*` token matches this opcode's macro
         // (covers `NEXT_AT(ip + OP_LEN_*)`, `TRY_CALL_CLOSURE(...)`, and `slow_ret_ip = ip + OP_LEN_*`).
         let mut tok_pos = 0usize;
         while let Some(rel) = body[tok_pos..].find("OP_LEN_") {
@@ -704,9 +721,14 @@ fn dispatch_c_handlers_match_opcode_specs_lengths_and_labels() {
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .map_or(body.len(), |off| start + off);
             let token = &body[start..end];
+            let expected = if Some(start) == fused_add {
+                "OP_LEN_ADD_I8_N"
+            } else {
+                &expected_len_macro
+            };
             assert_eq!(
-                token, expected_len_macro,
-                "handler {} referenced mismatched length macro `{token}` (expected `{expected_len_macro}`)",
+                token, expected,
+                "handler {} referenced mismatched length macro `{token}` (expected `{expected}`)",
                 spec.name
             );
             tok_pos = end;

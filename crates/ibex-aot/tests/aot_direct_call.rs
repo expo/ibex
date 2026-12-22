@@ -23,6 +23,10 @@ mod typed_functions;
 mod indexed_leaf;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
+#[path = "aot_direct_call/register_bridge.rs"]
+mod register_bridge;
+#[path = "aot_direct_call/tail_dispatch.rs"]
+mod tail_dispatch;
 #[path = "aot_direct_call/number_graphs.rs"]
 mod number_graphs;
 

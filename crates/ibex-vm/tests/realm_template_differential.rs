@@ -1024,11 +1024,25 @@ fn wave11_template_prefix_module_reuse_and_in_place_external_restore() {
     }
 }
 
+// @ref LLP 0037.000#219 — exercise arbitrary entry registration and restoration
+// with both the native proof and the alternate AOT metadata encoding.
+#[test]
+fn realm_template_rebind_discards_checked_method_proofs() {
+    use ibex_vm::abi::aot_kind::{AOT_LIMIT, ARRAY_RETURN, RELATIVE_INDEX, REST_APPLY};
+    for role in [AOT_LIMIT, ARRAY_RETURN, RELATIVE_INDEX, REST_APPLY] {
+        check_child_rebinding(Some(role));
+    }
+}
+
 // @ref LLP 0004#rest-forwarding — an entry restored from a template can
 // override the bytecode proved after that template was captured.
 #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
 #[test]
 fn realm_template_preserves_aot_child_after_reverification() {
+    check_child_rebinding(None);
+}
+
+fn check_child_rebinding(role: Option<u8>) {
     use ibex_vm::abi::{CallFrame, DISPATCH_OK, IBEX_AOT_ABI_VERSION, VmState};
     unsafe extern "C" fn entry(_: *mut VmState, _: *mut CallFrame, out: *mut u64) -> i32 {
         unsafe { *out = Value::from_f64(71.0).raw() };
@@ -1042,10 +1056,19 @@ fn realm_template_preserves_aot_child_after_reverification() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     vm.load_module(ibc).unwrap();
     vm.verify_all_modules().unwrap();
+    let install_role = |vm: &mut Vm| {
+        if let Some(kind) = role {
+            let f = &mut vm.modules[0].funcs[1];
+            f.pad0 = kind;
+            f.pad1 = 17;
+        }
+    };
+    install_role(&mut vm);
     let proof = vm.modules[0].funcs[1].pad0;
     assert_ne!(proof, 0);
     vm.register_aot_functions(hash, IBEX_AOT_ABI_VERSION, &[None, Some(entry)]).unwrap();
     assert_eq!(vm.modules[0].funcs[1].pad0, 0);
+    assert_eq!(vm.modules[0].funcs[1].pad1, 0);
     vm.run_loaded_module_stepped().unwrap();
     let item = vm.get_global("item");
     let template = vm.capture_realm_template_with_root(item).unwrap();
@@ -1054,9 +1077,11 @@ fn realm_template_preserves_aot_child_after_reverification() {
     vm.register_aot_functions(hash, IBEX_AOT_ABI_VERSION, &[None, None]).unwrap();
     vm.modules[0].verified[1] = false;
     vm.verify_all_modules().unwrap();
+    install_role(&mut vm);
     assert_eq!(vm.modules[0].funcs[1].pad0, proof);
     let restored = vm.reset_from_template_with_root(&template).unwrap();
     assert_eq!(vm.modules[0].funcs[1].pad0, 0);
+    assert_eq!(vm.modules[0].funcs[1].pad1, 0);
     let answer = vm.call_value(restored, Value::UNDEFINED, &[]).unwrap();
     assert_eq!(answer.as_f64(), Some(71.0));
 }

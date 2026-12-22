@@ -221,6 +221,29 @@ L_put_global_by_id_body: {
 L_jmp_body:
     if (sh_rel <= 0) {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
+#if defined(IBEX_AOT_TURNS) && defined(__APPLE__) && defined(__aarch64__) && !defined(IBEX_JIT)
+        /* @ref LLP 0037.000#103 — only a signed standalone descriptor may resume
+         * the exact function. Success and miss both leave us at this header. */
+        extern const struct IbexTurn ibex_aot_turn;
+        /* @ref LLP 0037.000#107 — training sees only interpreter backedges
+         * already charged above. It never takes control of the guest frame. */
+        if (ibex_aot_turn.id == UINT32_MAX) {
+            if (ibex_aot_turn.observe && fp->mod_id == vm->cur_module_id && fp->fn_id < vm->num_funcs) {
+                const FuncExecMeta *body = vm->funcs + fp->fn_id;
+                if (body->code && body->aot_fn) {
+                    uintptr_t offset = (uintptr_t)(ip + sh_rel) - (uintptr_t)body->code;
+                    if (offset <= UINT32_MAX) ibex_aot_turn.observe(vm, fp, (uint32_t)offset);
+                }
+            }
+        } else if (fp->fn_id == ibex_aot_turn.id &&
+                   fp->mod_id == vm->cur_module_id && fp->fn_id < vm->num_funcs) {
+            const FuncExecMeta *body = vm->funcs + fp->fn_id;
+            if (body->aot_fn == ibex_aot_turn.entry && body->aot_fn &&
+                body->code && (uintptr_t)(ip + sh_rel) - (uintptr_t)body->code == ibex_aot_turn.pc) {
+                budget = ibex_aot_turn.run(vm, fp, budget);
+            }
+        }
+#endif
 #ifdef IBEX_FAST_NUMERIC_STEPS
         if (sh_rel <= -64 && *ip == OP_JMP) {
             uint8_t op = ip[sh_rel];
@@ -375,6 +398,7 @@ L_jless_body: {
     uint64_t a = regs[ip[1]], b = regs[ip[2]];
     if (__builtin_expect(numeric_pair(a, b), 1)) {
         if (u64_to_f64(a) < u64_to_f64(b)) {
+            IBEX_TRY_EDIT_ROW();
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
 #ifdef IBEX_FAST_NUMERIC_STEPS
             if (sh_rel < 0 && ip[sh_rel] == OP_GET_BY_ID8 && budget > 1) {
@@ -1254,6 +1278,18 @@ L_iter_next_body: {
     int fk = ibex_dispatch_iter_next(vm, cage, iter_v, next_v, &step_v);
     if (__builtin_expect(fk == 1, 1)) {
         regs[dst] = step_v;
+#if defined(IBEX_AOT_TURNS) && defined(__APPLE__) && defined(__aarch64__) && !defined(IBEX_JIT)
+        /* @ref LLP 0037.000#113 — never advance the iterator twice on recovery. */
+        extern const struct IbexTurn ibex_aot_turn;
+        if (fp->fn_id == ibex_aot_turn.id && !ibex_aot_turn.entry && budget > 1u &&
+            fp->mod_id == vm->cur_module_id && fp->fn_id < vm->num_funcs && regs == fp->regs) {
+            const FuncExecMeta *body = vm->funcs + fp->fn_id;
+            if (body->code && (uintptr_t)ip - (uintptr_t)body->code == ibex_aot_turn.pc) {
+                uint32_t delta = ibex_aot_turn.step(vm, fp);
+                if (delta) { --budget; NEXT_AT(ip + delta); }
+            }
+        }
+#endif
         NEXT_AT(sh_next);
     } else if (fk == 2) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }

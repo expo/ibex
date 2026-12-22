@@ -41,6 +41,7 @@ pub fn call_builtin(
                 | BuiltinId::ArrayToLocaleString
                 | BuiltinId::ArrayShift
                 | BuiltinId::ArrayUnshift
+                | BuiltinId::ArraySort // @ref LLP 0037.000#115 — avoid replaying collection on a short grant.
                 | BuiltinId::ArraySlice
                 | BuiltinId::ArraySplice
                 | BuiltinId::ArrayIndexOf
@@ -1275,7 +1276,7 @@ pub(crate) fn create_list_from_array_like(
             } else {
                 n as u64
             };
-            let len = match vm.continue_apply(|vm| apply_arg_count(vm, raw_len)) {
+            let len = match vm.continue_after_effects(|vm| apply_arg_count(vm, raw_len)) {
                 Ok(l) => l,
                 Err(e) => {
                     vm.pop_roots(r_arr);

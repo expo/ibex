@@ -50,7 +50,7 @@ impl Arm64Emitter<'_> {
 }
 
 // Input in X_SCR0. Return a zero or one in the same register.
-fn test(a: &mut Arm64Asm<'_>, tag: u8) {
+pub(super) fn test(a: &mut Arm64Asm<'_>, tag: u8) {
     let negate = tag & TYPEOF_TAG_NEGATE != 0;
     let kind = tag & !TYPEOF_TAG_NEGATE;
     match kind {

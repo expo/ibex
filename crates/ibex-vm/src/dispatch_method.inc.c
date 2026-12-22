@@ -45,7 +45,21 @@
 #define TRY_FIELD_READ(argc_, arg_) ((void)0)
 #endif
 
+/* @ref LLP 0037.000#33 — fused methods can hide a nested call. */
+#if defined(IBEX_VERIFIED_METHODS) && !defined(IBEX_PGO_CALLS)
+#define TRY_LEAF_METHOD() do { \
+    if (__builtin_expect((uint32_t)(_fm->init_kind - LEAF_INDEXED) <= LEAF_MEMO_READ - LEAF_INDEXED, 0) && \
+        budget > 1u && !_fm->aot_fn && !vm->gc_stress) { \
+        uint32_t ticks = try_leaf_method(vm, cage, _fm, callee_v, ov, regs + dst, budget, _nxt, new_regs); \
+        if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
+    } \
+} while (0)
+#else
+#define TRY_LEAF_METHOD() ((void)0)
+#endif
+
 L_call_prop0_body: {
+    IBEX_TRY_MAP_PREFIX();
     uint8_t dst = ip[1];
     uint64_t ov = regs[ip[2]];
     Arm64Method method = arm64_method(vm, cage, ov, ics + sh_u8);
@@ -75,8 +89,10 @@ L_call_prop0_body: {
     }
     uint8_t step_len = OP_LENGTHS[*ip];
     const uint8_t *ret_ip = ip + step_len;
+    PROFILE_CALL(callee_v, 0);
     TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 0u, 0, {
         TRY_PROJECTION(0u, ETAG_UNDEFINED, ETAG_UNDEFINED, ret_ip);
+        TRY_LEAF_METHOD();
         TRY_FIELD_READ(0u, ETAG_UNDEFINED);
         TRY_READ_PROBE();
     });
@@ -156,7 +172,9 @@ L_call_prop1_body: {
     uint8_t step_len = OP_LENGTHS[*ip];
     const uint8_t *ret_ip = ip + step_len;
     if ((uint8_t)method.header == CELL_NATIVE_FN) goto L_native_prop1;
+    PROFILE_CALL(callee_v, 0);
     TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 1u, 0, {
+        TRY_LIMIT_RETURN(ov, ret_ip);
         TRY_FIELD_READ(1u, a0);
         new_regs[0] = a0;
     });
@@ -254,6 +272,8 @@ L_native_prop1: ;
 }
 
 #undef TRY_FIELD_READ
+#undef TRY_LIMIT_RETURN
+#undef TRY_LEAF_METHOD
 
 L_call_prop2_body: {
     uint8_t dst = ip[1], a0_r = ip[3], a1_r = ip[4];
@@ -280,6 +300,7 @@ L_call_prop2_body: {
     uint8_t step_len = OP_LENGTHS[*ip];
     const uint8_t *ret_ip = ip + step_len;
     if ((uint8_t)method.header == CELL_NATIVE_FN) goto L_native_prop2;
+    PROFILE_CALL(callee_v, 0);
     TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 2u, 0, {
         new_regs[0] = a0; new_regs[1] = a1;
         TRY_RECORD_FACTORY(ret_ip);

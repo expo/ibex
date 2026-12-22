@@ -60,6 +60,8 @@ Generalized `try_fast_split_latin1` to accelerate both `FastMatcher` and exact-e
 
 Implemented a zero-JIT offline profile-guided AOT feedback pipeline:
 - **Export (`ibex3 --pgo-feedback <out.pgo>`, `--features inspect`):**
+  - The original mode counts stack observations. [LLP 0037.000 §33](0037.000-true-bun-style-aot.rfc.md#33-train-on-resolved-interpreter-calls) adds a training interpreter built with `--features pgo-calls` to observe resolved callees directly. It uses the same profile format.
+  - [LLP 0037.000 §132](0037.000-true-bun-style-aot.rfc.md#132-observe-value-classes-before-choosing-representations) adds optional `values` records only when training with `pgo-values`. They guide guarded representation and builtin choices.
   - `Vm::write_pgo_ic_feedback` (`crates/ibex-vm/src/inspect_hooks.rs`) exports the module's `fnv1a64` content hash, verified function IDs, and site-level IC cardinality/kind codes (`1..=8`, never raw allocation-dependent `shape_id`s; synthetic shapes `>= 0x4000_0000` classify as `8`).
   - `Profiler` (`crates/ibex-inspect/src/profiler.rs`) adds `ProfilerConfig::record_calls` and bounded `call_targets` (`DEFAULT_MAX_CALL_TARGETS = 65_536`), recording same-module monomorphic `(caller_fn_id, call_end_pc) -> (callee_fn_id, hits)` edges via `write_pgo_call_feedback` even when CPU/fuel profiling are disabled.
 - **Consume (`ibex3c --aot --aot-feedback <in.pgo>`):**
@@ -77,6 +79,7 @@ Implemented a zero-JIT offline profile-guided AOT feedback pipeline:
 - Added Rust LLVM PGO inliner tuning flags in `scripts/build-pgo.sh` step 3:
   `-Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0`.
 - On Apple Silicon macOS, keep these thresholds and disable LLVM's additional inliner cost-benefit analysis in the final Rust PGO pass. With the same 42 training runs the stripped CLI shrank from 4.23 MB to 3.53 MB. Ten paired rounds on M1 Max put the change in CPU throughput at 1.008× (95% interval 0.998–1.014) across 27 apps and libraries and 1.003× (0.999–1.006) on eight local Exact and React replays. Keep other hosts on their existing settings.
+- On arm64 macOS, [LLP 0037.000 §32](0037.000-true-bun-style-aot.rfc.md#32-keep-the-dispatcher-out-of-runtime-pgo) keeps `dispatch.c` at ordinary optimization settings during both Clang passes. The rest of the VM's C code still participates in training and profile use.
 
 On Linux x86-64, `scripts/build-pgo.sh --bolt file.ibc ...` also produces `target/pgo-release/ibex3-bolt`. It adds the supplied bytecode to the canonical C and Rust training workloads, then runs that bytecode through an instrumented copy of the profile-guided interpreter to train LLVM BOLT. The optimized interpreter retains its ELF sections and symbols. Stripping the rewritten executable with LLVM 18 caused it to exit on every 450b validation fixture. Each supplied input must run successfully on the final binary before it is installed. `LLVM_BOLT` and `MERGE_FDATA` select the installed tools. The [450b report](../bench/js-engines-linux-450b.md) records the held-out application results.
 

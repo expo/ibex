@@ -401,8 +401,7 @@ fn captured_unsigned_shifts_keep_large_values_and_resume_exactly() {
         for (let i=0; i<32; i++) {
             if (step(-1) === 2147483648 && 1/read() === -Infinity) sum++;
         }
-        // A newly admitted caller must not inline a logical shift
-        // that would return an unsigned value above i32::MAX.
+        // The caller and inlined method must agree above i32::MAX.
         class Shift {
             unsigned(n) { return n >>> 0; }
             both(a) {

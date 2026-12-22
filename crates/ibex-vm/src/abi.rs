@@ -276,6 +276,63 @@ pub struct InstanceOfEntry {
 /// @ref LLP 0004#settled-decisions-post-blind-panel — IbexAotFn calling convention
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
+/// App-linked layout for one verified loop header. A dense table uses pc = u32::MAX for misses.
+/// @ref LLP 0004#byte-edit-distance-rows — the compiler certifies the instruction sequence.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AotEditRow {
+    pub fn_id: u32,
+    pub pc: u32,
+    pub column: u8,
+    pub limit: u8,
+    pub minimum: u8,
+    pub matrix: u8,
+    pub previous: u8,
+    pub current: u8,
+    pub query: u8,
+    pub letter: u8,
+    pub global_ic: u8,
+    pub method_ic: u8,
+    pub reserved: [u8; 2],
+}
+const _: () = assert!(size_of::<AotEditRow>() == 20);
+
+// @ref LLP 0037.000#29 — use a distinct tag in the same 20-byte linked row.
+impl AotEditRow {
+    /// The call supplies the callee, object and index registers. The two
+    /// cache indices belong to the target, unlike the caller's edit row.
+    pub fn field_run(
+        fn_id: u32,
+        pc: u32,
+        target: u32,
+        sum: u8,
+        limit: u8,
+        first_ic: u8,
+        second_ic: u8,
+    ) -> Self {
+        let [column, limit_byte, minimum, matrix] = target.to_le_bytes();
+        Self {
+            fn_id,
+            pc,
+            column,
+            limit: limit_byte,
+            minimum,
+            matrix,
+            previous: sum,
+            current: limit,
+            query: 0,
+            letter: 0,
+            global_ic: first_ic,
+            method_ic: second_ic,
+            reserved: [0, 1],
+        }
+    }
+
+    pub fn is_field_run(&self) -> bool {
+        self.reserved == [0, 1]
+    }
+}
+
 /// A baseline fragment runs in the current interpreter frame and returns
 /// the bytecode offset to resume through the normal native output pointer.
 /// @ref LLP 0032.003#2.3 — high words 1, 2 and 3 select a published child,
@@ -292,7 +349,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 10;
+pub const IBEX_AOT_ABI_VERSION: u32 = 14;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -327,6 +384,8 @@ pub struct FuncExecMeta {
     /// and tests, 45..=51 for record, array and return plans, 52..=54 for
     /// rest forwarding, 55 for a captured append and 56..=58 for a pair
     /// of field-backed key loops with zero to two fused backedges.
+    /// @ref LLP 0037.000#219 — the AOT limit guard uses 67. Checked
+    /// methods and related interpreter plans occupy 72..=84.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
@@ -345,6 +404,7 @@ pub struct FuncExecMeta {
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
     /// Edit rows store the header PC and two byte-sized property cache sites.
     /// A record comparison stores the first return PC, remaining span and counter register.
+    /// Verified methods store a capture, index, increment or apply PC. The scan stores four PCs.
     pub pad1: u32,
 }
 
@@ -1052,6 +1112,9 @@ pub struct VmState {
     pub record_box_floor: u32,
     /// Bump pointer at the end of the last numeric record chunk.
     pub record_box_end: u32,
+    /// Last observed entry index, always checked against the current table.
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+    pub map_key_slot: u32,
     /// Dedicated GC-traced SSA/JIT temporary root stack cursor (`LLP 0029` §3.1).
     pub jit_root_sp: *mut u64,
     pub jit_root_end: *mut u64,
@@ -1066,7 +1129,7 @@ pub struct VmState {
     pub jit_hotness: *mut u16,
     #[cfg(feature = "jit")]
     pub jit_depth: u32,
-    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+    #[cfg(feature = "jit")]
     /// Last Map.keys entry index, a hint only. The packed key is rechecked on every lookup.
     pub map_key_slot: u32,
     /// @ref LLP 0032.003#2.3 — null until first publication, then num_funcs
@@ -1144,6 +1207,11 @@ pub struct VmState {
     pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
+    #[cfg(feature = "ssa-abi")]
+    pub aot_edit_rows: *const AotEditRow,
+    /// @ref LLP 0037.000#95 — weak IbexRelativeProof offsets, invalid when the key is zero.
+    #[cfg(ibex_relative_getter)]
+    pub relative: [u32; 24],
     /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
     #[cfg(ibex_direct_dispatch)]
     pub(crate) dispatch_window: [usize; 3],
@@ -1176,6 +1244,15 @@ impl VmState {
         }
     }
 
+    /// @ref LLP 0037.000#95 — discard the key before reusing any dependent offset.
+    #[inline]
+    pub(crate) fn invalidate_relative_getter(&mut self) {
+        #[cfg(ibex_relative_getter)]
+        {
+            self.relative[0] = 0;
+        }
+    }
+
     /// Discard weak offsets before collection and whenever resynchronizing
     /// with the heap. No cached offset participates in root tracing.
     #[inline]
@@ -1187,6 +1264,7 @@ impl VmState {
         {
             self.decimals.strings = [0; 2];
         }
+        self.invalidate_relative_getter();
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         {
             self.literals.backing = 0;
@@ -1389,3 +1467,23 @@ const _: () = {
         assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
     }
 };
+
+/// @ref LLP 0037.000#219 — tag values in FuncExecMeta::pad0 shared by
+/// verified code, the dispatcher and generated C. Check the C definitions
+/// in dispatch_cell_layout.h with the compiled c_abi_parity probe.
+pub mod aot_kind {
+    pub const AOT_LIMIT: u8 = 67;
+    pub const INDEXED: u8 = 72;
+    pub const STORE_CAPTURE: u8 = 73;
+    pub const READ_ADVANCE: u8 = 74;
+    pub const MEMO_READ: u8 = 75;
+    pub const WRITE_ADVANCE: u8 = 76;
+    pub const ARRAY_RETURN: u8 = 77;
+    pub const REST_APPLY: u8 = 78;
+    pub const RELATIVE_INDEX: u8 = 79;
+    pub const NULLISH_SCAN: u8 = 80;
+    pub const APPEND_LEAF: u8 = 81;
+    pub const APPEND_LOOP: u8 = 82;
+    pub const RELATIVE_GETTER: u8 = 83;
+    pub const AOT_REVERSE_PUSH: u8 = 84;
+}

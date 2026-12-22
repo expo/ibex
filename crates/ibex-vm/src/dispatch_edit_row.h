@@ -1,87 +1,116 @@
-/* @ref LLP 0004#byte-edit-distance-rows — guard every input before writing the row. */
-#ifndef IBEX_AOT_EDIT_ROW
-#define IBEX_AOT_EDIT_ROW
-static inline uint32_t ibex_aot_edit_row(
-    VmState *vm, uint8_t *cage, const Pic4 *global, const Pic4 *method,
-    uint64_t matrix, uint64_t query, uint64_t letter, uint64_t column, uint64_t limit,
-    uint64_t previous, uint64_t current, uint64_t *minimum, uint32_t budget, int replay_last
+/* @ref LLP 0004#byte-edit-distance-rows — a taken numeric header can run the
+ * same guarded row as generated C, even when its enclosing function exited. */
+#ifdef IBEX_SSA_ABI
+#include "dispatch_edit_distance.h"
+
+#include "dispatch_edit_descriptor.h"
+#include "dispatch_map_prefix.h"
+
+#ifdef IBEX_AOT_CENSUS
+extern void ibex_census_edit_row(VmState *, uint32_t);
+extern void ibex_census_field_run(VmState *, uint32_t);
+#endif
+
+/* @ref LLP 0037.000#29 — after suspension the interpreter may arrive here
+ * from the next backedge or directly at Call2. TRY_CALL_CLOSURE has already
+ * resolved the closure and checked both stack limits. No call tick has been
+ * spent yet. The exact-module plan certifies Call2, Add and IncAndJLessN. */
+static __attribute__((noinline)) uint32_t ibex_resume_field_run(
+    VmState *vm, CallFrame *fp, const CallFrame *child, const uint8_t *ip,
+    uint64_t *regs, uint32_t budget
 ) {
-    if (vm->gc_stress || budget < 2u ||
-        column >= FIRST_TAG_BITS || limit >= FIRST_TAG_BITS || previous >= FIRST_TAG_BITS ||
-        current >= FIRST_TAG_BITS || *minimum >= FIRST_TAG_BITS ||
-        (matrix & PTAG_MASK) != PTAG_OBJECT || (query & PTAG_MASK) != PTAG_STRING ||
-        (letter & PTAG_MASK) != PTAG_STRING) return 0;
-    double j = u64_to_f64(column), bound = u64_to_f64(limit);
-    double prev_offset = u64_to_f64(previous), row_offset = u64_to_f64(current);
-    if (!(j >= 0 && j < bound && bound <= 2147483647.0 &&
-          prev_offset >= 0 && prev_offset <= 2147483647.0 &&
-          row_offset >= 0 && row_offset <= 2147483647.0)) return 0;
-    uint32_t first = (uint32_t)j, end = (uint32_t)bound;
-    uint32_t above = (uint32_t)prev_offset, row = (uint32_t)row_offset;
-    if (first != j || end != bound || above != prev_offset || row != row_offset) return 0;
+    if (budget < 3u || vm->gc_stress || vm->aot_depth >= IBEX_AOT_MAX_DEPTH ||
+        fp->mod_id != vm->cur_module_id || fp->fn_id >= vm->num_funcs) return 0;
+    const struct AotEditRow *r = vm->aot_edit_rows + fp->fn_id;
+    const FuncExecMeta *caller = vm->funcs + fp->fn_id;
+    if (r->pc == UINT32_MAX || r->reserved[1] != 1 || !caller->aot_fn || !caller->code ||
+        caller->code + r->pc != ip || child->saved_ip != ip + OP_LEN_CALL2 ||
+        child->mod_id != fp->mod_id || child->closure != regs[ip[2]]) return 0;
+    uint32_t target = r->column | ((uint32_t)r->limit << 8) |
+                      ((uint32_t)r->minimum << 16) | ((uint32_t)r->matrix << 24);
+    if (child->fn_id != target || target >= vm->num_funcs) return 0;
+    const FuncExecMeta *leaf = vm->funcs + target;
+    if (!leaf->aot_fn || !leaf->code || !leaf->ics) return 0;
+    uint64_t obj = regs[ip[3]], index = regs[ip[4]];
+    uint64_t sum = regs[r->previous], limit = regs[r->current];
+    if ((obj & PTAG_MASK) != PTAG_OBJECT || !(uint32_t)obj ||
+        sum >= FIRST_TAG_BITS || limit >= FIRST_TAG_BITS || index >= FIRST_TAG_BITS) return 0;
+    double i = u64_to_f64(index), end = u64_to_f64(limit);
+    if (!(i >= 0 && i + 1 < end && end <= 16777216.0) ||
+        (uint32_t)i != i || (uint32_t)end != end) return 0;
+    uint8_t *record = vm->cage_base + (uint32_t)obj;
+    uint32_t shape;
+    memcpy(&shape, record + 4, 4);
+    if (!shape) return 0;
+    const uint8_t *a = own_inline_slot(record, leaf->ics + r->global_ic);
+    const uint8_t *b = own_inline_slot(record, leaf->ics + r->method_ic);
+    if (!a || !b) return 0;
+    uint32_t x, y;
+    memcpy(&x, a, 4);
+    memcpy(&y, b, 4);
+    if ((x & STAG_MASK) != STAG_SMI || (y & STAG_MASK) != STAG_SMI) return 0;
 
-    const uint8_t *letter_cell = cage + (uint32_t)letter, *query_cell = cage + (uint32_t)query;
-    uint32_t letter_meta = rd_u32(letter_cell), query_meta = rd_u32(query_cell);
-    const uint8_t *letter_data, *query_data;
-    uint32_t units, bytes;
-    if (((query_meta | letter_meta) & FLAG_TWO_BYTE) ||
-        !str_raw_view(vm, cage, letter_cell, letter_meta, &letter_data, &units, &bytes) || units != 1u ||
-        !str_raw_view(vm, cage, query_cell, query_meta, &query_data, &units, &bytes) || end > units) return 0;
-
-    uint64_t receiver, fn;
-    if (!inline_pic_get_own_props(cage, vm->global_obj, global, &receiver) ||
-        (receiver & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)receiver] != CELL_OBJECT ||
-        !rd_u32(cage + (uint32_t)receiver + OFF_HDR_EXTRA) ||
-        !inline_pic_get_own_props(cage, (uint32_t)receiver, method, &fn) ||
-        (fn & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)fn] != CELL_NATIVE_FN ||
-        rd_u32(cage + (uint32_t)fn + OFF_HDR_EXTRA) != BID_MATH_MIN) return 0;
-
-    const uint8_t *view = cage + (uint32_t)matrix;
-    uint32_t meta = rd_u32(view);
-    if ((uint8_t)meta != CELL_TYPED_ARRAY || (meta >> 16) != 0u ||
-        (meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN))) return 0;
-    uint32_t buffer = rd_u32(view + 8);
-    if (!buffer || (rd_u32(cage + buffer) & (255u | FLAG_AB_SHARED | FLAG_AB_RESIZABLE)) != CELL_ARRAY_BUFFER ||
-        rd_u32(cage + buffer + 16) != rd_u32(view + 24)) return 0;
-    uint8_t *data;
-    uint32_t capacity, length = rd_u32(view + OFF_HDR_EXTRA);
-    if (!ept_resolve_typed_array_rw(vm, view, &data, &capacity)) return 0;
-    if (length > capacity) length = capacity;
-    if (above >= length || row >= length || end >= length - above || end >= length - row) return 0;
-
-    uint32_t count = end - first;
-    if (count > budget) count = budget;
-    if (replay_last) {
-        // Reserve an allocation-free column for the interpreter. It fills
-        // the scratch registers before any poll or exception is possible.
-        if (count > 256u) count = 256u;
-        for (uint32_t i = 0; i < count; ++i) {
-            uint8_t c = query_data[first + i];
-            if (c >= 128u || !vm->ascii_chars[c]) { count = i; break; }
-        }
-        if (count <= 1u) return 0;
-        --count;
-    } else {
-        if (count == budget) --count;
-        if (count > 256u) count = 256u;
+    /* Never borrow the refill tick. Keep the final, possibly untaken
+     * backedge in ordinary dispatch. Publish all three written registers. */
+    uint32_t n = (uint32_t)end - (uint32_t)i - 1u;
+    uint32_t room = (budget - 1u) / 2u;
+    if (n > room) n = room;
+    double fields = (double)((int32_t)x >> 3) + (double)((int32_t)y >> 3);
+    double total = u64_to_f64(sum), last = 0.0;
+    for (uint32_t j = 0; j < n; ++j) {
+        last = fields + i;
+        total += last;
+        i += 1.0;
     }
-    /* An embedder can back the strings and the matrix with overlapping memory. */
-    uintptr_t writes = (uintptr_t)(data + row + first + 1u), reads = (uintptr_t)(query_data + first);
-    if ((writes < reads ? reads - writes : writes - reads) < count + replay_last ||
-        ((uintptr_t)letter_data >= writes && (uintptr_t)letter_data - writes < count)) return 0;
-
-    unsigned ch = *letter_data;
-    double best = u64_to_f64(*minimum);
-    for (uint32_t i = first; i < first + count; ++i) {
-        unsigned replace = data[above + i] + (ch != query_data[i]);
-        unsigned remove = data[above + i + 1u] + 1u;
-        unsigned insert = data[row + i] + 1u;
-        unsigned cost = replace < remove ? replace : remove;
-        if (insert < cost) cost = insert;
-        data[row + i + 1u] = (uint8_t)cost;
-        if (cost < best) best = cost;
-    }
-    *minimum = f64_to_u64(best);
-    return count;
+    regs[ip[1]] = f64_to_u64(last);
+    regs[r->previous] = f64_to_u64(total);
+    regs[ip[4]] = f64_to_u64(i);
+#ifdef IBEX_AOT_CENSUS
+    ibex_census_field_run(vm, n);
+#endif
+    return n;
 }
+
+static __attribute__((noinline)) uint32_t ibex_run_edit_row(
+    VmState *vm, const struct AotEditRow *r, uint64_t *regs, const Pic4 *ics, uint32_t budget
+) {
+    uint32_t n = ibex_aot_edit_row(
+        vm, vm->cage_base, &ics[r->global_ic], &ics[r->method_ic], regs[r->matrix],
+        regs[r->query], regs[r->letter], regs[r->column], regs[r->limit],
+        regs[r->previous], regs[r->current], &regs[r->minimum], budget, 0);
+    if (n) {
+        regs[r->column] = f64_to_u64(u64_to_f64(regs[r->column]) + n);
+#ifdef IBEX_AOT_CENSUS
+        ibex_census_edit_row(vm, n);
+#endif
+    }
+    return n;
+}
+
+#include "dispatch_edit_band.h"
+
+/* Each completed column pays its backedge. Redispatch the original comparison
+ * with both carried registers updated, including after a partial chunk. */
+#define IBEX_TRY_EDIT_ROW() do { \
+    if (__builtin_expect(vm->aot_edit_rows != NULL, 0)) { \
+        const struct AotEditRow *row_ = &vm->aot_edit_rows[fp->fn_id]; \
+        if (row_->pc != UINT32_MAX && (!row_->reserved[1] || row_->reserved[1] == 3u || row_->reserved[1] == 4u)) { \
+            const uint8_t *entry_ = vm->funcs[fp->fn_id].code + row_->pc; \
+            if (row_->reserved[1] && entry_ == ip) { \
+                const uint8_t *exit_ = ibex_edit_band(vm, row_, ip, regs, ics, &budget); \
+                if (exit_) NEXT_AT(exit_); \
+            } \
+            if (entry_ + row_->reserved[0] != ip) break; \
+            uint32_t n_ = ibex_run_edit_row(vm, row_, regs, ics, budget); \
+            if (n_) { \
+                budget -= n_; \
+                const uint8_t *header_ = ip; \
+                NEXT_AT(header_); \
+            } \
+        } \
+    } \
+} while (0)
+#else
+#define IBEX_TRY_EDIT_ROW() ((void)0)
+#define IBEX_TRY_MAP_PREFIX() ((void)0)
 #endif

@@ -110,25 +110,9 @@ impl Nest {
         let entry = self.entry;
         let _ = writeln!(out, "    if (__builtin_expect(_tries_f{entry} != 0u && budget != 0u, 0)) {{ unsigned _before = budget;");
         let _ = writeln!(out, "        --_tries_f{entry};");
-        reset_caches(out, ctx);
+        ctx.reset_after_region(out);
         out.push_str(&self.code);
         out.push_str("    }\n");
-    }
-}
-
-/// An exit into the middle of ordinary code skips the code that fills or resets its caches.
-pub(crate) fn reset_caches(out: &mut String, ctx: &EmitCtx<'_>) {
-    for slot in 0..ctx.cse.num_slots {
-        let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
-    }
-    for id in 0..ctx.glicm_plan.loops.len() {
-        let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
-    }
-    for id in 0..ctx.ta_plan.loops.len() {
-        let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
-    }
-    for id in 0..ctx.dv_plan.loops.len() {
-        let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
     }
 }
 

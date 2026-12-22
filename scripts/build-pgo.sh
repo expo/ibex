@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Reproducible Clang + Rust PGO release build pipeline for `ibex3`.
 #
-# Instruments `crates/ibex-vm/src/dispatch.c` via Clang `-fprofile-instr-generate`
+# Instruments the VM's C code via Clang `-fprofile-instr-generate`
 # and all Rust crates via `rustc -Cprofile-generate` in two separate passes so
 # mismatched system Clang and rustc-bundled LLVM versions never collide, merges
 # profiles into `target/pgo-data/c.profdata` and `target/pgo-data/rust.profdata`,
 # and rebuilds `target/pgo-release/ibex3` with `-fprofile-instr-use` +
 # `-Cprofile-use` + `lto = "fat"`.
+# @ref LLP 0037.000#32 — On arm64 macOS both Clang passes leave dispatch.c
+# at the ordinary release settings and profile the other VM C files.
 #
 # Usage:
 #   ./scripts/build-pgo.sh
@@ -205,7 +207,7 @@ fi
 # ssa-abi on the shared VM. Train the same control flow in both passes.
 TRAIN_CLI=(-p ibex-cli --features ibex-vm/ssa-abi)
 
-echo "==> [1/4] Building & training C-instrumented ibex3 (dispatch.c)..."
+echo "==> [1/4] Building & training ibex3 with Clang runtime counters..."
 CC="$CLANG_BIN" \
 IBEX_PGO_GEN="$PGO_DATA/c-raw" \
   cargo rustc "${TRAIN_CLI[@]}" --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \

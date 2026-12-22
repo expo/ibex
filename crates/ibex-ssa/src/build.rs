@@ -3,11 +3,11 @@
 //! Uses explicit block-parameter SSA over verified `.ibc` bytecode with exact liveness-filtered
 //! `DeoptState` snapshots at every speculative guard, backedge fuel check, and cold side exit.
 //!
-//! Unsupported cold opcodes (e.g., `Proxy`, `ForIn`, `DefineOwn`, `DeleteByVal`, `Construct`)
-//! cleanly emit `Terminator::Deopt` so the hot loop stays native while cold paths resume
-//! identically in `dispatch.c` via `ibex_jit_deopt_to_interp`.
+//! Unsupported operations resume in `dispatch.c` through `Terminator::Deopt`.
 
 mod factory;
+#[cfg(test)]
+mod unsigned_tests;
 use crate::abi::{
     VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
 };
@@ -32,45 +32,7 @@ pub const MAX_SSA_CODE_BYTES: usize = 16 * 1024;
 /// Maximum HIR instructions per compiled unit (`LLP 0029` §3.5: `16,384` nodes).
 pub const MAX_SSA_HIR_INSTS: usize = 16_384;
 
-/// Configuration knobs for `build_hir` (supports `-d=clobberdead`, specialization toggles, etc.).
-#[derive(Clone, Debug)]
-pub struct BuildConfig {
-    pub specialize_math: bool,
-    pub specialize_str_char_code: bool,
-    pub specialize_pic_shapes: bool,
-    pub specialize_typed_loops: bool,
-    pub skip_profitability: bool,
-    /// @ref LLP 0032.003#2.1 — replay cold prototype lookups in admitted bitwise wrappers and callers.
-    pub guard_bit_calls: bool,
-    pub method_loop: bool,
-    /// Per-PC de-speculation list populated from prior deopts on recompile (`LLP 0032.000` §2.3):
-    /// any `GetById`/`PutById`/`GetByVal`/inline site at these PCs lowers to generic non-deopting ops!
-    pub despec_pcs: Vec<u32>,
-}
-
-impl Default for BuildConfig {
-    fn default() -> Self {
-        Self {
-            specialize_math: true,
-            specialize_str_char_code: true,
-            specialize_pic_shapes: true,
-            specialize_typed_loops: true,
-            skip_profitability: false,
-            guard_bit_calls: false,
-            method_loop: false,
-            despec_pcs: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum BuildError {
-    TooLarge { code_len: usize },
-    HasExceptionHandlers,
-    Decode(String),
-    TooManyHirNodes,
-    NotWorthCompiling,
-}
+pub use crate::build_cfg::{BuildConfig, BuildError};
 
 /// Build a flat CFG-SSA `HirFunction` from verified `.ibc` function `fn_id`.
 pub fn build_hir(
@@ -79,6 +41,12 @@ pub fn build_hir(
     snap: &FeedbackSnapshot,
     cfg: &BuildConfig,
 ) -> Result<HirFunction, BuildError> {
+    build_for_target(view, fn_id, snap, cfg, false).map(|(hir, _)| hir)
+}
+
+pub(crate) fn build_for_target(
+    view: &ModuleView<'_>, fn_id: u32, snap: &FeedbackSnapshot, cfg: &BuildConfig, arm_aot: bool,
+) -> Result<(HirFunction, bool), BuildError> {
     let meta: FunctionMeta = view
         .function_meta(fn_id)
         .ok_or_else(|| BuildError::Decode(format!("missing fn#{fn_id}")))?;
@@ -96,7 +64,9 @@ pub fn build_hir(
         .function_code(&meta)
         .ok_or_else(|| BuildError::Decode("invalid code slice".into()))?;
     let insts = decode_all(code).map_err(|e| BuildError::Decode(e.to_string()))?;
-    if !cfg.skip_profitability && !quick_profitability_precheck(&insts) {
+    // @ref LLP 0037.000#22 — a trial must still earn admission in SSA.
+    let prechecked = cfg.skip_profitability || quick_profitability_precheck(&insts);
+    if !prechecked && !(arm_aot && crate::rules_phi::read_trial(&insts)) {
         return Err(BuildError::NotWorthCompiling);
     }
 
@@ -161,12 +131,12 @@ pub fn build_hir(
         && !snap.ic_hints.is_empty()
         && crate::build_cfg::character_cases(&insts);
     let failed_reads = crate::build_cfg::rebuild::failed_reads(&insts, &cfg.despec_pcs, snap);
-    let bb_insts = crate::build_cfg::group_blocks(insts, &leader_vec);
+    let mut bb_insts = crate::build_cfg::group_blocks(insts, &leader_vec);
 
     // Only live incoming bytecode registers need block parameters and snapshots.
-    let (bc_live_in, bc_live_out, forward, successors) =
+    let (bc_live_in, mut bc_live_out, mut forward, successors) =
         compute_bc_block_liveness(&bb_insts, &pc_to_bb, nregs, &handlers);
-    let cold = cold_scanner.then(|| crate::build_cfg::cold_blocks(&bb_insts, &successors, snap.empty_ics));
+    let mut cold = cold_scanner.then(|| crate::build_cfg::cold_blocks(&bb_insts, &successors, snap.empty_ics));
     let mut bb_param_regs: Vec<Vec<u8>> = Vec::with_capacity(leader_vec.len());
 
     // 3. Allocate entry registers (only live-in params/regs, plus a single shared `undef_val` for dead slots).
@@ -186,16 +156,10 @@ pub fn build_hir(
     // Pre-scan single-def bb0/entry registers for same-module closure & TypedArray hints!
     let (invariant_reg_closure, invariant_reg_ta, invariant_reg_native) =
         crate::build_cfg::scan_bb0_invariant_hints(&bb_insts, nregs, view, snap);
-    // Track which bytecode registers are NEVER written in any block (so entry params like `query`
-    // in MiniSearch `recurse` stay known ASCII strings across every block in the function!).
     let mut reg_ever_written = vec![false; nregs];
-    for blk in &bb_insts {
-        for di in blk {
-            if let Some(d) = decoded_dst_reg(&di.op)
-                && (d as usize) < nregs
-            {
-                reg_ever_written[d as usize] = true;
-            }
+    for di in bb_insts.iter().flatten() {
+        if let Some(dst) = decoded_dst_reg(&di.op).and_then(|r| reg_ever_written.get_mut(r as usize)) {
+            *dst = true;
         }
     }
 
@@ -221,7 +185,27 @@ pub fn build_hir(
     }
 
     let scanned_chars = crate::build_calls::character_loops(&bb_insts, &known_ascii_str);
-    for bi in 0..leader_vec.len() {
+    // @ref LLP 0037.000#21 — compute liveness on the full function first.
+    // Both successors have just one remaining predecessor. Forward their
+    // values directly and snapshot the untaken arm only if it is entered.
+    if arm_aot && let Some(pc) = cfg.aot_return_pc {
+        let Some(order) = crate::build_cfg::return_path(&bb_insts, &successors, pc)
+            .filter(|_| handlers.is_empty() && !entry_loop)
+        else { return Err(BuildError::NotWorthCompiling) };
+        hir.blocks.truncate(3);
+        hir.has_cold_deopt = true;
+        pc_to_bb.clear();
+        for (block, &old) in hir.blocks.iter_mut().zip(&order) {
+            block.bc_pc = leader_vec[old] as u32;
+            pc_to_bb.insert(leader_vec[old], block.id);
+        }
+        bb_insts = order.map(|i| std::mem::take(&mut bb_insts[i])).into();
+        bb_param_regs = order.map(|i| std::mem::take(&mut bb_param_regs[i])).into();
+        bc_live_out = order.map(|i| bc_live_out[i]).into();
+        forward = vec![None, Some(entry_bb), Some(entry_bb)];
+        cold = Some(vec![false, false, true]);
+    }
+    for bi in 0..bb_insts.len() {
         let bb = BlockId(bi as u32);
         if bi != 0 {
             regs.fill(entry_undef);
@@ -444,7 +428,8 @@ pub fn build_hir(
                 | DecodedOp::BitOr { dst, a, b }
                 | DecodedOp::BitXor { dst, a, b }
                 | DecodedOp::Shl { dst, a, b }
-                | DecodedOp::Shr { dst, a, b } => {
+                | DecodedOp::Shr { dst, a, b }
+                | DecodedOp::UShr { dst, a, b } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let ia = unbox_i32(&mut hir, bb, pc, regs[a as usize], deopt);
                     let ib = unbox_i32(&mut hir, bb, pc, regs[b as usize], deopt);
@@ -454,10 +439,9 @@ pub fn build_hir(
                         DecodedOp::BitXor { .. } => IntBinOp::BitXor,
                         DecodedOp::Shl { .. } => IntBinOp::Shl,
                         DecodedOp::Shr { .. } => IntBinOp::Shr,
-                        _ => unreachable!(),
+                        _ => IntBinOp::UShr,
                     };
-                    let ir = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
-                    regs[dst as usize] = ir;
+                    regs[dst as usize] = hir.bitwise(bb, pc, iop, ia, ib);
                 }
                 DecodedOp::BitAndI8N { dst, src, imm } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -473,12 +457,10 @@ pub fn build_hir(
                     let ir = hir.emit(bb, pc, ValueType::i32_range(0, imm as i32), HirOp::I32Bin { op: IntBinOp::BitAnd, a: ia, b: ib });
                     regs[dst as usize] = ir;
                 }
-                // @ref LLP 0032.001#2.1 — only a nonzero masked logical shift
-                // guarantees a signed i32 result. Other UShr cases resume in dispatch.
                 DecodedOp::ShlI8 { dst, src, imm } | DecodedOp::ShrI8 { dst, src, imm }
                 | DecodedOp::UShrI8 { dst, src, imm }
                     if !matches!(di.op, DecodedOp::UShrI8 { .. })
-                        || (imm & 31 != 0 && std::env::var_os("IBEX_JIT_NO_USHR_I8").is_none()) => {
+                        || std::env::var_os("IBEX_JIT_NO_USHR_I8").is_none() => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let ia = unbox_i32(&mut hir, bb, pc, regs[src as usize], deopt);
                     let sh = (imm & 31) as i32;
@@ -488,8 +470,7 @@ pub fn build_hir(
                         DecodedOp::ShrI8 { .. } => IntBinOp::Shr,
                         _ => IntBinOp::UShr,
                     };
-                    let ir = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
-                    regs[dst as usize] = ir;
+                    regs[dst as usize] = hir.bitwise(bb, pc, iop, ia, ib);
                 }
                 DecodedOp::BitNot { dst, src } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
@@ -1138,6 +1119,11 @@ pub fn build_hir(
                         HirOp::SetClosureUpval { closure: tc, idx, val: tv, deopt },
                     );
                 }
+                // @ref LLP 0032.003#2.3 — no branch or exception can revisit the argument window.
+                DecodedOp::NewRestArray { dst, start } if arm_aot && pc == 0 && !entry_loop && handlers.is_empty() => {
+                    let deopt = mk_deopt(&mut hir, &regs, pc);
+                    regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::AllocRest { start, deopt });
+                }
                 DecodedOp::NewArray { dst, cap } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_OBJECT, HirOp::AllocArr { cap, deopt });
@@ -1319,9 +1305,10 @@ pub fn build_hir(
                         let cu = hir.emit(bb, pc, ValueType::i32_range(0, 255), HirOp::InlineStrCharCode { str_val: gs, idx });
                         regs[dst as usize] = cu;
                     } else if cfg.specialize_math
-                        && let Some(bid) = known_native_fn[callee as usize]
-                        && let Some(result) = crate::build_calls::lower_unary_math(
-                            &mut hir, bb, pc, tc, bid, regs[a0 as usize], dst, deopt,
+                        && let Some(bid) = known_native_fn[callee as usize].or_else(||
+                            crate::build_calls::predict_unary_builtin(cfg, &hir, view, tc))
+                        && let Some(result) = crate::build_calls::lower_unary_builtin(
+                            cfg.predict_unary_builtins, &mut hir, bb, pc, tc, bid, regs[a0 as usize], dst, deopt,
                         )
                     {
                         regs[dst as usize] = result;
@@ -1355,7 +1342,7 @@ pub fn build_hir(
                 DecodedOp::CallProp1 { dst, obj, a0, atom, ic } => {
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     regs[dst as usize] = lower_call_prop1(
-                        &mut hir, view, snap, cfg.specialize_str_char_code, cfg.specialize_math,
+                        &mut hir, view, snap, cfg,
                         bb, pc, post_pc, dst, regs[obj as usize], regs[a0 as usize], atom, ic, deopt,
                     );
                 }
@@ -1473,18 +1460,14 @@ pub fn build_hir(
         }
 
         if !terminated {
-            let fallthrough_pc = bb_insts[bi].last().map_or(leader_vec[bi], |d| d.pc + d.len);
+            let fallthrough_pc = bb_insts[bi].last().map_or(hir.blocks[bi].bc_pc as usize, |d| d.pc + d.len);
             if let Some(&tbb) = pc_to_bb.get(&fallthrough_pc) {
                 let pc = fallthrough_pc as u32;
                 let args: Vec<ValId> = bb_param_regs[tbb.0 as usize]
                     .iter()
                     .map(|&r| ensure_tagged(&mut hir, bb, pc, regs[r as usize]))
                     .collect();
-                hir.blocks[bi].term = Terminator::Jump {
-                    target: tbb,
-                    args,
-                    is_backedge: false,
-                };
+                hir.blocks[bi].term = Terminator::Jump { target: tbb, args, is_backedge: false };
             } else {
                 let u = hir.emit(bb, fallthrough_pc as u32, ValueType::ANY_TAGGED, HirOp::ConstTagged(VAL_ETAG_UNDEFINED));
                 hir.blocks[bi].term = Terminator::Return(u);
@@ -1495,5 +1478,5 @@ pub fn build_hir(
     // Store per-block parameter bytecode register mapping so backedge fuel pauses spill to exact `fp->regs[r]`.
     hir.block_param_bc_regs = bb_param_regs;
     hir.recompute_preds();
-    Ok(hir)
+    Ok((hir, prechecked))
 }

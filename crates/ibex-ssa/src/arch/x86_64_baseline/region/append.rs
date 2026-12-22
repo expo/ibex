@@ -13,15 +13,21 @@ const CURSOR: i32 = -116;
 const CELL: i32 = -120;
 const METHOD: i32 = -128;
 
-impl Step {
-    pub(super) fn temps(&self) -> Option<[u8; 2]> {
+// The VM owns the verified step. Only this backend uses these spills.
+pub(super) trait StepSpills {
+    fn temps(&self) -> Option<[u8; 2]>;
+    fn save(&self, a: &mut X64Asm<'_>, index: u8);
+}
+
+impl StepSpills for Step {
+    fn temps(&self) -> Option<[u8; 2]> {
         match *self {
             Self::Postfix(base) => Some([base, base + 1]),
             Self::Unit => None,
         }
     }
 
-    pub(super) fn save(&self, a: &mut X64Asm<'_>, index: u8) {
+    fn save(&self, a: &mut X64Asm<'_>, index: u8) {
         if let Some([tmp, next]) = self.temps() {
             a.mov_rm64(SCR0, REGS, offset(index));
             a.mov_mr64(REGS, offset(tmp), SCR0);

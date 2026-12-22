@@ -4,6 +4,11 @@
 
 🌐 **[ibex.expo.dev](https://ibex.expo.dev/)**
 
+**Current engineering priority.** [LLP 0037.000](./llp/0037.000-true-bun-style-aot.rfc.md#current-priority)
+tracks the work to make ordinary JavaScript and TypeScript faster than Bun native AOT.
+We measure complete applications against Bun and keep optimized C11 as the Ibex
+control. The same verified bytecode must still work with every native entry disabled.
+
 <p align="center">
   <img src="./docs/images/v8-benchmark.jpg" alt="Ibex V8 Benchmark Suite v7 results across JIT-less JavaScript VMs" width="600" />
 </p>

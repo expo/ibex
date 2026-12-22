@@ -673,6 +673,18 @@
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
+#if !defined(IBEX_JIT) && defined(__aarch64__) && defined(__APPLE__) && !defined(IBEX_PGO_CALLS)
+                /* @ref LLP 0037.000#33 — the append loop replaces guest calls.
+                 * @ref LLP 0037.000#15 — one cold branch for tags 40 and 42.
+                 * The nullish scan stores an 8-bit PC and the append loop a 16-bit PC. */
+                const FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+                if (__builtin_expect(fm->init_kind == IBEX_NULLISH_SCAN || fm->init_kind == IBEX_APPEND_LOOP, 0) &&
+                    ip == fm->code + (fm->init_kind == IBEX_NULLISH_SCAN ? (uint8_t)fm->init_data : (uint16_t)fm->init_data)) {
+                    extern uint32_t ibex_skip_verified(VmState *, CallFrame *, const FuncExecMeta *,
+                                                        uint32_t, uint32_t);
+                    budget -= ibex_skip_verified(vm, fp, fm, len, budget);
+                }
+#endif
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
                 if (ip[OP_LEN_GET_LENGTH] == OP_JLESS8 && vm->forward_index) {
                     const uint8_t *next = forward_index(cage, regs, ip, len);

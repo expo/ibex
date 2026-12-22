@@ -201,6 +201,23 @@ fn bound_method_preserves_receiver_arguments_and_entry_fuel() {
 }
 
 #[test]
+fn named_native_calls_preserve_lookup_coercions_and_fuel() {
+    let ibc = compile_js(include_str!("../fixtures/named_native.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX", "BID_MATH_MIN", "BID_MATH_SQRT"] {
+        assert!(generated.contains(&format!("if (_nbid == {id} &&")));
+    }
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"identityText", b"actualArray", b"maximum", b"longer", b"root", b"shorter"],
+        &[
+            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity"),
+            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity|8|99|60|60|true|false|abab"),
+        ],
+    );
+}
+
+#[test]
 fn prototype_method_checks_live_own_fields_holder_and_lookup_order() {
     let source = r#"
         function append(a, produce) { return a.push(produce()); }

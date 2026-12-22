@@ -17,6 +17,13 @@ host-source-text = []
 native-buffers = ["ibex-heap/native-buffers"]
 shared-memory = ["ibex-heap/shared-memory"]
 ssa-abi = []
+aot-census = []
+aot-turns = ["ssa-abi"]
+aot-small-dict = []
+aot-checked-methods = ["ssa-abi"]
+aot-relative = ["aot-checked-methods"]
+pgo-calls = []
+pgo-values = ["pgo-calls"]
 jit = ["ibex-heap/jit", "ssa-abi"]
 laser-arith-dispatch = []
 laser-vm-simd = []
@@ -36,7 +43,7 @@ getrandom = { version = "0.3", optional = true }
 
 [build-dependencies]
 emojis = { version = "=0.8.0", optional = true }
-cc = "1"
+cc = "1.12"
 ibex-bc = { path = "../ibex-bc", default-features = false }
 
 [dev-dependencies]

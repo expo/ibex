@@ -6,8 +6,13 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
+mod machine_profile;
+pub use machine_profile::MachineProfile;
 mod append_loop;
+mod push_strings;
 pub mod analyze;
+#[doc(hidden)]
+pub mod byte_proof;
 mod closed_world;
 mod typed;
 mod typed_cells;
@@ -19,14 +24,28 @@ pub mod direct_call;
 pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;
+mod predicate_trace;
+mod worklist;
 pub mod leaf_cache;
 mod leaf_link;
 mod entries;
+mod effects;
+mod activation;
+mod tail_dispatch;
+mod transactions;
+mod virtual_frames;
+mod cached_query;
+mod virtual_rest;
+mod empty_pair;
+mod encode_region;
+mod single_map;
 mod registers;
 mod lazy_captures;
 mod literal;
 mod map_filter;
-mod edit_distance;
+pub mod edit_distance;
+#[cfg(feature = "linked-regions")]
+pub mod linked;
 mod forms;
 mod forms_demand;
 mod ascii_decode;
@@ -35,6 +54,7 @@ mod indexed_walk;
 mod record_diff;
 mod filtered_copy;
 pub use record_diff::record_comparison;
+mod project_fields;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
@@ -45,6 +65,8 @@ mod loop_opt_str;
 mod loop_opt_typed;
 pub mod num_opt;
 pub mod pgo_feedback;
+mod paths;
+pub mod program;
 mod recursive_entry;
 mod regexp_call;
 mod recursive_literal;
@@ -84,9 +106,18 @@ pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatc
 const DISPATCH_CTOR_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_ctor_inline.h");
 const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot_inline.h");
 
+/// @ref LLP 0037.000#3-compile-the-call-chain — reuse capture analysis before
+/// SSA selection. Every consumer must still check the actual called closure.
+pub fn predicted_captures(
+    view: &ibex_bc::ModuleView<'_>,
+    candidates: &std::collections::BTreeSet<u32>,
+) -> std::collections::BTreeMap<(u32, u8), u32> {
+    emit::infer_upval_fn_hints(view, view.header.num_functions, &[], candidates)
+}
+
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 10;
+pub const IBEX_AOT_ABI_VERSION: u32 = 14;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -135,8 +166,13 @@ struct PreparedModule<'a> {
     nf: u32,
     compiled: Vec<bool>,
     analyses: Vec<Option<analyze::FuncAnalysis>>,
+    paths: Option<paths::Plan>,
+    #[cfg(feature="linked-regions")]
+    turns: Option<linked::turns::Plan>,
     method_targets: method_targets::MethodTargets,
     inline_leaves: Vec<u32>,
+    regions: fast_leaf::region::Regions,
+    virtuals: virtual_frames::Plan,
     dispatch_leaves: Vec<u32>,
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
     dispatch_ctors: Vec<u32>,
@@ -150,43 +186,34 @@ struct PreparedModule<'a> {
 }
 
 impl PreparedModule<'_> {
-    fn emit_typed(&self, prefix: &str, hints: &emit::ModuleCallHints<'_>, feedback: Option<&pgo_feedback::PgoFeedback>) -> typed_emit::Graph {
-        let emit = |fa: &analyze::FuncAnalysis, module| {
-            let mut out = String::new();
-            emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
-            out
-        };
-        let mut graph = typed_emit::helpers(
-            prefix,
-            &self.view,
-            &self.compiled,
-            |fa| emit::has_special_loop(self, fa, prefix),
-            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
-            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
-            |id, start| {
-                let mut fa = analyze::analyze_function(&self.view, id).expect("analyzed for the tier");
-                fa.start = start;
-                emit(&fa, None)
-            },
-        );
-        for (&id, leaf) in hints.leaves.fns.iter().filter(|(_, f)| !f.exits.is_empty()) {
-            let mut fa = self.analyses[id as usize].clone().expect("a leaf is compiled");
-            fa.start = analyze::Start::Headers(leaf.exits.clone());
-            let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_rest_{id}(VmState *, CallFrame *, uint64_t *);");
-            graph.code += &emit(&fa, None).replacen(&format!("{prefix}_loop_{id}("), &format!("{prefix}_rest_{id}("), 1);
+    fn call_hints<'a>(&'a self, leaves: &'a forms::Leaves, indexed_leaves: &'a [u32], selective_mode: bool) -> emit::ModuleCallHints<'a> {
+        emit::ModuleCallHints {
+            leaves,
+            indexed_leaves,
+            graph_roots: Default::default(),
+            compiled_fns: &self.compiled_fns,
+            dispatch_leaf_set: &self.dispatch_leaf_set,
+            dispatch_ctor_set: &self.dispatch_ctor_set,
+            unique_fn_by_name: &self.unique_fn_by_name,
+            unique_ctor_by_name: &self.unique_ctor_by_name,
+            upval_fn_hints: &self.upval_fn_hints,
+            num_leaves: &self.num_leaves,
+            numeric_twins: &self.numeric_twins,
+            selective_mode,
         }
-        graph
     }
 }
 
 fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<PreparedModule<'a>, String> {
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
+    let paths = paths::Plan::prepare(&view, opts.pgo_feedback.as_deref())?;
     let nf = view.header.num_functions;
     let mut verify_cache = VerifyCache::new(nf as usize);
-    let mut cell_masks = Vec::with_capacity(nf as usize);
+    let mut upval_demands = Vec::with_capacity(nf as usize);
     for id in 0..nf {
-        let demands = verify_function_demands_cached(&view, id, &mut verify_cache).map_err(|e| e.to_string())?;
-        cell_masks.push(demands.cell);
+        let demands = verify_function_demands_cached(&view, id, &mut verify_cache)
+            .map_err(|e| e.to_string())?;
+        upval_demands.push(demands);
     }
     let hash = fnv1a64(ibc_bytes);
     let mut compiled = Vec::with_capacity(nf as usize);
@@ -195,15 +222,15 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let mut fast_ctors = Vec::new();
     let mut num_leaves: Vec<(u32, u16, Option<u64>)> = Vec::new();
     let mut numeric_twins: Vec<Option<direct_call::NumericTwinInfo>> = Vec::with_capacity(nf as usize);
-    for (id, cells) in (0..nf).zip(cell_masks) {
+    for (id, demands) in (0..nf).zip(upval_demands) {
         let want_compile = opts
             .compile_mask
             .as_ref()
             .and_then(|m| m.get(id as usize).copied())
             .unwrap_or(true);
-        if want_compile {
+        if want_compile && (paths.is_none() || id != view.header.entry_func) {
             let mut fa = analyze::analyze_function(&view, id)?;
-            fa.cell_captures = cells;
+            fa.upval_demands = demands;
             let fn_name_raw = view
                 .string_entry(fa.meta.name_str)
                 .filter(|se| !se.is_two_byte)
@@ -328,7 +355,18 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     }
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     let method_targets = method_targets::MethodTargets::infer(&view, &analyses);
+    let regions = fast_leaf::region::Regions::plan(&view, &analyses, active_fb, &dispatch_leaf_set);
+    let virtuals = virtual_frames::Plan::new(&view, &analyses, &compiled_fns, active_fb, regions.min_site_hits);
+    #[cfg(feature="linked-regions")]
+    let turns=if opts.emit_main && paths.as_ref().is_some_and(paths::Plan::turns) {
+        Some(linked::turns::Plan::new(&view, &compiled_fns)?)
+    } else { None };
     Ok(PreparedModule {
+        #[cfg(feature="linked-regions")]
+        turns,
+        paths,
+        regions,
+        virtuals,
         view,
         hash,
         nf,
@@ -350,6 +388,10 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
 }
 
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
+    // @ref LLP 0037.000#95 — the optional Linux proof needs a matching runtime.
+    if std::env::var("IBEX_AOT_IBEX4_RELATIVE").as_deref() == Ok("1") {
+        out.push_str("#if defined(__linux__) && defined(__x86_64__) && !defined(IBEX_JIT)\n#define IBEX_AOT_RELATIVE 1\n#endif\n");
+    }
     if embed_abi_header {
         out.push_str(DISPATCH_CELL_LAYOUT_H);
         // @ref LLP 0032.002#2.4 — retain a self-contained ABI in both modes.
@@ -369,6 +411,10 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
     out.push_str(include_str!("char_apply.c"));
+    paths::emit_reads(out);
+    out.push_str(include_str!("profiled_method.c"));
+    paths::methods::emit(out);
+    out.push_str(include_str!("push_strings.c"));
     out.push_str(include_str!("forms.h"));
     out.push_str(include_str!("char_code_at.c"));
     out.push_str(include_str!("enum_key.c"));
@@ -378,6 +424,7 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     // @ref LLP 0024.003#21-move-module-independent-aot-compactcold-helpers-into-libibex_aot_rta-cratesibex-vmsrcdispatch_aot_helpersc-dispatch_abih-cratesibex-aotsrcemit_icrs-librs — shared AOT OOL helpers
     let _ = writeln!(out, "#define {prefix}_ool_truthy aot_truthy_fast");
     ta_opt::emit_ta_hoist_helpers(out, prefix);
+    paths::loans(out, prefix);
 }
 
 fn emit_leaf_bits_def(out: &mut String, prefix: &str, dispatch_leaves: &[u32], linkage: &str) {
@@ -435,6 +482,8 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
             out.push('\n');
         }
         let _ = writeln!(out, "}};\n");
+        #[cfg(feature="linked-regions")]
+        if let Some(t)=&prep.turns { t.footer(out, prefix, ibc_bytes.len()); }
         if opts.trim_subsystems {
             let req = trim::analyze_required_subsystems(&prep.view);
             let _ = writeln!(
@@ -572,23 +621,12 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     }
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
+    prep.regions.emit(&mut out, &prep.view, &prep.analyses, prefix);
+    prep.virtuals.emit(&mut out, prep, prefix);
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| out += &f.code);
     let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut out, &prep.view, &prep.analyses, prefix);
-    let mut call_hints = emit::ModuleCallHints {
-        leaves: &leaves,
-        indexed_leaves: &indexed_leaves,
-        graph_roots: Default::default(),
-        compiled_fns: &prep.compiled_fns,
-        dispatch_leaf_set: &prep.dispatch_leaf_set,
-        dispatch_ctor_set: &prep.dispatch_ctor_set,
-        unique_fn_by_name: &prep.unique_fn_by_name,
-        unique_ctor_by_name: &prep.unique_ctor_by_name,
-        upval_fn_hints: &prep.upval_fn_hints,
-        num_leaves: &prep.num_leaves,
-        numeric_twins: &prep.numeric_twins,
-        selective_mode,
-    };
+    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
     let active_fb = opts
         .pgo_feedback
         .as_deref()
@@ -913,6 +951,7 @@ fn compile_aot_sharded(
     rt_lib: &Path,
     opts: &CompileAotOptions,
     emit_opts: &EmitOptions,
+    profile: Option<&MachineProfile>,
 ) -> Result<(), String> {
     let prefix = &emit_opts.symbol_prefix;
     let has_dispatch_leaves = !prep.dispatch_leaves.is_empty();
@@ -972,6 +1011,8 @@ fn compile_aot_sharded(
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
         }
     }
+    prep.regions.emit(&mut hdr, &prep.view, &prep.analyses, prefix);
+    prep.virtuals.emit(&mut hdr, prep, prefix);
     let leaves = forms::leaves(prep, prefix);
     leaves.fns.values().for_each(|f| hdr += &f.code);
     let indexed_leaves = fast_leaf::emit_indexed_leaves(&mut hdr, &prep.view, &prep.analyses, prefix);
@@ -1029,20 +1070,7 @@ fn compile_aot_sharded(
     }
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let mut call_hints = emit::ModuleCallHints {
-        leaves: &leaves,
-        indexed_leaves: &indexed_leaves,
-        graph_roots: Default::default(),
-        compiled_fns: &prep.compiled_fns,
-        dispatch_leaf_set: &prep.dispatch_leaf_set,
-        dispatch_ctor_set: &prep.dispatch_ctor_set,
-        unique_fn_by_name: &prep.unique_fn_by_name,
-        unique_ctor_by_name: &prep.unique_ctor_by_name,
-        upval_fn_hints: &prep.upval_fn_hints,
-        num_leaves: &prep.num_leaves,
-        numeric_twins: &prep.numeric_twins,
-        selective_mode,
-    };
+    let mut call_hints = prep.call_hints(&leaves, &indexed_leaves, selective_mode);
     let active_fb = emit_opts
         .pgo_feedback
         .as_deref()
@@ -1092,6 +1120,20 @@ fn compile_aot_sharded(
 
     // 4. Compile all shards concurrently with `clang -c`.
     let cc = opts.cc.as_deref().unwrap_or("clang");
+    let resolved = profile.map(MachineProfile::resolved).transpose()?;
+    let profile = resolved.as_ref();
+    let compiler;
+    let cc = if profile.is_some() && Path::new(cc).is_relative() && Path::new(cc).components().count() > 1 {
+        compiler = std::path::absolute(cc).map_err(|e| format!("cannot resolve {cc}: {e}"))?;
+        compiler.to_str().ok_or("invalid compiler path")?
+    } else {
+        cc
+    };
+    if let Some(profile) = profile {
+        profile.bind(cc, opts, &hdr, &shard_files)?;
+    }
+    // @ref LLP 0037.000#59 — consume existing profiles before ThinLTO import.
+    let thin = machine_profile::thin(profile, rt_lib)?;
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     std::thread::scope(|scope| {
         for (cp, op) in &shard_files {
@@ -1099,7 +1141,14 @@ fn compile_aot_sharded(
             scope.spawn(move || {
                 let mut cmd = Command::new(cc);
                 configure_cc_common(&mut cmd, opts);
-                cmd.arg("-I").arg(dir).arg("-c").arg(cp).arg("-o").arg(op);
+                if let Some(profile) = profile {
+                    if thin {
+                        cmd.arg("-flto=thin");
+                    }
+                    profile.configure(&mut cmd, cp, op);
+                } else {
+                    cmd.arg("-I").arg(dir).arg("-c").arg(cp).arg("-o").arg(op);
+                }
                 match cmd.output() {
                     Ok(out) if out.status.success() => {}
                     Ok(out) => {
@@ -1128,6 +1177,14 @@ fn compile_aot_sharded(
     let safe_rt = cc_safe_path(rt_lib);
     let safe_tmp = cc_safe_path(&tmp_out);
     let mut cmd = Command::new(cc);
+    if thin {
+        cmd.arg("-flto=thin");
+        #[cfg(target_os = "linux")]
+        cmd.arg("-fuse-ld=lld");
+    }
+    if let Some(MachineProfile::Generate) = profile {
+        cmd.arg("-fprofile-generate");
+    }
     if opts.ubsan {
         cmd.arg("-fsanitize=undefined").arg("-fsanitize-trap=undefined");
     }
@@ -1156,6 +1213,10 @@ fn compile_aot_sharded(
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`{cc}` link failed ({}):\n{stderr}", out.status));
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if matches!(profile, Some(MachineProfile::Use(_))) {
+        machine_profile::group_guest(&mut cmd, &safe_tmp, dir, prefix)?;
+    }
     #[cfg(target_os = "macos")]
     if opts.optimize_size && !opts.ubsan {
         let _ = Command::new("strip").arg("-x").arg(&safe_tmp).status();
@@ -1174,6 +1235,20 @@ pub fn compile_aot_binary_with_emit(
     opts: &CompileAotOptions,
     emit_opts: &EmitOptions,
 ) -> Result<(), String> {
+    compile_aot_binary_with_profile(ibc_bytes, output, opts, emit_opts, None)
+}
+
+/// Compile generated shards with optional offline Clang feedback. Neither phase runs the app.
+pub fn compile_aot_binary_with_profile(
+    ibc_bytes: &[u8],
+    output: &Path,
+    opts: &CompileAotOptions,
+    emit_opts: &EmitOptions,
+    profile: Option<&MachineProfile>,
+) -> Result<(), String> {
+    if profile.is_some() && (opts.ubsan || opts.optimize_size || opts.emit_c_path.is_some()) {
+        return Err("AOT profiling requires a speed build without --ubsan or --emit-c".into());
+    }
     let prep = prepare_module(ibc_bytes, emit_opts)?;
     let rt_lib = opts
         .rt_lib_path
@@ -1183,11 +1258,11 @@ pub fn compile_aot_binary_with_emit(
             "cannot locate the ibex-aot-rt static library (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
 
-    if prep.compiled_fns.len() > 64
+    if profile.is_some() || prep.compiled_fns.len() > 64
         && opts.emit_c_path.is_none()
         && std::thread::available_parallelism().map_or(4, |n| n.get()) > 1
     {
-        return compile_aot_sharded(ibc_bytes, &prep, output, &rt_lib, opts, emit_opts);
+        return compile_aot_sharded(ibc_bytes, &prep, output, &rt_lib, opts, emit_opts, profile);
     }
 
     let c_src = emit_single_tu(ibc_bytes, &prep, emit_opts)?;
@@ -1353,11 +1428,32 @@ pub fn compile_selective_aot_binary_with_emit(
     manifest: Option<&SelectionManifest>,
     text_budget_kb: Option<u64>,
 ) -> Result<AotTextReport, String> {
-    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, base_emit)?;
+    let (mut report, mut object) =
+        plan_selective_aot_with_obj(ibc_bytes, manifest, text_budget_kb, opts, base_emit)?;
     let emit_opts = EmitOptions {
         compile_mask: Some(report.compile_mask.clone()),
         ..base_emit.clone()
     };
+    if base_emit.emit_main && object.is_none() {
+        let (text, obj) = select_measure::measure_aot_object_text_and_bytes(ibc_bytes, opts, &emit_opts)?;
+        if let Some(cap) = report.budget_bytes && text.total_text_bytes > cap {
+            return Err(format!("AOT __TEXT budget exceeded: entry needs {} bytes, budget {cap}", text.total_text_bytes));
+        }
+        report.total_text_bytes = text.total_text_bytes;
+        report.other_text_bytes = text.other_text_bytes;
+        object = Some(obj);
+    }
+    // @ref LLP 0026.000#2.3 — link the measured object. Rebuilding in shards
+    // may change the size and invalidate the reported cap.
+    if let Some(obj) = object && base_emit.emit_main && opts.emit_c_path.is_none() {
+        let rt = opts.rt_lib_path.clone()
+            .or_else(|| find_aot_rt_lib_with_size(opts.optimize_size))
+            .ok_or_else(|| "cannot locate ibex-aot-rt, build it or set IBEX_AOT_RT_LIB".to_owned())?;
+        link_driver_and_objs_with_ibx_leaves(
+            "", false, Some(&obj), &[], fnv1a64(ibc_bytes), output, &rt, opts,
+        )?;
+        return Ok(report);
+    }
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
     Ok(report)
 }

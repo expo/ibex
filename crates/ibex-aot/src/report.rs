@@ -23,6 +23,8 @@ pub struct AotFuncReport {
     pub code_len: u32,
     pub num_regs: u16,
     pub num_params: u16,
+    pub eligible: bool,
+    /// True if the C11 plan contains an entry for this function.
     pub aot_compiled: bool,
     pub is_fast_leaf: bool,
     pub is_pure_numeric_leaf: bool,
@@ -39,7 +41,15 @@ pub struct AotModuleReport {
 
 /// Analyze a verified `.ibc` module and produce a structured per-function AOT fast-path report.
 pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String> {
-    let module = crate::prepare_module(ibc_bytes, &crate::EmitOptions::default())?;
+    analyze_module_report_with_options(ibc_bytes, &crate::EmitOptions::default())
+}
+
+/// Use the same mask, glue exclusions and feedback as the C11 emitter.
+pub fn analyze_module_report_with_options(
+    ibc_bytes: &[u8],
+    opts: &crate::EmitOptions,
+) -> Result<AotModuleReport, String> {
+    let module = crate::prepare_module(ibc_bytes, opts)?;
     let view = &module.view;
     let nf = module.nf;
     let mut functions = Vec::with_capacity(nf as usize);
@@ -53,11 +63,12 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
             }
         };
         let name = view
-            .string_entry(fa.meta.name_str)
-            .map(|s| String::from_utf8_lossy(s.raw).into_owned())
+            .string_to_rust(fa.meta.name_str)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "<anonymous>".to_owned());
-        let aot_compiled = is_aot_eligible(fa);
+        let bytecode_entry = module.paths.is_some() && id == view.header.entry_func;
+        let eligible = !bytecode_entry && is_aot_eligible(fa);
+        let aot_compiled = module.compiled[id as usize];
         let is_fast_leaf = aot_compiled && fa.is_fast_leaf;
         let is_pure_numeric_leaf = aot_compiled && loop_opt_call::is_pure_numeric_leaf(fa);
         let is_numeric_twin = aot_compiled && direct_call::analyze_numeric_twin(fa).is_some();
@@ -99,6 +110,13 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
 
         let mut missed_reasons = Vec::new();
         if !aot_compiled {
+            counted_loops.clear();
+            if bytecode_entry {
+                missed_reasons.push("portable_module_entry");
+            }
+            if eligible {
+                missed_reasons.push(if opts.compile_mask.is_some() { "not_selected" } else { "cold_glue" });
+            }
             if fa.meta.code_len > 8192 {
                 missed_reasons.push("exceeds_aot_code_len_8192");
             }
@@ -123,6 +141,7 @@ pub fn analyze_module_report(ibc_bytes: &[u8]) -> Result<AotModuleReport, String
             code_len: fa.meta.code_len,
             num_regs: fa.meta.num_regs,
             num_params: fa.meta.num_params,
+            eligible,
             aot_compiled,
             is_fast_leaf,
             is_pure_numeric_leaf,
@@ -209,12 +228,13 @@ impl AotModuleReport {
             }
             let _ = write!(
                 out,
-                "{{\"fnId\":{},\"name\":{},\"codeLen\":{},\"numRegs\":{},\"numParams\":{},\"aotCompiled\":{},\"isFastLeaf\":{},\"isPureNumericLeaf\":{},\"isNumericTwin\":{},\"countedLoops\":[",
+                "{{\"fnId\":{},\"name\":{},\"codeLen\":{},\"numRegs\":{},\"numParams\":{},\"eligible\":{},\"aotCompiled\":{},\"isFastLeaf\":{},\"isPureNumericLeaf\":{},\"isNumericTwin\":{},\"countedLoops\":[",
                 f.fn_id,
                 json_escape(&f.name),
                 f.code_len,
                 f.num_regs,
                 f.num_params,
+                f.eligible,
                 f.aot_compiled,
                 f.is_fast_leaf,
                 f.is_pure_numeric_leaf,

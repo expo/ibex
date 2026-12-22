@@ -61,6 +61,39 @@ fn cached_map_calls_follow_live_methods_and_reinserted_entries() {
 }
 
 #[test]
+fn cached_map_calls_recheck_each_receiver_and_bound_method() {
+    // @ref LLP 0037.000#57 — an iteration hint can point into an unrelated map.
+    let src = r#"
+        function live(m, key) { return m.get(key); }
+        const m = new Map([[101, "a"], ["x", "b"]]);
+        const other = new Map([["x", "c"], [101, "d"]]);
+        const out = [];
+        for (const k of m.keys()) {
+            out.push(live(m, k), live(other, k));
+            other.set(k, "new");
+            out.push(live(other, k));
+        }
+        const get = Map.prototype.get;
+        Map.prototype.get = get.bind(other);
+        out.push(live(m, 101));
+        Map.prototype.get = get;
+        out.push(live(m, "x"));
+        let hits = 0;
+        Object.defineProperty(Map.prototype, "get", {
+            get() { ++hits; return get; }, configurable: true
+        });
+        out.push(live(m, 101), live(m, "x"), hits);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_with_cap(src, 16, stress),
+            "a,d,new,b,c,new,new,b,a,b,2"
+        );
+    }
+}
+
+#[test]
 fn cached_map_numbers_keep_same_value_zero_after_slot_misses() {
     // @ref LLP 0032.003#2.3 — the last iterator slot can belong to another map.
     let src = r#"

@@ -697,6 +697,12 @@ L_add_after_one:
 #undef FINISH_COMPARE
     OP_LABEL(OP_JMP, jmp) { sh_rel = rd_i16(ip + 1); goto L_jmp_body; }
     OP_LABEL(OP_JMP8, jmp8) {
+#if defined(IBEX_AOT_TURNS) && defined(__APPLE__) && defined(__aarch64__) && !defined(IBEX_JIT)
+        if ((int8_t)ip[1] < 0) {
+            sh_rel = (int8_t)ip[1];
+            goto L_jmp_body;
+        }
+#endif
 #ifdef IBEX_JIT
         /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
         if (vm->jit_loops) {
@@ -775,6 +781,7 @@ L_add_after_one:
         uint64_t a = regs[ip[1]], b = regs[ip[2]];
         if (__builtin_expect(numeric_pair(a, b), 1)) {
             if (u64_to_f64(a) < u64_to_f64(b)) {
+                IBEX_TRY_EDIT_ROW();
                 int32_t rel = (int8_t)ip[3];
 #ifdef IBEX_FAST_NUMERIC_STEPS
                 if (rel < 0 && (ip[rel] == OP_SHR_I8 || ip[rel] == OP_USHR_I8)) {
@@ -807,6 +814,8 @@ L_add_after_one:
                         const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget, &distance_plan);
                         NEXT_AT(next);
                     }
+#ifndef IBEX_PGO_CALLS
+                    /* @ref LLP 0037.000#33 — observe each append in the training VM. */
                     if (ip[ROW_ENTER] == OP_GET_BY_ID8 && ip[OP_LEN_JLESS8 + 1] == WRITE_EXIT) {
                         uint32_t left = ibex_write_rows(vm, fp, ip, budget);
                         if (left != budget) {
@@ -815,6 +824,7 @@ L_add_after_one:
                             NEXT_AT(ip);
                         }
                     }
+#endif
                     if (!planned_walk && starts_nullish_row(ip + ROW_ENTER)) {
                         uint32_t left = ibex_skip_nullish_rows(cage, regs, ip, budget);
                         if (left != budget) {

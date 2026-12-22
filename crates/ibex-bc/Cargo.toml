@@ -13,4 +13,4 @@ laser-bc-verify = ["laser-bc-stage1"]
 ibex-value = { path = "../ibex-value" }
 
 [build-dependencies]
-cc = "1"
+cc = "1.12"

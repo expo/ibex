@@ -1,0 +1,124 @@
+use super::*;
+
+/// Census entries do not count direct native calls. Relink a diagnostic
+/// copy to distinguish child entry from a path that always declines.
+pub(super) fn check_entry(dir: &Path, mode: &str) {
+    let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+    let marker = if dir.join("inline.json").is_file() {
+        let start = code
+            .find("u, NULL)) return 0;")
+            .expect("unselected closure");
+        let end = start + code[start..].find(" return 1;").expect("successful return");
+        &code[start..end]
+    } else if code.contains("goto general_fields;") {
+        let start = code.find("    *out=b").expect("numeric return");
+        &code[start..=start + code[start..].find(';').unwrap()]
+    } else if mode == "check-index" {
+        let pos = code.find("pos=layout->numbers[").expect("unboxed index");
+        &code[pos..=pos + code[pos..].find(';').unwrap()]
+    } else if mode == "check-cursor" {
+        "memcpy(s->pos,&packed,4);"
+    } else if mode == "check-collections" {
+        let start = code
+            .find("((ib4_lookup(vm,cage,ics[")
+            .expect("collection read");
+        &code[start..=start + code[start..].find('{').unwrap()]
+    } else if mode == "check-private" {
+        "if (_path_status) { --budget;"
+    } else if mode == "check-search" {
+        "--(*left);"
+    } else if mode == "check-restart" {
+        "*committed=1;"
+    } else if mode == "check-change" {
+        "memcpy(a+OFF_HDR_EXTRA,&n,4);"
+    } else if mode == "check-stamp" {
+        "group->stamp=h;"
+    } else if mode == "check-separated" {
+        "/* disjoint store */"
+    } else if mode == "check-dense" {
+        "*out=PTAG_OBJECT|raw;"
+    } else if mode == "check-scalars" {
+        let pos = code.find("=layout->numbers[").expect("unboxed field load");
+        &code[pos..=pos + code[pos..].find(';').unwrap()]
+    } else if mode == "check-getters" {
+        "tmp=f64_to_u64((double)(((int32_t)sv>>3)+1));"
+    } else if mode == "check-fixed" {
+        "int32_t result=b[0];"
+    } else if mode == "check-borrows" {
+        "tmp=PTAG_OBJECT|layout->methods[1].closure;"
+    } else if mode == "check-steps" {
+        "COUNT(turns);"
+    } else if mode == "shared" {
+        "budget-=spent-1u;"
+    } else if mode == "check-shared" {
+        "window,ics,&budget);\n    if (done) {"
+    } else if mode == "check-extent" {
+        "ib4_box_i(x)!=tmp) __builtin_trap();"
+    } else if mode == "check-headers" {
+        "/* reuse row */"
+    } else if mode == "check-carry" {
+        "(int32_t)(uint32_t)tmp;"
+    } else if mode == "check-integers" {
+        "uint32_t raw=((uint32_t)n<<3)|STAG_SMI;"
+    } else if mode == "trace-groups" {
+        "*out=(Ib4Slot){(uint32_t)value,offset};"
+    } else if mode == "methods" {
+        "=result; budget-=ticks;"
+    } else if matches!(mode, "pair" | "resolve" | "props") {
+        "AotRes res=ib4_read_pair(vm,c,obj,atom,pic);"
+    } else if mode == "reads" {
+        "#ifdef IBEX_AOT_AUDIT_READS\n"
+    } else if mode == "attest" {
+        "*fn=PTAG_OBJECT|m->closure;"
+    } else if mode == "witness" {
+        "    data->raw=raw;"
+    } else if mode == "inspect" {
+        "*out=f64_to_u64(value);"
+    } else if mode == "audit" {
+        "*out=f64_to_u64((double)(((int32_t)v>>3)+1));"
+    } else {
+        "    --*left;\n"
+    };
+    let gate = if matches!(mode, "pair" | "resolve" | "props") {
+        "if(res.status==2) "
+    } else {
+        ""
+    };
+    let probe = code.replace(
+        marker,
+        &format!("{marker} {gate}fputs(\"child entered\\n\",stderr);\n"),
+    );
+    assert_ne!(probe.len(), code.len());
+    fs::write(dir.join("probe.c"), format!("#include <stdio.h>\n{probe}")).unwrap();
+    let mut cc = Command::new("cc");
+    cc.current_dir(dir).args([
+        "-O0",
+        "-ffp-contract=off",
+        "-w",
+        "probe.c",
+        "libibex_aot_rt.a",
+        "-o",
+        "probe",
+    ]);
+    if cfg!(target_os = "linux") {
+        cc.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    let build = cc.output().unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let probe = Command::new(dir.join("probe"))
+        .args(["--no-lockdown", "--max-heap-mb", "1"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    assert!(
+        String::from_utf8_lossy(&probe.stderr)
+            .matches("child entered")
+            .count()
+            >= 2,
+        "{mode}"
+    );
+}

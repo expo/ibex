@@ -35,10 +35,8 @@ use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-/// Threshold above which a function keeps virtual registers directly in `fp->regs`
-/// (`_fr[k]`) instead of scalar C locals. Keeping the threshold at 48 ensures normal hot
-/// kernels stay fully scalar-promoted while giant async/generator state machines avoid
-/// safepoint spill bloat and quadratic Clang register-allocator blowups.
+/// Use frame slots beyond this limit to bound spill traffic and Clang register
+/// allocation costs for large async functions and generators.
 pub(crate) const SCALAR_PROMOTE_MAX_REGS: usize = 48;
 
 /// Clear dead `fp->regs[0..nregs]` slots.
@@ -71,6 +69,8 @@ pub struct ModuleCallHints<'a> {
 pub(crate) use emit_call::{emit_ordinary_call, infer_upval_fn_hints};
 
 pub(crate) struct EmitCtx<'a> {
+    pub(crate) virtuals: Option<&'a crate::virtual_frames::Plan>,
+    pub(crate) regions: Option<&'a crate::fast_leaf::region::Regions>,
     chunks: &'a [loop_fast::Chunk],
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
@@ -124,50 +124,6 @@ impl EmitCtx<'_> {
             return Some(crate::pgo_feedback::IcFeedbackKind::Cold);
         }
         self.feedback.and_then(|fb| fb.ic_kind(self.fa.fn_id, ic))
-    }
-
-    /// Emit a liveness-filtered spill of `regs` and the fuel count for the `ibex_aot_compact_*`
-    /// helpers, which publish `vm->fp` / `vm->cur_ip` themselves.
-    pub(crate) fn spill_regs(&self, out: &mut String, regs: RegSet) {
-        let regs = regs.intersect(self.local_regs);
-        if !self.frame_backed && !regs.is_empty() {
-            out.push_str("{ uint64_t *_sr = fp->regs; ");
-            for r in regs.iter() {
-                let _ = write!(out, "_sr[{r}] = r{r}; ");
-            }
-            out.push_str("} ");
-        }
-        out.push_str("SAVE_BUDGET();");
-    }
-
-    /// Emit a liveness-filtered spill of local registers to `fp->regs`
-    /// and publish `vm->fp` / `vm->cur_ip` / `vm->fuel_budget_left` (so any re-entrant JS call
-    /// inside a slow path — getters, setters, `valueOf`, Proxy traps — settles exact fuel).
-    pub(crate) fn spill(&self, out: &mut String, regs: RegSet, pc: usize) {
-        let regs = regs.intersect(self.local_regs);
-        let nregs = self.fa.meta.num_regs as usize;
-        if regs.is_empty() || nregs == 0 {
-            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
-        } else {
-            out.push_str("{ uint64_t *_sr = fp->regs; ");
-            for r in regs.iter() {
-                let _ = write!(out, "_sr[{r}] = r{r}; ");
-            }
-            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
-        }
-    }
-
-    /// Emit a liveness-filtered reload of `regs` from `fp->regs` (plus `cage` if needed).
-    pub(crate) fn reload(&self, out: &mut String, regs: RegSet) {
-        let regs = regs.intersect(self.local_regs);
-        if self.frame_backed || regs.is_empty() {
-            if self.fa.needs_cage { out.push_str("cage = vm->cage_base;"); }
-        } else {
-            out.push_str("{ const uint64_t *_rr = fp->regs; ");
-            for r in regs.iter() { let _ = write!(out, "r{r} = _rr[{r}]; "); }
-            if self.fa.needs_cage { out.push_str("cage = vm->cage_base; "); }
-            out.push('}');
-        }
     }
 
     /// Check slow-path status BEFORE reloading so `L_aot_throw` edges carry zero live scalar PHIs,
@@ -344,6 +300,7 @@ pub(super) fn emit_function_inner(
             Start::Headers(_) => format!("IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_loop_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret)"),
         }
     );
+    crate::encode_region::emit(out, &mut helpers.code, module, fa, prefix, feedback);
     if fa.start == Start::Entry && let Some(&sample_calls) = hints.graph_roots.get(&fn_id) {
         if sample_calls {
             let _ = writeln!(out, "    ty_call(&vm->funcs[{fn_id}u]);");
@@ -457,6 +414,8 @@ pub(super) fn emit_function_inner(
         module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
     };
     let ctx = EmitCtx {
+        virtuals: module.map(|m| &m.virtuals),
+        regions: module.map(|m| &m.regions),
         chunks: &chunks,
         analyses: module.map_or(&[], |m| &m.analyses),
         view,
@@ -484,7 +443,12 @@ pub(super) fn emit_function_inner(
         entry_upval_regs: emit_call::compute_entry_upval_regs(fa),
         lazy,
     };
-
+    crate::predicate_trace::emit(out, &mut helpers.code, &ctx, module);
+    crate::effects::emit(out, &mut helpers.code, &ctx, module);
+    crate::virtual_rest::emit(out, &mut helpers.code, &ctx, module);
+    crate::transactions::declare(out, &ctx);
+    let activation = crate::activation::plan(out, &mut helpers.code, &ctx, module);
+    let worklist = crate::worklist::emit(out, &mut helpers.code, &ctx, module);
     let starts = match &fa.start {
         Start::Entry => &BTreeSet::new(),
         Start::Exits(pcs) | Start::Headers(pcs) => pcs,
@@ -511,19 +475,12 @@ pub(super) fn emit_function_inner(
 
     crate::recursive_literal::emit(out, view, fa);
     if fa.start == Start::Entry { let _ = numeric_text::emit(out, &ctx); }
-    // A straight-line scalar function has no labels, handlers or loop preheaders
-    // that could enter or depend on the middle of the fallback block.
-    let mut runs_left = if !has_frame_slots && !compact_calls && !use_ool_helpers
+    // No interior jumps into scalar fallback blocks.
+    let allow_runs = !has_frame_slots && !compact_calls && !use_ool_helpers
         && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops && starts.is_empty()
-        && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
-    {
-        2
-    } else {
-        0
-    };
-    // Collection views wait for the first ordinary action (0), then get
-    // one attempt (1) or stay disabled (2). Other loops get two tries
-    // to warm their caches before giving up for this activation.
+        && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0;
+    let mut runs_left = if allow_runs { 2 } else { 0 };
+    // Collection views get one attempt after warmup, other loops two.
     for chunk in &chunks {
         if chunk.action.is_some() {
             let _ = writeln!(out, "    unsigned _view_{} = 0u;", chunk.pc);
@@ -531,7 +488,7 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
         }
     }
-    let nests = if frame_backed || module.is_none() { Vec::new() } else { crate::forms::plan(&ctx) };
+    let nests = if has_frame_slots || module.is_none() { Vec::new() } else { crate::forms::plan(&ctx) };
     for nest in &nests {
         let _ = writeln!(out, "    unsigned _tries_f{} = 4u;", nest.entry);
     }
@@ -539,13 +496,31 @@ pub(super) fn emit_function_inner(
         chunks.iter().flat_map(|c| c.misses.iter().copied()).chain(nests.iter().flat_map(|n| n.misses.iter().copied())).collect();
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
+    let mut paths = module.and_then(|m| m.paths.as_ref())
+        .and_then(|plan| plan.caller(&ctx));
+    let mut private = module.and_then(|m| m.paths.as_ref())
+        .and_then(|p| p.private(&ctx));
+    let mut sites = module.and_then(|m| m.paths.as_ref()).and_then(|p| p.sites(&ctx));
+    let region = module.and_then(|m| m.paths.as_ref())
+        .and_then(|p| p.loop_region(&ctx, &mut helpers.code));
+    if let Some(r)=&region { r.declare(out); }
+    #[cfg(feature="linked-regions")]
+    let shared = module.and_then(|m| m.paths.as_ref()).filter(|p|p.shared())
+        .and_then(|_| crate::linked::Window::plan(&ctx, &mut helpers.code));
+    #[cfg(feature="linked-regions")]
+    let steps = module.and_then(|m| m.paths.as_ref()).filter(|p|p.steps())
+        .and_then(|_| crate::linked::Steps::plan(&ctx, &mut helpers.code));
     let mut run_end = 0;
     let mut literal_end = None;
+    let mut record_resumes = BTreeSet::new();
     let typed = crate::typed_suffix::plan(fa);
     let mut pair_end = None;
     let mut dispatch = literal_dispatch::Dispatch::default();
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        activation.resume(out, inst_idx);
+        crate::transactions::resume(out, &ctx, inst_idx);
+        crate::fast_leaf::projection::resume(out, fa, inst_idx);
         dispatch.label(out, pc);
         if literal_end == Some(inst_idx) {
             let _ = writeln!(out, "literal_end_{pc}: ;");
@@ -573,6 +548,20 @@ pub(super) fn emit_function_inner(
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
+        #[cfg(feature="linked-regions")]
+        if let Some(scan) = &shared { scan.emit(out, &ctx, inst_idx); }
+        #[cfg(feature="linked-regions")]
+        if let Some(plan) = &steps { plan.label(out, pc); }
+        #[cfg(feature="linked-regions")]
+        if let Some(t)=module.and_then(|m|m.turns.as_ref()) { t.emit(out,&ctx,inst_idx); }
+        if matches!(inst.op, DecodedOp::GetLength { .. }) && let Some(m)=module {
+            crate::encode_region::cursor::emit(out,&mut helpers.code,m,&ctx,inst_idx);
+        }
+        if let Some(r) = &region { r.enter(out, &ctx, inst_idx); }
+        if let Some((_, hook)) = worklist.as_ref().filter(|(header, _)| *header == pc) {
+            out.push_str(hook);
+            ctx.reset_after_region(out);
+        }
         if let Some(top) = affine_exits.get(&inst_idx) {
             let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
         }
@@ -584,6 +573,7 @@ pub(super) fn emit_function_inner(
             nest.emit(out, &ctx);
         }
         if fa.has_loops && counted.is_none() {
+            crate::project_fields::emit(out, &mut helpers.code, &ctx, inst_idx, &mut record_resumes);
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
             let _ = crate::filtered_copy::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
@@ -596,7 +586,10 @@ pub(super) fn emit_function_inner(
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
             }
+            crate::fast_leaf::projection::rows::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::worklist::reverse::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::ascii_decode::compare_bytes(out, &ctx, inst_idx);
             crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
@@ -617,7 +610,7 @@ pub(super) fn emit_function_inner(
                 // edge cold also optimizes the whole numeric loop for size.
                 let _ = writeln!(out, "    if (_tries_{pc} != 0u) {{ unsigned _before = budget;");
                 if !chunk.misses.is_empty() {
-                    crate::forms::reset_caches(out, &ctx);
+                    ctx.reset_after_region(out);
                 }
                 let _ = writeln!(out, "        --_tries_{pc};");
                 out.push_str(&chunk.code);
@@ -632,10 +625,13 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "start_{pc}: ;");
         }
         dispatch.emit(out, &ctx, inst_idx);
+        if record_resumes.remove(&inst_idx) { let _ = writeln!(out, "restore_record_{inst_idx}: ;"); }
+        if let Some(r) = &region { r.resume(out, inst_idx); }
+        activation.emit(out, inst_idx);
         let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
-            literal_end = crate::literal::emit_group(out, view, fa, inst_idx, ctx.cse.num_slots);
-            uses_end = literal_end.unwrap_or(uses_end);
+            literal_end = crate::literal::emit_at(out, &mut helpers.code, &ctx, module, inst_idx, &mut record_resumes);
+            if let Some(end) = literal_end { uses_end = uses_end.max(end); }
         }
         if unit_predicate::emit(out, &ctx, inst_idx) {
             pair_end = Some(inst_idx + 1);
@@ -658,6 +654,8 @@ pub(super) fn emit_function_inner(
             && let Some(DecodedOp::In { dst: found, key: name, obj: receiver }) =
                 fa.insts.get(inst_idx + 1).map(|i| i.op)
             && name == dst && receiver != dst && !ctx.lazy.contains_key(&receiver)
+            // @ref LLP 0037.000#102 — let the longer proof consume In before the callback.
+            && crate::project_fields::owned_read(&ctx, inst_idx + 1).is_none()
         {
             pair_end = Some(inst_idx + 1);
             let _ = writeln!(out, "    if (ibex_aot_enum_key(vm, cage, r{obj}, r{key}, r{receiver}, &r{dst})) {{ r{found} = ETAG_TRUE; goto pair_done_{}; }}", inst_idx + 1);
@@ -669,7 +667,15 @@ pub(super) fn emit_function_inner(
         {
             loop_fast::entry(out, &mut helpers.code, module, &ctx, id, (pc, dst, base, argc)).is_some()
         } else { false };
+        let covered = sites.as_mut().is_some_and(|s| s.open(out, &mut helpers.code, &ctx, inst_idx))
+            || paths.as_mut().is_some_and(|p| p.invoke(out, &mut helpers.code, &ctx, inst_idx))
+            || private.as_mut().is_some_and(|p| {
+                p.open(out, &mut helpers.code, &ctx, inst_idx).is_some()
+            });
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        if covered { out.push_str("    } }\n"); }
+        #[cfg(feature="linked-regions")]
+        if let Some(plan) = &steps { plan.after(out, &ctx, inst_idx); }
         if entry { out.push_str("    }\n"); }
         if pair_end == Some(inst_idx) {
             pair_end = None;
@@ -1087,7 +1093,9 @@ fn emit_inst(
         DecodedOp::GetLength { dst, obj } => {
             let _ = writeln!(out, "    {{ const uint8_t *_lo = cage + (uint32_t)r{obj};");
             let _ = writeln!(out, "      if ((r{obj} & PTAG_MASK) == PTAG_STRING || ((r{obj} & PTAG_MASK) == PTAG_OBJECT && _lo[0] == CELL_ARRAY)) {{ uint32_t _l; memcpy(&_l, _lo + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
-            let _ = write!(out, "      else {{ uint64_t _lv; if (__builtin_expect(!ibex_aot_get_length(vm, cage, r{obj}, &_lv), 0)) {{ ");
+            let _ = write!(out, "      else {{ uint64_t _lv; if (__builtin_expect(!ibex_aot_get_length(vm, cage, r{obj}, &_lv)");
+            if let Some(regions) = ctx.regions { regions.emit_getter_guard(out, ctx, obj); }
+            out.push_str(", 0)) { ");
             // @ref LLP 0032.003#2.1 — resolve and enter a custom length getter as a resumable JS call.
             let site = call_site(pc, len, dst, 0);
             ctx.spill(out, live_in, pc);
@@ -1138,7 +1146,8 @@ fn emit_inst(
             } else {
                 // Pass-4 verifier (`verify_types.rs`) + IBS0 snapshot closure upvalue-demand checks
                 // guarantee `r{cell}` is a live non-null `PTAG_CELL` pointing to a `CELL_UPVAL_CELL`.
-                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = unpack_sv(cage, _sv); }}");
+                let decode = crate::paths::classes::reader(ctx, inst_idx);
+                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + OFF_UPVAL_VALUE, 4); r{dst} = {decode}(cage, _sv); }}");
             }
         }
         DecodedOp::StoreCell { cell, val } => {
@@ -1347,6 +1356,12 @@ fn emit_inst(
         }
 
         DecodedOp::NewRestArray { dst, start } => {
+            // @ref LLP 0037.000#42 — probe before any argument is overwritten.
+            if pc == 0 && !ctx.fa.cfg_label_pcs.contains(&0) && start == 2
+                && ctx.fa.meta.num_ics == 2 && ctx.fa.meta.code_len <= 80
+            {
+                let _ = writeln!(out, "    if (ibex_aot_try_forward_rest(vm, fp, out_ret)) return DISPATCH_OK;");
+            }
             // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — both rest
             // helpers read the current window. Only a single-entry prologue still has it in fp.
             if !ctx.frame_backed && (pc != 0 || ctx.fa.cfg_label_pcs.contains(&0)) {
@@ -1389,6 +1404,7 @@ fn emit_inst(
             let _ = writeln!(out, " }} }}");
         }
         DecodedOp::In { dst, key, obj } => {
+            crate::cached_query::emit(out, ctx, inst_idx);
             let _ = write!(out, "    {{ uint64_t _ir; if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, r{key}, r{obj}, &_ir), 1)) {{ r{dst} = _ir; }} else if (inline_in_dense_array(vm, cage, r{key}, r{obj})) {{ r{dst} = ETAG_TRUE; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_in(vm, r{key}, r{obj});"), &format!("r{dst} = ETAG_BOOL | _r;"));
             let _ = writeln!(out, " }} }}");

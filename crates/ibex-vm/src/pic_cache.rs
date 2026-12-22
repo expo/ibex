@@ -1071,12 +1071,13 @@ pub(crate) fn fast_get_by_val_symbol(
         return None;
     }
     let ktag = sym.0 | 0x8000_0000;
-    let epoch_before = vm.shapes.proto_epoch;
     let atom = vm.roots.atoms.intern_symbol(sym);
-    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
-        vm.state.status = crate::abi::DISPATCH_OOM;
-        return Some(Value::UNDEFINED.raw());
+    match crate::symbol::sync_symbol_property(vm, [obj]) {
+        Ok(Some([obj])) => return Some(crate::object::get_prop_by_atom(vm, obj, atom).raw()),
+        Err(_) => return Some(Value::UNDEFINED.raw()),
+        Ok(None) => {}
     }
+    let epoch_before = vm.shapes.proto_epoch;
     match hdr.kind() {
         Some(CellKind::Object) => {
             let mut tmp = crate::abi::Pic4::default();

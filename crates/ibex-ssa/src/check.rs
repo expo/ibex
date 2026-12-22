@@ -212,6 +212,13 @@ pub fn check_hir(hir: &HirFunction) -> Result<(), VerifyError> {
 ///    `Tagged`/`I32`/`Bool` <-> `GpReg`/`RootSlot`/`IntStack`).
 /// 4. Every `DeoptState` references only allocated values.
 pub fn check_lir(hir: &HirFunction, lir: &LirFunction) -> Result<(), VerifyError> {
+    // @ref LLP 0037.000#20 — preserve the sequence of observable reads,
+    // including branches that skip a read, as well as the final result.
+    if lir.record_predicate().is_some_and(|p| !p.agrees(hir)) {
+        return Err(VerifyError {
+            msg: "record predicate changed an SSA read, branch or continuation".into(),
+        });
+    }
     if lir.val_loc.len() != hir.val_to_inst.len() {
         return Err(VerifyError {
             msg: "LIR val_loc length mismatch vs HIR".into(),
@@ -344,7 +351,11 @@ pub fn check_lir(hir: &HirFunction, lir: &LirFunction) -> Result<(), VerifyError
         }
     }
 
-    // Verify all deopt values have concrete locations.
+    // @ref LLP 0037.000#19 — the only location-free values in a live
+    // snapshot are independently checked scalar reconstruction recipes.
+    if !lir.recovery.valid(hir, &lir.val_loc) {
+        return Err(VerifyError { msg: "invalid snapshot reconstruction plan".into() });
+    }
     for (di, d) in hir.deopts.iter().enumerate() {
         for &(_, v) in &d.reg_map {
             let inst = hir.inst(v);
@@ -352,6 +363,7 @@ pub fn check_lir(hir: &HirFunction, lir: &LirFunction) -> Result<(), VerifyError
                 && inst.ty.repr != Repr::Void
                 && !matches!(inst.op, HirOp::VirtualObj { .. })
                 && lir.val_loc[v.0 as usize] == Loc::None
+                && lir.recovery.bits(v).is_none()
             {
                 return Err(VerifyError {
                     msg: format!("deopt#{di}: ValId({}) has Loc::None", v.0),

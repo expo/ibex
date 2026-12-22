@@ -173,8 +173,9 @@ Because Gate 1 checks the static policy ceiling and Gate 3 reads the live `sessi
 
 Four narrow `ibex3` gaps (verified against the codebase and refined by the panel) close immediately in this repository with **0% hot-path VM overhead**:
 
-1. **`SymbolTable` `Heap::charge_aux` accounting (keeping `Symbol.for()` open)** (`crates/ibex-vm/src/collections.rs`, `crates/ibex-vm/src/builtins.rs`, `crates/ibex-vm/src/vm.rs`):
+1. **`SymbolTable` `Heap::charge_aux` accounting (keeping `Symbol.for()` open)** (`crates/ibex-vm/src/symbol.rs`, `crates/ibex-vm/src/vm.rs`):
    - Charge `SymbolTable` growth (`create` and `symbol_for`) against `Heap::max_heap_bytes` via `Heap::charge_aux` (matching `AtomTable` and `ShapeTable`), preventing unbounded host `Vec`/`HashMap` allocation DoS.
+   - At a symbol property read or write, preflight pending atom, shape and symbol charges before a rejected atom charge can latch exhaustion. If needed, root the operands, collect once, charge under the same cap and use the relocated receiver without caching the old shape. For `Symbol(description)`, finish conversion once before collection and commit the entry only after charging. [Small-heap reproduction](0037.000-true-bun-style-aot.rfc.md#36-charge-every-cacheable-named-setter-on-entry).
    - Keep `Symbol.for()` enabled per unanimous 4/4 panel decision so React/Effect/OTel work unmodified.
 
 2. **`CapTable` `max_caps` ceiling & manifest-bound `HostCapResolve`** (`crates/ibex-vm/src/cap_table.rs`, `crates/ibex-vm/src/modules_rt.rs`):

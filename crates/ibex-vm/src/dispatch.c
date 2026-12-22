@@ -15,6 +15,9 @@
 #include <emmintrin.h>
 #endif
 #include "dispatch_abi.h"
+#ifdef IBEX_AOT_TURNS
+#include "dispatch_turn.h"
+#endif
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
 #include <arm_neon.h>
 #endif
@@ -87,11 +90,13 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
 }
 
 #include "dispatch_cached_fields.h"
+#include "dispatch_aot_methods.h"
 #include "dispatch_numeric_memo.h"
 #include "dispatch_numeric_range.h"
 #include "dispatch_integer.h"
 #include "dispatch_methods.h"
 #include "dispatch_transfer.h"
+#include "dispatch_edit_row.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,
@@ -487,12 +492,8 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
 }
 
 static __attribute__((noinline)) int ibex_try_call_super_fast(
-    VmState *vm,
-    const uint8_t *cage,
-    CallFrame *fp,
-    uint64_t *regs,
-    Pic4 *ics,
-    const uint8_t *ret_ip,
+    VmState *vm, const uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ip, uint32_t budget, const uint8_t *ret_ip,
     uint8_t dst,
     uint16_t bid,
     uint8_t base,
@@ -513,8 +514,6 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
     if (__builtin_expect((fm->flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) != 0u, 0)) return 0;
-    const uint8_t *code = fm->code;
-    if (__builtin_expect(code == NULL, 0)) return 0;
     uint64_t arg_buf[16];
     const uint64_t *call_args = NULL;
     uint32_t call_argc = 0u;
@@ -568,6 +567,7 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     uint16_t fregs = call_argc > (uint32_t)nregs ? (uint16_t)call_argc : nregs;
     if (__builtin_expect(nxt >= vm->frames_end
         || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
+    if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
     for (uint32_t i = 0u; i < call_argc; i++) new_regs[i] = call_args[i];
     if (call_argc < (uint32_t)nregs) fill_undef_regs(new_regs, call_argc, nregs);
     nxt->saved_ip = ret_ip;
@@ -581,7 +581,7 @@ static __attribute__((noinline)) int ibex_try_call_super_fast(
     nxt->argc = call_argc;
     nxt->mod_id = cl_mod | 0xC0000000u;
     *out_nxt = nxt;
-    *out_code = code;
+    *out_code = fm->code;
     return 1;
 }
 
@@ -605,19 +605,10 @@ extern int ibex_try_fn_call_fast(
 
 /* Exposed for `ibex_aot_call_native_or_hof` so AOT shares bound-function forwarding. */
 __attribute__((noinline)) int ibex_try_bound_fn_fast(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    uint64_t *regs,
-    Pic4 *ics,
-    const uint8_t *ret_ip,
-    uint8_t dst,
-    const uint8_t *nf,
-    const uint64_t *call_args,
-    uint32_t call_argc,
-    CallFrame **out_nxt,
-    const uint8_t **out_code,
-    uint64_t *out_native_res
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ip, uint32_t budget, const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
+    const uint64_t *call_args, uint32_t call_argc,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 ) {
     uint32_t cb_id; memcpy(&cb_id, nf + 12, 4);
     if (__builtin_expect(cb_id >= vm->num_bound_fn_fast, 0)) return 0;
@@ -641,12 +632,13 @@ __attribute__((noinline)) int ibex_try_bound_fn_fast(
         uint32_t fn_id = (uint32_t)(thdr >> 32);
         if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
         FuncExecMeta *fm = &vm->funcs[fn_id];
-        if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL) return 0;
+        if ((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u) return 0;
         CallFrame *nxt = fp + 1;
         uint64_t *new_regs = regs + fp->num_regs;
         uint16_t nregs = fm->num_regs;
         uint16_t fregs = total > (uint32_t)nregs ? (uint16_t)total : nregs;
         if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
+        if (!verify_forward_entry(vm, fn_id, fp, ip, budget)) return -1;
         if (n_preset >= 1u) new_regs[0] = bf->arg0;
         if (n_preset >= 2u) new_regs[1] = bf->arg1;
         for (uint32_t _i = 0; _i < call_argc; _i++) new_regs[n_preset + _i] = call_args[_i];
@@ -671,8 +663,10 @@ __attribute__((noinline)) int ibex_try_bound_fn_fast(
         if (n_preset >= 2u) abuf[1] = bf->arg1;
         for (uint32_t _i = 0; _i < call_argc; _i++) abuf[n_preset + _i] = call_args[_i];
         uint32_t tbid = (uint32_t)(thdr >> 32);
-        if ((tbid == 131u || tbid == 132u) && (new_this & PTAG_MASK) == PTAG_OBJECT) {
-            return ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst, new_this, abuf, total, tbid == 132u, out_nxt, out_code, out_native_res);
+        if ((tbid == BID_FUNCTION_CALL || tbid == BID_FUNCTION_APPLY) && (new_this & PTAG_MASK) == PTAG_OBJECT) {
+            if (!verify_forward_target(vm, new_this, fp, ip, budget)) return -1;
+            return ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst, new_this, abuf,
+                                         total, tbid == BID_FUNCTION_APPLY, out_nxt, out_code, out_native_res);
         }
         if (ibex_try_call_native_fast(vm, cage, tbid, new_this, abuf, total, out_native_res)) {
             return 2;
@@ -838,11 +832,11 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 }
 
 #if defined(IBEX_USE_CGOTO) && (defined(__clang__) || defined(__GNUC__))
-#  define OP_LABEL(code, name) L_##name:
+#  define OP_LABEL(code, name) L_##name: PROFILE_VALUES(code)
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto *DISPATCH_NEXT(jt, ip); } while (0)
 #else
 #  define IBEX_PORTABLE_SWITCH 1
-#  define OP_LABEL(code, name) case code:
+#  define OP_LABEL(code, name) case code: PROFILE_VALUES(code)
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
 

@@ -3,6 +3,95 @@
 
 use crate::hir::{HirFunction, HirOp, Terminator, ValId};
 
+pub(crate) fn read_reuse_enabled() -> bool {
+    !cfg!(feature = "jit") && std::env::var("IBEX_AOT_REUSE_READS").as_deref() == Ok("1")
+}
+
+// @ref LLP 0037.000#22 — a repeated key can justify building SSA.
+// Only identical receiver values on all paths justify removing reads.
+pub(crate) fn read_trial(insts: &[ibex_bc::decode::DecodedInst]) -> bool {
+    use ibex_bc::decode::DecodedOp::GetById;
+    insts.len() <= 64 && read_reuse_enabled() && insts.iter().enumerate().any(|(i, d)| {
+        matches!(d.op, GetById { atom, .. } if insts[i + 1..].iter()
+            .filter(|d| matches!(d.op, GetById { atom: a, .. } if a == atom)).nth(1).is_some())
+    })
+}
+
+// Give a new entry only to a small decision with at least two real
+// savings. A call, store, allocation or unconditional exit disqualifies it.
+pub(crate) fn read_predicate(hir: &HirFunction) -> bool {
+    !hir.has_exc_handlers && !hir.has_cold_deopt && (2..=16).contains(&hir.blocks.len())
+        && hir.blocks.iter().all(|b| !matches!(b.term, Terminator::Deopt { .. }))
+        && hir.insts.iter().any(|i| !i.dead && matches!(i.op,
+            HirOp::TaggedStrictEq { .. } | HirOp::TaggedStrictNeq { .. }))
+        && hir.insts.iter().filter(|i| !i.dead).all(|i| matches!(i.op,
+            HirOp::EntryReg(_) | HirOp::GetUpval(_) | HirOp::BlockParam { .. }
+            | HirOp::GetById { .. } | HirOp::GetByVal { .. } | HirOp::LoadCell(_)
+            | HirOp::ConstTagged(_) | HirOp::ConstF64(_) | HirOp::BoxF64(_) | HirOp::BoxBool(_)
+            | HirOp::TaggedStrictEq { .. } | HirOp::TaggedStrictNeq { .. }
+            | HirOp::TaggedIsNullish(_) | HirOp::ToTruthy(_)))
+}
+
+// @ref LLP 0037.000#22 — arm64 AOT only. A successful aot_field is
+// a pure read. An accessor that needs a call, a proxy or a cache miss
+// exits before the read, so JS cannot run and rejoin with a stale value.
+// Keep the general effect of GetById intact for all other backends.
+pub(crate) fn reuse_checked_reads(hir: &mut HirFunction) -> usize {
+    if hir.blocks.iter().enumerate().any(|(bi, b)| b.preds.iter().any(|p| p.0 as usize >= bi)) {
+        return 0;
+    }
+    // Intersect definitions, not keys. Separate reads on two arms
+    // do not give us a single definition that dominates the join.
+    let mut exits = vec![Vec::<ValId>::new(); hir.blocks.len()];
+    let mut replace = vec![None; hir.val_to_inst.len()];
+    let mut removed = 0;
+    for (bi, block) in hir.blocks.iter().enumerate() {
+        let mut reads = Vec::new();
+        if bi != 0 && let Some((first, rest)) = block.preds.split_first() {
+            reads.clone_from(&exits[first.0 as usize]);
+            for p in rest {
+                reads.retain(|v| exits[p.0 as usize].contains(v));
+            }
+        }
+        for id in &block.insts {
+            let i = &hir.insts[id.0 as usize];
+            if i.dead { continue; }
+            match i.op {
+                HirOp::GetById { obj, atom, .. } => {
+                    if let Some(&old) = reads.iter().find(|&&v| {
+                        let def = hir.inst(v);
+                        def.ty == i.ty && matches!(def.op,
+                            HirOp::GetById { obj: o, atom: a, .. } if obj == o && atom == a)
+                    }) {
+                        replace[i.val.0 as usize] = Some(old);
+                        removed += 1;
+                    } else if reads.len() < 8 {
+                        // Bound the per-edge work even on a long chain of diamonds.
+                        reads.push(i.val);
+                    }
+                }
+                HirOp::LoadCell(_) | HirOp::ConstTagged(_) | HirOp::ConstF64(_)
+                | HirOp::BoxBool(_) | HirOp::BlockParam { .. }
+                | HirOp::TaggedStrictEq { .. } | HirOp::TaggedStrictNeq { .. }
+                | HirOp::TaggedIsNullish(_) | HirOp::ToTruthy(_) => {}
+                _ => reads.clear(),
+            }
+        }
+        exits[bi] = reads;
+    }
+    if removed > 0 {
+        // Include edge arguments and recovery maps before register allocation.
+        apply_replacements(hir, &replace);
+        for i in &mut hir.insts {
+            if replace[i.val.0 as usize].is_some() { i.dead = true; }
+        }
+        for b in &mut hir.blocks {
+            b.insts.retain(|id| !hir.insts[id.0 as usize].dead);
+        }
+    }
+    removed
+}
+
 // @ref LLP 0032.001#2.1 — propagate each distinct origin through cyclic
 // parameters before replacing anything. A second origin poisons all consumers,
 // even when it arrives through the other arm of a long backedge.
@@ -362,6 +451,7 @@ pub fn inst_deopt_id(op: &HirOp) -> Option<u32> {
         | HirOp::AllocObjBuf { deopt, .. }
         | HirOp::AllocObj { deopt, .. }
         | HirOp::AllocArr { deopt, .. }
+        | HirOp::AllocRest { deopt, .. }
         | HirOp::AllocArrBuf { deopt, .. }
         | HirOp::AllocClosure { deopt, .. }
         | HirOp::AllocClosure1 { deopt, .. }

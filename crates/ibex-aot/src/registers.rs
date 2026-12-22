@@ -104,3 +104,49 @@ pub(crate) fn spill_retry_regs(out: &mut String, ctx: &crate::emit::EmitCtx<'_>,
     }
     ctx.spill_regs(out, required);
 }
+
+impl crate::emit::EmitCtx<'_> {
+    /// Emit a liveness-filtered spill of `regs` and the fuel count for the `ibex_aot_compact_*`
+    /// helpers, which publish `vm->fp` / `vm->cur_ip` themselves.
+    pub(crate) fn spill_regs(&self, out: &mut String, regs: RegSet) {
+        let regs = regs.intersect(self.local_regs);
+        if !self.frame_backed && !regs.is_empty() {
+            out.push_str("{ uint64_t *_sr = fp->regs; ");
+            for r in regs.iter() {
+                let _ = write!(out, "_sr[{r}] = r{r}; ");
+            }
+            out.push_str("} ");
+        }
+        out.push_str("SAVE_BUDGET();");
+    }
+
+    /// Emit a liveness-filtered spill of local registers to `fp->regs`
+    /// and publish `vm->fp` / `vm->cur_ip` / `vm->fuel_budget_left` (so any re-entrant JS call
+    /// inside a slow path — getters, setters, `valueOf`, Proxy traps — settles exact fuel).
+    pub(crate) fn spill(&self, out: &mut String, regs: RegSet, pc: usize) {
+        let regs = regs.intersect(self.local_regs);
+        let nregs = self.fa.meta.num_regs as usize;
+        if regs.is_empty() || nregs == 0 {
+            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET();");
+        } else {
+            out.push_str("{ uint64_t *_sr = fp->regs; ");
+            for r in regs.iter() {
+                let _ = write!(out, "_sr[{r}] = r{r}; ");
+            }
+            let _ = write!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); }}");
+        }
+    }
+
+    /// Emit a liveness-filtered reload of `regs` from `fp->regs` (plus `cage` if needed).
+    pub(crate) fn reload(&self, out: &mut String, regs: RegSet) {
+        let regs = regs.intersect(self.local_regs);
+        if self.frame_backed || regs.is_empty() {
+            if self.fa.needs_cage { out.push_str("cage = vm->cage_base;"); }
+        } else {
+            out.push_str("{ const uint64_t *_rr = fp->regs; ");
+            for r in regs.iter() { let _ = write!(out, "r{r} = _rr[{r}]; "); }
+            if self.fa.needs_cage { out.push_str("cage = vm->cage_base; "); }
+            out.push('}');
+        }
+    }
+}

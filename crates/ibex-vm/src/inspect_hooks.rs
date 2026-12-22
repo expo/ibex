@@ -63,12 +63,29 @@ pub enum JsBoundaryKind {
 
 /// Rust-side profiler sink attached optionally to [`Vm::profiler`] (`None` by default).
 pub trait ProfilerSink {
+    /// Opt out of stack and native boundaries for call-only training.
+    #[cfg(feature = "pgo-calls")]
+    fn calls_only(&self) -> bool {
+        false
+    }
+
+    /// Resolved interpreter call in module zero. Other targets veto a guest prediction.
+    #[cfg(feature = "pgo-calls")]
+    fn on_resolved_call(&mut self, _caller: u32, _last_pc: u32, _target: Option<u32>) {}
+
+    /// Training-only operand classes and resolved builtin observations.
+    #[cfg(feature = "pgo-values")]
+    fn on_values(&mut self, _id: u32, _pc: u32, _masks: u64, _native: u32) {}
+
     fn on_js_boundary(&mut self, vm: &Vm, kind: JsBoundaryKind, now: Instant, total_fuel: u64);
     fn on_native_enter(&mut self, vm: &Vm, callee: NativeCallee, now: Instant, total_fuel: u64);
     fn on_native_exit(&mut self, vm: &Vm, callee: NativeCallee, now: Instant, total_fuel: u64);
     fn as_any(&self) -> &dyn core::any::Any;
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any>;
 }
+
+#[cfg(feature = "pgo-calls")]
+mod pgo;
 
 /// Edge classification matching Chrome DevTools `.heapsnapshot` `edge_types`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -168,13 +185,32 @@ impl SlotVisitor for ReadOnlyPtrCollector<'_> {
 }
 
 impl Vm {
+    pub fn profiler_sink(&self) -> Option<&dyn ProfilerSink> {
+        #[cfg(feature = "pgo-calls")]
+        if self.call_observer.is_some() {
+            return self.call_observer.as_deref();
+        }
+        self.profiler.as_deref()
+    }
+
     /// Attach or replace the optional Rust-side profiler sink (`None` detaches).
     pub fn set_profiler(&mut self, sink: Option<Box<dyn ProfilerSink>>) -> Option<Box<dyn ProfilerSink>> {
-        core::mem::replace(&mut self.profiler, sink)
+        let old = self.take_profiler();
+        #[cfg(feature = "pgo-calls")]
+        if sink.as_ref().is_some_and(|s| s.calls_only()) {
+            self.call_observer = sink;
+            return old;
+        }
+        self.profiler = sink;
+        old
     }
 
     /// Detach and return the active profiler sink, if any.
     pub fn take_profiler(&mut self) -> Option<Box<dyn ProfilerSink>> {
+        #[cfg(feature = "pgo-calls")]
+        if self.call_observer.is_some() {
+            return self.call_observer.take();
+        }
         self.profiler.take()
     }
 

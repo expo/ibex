@@ -122,8 +122,8 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
         return;
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    if op == Opcode::LoadThis && object_method::limit_guard(f, code) {
-        f.pad0 = object_method::LIMIT_GUARD;
+    if op == Opcode::LoadThis && super::limit::limit_guard(f, code) {
+        f.pad0 = super::limit::LIMIT_GUARD;
         return;
     }
     if f.flags & !ibex_bc::FUNC_FLAG_NEEDS_ARGC != 0 {

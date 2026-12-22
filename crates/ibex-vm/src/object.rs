@@ -405,7 +405,7 @@ pub fn put_own_prop_with_attrs(
         else if was_dict && desc.attrs != attrs { vm.sync_epoch_and_caches(); }
         return Ok(());
     }
-    if vm.shapes.is_dict(shape_id) {
+    if vm.shapes.has_dictionary_storage(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot.checked_add(1).ok_or(OutOfMemory)?;
         let mut scope = vm.root_scope();
@@ -1176,7 +1176,7 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         return false;
     }
     let is_proto = vm.shapes.is_proto(shape_id);
-    if vm.shapes.is_dict(shape_id) {
+    if vm.shapes.has_dictionary_storage(shape_id) {
         // Unshared dictionary shape: remove `atom` in place rather than cloning a fresh shape.
         let _ = vm.shapes.dict_remove_prop(shape_id, atom);
         let _ = write_own_slot(vm, obj_ptr, desc.slot, Value::EMPTY);
@@ -1189,6 +1189,26 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         } else {
             vm.invalidate_dict_caches_for_shape(shape_id);
         }
+        return true;
+    }
+    // @ref LLP 0037.000#207 — keep dictionary lookup behavior even
+    // when the empty property list needs no mutable storage.
+    #[cfg(feature = "aot-small-dict")]
+    if hdr.kind() == Some(CellKind::Object)
+        && hdr.flags() & !ibex_heap::FLAG_OBJ_NON_CONFIG == 0
+        && ptr != vm.roots.intrinsics.global_obj
+        && hdr.aux() != 0
+        && let Some(empty) = vm.shapes.empty_after_delete(shape_id, atom, desc)
+    {
+        // No collection or guest access between removing the root and
+        // publishing the new layout. The previous shape stays immutable.
+        unsafe {
+            object_inline_slots_mut(vm.heap.cage_base(), ptr)[0] = SmallValue::EMPTY;
+            (*raw.cast::<ObjectCell>()).header.extra = empty;
+            (*raw.cast::<ObjectCell>()).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
+        }
+        vm.shapes.shared_delete(&vm.heap);
+        vm.note_dict_shape_growth_no_gc();
         return true;
     }
     // Transition to dictionary shape and remove `atom`.

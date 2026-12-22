@@ -97,7 +97,7 @@ impl Vm {
             DispatchMap::Live(words) => {
                 let extra = *words.get(size + 1)?;
                 let actual = (words.len() - size - 2) * size_of::<usize>();
-                return (extra == actual).then(|| (words.as_mut_ptr(), code, size));
+                return (extra == actual).then_some((words.as_mut_ptr(), code, size));
             }
             DispatchMap::Ordinary => return None,
             DispatchMap::Cold => {}

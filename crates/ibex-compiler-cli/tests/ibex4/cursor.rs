@@ -1,0 +1,207 @@
+//! @ref LLP 0037.000.000#4 — abort an incomplete iteration and
+//! reproduce the exact committed prefix at each individual grant.
+use super::*;
+use std::fmt::Write;
+
+fn profile(dir: &Path) {
+    assert!(
+        Command::new(dir.join("ibex3c"))
+            .current_dir(dir)
+            .args(["main.mjs", "-o", "guest.ibc"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bytes = fs::read(dir.join("guest.ibc")).unwrap();
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let graph = ibex_aot::program::Program::analyze(&view, None).unwrap();
+    let mut rows = format!("# hash={:016x}\n", graph.digest);
+    for f in &graph.bodies {
+        let id = f.fn_id;
+        writeln!(rows, "fn {id}").unwrap();
+        let caller = view.string_to_rust(f.meta.name_str).unwrap_or_default();
+        for (which, edge) in graph.functions[id as usize].calls.iter().enumerate() {
+            let name = match (caller.as_str(), which, edge.site.lookup) {
+                ("label", 0, _) => "measure".into(),
+                ("label", 1, _) => "reserve".into(),
+                ("label", 2, _) => "header".into(),
+                ("label", 3, _) => "choose".into(),
+                ("header", 0, _) => "byte".into(),
+                ("choose", 1, _) => "copy".into(),
+                (_, _, Some((key, _))) => view.string_to_rust(key.into()).unwrap(),
+                _ => continue,
+            };
+            let Some(target) = graph
+                .bodies
+                .iter()
+                .find(|b| view.string_to_rust(b.meta.name_str).as_ref() == Some(&name))
+            else {
+                continue;
+            };
+            let i = &f.insts[edge.index];
+            writeln!(
+                rows,
+                "call {id} {} {} 60000",
+                i.pc + i.len - 1,
+                target.fn_id
+            )
+            .unwrap();
+        }
+    }
+    fs::write(dir.join("predicted.pgo"), rows).unwrap();
+}
+
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn staged_writes() {
+    let dir = workspace("staged-writes");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+class Recorder {
+    constructor() {
+        this.p=0
+        this.d=new DataView(new ArrayBuffer(40),2,32)
+    }
+    reserve(n) {
+        const end=this.p+n
+        if (this.d.byteLength<end) this.fail(end)
+    }
+    fail(n) { throw n }
+    small(x) { this.reserve(1); this.d.setUint8(this.p,x); this.p++ }
+    wide(x) { this.reserve(2); this.d.setInt16(this.p,x); this.p+=2 }
+    real(x) { this.reserve(8); this.d.setFloat64(this.p,x); this.p+=8 }
+    each(x) {
+        this.small(67)
+        if (Number.isSafeInteger(x)) this.wide(x)
+        else this.real(x)
+    }
+    batch(rows) { for (const row of rows) this.each(row) }
+}
+let r=new Recorder()
+r.batch([1,-7,2,3,4.25,5,6])
+console.log("bytes",r.p,r.d.getInt16(4),r.d.getUint8(12),r.d.getFloat64(13),r.d.getInt16(25))
+r.p=0
+let rows=[9,10,11]
+Object.defineProperty(rows,1,{get(){console.log("read",r.p);return -30}})
+r.batch(rows)
+console.log("values",r.p,r.d.getInt16(4))
+r.p=26
+try {r.batch([7,8,9])} catch(e){console.log("end",e,r.p,r.d.getInt16(30))}
+r.p=28
+try {r.batch([12,13])} catch(e){console.log("partial",e,r.p,r.d.getUint8(31))}
+r.p=0
+const save=DataView.prototype.setInt16
+DataView.prototype.setInt16=function(i,x) { console.log("replaced",i,x); throw 15 }
+try {r.batch([92])} catch(e){console.log("caught",e,r.p)}
+DataView.prototype.setInt16=save
+Object.defineProperty(r,"wide",{get(){console.log("method",r.p); throw 16}})
+try {r.batch([9])} catch(e){console.log("caught",e,r.p)}
+"#,
+    )
+    .unwrap();
+    profile(&dir);
+    let expected = compile(&dir, "empty");
+    let mode = "check-cursor";
+    assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |s| {
+        assert!(
+            s.contains("bytes 27 -7 67 4.25 6\nread 3\nvalues 9 -30"),
+            "{s}"
+        );
+        assert!(s.contains("end 33 32 8\npartial 34 32 67"), "{s}");
+        assert!(
+            s.contains("replaced 1 92\ncaught 15 1\nmethod 2\ncaught 16 2"),
+            "{s}"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "links a text writer with changing captures and compares every budget"]
+fn staged_text() {
+    let dir = workspace("staged-text");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function make(threshold,other){
+    function measure(s) {
+        const n=s.length
+        let size=0,i=0
+        while (i<n) {
+            let k=s.charCodeAt(i++)
+            if ((k & 0xffffff80) === 0) {size++;continue}
+            else size+=2
+        }
+        return size
+    }
+    function copy(s,out,start) {
+        const n=s.length
+        let at=start,i=0
+        while (i<n) {
+            let k=s.charCodeAt(i++)
+            if ((k & 0xffffff80) === 0) {out[at++]=k;continue}
+            else {out[at++]=233;out[at++]=k}
+        }
+    }
+    function choose(s,out,start) {
+        if(s.length>threshold) other(s,out,start)
+        else copy(s,out,start)
+    }
+    class Line {
+        constructor(){
+            this.i=0
+            this.dst=new Uint8Array(36)
+            this.dv=new DataView(this.dst.buffer)
+        }
+        reserve(n){const end=this.i+n;if(this.dv.byteLength<end)this.fail(end)}
+        fail(n){throw n}
+        byte(b){this.reserve(1);this.dv.setUint8(this.i,b);this.i++}
+        header(n){if(n<9)this.byte(92+n);else this.fail(n)}
+        label(s){
+            const n=measure(s)
+            this.reserve(3+n)
+            this.header(n)
+            choose(s,this.dst,this.i)
+            this.i+=n
+        }
+        labels(items){for(const item of items)this.label(item)}
+    }
+    return new Line()
+}
+function slow(s,out,start){out[start]=11}
+let a=make(5,slow),b=make(1,slow)
+a.labels(["ab","cd","ab","cd","xy","uv","WX"])
+b.labels(["cd","a","b","ø","x"])
+console.log("first",a.i,a.dst[0],a.dst[19],a.dst[20])
+console.log("other",b.i,b.dst[1],b.dst[4],b.dst[8],b.dst[9])
+a.i=29
+try{a.labels(["x","y","z"])}catch(e){console.log("short",e,a.i,a.dst[32])}
+a.i=0
+let saved=String.prototype.charCodeAt
+String.prototype.charCodeAt=function(i){console.log("char",i);return 81}
+a.labels(["w"])
+String.prototype.charCodeAt=saved
+console.log("letter",a.i,a.dst[1])
+"#,
+    )
+    .unwrap();
+    profile(&dir);
+    let expected = compile(&dir, "empty");
+    let mode = "check-cursor";
+    assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |s| {
+        assert!(
+            s.contains("first 21 94 87 88\nother 12 11 97 233 248"),
+            "{s}"
+        );
+        assert!(
+            s.contains("short 37 33 121\nchar 0\nchar 0\nletter 2 81"),
+            "{s}"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}

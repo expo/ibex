@@ -6,6 +6,21 @@ use super::*;
 const FIRST_OSR_SLICE: u32 = 1024;
 
 impl Vm {
+    /// Expose a global property on `globalThis` (used by host/tests to inject a `HostCap` or API).
+    pub fn set_global(&mut self, name: &str, val: Value) -> Result<(), VmError> {
+        let atom = self.roots.atoms.intern(name);
+        let g = self.roots.intrinsics.global_obj;
+        object::put_own_prop_unchecked(self, g, atom, val).map_err(|_| VmError::OutOfMemory)
+    }
+
+    pub fn get_global(&mut self, name: &str) -> Value {
+        let Some(atom) = self.roots.atoms.lookup(name) else {
+            return Value::UNDEFINED;
+        };
+        let g = self.roots.intrinsics.global_obj;
+        object::get_prop_by_atom(self, Value::from_object(g), atom)
+    }
+
     /// Invoke any callable JS `Value` via `[[Call]]` (rejecting class constructors).
     #[inline]
     pub fn call_value(
@@ -133,7 +148,7 @@ impl Vm {
                 } else {
                     let live_this = self.root_at(saved + 1);
                     if matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply) {
-                        self.continue_apply(|vm| {
+                        self.continue_after_effects(|vm| {
                             vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
                         })
                     } else {
@@ -397,7 +412,11 @@ impl Vm {
             } else {
                 self.state.aot_depth += 1;
                 let mut ret_raw = Value::UNDEFINED.raw();
+                #[cfg(feature = "aot-census")]
+                self.aot_census.enter(frame_ptr, mod_id, fn_id);
                 let st = unsafe { self.enter_aot_fn(aot, frame_ptr, &mut ret_raw) };
+                #[cfg(feature = "aot-census")]
+                self.aot_census.leave(st);
                 self.state.aot_depth -= 1;
                 if st == DISPATCH_OK {
                     self.state.return_val = Value(ret_raw);

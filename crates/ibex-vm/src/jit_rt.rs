@@ -84,8 +84,8 @@ pub fn fixed_intrinsic_slot(
 pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
-pub const JIT_HELPER_COUNT: usize = 60
-    + 10 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+pub const JIT_HELPER_COUNT: usize = 62
+    + 8 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -184,48 +184,51 @@ pub enum JitHelperId {
     TryIterNextRaw = 58,
     // @ref LLP 0032.002#2.4 — retain allocation order for forwarded rest arguments
     TryNewRestArray = 59,
+    // @ref LLP 0037.000#11 — linked objects require the same slots with or without JIT.
+    AsciiScan = 60,
+    ByteString = 61,
     #[cfg(feature = "jit")]
-    DeoptWithReason = 60,
+    DeoptWithReason = 62,
     #[cfg(feature = "jit")]
-    TryIterOpen = 61,
+    TryIterOpen = 63,
     #[cfg(feature = "jit")]
-    TryIterClose = 62,
+    TryIterClose = 64,
     #[cfg(feature = "jit")]
-    FilterKeys = 63,
+    FilterKeys = 65,
     #[cfg(feature = "jit")]
-    ComparePrefix = 64,
+    ComparePrefix = 66,
     #[cfg(feature = "jit")]
-    TryCollLookup = 65,
+    TryCollLookup = 67,
     #[cfg(feature = "jit")]
-    AppendStrings = 66,
+    AppendStrings = 68,
     #[cfg(feature = "jit")]
-    TryAwait = 67,
+    TryAwait = 69,
     #[cfg(feature = "jit")]
-    TryResolve = 68,
+    TryResolve = 70,
     #[cfg(feature = "jit")]
-    TryCreateDataProperty = 69,
+    TryCreateDataProperty = 71,
     #[cfg(feature = "jit")]
-    ConcatStrings = 70,
+    ConcatStrings = 72,
     #[cfg(feature = "jit")]
-    RegExpScan = 71,
+    RegExpScan = 73,
     #[cfg(feature = "jit")]
-    TryInstanceof = 72,
+    TryInstanceof = 74,
     // @ref LLP 0032.002#2.1 — probe a verified factory before initializing the frame.
     #[cfg(feature = "jit")]
-    InitFactory = 73,
+    InitFactory = 75,
     #[cfg(feature = "jit")]
-    TryOldBatch = 74,
+    TryOldBatch = 76,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    PositivePower = 75,
+    PositivePower = 77,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    ParentRun = 76,
+    ParentRun = 78,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    ParentEntry = 77,
+    ParentEntry = 79,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    PaidContinue = 78,
+    PaidContinue = 80,
     // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-    TryStoreSlot = 75,
+    TryStoreSlot = 77,
     // @ref LLP 0032.003#2.3 — append after the target-specific helpers.
     #[cfg(feature = "jit")]
     StringFold,
@@ -242,10 +245,6 @@ pub enum JitHelperId {
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     NullishScan,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-    AsciiScan,
-    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-    ByteString,
-    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     ByteReader,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     RestIndex,
@@ -257,7 +256,6 @@ pub enum JitHelperId {
 pub(crate) mod regexp_scan;
 #[cfg(feature = "jit")]
 mod scans;
-#[cfg(feature = "jit")]
 mod string_fold;
 #[cfg(feature = "jit")]
 mod batch;
@@ -779,12 +777,12 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
-    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(target_arch = "aarch64")]
     fn ibex_jit_compact_call_site(
         vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
         site: u64, out_ret: *mut u64, cv: u64, tv: u64, args: *const u64,
     ) -> i32;
-    #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(target_arch = "aarch64"))]
     fn ibex_jit_compact_call_noleaf(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -1020,9 +1018,9 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_compact_get_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_put_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_call_reg_noleaf as *const core::ffi::c_void),
-        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        #[cfg(target_arch = "aarch64")]
         SyncPtr(ibex_jit_compact_call_site as *const core::ffi::c_void),
-        #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
+        #[cfg(not(target_arch = "aarch64"))]
         SyncPtr(ibex_jit_compact_call_noleaf as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_construct as *const core::ffi::c_void),
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
@@ -1038,6 +1036,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(crate::jit_exit::ibex_jit_handle_exit as *const core::ffi::c_void),
         SyncPtr(ibex_try_iter_next_raw as *const core::ffi::c_void),
         SyncPtr(ibex_try_new_rest_array_fast as *const core::ffi::c_void),
+        SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
+        SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
         SyncPtr(ibex_jit_deopt_to_interp_with_reason as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
@@ -1093,10 +1093,6 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(scans::ibex_jit_append_method as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
-        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-        SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
-        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-        SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(byte_reader::read as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]

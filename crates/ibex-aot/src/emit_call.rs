@@ -2,17 +2,15 @@
 
 use super::*;
 
+#[path = "register_call.rs"]
+mod register_call;
+
 /// Resolve an offline PGO monomorphic callee `fn_id` for a call instruction at `(pc, len)`.
 pub(super) fn resolve_pgo_call_hint(ctx: &EmitCtx<'_>, pc: usize, len: usize) -> Option<u32> {
-    ctx.feedback
-        .and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len))
-        .filter(|cid| {
-            ctx.hints.compiled_fns.contains(cid)
-                && ctx
-                    .view
-                    .function_meta(*cid)
-                    .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
-        })
+    let id = ctx.feedback?.mono_callee(ctx.fa.fn_id, pc, len)?;
+    let flags = ctx.view.function_meta(id)?.flags;
+    (ctx.hints.compiled_fns.contains(&id) && flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
+        .then_some(id)
 }
 
 /// Prefer PGO-observed monomorphic callee over static name heuristics for guarded devirtualization.
@@ -101,7 +99,8 @@ pub(crate) fn infer_upval_fn_hints(
         ops: FnOps<'a>,
     }
 
-    if compiled_fns.is_empty() || !analyses.iter().flatten().any(|fa| fa.meta.num_upvalues > 0) {
+    if compiled_fns.is_empty()
+        || (!analyses.is_empty() && !analyses.iter().flatten().any(|fa| fa.meta.num_upvalues > 0)) {
         return BTreeMap::new();
     }
 
@@ -125,7 +124,7 @@ pub(crate) fn infer_upval_fn_hints(
     // that capture an upvalue for a child closure or write to a captured upvalue box.
     let mut hint_fns: Vec<HintFn<'_>> = Vec::new();
     for id in 0..nf {
-        if let Some(fa) = &analyses[id as usize] {
+        if let Some(Some(fa)) = analyses.get(id as usize) {
             let (mut has_capture, mut has_uv_write) = (false, false);
             for inst in &fa.insts {
                 classify_op(inst.op, fa.meta.num_upvalues, &mut has_capture, &mut has_uv_write);
@@ -697,7 +696,7 @@ fn emit_compact_call_site(
     let argc = arg_exprs.len();
     let arg = |i: usize| arg_exprs.get(i).map_or("ETAG_UNDEFINED", String::as_str);
     let hint_leaf = hint.filter(|id| !ctx.after_exit() && argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
-    let native = named_native::compact_native(ctx, inst_idx, arg_exprs);
+    let native = named_native::compact_native(ctx, inst_idx, arg_exprs, ctx.compact_calls && register_call::native_hint(ctx, inst_idx), register_call::route(ctx, inst_idx, argc));
     let pre_spill = hint_leaf.is_some() || native.is_some();
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
@@ -787,7 +786,7 @@ pub(super) fn emit_call(
         );
         return;
     }
-    let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = r{base};");
+    crate::push_strings::emit_call_head(out, ctx, inst_idx, base);
     let _ = writeln!(out, "      if (__builtin_expect((_cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
     let _ = writeln!(out, "          uint8_t *_cl = cage + (uint32_t)_cv; uint64_t _cw0; memcpy(&_cw0, _cl, 8);");
     let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_cw0 & 0xffu) == CELL_CLOSURE, 1)) {{");
@@ -826,6 +825,9 @@ pub(super) fn emit_call(
         let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
+    let direct = argc <= 4 && register_call::begin(
+        out, ctx, inst_idx, dst, &format!("r{this_r}"), &(0..argc).map(|i| base + 2 + i).collect::<Vec<_>>(), live_after, hint,
+    );
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
@@ -864,7 +866,8 @@ pub(super) fn emit_call(
         emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
         out.push('\n');
     }
-    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
+    // @ref LLP 0037.000.000#4 — the VM needs the call PC to unwind a suspended child.
+    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48) | ((uint64_t){len}u << 56);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->mod_id = vm->cur_module_id;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
@@ -874,21 +877,8 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
-    let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    if let Some(kid) = hint {
-        let _ = writeln!(out, "              if (__builtin_expect(_cfid == {kid}u && _cfm->aot_fn == {prefix}_fn_{kid}, 1)) {{ vm->aot_depth++; _cst = {prefix}_fn_{kid}(vm, _nxt, &_cret); vm->aot_depth--; }}");
-        let _ = writeln!(out, "              else if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    } else {
-        let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    }
-    let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
-    let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
-    let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cst != DISPATCH_OK, 0)) AOT_EXIT(_cst, {pc}u);");
-    let _ = write!(out, "              ");
-    ctx.reload(out, live_after);
-    out.push('\n');
-    let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    register_call::invoke_prepared(out, ctx, hint, pc, dst, live_after);
+    if direct { out.push_str("}\n"); }
     let _ = writeln!(out, "              }}");
     if indexed.is_some() || (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
@@ -913,6 +903,7 @@ pub(super) fn emit_call(
         }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
+            register_call::emit_route(out, ctx, inst_idx, usize::from(argc), dst, &format!("r{this_r}"));
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         }
     } else if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
@@ -947,6 +938,8 @@ pub(crate) fn emit_ordinary_call(
     live_after: RegSet,
     hint: Option<u32>,
 ) {
+    let region = ctx.regions.and_then(|rs| rs.at(ctx.fa.fn_id, pc));
+    if let Some(site) = region { site.begin(out, (ctx, inst_idx), dst, callee_expr, this_expr, args); }
     let prefix = ctx.prefix;
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
@@ -970,6 +963,7 @@ pub(crate) fn emit_ordinary_call(
             hint,
             ctx.compact_calls || loop_call,
         );
+        if region.is_some() { out.push_str("    } }\n"); }
         return;
     }
     let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = {callee_expr}, _tv = {this_expr};");
@@ -990,6 +984,7 @@ pub(crate) fn emit_ordinary_call(
         let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
         let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
         if let Some(lid) = hint_leaf {
+            crate::fast_leaf::projection::emit(out, ctx, inst_idx, lid);
             let _ = writeln!(out, "                  if (__builtin_expect(_cfid == {lid}u && vm->funcs[{lid}u].aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, vm->funcs[{lid}u].ics, _tv, {a0}, {a1}, {a2}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
         } else if use_inline_fl {
             let _ = writeln!(out, "                  switch (_cfid) {{");
@@ -1007,6 +1002,9 @@ pub(crate) fn emit_ordinary_call(
         let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
+    // @ref LLP 0004#indexed-buffer-walks — the walk can advance the child
+    // arguments. Its fallback enters the ordinary frame with that cursor.
+    let direct = walk.is_none() && register_call::begin(out, ctx, inst_idx, dst, "_tv", args, live_after, hint);
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
     let _ = writeln!(out, "              if (__builtin_expect((_cfm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) {{");
     let _ = writeln!(out, "              if (__builtin_expect(_cfm->code == NULL, 0)) {{");
@@ -1044,7 +1042,8 @@ pub(crate) fn emit_ordinary_call(
         emit_clear_dead(out, "fp->regs", ctx.fa.meta.num_regs as usize, live_after, ctx.prefix);
         out.push('\n');
     }
-    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48);");
+    // @ref LLP 0037.000.000#4 — the VM needs the call PC to unwind a suspended child.
+    let _ = writeln!(out, "              uint64_t _fmeta = (uint64_t)_cfid | ((uint64_t)_fregs << 32) | ((uint64_t){dst}u << 48) | ((uint64_t){len}u << 56);");
     let _ = writeln!(out, "              memcpy(&_nxt->fn_id, &_fmeta, 8); _nxt->argc = {argc}u; _nxt->mod_id = vm->cur_module_id;");
     let _ = writeln!(out, "              if (__builtin_expect(--budget == 0u, 0)) {{");
     let _ = writeln!(out, "                  vm->fp = _nxt; vm->cur_ip = _cfm->code;");
@@ -1054,24 +1053,11 @@ pub(crate) fn emit_ordinary_call(
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
-    let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    if let Some(kid) = hint {
-        let _ = writeln!(out, "              if (__builtin_expect(_cfid == {kid}u && _cfm->aot_fn == {prefix}_fn_{kid}, 1)) {{ vm->aot_depth++; _cst = {prefix}_fn_{kid}(vm, _nxt, &_cret); vm->aot_depth--; }}");
-        let _ = writeln!(out, "              else if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    } else {
-        let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    }
-    let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
-    let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
-    let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cst != DISPATCH_OK, 0)) AOT_EXIT(_cst, {pc}u);");
-    let _ = write!(out, "              ");
-    ctx.reload(out, live_after);
-    out.push('\n');
-    let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    register_call::invoke_prepared(out, ctx, hint, pc, dst, live_after);
     if walk.is_some() {
         let _ = writeln!(out, "              walk_done_{inst_idx}: ;");
     }
+    if direct { out.push_str("}\n"); }
     let _ = writeln!(out, "              }}");
     if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
@@ -1100,6 +1086,7 @@ pub(crate) fn emit_ordinary_call(
         }
         let _ = writeln!(out, "              else if ((_nbid >= 424u && _nbid <= 431u) || (_nbid >= 434u && _nbid <= 441u)) {{ if (ibex_try_call_dataview_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc <= 3 {
+            register_call::emit_route(out, ctx, inst_idx, argc, dst, "_tv");
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         }
     }
@@ -1121,6 +1108,7 @@ pub(crate) fn emit_ordinary_call(
     ctx.check_call(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
     let _ = writeln!(out, "      }} }}");
+    if region.is_some() { out.push_str("    } }\n"); }
 }
 
 /// Resolve a PGO or static monomorphic constructor `fn_id` for guarded `Construct` devirtualization.
@@ -1304,7 +1292,9 @@ pub(super) fn emit_call_prop(
     }
 
     let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
-    let get = if ctx.use_ool_helpers || fb_cold { "ibex_aot_get_callee" } else { "aot_get_callee" };
+    let get = if let Some(name) = crate::paths::methods::predicted(ctx, pc + len - 1) { name }
+        else if ctx.use_ool_helpers || fb_cold { "ibex_aot_get_callee" }
+        else if ctx.feedback.is_some() { "aot_profiled_method" } else { "aot_get_callee" };
     let lookup = if fb_cold { String::new() }
         else if named_native::static_method(atom_raw) {
             format!("!aot_native_own(cage, _cp_ov, &ics[{ic}u], &_cp_cv) && ")
@@ -1340,7 +1330,9 @@ pub(super) fn emit_call_prop(
           }}
       }}");
     }
+    let transaction = crate::transactions::open(out, ctx, pc, dst, args);
     crate::regexp_call::emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
+    if transaction { out.push_str("    } }\n"); }
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
         let _ = writeln!(out, "    }}");

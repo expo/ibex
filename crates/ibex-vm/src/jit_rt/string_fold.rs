@@ -4,6 +4,7 @@ use crate::builtin_ids::BuiltinId;
 use crate::collections::collections_builtins::is_intrinsic_native;
 use crate::object_fast::{FastOwnProp, fast_own_prop_desc};
 
+#[cfg(feature = "jit")]
 pub(super) unsafe extern "C" fn run(
     state: *mut VmState,
     fp: *const CallFrame,
@@ -39,6 +40,7 @@ fn native_char_code_at(vm: &Vm, frame: &CallFrame, id: u16) -> Option<()> {
     is_intrinsic_native(vm, method, BuiltinId::StringCharCodeAt).then_some(())
 }
 
+#[cfg(feature = "jit")]
 fn fold(
     vm: &mut Vm,
     frame: CallFrame,
@@ -109,7 +111,6 @@ fn fold(
 }
 
 // @ref LLP 0032.003#2.3 — the whole run must fit before the next fuel poll.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) unsafe extern "C" fn ascii_scan(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -120,7 +121,7 @@ pub(super) unsafe extern "C" fn ascii_scan(
     // recompile the general loop. Running out of fuel never counts as a miss.
     let mut reason = crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD;
     let result = {
-        // SAFETY: ordinary JIT entry on the active verified frame. Release
+        // SAFETY: ordinary native entry on the active verified frame. Release
         // the VM guard and all borrowed storage before any interpreter retry.
         let mut vm = unsafe { crate::slow::vm_from_state(state) };
         scan(&mut vm, unsafe { &*fp }, layout, &mut reason)
@@ -133,7 +134,6 @@ pub(super) unsafe extern "C" fn ascii_scan(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn scan(vm: &mut Vm, frame: &CallFrame, layout: u64, reason: &mut u8) -> Option<Value> {
     use ibex_heap::{CellHeader, CellKind};
 
@@ -174,7 +174,6 @@ fn scan(vm: &mut Vm, frame: &CallFrame, layout: u64, reason: &mut u8) -> Option<
     Some(value)
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn byte_span(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8> {
     use ibex_heap::{
         ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED, FLAG_TA_AUTO_LEN,
@@ -207,7 +206,6 @@ fn byte_span(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8> {
 }
 
 // @ref LLP 0032.003#2.3 — enter with the original frame, before allocating the private array.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) unsafe extern "C" fn byte_string(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -229,7 +227,6 @@ pub(super) unsafe extern "C" fn byte_string(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn captured_smi(vm: &Vm, frame: &CallFrame, slot: u8, cell: bool) -> Option<i32> {
     use ibex_heap::{CellHeader, CellKind, ClosureCell, UpvalCell};
     use ibex_value::SmallValue;
@@ -262,7 +259,6 @@ pub(super) fn captured_smi(vm: &Vm, frame: &CallFrame, slot: u8, cell: bool) -> 
     cell.value.as_smi()
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn collect_bytes(
     vm: &mut Vm,
     frame: &CallFrame,
@@ -270,7 +266,7 @@ fn collect_bytes(
     names: u64,
     reason: &mut u8,
 ) -> Option<Value> {
-    use ibex_heap::{CellHeader, CellKind, NativeFnCell, StringInlineCell, string_inline_size};
+    use ibex_heap::NativeFnCell;
 
     let [source, start, count, slot, kind, ascii, ..] = layout.to_le_bytes();
     // SAFETY: the selector accepts only input registers below the parameter count.
@@ -312,23 +308,73 @@ fn collect_bytes(
     if !is_intrinsic_native(vm, method, BuiltinId::StringFromCharCode) {
         return None;
     }
-    let size = string_inline_size(n as usize);
-    if vm.state.reg_stack_base.wrapping_add(n as usize) > vm.state.reg_stack_end
-        || size > vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize
-    {
-        return None;
-    }
     let src = byte_span(vm, read(source), offset as usize, n as usize)?;
     // SAFETY: the checked fixed view is backed by an unshared EPT allocation.
     // The nursery bump cannot collect or change the allocation.
     let bytes = unsafe { core::slice::from_raw_parts(src, n as usize) };
-    if ascii != 0 && !bytes.is_ascii() {
+    if ascii == 0 || bytes.is_ascii() {
+        return finish_collection(vm, bytes, n, n, reason);
+    }
+    if ascii != 2 {
         return None;
     }
-    // @ref LLP 0001#8 — the backedges use the slice, ReflectApply uses the reserve.
+    collect_utf8(vm, bytes, reason)
+}
+
+// @ref LLP 0037.000#178 — a proved conversion covers only complete,
+// canonical sequences. Invalid bytes retain the guest's own behavior.
+#[inline(never)]
+fn collect_utf8(vm: &mut Vm, bytes: &[u8], reason: &mut u8) -> Option<Value> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    let latin = text.chars().all(|c| c <= '\u{ff}');
+    // One code unit per input byte is an upper bound, even for pairs.
+    let mut out = [0u8; 256];
+    let mut count = 0;
+    if latin {
+        for c in text.chars() {
+            out[count] = c as u8;
+            count += 1;
+        }
+        finish_collection(vm, &out[..count], count as u32, count as u32, reason)
+    } else {
+        for unit in text.encode_utf16() {
+            out[count..count + 2].copy_from_slice(&unit.to_le_bytes());
+            count += 2;
+        }
+        finish_collection(
+            vm,
+            &out[..count],
+            count as u32 / 2,
+            text.chars().count() as u32,
+            reason,
+        )
+    }
+}
+
+fn finish_collection(
+    vm: &mut Vm,
+    bytes: &[u8],
+    units: u32,
+    steps: u32,
+    reason: &mut u8,
+) -> Option<Value> {
+    use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
+    let flags = if units as usize == bytes.len() {
+        0
+    } else {
+        FLAG_TWO_BYTE
+    };
+    let size = string_inline_size(bytes.len());
+    if vm.state.reg_stack_base.wrapping_add(units as usize) > vm.state.reg_stack_end
+        || size > vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize
+    {
+        return None;
+    }
+    // @ref LLP 0001#8 — each scalar takes one backedge from the slice.
+    // ReflectApply charges the reserve separately for each UTF-16 unit.
     let reserve = vm.state.fuel_remaining_u64;
-    let spent = vm.state.fuel_spent.checked_add(u64::from(n));
-    if n >= vm.state.fuel_budget_left || u64::from(n) > reserve || spent.is_none() {
+    let spent = vm.state.fuel_spent.checked_add(u64::from(units));
+    if steps >= vm.state.fuel_budget_left || u64::from(units) > reserve || spent.is_none() {
         *reason = crate::jit_exit::JIT_EXIT_REASON_FUEL;
         return None;
     }
@@ -339,17 +385,44 @@ fn collect_bytes(
     unsafe {
         let dst = vm.heap.ptr_to_raw(ptr).cast::<StringInlineCell>();
         dst.write(StringInlineCell {
-            header: CellHeader::new(CellKind::StringInline, 0, 0, n),
+            header: CellHeader::new(CellKind::StringInline, flags, 0, units),
             hash: 0,
-            byte_len: n,
+            byte_len: bytes.len() as u32,
         });
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(1).cast::<u8>(), bytes.len());
     }
     vm.state.nursery_ptr = vm.heap.nursery_ptr;
-    vm.state.fuel_budget_left -= n;
+    vm.state.fuel_budget_left -= steps;
     if reserve != u64::MAX {
-        vm.state.fuel_remaining_u64 -= u64::from(n);
+        vm.state.fuel_remaining_u64 -= u64::from(units);
     }
     vm.state.fuel_spent = spent;
     Some(Value::from_string(ptr))
+}
+
+// @ref LLP 0037.000#111 — no VM publication or recovery on a speculative miss.
+/// # Safety
+/// The linked caller supplies a live VM, three argument slots in a private
+/// frame, the verified collector layout and a writable result. No pointer
+/// may survive the attempt. The caller owns the allocation and fuel mark.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_try_collect_bytes(
+    state: *mut VmState,
+    fp: *const CallFrame,
+    layout: u64,
+    names: u64,
+    out: *mut u64,
+) -> i32 {
+    let mut reason = crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD;
+    let value = {
+        let mut vm = unsafe { crate::slow::vm_from_state(state) };
+        collect_bytes(&mut vm, unsafe { &*fp }, layout, names, &mut reason)
+    };
+    let Some(value) = value else {
+        return 0;
+    };
+    unsafe {
+        out.write(value.raw());
+    }
+    1
 }

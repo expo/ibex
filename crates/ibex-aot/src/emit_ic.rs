@@ -37,7 +37,26 @@ pub(crate) enum CseRole {
     Consumer(u8),
 }
 
+// @ref LLP 0037.000#165 — check the hit without invoking a getter twice.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ShapeLookup {
+    Legacy,
+    Getter,
+    Check,
+}
+
+impl ShapeLookup {
+    fn configured() -> Self {
+        match std::env::var("IBEX_AOT_IBEX4_SHAPES").as_deref() {
+            Ok("getter") => Self::Getter,
+            Ok("check-getter") => Self::Check,
+            _ => Self::Legacy,
+        }
+    }
+}
+
 pub(crate) struct GetByIdCsePlan {
+    lookup: ShapeLookup,
     pub num_slots: usize,
     pub(crate) private_slots: Vec<Option<u8>>,
     pub roles: Vec<Option<CseRole>>,
@@ -50,6 +69,7 @@ impl GetByIdCsePlan {
     fn empty(private_slots: Vec<Option<u8>>) -> Self {
         let n_insts = private_slots.len();
         Self {
+            lookup: ShapeLookup::configured(),
             num_slots: 0,
             private_slots,
             roles: vec![None; n_insts],
@@ -89,7 +109,12 @@ pub(crate) fn emit_cold_ic_helpers(
         "static inline int {prefix}_try_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *o, uint32_t sh, uint32_t ic, uint16_t atom_id, uint64_t *out_val) {{ return ibex_aot_try_mega_get_key(vm, cage, o, sh, ic, (vm->cur_module_id << 16) | (uint32_t)atom_id, out_val); }}"
     );
     let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) const IbexAotRegFn {prefix}_reg_fns[];");
-    let _ = writeln!(out, "#define {prefix}_compact_get_by_id ibex_aot_compact_get_by_id");
+    let reader = if crate::paths::reads().is_some() {
+        "ib4_get"
+    } else {
+        "ibex_aot_compact_get_by_id"
+    };
+    let _ = writeln!(out, "#define {prefix}_compact_get_by_id {reader}");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_id ibex_aot_compact_put_by_id");
     let _ = writeln!(out, "#define {prefix}_compact_get_by_val ibex_aot_compact_get_by_val");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_val ibex_aot_compact_put_by_val");
@@ -413,6 +438,7 @@ pub(crate) fn plan_get_by_id_cse(
     }
 
     GetByIdCsePlan {
+        lookup: ShapeLookup::configured(),
         num_slots,
         private_slots,
         roles,
@@ -429,23 +455,27 @@ fn emit_pic_entry_select(out: &mut String) {
 }
 
 /// Emit the inline PIC probe for a `GetById` in scope of `_o`, `_sh`, `_ic`, `_pic`, setting `_gv`
-/// and `_hit = 1`. Everything it does not handle falls through to `compact_get_by_id`.
+/// and `_hit` (1 for data, 2 for a getter to invoke). Misses use `compact_get_by_id`.
 /// Non-dict shapes cached in PICs (`!is_dict`, `object.rs`) never leave `SV_EMPTY` in defined
 /// slots (`delete` transitions to a dict shape before writing `SV_EMPTY`), so own-slot reads
 /// unpack directly without an `SV_EMPTY` check. Prototype holders may have dict shapes, but
 /// deleting from an `is_proto` shape bumps `proto_epoch`, so epoch-guarded prototype reads
 /// likewise never observe `SV_EMPTY`.
 fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_kind: Option<IcFeedbackKind>, set_cse: &str) {
+    let decode = match crate::paths::classes::reader(ctx, inst_idx) {
+        "unpack_sv" => "aot_unpack_field",
+        other => other,
+    };
     let inline_at = |out: &mut String, k: usize| {
-        let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[{k}].shape_id == _sh && (_pic->entries[{k}].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[{k}].slot < _ic, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[{k}].slot * 4u, 4); _gv = aot_unpack_field(cage, _sv); _hit = 1; }}");
+        let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[{k}].shape_id == _sh && (_pic->entries[{k}].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[{k}].slot < _ic, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[{k}].slot * 4u, 4); _gv = {decode}(cage, _sv); _hit = 1; }}");
     };
     if probes_own_key(fb_kind) {
         let _ = writeln!(out, "          uint64_t _key; memcpy(&_key, _pic, 8);");
-        let _ = writeln!(out, "          if (__builtin_expect(PIC_OWN_KEY(_hdr) == _key, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = aot_unpack_field(cage, _sv); _hit = 1; {set_cse} }}");
+        let _ = writeln!(out, "          if (__builtin_expect(PIC_OWN_KEY(_hdr) == _key, 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = {decode}(cage, _sv); _hit = 1; {set_cse} }}");
         // Large functions are limited by instruction cache misses: probe one entry and one kind.
         if !ctx.use_ool_helpers {
             let _ = writeln!(out, "          else if (((uint32_t)_hdr & 0xffu) == CELL_OBJECT) {{ {set_cse}");
-            emit_pic_rest(out, inst_idx);
+            emit_pic_rest(out, inst_idx, ctx.cse.lookup, decode);
             let _ = writeln!(out, "          }}");
         }
         return;
@@ -461,10 +491,10 @@ fn emit_pic_get_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, fb_k
         }
         Some(IcFeedbackKind::MonoProtoInline) => {
             let _ = writeln!(out, "          if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_PROTO_INLINE && (_pic->entries[0].kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
-            let _ = writeln!(out, "              uint32_t _sv; memcpy(&_sv, cage + _pic->entries[0].aux_u32 + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = aot_unpack_field(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              uint32_t _sv; memcpy(&_sv, cage + _pic->entries[0].aux_u32 + 16 + (size_t)_pic->entries[0].slot * 4u, 4); _gv = {decode}(cage, _sv); _hit = 1;");
             let _ = writeln!(out, "          }}");
         }
-        _ => emit_pic_rest(out, inst_idx),
+        _ => emit_pic_rest(out, inst_idx, ctx.cse.lookup, decode),
     }
 }
 
@@ -473,18 +503,36 @@ fn probes_own_key(fb_kind: Option<IcFeedbackKind>) -> bool {
     matches!(fb_kind, None | Some(IcFeedbackKind::MonoOwnInline))
 }
 
-fn emit_pic_rest(out: &mut String, inst_idx: usize) {
+fn emit_pic_rest(out: &mut String, inst_idx: usize, lookup: ShapeLookup, decode: &str) {
     emit_pic_entry_select(out);
     let _ = writeln!(out, "          if (__builtin_expect(_pe != NULL, 1)) {{");
     let _ = writeln!(out, "              uint32_t _ke = _pe->kind_epoch, _kd = _ke & 0xffu, _sl = _pe->slot, _sv;");
-    let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) {{ memcpy(&_sv, _o + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }}");
-    let _ = writeln!(out, "              if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) {{ memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }}");
+    // @ref LLP 0037.000.000#3 — the PIC describes the logical field.
+    // The current receiver decides which storage contains it.
+    if lookup != ShapeLookup::Legacy {
+        let _ = writeln!(out, "              if (_kd == PIC_OWN_INLINE || _kd == PIC_OWN_OVERFLOW) {{
+                  _sv = aot_read_own_sv(cage, _o, _ic, _sl + (_kd == PIC_OWN_OVERFLOW ? _pe->aux_u32 : 0u));
+                  if (_sv != SV_EMPTY) goto L_sv_{inst_idx};
+              }}");
+        out.push_str("              else if (_ke == ((vm->proto_epoch << 8) | PIC_PROTO_GETTER)) {
+                  const uint8_t *_holder = cage + _pe->aux_u32;
+                  uint32_t _ac = aot_read_own_sv(cage, _holder, rd_u32(_holder) >> 16, _sl);
+                  if ((_ac & STAG_MASK) == STAG_CELL) {
+                      uint32_t _get = rd_u32(cage + (_ac & ~STAG_MASK) + 16u);
+                      if ((_get & STAG_MASK) == STAG_OBJECT) { _hit = 2; _gv = PTAG_OBJECT | _get; }
+                      else if (_get == SV_UNDEFINED) _hit = 1;
+                  }
+              }\n");
+    } else {
+        let _ = writeln!(out, "              if (__builtin_expect(_kd == PIC_OWN_INLINE && _sl < _ic, 1)) {{ memcpy(&_sv, _o + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }}");
+        let _ = writeln!(out, "              if (_kd == PIC_OWN_OVERFLOW && _ic == _pe->aux_u32) {{ uint32_t _ov, _ovl; memcpy(&_ov, _o + 8, 4); memcpy(&_ovl, cage + _ov + 8, 4); if (__builtin_expect(_ov != 0u && _sl < _ovl, 1)) {{ memcpy(&_sv, cage + _ov + 16 + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }}");
+    }
     // @ref LLP 0004#implementation-status-2026-12-02 — inline epoch-guarded prototype data reads
     let _ = writeln!(out, "              else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{ memcpy(&_sv, cage + _pe->aux_u32 + OFF_OBJ_SLOTS + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }}");
     let _ = writeln!(out, "              else if (_kd == PIC_PROTO_OVERFLOW && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{ uint32_t _ov, _ovl; memcpy(&_ov, cage + _pe->aux_u32 + OFF_OBJ_OVERFLOW, 4); if (_ov != 0u) {{ memcpy(&_ovl, cage + _ov + OFF_SVA_LEN, 4); if (_sl < _ovl) {{ memcpy(&_sv, cage + _ov + OFF_SVA_SLOTS + (size_t)_sl * 4u, 4); goto L_sv_{inst_idx}; }} }} }}");
     let _ = writeln!(out, "              else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) _hit = 1;");
     // Shared unpack tail for own and prototype data loads; a flag would stay in the hot path.
-    let _ = writeln!(out, "              if (0) {{ L_sv_{inst_idx}: _gv = aot_unpack_field(cage, _sv); _hit = 1; }}");
+    let _ = writeln!(out, "              if (0) {{ L_sv_{inst_idx}: _gv = {decode}(cage, _sv); _hit = 1; }}");
     let _ = writeln!(out, "          }}");
 }
 
@@ -569,6 +617,12 @@ pub(crate) fn emit_get_by_id(
     } else {
         let _ = writeln!(out, "    {{ int _hit = 0; uint64_t _gv = ETAG_UNDEFINED;");
         if let Some(CseRole::Consumer(slot)) = role {
+            if ctx.cse.lookup != ShapeLookup::Legacy {
+                let _ = writeln!(out, "      if (!_cse_hdr_{slot} && (r{obj} & PTAG_MASK) == PTAG_OBJECT) {{
+          _cse_o_{slot} = cage + (uint32_t)r{obj};
+          if (*_cse_o_{slot} == CELL_OBJECT) memcpy(&_cse_hdr_{slot}, _cse_o_{slot}, 8);
+      }}");
+            }
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
             let _ = writeln!(out, "          const uint8_t *_o = _cse_o_{slot}; uint64_t _hdr = _cse_hdr_{slot}; uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16; const Pic4 *_pic = &ics[{ic}u];");
             emit_pic_get_probe(out, ctx, inst_idx, fb_kind, "");
@@ -599,6 +653,13 @@ pub(crate) fn emit_get_by_id(
             let _ = writeln!(out, "          uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16; const Pic4 *_pic = &ics[{ic}u];");
             emit_pic_get_probe(out, ctx, inst_idx, fb_kind, &set_cse);
             let _ = writeln!(out, "      }} }}");
+        }
+        if ctx.cse.lookup == ShapeLookup::Check {
+            let _ = writeln!(out, "      if (_hit) {{
+          uint64_t _probe = ETAG_UNDEFINED;
+          int _kind = ibex_aot_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_probe);
+          if (_kind != _hit || _probe != _gv) __builtin_trap();
+      }}");
         }
         // A method call places its receiver immediately after its callee.
         // This is a profitability hint. The getter probe proves the read.
@@ -777,12 +838,13 @@ pub(crate) fn emit_put_global_by_id(
 }
 
 /// Load `_cr` from element `_idx` of the dense array at `_o` (header `_oh`), setting `_gbv_hit = 1`.
-pub(crate) fn emit_dense_array_load(out: &mut String) {
+pub(crate) fn emit_dense_array_load(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize) {
+    let decode = crate::paths::classes::reader(ctx, inst_idx);
     let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_oh & 0xffu) == CELL_ARRAY && _idx < (uint32_t)(_oh >> 32), 1)) {{");
     let _ = writeln!(out, "              uint32_t _st, _sl; memcpy(&_st, _o + 12, 4); memcpy(&_sl, cage + _st + 8, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_st != 0u && _idx < _sl, 1)) {{");
     let _ = writeln!(out, "                  if (((uint32_t)_oh >> 16) == 0u) {{ double _dv; memcpy(&_dv, cage + _st + 16 + (size_t)_idx * 8u, 8); _cr = f64_to_u64(_dv); _gbv_hit = 1; }}");
-    let _ = writeln!(out, "                  else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_idx * 4u, 4); if (__builtin_expect(_sv != SV_EMPTY, 1)) {{ _cr = unpack_sv(cage, _sv); _gbv_hit = 1; }} }}");
+    let _ = writeln!(out, "                  else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t)_idx * 4u, 4); if (__builtin_expect(_sv != SV_EMPTY, 1)) {{ _cr = {decode}(cage, _sv); _gbv_hit = 1; }} }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
 }
@@ -865,7 +927,7 @@ fn emit_array_probe(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, obj: u
     let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_OBJECT){key_is_num}, 1)) {{");
     let _ = writeln!(out, "          const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8); double _kd = u64_to_f64(r{key});");
     let _ = writeln!(out, "          if (__builtin_expect(_kd >= 0.0 && _kd <= 2147483647.0, 1)) {{ uint32_t _idx = (uint32_t)(int32_t)_kd; if (__builtin_expect((double)(int32_t)_idx == _kd, 1)) {{");
-    emit_dense_array_load(out);
+    emit_dense_array_load(out, ctx, inst_idx);
     let _ = writeln!(out, "          }} }}");
     let _ = writeln!(out, "      }}");
 }
@@ -884,7 +946,9 @@ fn emit_get_by_val_generic(
 ) {
     let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED;");
     let mut miss = format!("!{}_compact_get_by_val(vm, cage, r{obj}, r{key}, &_cr)", ctx.prefix);
-    if inline_array {
+    if let Some(probe) = crate::paths::indexed::probe(ctx, inst_idx) {
+        miss = format!("!{probe}(vm,cage,r{obj},r{key},&_cr) && {miss}");
+    } else if inline_array {
         emit_array_probe(out, ctx, inst_idx, obj, key);
         miss = format!("!_gbv_hit && {miss}");
     }
@@ -980,6 +1044,25 @@ pub(crate) fn emit_array_push(
     let _ = writeln!(out, " }}");
 }
 
+impl EmitCtx<'_> {
+    pub(crate) fn reset_after_region(&self, out: &mut String) {
+        // An interior exit can skip a header producer in ordinary code.
+        for slot in 0..self.cse.num_slots {
+            let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
+        }
+        // Direct exits also bypass the jump-site resets for adjacent loops.
+        for id in 0..self.glicm_plan.loops.len() {
+            let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
+        }
+        for id in 0..self.ta_plan.loops.len() {
+            let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
+        }
+        for id in 0..self.dv_plan.loops.len() {
+            let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
+        }
+    }
+}
+
 /// @ref LLP 0004#proxy-reads — publish live inputs and fuel before
 /// calling this. A transfer must materialize any deferred captures.
 pub(crate) fn emit_proxy_read(out: &mut String, ctx: &EmitCtx<'_>, pc: usize, obj: u8) {
@@ -1001,7 +1084,7 @@ pub(crate) fn emit_get_by_idx(
 ) {
     let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; uint32_t _idx = {idx}u; int _gbv_hit = 0;");
     let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8);");
-    emit_dense_array_load(out);
+    emit_dense_array_load(out, ctx, inst_idx);
     // @ref LLP 0004#indexed-buffer-walks — share dynamic indexing's checked
     // typed-array load without inlining every element kind at each site.
     let _ = writeln!(out, "          if ((uint8_t)_oh == CELL_TYPED_ARRAY && _idx < (uint32_t)(_oh >> 32)) _gbv_hit = ibex_aot_compact_get_by_val(vm, cage, r{obj}, f64_to_u64({idx}.0), &_cr);");

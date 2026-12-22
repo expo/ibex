@@ -28,8 +28,84 @@ fn remainder(a: &mut Arm64Asm<'_>, out: u32, lhs: u32, divisor: u32, slow: Label
     a.fsub_d(out, lhs, D_SCR1);
 }
 
+// @ref LLP 0037.000#22 — measure the lookup separately from its consumer.
+#[cfg(not(feature = "jit"))]
+#[derive(PartialEq)]
+pub(super) enum ArrayCheck { Off, Lookup, Full }
+
+#[cfg(not(feature = "jit"))]
+pub(super) fn array_check() -> ArrayCheck {
+    match std::env::var("IBEX_AOT_ARRAY_CHECK").as_deref() {
+        Ok("lookup") => ArrayCheck::Lookup,
+        Ok("1") => ArrayCheck::Full,
+        _ => ArrayCheck::Off,
+    }
+}
+
 impl Arm64Emitter<'_> {
-    fn fp_operand(&mut self, val: ValId, scratch: u32) -> u32 {
+    pub(super) fn fp_destination(&self, dst: ValId) -> u32 {
+        match self.lir.val_loc[dst.0 as usize] {
+            Loc::FpReg(reg) => ALLOC_FP[reg as usize],
+            _ => D_SCR0,
+        }
+    }
+
+    // @ref LLP 0037.000#17 — fold the record stride and field into
+    // their consumers. Avoid scratch copies for register operands.
+    pub(super) fn word_binary(&mut self, dst: ValId, op: IntBinOp, lhs: ValId, rhs: ValId) {
+        let left = self.gp_operand(lhs, X_SCR0);
+        let out = match self.lir.val_loc[dst.0 as usize] {
+            Loc::GpReg(r) => ALLOC_GP[r as usize],
+            _ => X_SCR0,
+        };
+        let k = match self.hir.inst(rhs).op {
+            HirOp::ConstI32(k) => Some(k as u32),
+            _ => None,
+        };
+        let mut a = Arm64Asm::new(&mut self.buf);
+        match (op, k) {
+            (IntBinOp::Add, Some(n @ 0..4096)) => a.add_w_imm(out, left, n),
+            (IntBinOp::Sub, Some(n @ 0..4096)) => a.sub_w_imm(out, left, n),
+            (IntBinOp::Shl, Some(n)) if n & 31 != 0 => a.lsl_w_imm(out, left, n & 31),
+            (IntBinOp::Shr, Some(n)) => a.asr_w_imm(out, left, n & 31),
+            (IntBinOp::UShr, Some(n)) => a.lsr_w_imm(out, left, n & 31),
+            _ => {
+                let right = self.gp_operand(rhs, X_SCR1);
+                let mut a = Arm64Asm::new(&mut self.buf);
+                match op {
+                    IntBinOp::Add => a.add_w(out, left, right),
+                    IntBinOp::Sub => a.sub_w(out, left, right),
+                    IntBinOp::Mul => a.mul_w(out, left, right),
+                    IntBinOp::BitAnd => a.and_w(out, left, right),
+                    IntBinOp::BitOr => a.orr_w(out, left, right),
+                    IntBinOp::BitXor => a.eor_w(out, left, right),
+                    IntBinOp::Shl => a.lslv_w(out, left, right),
+                    IntBinOp::Shr => a.asrv_w(out, left, right),
+                    IntBinOp::UShr => a.lsrv_w(out, left, right),
+                }
+            }
+        }
+        self.store_gp(dst, out);
+    }
+
+    pub(super) fn word_to_f64(&mut self, dst: ValId, val: ValId, unsigned: bool) {
+        let src = if let Loc::GpReg(reg) = self.lir.val_loc[val.0 as usize] {
+            ALLOC_GP[reg as usize]
+        } else {
+            self.load_gp(X_SCR0, val);
+            X_SCR0
+        };
+        let out = self.fp_destination(dst);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if unsigned {
+            a.ucvtf_d_w(out, src);
+        } else {
+            a.scvtf_d_w(out, src);
+        }
+        self.store_fp(dst, out);
+    }
+
+    pub(super) fn fp_operand(&mut self, val: ValId, scratch: u32) -> u32 {
         if let Loc::FpReg(reg) = self.lir.val_loc[val.0 as usize] {
             ALLOC_FP[reg as usize]
         } else {
@@ -42,10 +118,7 @@ impl Arm64Emitter<'_> {
     pub(super) fn float_binary(&mut self, dst: ValId, op: NumBinOp, left: ValId, right: ValId) {
         let lhs = self.fp_operand(left, D_SCR0);
         let rhs = self.fp_operand(right, D_SCR1);
-        let out = match self.lir.val_loc[dst.0 as usize] {
-            Loc::FpReg(reg) => ALLOC_FP[reg as usize],
-            _ => D_SCR0,
-        };
+        let out = self.fp_destination(dst);
         let mut a = Arm64Asm::new(&mut self.buf);
         match op {
             NumBinOp::Add => a.fadd_d(out, lhs, rhs),
@@ -66,8 +139,16 @@ impl Arm64Emitter<'_> {
                     });
                 a.mov_x(0, X_VM);
                 a.mov_imm64(1, 4);
-                a.fmov_x_d(2, lhs);
-                a.fmov_x_d(3, rhs);
+                // @ref LLP 0001#3.1 — a Float64Array may supply any
+                // NaN payload. SlowNumBinop expects two tagged numbers.
+                for (reg, fp) in [(2, lhs), (3, rhs)] {
+                    let ok = a.buf.new_label();
+                    a.fmov_x_d(reg, fp);
+                    a.fcmp_d(fp, fp);
+                    a.b_cond(ArmCond::Vc, ok);
+                    a.mov_imm64(reg, VAL_CANONICAL_NAN);
+                    a.buf.bind(ok);
+                }
                 self.emit_call_helper(JitHelperId::SlowNumBinop);
                 let mut a = Arm64Asm::new(&mut self.buf);
                 a.fmov_d_x(out, 0);
@@ -193,22 +274,101 @@ fn remainder_handles_fractional_dividends_and_preserves_input_on_miss() {
     }
 }
 
-#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 impl Arm64Emitter<'_> {
-    // @ref LLP 0032.003#2.3 — GuardNativeFn checked the callee. The
-    // noncollecting helper accepts only a number. The two scratch words
+    pub(super) fn numeric_add(&mut self, dst: ValId, lhs: ValId, rhs: ValId, deopt: u32) {
+        // On a type miss resume at the addition
+        // with both evaluated operands, so the callee runs exactly once.
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, lhs);
+        self.load_gp(X_SCR1, rhs);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR2, VAL_FIRST_TAG_BITS);
+        for reg in [X_SCR0, X_SCR1] {
+            a.cmp_x(reg, X_SCR2);
+            a.b_cond(ArmCond::Cs, miss);
+        }
+        a.fmov_d_x(D_SCR0, X_SCR0);
+        a.fmov_d_x(D_SCR1, X_SCR1);
+        a.fadd_d(D_SCR0, D_SCR0, D_SCR1);
+        a.fmov_x_d(X_SCR0, D_SCR0);
+        // Never publish NaN bits that alias a tag.
+        a.cmp_x(X_SCR0, X_SCR2);
+        a.b_cond(ArmCond::Cs, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    // @ref LLP 0037.000#22 — the low word of this guarded result
+    // is the branch input. Other uses and recovery still see a tagged Boolean.
+    #[cfg(not(feature = "jit"))]
+    pub(super) fn array_truth(&mut self, dst: ValId, val: ValId) -> bool {
+        if !matches!(self.hir.inst(val).op, HirOp::CallBuiltinOp { bid, .. }
+            if u32::from(bid) == BID_ARRAY_IS_ARRAY) || array_check() != ArrayCheck::Full
+        {
+            return false;
+        }
+        const { assert!(VAL_ETAG_FALSE as u32 == 0 && VAL_ETAG_TRUE as u32 == 1) }
+        let src = self.gp_operand(val, X_SCR0);
+        Arm64Asm::new(&mut self.buf).mov_w(X_SCR0, src);
+        self.store_gp(dst, X_SCR0);
+        true
+    }
+
+    // @ref LLP 0037.000#22 — match inline_try_array_is_array. The
+    // original call handles proxies, including nested and revoked ones.
+    #[cfg(not(feature = "jit"))]
+    fn array_test(&mut self, dst: ValId, arg: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let done = self.buf.new_label();
+        let value = self.gp_operand(arg, X_SCR1);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR0, VAL_ETAG_FALSE);
+        a.cmp_pointer_tag(value, X_SCR2, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, done);
+        a.cbz_w(value, miss);
+        a.add_x_uxtw(X_SCR2, X_CAGE, value);
+        a.ldrb_w(X_SCR2, X_SCR2, 0);
+        a.cmp_w_imm(X_SCR2, ibex_heap::CellKind::Proxy as u32);
+        a.b_cond(ArmCond::Eq, miss);
+        a.ldr_w(X_SCR3, X_VM, VM_OFF_ARRAY_PROTO as u32);
+        a.cmp_w_imm(X_SCR2, u32::from(CELL_ARRAY));
+        // A real array sets Z directly. Otherwise compare with Array.prototype.
+        a.ccmp_w(value, X_SCR3, 4, ArmCond::Ne);
+        a.cset_w(X_SCR2, ArmCond::Eq);
+        a.orr_x(X_SCR0, X_SCR0, X_SCR2);
+        a.buf.bind(done);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    // @ref LLP 0032.003#2.3 — The caller checked the live callee. The
+    // noncollecting helper declines coercions and revoked proxies. The scratch words
     // hold separate input and output slots below the first spill.
-    pub(super) fn unary_log(&mut self, dst: ValId, arg: ValId, deopt: u32) {
-        #[cfg(test)]
+    pub(super) fn unary_probe(
+        &mut self,
+        dst: ValId,
+        receiver: Option<ValId>,
+        arg: ValId,
+        bid: u16,
+        deopt: u32,
+    ) {
+        #[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         LOG_EMITTED.set(true);
+        #[cfg(not(feature = "jit"))]
+        if u32::from(bid) == BID_ARRAY_IS_ARRAY && array_check() == ArrayCheck::Full {
+            return self.array_test(dst, arg, deopt);
+        }
         let miss = self.alloc_deopt_stub(deopt);
         self.load_gp(3, arg);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.str_x(3, X_SP, 8);
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
-        a.mov_imm64(2, ibex_vm::builtin_ids::BuiltinId::MathLog as u64);
-        a.mov_imm64(3, VAL_ETAG_UNDEFINED);
+        a.mov_imm64(2, u64::from(bid));
+        if let Some(receiver) = receiver {
+            self.load_gp(3, receiver);
+        } else {
+            a.mov_imm64(3, VAL_ETAG_UNDEFINED);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
         a.add_x_imm(4, X_SP, 8);
         a.mov_imm64(5, 1);
         a.add_x_imm(6, X_SP, 0);

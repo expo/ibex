@@ -476,10 +476,43 @@ pub(crate) fn lower_get_by_val(
     hir.emit(bb, pc, ValueType::ANY_TAGGED, op)
 }
 
+// @ref LLP 0037.000#from-bytecode-to-a-plan — names choose a guard, never prove its result.
+// Both lookups remain observable and the call checks the saved callee after argument evaluation.
+pub(crate) fn predict_unary_builtin(
+    cfg: &crate::build::BuildConfig,
+    hir: &HirFunction,
+    view: &ModuleView<'_>,
+    callee: ValId,
+) -> Option<u32> {
+    if !cfg.predict_unary_builtins {
+        return None;
+    }
+    let HirOp::GetById { obj, atom, .. } = hir.inst(callee).op else { return None };
+    unary_property(hir, view, obj, atom)
+}
+
+fn unary_property(hir: &HirFunction, view: &ModuleView<'_>, obj: ValId, atom: u16) -> Option<u32> {
+    let HirOp::GetGlobalById { atom: global, .. } = hir.inst(obj).op else { return None };
+    let owner = view.string_to_rust(u32::from(global))?;
+    let name = view.string_to_rust(u32::from(atom))?;
+    if owner != "Math" {
+        return (!cfg!(feature = "jit") && owner == "Array" && name == "isArray")
+            .then_some(crate::abi::BID_ARRAY_IS_ARRAY);
+    }
+    match name.as_str() {
+        "log" => Some(ibex_vm::builtin_ids::BuiltinId::MathLog as u32),
+        "sqrt" => Some(crate::abi::BID_MATH_SQRT),
+        "abs" => Some(crate::abi::BID_MATH_ABS),
+        "floor" => Some(crate::abi::BID_MATH_FLOOR),
+        _ => None,
+    }
+}
+
 // @ref LLP 0032.003#2.3 — the target can change between lookup and call.
 // Keep the original argument and receiver in the recovery map for coercion.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lower_unary_math(
+pub(crate) fn lower_unary_builtin(
+    predict: bool,
     hir: &mut HirFunction,
     bb: BlockId,
     pc: u32,
@@ -490,14 +523,15 @@ pub(crate) fn lower_unary_math(
     deopt: u32,
 ) -> Option<ValId> {
     use crate::abi::{BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT};
-    let log = cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+    let log = (predict || cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")))
         && bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u32
         && std::env::var_os("IBEX_JIT_NO_ARM_LOG").is_none();
-    if !log && !matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT) {
+    let is_array = predict && !cfg!(feature = "jit") && bid == crate::abi::BID_ARRAY_IS_ARRAY;
+    if !log && !is_array && !matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT) {
         return None;
     }
     hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: callee, builtin_id: bid, deopt });
-    let op = if log {
+    let op = if log || is_array {
         let arg = ensure_tagged(hir, bb, pc, arg);
         HirOp::CallBuiltinOp { bid: bid as u16, args: vec![arg], dst_bc_reg: dst, bc_pc: pc, deopt }
     } else {
@@ -509,7 +543,8 @@ pub(crate) fn lower_unary_math(
         };
         HirOp::BoxF64(hir.emit(bb, pc, ValueType::UNBOXED_F64, op))
     };
-    Some(hir.emit(bb, pc, ValueType::TAGGED_NUMBER, op))
+    let ty = if is_array { ValueType::TAGGED_BOOL } else { ValueType::TAGGED_NUMBER };
+    Some(hir.emit(bb, pc, ty, op))
 }
 
 /// Specialize calls to known scalar math builtins.
@@ -775,8 +810,7 @@ pub(crate) fn lower_call_prop1(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
     snap: &FeedbackSnapshot,
-    specialize_str_char_code: bool,
-    specialize_math: bool,
+    cfg: &crate::build::BuildConfig,
     bb: BlockId,
     pc: u32,
     post_pc: u32,
@@ -788,7 +822,33 @@ pub(crate) fn lower_call_prop1(
     deopt: u32,
 ) -> ValId {
     use crate::abi::{BID_ARRAY_PUSH, BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT};
+    let specialize_math = cfg.specialize_math;
+    let specialize_str_char_code = cfg.specialize_str_char_code;
+    // @ref LLP 0037.000#three-ways-past-a-miss — the fused read can be retried
+    // only on the arm64 path whose probe exits before invoking an accessor.
+    if specialize_math && cfg.predict_unary_builtins && !cfg!(feature = "jit")
+        && let Some(bid) = unary_property(hir, view, obj_val, atom)
+        && (bid != ibex_vm::builtin_ids::BuiltinId::MathLog as u32
+            || std::env::var_os("IBEX_JIT_NO_ARM_LOG").is_none())
+    {
+        let nf = hir.emit(bb, pc, ValueType::ANY_TAGGED, HirOp::GetById {
+            obj: obj_val, atom, ic, dst_bc_reg: dst, bc_pc: pc, post_pc, deopt,
+        });
+        if let Some(value) = lower_unary_builtin(true, hir, bb, pc, nf, bid, a0_val, dst, deopt) {
+            return value;
+        }
+    }
     let prop_name = view.string_to_rust(atom as u32);
+    if cfg.predict_unary_builtins && !cfg!(feature = "jit") {
+        match prop_name.as_deref() {
+            Some("charCodeAt") => hir.char_code_at_atom = Some(atom),
+            // @ref LLP 0037.000#20 — the name predicts a guard, never a membership result.
+            Some("has") if std::env::var("IBEX_AOT_SET_HAS").as_deref() == Ok("1") => {
+                hir.set_has_atom = Some(atom);
+            }
+            _ => {}
+        }
+    }
     if specialize_str_char_code
         && prop_name.as_deref() == Some("charCodeAt")
         && let Some(&IcHint::StringMethod { proto_mutation_epoch }) = snap.ic_hints.get(&ic)
@@ -1151,3 +1211,64 @@ pub(crate) fn guarded_inputs(
 #[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
 #[path = "build_calls_tests.rs"]
 mod tests;
+
+// @ref LLP 0037.000#28 — one predicate for repeated calls and for
+// calls reached through a checked global binding in a view loop.
+#[cfg(not(feature = "jit"))]
+pub(crate) fn squares_enabled() -> bool {
+    std::env::var_os("IBEX_AOT_NO_ARM_SQUARE").is_none()
+        && std::env::var_os("IBEX_AOT_NO_ARM_SQUARE_GVN").is_none()
+}
+
+#[cfg(not(feature = "jit"))]
+pub(crate) fn square_inputs(hir: &HirFunction, i: &crate::hir::HirInst) -> Option<[ValId; 2]> {
+    let HirOp::Call { args, deopt, bc_pc, .. } = &i.op else { return None };
+    let &[base, exponent] = args.as_slice() else { return None };
+    let HirOp::BoxF64(x) = hir.inst(base).op else { return None };
+    let HirOp::BoxF64(y) = hir.inst(exponent).op else { return None };
+    (!i.dead && hir.deopts[*deopt as usize].bc_pc == *bc_pc
+        && matches!(hir.inst(y).op, HirOp::ConstF64(bits) if bits == 2.0f64.to_bits()))
+        .then_some([x, y])
+}
+
+// @ref LLP 0037.000#16 — predict a saved square only for repeated numeric
+// calls. Each guard initially owns the original call snapshot, after
+// argument evaluation. GVN can then remove redundant guards on the
+// same immutable native cell.
+#[cfg(not(feature = "jit"))]
+pub(crate) fn repeated_squares(hir: &mut HirFunction) {
+    if hir.has_exc_handlers || !squares_enabled() {
+        return;
+    }
+    let candidate = |hir: &HirFunction, i: &crate::hir::HirInst| {
+        let HirOp::Call { callee, deopt, bc_pc, .. } = i.op else { return None };
+        let [x, y] = square_inputs(hir, i)?;
+        Some((callee, deopt, bc_pc, x, y))
+    };
+    let mut counts = std::collections::BTreeMap::<_, usize>::new();
+    for i in &hir.insts {
+        if let Some((callee, ..)) = candidate(hir, i) {
+            *counts.entry(callee.0).or_default() += 1;
+        }
+    }
+    if counts.values().all(|n| *n < 2) {
+        return;
+    }
+    for bi in 0..hir.blocks.len() {
+        let bb = hir.blocks[bi].id;
+        let ids = std::mem::take(&mut hir.blocks[bi].insts);
+        for id in ids {
+            let idx = id.0 as usize;
+            if let Some((callee, deopt, pc, x, y)) = candidate(hir, &hir.insts[idx])
+                && counts[&callee.0] > 1
+            {
+                let square = try_lower_known_math_call(
+                    hir, bb, pc, callee, Some(BID_MATH_POW), &[x, y], deopt,
+                ).expect("two numeric arguments and literal exponent two");
+                hir.insts[idx].op = HirOp::BoxF64(square);
+                hir.insts[idx].ty = ValueType::TAGGED_NUMBER;
+            }
+            hir.blocks[bi].insts.push(id);
+        }
+    }
+}

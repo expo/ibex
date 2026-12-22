@@ -291,7 +291,7 @@ int ibex_try_array_hof_fast(
         if (cfm->aot_fn != NULL) {
             vm->aot_depth++;
             vm->fuel_budget_left = budget;
-            st = cfm->aot_fn(vm, cb_fp, &cb_res);
+            st = IBEX_CALL_AOT(cfm->aot_fn, vm, cb_fp, &cb_res);
             vm->aot_depth--;
             budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT

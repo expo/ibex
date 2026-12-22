@@ -61,6 +61,31 @@ fn try_alloc_iterable_vec<T>(vm: &mut Vm, len: usize) -> Result<Vec<T>, Value> {
     Ok(v)
 }
 
+/// @ref LLP 0028.002#2.2 — the complete output is rooted. We can
+/// reclaim dead cells before the bounded copy without advancing the
+/// iterator again. Direct storage readers hold raw pointers and cannot.
+fn finish_rooted_iterable(
+    vm: &mut Vm,
+    saved: usize,
+    base: usize,
+    count: usize,
+) -> Result<Vec<Value>, Value> {
+    let bytes = count.saturating_mul(core::mem::size_of::<Value>());
+    if bytes <= vm.heap.max_heap_bytes
+        && bytes > vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes())
+        && vm.collect_for_aux().is_err()
+    {
+        vm.pop_roots(saved);
+        return Err(Value::UNDEFINED);
+    }
+    let result = try_alloc_iterable_vec(vm, count).map(|mut values| {
+        values.extend_from_slice(&vm.roots.handles[base..base + count]);
+        values
+    });
+    vm.pop_roots(saved);
+    result
+}
+
 /// Collect values given an already-resolved `[Symbol.iterator]` property `iter_fn`.
 pub fn collect_iterable_with_method(
     vm: &mut Vm,
@@ -87,18 +112,7 @@ pub fn collect_iterable_with_method(
             vm.push_root(Value::from_string(p));
             count += 1;
         }
-        let mut res = match try_alloc_iterable_vec::<Value>(vm, count) {
-            Ok(v) => v,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        for i in 0..count {
-            res.push(vm.root_at(out_base + i));
-        }
-        vm.pop_roots(saved);
-        return Ok(res);
+        return finish_rooted_iterable(vm, saved, out_base, count);
     }
 
     if live.is_object() {
@@ -250,18 +264,7 @@ pub fn collect_iterable_with_method(
                         return Err(vm.make_range_error("Out of memory"));
                     }
                 }
-                let mut res = match try_alloc_iterable_vec::<Value>(vm, pairs.len()) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                };
-                for i in 0..pairs.len() {
-                    res.push(vm.root_at(out_base + i));
-                }
-                vm.pop_roots(saved);
-                return Ok(res);
+                return finish_rooted_iterable(vm, saved, out_base, pairs.len());
             }
             _ => {}
         }
@@ -329,18 +332,7 @@ pub fn collect_iterable_with_method(
         vm.push_root(val);
         count += 1;
     }
-    let mut res = match try_alloc_iterable_vec::<Value>(vm, count) {
-        Ok(v) => v,
-        Err(e) => {
-            vm.pop_roots(saved);
-            return Err(e);
-        }
-    };
-    for i in 0..count {
-        res.push(vm.root_at(out_base + i));
-    }
-    vm.pop_roots(saved);
-    Ok(res)
+    finish_rooted_iterable(vm, saved, out_base, count)
 }
 
 /// `IteratorClose(iter, throw err)`: call `return` if there is one, ignore how it ends, keep `err`.
@@ -882,3 +874,35 @@ pub fn builtin_weakset_method(
     }
 }
 
+#[test]
+fn rooted_iterator_output_reclaims_space_but_respects_the_cap() {
+    for keep_live in [false, true] {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        let p = vm.alloc_str("yielded").unwrap();
+        let live = vm.push_root(Value::from_string(p));
+        let pad = vm.alloc_str(&"x".repeat(8192)).unwrap();
+        let garbage = vm.push_root(Value::from_string(pad));
+        vm.collect_major().unwrap();
+        if !keep_live {
+            vm.pop_roots(garbage);
+        }
+        let before = vm.heap.major_gcs;
+        let value = vm.root_at(live);
+        let saved = vm.push_root(Value::UNDEFINED);
+        let base = vm.roots.handles.len();
+        for _ in 0..9 {
+            vm.push_root(value);
+        }
+        vm.heap.charge_aux(vm.heap.max_heap_bytes - vm.heap.charged_bytes() - 32).unwrap();
+        vm.sync_state_from_heap();
+        let result = finish_rooted_iterable(&mut vm, saved, base, 9);
+        assert_eq!(vm.roots.handles.len(), saved);
+        assert_eq!(vm.heap.major_gcs, before + 1);
+        if keep_live {
+            assert!(result.is_err() && vm.memory_exhausted());
+        } else {
+            assert_ne!(vm.root_at(live), value);
+            assert_eq!(result.unwrap(), [vm.root_at(live); 9]);
+        }
+    }
+}

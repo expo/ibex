@@ -36,7 +36,8 @@ pub struct ProfilerConfig {
     pub record_cpu: bool,
     /// Enable deterministic `.folded` fuel recording (default: `true`).
     pub record_fuel: bool,
-    /// Record direct JS->JS monomorphic `(caller_fn, call_end_pc) -> callee_fn` edges (`LLP 0023`).
+    /// Collect single-target guest calls. The training-only `pgo-calls` build
+    /// observes interpreter calls directly. Ordinary builds sample stacks.
     pub record_calls: bool,
     /// Hard ceiling on `.cpuprofile` call-tree nodes (default: `65_536`).
     pub max_nodes: usize,
@@ -161,7 +162,19 @@ pub struct Profiler {
     fuel_stacks: BTreeMap<String, u64>,
     /// Observed `(caller_fn_id, call_end_pc) -> Some((callee_fn_id, hits))` (or `None` if polymorphic).
     call_targets: BTreeMap<(u32, u32), Option<(u32, u64)>>,
+    #[cfg(feature = "pgo-values")]
+    values: HashMap<(u32, u32), Observations>,
     finalized: bool,
+}
+
+/// @ref LLP 0037.000#132 — independent of the stack sample and
+/// monomorphic-callee budgets. Keep a union across *all* observed inputs.
+#[cfg(feature = "pgo-values")]
+#[derive(Default)]
+struct Observations {
+    hits: u64,
+    masks: u64,
+    native: u32,
 }
 
 impl Profiler {
@@ -195,6 +208,8 @@ impl Profiler {
             dropped_intervals: 0,
             fuel_stacks: BTreeMap::new(),
             call_targets: BTreeMap::new(),
+            #[cfg(feature = "pgo-values")]
+            values: HashMap::new(),
             finalized: false,
         }
     }
@@ -208,10 +223,7 @@ impl Profiler {
     /// Detach and return the active [`Profiler`] from `vm`.
     /// If another custom [`ProfilerSink`] is attached, leaves it intact and returns `None`.
     pub fn detach(vm: &mut Vm) -> Option<Self> {
-        let is_self = vm
-            .profiler
-            .as_deref()
-            .is_some_and(|s| s.as_any().is::<Self>());
+        let is_self = vm.profiler_sink().is_some_and(|s| s.as_any().is::<Self>());
         if !is_self {
             return None;
         }
@@ -275,6 +287,20 @@ impl Profiler {
         for (&(caller_fn, caller_pc), target) in &self.call_targets {
             if let Some((callee_fn, hits)) = *target {
                 writeln!(w, "call {caller_fn} {caller_pc} {callee_fn} {hits}")?;
+            }
+        }
+        #[cfg(feature = "pgo-values")]
+        {
+            let mut sites: Vec<_> = self.values.iter().collect();
+            sites.sort_unstable_by_key(|(key, _)| *key);
+            for (&(id, pc), site) in sites {
+                if site.masks != 0 || site.native != 0 {
+                    writeln!(
+                        w,
+                        "values {id} {pc} {} {} {}",
+                        site.masks, site.native, site.hits
+                    )?;
+                }
             }
         }
         w.flush()
@@ -445,11 +471,26 @@ impl Profiler {
         key
     }
 
+    // @ref LLP 0037.000#33 — a competing target permanently vetoes the
+    // site, even if the most frequent closure returns later.
+    fn record_target(&mut self, key: (u32, u32), target: Option<u32>) {
+        let has_space = self.call_targets.len() < self.config.max_call_targets;
+        match self.call_targets.get_mut(&key) {
+            None if has_space => {
+                self.call_targets.insert(key, target.map(|id| (id, 1)));
+            }
+            Some(Some((id, hits))) if Some(*id) == target => {
+                *hits = hits.saturating_add(1);
+            }
+            Some(slot) => *slot = None,
+            None => {}
+        }
+    }
+
     fn record_call_targets_from_raw(&mut self, raw_buf: &[RawFrame]) {
-        if !self.config.record_calls || raw_buf.len() < 2 {
+        if cfg!(feature = "pgo-calls") || !self.config.record_calls || raw_buf.len() < 2 {
             return;
         }
-        let max_entries = self.config.max_call_targets.max(1);
         for k in 0..(raw_buf.len() - 1) {
             let caller = raw_buf[k];
             let callee = raw_buf[k + 1];
@@ -457,26 +498,13 @@ impl Profiler {
                 && callee.mod_id == 0
                 && !self.native_stack.iter().any(|n| n.js_depth == k + 1)
             {
-                let key = (caller.fn_id, caller.pc);
-                match self.call_targets.get_mut(&key) {
-                    None => {
-                        if self.call_targets.len() < max_entries {
-                            self.call_targets.insert(key, Some((callee.fn_id, 1)));
-                        }
-                    }
-                    Some(Some((prev_id, hits))) if *prev_id == callee.fn_id => {
-                        *hits = hits.saturating_add(1);
-                    }
-                    Some(slot) => {
-                        *slot = None;
-                    }
-                }
+                self.record_target((caller.fn_id, caller.pc), Some(callee.fn_id));
             }
         }
     }
 
     fn record_raw_call_targets_only(&mut self, vm: &Vm) {
-        if !self.config.record_calls {
+        if cfg!(feature = "pgo-calls") || !self.config.record_calls {
             return;
         }
         let mut raw_buf = core::mem::take(&mut self.raw_stack_buf);
@@ -667,6 +695,37 @@ fn format_native_callee(vm: &Vm, callee: NativeCallee) -> String {
 }
 
 impl ProfilerSink for Profiler {
+    #[cfg(feature = "pgo-calls")]
+    fn calls_only(&self) -> bool {
+        self.config.record_calls && !self.config.record_cpu && !self.config.record_fuel
+    }
+
+    #[cfg(feature = "pgo-calls")]
+    fn on_resolved_call(&mut self, caller: u32, last_pc: u32, target: Option<u32>) {
+        if self.config.record_calls {
+            self.record_target((caller, last_pc), target);
+        }
+    }
+
+    #[cfg(feature = "pgo-values")]
+    fn on_values(&mut self, id: u32, pc: u32, masks: u64, native: u32) {
+        if !self.config.record_calls {
+            return;
+        }
+        let key = (id, pc);
+        if self.values.len() >= self.config.max_call_targets && !self.values.contains_key(&key) {
+            return;
+        }
+        let site = self.values.entry(key).or_default();
+        if site.hits == 0 {
+            site.native = native;
+        } else if site.native != native {
+            site.native = 0;
+        }
+        site.hits = site.hits.saturating_add(1);
+        site.masks |= masks;
+    }
+
     fn on_js_boundary(&mut self, vm: &Vm, kind: JsBoundaryKind, now: Instant, total_fuel: u64) {
         let delta_ns = now.saturating_duration_since(self.last_ts).as_nanos() as u64;
         let delta_fuel = total_fuel.saturating_sub(self.last_fuel);
@@ -783,5 +842,112 @@ impl ProfilerSink for Profiler {
 
     fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "pgo-values")]
+    #[test]
+    fn training_values_are_bounded_and_widened() {
+        let mut p = Profiler::new(
+            ProfilerConfig {
+                record_calls: true,
+                max_call_targets: 2,
+                ..ProfilerConfig::default()
+            },
+            0,
+        );
+        p.on_values(0, 1, 0, 73);
+        p.on_values(0, 3, 32 | (1 << 32), 0);
+        p.on_values(0, 4, 4, 0);
+        p.on_values(0, 1, 0, 0);
+        p.on_values(0, 1, 0, 73);
+        p.on_values(0, 3, 64 | (2 << 32), 0);
+        let mut out = Vec::new();
+        p.write_pgo_call_feedback(&mut out).unwrap();
+        let data = ibex_aot::parse_pgo_feedback(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(data.values.len(), 1);
+        let site = data.values[&(0, 3)];
+        assert_eq!((site.first, site.result, site.hits), (96, 3, 2));
+    }
+
+    #[cfg(feature = "pgo-values")]
+    #[test]
+    fn offline_representation_and_native_roundtrip() {
+        use ibex_aot::pgo_feedback::ValueFeedback as V;
+        use ibex_vm::VmConfig;
+        let src = r#"
+function apply(f, x) { return f(x) }
+let a={x:1}
+let vals=[1,-0,"ok"]
+let s
+for (let i=0;i<3;i++){
+    a.x=vals[i]
+    s=a.x
+}
+apply(Math.abs,-1)
+apply(Math.floor,2)
+apply(Math.abs,-3)
+s.charCodeAt(0)
+"#;
+        let ibc = ibex_compile::compile_source(src, &Default::default()).unwrap();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let mut control = Vm::new(VmConfig::default()).unwrap();
+        control.run_module(ibc.clone()).unwrap();
+        Profiler::attach(
+            &mut vm,
+            ProfilerConfig {
+                record_cpu: false,
+                record_fuel: false,
+                record_calls: true,
+                ..Default::default()
+            },
+        );
+        vm.run_module(ibc).unwrap();
+        assert_eq!(vm.fuel_spent(), control.fuel_spent());
+        let mut data = Vec::new();
+        Profiler::detach(&mut vm)
+            .unwrap()
+            .write_pgo_call_feedback(&mut data)
+            .unwrap();
+        let text = std::str::from_utf8(&data).unwrap();
+        let fb = ibex_aot::parse_pgo_feedback(text).unwrap();
+        assert!(
+            fb.values
+                .values()
+                .any(|v| v.result == (V::SMI | V::NUMBER | V::STRING) && v.first == V::PLAIN),
+            "{text}"
+        );
+        assert!(fb.values.values().any(|v| v.native == 73), "{text}");
+        assert!(
+            !fb.values.values().any(|v| matches!(v.native, 90 | 91)),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn target_limit_cannot_resurrect_rejected_sites() {
+        let mut p = Profiler::new(
+            ProfilerConfig {
+                max_call_targets: 2,
+                ..ProfilerConfig::default()
+            },
+            0,
+        );
+        for target in [Some(3), Some(4), Some(3)] {
+            p.record_target((1, 2), target);
+        }
+        p.record_target((1, 3), Some(4));
+        p.record_target((1, 4), Some(5));
+        p.record_target((1, 3), Some(4));
+        let mut out = Vec::new();
+        p.write_pgo_call_feedback(&mut out).unwrap();
+        assert_eq!(out, b"call 1 3 4 2\n");
+        p.record_target((1, 3), None);
+        p.record_target((1, 3), Some(4));
+        assert!(p.call_targets.values().all(Option::is_none));
     }
 }

@@ -273,6 +273,15 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x4B00_0000 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn msub_w(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) {
+        self.ins(0x1B00_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
+    }
+
+    pub fn add_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
+        debug_assert!(imm12 < 4096);
+        self.ins(0x1100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
     pub fn sub_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.ins(0x5100_0000 | (imm12 << 10) | (rn << 5) | rd);
@@ -499,6 +508,10 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x1A80_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd);
     }
 
+    pub fn csel_x(&mut self, rd: u32, rn: u32, rm: u32, cond: ArmCond) {
+        self.ins(0x9A80_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd);
+    }
+
     pub fn cset_w(&mut self, rd: u32, cond: ArmCond) {
         // CSINC Wd, WZR, WZR, invert(cond)
         let inv = (cond as u32) ^ 1;
@@ -579,12 +592,42 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xA940_0000 | (rt2 << 10) | (rn << 5) | rt);
     }
 
+    // The upper bits of an SSA word index can be unspecified.
+    pub fn ldr_w_uxtw_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xB860_5800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn ldr_d_uxtw_scaled(&mut self, dt: u32, rn: u32, rm: u32) {
+        self.ins(0xFC60_5800 | (rm << 16) | (rn << 5) | dt);
+    }
+
+    pub fn fcvtzs_w_d(&mut self, wd: u32, dn: u32) {
+        self.ins(0x1E78_0000 | (dn << 5) | wd);
+    }
+
     pub fn ldr_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
         self.ins(0xB860_7800 | (rm << 16) | (rn << 5) | rt);
     }
 
     pub fn str_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
         self.ins(0xB820_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    // @ref LLP 0037.000#37 — use the checked uint32 index with UXTW #2.
+    pub fn ldr_s_scaled(&mut self, st: u32, rn: u32, rm: u32) {
+        self.ins(0xBC60_5800 | (rm << 16) | (rn << 5) | st);
+    }
+
+    pub fn str_s_scaled(&mut self, st: u32, rn: u32, rm: u32) {
+        self.ins(0xBC20_5800 | (rm << 16) | (rn << 5) | st);
+    }
+
+    pub fn fcvt_d_s(&mut self, dd: u32, sn: u32) {
+        self.ins(0x1E22_C000 | (sn << 5) | dd);
+    }
+
+    pub fn fcvt_s_d(&mut self, sd: u32, dn: u32) {
+        self.ins(0x1E62_4000 | (dn << 5) | sd);
     }
 
     pub fn ldr_d_scaled(&mut self, dt: u32, rn: u32, rm: u32) {
@@ -616,6 +659,12 @@ impl<'a> Arm64Asm<'a> {
 
     pub(super) fn restore_pair(&mut self, pair: RegPair, offset: u32) {
         self.ins(pair.stack_store(offset) | (1 << 22)); // LDP
+    }
+
+    pub fn bl(&mut self, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0x9400_0000);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Branch26);
     }
 
     pub fn b(&mut self, target: Label) {
@@ -677,6 +726,22 @@ impl<'a> Arm64Asm<'a> {
     // --- ARMv8 Scalar Double FP Instructions (including `FJCVTZS` for ARMv8.3 Apple Silicon!) ---
     pub fn fmov_d_x(&mut self, dd: u32, xn: u32) {
         self.ins(0x9E67_0000 | (xn << 5) | dd);
+    }
+
+    // FMOV (scalar immediate) expands the sign, three exponent
+    // bits and four fraction bits. All lower 48 bits must be zero.
+    pub fn float_constant(&mut self, dd: u32, bits: u64) {
+        let exp = (bits >> 52) & 0x7ff;
+        if bits == 0 {
+            self.fmov_d_x(dd, X_ZR);
+        } else if bits << 16 == 0 && (1020..=1027).contains(&exp) {
+            let sign = ((bits >> 63) as u32) << 7;
+            let imm = sign | (u32::from(exp < 1024) << 6) | ((bits >> 48) as u32 & 63);
+            self.ins(0x1e60_1000 | (imm << 13) | dd);
+        } else {
+            self.mov_imm64(X_SCR0, bits);
+            self.fmov_d_x(dd, X_SCR0);
+        }
     }
 
     pub fn fmov_x_d(&mut self, xd: u32, dn: u32) {
@@ -800,7 +865,13 @@ fn field_write_flags_and_prototype_lookup() {
     a.tst_write_flags(10);
     a.ldp_w(2, 3, 4, 4);
     a.eor_w_lsl(0, 0, 1, 8);
-    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    let words = buf
+        .hot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes);
     assert!(words.eq([0x7217_055f, 0x2940_8c82, 0x4a01_2000]));
 }
 
@@ -813,8 +884,21 @@ fn direct_call_offsets_and_pairs() {
     a.stp_x(0, 1, 7, 0);
     a.add_x_offset(2, 0, 2, 4095);
     a.add_x_offset(0, 0, 2, 4096);
-    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
-    assert!(words.eq([0xf863_796b, 0xa940_0580, 0xa900_04e0, 0x913f_fc02, 0xd282_0002, 0x8b02_0000]));
+    let words = buf
+        .hot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes);
+    assert!(words.eq([
+        0xf863_796b,
+        0xa940_0580,
+        0xa900_04e0,
+        0x913f_fc02,
+        0xd282_0002,
+        0x8b02_0000
+    ]));
 }
 
 #[test]
@@ -825,8 +909,33 @@ fn scaled_register_offsets_use_the_element_width() {
     a.ldr_w_scaled(10, 1, 7);
     a.str_w_scaled(10, 1, 7);
     a.ldr_d_scaled(0, 0, 7);
-    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
-    assert!(words.eq([0xb867_7809, 0xb867_782a, 0xb827_782a, 0xfc67_7800]));
+    a.ldr_w_uxtw_scaled(9, 0, 7);
+    a.ldr_d_uxtw_scaled(10, 1, 7);
+    a.fcvtzs_w_d(9, 1);
+    a.ldr_s_scaled(2, 15, 12);
+    a.str_s_scaled(3, 15, 12);
+    a.fcvt_d_s(1, 2);
+    a.fcvt_s_d(3, 1);
+    let words = buf
+        .hot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes);
+    assert!(words.eq([
+        0xb867_7809,
+        0xb867_782a,
+        0xb827_782a,
+        0xfc67_7800,
+        0xb867_5809,
+        0xfc67_582a,
+        0x1e78_0029,
+        0xbc6c_59e2,
+        0xbc2c_59e3,
+        0x1e22_c041,
+        0x1e62_4023,
+    ]));
 }
 
 #[test]
@@ -837,7 +946,13 @@ fn pointer_tags_use_signed_halfword_comparisons() {
     let mut a = Arm64Asm::new(&mut buf);
     a.cmp_pointer_tag(7, 12, VAL_PTAG_OBJECT);
     a.cmp_pointer_tag(5, 13, VAL_PTAG_STRING);
-    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    let words = buf
+        .hot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes);
     assert!(words.eq([0x9370_fcec, 0x3100_099f, 0x9370_fcad, 0x3100_11bf]));
 }
 
@@ -855,11 +970,47 @@ fn materialize_sparse_constants() {
         let mut decoded = 0u64;
         for (i, bytes) in buf.hot.as_chunks::<4>().0.iter().enumerate() {
             let ins = u32::from_le_bytes(*bytes);
-            assert_eq!(ins & 0xff80_001f, if i == 0 { 0xd280_0009 } else { 0xf280_0009 });
+            assert_eq!(
+                ins & 0xff80_001f,
+                if i == 0 { 0xd280_0009 } else { 0xf280_0009 }
+            );
             decoded |= u64::from((ins >> 5) & 0xffff) << (16 * ((ins >> 21) & 3));
         }
         assert_eq!(decoded, value);
-        assert_eq!(buf.hot.len(), (mask as usize).count_ones().max(1) as usize * 4);
+        assert_eq!(
+            buf.hot.len(),
+            (mask as usize).count_ones().max(1) as usize * 4
+        );
+    }
+}
+
+#[test]
+fn checked_index_arithmetic_and_float_literals() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.msub_w(9, 11, 10, 24);
+    a.float_constant(8, 3.0f64.to_bits());
+    a.float_constant(10, (-2.0f64).to_bits());
+    a.float_constant(1, 0.125f64.to_bits());
+    a.add_w_imm(24, 24, 1);
+    let words = buf
+        .hot
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes);
+    assert!(words.eq([
+        0x1b0a_e169,
+        0x1e61_1008,
+        0x1e70_100a,
+        0x1e68_1001,
+        0x1100_0718
+    ]));
+    for x in [-0.0f64, 0.0625, 32.0, 1.01, f64::INFINITY, f64::NAN] {
+        let mut buf = CodeBuf::new();
+        Arm64Asm::new(&mut buf).float_constant(8, x.to_bits());
+        assert!(buf.hot.len() >= 8, "{x:?} must use the exact bit pattern");
     }
 }
 

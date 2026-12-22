@@ -31,6 +31,26 @@ pub unsafe extern "C" fn ibex_aot_main(
     unsafe { aot_rt::ibex_aot_main(ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns) }
 }
 
+/// # Safety
+/// The compiler embeds the verified bytecode and a single contiguous native
+/// table with `num_fns` slots followed by `num_rows` linked loop records.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_main_regions(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    num_rows: usize,
+) -> i32 {
+    unsafe {
+        aot_rt::ibex_aot_main_regions(
+            ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns, num_rows,
+        )
+    }
+}
+
 /// Full-ES2024 SSA Arm A entry point installing link-time `ibex_ssa_stubs` into `VmState::jit_stubs`.
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]

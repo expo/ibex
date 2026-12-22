@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "aot_pic_cse_fastpaths/profiled_method.rs"]
+mod profiled_method;
 #[path = "aot_pic_cse_fastpaths/proto_data.rs"]
 mod proto_data;
 
@@ -418,6 +420,7 @@ console.log(addMidBlock(o, o));
             verified_fns,
             ic_kinds,
             mono_calls: BTreeMap::new(),
+            ..Default::default()
         });
         let dir = TempDir::new("cse_pgo");
         let rt = ensure_aot_rt_lib();
@@ -754,6 +757,7 @@ console.log(acc);
         verified_fns: verified_fns.clone(),
         ic_kinds: ic_kinds.clone(),
         mono_calls: BTreeMap::new(),
+        ..Default::default()
     });
     let pgo_opts = EmitOptions {
         pgo_feedback: Some(fb),
@@ -776,6 +780,7 @@ console.log(acc);
         verified_fns,
         ic_kinds,
         mono_calls: BTreeMap::new(),
+        ..Default::default()
     });
     let bad_pgo_c = emit_c_module_with_options(
         &ibc,
@@ -999,6 +1004,8 @@ print(out.join(","));
     );
     let c_src = verify_aot_parity("callprop_mono_pic_edges", &src, 31);
     assert!(c_src.contains("!aot_get_callee("), "expected an inline prototype method lookup");
+
+    profiled_method::check(&src);
 }
 
 #[test]
@@ -1470,30 +1477,5 @@ console.log(acc);
     }
 }
 
-#[test]
-fn typed_filter_preserves_aliases_bounds_and_fuel() {
-    let src = include_str!("fixtures/index_filter.js");
-    let c = verify_aot_parity("typed_filter", src, 5);
-    let report = ibex_aot::analyze_module_report(&compile_js(src)).unwrap();
-    let planned = report.functions.iter().flat_map(|f| &f.counted_loops)
-        .filter(|lp| lp.kind == "typed_array_filter").count();
-    assert_eq!(planned, 3);
-    assert_eq!(c.matches("/* typed array filter */").count(), planned);
-}
-
-#[test]
-fn loop_calls_preserve_unhinted_callback_dispatch() {
-    let src = r#"function applyOne(f, x) { return f(x); }
-function fold(f, g, n) {
-  let total = 0;
-  for (let i = 0; i < n; i++) {
-    total += applyOne(f, i) + g(i) + f(i + 1) + g(i + 2);
-    if (i === 2) g = Math.abs;
-  }
-  return total;
-}
-console.log(fold(x => x + 1, x => x * 4, 9));"#;
-    let c = verify_aot_parity("four_calls", src, 3);
-    let body = extract_fn_body(&c, find_fn_id(&compile_js(src), "fold"));
-    assert!(body.contains("aot_reg_entry(vm") && body.contains("int _called = 0;"));
-}
+#[path = "aot_pic_cse_fastpaths/indexed_loops.rs"]
+mod indexed_loops;

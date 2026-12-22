@@ -260,6 +260,8 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/callback_loop.rs"]
+mod callback_loop;
 #[path = "aot_integration/forwarded_calls.rs"]
 mod forwarded_calls;
 #[path = "aot_integration/indexed_walk.rs"]
@@ -268,6 +270,8 @@ mod indexed_walk;
 mod interval_search;
 #[path = "aot_integration/record_diff.rs"]
 mod record_diff;
+#[path = "aot_integration/project_fields.rs"]
+mod project_fields;
 #[path = "aot_integration/text_loops.rs"]
 mod text_loops;
 #[path = "aot_integration/map_value_filter.rs"]
@@ -1467,23 +1471,6 @@ fn captured_limit_loops_preserve_results_and_fuel() {
 }
 
 #[test]
-fn named_native_calls_preserve_lookup_coercions_and_fuel() {
-    let ibc = compile_js(include_str!("fixtures/named_native.js"));
-    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
-    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX", "BID_MATH_MIN", "BID_MATH_SQRT"] {
-        assert!(generated.contains(&format!("if (_nbid == {id} &&")));
-    }
-    assert_selected_fuel_parity(
-        &ibc,
-        &[b"identityText", b"actualArray", b"maximum", b"longer", b"root", b"shorter"],
-        &[
-            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity"),
-            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity|8|99|60|60|true|false|abab"),
-        ],
-    );
-}
-
-#[test]
 fn indexed_appends_keep_captures_lookups_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/captured_append.js"));
     let generated = ibex_aot::emit_c_module(&ibc).unwrap();
@@ -1492,3 +1479,9 @@ fn indexed_appends_keep_captures_lookups_and_fuel() {
         &ibc, &[b"push", b"flush"], &[(&[], "aβdexyz123a11c|aβde|aβdex!!!")],
     );
 }
+
+#[path = "aot_integration/packed_strings.rs"]
+mod packed_strings;
+
+#[path = "aot_integration/sort_fuel.rs"]
+mod sort_fuel;

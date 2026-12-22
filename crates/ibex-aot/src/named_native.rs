@@ -168,10 +168,10 @@ pub(super) fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'st
 
 // Compact loop calls bypass the expanded call emitter. Try the predicted
 // builtin before the shared native dispatcher and keep its fallback intact.
-pub(super) fn compact_native(ctx: &EmitCtx<'_>, index: usize, args: &[String]) -> Option<String> {
+pub(super) fn compact_native(ctx: &EmitCtx<'_>, index: usize, args: &[String], native_hint: bool, route: Option<u32>) -> Option<String> {
     use std::fmt::Write;
     let argc = args.len();
-    let generic = !ctx.has_frame_slots || ctx.after_exit();
+    let generic = !ctx.has_frame_slots || ctx.after_exit() || native_hint;
     let inline = !ctx.use_ool_helpers && ctx.fa.has_loops && argc > 0;
     let predicted = named_native_call(ctx, index)
         .filter(|(builtin, _)| {
@@ -198,7 +198,10 @@ pub(super) fn compact_native(ctx: &EmitCtx<'_>, index: usize, args: &[String]) -
         // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — compact native dispatch
         // The register ABI also admits five and six arguments. The
         // arity-specific native helpers only exist through four.
-        if inline && argc <= 4 {
+        if let Some(bid) = route {
+            let args = if argc == 0 { "NULL".to_string() } else { format!("(uint64_t[]){{{}}}", args.join(", ")) };
+            let _ = write!(out, "_fl_hit = ib4_route(vm,cage,_cv,_tv,{bid}u,{args},{argc}u,&_cret);");
+        } else if inline && argc <= 4 {
             let _ = write!(
                 out,
                 "_fl_hit = ibex_aot_call_leaf_{argc}(vm, cage, _cv, _tv, {}, &_cret);",

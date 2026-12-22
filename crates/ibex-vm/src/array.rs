@@ -1131,8 +1131,7 @@ pub fn array_dense_indices(vm: &Vm, arr_ptr: HeapPtr32) -> Vec<usize> {
     }
 }
 
-/// Fast path for `ArraySpeciesCreate(orig, length)` when `orig` is a plain Array and
-/// `Array.prototype.constructor === Array` with unmodified `Array[Symbol.species]`.
+/// Fast `ArraySpeciesCreate` for plain arrays with the intrinsic constructor and species.
 pub(crate) fn try_array_species_default(
     vm: &mut Vm,
     orig: Value,
@@ -1185,9 +1184,10 @@ pub(crate) fn try_array_species_default(
     if length > u32::MAX as u64 {
         return Some(Err(vm.make_range_error("Invalid array length")));
     }
-    let arr = match alloc_array(vm, (length as usize).min(64), ElementsKind::HoleyValues) {
-        Ok(a) => a,
-        Err(_) => return Some(Err(vm.make_range_error("Out of memory"))),
+    // @ref LLP 0037.000#16 — match C flatMap so a following filter takes the same charged loop.
+    let kind = if length == 0 { ElementsKind::PackedValues } else { ElementsKind::HoleyValues };
+    let Ok(arr) = alloc_array(vm, (length as usize).min(64), kind) else {
+        return Some(Err(vm.make_range_error("Out of memory")));
     };
     if array_set_length(vm, arr, length as u32).is_err() {
         return Some(Err(vm.make_range_error("Out of memory")));

@@ -13,6 +13,13 @@ pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &Laz
     let name = format!("{prefix}_fn_{}", fa.fn_id);
     let nregs = fa.meta.num_regs as usize;
     let slots = nregs.max(4);
+    // @ref LLP 0024#121-register-entries — the copy may touch four words,
+    // but only the exact bytecode window belongs to the activation.
+    let window = if nregs < 4 {
+        format!("(next->argc > {nregs}u ? next->argc : {nregs}u)")
+    } else {
+        format!("{nregs}u")
+    };
     let _ = writeln!(out, "static __attribute__((noinline)) {cold}AotRes {name}_run(VmState *vm, CallFrame *fp, {ARGS}) {{");
     // @ref LLP 0004#rest-forwarding — only at framed entry, never on resume or a backedge.
     if fa.meta.num_params == 2 && fa.meta.num_ics == 2 && fa.handlers.is_empty()
@@ -41,6 +48,6 @@ pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &Laz
     if slots > 4 {
         let _ = writeln!(out, "    {prefix}_fill_undef(nr, 4u, {slots}u);");
     }
-    let _ = writeln!(out, "    next->regs = nr; next->closure = cv; next->this_val = tv; next->fn_id = {}u; next->num_regs = {slots}u; next->mod_id = vm->cur_module_id;", fa.fn_id);
+    let _ = writeln!(out, "    next->regs = nr; next->closure = cv; next->this_val = tv; next->fn_id = {}u; next->num_regs = {window}; next->mod_id = vm->cur_module_id;", fa.fn_id);
     let _ = writeln!(out, "    vm->fp = next; return {name}_run(vm, next, a0, a1, a2, a3);\n}}\n");
 }

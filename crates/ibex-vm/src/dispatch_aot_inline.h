@@ -199,6 +199,16 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     return ibex_aot_ool_unpack_sv(cage, sv);
 }
 
+/* @ref LLP 0037.000#106 — strict field classifiers often test both
+ * a symbol and an initialization flag. Keep the host discriminator. */
+IBEX_ALWAYS_INLINE uint64_t aot_unpack_identity(const uint8_t *cage, uint32_t sv) {
+    _Static_assert(ETAG_HOST_CAP == (ETAG_SYMBOL | (UINT64_C(8) << 44)), "host tag bit");
+    if ((sv & STAG_MASK) == STAG_SYM_OR_CAP)
+        return ETAG_SYMBOL | ((uint64_t)(sv & 8u) << 44) | (sv >> 4);
+    if (sv == SV_TRUE) return ETAG_TRUE;
+    return aot_unpack_sv(cage, sv);
+}
+
 /* ibex_aot_store_slot with objects, small integers, boxed doubles, null, undefined and false inline.
  * @ref LLP 0024.003#51-design — nursery BoxedDouble allocation and remembered-container barrier elision */
 IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, uint32_t slot_off, uint64_t v) {

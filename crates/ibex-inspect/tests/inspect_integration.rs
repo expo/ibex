@@ -1426,3 +1426,7 @@ driver();
     .expect("emit_c_module_with_options failed");
     assert!(c_src.contains("ibex_aot_fn_"));
 }
+
+#[cfg(feature = "pgo-calls")]
+#[path = "inspect_integration/resolved_calls.rs"]
+mod resolved_calls;

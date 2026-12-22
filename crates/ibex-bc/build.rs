@@ -1,6 +1,9 @@
 use std::env;
 use std::process::Command;
 
+#[path = "../clang_profile.rs"]
+mod clang_profile;
+
 fn main() {
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");
     println!("cargo:rerun-if-changed=src/laser/std.utf8.c");
@@ -51,6 +54,7 @@ fn main() {
         };
 
         let compiler = build.get_compiler();
+        clang_profile::configure(&mut build, &compiler, &target_triple);
         let c11 = if compiler.is_like_msvc() {
             "/std:c11"
         } else {

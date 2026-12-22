@@ -94,6 +94,14 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
    ABI 7 introduced the compact call, construct, and getter helpers. ABI 8 adds [private number storage bounds](0031.020-record-number-storage.rfc.md#revised-ownership-boundary) to `VmState`. Rebuild AOT modules and their runtime together. The emitter packs the bytecode PC, instruction length, destination, and argument count into one argument. Speculative and framed AOT constructors use the same per-function inline slot capacity as interpreter construction. A speculative constructor rolls back its nursery allocation on bailout before framed execution resumes. Speculative zero-frame leaves and constructors (`fast_leaf.rs`) admit zero-fuel, GC-stress-guarded, unpublished-nursery allocations (`NewObjectWithBuffer`, all-numeric `NewArrayWithBuffer` with `len <= 16`, and zero-argument `GetGlobalById("Array")` `Construct`/`Call0` runtime-guarded against `vm->array_ctor`) alongside own-data `GetGlobalById` loads (monomorphic `Pic4` + dict `mega_get`), rolling back `vm->nursery_ptr` on any bailout without double-retrying `fast_ctor` on fallback; entry-block literal string-concat `Add` is filtered statically, while newly admitted constructors that bail dynamically on untyped string `+` pay a single speculative rollback plus `ibex_aot_compact_construct` instead of `inline_direct_ctor`.
    ABI 9 places those bounds after the extra VM epochs and before the JIT root stack. Reject earlier modules at registration because their VM field offsets differ.
    ABI 10 adds the register entry that compiled functions use to call each other ([LLP 0024 §12.1](0024-closing-the-bun-aot-gap.research.md#121-register-entries)). Runtime entry through `aot_fn` keeps its signature.
+   ABI 11 uses the packed compact-call helper at slot 45 across arm64 builds, including
+   JIT-less carriers. Rebuild native objects and the runtime together. See
+   [LLP 0037.000 §8](0037.000-true-bun-style-aot.rfc.md#8-first-implementation-on-arm64).
+   ABI 12 adds the active module's optional row table to the SSA VM layout.
+   The 56-byte arm64 Mach-O `IBU2` descriptor counts the row records after
+   the function pointer table. ABI 13 reserves shared slots 60 and 61 for
+   [string loops](0037.000-true-bun-style-aot.rfc.md#11-messagepack-and-short-strings).
+   Keep the same descriptor layout. Rebuild the runtime and all native objects together.
    A hinted four-argument call can also enter a read-only indexed leaf after checking the live closure, module, compiled entry, stack space and fuel. Inside the leaf, a two-argument method call must resolve to the unbound native Math.min or Math.max with Number operands. Any miss resumes the entire call through the regular frame path. Success charges one JS call entry. Up to eight indexed helpers per module use a separate signature from the three-argument dispatcher.
 
 2. **GC Rooting Invariant (Fork 2A — Complete Frame Materialization at Safepoints):** Before exposing a new frame, copy args and fill `fp->regs[argc..num_regs]` with `ETAG_UNDEFINED`. Inside safepoint-free regions/loops, keep live registers in C scalar locals (`uint64_t r*`, plus unboxed `double` when proven numeric). At **every** safepoint (any slow helper, `pack_sv`, JS call, throw, or `DISPATCH_BUDGET` exit), materialize ALL `r0..r{num_regs-1}` into `fp->regs` (re-boxing numerics via `f64_to_u64` canonical NaN), set `vm->fp = fp` and `vm->cur_ip = &fm->code[bc_pc]`, and reload `cage = vm->cage_base` + live registers + recompute derived pointers on return.
@@ -118,6 +126,10 @@ despite strict floating-point flags. A cancellation can then change the
 result with the fuel grant. Leave ordered vectorization to the compiler.
 Independent transforms and separately proved exact integer reductions
 retain their hints.
+
+Apply the same ordering to [callback reductions](0037.000-true-bun-style-aot.rfc.md#226-dispatch-on-an-invariant-callback-before-a-typed-reduction).
+Dispatching once fixes the function for a slice. Each addition still
+consumes the preceding result, including across a pause.
 
 ### Budget refill and backing storage
 
@@ -172,6 +184,8 @@ Expanded and compact calls can use the property name or a nearby callee load to 
 
 An indexed load immediately followed by `key in receiver` can use the enumeration cache for a positive membership result. Check the actual array and its packed storage bounds. The string at the requested index must match the cached own key at the same index for the receiver’s current nonzero ordinary-object shape. Any miss executes both original instructions. Recheck on each iteration because the body can delete a property or replace the receiver. A nearby membership check also predicts a string subscript in a loop. A predicted read still checks both value tags and the dynamic property cache before use. Known numeric indices keep the typed array path.
 
+When the same membership check begins a [guarded own-property read](0037.000-true-bun-style-aot.rfc.md#one-proof-per-enumerated-property), give the longer sequence priority. Jumping past the membership check would also jump past its checks for the live methods and field. Reconsider the source shape and key after every callback.
+
 ### Literal dispatch
 
 For four or more forward strict comparisons against short nonempty ASCII literals, follow the unequal edge while the key and literal registers stay the same. A cached chain can dispatch inline one-byte strings by length and first byte. Compare remaining bytes within each bucket in source order. Restore the loaded literal register for the selected edge, including the last miss. Keep the ordinary bytecode sequence for cold literal caches, other representations, nonstrings and independent entries into the chain. Never skip a backward edge or a potentially allocating literal load.
@@ -197,6 +211,15 @@ Read at most 256 Latin-1 or UTF-16 code units and stop before the first matching
 For a byte decoder that appends ASCII values to a JavaScript array, the emitter may append up to 16 values in one native push. Verify the numeric cursors, fixed unsigned byte view, accessible bounds, current push method, and numeric flush threshold. Stop before the first non-ASCII byte or an iteration that would flush. The ordinary latch handles the final check, and the skipped taken backedges consume their usual fuel. Require distinct persistent operands and dead temporary results at the latch.
 
 ### Byte edit distance rows
+
+The [shared row helper](../crates/ibex-vm/src/dispatch_edit_distance.h) serves
+generated C11 and [arm64 Mach-O SSA](0037.000-true-bun-style-aot.rfc.md#9-entering-native-loops-from-bytecode).
+SSA records the function, comparison PC, eight registers and two cache indices
+in 20 bytes. Bind at most one row per function, only for bytecode matching the
+linked unit exactly. Changed bytecode cannot supply records. Modules with any
+rows allocate a dense table of 20 bytes per function. Switch and restore it
+with the active module. The interpreter tries the row only on the taken
+comparison at the recorded header and rechecks that comparison after progress.
 
 For a unit-cost edit-distance row, the compiler and interpreter share a matcher in `ibex-bc`. It traces the three operands of `Math.min` to the diagonal, upper and left matrix entries. It checks the character comparison, the destination, the conditional running minimum and the unit column increment. All temporary expressions must belong to that calculation. The matcher accepts register copies and repeated index calculations. Both callers check that each property cache belongs to just one site.
 
@@ -255,7 +278,7 @@ On fallthrough from a forward strict comparison with a string literal, reuse the
 
 For a final straight-line block ending in a return, the [AOT emitter](../crates/ibex-aot/src/typed_suffix.rs) can combine at least eight indexed reads and writes with numeric operations. Scan back at most 384 instructions, stopping at a jump target or unsupported operation. Start at a read. Limit the region to four receiver registers, eight numeric inputs and 64 scalar temporaries. Exclude loops, handlers, generators, async functions and resumed entries.
 
-Decode captured inputs before the first guard. Each receiver must retain its entry value through its last access. Verify all scalar inputs as numbers and resolve each fixed Float64 view once through the typed-array hoist helper. Require write access for any destination. Check the greatest constant index against both the view length and the available bytes after the view offset. A miss or GC stress runs the original instructions from the first read, before any effect.
+Decode captured inputs before the first guard. If multiple fast paths start here, decode through the furthest instruction any of them consumes. A shorter alternative cannot narrow that range. Each receiver must retain its entry value through its last access. Verify all scalar inputs as numbers and resolve each fixed Float64 view once through the typed-array hoist helper. Require write access for any destination. Check the greatest constant index against both the view length and the available bytes after the view offset. A miss or GC stress runs the original instructions from the first read, before any effect.
 
 If the block has a computed subscript, require all reads to precede all writes and at most 16 stores. Check each subscript against the accessible length before casting and require an exact unsigned round trip. Save the address index and numeric value of each pending store in locals, since the guest can reuse either register. Perform all stores in source order only after checking the last subscript. A late miss can replay the entire block without repeating a write. A block with only constant indices can read after writing because every access has already been checked.
 
@@ -291,7 +314,7 @@ The [caller](../crates/ibex-aot/src/indexed_walk/caller.rs) can keep these views
 
 Treat a successful child return as the next recovery point. Compute the caller suffix, taken counted backedge and next prefix in private numeric registers, with at most 32 operations around the call. Allow arithmetic, copies and checked reads of the same views. Keep the callee and array registers unchanged. If any check fails, or the branch falls through, continue after the completed call. Otherwise publish the caller changes and charge one tick for its backedge. Stop after 256 calls or before a refill.
 
-Each child entry also costs one tick. On a partial child exit, pass the saved header arguments to ordinary frame setup, preserving the caller's registers at that call. Refund just the entry tick that frame setup will charge again. The child resumes at PC zero with its prior writes and backedge charges intact. No cached pointer crosses a pause, callback or ordinary call.
+A selected repeated walk takes precedence over the single-call register entry. Each child entry also costs one tick. On a partial child exit, pass the saved header arguments to ordinary frame setup, preserving the caller's registers at that call. Refund just the entry tick that frame setup will charge again. The child resumes at PC zero with its prior writes and backedge charges intact. No cached pointer crosses a pause, callback or ordinary call.
 
 ### Indexed array loops
 
@@ -316,6 +339,8 @@ Store the low 32 bits of an exact integer or use JavaScript `ToInt32` for a doub
 ### Literal initialization and string addition
 
 A literal that copies a contiguous prefix of at least three properties from one object can reuse the packed values. When source keys match the destination template in order, one comparison with its ready shape proves all copied slots. Require an ordinary object, enough inline capacity and a template of at most 32 distinct ordinary ASCII keys. Otherwise check every own-inline cache against the current header and expected slot before allocation. Reject boxed doubles, which may be updated in place. A read can also save its value to another register before the store. Neither destination may overwrite the source or new object. Restore each live register from its last copied slot after successful allocation. The skipped instructions must have no other entry. Reset cached headers on success. A miss runs the original allocation and reads in order.
+
+Try this single-source copy before the [general record plan](0037.000-true-bun-style-aot.rfc.md#74-recover-a-partially-initialized-record-before-an-observable-read). A failed layout or packing check leaves every original read in place. Records with mixed inputs can still publish a completed prefix before a getter.
 
 Single-element literals and empty literals whose first use looks up
 `push` can start with four tagged slots. This is a storage choice only.
@@ -438,7 +463,7 @@ For direct, spread or forwarded `super()` with an object receiver, C11 code spil
 
 ### Cached setter calls
 
-When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay.
+When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. Preserve both store operands even when they die at this instruction. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay. See [LLP 0037.000 §36](0037.000-true-bun-style-aot.rfc.md#36-charge-every-cacheable-named-setter-on-entry).
 
 ### Proxy reads
 

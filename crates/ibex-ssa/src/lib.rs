@@ -9,6 +9,8 @@
 //!   feedback (`0 B` linked in default/Exact3/iOS builds).
 
 pub mod abi;
+#[cfg(not(feature = "jit"))]
+mod view_loops;
 pub mod arch;
 pub mod build;
 pub(crate) mod build_calls;
@@ -24,6 +26,8 @@ pub mod lir;
 #[cfg(feature = "jit")]
 pub(crate) mod osr;
 pub mod prove;
+pub mod recovery;
+pub mod regions;
 pub(crate) mod prove_loops;
 pub mod rules;
 pub(crate) mod rules_phi;
@@ -35,12 +39,15 @@ pub mod snapshot;
 pub mod driver_jit;
 
 use arch::{CompiledCode, TargetArch};
-use build::{BuildConfig, BuildError, build_hir};
+use build::{BuildConfig, BuildError};
 use check::{VerifyError, check_hir, check_lir};
 use hir::HirFunction;
 use ibex_bc::format::ModuleView;
 use lir::LirFunction;
 use snapshot::FeedbackSnapshot;
+
+/// Standalone probe relocations are absent from runtime JIT builds.
+pub const BLOCK_PROFILES: bool = !cfg!(feature = "jit");
 
 #[derive(Clone, Debug)]
 pub struct CompileConfig {
@@ -56,6 +63,8 @@ pub struct CompileConfig {
     pub verify_always: bool,
     /// Go-style `-d=clobberdead`: poison `jit_root_stack` slots on return to catch stale root reads.
     pub clobber_dead: bool,
+    /// Request standalone arm64 block visits, linked against a census runtime.
+    pub count_blocks: bool,
 }
 
 impl Default for CompileConfig {
@@ -68,6 +77,7 @@ impl Default for CompileConfig {
             aarch64_jscvt: ibex_vm::simd::has_hw_jscvt(),
             verify_always: cfg!(debug_assertions),
             clobber_dead: cfg!(debug_assertions),
+            count_blocks: false,
         }
     }
 }
@@ -286,14 +296,23 @@ fn build_and_opt_lir(
     snap: &FeedbackSnapshot,
     cfg: &CompileConfig,
 ) -> Result<(HirFunction, LirFunction), CompileError> {
-    let mut hir = build_hir(view, fn_id, snap, &cfg.build).map_err(CompileError::Build)?;
+    if cfg.build.predict_unary_builtins && cfg.target != TargetArch::Aarch64 {
+        return Err(CompileError::Codegen("predicted math calls need arm64 data-only reads".into()));
+    }
+    let arm_aot = !cfg!(feature = "jit") && cfg.target == TargetArch::Aarch64;
+    if (cfg.count_blocks || cfg.build.aot_return_pc.is_some()) && !arm_aot {
+        return Err(CompileError::Codegen("block profiling requires the arm64 AOT compiler".into()));
+    }
+    let (mut hir, prechecked) =
+        build::build_for_target(view, fn_id, snap, &cfg.build, arm_aot).map_err(CompileError::Build)?;
     if cfg.verify_always {
         check_hir(&hir).map_err(CompileError::Verify)?;
     }
     let opt_on = cfg.optimize && std::env::var("IBEX_SSA_NO_OPT").as_deref() != Ok("1");
     if opt_on {
         rules::run_rules(&mut hir);
-        let inl1 = build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap);
+        let captures = if arm_aot { cfg.build.aot_captures.as_slice() } else { &[] };
+        let inl1 = build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap, captures);
         // Run 2-way polymorphic callback inlining BEFORE `run_post_ssa_cfg_inlining` so a default-param
         // `upval_closures` fallback (`defaultCompare`) never shadows `snap.param_closures_poly2`!
         let inl3 = build_inline_extra::run_post_ssa_poly2_callback_inlining(&mut hir, view, snap);
@@ -301,18 +320,37 @@ fn build_and_opt_lir(
         if inl1 + inl2 + inl3 > 0 {
             rules::run_rules(&mut hir);
         }
+        // @ref LLP 0037.000#18 — attach a guarded path to surviving calls.
+        #[cfg(not(feature = "jit"))]
+        if arm_aot {
+            build_inline::profile_leaf_calls(&mut hir, view, snap, &cfg.build.despec_pcs);
+        }
     }
     // Evaluate HIR profitability AFTER post-SSA leaf & CFG inlining (so helpers like Delaunator's
     // `_addTriangle` whose 3 `_link` calls inline away to 0 calls pass cleanly!).
     let meta_code_len = view
         .function_meta(fn_id)
         .map_or(0, |m| m.code_len);
-    if !cfg.build.skip_profitability
-        && !build_cfg::is_hir_worth_compiling(&hir, meta_code_len, hir.num_bc_regs as usize)
-    {
+    // @ref LLP 0037.000#20 — a candidate permits another optimization
+    // attempt. Only the final verified region can justify a new entry.
+    let ordinary = cfg.build.skip_profitability || prechecked
+        && build_cfg::is_hir_worth_compiling(&hir, meta_code_len, hir.num_bc_regs as usize);
+    // @ref LLP 0037.000#22 — only arm64 AOT exits before any JS
+    // getter can complete a generic read. Recheck actual savings in SSA.
+    let removed = if arm_aot && opt_on && rules_phi::read_reuse_enabled() {
+        rules_phi::reuse_checked_reads(&mut hir)
+    } else {
+        0
+    };
+    let read_entry = removed >= 2 && rules_phi::read_predicate(&hir);
+    let needs_region = !ordinary && !read_entry;
+    if needs_region && !(prechecked && arm_aot && opt_on && regions::candidate(&hir)) {
         return Err(CompileError::Build(BuildError::NotWorthCompiling));
     }
     let lir = optimize_and_lower_lir(&mut hir, view, snap, cfg)?;
+    if needs_region && lir.record_predicate().is_none() {
+        return Err(CompileError::Build(BuildError::NotWorthCompiling));
+    }
     Ok((hir, lir))
 }
 
@@ -338,6 +376,10 @@ pub(crate) fn optimize_and_lower_lir(
         _ => false,
     });
     if opt_on {
+        #[cfg(not(feature = "jit"))]
+        if has_loop && cfg.target == TargetArch::Aarch64 {
+            build_calls::repeated_squares(hir);
+        }
         if cfg.verify_always {
             check_hir(hir).map_err(CompileError::Verify)?;
         }
@@ -416,11 +458,49 @@ pub(crate) fn optimize_and_lower_lir(
             }
         }
     }
+    #[cfg(not(feature = "jit"))]
+    if opt_on && has_loop && cfg.target == TargetArch::Aarch64 && view_loops::lower(hir) {
+        rules::run_rules(hir);
+        prove::run_gvn_and_bce_only(hir);
+        view_loops::simplify_indices(hir);
+        rules::run_rules(hir);
+        if cfg.verify_always {
+            check_hir(hir).map_err(CompileError::Verify)?;
+        }
+    }
     let max_fp = match cfg.target {
         TargetArch::X86_64 => lir::NUM_ALLOC_FP_X64,
         TargetArch::Aarch64 => lir::NUM_ALLOC_FP_ARM64,
     };
-    let lir = lir::allocate_registers_for_target(hir, cfg.clobber_dead, max_fp);
+    // @ref LLP 0037.000#19 — decide what can be reconstructed before allocating registers.
+    #[cfg(not(feature = "jit"))]
+    let recovery = if opt_on && cfg.target == TargetArch::Aarch64
+        && std::env::var_os("IBEX_AOT_RECOVERY").is_some()
+    {
+        recovery::defer_boxes(hir);
+        if cfg.verify_always {
+            check_hir(hir).map_err(CompileError::Verify)?;
+        }
+        recovery::Plan::build(hir)
+    } else {
+        recovery::Plan::default()
+    };
+    #[cfg(feature = "jit")]
+    let recovery = recovery::Plan::default();
+    let lir = lir::allocate_with_recovery(hir, cfg.clobber_dead, max_fp, recovery);
+    // Recheck all edges after rewrites. Only this final proof authorizes codegen.
+    #[cfg(not(feature = "jit"))]
+    let lir = {
+        let mut lir = lir;
+        lir.count_blocks = cfg.count_blocks && cfg.target == TargetArch::Aarch64;
+        if opt_on && cfg.target == TargetArch::Aarch64 {
+            lir.record_cmp = regions::plan(hir).filter(|p| p.agrees(hir)).map(Box::new);
+            if !cfg.count_blocks && std::env::var_os("IBEX_AOT_NO_ARM_EXCHANGE").is_none() {
+                lir.exchange = regions::exchange::plan(view, hir, &cfg.build.aot_captures).map(Box::new);
+            }
+        }
+        lir
+    };
     if cfg.verify_always {
         check_lir(hir, &lir).map_err(CompileError::Verify)?;
     }

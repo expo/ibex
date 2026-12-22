@@ -1435,3 +1435,33 @@ fn affordable(bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usiz
         .collect();
     (roots, live)
 }
+
+impl crate::PreparedModule<'_> {
+    pub(super) fn emit_typed(&self, prefix: &str, hints: &crate::emit::ModuleCallHints<'_>, feedback: Option<&crate::PgoFeedback>) -> Graph {
+        let emit = |fa: &FuncAnalysis, module| {
+            let mut out = String::new();
+            crate::emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
+            out
+        };
+        let mut graph = helpers(
+            prefix,
+            &self.view,
+            &self.compiled,
+            |fa| crate::emit::has_special_loop(self, fa, prefix),
+            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
+            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
+            |id, start| {
+                let mut fa = analyze_function(&self.view, id).expect("analyzed for the tier");
+                fa.start = start;
+                emit(&fa, None)
+            },
+        );
+        for (&id, leaf) in hints.leaves.fns.iter().filter(|(_, f)| !f.exits.is_empty()) {
+            let mut fa = self.analyses[id as usize].clone().expect("a leaf is compiled");
+            fa.start = Start::Headers(leaf.exits.clone());
+            let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_rest_{id}(VmState *, CallFrame *, uint64_t *);");
+            graph.code += &emit(&fa, None).replacen(&format!("{prefix}_loop_{id}("), &format!("{prefix}_rest_{id}("), 1);
+        }
+        graph
+    }
+}

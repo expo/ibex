@@ -1,19 +1,14 @@
-//! Arm A — Direct Build-Time ELF64 & Mach-O 64-bit Object File Writer (`driver_obj.rs`, ~380 LOC).
+//! Arm A builds ELF64 and Mach-O objects from `CompiledCode`.
 //!
-//! Emits a linkable relocatable `.o` directly from `CompiledCode` with **zero Clang invocation**,
-//! **zero W^X**, **0 ms warmup**, and **full iOS/App-Store compliance** (`LLP 0029` §2).
+//! Each object carries the exact bytecode and a sparse table of public native
+//! entries. On arm64 Apple platforms a linked region table can follow it.
+//! The standalone entry shim passes these to the runtime. App-linked objects
+//! export a namespaced unit descriptor for the host to stage before execution.
 //!
-//! Exports:
-//! - One symbol per compiled function: `ibex_ssa_fn_<fn_id>` (exact `IbexAotFn` C ABI)
-//! - An embedded `.rodata` copy of the `.ibc` module bytes (`ibex_ssa_ibc_bytes`)
-//! - A `.data.rel.ro` / `__DATA,__const` `IbexAotFn` pointer table (`ibex_ssa_fns`) with
-//!   `R_X86_64_64` / `R_AARCH64_ABS64` / `ARM64_RELOC_UNSIGNED` relocations pointing at each
-//!   compiled function (and `NULL` for uncompiled functions!)
-//! - A tiny position-independent `main` entry shim calling `ibex_aot_main(ibc, len, hash, abi, fns, num_fns)`
-//!   so linking `out.o libibex_aot_rt.a -lm -lpthread -ldl` produces a complete native executable in `< 50 ms`!
+//! @ref LLP 0037.000#what-ships-on-ios — keep the module and its plans together.
 
 use crate::arch::{CompiledCode, TargetArch};
-use ibex_vm::abi::IBEX_AOT_ABI_VERSION;
+use ibex_vm::abi::{AotEditRow, IBEX_AOT_ABI_VERSION};
 use ibex_vm::aot_rt::fnv1a64;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -41,17 +36,40 @@ impl ObjFormat {
 }
 
 /// Emit a complete relocatable object file (`.o`) containing compiled SSA functions + embedded
-/// `.ibc` payload + `IbexAotFn` dispatch table + `main` wrapper calling `ibex_aot_main`.
+/// `.ibc` payload, `IbexAotFn` dispatch table and `main` wrapper.
 pub fn emit_standalone_object(
     format: ObjFormat,
     ibc_bytes: &[u8],
     num_funcs: usize,
     compiled: &[CompiledCode],
 ) -> Result<Vec<u8>, String> {
+    emit_standalone_object_with_text_size(format, ibc_bytes, num_funcs, compiled).map(|(obj, _)| obj)
+}
+
+/// Includes alignment, stubs and process entry code.
+pub fn emit_standalone_object_with_text_size(
+    format: ObjFormat, ibc_bytes: &[u8], num_funcs: usize, compiled: &[CompiledCode],
+) -> Result<(Vec<u8>, usize), String> {
+    emit_standalone_object_with_regions(format, ibc_bytes, num_funcs, compiled, &[])
+}
+
+/// @ref LLP 0037.000#recover-speed-inside-the-same-call — immutable plans for the linked runtime.
+pub fn emit_standalone_object_with_regions(
+    format: ObjFormat, ibc_bytes: &[u8], num_funcs: usize, compiled: &[CompiledCode],
+    rows: &[AotEditRow],
+) -> Result<(Vec<u8>, usize), String> {
+    if !matches!(format, ObjFormat::MachOAarch64) && compiled.iter().any(|c| !c.block_calls().is_empty()) {
+        return Err("block counts require a standalone arm64 Mach-O object".into());
+    }
+    if !rows.is_empty() && !matches!(format, ObjFormat::MachOAarch64) {
+        return Err("AOT loop regions require arm64 Mach-O".into());
+    }
     match format {
         ObjFormat::Elf64X86_64 => emit_elf64(ibc_bytes, num_funcs, compiled, TargetArch::X86_64),
         ObjFormat::Elf64Aarch64 => emit_elf64(ibc_bytes, num_funcs, compiled, TargetArch::Aarch64),
-        ObjFormat::MachOAarch64 => emit_macho_arm64(ibc_bytes, num_funcs, compiled),
+        ObjFormat::MachOAarch64 => emit_macho_arm64(
+            ibc_bytes, num_funcs, compiled, AppleTarget { platform: 1, min_os: 11 << 16 }, None, rows,
+        ),
     }
 }
 
@@ -61,7 +79,7 @@ fn emit_elf64(
     num_funcs: usize,
     compiled: &[CompiledCode],
     arch: TargetArch,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     // Sections:
     //   0: NULL
     //   1: .text           (PROGBITS, ALLOC | EXECINSTR)
@@ -402,18 +420,88 @@ fn emit_elf64(
     elf[0..64].copy_from_slice(&hdr);
 
     let _ = (SYM_TEXT, SYM_RODATA, SYM_DATAREL, SYM_MAIN);
-    Ok(elf)
+    Ok((elf, text.len()))
 }
 
-/// Emit a 64-bit Apple Silicon / iOS Mach-O relocatable object file (`MH_OBJECT`, `CPU_TYPE_ARM64`).
+/// Platform and deployment version in Mach-O LC_BUILD_VERSION encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppleTarget {
+    platform: u32,
+    min_os: u32,
+}
+
+impl std::str::FromStr for AppleTarget {
+    type Err = String;
+
+    fn from_str(arg: &str) -> Result<Self, Self::Err> {
+        let invalid = || format!("expected macos:11.0, ios:15.0 or ios-simulator:15.0, got {arg:?}");
+        let (platform, version) = arg.split_once(':').ok_or_else(invalid)?;
+        let (platform, minimum) = match platform {
+            "macos" => (1, 11),
+            "ios" => (2, 12),
+            "ios-simulator" => (7, 14),
+            _ => return Err(invalid()),
+        };
+        let (major, minor) = version.split_once('.').ok_or_else(invalid)?;
+        let major = major.parse::<u16>().map_err(|_| invalid())?;
+        let minor = minor.parse::<u8>().map_err(|_| invalid())?;
+        if major < minimum {
+            return Err(format!("arm64 unit requires deployment version >= {minimum}.0"));
+        }
+        Ok(Self {
+            platform,
+            min_os: (u32::from(major) << 16) | (u32::from(minor) << 8),
+        })
+    }
+}
+
+/// @ref LLP 0037.000#what-ships-on-ios — baseline arm64 units have no process entry point.
+pub fn emit_apple_unit_with_text_size(
+    name: &str, target: AppleTarget, ibc_bytes: &[u8], num_funcs: usize, compiled: &[CompiledCode],
+) -> Result<(Vec<u8>, usize), String> {
+    emit_apple_unit_with_regions(name, target, ibc_bytes, num_funcs, compiled, &[])
+}
+
+pub fn emit_apple_unit_with_regions(
+    name: &str, target: AppleTarget, ibc_bytes: &[u8], num_funcs: usize, compiled: &[CompiledCode],
+    rows: &[AotEditRow],
+) -> Result<(Vec<u8>, usize), String> {
+    // JIT-enabled codegen may address a longer helper table than the app ships.
+    if cfg!(feature = "jit") && !compiled.is_empty() {
+        return Err("build ibex3c separately without the ibex-ssa/jit feature for app-linked units".into());
+    }
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("unit name must contain only ASCII letters, digits and underscores".into());
+    }
+    emit_macho_arm64(ibc_bytes, num_funcs, compiled, target, Some(name), rows)
+}
+
 fn emit_macho_arm64(
-    ibc_bytes: &[u8],
-    num_funcs: usize,
-    compiled: &[CompiledCode],
-) -> Result<Vec<u8>, String> {
+    ibc_bytes: &[u8], num_funcs: usize, compiled: &[CompiledCode],
+    target: AppleTarget, unit: Option<&str>, rows: &[AotEditRow],
+) -> Result<(Vec<u8>, usize), String> {
+    const { assert!(size_of::<AotEditRow>() == 20); }
+    let counted = compiled.iter().any(|cc| !cc.block_calls().is_empty());
+    if counted && unit.is_some() {
+        return Err("block counting is unavailable for signed host units".into());
+    }
+    let descriptor = num_funcs.checked_mul(8)
+        .and_then(|n| n.checked_add(size_of_val(rows)))
+        .and_then(|n| n.checked_next_multiple_of(8))
+        .ok_or("Mach-O data section too large")?;
+    if rows.len() > num_funcs || descriptor > i32::MAX as usize - 56 || compiled.len() > 0xff_ffff - 4 {
+        return Err("unit exceeds Mach-O relocation limits".into());
+    }
+    let mut seen = vec![false; num_funcs];
     let mut text = Vec::new();
     let mut fn_offsets = Vec::new();
     for cc in compiled {
+        if cc.fn_id as usize >= num_funcs || std::mem::replace(&mut seen[cc.fn_id as usize], true) {
+            return Err(format!("invalid or duplicate arm64 function index {}", cc.fn_id));
+        }
+        if cc.bytes.is_empty() || cc.bytes.len() % 4 != 0 {
+            return Err("invalid arm64 instruction length".into());
+        }
         if cc.arch != TargetArch::Aarch64 {
             return Err("Mach-O arm64 writer requires Aarch64 CompiledCode".into());
         }
@@ -428,35 +516,88 @@ fn emit_macho_arm64(
         emit_u32_vec(&mut text, 0xD503_201F);
     }
     let main_off = text.len();
-    let ibc_hash = fnv1a64(ibc_bytes);
     let mut text_relocs: Vec<(i32, u32)> = Vec::new(); // (r_address, r_info)
-    // Symbols: 0=_ibex_ssa_ibc, 1=_ibex_ssa_fns, 2=_main, 3=_ibex_aot_main, 4..=_ibex_ssa_fn_<id>
-    emit_u32_vec(&mut text, 0xA9BF_7BFD);
-    emit_u32_vec(&mut text, 0x9100_03FD);
-    // adrp x0, _ibex_ssa_ibc (ARM64_RELOC_PAGE21=3, pcrel=1, len=2, extern=1)
-    text_relocs.push((text.len() as i32, macho_reloc_info(0, true, 2, true, 3)));
-    emit_u32_vec(&mut text, 0x9000_0000);
-    text_relocs.push((text.len() as i32, macho_reloc_info(0, false, 2, true, 4)));
-    emit_u32_vec(&mut text, 0x9100_0000);
-    emit_arm64_imm64(&mut text, 1, ibc_bytes.len() as u64);
-    emit_arm64_imm64(&mut text, 2, ibc_hash);
-    emit_arm64_imm64(&mut text, 3, IBEX_AOT_ABI_VERSION as u64);
-    text_relocs.push((text.len() as i32, macho_reloc_info(1, true, 2, true, 3)));
-    emit_u32_vec(&mut text, 0x9000_0004);
-    text_relocs.push((text.len() as i32, macho_reloc_info(1, false, 2, true, 4)));
-    emit_u32_vec(&mut text, 0x9100_0084);
-    emit_arm64_imm64(&mut text, 5, num_funcs as u64);
-    // bl _ibex_aot_main (ARM64_RELOC_BRANCH26=2)
-    text_relocs.push((text.len() as i32, macho_reloc_info(3, true, 2, true, 2)));
-    emit_u32_vec(&mut text, 0x9400_0000);
-    emit_u32_vec(&mut text, 0xA8C1_7BFD);
-    emit_u32_vec(&mut text, 0xD65F_03C0);
-
-    let data_const = vec![0u8; num_funcs * 8];
+    // @ref LLP 0037.000#21 — the probe has its own external symbol, so
+    // linking with a production library fails rather than skipping counts.
+    if counted {
+        for (cc, &(_, base)) in compiled.iter().zip(&fn_offsets) {
+            for &offset in cc.block_calls() {
+                let off = offset as usize;
+                if !off.is_multiple_of(4) || cc.bytes.get(off..off + 4) != Some(&0x9400_0000u32.to_le_bytes()) {
+                    return Err("invalid block counter relocation".into());
+                }
+                let addr = i32::try_from(base + off).map_err(|_| "block counter offset overflow")?;
+                text_relocs.push((addr, macho_reloc_info(4, true, 2, true, 2)));
+            }
+        }
+    }
+    let mut data_const = vec![0u8; num_funcs * 8];
+    // Keep the region records in the same linker atom as the table of entries.
+    // A profitable region can belong to a function entered through bytecode.
+    seen.fill(false);
+    for row in rows {
+        if row.fn_id as usize >= num_funcs
+            || std::mem::replace(&mut seen[row.fn_id as usize], true)
+            || (row.reserved != [0; 2] && !row.is_field_run() && !row.is_map_prefix() && !row.is_edit_band())
+        {
+            return Err(format!("invalid or duplicate AOT row for function {}", row.fn_id));
+        }
+        emit_u32_vec(&mut data_const, row.fn_id);
+        emit_u32_vec(&mut data_const, row.pc);
+        data_const.extend_from_slice(&[
+            row.column, row.limit, row.minimum, row.matrix, row.previous, row.current,
+            row.query, row.letter, row.global_ic, row.method_ic, row.reserved[0], row.reserved[1],
+        ]);
+    }
+    data_const.resize(descriptor, 0);
     let mut data_relocs: Vec<(i32, u32)> = Vec::new();
+    let first_fn = if unit.is_some() {
+        // LinkedAotUnit follows the table. Its relocations keep both the bytecode
+        // and sparse native table alive under ld -dead_strip.
+        let offset = data_const.len() as i32;
+        emit_u32_vec(&mut data_const, ibex_vm::aot_unit::UNIT_FORMAT);
+        emit_u32_vec(&mut data_const, IBEX_AOT_ABI_VERSION);
+        emit_u32_vec(&mut data_const, target.platform);
+        emit_u32_vec(&mut data_const, 0); // baseline arm64
+        data_const.extend_from_slice(&(ibc_bytes.len() as u64).to_le_bytes());
+        data_const.extend_from_slice(&(num_funcs as u64).to_le_bytes());
+        data_const.extend_from_slice(&[0; 16]);
+        data_const.extend_from_slice(&(rows.len() as u64).to_le_bytes());
+        data_relocs.push((offset + 32, macho_reloc_info(0, false, 3, true, 0)));
+        data_relocs.push((offset + 40, macho_reloc_info(1, false, 3, true, 0)));
+        3
+    } else {
+        let ibc_hash = fnv1a64(ibc_bytes);
+        // Symbol 3 is always _ibex_aot_main_regions. Function symbols start at
+        // 4 unless the standalone object imports _ibex_census_block there.
+        emit_u32_vec(&mut text, 0xA9BF_7BFD);
+        emit_u32_vec(&mut text, 0x9100_03FD);
+        // adrp x0, _ibex_ssa_ibc (ARM64_RELOC_PAGE21=3, pcrel=1, len=2, extern=1)
+        text_relocs.push((text.len() as i32, macho_reloc_info(0, true, 2, true, 3)));
+        emit_u32_vec(&mut text, 0x9000_0000);
+        text_relocs.push((text.len() as i32, macho_reloc_info(0, false, 2, true, 4)));
+        emit_u32_vec(&mut text, 0x9100_0000);
+        emit_arm64_imm64(&mut text, 1, ibc_bytes.len() as u64);
+        emit_arm64_imm64(&mut text, 2, ibc_hash);
+        emit_arm64_imm64(&mut text, 3, IBEX_AOT_ABI_VERSION as u64);
+        text_relocs.push((text.len() as i32, macho_reloc_info(1, true, 2, true, 3)));
+        emit_u32_vec(&mut text, 0x9000_0004);
+        text_relocs.push((text.len() as i32, macho_reloc_info(1, false, 2, true, 4)));
+        emit_u32_vec(&mut text, 0x9100_0084);
+        emit_arm64_imm64(&mut text, 5, num_funcs as u64);
+        // Keep the shim size independent of selection for text budgeting.
+        emit_u32_vec(&mut text, 0xD280_0006 | ((rows.len() as u32 & 0xffff) << 5));
+        emit_u32_vec(&mut text, 0xF2A0_0006 | ((rows.len() as u32 >> 16) << 5));
+        // bl _ibex_aot_main_regions (ARM64_RELOC_BRANCH26=2)
+        text_relocs.push((text.len() as i32, macho_reloc_info(3, true, 2, true, 2)));
+        emit_u32_vec(&mut text, 0x9400_0000);
+        emit_u32_vec(&mut text, 0xA8C1_7BFD);
+        emit_u32_vec(&mut text, 0xD65F_03C0);
+        4 + u32::from(counted)
+    };
     for (idx, &(fid, _)) in fn_offsets.iter().enumerate() {
         // ARM64_RELOC_UNSIGNED=0, len=3 (8 bytes), extern=1
-        data_relocs.push(((fid as i32) * 8, macho_reloc_info(4 + idx as u32, false, 3, true, 0)));
+        data_relocs.push(((fid as i32) * 8, macho_reloc_info(first_fn + idx as u32, false, 3, true, 0)));
     }
 
     // String table & nlist_64 symbols (16 bytes each)
@@ -467,24 +608,28 @@ fn emit_macho_arm64(
         strtab.push(0);
         o
     };
-    let s_ibc = add_s("_ibex_ssa_ibc");
-    let s_fns = add_s("_ibex_ssa_fns");
-    let s_main = add_s("_main");
-    let s_aot = add_s("_ibex_aot_main");
+    let prefix = unit.map_or_else(|| "_ibex_ssa".into(), |n| format!("_ibex_ssa_{}_{n}", n.len()));
+    let s_ibc = add_s(&format!("{prefix}_ibc"));
+    let s_fns = add_s(&format!("{prefix}_fns"));
+    let entry = match unit {
+        Some(name) => add_s(&format!("_ibex_unit_{name}")),
+        None => add_s("_main"),
+    };
+    let s_aot = unit.is_none().then(|| add_s("_ibex_aot_main_regions"));
+    let counter = counted.then(|| add_s("_ibex_census_block"));
     let s_fn_ids: Vec<u32> = fn_offsets
         .iter()
-        .map(|&(fid, _)| add_s(&format!("_ibex_ssa_fn_{fid}")))
+        .map(|&(fid, _)| add_s(&format!("{prefix}_fn_{fid}")))
         .collect();
 
-    // Section offsets after mach_header_64 (32) + LC_SEGMENT_64 (72 + 3*80 = 312) + LC_SYMTAB (24) = 368
-    let header_and_cmds = 32usize + (72 + 3 * 80) + 24;
+    let header_and_cmds = 32usize + (72 + 3 * 80) + 24 + 24;
     let text_file_off = (header_and_cmds + 15) & !15;
     let rodata_file_off = (text_file_off + text.len() + 7) & !7;
     let data_file_off = (rodata_file_off + ibc_bytes.len() + 7) & !7;
     let text_reloc_off = (data_file_off + data_const.len() + 7) & !7;
     let data_reloc_off = text_reloc_off + text_relocs.len() * 8;
     let symtab_off = (data_reloc_off + data_relocs.len() * 8 + 7) & !7;
-    let nsyms = 4 + fn_offsets.len();
+    let nsyms = first_fn as usize + fn_offsets.len();
     let strtab_off = symtab_off + nsyms * 16;
 
     let mut out = Vec::with_capacity(strtab_off + strtab.len() + 16);
@@ -493,8 +638,8 @@ fn emit_macho_arm64(
     emit_u32_vec(&mut out, 0x0100_000C); // CPU_TYPE_ARM64
     emit_u32_vec(&mut out, 0);           // CPU_SUBTYPE_ARM64_ALL
     emit_u32_vec(&mut out, 1);           // MH_OBJECT
-    emit_u32_vec(&mut out, 2);           // ncmds (LC_SEGMENT_64 + LC_SYMTAB)
-    emit_u32_vec(&mut out, (72 + 3 * 80 + 24) as u32);
+    emit_u32_vec(&mut out, 3);           // ncmds
+    emit_u32_vec(&mut out, (header_and_cmds - 32) as u32);
     emit_u32_vec(&mut out, 0x2000);      // MH_SUBSECTIONS_VIA_SYMBOLS
     emit_u32_vec(&mut out, 0);           // reserved
 
@@ -553,6 +698,12 @@ fn emit_macho_arm64(
     emit_u32_vec(&mut out, strtab_off as u32);
     emit_u32_vec(&mut out, strtab.len() as u32);
 
+    emit_u32_vec(&mut out, 0x32); // LC_BUILD_VERSION
+    emit_u32_vec(&mut out, 24);
+    emit_u32_vec(&mut out, target.platform);
+    emit_u32_vec(&mut out, target.min_os);
+    emit_u32_vec(&mut out, 0); // SDK unspecified for a relocatable object
+    emit_u32_vec(&mut out, 0); // ntools
     out.resize(text_file_off, 0);
     out.extend_from_slice(&text);
     out.resize(rodata_file_off, 0);
@@ -579,14 +730,21 @@ fn emit_macho_arm64(
     // N_SECT|N_EXT = 0x0F; N_UNDF|N_EXT = 0x01
     push_nlist(&mut out, s_ibc, 0x0F, 2, ro_vm);
     push_nlist(&mut out, s_fns, 0x0F, 3, dc_vm);
-    push_nlist(&mut out, s_main, 0x0F, 1, main_off as u64);
-    push_nlist(&mut out, s_aot, 0x01, 0, 0);
+    if let Some(s_aot) = s_aot {
+        push_nlist(&mut out, entry, 0x0F, 1, main_off as u64);
+        push_nlist(&mut out, s_aot, 0x01, 0, 0);
+    } else {
+        push_nlist(&mut out, entry, 0x0F, 3, dc_vm + descriptor as u64);
+    }
+    if let Some(counter) = counter {
+        push_nlist(&mut out, counter, 0x01, 0, 0);
+    }
     for (idx, &(_, off)) in fn_offsets.iter().enumerate() {
         push_nlist(&mut out, s_fn_ids[idx], 0x0F, 1, off as u64);
     }
     out.resize(strtab_off, 0);
     out.extend_from_slice(&strtab);
-    Ok(out)
+    Ok((out, text.len()))
 }
 
 fn macho_reloc_info(sym: u32, pcrel: bool, len: u32, is_ext: bool, rtype: u32) -> u32 {
@@ -614,5 +772,174 @@ fn emit_arm64_imm64(buf: &mut Vec<u8>, rd: u32, val: u64) {
     }
     if h3 != 0 {
         emit_u32_vec(buf, 0xF2E0_0000 | (h3 << 5) | rd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(feature = "jit"))]
+    fn arm_body(fn_id: u32, words: &[u32], block_calls: &[u32]) -> CompiledCode {
+        CompiledCode {
+            arch: TargetArch::Aarch64,
+            fn_id,
+            bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            hot_len: size_of_val(words),
+            num_root_slots: 0,
+            deopt_stubs: 0,
+            block_calls: block_calls.to_vec(),
+            block_ranges: Vec::new(),
+        }
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[test]
+    fn standalone_block_calls_relocate_after_alignment_and_preserve_sparse_entries() {
+        const RET: u32 = 0xd65f_03c0;
+        const NOP: u32 = 0xd503_201f;
+        for counted in [false, true] {
+            let probe = if counted { 0x9400_0000 } else { NOP };
+            let compiled = [
+                arm_body(3, &[probe, RET], if counted { &[0] } else { &[] }),
+                arm_body(1, &[NOP, probe, probe, RET], if counted { &[4, 8] } else { &[] }),
+            ];
+            let obj = emit_standalone_object(ObjFormat::MachOAarch64, &[2; 8], 4, &compiled).unwrap();
+            let word = |i| u32::from_le_bytes(obj[i..i + 4].try_into().unwrap());
+            let text = 32 + 72;
+            let data = text + 2 * 80;
+            let symtab = data + 80;
+            let symbols = word(symtab + 8) as usize;
+            let strings = word(symtab + 16) as usize;
+            let name = |i: usize| {
+                let start = strings + word(symbols + 16 * i) as usize;
+                obj[start..].split(|&b| b == 0).next().unwrap()
+            };
+            let first = if counted { 5 } else { 4 };
+            assert_eq!(word(symtab + 12) as usize, first + 2);
+            assert_eq!(name(3), b"_ibex_aot_main_regions");
+            assert_eq!(name(first), b"_ibex_ssa_fn_3");
+            assert_eq!(name(first + 1), b"_ibex_ssa_fn_1");
+            assert_eq!(word(symbols + (first + 1) * 16 + 8), 16);
+            let rel = word(data + 56) as usize;
+            for (i, slot) in [24, 8].into_iter().enumerate() {
+                assert_eq!(word(rel + 8 * i), slot);
+                assert_eq!(word(rel + 8 * i + 4), 0x0e00_0000 | (first + i) as u32);
+            }
+            let rel = word(text + 56) as usize;
+            let count = word(text + 60) as usize;
+            assert_eq!(count, if counted { 8 } else { 5 });
+            assert_eq!(word(rel + count * 8 - 4), 0x2d00_0003); // BL to runtime
+            if counted {
+                assert_eq!(name(4), b"_ibex_census_block");
+                assert_eq!(word(symbols + 4 * 16 + 4), 1); // N_UNDF | N_EXT
+                for (i, offset) in [0, 20, 24].into_iter().enumerate() {
+                    assert_eq!(word(rel + i * 8), offset);
+                    assert_eq!(word(rel + i * 8 + 4), 0x2d00_0004); // external PC-relative BRANCH26
+                    assert_eq!(word((word(text + 48) + offset) as usize), probe);
+                }
+            } else {
+                assert!(!obj[strings..].split(|&b| b == 0).any(|s| s == b"_ibex_census_block"));
+            }
+        }
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[test]
+    fn block_calls_require_aligned_bl_placeholders_and_standalone_macho() {
+        // Offset 1 spells BL #0 across instruction boundaries. The aligned BL
+        // at offset 4 already has a nonzero branch distance.
+        for offset in [1, 4, 8, u32::MAX - 3] {
+            let bad = arm_body(0, &[0, 0x9400_0094], &[offset]);
+            let err = emit_standalone_object(ObjFormat::MachOAarch64, &[], 1, &[bad]).unwrap_err();
+            assert_eq!(err, "invalid block counter relocation");
+        }
+        let compiled = [arm_body(0, &[0x9400_0000], &[0])];
+        for format in [ObjFormat::Elf64Aarch64, ObjFormat::Elf64X86_64] {
+            let err = emit_standalone_object(format, &[], 1, &compiled).unwrap_err();
+            assert!(err.contains("standalone arm64 Mach-O"));
+        }
+        let target = "ios:15.0".parse().unwrap();
+        let err = emit_apple_unit_with_text_size("app", target, &[], 1, &compiled).unwrap_err();
+        assert!(err.contains("signed host units"));
+    }
+
+    #[test]
+    fn apple_units_are_targeted_and_have_no_main() {
+        let word = |buf: &[u8], off: usize| {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        for (target, platform) in [("ios:15.2", 2), ("ios-simulator:15.2", 7), ("macos:15.2", 1)] {
+            let target = target.parse().unwrap();
+            let (obj, size) = emit_apple_unit_with_text_size("core", target, &[2; 8], 2, &[]).unwrap();
+            assert_eq!(size, 0);
+            assert_eq!(word(&obj, 16), 3);
+            let build = 32 + word(&obj, 20) as usize - 24;
+            assert_eq!(word(&obj, build), 0x32);
+            assert_eq!(word(&obj, build + 8), platform);
+            assert_eq!(word(&obj, build + 12), 0x000f_0200);
+            let contains = |s: &[u8]| obj.windows(s.len()).any(|w| w == s);
+            assert!(contains(b"_ibex_unit_core\0"));
+            assert!(!contains(b"_main\0") && !contains(b"_ibex_aot_main\0"));
+            let data = word(&obj, 32 + 72 + 2 * 80 + 48) as usize;
+            assert_eq!(&obj[data..data + 16], &[0; 16]);
+            let descriptor = data + 16;
+            assert_eq!(word(&obj, descriptor), ibex_vm::aot_unit::UNIT_FORMAT);
+            assert_eq!(word(&obj, descriptor + 4), IBEX_AOT_ABI_VERSION);
+            assert_eq!(word(&obj, descriptor + 8), platform);
+            assert_eq!(word(&obj, descriptor + 12), 0);
+            assert_eq!(word(&obj, descriptor + 16), 8);
+            assert_eq!(word(&obj, descriptor + 24), 2);
+            assert!(emit_apple_unit_with_text_size("wrong-name", target, &[2; 8], 2, &[]).is_err());
+        }
+        for target in ["linux:15.0", "ios", "ios:15.256", "ios:0.0", "ios:15.x", "macos:10.0"] {
+            assert!(target.parse::<AppleTarget>().is_err(), "{target}");
+        }
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[test]
+    fn linked_table_relocates_only_selected_functions_and_both_descriptor_pointers() {
+        let target = "ios:15.0".parse().unwrap();
+        let cc = arm_body(1, &[0xd65f_03c0], &[]);
+        let emit = |nf| emit_apple_unit_with_text_size("test", target, &[2; 8], nf, std::slice::from_ref(&cc));
+        assert!(emit(1).is_err());
+        let (obj, text) = emit(2).unwrap();
+        assert_eq!(text, 16);
+        let word = |i| u32::from_le_bytes(obj[i..i + 4].try_into().unwrap());
+        let section = 32usize + 72 + 2 * 80;
+        let offset = word(section + 56) as usize;
+        assert_eq!(word(section + 60), 3);
+        for (i, (address, symbol)) in [(48, 0), (56, 1), (8, 3)].into_iter().enumerate() {
+            assert_eq!(word(offset + i * 8), address);
+            assert_eq!(word(offset + i * 8 + 4), macho_reloc_info(symbol, false, 3, true, 0));
+        }
+
+        let row = AotEditRow {
+            fn_id: 1, pc: 204, column: 19, limit: 18, minimum: 16, matrix: 4,
+            previous: 15, current: 14, query: 1, letter: 13, global_ic: 8,
+            method_ic: 9, reserved: [0; 2],
+        };
+        let unit = |rows: &[AotEditRow]| emit_apple_unit_with_regions(
+            "test", target, &[2; 8], 2, std::slice::from_ref(&cc), rows,
+        );
+        let (with_row, code_bytes) = unit(&[row]).unwrap();
+        assert_eq!(code_bytes, text);
+        let word = |i| u32::from_le_bytes(with_row[i..i + 4].try_into().unwrap());
+        let data = word(section + 48) as usize;
+        let at = data + 16;
+        assert_eq!((word(at), word(at + 4)), (1, 204));
+        assert_eq!(&with_row[at + 8..at + 20], &[19, 18, 16, 4, 15, 14, 1, 13, 8, 9, 0, 0]);
+        let descriptor = at + 24;
+        assert_eq!(word(descriptor), ibex_vm::aot_unit::UNIT_FORMAT);
+        assert_eq!(word(descriptor + 48), 1);
+        let rel = word(section + 56) as usize;
+        assert_eq!((word(rel), word(rel + 8)), (72, 80));
+        assert!(unit(&[AotEditRow { fn_id: 0, ..row }]).is_ok());
+        assert!(unit(&[AotEditRow { fn_id: 2, ..row }]).is_err());
+        assert!(unit(&[row, row]).is_err());
+        assert!(emit_standalone_object_with_regions(
+            ObjFormat::Elf64Aarch64, &[2; 8], 2, &[cc], &[row]
+        ).is_err());
     }
 }

@@ -7,6 +7,7 @@ use crate::analyze::{DecodedOp, FuncAnalysis, Inst, RegSet, op_normal_succs, op_
 use crate::emit::EmitCtx;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+mod ordered;
 
 /// Per-instruction set of registers provably holding a canonical NaN-boxed JS `Number`
 /// (`val < FIRST_TAG_BITS`) on every execution path reaching that instruction.
@@ -793,6 +794,11 @@ pub(crate) fn emit_jstrict(
         let _ = writeln!(out, "        goto L_pc_{target};");
         let _ = writeln!(out, "    }}");
         return;
+    }
+    if !negate
+        && let Some(chain) = ordered::emit(ctx, inst_idx)
+    {
+        out.push_str(&chain);
     }
     let cond = if negate { "!_eq" } else { "_eq" };
     let _ = writeln!(out, "    {{ uint32_t _eq;");

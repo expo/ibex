@@ -93,6 +93,8 @@ pub(crate) fn store_all(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures
     }
 }
 
+/// @ref LLP 0037.000#106 — verification follows cell uses through moves and child closures.
+/// Reconstruct the cell pointer only. Its contents can change at every call.
 /// Copy captures `start..start + count` to registers from `dst` on, except the lazy ones.
 pub(crate) fn load_others(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures, dst: u8, start: u8, count: u8) {
     for j in (0..count).filter(|j| !lazy.contains_key(&(dst + j))) {
@@ -103,6 +105,6 @@ pub(crate) fn load_others(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptur
 /// @ref LLP 0024#122-captures-are-read-where-they-are-used — verified cell slots need no tag test.
 /// Most other captures are functions and objects. Decoding the rest in place made React 15% slower to compile.
 fn load(out: &mut String, fa: &FuncAnalysis, dst: &str, idx: u8) {
-    let value = if fa.cell_captures.contains(idx) { "PTAG_CELL | (uint64_t)(_sv & ~STAG_MASK)" } else { "(_sv & STAG_MASK) == STAG_OBJECT ? PTAG_OBJECT | (uint64_t)_sv : ibex_aot_ool_unpack_sv(cage, _sv)" };
+    let value = if fa.upval_demands.cell.contains(idx) { "PTAG_CELL | (uint64_t)(_sv & ~STAG_MASK)" } else { "(_sv & STAG_MASK) == STAG_OBJECT ? PTAG_OBJECT | (uint64_t)_sv : ibex_aot_ool_unpack_sv(cage, _sv)" };
     let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); {dst} = {value}; }}");
 }

@@ -1,5 +1,5 @@
 IBEX_ALWAYS_INLINE void compact_call_frame(
-    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t post_pc,
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc,
     uint64_t cv, uint64_t tv, uint64_t *nr, uint32_t cfid, uint16_t fregs,
     uint8_t dst, uint32_t argc
 ) {
@@ -10,7 +10,10 @@ IBEX_ALWAYS_INLINE void compact_call_frame(
     nxt->regs = nr;
     nxt->closure = cv;
     nxt->this_val = tv;
-    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+    // @ref LLP 0037.000.000#4 — resume a suspended throw at the original call.
+    uint32_t len = post_pc - pc <= 255u ? post_pc - pc : 0u;
+    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32)
+        | ((uint64_t)dst << 48) | ((uint64_t)len << 56);
     memcpy(&nxt->fn_id, &fmeta, 8);
     nxt->argc = argc;
     nxt->mod_id = vm->cur_module_id;
@@ -95,7 +98,7 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                             compact_copy_args(nr, args, argc);
                         }
                         aot_fill_undef_fast(nr, argc, nregs);
-                        compact_call_frame(vm, fp, fm, post_pc, cv, tv, nr, cfid, fregs, dst, argc);
+                        compact_call_frame(vm, fp, fm, pc, post_pc, cv, tv, nr, cfid, fregs, dst, argc);
                         return aot_enter_compact_frame(vm, fp, fm, pc, nxt, cfm, out_ret);
                     }
                 }
@@ -139,8 +142,11 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                     const uint8_t *code = NULL;
                     if (ibex_try_fn_call_fast(vm, cage, fp, fp->regs, fm->ics, fm->code + post_pc,
                             dst, target, reflect ? ap + 1 : ap, reflect ? 2u : argc, 1,
-                            &nxt, &code, out_ret) == 1)
+                            &nxt, &code, out_ret) == 1) {
+                        // @ref LLP 0037.000.000#4 — apply can suspend at child entry.
+                        nxt->call_len = post_pc - pc <= 255u ? post_pc - pc : 0u;
                         return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
+                    }
                 }
             }
             // @ref LLP 0032.002#2.4 — publish the bound target before charging entry fuel.
@@ -149,7 +155,9 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 CallFrame *nxt = NULL;
                 const uint8_t *code = NULL;
                 int bk = ibex_try_bound_fn_fast(vm, cage, fp, fp->regs, fm->ics,
-                    fm->code + post_pc, dst, cl, ap, argc, &nxt, &code, out_ret);
+                    fm->code + pc, vm->fuel_budget_left, fm->code + post_pc, dst, cl, ap, argc,
+                    &nxt, &code, out_ret);
+                if (bk < 0) return vm->status;
                 if (bk == 1) {
                     return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
                 }
@@ -256,7 +264,7 @@ int32_t ibex_jit_compact_call_noleaf(
     }
     compact_copy_args(nr, args, argc);
     fill_undef_regs(nr, argc, nregs);
-    compact_call_frame(vm, fp, fm, post_pc, cv, tv, nr, cfid, nregs, dst, argc);
+    compact_call_frame(vm, fp, fm, pc, post_pc, cv, tv, nr, cfid, nregs, dst, argc);
     vm->cur_ip = fm->code + pc;
     vm->fp = nxt;
     --vm->fuel_budget_left;
@@ -275,7 +283,7 @@ general:
 #endif
 }
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__)
 /* @ref LLP 0032.002#2.2 — the emitter passes all eight arguments in registers. */
 int32_t ibex_jit_compact_call_site(
     VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint64_t site,
@@ -452,7 +460,7 @@ int32_t ibex_aot_compact_parent(
 #ifdef IBEX_JIT
                             if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
                                 vm->aot_depth++;
-                                cst = cfm->aot_fn(vm, nxt, out_ret);
+                                cst = IBEX_CALL_AOT(cfm->aot_fn, vm, nxt, out_ret);
                                 vm->aot_depth--;
                             } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
                                 IbexAotFn jf = vm->jit_fns[cfid];
@@ -479,7 +487,7 @@ int32_t ibex_aot_compact_parent(
 #else
                             if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
                                 vm->aot_depth++;
-                                cst = cfm->aot_fn(vm, nxt, out_ret);
+                                cst = IBEX_CALL_AOT(cfm->aot_fn, vm, nxt, out_ret);
                                 vm->aot_depth--;
                             } else {
                                 cst = ibex_aot_enter_interp_prepared(vm, nxt, cfm, out_ret);
@@ -612,12 +620,35 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
 int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic,
     int gk, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
+#if (defined(__APPLE__) && defined(__aarch64__) && !defined(IBEX_JIT)) || defined(IBEX_AOT_CHECKED_METHODS)
+    /* @ref LLP 0037.000#54 — use the existing getter resolution once. */
+    if (gk == 2) {
+#ifdef IBEX_RELATIVE_PROOF
+        /* @ref LLP 0037.000#95 — the PIC already resolved the live getter. */
+        extern int ibex_aot_relative_hit(VmState *, CallFrame *, uint64_t, uint64_t *);
+        if (*io_cr == (PTAG_OBJECT | vm->relative.closure) && ibex_aot_relative_hit(vm, fp, ov, io_cr)) {
+            vm->fuel_budget_left -= 4u;
+            return DISPATCH_OK;
+        }
+#endif
+        uint32_t id = forwarded_closure_id(vm, *io_cr);
+        if (id != UINT32_MAX && vm->funcs[id].init_kind == IBEX_RELATIVE_GETTER) {
+            uint32_t ticks = ibex_aot_try_checked_method(vm, fp, *io_cr, ov, ETAG_UNDEFINED,
+                id, vm->fuel_budget_left, io_cr);
+            if (ticks) {
+                vm->fuel_budget_left -= ticks;
+                return DISPATCH_OK;
+            }
+        }
+    }
+#endif
     return ibex_jit_compact_get_id_slow(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
         ov, (uint16_t)AOT_SITE_X(site), pic, AOT_SITE_DST(site), gk, io_cr);
 }
 
-/* `o[k]` after `ibex_aot_compact_get_by_val` missed: call a cached own getter directly. Limited fuel
- * takes the runtime path, which does not pause inside the getter. */
+/* @ref LLP 0037.000#49 — keep the VM getter path for potential live export
+ * keyed reads. Recognized export getters charge one runtime tick here.
+ * The same decision depends on the live captured value at each read. */
 int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
     FuncExecMeta *fm = &vm->funcs[fp->fn_id];
@@ -667,8 +698,8 @@ int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv,
         cv, args, AOT_SITE_X(site), AOT_SITE_DST(site), out_ret, NULL);
 }
 
-/* A register-convention callee that cannot start at once (stack, depth or fuel limit). */
-AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+/* Other callees and register entries that missed a stack, depth or fuel check. */
+static __attribute__((noinline)) AotRes aot_reg_general(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
     const CallFrame *nxt = fp + 1;
     FuncExecMeta *fm = &vm->funcs[fp->fn_id];
@@ -678,4 +709,35 @@ AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
         ETAG_UNDEFINED, ETAG_UNDEFINED, args, nxt->argc, nxt->dst_reg, 0, 0, &ret);
     vm->aot_depth++; /* the compiled caller takes one level off after every call */
     return (AotRes){ ret, st };
+}
+
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+/* @ref LLP 0037.000#46 — check the live callee after argument evaluation.
+ * These hits cannot allocate, call guest code or require a new frame. */
+IBEX_ALWAYS_INLINE int try_reg_array(
+    VmState *vm, uint64_t cv, uint64_t tv, uint32_t argc, uint64_t a0, uint64_t *out
+) {
+    uint8_t *cage = vm->cage_base;
+    uint32_t bid = unbound_native_id(cage, cv);
+    if (bid == BID_ARRAY_IS_ARRAY && argc == 1)
+        return inline_try_array_is_array(vm, cage, a0, out);
+    if ((tv & PTAG_MASK) != PTAG_OBJECT) return 0;
+    if (bid == BID_ARRAY_POP && argc == 0)
+        return pop_array_element(cage, (uint32_t)tv, out);
+    if (bid == BID_ARRAY_PUSH && argc == 1)
+        return push_array_element(vm, cage, (uint32_t)tv, a0, out);
+    return 0;
+}
+#endif
+
+AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+    uint64_t ret;
+    if (try_reg_array(vm, cv, tv, (fp + 1)->argc, a0, &ret)) {
+        vm->aot_depth++; /* The compiled caller decrements on every return. */
+        return (AotRes){ ret, DISPATCH_OK };
+    }
+#endif
+    return aot_reg_general(vm, fp, cv, tv, a0, a1, a2, a3);
 }

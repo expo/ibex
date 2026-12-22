@@ -1272,7 +1272,7 @@ fn splice_cfg_callee(
                         DecodedOp::Shr { .. } => IntBinOp::Shr,
                         _ => IntBinOp::UShr,
                     };
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op, a: ia, b: ib });
+                    regs[dst as usize] = hir.bitwise(bb, pc, op, ia, ib);
                 }
                 DecodedOp::BitAndI8N { dst, src, imm } => {
                     let ia = unbox_i32(hir, bb, pc, regs[src as usize], deopt);
@@ -1294,7 +1294,7 @@ fn splice_cfg_callee(
                         DecodedOp::ShrI8 { .. } => IntBinOp::Shr,
                         _ => IntBinOp::UShr,
                     };
-                    regs[dst as usize] = hir.emit(bb, pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op, a: ia, b: im });
+                    regs[dst as usize] = hir.bitwise(bb, pc, op, ia, im);
                 }
                 DecodedOp::IncDec { dst, old, delta } => {
                     regs[dst as usize] = crate::build_inline_helpers::inc_dec(hir, bb, pc, regs[old as usize], delta, deopt);

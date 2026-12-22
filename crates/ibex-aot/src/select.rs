@@ -50,6 +50,8 @@ pub struct FnTextEntry {
     pub fn_id: u32,
     pub name: String,
     pub compiled: bool,
+    /// Excluded by the pre-measurement candidate bound, not a measured size.
+    pub screened_out: bool,
     pub weight: u64,
     pub text_bytes: u64,
 }
@@ -838,6 +840,54 @@ fn match_manifest_weight(
     weight
 }
 
+/// Resolve selectors once using the same identity rules for C11 and SSA. A
+/// missing request (zero weight) differs from rejection by the backend.
+/// @ref LLP 0037#7-stage-s--ssa-aot-bring-up-by-2027-01-15 — share selection semantics
+pub fn selection_weights(
+    view: &ibex_bc::ModuleView<'_>,
+    manifest: Option<&SelectionManifest>,
+) -> Result<(Vec<u64>, Vec<String>), String> {
+    let mut weights = Vec::with_capacity(view.header.num_functions as usize);
+    let mut matched = BTreeSet::new();
+    for id in 0..view.header.num_functions {
+        let Some(m) = manifest else {
+            // Without a profile prefer loops, then larger bytecode bodies.
+            let fa = crate::analyze::analyze_function(view, id)?;
+            let bonus = if fa.has_loops { 1_000_000 } else { 0 };
+            weights.push(bonus + u64::from(fa.meta.code_len).max(1));
+            continue;
+        };
+        let meta = view.function_meta(id).ok_or_else(|| format!("missing meta for fn#{id}"))?;
+        let name = view.string_to_rust(meta.name_str).unwrap_or_else(|| format!("fn_{id}"));
+        let mut lines = BTreeSet::new();
+        if !m.profile_weights.is_empty() {
+            for inst in crate::analyze::analyze_function(view, id)?.insts {
+                if let Some((line, _)) = view.lookup_line(id, inst.pc as u32)
+                    && line > 0
+                {
+                    lines.insert(i64::from(line - 1));
+                }
+            }
+        }
+        weights.push(match_manifest_weight(
+            m,
+            id,
+            &name,
+            view.header.entry_func,
+            view.debug_func_source_file(id).as_deref(),
+            &lines,
+            &mut matched,
+        ));
+    }
+    let unmatched = manifest
+        .into_iter()
+        .flat_map(|m| m.weights.keys())
+        .filter(|k| !matched.contains(*k))
+        .cloned()
+        .collect();
+    Ok((weights, unmatched))
+}
+
 /// Plan selective AOT compilation under an optional manifest and optional absolute `__TEXT`
 /// budget (`text_budget_kb * 1024` bytes), measuring real compiled `.text` sizes so the
 /// resulting `compile_mask` is guaranteed to stay strictly within budget (failing closed if
@@ -870,73 +920,24 @@ pub fn plan_selective_aot_with_obj(
 ) -> Result<(AotTextReport, Option<Vec<u8>>), String> {
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
     let nf = view.header.num_functions as usize;
-    let entry_func = view.header.entry_func;
-    let source_file = view.debug_source_file();
-
+    let (weights, unmatched_selectors) = selection_weights(&view, manifest)?;
     let mut fn_names = Vec::with_capacity(nf);
     let mut fn_code_lens = Vec::with_capacity(nf);
-    let mut weights = vec![0u64; nf];
-    let mut candidate_mask = vec![false; nf];
-    let mut matched_explicit = BTreeSet::new();
-
-    for id in 0..nf {
-        let meta = view
-            .function_meta(id as u32)
-            .ok_or_else(|| format!("missing meta for fn#{id}"))?;
-        let name = view
-            .string_entry(meta.name_str)
-            .map(|s| String::from_utf8_lossy(s.raw).into_owned())
-            .unwrap_or_else(|| format!("fn_{id}"));
-        let fa = crate::analyze::analyze_function(&view, id as u32)?;
-        let eligible = crate::analyze::is_aot_eligible(&fa);
-        if let Some(m) = manifest {
-            let mut fn_lines = BTreeSet::new();
-            if !m.profile_weights.is_empty() {
-                if let Some((line1, _)) = view.lookup_line(id as u32, 0)
-                    && line1 > 0
-                {
-                    fn_lines.insert((line1 - 1) as i64);
-                }
-                for inst in &fa.insts {
-                    if let Some((line1, _)) = view.lookup_line(id as u32, inst.pc as u32)
-                        && line1 > 0
-                    {
-                        fn_lines.insert((line1 - 1) as i64);
-                    }
-                }
-            }
-            let w = match_manifest_weight(
-                m,
-                id as u32,
-                &name,
-                entry_func,
-                source_file.as_deref(),
-                &fn_lines,
-                &mut matched_explicit,
-            );
-            weights[id] = w;
-            candidate_mask[id] = w > 0 && eligible;
-        } else {
-            // No manifest: all eligible functions are candidates; rank loops highest, then bytecode size.
-            let loop_bonus = if fa.has_loops { 1_000_000u64 } else { 0u64 };
-            weights[id] = loop_bonus + (meta.code_len as u64).max(1);
-            candidate_mask[id] = eligible;
-        }
-        fn_code_lens.push(meta.code_len as u64);
-        fn_names.push(name);
+    let mut candidate_mask = Vec::with_capacity(nf);
+    let portable = crate::paths::enabled();
+    for (id, &weight) in weights.iter().enumerate() {
+        let id = id as u32;
+        let meta = view.function_meta(id).ok_or_else(|| format!("missing meta for fn#{id}"))?;
+        let eligible = weight > 0
+            && (!portable || id != view.header.entry_func)
+            && crate::analyze::is_aot_eligible(&crate::analyze::analyze_function(&view, id)?);
+        candidate_mask.push(eligible);
+        fn_code_lens.push(u64::from(meta.code_len));
+        fn_names.push(view.string_to_rust(meta.name_str).unwrap_or_else(|| format!("fn_{id}")));
     }
 
-    let unmatched_selectors: Vec<String> = manifest
-        .map(|m| {
-            m.weights
-                .keys()
-                .filter(|k| !matched_explicit.contains(*k))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-
     let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
+    let mut screened_out = vec![false; nf];
     // Pre-cap oversized candidate sets before the initial measurement compile using a conservative
     // 12 B/bytecode-byte lower bound so auto-select never wastes seconds compiling oversized functions.
     if let Some(cap) = budget_bytes {
@@ -957,6 +958,9 @@ pub fn plan_selective_aot_with_obj(
                     accum_min = accum_min.saturating_add(est_min);
                 }
             }
+            for id in cands {
+                screened_out[id] = !trimmed[id];
+            }
             candidate_mask = trimmed;
         }
     }
@@ -965,14 +969,15 @@ pub fn plan_selective_aot_with_obj(
     cand_emit.compile_mask = Some(candidate_mask.clone());
 
     let cand_count = candidate_mask.iter().filter(|&&b| b).count();
-    // Clean empty-selection fast path (`LLP 0026.000` §2.3): never invoke `measure_aot_object_text`
-    // on an all-false mask (which has 0 `.text` bytes).
+    // No native entries, no plan object (LLP 0026.000 §2.3). The independent
+    // process entry, if requested, is measured when linking the executable.
     if cand_count == 0 {
         let entries = (0..nf)
             .map(|id| FnTextEntry {
                 fn_id: id as u32,
                 name: fn_names[id].clone(),
                 compiled: false,
+                screened_out: screened_out[id],
                 weight: weights[id],
                 text_bytes: 0,
             })
@@ -1136,6 +1141,7 @@ pub fn plan_selective_aot_with_obj(
             fn_id: id as u32,
             name: fn_names[id].clone(),
             compiled,
+            screened_out: screened_out[id],
             weight: weights[id],
             text_bytes,
         });

@@ -161,6 +161,7 @@ pub const SIZE_OBJ_TMPL: usize = core::mem::size_of::<ObjTmplEntry>();
 pub const OTMPL_OFF_SLOTS: usize = core::mem::offset_of!(ObjTmplEntry, slots);
 pub const OTMPL_OFF_SHAPE_ID: usize = core::mem::offset_of!(ObjTmplEntry, shape_id);
 pub const OTMPL_OFF_INLINE_CAP: usize = core::mem::offset_of!(ObjTmplEntry, inline_cap);
+pub const OTMPL_OFF_SLOT_COUNT: usize = core::mem::offset_of!(ObjTmplEntry, slot_count);
 pub const OTMPL_OFF_ALLOC_BYTES: usize = core::mem::offset_of!(ObjTmplEntry, alloc_bytes);
 pub const OTMPL_OFF_READY: usize = core::mem::offset_of!(ObjTmplEntry, ready);
 pub const SIZE_EPT_ENTRY: usize = core::mem::size_of::<EptEntry>();
@@ -201,6 +202,7 @@ pub const STR_SLICE_OFF_PARENT: usize = core::mem::offset_of!(StringSliceCell, p
 pub const CL_OFF_MOD_ID: usize = core::mem::offset_of!(ClosureCell, module_id);
 pub const CL_OFF_UPVALS: usize = core::mem::size_of::<ClosureCell>();
 pub const UPVAL_OFF_VALUE: usize = core::mem::offset_of!(UpvalCell, value);
+pub const NF_OFF_PROPS: usize = core::mem::offset_of!(NativeFnCell, props);
 pub const NF_OFF_BOUND_CAP: usize = core::mem::offset_of!(NativeFnCell, bound_cap);
 pub const BD_OFF_VAL: usize = core::mem::offset_of!(BoxedDoubleCell, value);
 

@@ -517,6 +517,124 @@ console.log(f());
 }
 
 #[test]
+fn keyed_getter_charges_each_live_export_and_preserves_retry_operands() {
+    // @ref LLP 0037.000#49 — the same getter can read a dense slot, a hole
+    // and then a dense slot again. An ordinary getter can throw on a hit.
+    let source = r#"
+function getter(box) { return () => box[0]; }
+function read(o, k) { return o[k]; }
+const obj = {};
+const refs = [obj];
+const box = [41];
+Object.defineProperty(obj, "amount", {get: getter(box), configurable: true});
+console.log(read(obj, "amount"));
+box[0] = 42;
+console.log(read(obj, "amount"));
+delete box[0];
+console.log(read(obj, "amount"));
+box[0] = 43;
+console.log(read(obj, "amount"));
+let calls = 0;
+Object.defineProperty(obj, "amount", {get() { if (++calls === 2) throw 17; return this.n; }});
+obj.n = 9;
+console.log(read(obj, "amount"));
+try { read(obj, "amount"); } catch (e) { console.log(e); }
+console.log(calls);
+"#;
+    check_keyed_getter(source, "dynamic");
+    // GetByIdx must preserve the temporary receiver in refs[0] on a retry.
+    let indexed = source
+        .replace("read(obj, \"amount\")", "refs[0][0]")
+        .replace("\"amount\"", "\"0\"");
+    check_keyed_getter(&indexed, "index");
+}
+
+fn check_keyed_getter(source: &str, name: &str) {
+    let ibc = compile_js(source);
+    let (expected, fuel) = run_interpreted(&ibc, true, false);
+    assert_eq!(expected, "41\n42\nundefined\n43\n9\n17\n2");
+    assert_eq!(fuel, 5);
+    let tmp = TempDir::new("keyed_getter");
+    let bin = compile_aot_ubsan(&ibc, tmp.path(), name);
+    for (args, pauses) in [
+        (&[][..], None),
+        (&["--step-fuel", "2"][..], Some("pauses=2")),
+        (&["--step-fuel", "3"][..], Some("pauses=1")),
+    ] {
+        let out = Command::new(&bin)
+            .arg("--print-fuel")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?} {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{args:?}");
+        assert!(stderr.lines().any(|line| line == "fuel_spent=5"), "{args:?} {stderr}");
+        if let Some(count) = pauses {
+            assert!(stderr.lines().any(|line| line == count), "{args:?} {stderr}");
+        }
+    }
+    assert_eq!(run_aot_bin(&bin, true, false), expected);
+}
+
+#[test]
+fn register_array_calls_keep_the_live_method_and_fallback_once() {
+    // @ref LLP 0037.000#46 — force a frame-backed caller with compact register
+    // calls. A scalar caller can handle these builtins before the register entry.
+    let params = (0..52).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+    let src = r#"
+"use strict";
+function exercise(PARAMS) {
+  const stack = [{}], nums = [1.5];
+  stack.pop();
+  nums.pop();
+  let score = 0;
+  for (let i = 0; i < 30; i++) {
+    score += stack.push({i}) + stack.pop().i;
+    score += nums.push(-0) + (Object.is(nums.pop(), -0) ? 1 : 0);
+    score += Array.isArray(stack) ? 1 : 0;
+  }
+  let reads = 0;
+  const sparse = [];
+  Object.defineProperty(sparse, "0", {configurable:true, get(){reads++;return 7;}});
+  const last = sparse.pop();
+  const sink = [];
+  stack.push = sink.push.bind(sink);
+  stack.push(5);
+  const proxy = new Proxy([], {});
+  const frozen = Object.freeze([41]);
+  let caught = 0;
+  try { frozen.pop(); } catch (e) { caught++; }
+  try { frozen.push(3); } catch (e) { caught++; }
+  const alias = [];
+  alias.push((alias.push = x => x + 1, 10));
+  console.log(score, reads, last, sparse.length, stack.length, sink.pop(),
+              Array.isArray(proxy), caught, frozen[0], alias[0], alias.push(2));
+}
+exercise();
+"#.replace("PARAMS", &params);
+    let ibc = compile_js(&src);
+    let c = ibex_aot::emit_c_module_with_options(&ibc, &EmitOptions::default()).unwrap();
+    assert!(c.contains("#define r48 (_fr[48])"));
+    assert!(c.contains("_rf = ibex_aot_reg_slow"));
+    let (expected, fuel) = run_interpreted(&ibc, true, false);
+    assert_eq!(expected, "555 1 7 0 0 5 true 2 41 10 3");
+    let tmp = TempDir::new("reg_arrays");
+    let bin = compile_aot_ubsan(&ibc, tmp.path(), "reg_arrays");
+    assert_eq!(run_aot_bin(&bin, false, false), expected);
+    assert_eq!(run_aot_bin(&bin, true, false), expected);
+    let stepped = Command::new(bin)
+        .args(["--step-fuel", "17", "--print-fuel"])
+        .output()
+        .unwrap();
+    assert!(stepped.status.success());
+    assert_eq!(String::from_utf8_lossy(&stepped.stdout).trim(), expected);
+    assert!(String::from_utf8_lossy(&stepped.stderr)
+        .lines()
+        .any(|line| line == format!("fuel_spent={fuel}")));
+}
+
+#[test]
 fn aot_store_slot_boxed_double_edges_oldgen_gc_and_oom() {
     // Exercises inline nursery BoxedDouble allocation + FLAG_REMEMBERED barrier elision in
     // `aot_store_slot` across `-0.0`, NaN canonicalization (including Float64Array/DataView

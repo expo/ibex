@@ -16,6 +16,10 @@ use crate::snapshot::{FeedbackSnapshot, IcHint};
 use ibex_bc::decode::{DecodedOp, decode_all};
 use ibex_bc::format::ModuleView;
 
+pub(crate) mod profile;
+#[cfg(not(feature = "jit"))]
+pub(crate) use profile::profile_leaf_calls;
+
 /// Post-SSA leaf inliner: runs AFTER `simplify_trivial_block_params` so cross-block values like
 /// `AllocClosure1` in `bb2` used by `Call` in `bb3`, or `EntryReg(r)` passed through default-param
 /// merges (e.g. `quickselect(..., compare = defaultCompare)` where `compare` flows through `bb4 -> bb6 -> bb30 -> bb18`)
@@ -28,6 +32,7 @@ pub(crate) fn run_post_ssa_leaf_inlining(
     hir: &mut HirFunction,
     view: &ModuleView<'_>,
     snap: &FeedbackSnapshot,
+    aot_captures: &[(u8, u32)],
 ) -> usize {
     let mut inlined = 0usize;
     let nb = hir.blocks.len();
@@ -60,9 +65,15 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                     || matches!(hir.inst(callee).op, HirOp::AllocClosure1 { .. }
                         | HirOp::AllocClosure { num_upvals: 0, .. }))
             {
-                // Resolve `callee` (following trivial single-entry `BlockParam` chains up to 6 hops!).
-                let (callee_fn, known_uv0, needs_guard) =
-                    resolve_ssa_callee_hint(hir, callee, snap);
+                // A capture can reach the call through the loop's block parameters.
+                // Keep static predictions out of the live JIT and CFG inliners.
+                let indexed = !aot_captures.is_empty() && !hir.has_exc_handlers
+                    && (2..=8).contains(&args.len())
+                    && args.iter().all(|&arg| matches!(hir.inst(arg).op, HirOp::GetByVal { .. }));
+                let (callee_fn, known_uv0, needs_guard) = resolve_ssa_callee_hint(
+                    hir, callee, snap, if indexed { aot_captures } else { &[] },
+                );
+                let predicted = indexed && needs_guard && callee_fn.is_some();
                 let callee_fn = callee_fn.or_else(|| {
                     if snap.live_realm && needs_guard && !hir.has_exc_handlers {
                         snap.mono_callees.get(&post_pc).copied()
@@ -94,12 +105,18 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                     && let Ok(cinsts) = decode_all(code)
                     && !cinsts.is_empty()
                     && cinsts.len() <= 80
+                    && (!predicted || (meta.flags == 0 && meta.num_upvalues == 0
+                        && meta.num_params as usize == args.len() && meta.num_regs >= meta.num_params
+                        && numeric_predicate(&cinsts) && ibex_bc::verify_function(view, cfid).is_ok()))
                     && is_pure_leaf_body(&cinsts, known_uv0.is_some(),
                         receiver.is_some() && meta.flags == 0 && meta.num_upvalues == 0
                             && meta.num_params as usize == args.len(), true)
                     && callee_get_ids_have_inline_hints(&cinsts, cfid, snap)
                 {
                     let saved_len = hir.blocks[bi].insts.len();
+                    if predicted {
+                        hir.type_frames.push((cfid, meta.num_regs));
+                    }
                     if needs_guard {
                         // @ref LLP 0032.003#2.1 — reserve room for the omitted
                         // predicate frame before any of its work is charged.
@@ -217,7 +234,7 @@ pub(crate) fn resolve_ssa_callee_hint_pub(
     start: ValId,
     snap: &FeedbackSnapshot,
 ) -> (Option<u32>, Option<ValId>, bool) {
-    resolve_ssa_callee_hint(hir, start, snap)
+    resolve_ssa_callee_hint(hir, start, snap, &[])
 }
 
 /// Trace an SSA `callee` value through loop-invariant / default-param `BlockParam`s via BFS back to
@@ -227,6 +244,7 @@ fn resolve_ssa_callee_hint(
     hir: &HirFunction,
     start: ValId,
     snap: &FeedbackSnapshot,
+    captures: &[(u8, u32)],
 ) -> (Option<u32>, Option<ValId>, bool) {
     let mut visited = Vec::with_capacity(16);
     let mut queue = std::collections::VecDeque::new();
@@ -260,6 +278,7 @@ fn resolve_ssa_callee_hint(
             }
             HirOp::GetUpval(u) => {
                 if let Some(&cfid) = snap.upval_closures.get(&u)
+                    .or_else(|| captures.iter().find(|(idx, _)| *idx == u).map(|(_, id)| id))
                     && best_upval.is_none()
                 {
                     best_upval = Some(cfid);
@@ -453,6 +472,18 @@ pub(crate) fn callee_get_ids_have_inline_hints(
     true
 }
 
+// @ref LLP 0037.004#3-spatial-from-the-array-to-the-store — speculative
+// arithmetic can be replayed from the call only until the first effect.
+fn numeric_predicate(insts: &[ibex_bc::decode::DecodedInst]) -> bool {
+    use DecodedOp::*;
+    let [body @ .., compare, ret] = insts else { return false };
+    matches!((compare.op, ret.op),
+        (Lt { dst, .. } | Le { dst, .. } | Gt { dst, .. } | Ge { dst, .. }, Ret(r)) if dst == r)
+        && body.iter().all(|d| matches!(d.op, Mov { .. } | LoadZero(_) | LoadI8 { .. }
+            | LoadI32 { .. } | LoadConstF64 { .. } | Add { .. } | AddN { .. } | AddI8N { .. }
+            | Sub { .. } | SubN { .. } | Mul { .. } | MulN { .. }))
+}
+
 pub(crate) fn is_pure_leaf_body(
     insts: &[ibex_bc::decode::DecodedInst],
     allow_uv0: bool,
@@ -500,6 +531,8 @@ pub(crate) fn is_pure_leaf_body(
                 | DecodedOp::ShlI8 { .. }
                 | DecodedOp::Shr { .. }
                 | DecodedOp::ShrI8 { .. }
+                | DecodedOp::UShr { .. }
+                | DecodedOp::UShrI8 { .. }
                 | DecodedOp::Lt { .. }
                 | DecodedOp::Le { .. }
                 | DecodedOp::Gt { .. }
@@ -507,7 +540,7 @@ pub(crate) fn is_pure_leaf_body(
                 | DecodedOp::StrictEq { .. }
                 | DecodedOp::StrictNeq { .. }
                 | DecodedOp::Not { .. }
-        ) || matches!(di.op, DecodedOp::UShrI8 { imm, .. } if imm & 31 != 0)
+        )
             || (allow_uv0 && matches!(di.op, DecodedOp::GetUpval { idx: 0, .. }))
             || (allow_this && matches!(di.op, DecodedOp::LoadThis(_)))
             || (allow_get_id && matches!(di.op, DecodedOp::GetById { .. }));
@@ -831,7 +864,7 @@ pub(crate) fn lower_pure_leaf_body(
                     DecodedOp::Shr { .. } => IntBinOp::Shr,
                     _ => IntBinOp::UShr,
                 };
-                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
+                cregs[dst as usize] = hir.bitwise(bb, call_pc, iop, ia, ib);
             }
             DecodedOp::BitAndI8N { dst, src, imm } => {
                 let ia = ensure_i32(hir, cregs[src as usize]);
@@ -851,7 +884,7 @@ pub(crate) fn lower_pure_leaf_body(
                     DecodedOp::ShrI8 { .. } => IntBinOp::Shr,
                     _ => IntBinOp::UShr,
                 };
-                cregs[dst as usize] = hir.emit(bb, call_pc, ValueType::UNBOXED_I32, HirOp::I32Bin { op: iop, a: ia, b: ib });
+                cregs[dst as usize] = hir.bitwise(bb, call_pc, iop, ia, ib);
             }
             DecodedOp::BitNot { dst, src } => {
                 let ia = ensure_i32(hir, cregs[src as usize]);
@@ -968,4 +1001,75 @@ fn type_predicate(
     }
     let tag = ibex_bc::spec::typeof_tag(std::str::from_utf8(s.raw).ok()?)?;
     Some((sid, tag | negate))
+}
+
+// @ref LLP 0037.004#3-spatial-from-the-array-to-the-store — the call
+// disappears only when its own target and numeric operands can be checked.
+#[cfg(all(test, not(feature = "jit")))]
+#[test]
+fn indexed_predicate_keeps_call_pc_and_refuses_effects() {
+    use crate::{CompileConfig, arch::TargetArch, compile_function_detailed};
+    use ibex_compile::{CompileOptions, compile_source};
+
+    let compile = |extra: &str, select_callee: bool| {
+        let src = format!(r#"
+            function pair() {{
+                function closer(a,b,c,d,e,f,g,h) {{
+                    {extra}
+                    const x=a-c, y=b-d, z=e-g, w=f-h;
+                    return x*x+y*y+(x+y)*(x+y) < z*z+w*w+(z+w)*(z+w)
+                }}
+                function visit(v,i,replacement) {{
+                    const test=replacement || closer;
+                    return test(v[i],v[i+1],v[i+2],v[i+3],v[i+4],v[i+5],v[i+6],v[i+7])
+                }}
+                return {{ visit, closer }}
+            }}
+            pair();
+        "#);
+        let opts = CompileOptions { is_script: true, ..Default::default() };
+        let bytes = compile_source(&src, &opts).unwrap();
+        let view = ibex_bc::verify_module_header(&bytes).unwrap();
+        let find = |name: &str| (0..view.header.num_functions).find(|&id| {
+            view.string_to_rust(view.function_meta(id).unwrap().name_str).as_deref() == Some(name)
+        }).unwrap();
+        let (caller, target) = (find("visit"), find("closer"));
+        let mut selected = std::collections::BTreeSet::from([caller]);
+        if select_callee { selected.insert(target); }
+        let hints = ibex_aot::predicted_captures(&view, &selected);
+        let mut cfg = CompileConfig { target: TargetArch::Aarch64, ..Default::default() };
+        cfg.build.skip_profitability = true;
+        cfg.build.aot_captures = hints.into_iter().filter_map(|((id, i), f)| {
+            (id == caller).then_some((i, f))
+        }).collect();
+        let (hir, _, _) = compile_function_detailed(
+            &view, caller, &FeedbackSnapshot::default(), cfg,
+        ).unwrap();
+        let meta = view.function_meta(caller).unwrap();
+        let code = view.function_code(&meta).unwrap();
+        let pc = decode_all(code).unwrap().into_iter().find(|d| {
+            matches!(d.op, DecodedOp::Call { .. })
+        }).unwrap().pc as u32;
+        (hir, pc, target)
+    };
+    let (hir, pc, target) = compile("", true);
+    assert_eq!(hir.inlined_predicates().collect::<Vec<_>>(), [(pc, target)]);
+    let mut charges = 0;
+    for inst in hir.insts.iter().filter(|i| !i.dead && i.bc_pc == pc) {
+        match inst.op {
+            HirOp::GuardClosureFn { deopt, .. } | HirOp::GuardNum { deopt, .. }
+            | HirOp::ChargeCallFuel { count: 1, deopt } => {
+                assert_eq!(hir.deopts[deopt as usize].bc_pc, pc);
+                charges += usize::from(matches!(inst.op, HirOp::ChargeCallFuel { .. }));
+            }
+            HirOp::Call { .. } => panic!("unexpected call after inlining"),
+            _ => {}
+        }
+    }
+    assert_eq!(charges, 1);
+    for (effect, selected) in [("", false), ("a.x = b;", true)] {
+        let (hir, pc, _) = compile(effect, selected);
+        assert!(hir.inlined_predicates().next().is_none());
+        assert!(hir.insts.iter().any(|i| !i.dead && i.bc_pc == pc && matches!(i.op, HirOp::Call { .. })));
+    }
 }

@@ -5,6 +5,11 @@
 //! (sequentially, after snapshot restore, or via opt-in `eval`/`Function`) never
 //! overwrites or aliases existing closures' function or constant tables.
 
+#[cfg(any(
+    all(feature = "jit", unix, any(target_arch = "x86_64", all(target_arch = "aarch64", target_os = "macos"))),
+    all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"),
+))]
+pub mod append;
 mod await_executor;
 mod collect;
 mod constructor;
@@ -13,7 +18,24 @@ mod initializer;
 #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 mod interpreter;
+#[cfg(feature = "ssa-abi")]
+mod edit_rows;
+mod leaf;
+pub use leaf::forwarded_indices;
+#[cfg(any(
+    all(target_arch = "aarch64", any(
+        all(feature = "jit", target_os = "macos"),
+        all(not(feature = "jit"), target_vendor = "apple"),
+    )),
+    all(feature = "aot-checked-methods", not(feature = "jit"), target_arch = "x86_64", target_os = "linux"),
+))]
+mod limit;
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
+mod nullish;
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
+mod reverse;
 mod unread;
+mod verified;
 
 use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
 use crate::fast_paths::record_by_val_put_raw;
@@ -23,7 +45,7 @@ use crate::object::{
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
     ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, VerifyCache,
-    format_profile_bits, verify_function_cached, verify_module_header,
+    format_profile_bits, verify_module_header,
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -163,6 +185,9 @@ pub struct LoadedModule {
     /// True only when an AOT standalone binary has passed compile-time whole-module
     /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
     pub preverified: bool,
+    // @ref LLP 0037.000#113 — compare immutable bytes once per loaded module.
+    #[cfg(feature = "aot-turns")]
+    pub(crate) turn_image: std::sync::OnceLock<(usize, Arc<[u8]>)>,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
     /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
@@ -177,6 +202,8 @@ pub struct LoadedModule {
     pub jit_hotness: Box<[u16]>,
     #[cfg(feature = "jit")]
     pub jit_loops: Option<Box<[crate::abi::JitLoop]>>,
+    #[cfg(feature = "ssa-abi")]
+    pub(crate) edit_rows: Option<Arc<[crate::abi::AotEditRow]>>,
     /// Per-function deopt eviction count (caps adaptive recompilation to 1 retry per function).
     #[cfg(feature = "jit")]
     pub jit_evictions: Box<[u8]>,
@@ -219,8 +246,14 @@ impl Vm {
         {
             self.state.dispatch_window = [0; 3];
         }
+        self.state.invalidate_relative_getter();
         self.active_module = mod_id;
         self.state.cur_module_id = mod_id;
+        #[cfg(feature = "ssa-abi")]
+        {
+            self.state.aot_edit_rows = self.modules.get(mod_id as usize)
+                .and_then(|m| m.edit_rows.as_deref()).map_or(core::ptr::null(), |t| t.as_ptr());
+        }
         let idx = mod_id as usize;
         if let Some(m) = self.modules.get_mut(idx) {
             self.state.funcs = m.funcs.as_mut_ptr();
@@ -338,17 +371,7 @@ impl Vm {
         // Multi-package capability bundles MUST run on a frozen `globalThis` so ungranted packages
         // cannot communicate via ambient `globalThis` properties or shadow globals seen by granted packages.
         if multi_package_caps {
-            let g = self.roots.intrinsics.global_obj;
-            let g_frozen = !g.is_null() && unsafe {
-                let hdr = *(self.heap.ptr_to_raw(g) as *const CellHeader);
-                hdr.is_frozen_cell() || self.shapes.is_frozen(hdr.extra)
-            };
-            if !g_frozen {
-                return Err(VmError::Verify(
-                    "multi-package bundle requires frozen globalThis (call lockdown_intrinsics_with_options(true))"
-                        .into(),
-                ));
-            }
+            self.require_frozen_global()?;
         }
         Ok(())
     }
@@ -461,6 +484,8 @@ impl Vm {
                 verified: vec![false; nf],
                 verify_cache: VerifyCache::new(nf),
                 preverified: false,
+                #[cfg(feature = "aot-turns")]
+                turn_image: Default::default(),
                 entry_func,
                 declared_caps,
                 #[cfg(feature = "jit")]
@@ -480,120 +505,13 @@ impl Vm {
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
                 jit_loops: None,
+                #[cfg(feature = "ssa-abi")]
+                edit_rows: None,
             },
             ns,
             no,
         );
         Ok(mod_id)
-    }
-
-    /// Eagerly verify all functions across every currently loaded module (useful before
-    /// capturing a module-warmed `RealmTemplate` so subsequent resets skip verification).
-    pub fn verify_all_modules(&mut self) -> Result<(), VmError> {
-        for mid in 0..self.modules.len() {
-            for fn_id in 0..self.modules[mid].funcs.len() {
-                self.ensure_verified_in(mid as u32, fn_id as u32)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Stage 2 lazy verification on first invocation of `fn_id` in the active module.
-    pub fn ensure_verified(&mut self, fn_id: u32) -> Result<*const u8, VmError> {
-        self.ensure_verified_in(self.active_module, fn_id)
-    }
-
-    /// Stage 2 lazy verification on first invocation of `(mod_id, fn_id)`.
-    pub fn ensure_verified_in(&mut self, mod_id: u32, fn_id: u32) -> Result<*const u8, VmError> {
-        let m = self
-            .modules
-            .get_mut(mod_id as usize)
-            .ok_or_else(|| VmError::Internal(format!("module #{mod_id} not loaded")))?;
-        let idx = fn_id as usize;
-        if idx >= m.funcs.len() {
-            return Err(VmError::Verify(format!("fn_id {fn_id} out of bounds")));
-        }
-        if m.verified[idx] {
-            return Ok(m.funcs[idx].code);
-        }
-        let view = ModuleView { bytes: &m.bytes, header: m.header };
-        // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
-        // module only. First entry still installs caches and publishes code.
-        let checked = m.verify_cache.verified_child(fn_id);
-        #[cfg(feature = "jit")]
-        let checked = checked
-            && (self.jit_compile_hook.is_none()
-                || std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none());
-        if !m.preverified && !checked {
-            verify_function_cached(&view, fn_id, &mut m.verify_cache)
-                .map_err(|e| VmError::Verify(e.to_string()))?;
-        }
-        let code = view
-            .function_code(&m.func_metas[idx])
-            .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
-        let ptr = code.as_ptr();
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
-        }
-        let classify = m.func_metas[idx].exc_count == 0;
-        #[cfg(feature = "jit")]
-        let classify = classify && self.jit_compile_hook.is_some();
-        if classify && m.funcs[idx].num_ics == 0 {
-            await_executor::classify(&mut m.funcs[idx], code);
-        }
-        #[cfg(feature = "jit")]
-        if classify && m.funcs[idx].num_ics != 0 {
-            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
-        }
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-        {
-            let f = &mut m.funcs[idx];
-            let handlers = m.func_metas[idx].exc_count;
-            if f.pad0 == 0 {
-                crate::rest_index::classify(f, code, handlers);
-            }
-            crate::record_diff::classify(f, code, handlers);
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-            if f.pad0 == 0 {
-                interpreter::classify(f, code, &view, classify, fn_id);
-            }
-        }
-        m.funcs[idx].code = ptr;
-        m.verified[idx] = true;
-        Ok(ptr)
-    }
-
-    /// Populate `fm->code` and `fm->ics` for a compile-time-verified, hash-authenticated AOT function
-    /// without re-running full CFG bytecode verification at standalone binary startup.
-    pub(crate) fn bind_preverified_aot_func(
-        &mut self,
-        fn_id: u32,
-        aot_fn: crate::abi::IbexAotFn,
-    ) -> Result<(), String> {
-        let m = self
-            .current_module_mut()
-            .ok_or_else(|| "no active module".to_owned())?;
-        let idx = fn_id as usize;
-        if idx >= m.funcs.len() {
-            return Err(format!("fn_id {fn_id} out of bounds"));
-        }
-        let view = ModuleView { bytes: &m.bytes, header: m.header };
-        let code = view
-            .function_code(&m.func_metas[idx])
-            .ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
-        }
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-        crate::rest_index::bind(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
-        m.funcs[idx].code = code.as_ptr();
-        m.funcs[idx].aot_fn = Some(aot_fn);
-        m.verified[idx] = true;
-        Ok(())
     }
 
     /// Lazily resolve a module string ID in the active module into a realm `AtomId`.
