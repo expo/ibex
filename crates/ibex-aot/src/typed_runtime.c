@@ -72,7 +72,7 @@ IBEX_ALWAYS_INLINE uint32_t ty_truthy(VmState *vm, const uint8_t *cage, uint32_t
 }
 /* Header of the object v without the mutable GC remembered bit. Typed code only asks this of
    object pointers; fixed classes compare against the exact header learned from the first instance,
-   while shape families still test the inline-capacity range via ty_qe / ty_hs. */
+   while shape families still test the inline-capacity range via ty_qe. */
 IBEX_ALWAYS_INLINE uint64_t ty_header(const uint8_t *cage, uint32_t v) {
     uint64_t h; memcpy(&h, cage + v, 8);
     return h & ~(uint64_t)FLAG_REMEMBERED;
@@ -269,22 +269,6 @@ static TY_COLD uint32_t ty_shape_entry(VmState *vm, unsigned c, uint32_t sh) {
     ty_ec[e] = (uint8_t)(c + 1u); ty_en[e] = (uint16_t)pc; ty_sh[e] = sh; ty_map[sh] = (uint8_t)e; ty_ne++;
     return e;
 }
-/* Make entry e of class c one of its hot shapes, replacing the oldest. */
-static uint32_t ty_eh[TY_NE];
-static void ty_hot(unsigned c, uint32_t e) {
-    ty_eh[e]++;
-    if (++ty_hr[c] & 63u) return;
-    /* Every 64 misses, the four most missed shapes of the class become the hot ones. */
-    for (unsigned i = 0; i < 4; i++) {
-        uint32_t best = 0;
-        for (uint32_t x = 1; x < ty_ne; x++) if (ty_ec[x] == c + 1u && ty_eh[x] > ty_eh[best]) best = x;
-        if (!best) break;
-        ty_hs[c][i] = ((uint64_t)ty_sh[best] << 32) | ((uint32_t)ty_en[best] << 16) | CELL_OBJECT;
-        ty_hk[c][i] = (uint64_t)(65535u - ty_en[best]) << 16;
-        memcpy(ty_hl[c][i], ty_sl[best], TY_NF);
-        ty_eh[best] = 0;
-    }
-}
 /* Entry reached by adding field k to entry e, through the transition ordinary code made. */
 static TY_COLD uint32_t ty_learn_add(VmState *vm, uint32_t e, unsigned c, unsigned k) {
     uint32_t child = ibex_aot_ty_child(vm, ty_sh[e], ty_f[ty_fo[c] + k]);
@@ -336,9 +320,12 @@ static TY_COLD uint32_t ty_cmp_slow(const uint8_t *cage, uint32_t a, uint32_t b,
     if (!ty_num(cage, a, &x) || !ty_num(cage, b, &y)) return 2u;
     return op == 0 ? x < y : op == 1 ? x <= y : op == 2 ? x > y : x >= y;
 }
-/* The general functions compare small integers inline; integer code runs the lean copies and never gets here. */
+/* The general functions compare small integers and two boxed numbers inline; integer code runs the lean copies and never gets here. */
 #define TY_CMP(name, OP, K) IBEX_ALWAYS_INLINE uint32_t name(const uint8_t *cage, uint32_t a, uint32_t b) { \
     if (((a & 7u) == STAG_SMI) & ((b & 7u) == STAG_SMI)) return ty_int(a) OP ty_int(b); \
+    if (((a & 7u) == STAG_BOXED_DOUBLE) & ((b & 7u) == STAG_BOXED_DOUBLE)) { \
+        double x, y; memcpy(&x, cage + (a & ~7u) + OFF_BD_VALUE, 8); memcpy(&y, cage + (b & ~7u) + OFF_BD_VALUE, 8); \
+        return x OP y; } \
     return ty_cmp_slow(cage, a, b, K); }
 TY_CMP(ty_lt, <, 0) TY_CMP(ty_le, <=, 1) TY_CMP(ty_gt, >, 2) TY_CMP(ty_ge, >=, 3)
 /* `==` (strict 0) or `===` (strict 1): 0 or 1, or 2 when coercion or string contents decide. */
@@ -445,7 +432,7 @@ static TY_COLD int ty_enter(VmState *vm) {
         for (unsigned c = 0; c < TY_NC; c++) { ty_s[c] = TY_NONE; ty_cp[c] = 0; ty_xpv[c] = 0; ty_iok[c] = 0; }
         for (unsigned e = 1; e < ty_ne; e++) ty_map[ty_sh[e]] = 0;
         ty_ne = 1;
-        memset(ty_hs, 0, sizeof ty_hs); memset(ty_hk, 0, sizeof ty_hk);
+        memset(ty_sl[0], 254, TY_NF);
         ty_epoch = vm->proto_epoch;
         ty_gc_epoch = vm->obj_hash_epoch;
     }
@@ -659,6 +646,24 @@ static TY_COLD void ty_barrier(VmState *vm, uint32_t obj, uint32_t val) { check_
 /* Slot of field k in object v of family class c (255 when absent), or 254 when typed code
    cannot tell. */
 static TY_COLD uint32_t ty_slot(VmState *vm, uint32_t v, unsigned c, unsigned k);
+/* An argument needs a box and the nursery has no room for all of them. A full nursery is no wrong
+   guess, so the next call tries again. */
+IBEX_ALWAYS_INLINE int ty_no_room(const VmState *vm, const uint64_t *regs, uint32_t n) {
+    uint32_t sv;
+    for (uint32_t i = 0; i < n; i++)
+        if (regs[i] < FIRST_TAG_BITS && !pack_sv_noalloc(regs[i], &sv))
+            return vm->nursery_ptr > vm->nursery_end || SIZE_BOXED_DOUBLE_CELL * n > vm->nursery_end - vm->nursery_ptr;
+    return 0;
+}
+/* The same for an object whose shape has entry e. Objects that gained the same fields in another
+   order follow each other at random, so the table gives the slot without a branch. */
+IBEX_ALWAYS_INLINE uint32_t ty_field(VmState *vm, uint32_t v, uint32_t e, unsigned c, unsigned k) {
+    /* No class check: e is the entry of an object already known to be of class c, and an entry
+       belongs to one class, since each prototype has its own root shape (root_shape_for_proto). */
+    IBEX_ASSERT(e == 0u || ty_ec[e] == c + 1u);
+    uint32_t s = ty_sl[e][k];
+    return __builtin_expect(s != 254u, 1) ? s : ty_slot(vm, v, c, k);
+}
 /* Add field k to object v through the transition ordinary code made: its slot, or 254. */
 static TY_COLD uint32_t ty_add_slow(VmState *vm, uint32_t v, unsigned c, unsigned k);
 /* Entry for v as an instance of family class c, learning its shape if needed. */
@@ -669,7 +674,6 @@ static TY_COLD uint32_t ty_relearn(VmState *vm, uint32_t v, unsigned c) {
 static TY_COLD uint32_t ty_slot(VmState *vm, uint32_t v, unsigned c, unsigned k) {
     uint32_t e = ty_ent(vm->cage_base, v);
     if (ty_ec[e] != c + 1u && !(e = ty_relearn(vm, v, c))) return 254u;
-    ty_hot(c, e);
     return ty_sl[e][k];
 }
 static TY_COLD uint32_t ty_add_slow(VmState *vm, uint32_t v, unsigned c, unsigned k) {

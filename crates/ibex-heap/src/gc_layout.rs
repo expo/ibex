@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct HeapLayout {
     pub max_heap_bytes: usize,
@@ -28,6 +30,19 @@ impl HeapLayout {
         }
         self
     }
+}
+
+/// Pages that a major collection may keep stay committed for at most this long after it.
+const RETAIN_OLD: Duration = Duration::from_secs(1);
+
+/// Committed pages of the old spaces without live data.
+#[derive(Default)]
+pub(super) struct RetiredOld {
+    /// The space that the last major collection left.
+    range: Option<(u32, u32)>,
+    /// End of the pages above the live data of the active space, from its time as `range`.
+    active_end: u32,
+    last_major: Option<Instant>,
 }
 
 /// Largest size an adaptive nursery can reach. It bounds the longest minor pause.
@@ -79,6 +94,73 @@ impl super::Heap {
                 self.nursery_hwm = end;
             }
         }
+    }
+
+    /// Keep the large-cell cutoff independent of growth and collection history.
+    #[inline]
+    pub fn nursery_cell_limit(&self) -> usize {
+        (self.old_a_start - self.nursery_start).min(super::DEFAULT_NURSERY_BYTES) as usize / 4
+    }
+
+    /// Optional old-generation allocation. Never collects or latches OOM.
+    pub fn try_alloc_old(&mut self, size: usize) -> Option<super::HeapPtr32> {
+        let size = u32::try_from(size.checked_add(7)?).ok()? & !7;
+        if self.is_poisoned() || self.gc_stress || self.remembered_overflow || size == 0 || self.direct.active { return None; }
+        if self.charged_bytes().checked_add(size as usize)? > self.max_heap_bytes { return None; }
+        let ptr = self.alloc_old_raw(size as usize)?;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        if self.old_gc_target != 0 || self.old_a_start > self.nursery_start + super::DEFAULT_NURSERY_BYTES {
+            self.old_reserved += size;
+        }
+        Some(ptr)
+    }
+
+    /// Return the pages of the space a major collection left, unless collections follow each other
+    /// closely. The next one then copies into exactly these pages.
+    /// @ref LLP 0004#retired-old-space — no page faults on every page between busy majors
+    pub(super) fn retire_old_space(&mut self, start: u32, end: u32) {
+        let now = Instant::now();
+        let last = self.retired.last_major.replace(now);
+        // Pages of the space being left that this cycle did not reach again are stale, so what is
+        // kept follows the last cycle down and never stays at an earlier peak.
+        let stale = core::mem::take(&mut self.retired.active_end);
+        self.drop_pages(end, stale);
+        self.retired.active_end = self.retired.range.replace((start, end)).map_or(0, |r| r.1);
+        if !self.adaptive_nursery || last.is_none_or(|t| now - t >= RETAIN_OLD) {
+            self.release_old_pages();
+        }
+    }
+
+    pub fn release_old_pages(&mut self) {
+        let top = if self.direct.active { self.nursery_end } else { self.old_ptr };
+        let active = (top, core::mem::take(&mut self.retired.active_end));
+        for (start, end) in [self.retired.range.take().unwrap_or_default(), active] {
+            self.drop_pages(start, end);
+        }
+    }
+
+    /// Debug builds and GC stress poison what they would return, so a stale read still finds 0xDE.
+    fn drop_pages(&self, start: u32, end: u32) {
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.poison_range(start, end);
+        } else if end > start {
+            self.cage.advise_dontneed(start as usize, (end - start) as usize);
+        }
+    }
+
+    /// Called at every fuel refill, so a program that stopped collecting returns the pages too.
+    #[inline]
+    pub fn release_stale_old_pages(&mut self) {
+        if self.retained_old_bytes() > 0
+            && self.retired.last_major.is_none_or(|t| t.elapsed() >= RETAIN_OLD)
+        {
+            self.release_old_pages();
+        }
+    }
+
+    pub fn retained_old_bytes(&self) -> usize {
+        self.retired.range.map_or(0, |(start, end)| (end - start) as usize)
+            + self.retired.active_end.saturating_sub(self.old_ptr) as usize
     }
 
     pub(super) fn reset_growth_after_compaction(&mut self) {
