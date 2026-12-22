@@ -411,7 +411,7 @@ const SEV_RANK: Record<Severity, number> = {
   [Severity.SEV4]: 4,
 };
 
-function filterAndSort(incidents: Incident[], f: FilterState): Incident[] {
+export function filterAndSort(incidents: Incident[], f: FilterState): Incident[] {
   const q = f.query.trim().toLowerCase();
   const filtered = incidents.filter((inc) => {
     if (f.severity !== "ALL" && inc.severity !== f.severity) return false;
@@ -754,5 +754,5 @@ export function createDashboardComponents(React: any) {
     );
   }
 
-  return { DashboardApp };
+  return { DashboardApp, Badge, Card, FilterBar, IncidentDrawer, IncidentRow, KpiStrip, ServiceRollup };
 }

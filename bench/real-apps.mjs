@@ -13,6 +13,7 @@
  *   8. async-sse-pipeline    — Async server-sent event processing
  *   9. protocols-msgpack-xml-csv — MessagePack, XML and CSV codecs
  *  10. spatial-delaunay-rbush — Triangulation and spatial indexing
+ *  11. react-reconciler       — Real `react-reconciler` client updates on an in-memory host
  *
  * NODE_BIN and BUN_BIN select the comparison engines. By default Node runs
  * the workloads with the same executable that launched this script.
@@ -139,7 +140,7 @@ if (!existsSync(pkgJsonPath)) {
   writeFileSync(pkgJsonPath, JSON.stringify({ name: 'ibex3-real-apps', private: true, type: 'module' }, null, 2));
 }
 const REQUIRED_PKGS = [
-  'react', 'react-dom', 'graphql', 'minisearch', 'postcss', 'hono',
+  'react', 'react-dom', 'react-reconciler', 'graphql', 'minisearch', 'postcss', 'hono',
   'prettier', '@msgpack/msgpack', 'fast-xml-parser', 'papaparse', 'd3-delaunay', 'rbush',
 ];
 const missing = REQUIRED_PKGS.filter((p) => !existsSync(join(CACHE, 'node_modules', p)));
@@ -962,6 +963,19 @@ const ms = Date.now() - t0;
 console.log(JSON.stringify({ name: 'spatial-delaunay-rbush', ms, check }));
 `,
   },
+  {
+    name: 'react-reconciler',
+    code: `
+import { runReconcilerDashboard } from '${join(ROOT, 'bench/apps/react-reconciler-dashboard.tsx').replace(/\\/g, '/')}';
+import { generateSeedPayloadJson } from '${join(ROOT, 'bench/apps/sloppy-react-dashboard.tsx').replace(/\\/g, '/')}';
+
+const seedJson = generateSeedPayloadJson(120);
+const t0 = Date.now();
+const check = runReconcilerDashboard(seedJson);
+const ms = Date.now() - t0;
+console.log(JSON.stringify({ name: 'react-reconciler', ms, check }));
+`,
+  },
 ];
 
 function median(arr) {
@@ -1066,7 +1080,7 @@ for (const app of selected) {
     } else {
       const entryPath = join(WORK, `${app.name}.entry.mjs`);
       writeFileSync(entryPath, app.code);
-      execFileSync(BUN, ['build', entryPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--define', 'process.env.NODE_ENV="production"', '--outfile', bundlePath], { cwd: CACHE, stdio: 'pipe' });
+      execFileSync(BUN, ['build', entryPath, '--target=browser', '--format=esm', '--jsx-runtime=classic', '--define', 'process.env.NODE_ENV="production"', '--outfile', bundlePath], { cwd: CACHE, stdio: 'pipe', env: { ...process.env, NODE_PATH: join(CACHE, 'node_modules') } });
     }
   } catch (e) {
     failures++;
