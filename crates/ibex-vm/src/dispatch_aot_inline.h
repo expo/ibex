@@ -8,6 +8,100 @@
 #ifndef IBEX_DISPATCH_AOT_INLINE_H
 #define IBEX_DISPATCH_AOT_INLINE_H
 
+/* @ref LLP 0004#literal-initialization-and-string-addition — start with the
+ * ordinary four tagged slots. The array can escape before the first push. */
+IBEX_ALWAYS_INLINE int aot_new_tagged_array(VmState *vm, uint8_t *cage, uint64_t *array) {
+    uint32_t off = vm->nursery_ptr;
+    if (vm->gc_stress || !off || off > vm->nursery_end || vm->nursery_end - off < 56u)
+        return 0;
+    uint64_t empty = SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    uint64_t words[7] = {
+        CELL_SV_ARRAY | (4ull << 32), 0, empty, empty,
+        CELL_ARRAY | (1u << 16), vm->array_proto | ((uint64_t)off << 32),
+        (uint64_t)vm->empty_shape_id << 32
+    };
+    memcpy(cage + off, words, sizeof words);
+    vm->nursery_ptr = off + sizeof words;
+    *array = PTAG_OBJECT | (uint64_t)(off + 32u);
+    return 1;
+}
+
+/* @ref LLP 0004#named-native-calls — the caller resolved unbound push.
+ * Check every input before changing the first slot. Growth, transitions and
+ * the first write to an unremembered old buffer use the regular append. */
+IBEX_ALWAYS_INLINE int aot_push_strings(VmState *vm, uint8_t *cage, uint64_t receiver,
+                                       const uint64_t *values, uint32_t count, uint64_t *out) {
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || count == 0u || count > 16u ||
+        vm->array_push_clean_epoch != vm->proto_epoch) return 0;
+    uint8_t *arr = cage + (uint32_t)receiver;
+    uint32_t meta = rd_u32(arr);
+    if ((meta & 0xffu) != CELL_ARRAY || (meta & (FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN)) ||
+        (meta >> 16) != 1u || rd_u32(arr + 8) != vm->array_proto) return 0;
+    uint32_t storage = rd_u32(arr + 12), len = rd_u32(arr + 4), packed[16];
+    if (!storage || len > UINT32_MAX - count || len + count > rd_u32(cage + storage + 4)) return 0;
+    if (count > 1u && storage - vm->nursery_start >= vm->nursery_size &&
+        !(rd_u32(cage + storage) & FLAG_REMEMBERED)) return 0;
+    uint64_t diff = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        diff |= values[i] ^ PTAG_STRING;
+        packed[i] = (uint32_t)values[i] | STAG_STRING;
+    }
+    if (diff & (PTAG_MASK | STAG_MASK)) return 0;
+    memcpy(cage + storage + OFF_SVA_SLOTS + (size_t)len * 4u, packed, count * 4u);
+    if (count == 1u) check_write_barrier(vm, cage, storage, packed[0]);
+    len += count;
+    memcpy(cage + storage + OFF_SVA_LEN, &len, 4);
+    memcpy(arr + 4, &len, 4);
+    *out = f64_to_u64((double)len);
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int aot_push_string(VmState *vm, uint8_t *cage,
+                                      uint64_t receiver, uint64_t value, uint64_t *out) {
+    return aot_push_strings(vm, cage, receiver, &value, 1u, out);
+}
+
+/* @ref LLP 0004#named-native-calls — prove a RegExp.exec miss without
+ * creating a match or changing lastIndex. The call site checks the callee.
+ * Keep the same mask semantics as native_regexp in dispatch_native_regexp.h. */
+IBEX_ALWAYS_INLINE int aot_exec_miss(VmState *vm, const uint8_t *cage,
+                                     uint64_t receiver, uint64_t arg, uint64_t *out) {
+    if (vm->fuel_remaining_u64 != UINT64_MAX || (receiver & PTAG_MASK) != PTAG_OBJECT ||
+        (arg & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *re = cage + (uint32_t)receiver;
+    if (*re != CELL_REGEXP || rd_u32(re + 8) != vm->regexp_proto || rd_u32(re + 24) ||
+        (rd_u32(re + 20) & 7u) != STAG_SMI || (rd_u32(re + 16) & (1u | 32u))) return 0;
+    uint32_t id = rd_u32(re + 4);
+    if (id >= vm->num_regexp_fast) return 0;
+    const RegExpFastEntry *fe = &vm->regexp_fast[id];
+    if (!fe->flat_replace || (fe->kind != 1u && fe->kind != 6u && fe->kind != 7u)) return 0;
+    const uint8_t *str = cage + (uint32_t)arg, *data;
+    uint32_t meta = rd_u32(str), len, bytes;
+    if ((meta & FLAG_TWO_BYTE) || !str_raw_view(vm, cage, str, meta, &data, &len, &bytes)
+        || len > 65536u) return 0;
+    uint64_t lo = fe->mask_lo, hi = fe->mask_hi;
+    uint32_t i = 0;
+    // Combine four independent membership tests when only low ASCII can match.
+    if (!hi && !fe->aux) {
+        for (; i + 4 <= len; i += 4) {
+            uint64_t bits = 0;
+            for (unsigned j = 0; j < 4; ++j) {
+                uint8_t c = data[i + j];
+                bits |= c < 64u ? (UINT64_C(1) << (c & 63u)) : 0;
+            }
+            if (bits & lo) return 0;
+        }
+    }
+    for (; i < len; ++i) {
+        uint8_t c = data[i];
+        if (c >= 128u ? fe->aux != 0 : (((c < 64u ? lo : hi) >> (c & 63u)) & 1u)) return 0;
+    }
+    uint64_t cost = len < 32u ? 1u : len / 32u;
+    vm->fuel_spent = vm->fuel_spent > UINT64_MAX - cost ? UINT64_MAX : vm->fuel_spent + cost;
+    *out = ETAG_NULL;
+    return 1;
+}
+
 /* @ref LLP 0031.020#revised-ownership-boundary — only record commits can
  * have allocated within this continuous range, and no slot has escaped. */
 IBEX_ALWAYS_INLINE int aot_private_number(uint32_t sv, uint32_t floor, uint32_t bytes) {
@@ -77,16 +171,28 @@ IBEX_ALWAYS_INLINE int aot_instanceof_direct(
     return 0;
 }
 
+IBEX_ALWAYS_INLINE uint64_t aot_unpack_smi(uint32_t sv) {
+    double d = (double)((int32_t)sv >> 3);
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+/* @ref LLP 0024#123-property-access — named fields hold JS values, not captured cells.
+ * Keep the object case first so dependent property reads can speculate through it. */
+IBEX_ALWAYS_INLINE uint64_t aot_unpack_field(const uint8_t *cage, uint32_t sv) {
+    uint32_t tag = sv & STAG_MASK;
+    if (__builtin_expect(tag == STAG_OBJECT, 1)) return PTAG_OBJECT | (uint64_t)sv;
+    if (tag == STAG_SMI) return aot_unpack_smi(sv);
+    if (tag == STAG_STRING) return PTAG_STRING | (uint64_t)(sv & ~STAG_MASK);
+    return ibex_aot_ool_unpack_sv(cage, sv);
+}
+
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
  * arithmetic, let the CPU speculate through chains of property loads. */
 IBEX_ALWAYS_INLINE uint64_t aot_unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
-    if (tag == STAG_SMI) {
-        double d = (double)((int32_t)sv >> 3);
-        uint64_t u;
-        memcpy(&u, &d, 8);
-        return u;
-    }
+    if (tag == STAG_SMI) return aot_unpack_smi(sv);
     if (__builtin_expect(tag == STAG_OBJECT, 1)) return PTAG_OBJECT | (uint64_t)sv;
     /* A clear bit 1 now means STAG_STRING or STAG_CELL. */
     if ((sv & 2u) == 0u) return (tag == STAG_STRING ? PTAG_STRING : PTAG_CELL) | (uint64_t)(sv & ~7u);
@@ -131,6 +237,140 @@ IBEX_ALWAYS_INLINE int aot_store_slot(VmState *vm, uint8_t *cage, uint32_t off, 
         return 0;
     }
     memcpy(cage + off + slot_off, &sv, 4);
+    return 1;
+}
+
+/* @ref LLP 0004#indexed-array-loops — no remembered edge for a constant
+ * immediate. Keep variables and every pointer on the shared store path. */
+IBEX_ALWAYS_INLINE int aot_constant_slot(uint8_t *p, uint64_t v) {
+    if (!__builtin_constant_p(v)) return 0;
+    uint32_t sv;
+    if (v == ETAG_NULL) sv = SV_NULL;
+    else if (v == ETAG_UNDEFINED) sv = SV_UNDEFINED;
+    else if (v == ETAG_FALSE) sv = SV_FALSE;
+    else if (v == ETAG_TRUE) sv = SV_TRUE;
+    else if (v < FIRST_TAG_BITS && v != UINT64_C(0x8000000000000000)) {
+        double d = u64_to_f64(v);
+        if (!(d >= -268435456.0 && d <= 268435455.0 && d == (double)(int32_t)d)) return 0;
+        sv = ((uint32_t)(int32_t)d << 3) | STAG_SMI;
+    } else return 0;
+    memcpy(p, &sv, 4);
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int aot_replace_at(VmState *vm, uint8_t *cage, uint64_t array, uint32_t i, uint64_t value) {
+    if ((array & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *a = cage + (uint32_t)array;
+    if ((rd_u32(a) & (0xffff00ffu | FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN)) !=
+        (CELL_ARRAY | (1u << 16)) || i >= rd_u32(a + 4)) return 0;
+    uint32_t st = rd_u32(a + OFF_ARR_STORAGE);
+    if (!st || i >= rd_u32(cage + st + OFF_SVA_LEN)) return 0;
+    uint32_t offset = OFF_SVA_SLOTS + i * 4u;
+    if (rd_u32(cage + st + offset) == SV_EMPTY) return 0;
+    return aot_constant_slot(cage + st + offset, value) ||
+        ((value & PTAG_MASK) == PTAG_OBJECT && aot_store_slot(vm, cage, st, offset, value));
+}
+
+/* @ref LLP 0004#named-native-calls — constructors keep static methods in
+ * their own properties object. A getter must go through ordinary lookup. */
+IBEX_ALWAYS_INLINE int aot_native_own(const uint8_t *cage, uint64_t owner,
+                                     const Pic4 *pic, uint64_t *result) {
+    if ((owner & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *fn = cage + (uint32_t)owner;
+    if (*fn != CELL_NATIVE_FN) return 0;
+    uint32_t props = rd_u32(fn + OFF_NF_PROPS);
+    if (!props) return 0;
+    const PicEntry *e = pic->entries;
+    const uint8_t *record = cage + props;
+    if (!e->shape_id || e->shape_id != rd_u32(record + 4)) return 0;
+    uint32_t cap = rd_u32(record) >> 16;
+    if (e->kind_epoch == PIC_OWN_INLINE) return inline_read_own_slot(cage, record, cap, e->slot, result);
+    return e->kind_epoch == PIC_OWN_OVERFLOW && cap == e->aux_u32 &&
+        inline_read_own_slot(cage, record, cap, cap + e->slot, result);
+}
+
+/* @ref LLP 0024#123-property-access — test a live negative lookup before
+ * the general probe. A synthetic receiver must have its standard prototype. */
+static inline int aot_absent_field(const VmState *vm, const uint8_t *cage, uint64_t receiver,
+                                   uint32_t atom, const Pic4 *pic, uint64_t *value) {
+    uint32_t absent = (vm->proto_epoch << 8) | PIC_ABSENT;
+    const PicEntry *e = pic->entries;
+    uint32_t shape;
+    if ((receiver & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
+    else if ((receiver & PTAG_MASK) == PTAG_OBJECT) {
+        const uint8_t *p = cage + (uint32_t)receiver;
+        if (*p == CELL_OBJECT) shape = rd_u32(p + 4);
+        else if ((*p == CELL_CLOSURE || *p == CELL_NATIVE_FN) &&
+                 rd_u32(p + OFF_NF_PROTO) == vm->function_proto) {
+            uint32_t props = rd_u32(p + OFF_NF_PROPS);
+            if (!props) shape = SYNTH_SHAPE_FUNCTION;
+            else {
+                uint32_t sh = rd_u32(cage + props + 4);
+                if (sh >= 0x40000000u) return 0;
+                shape = sh | 0x40000000u;
+            }
+        } else return 0;
+    } else return 0;
+    if (e[0].shape_id == shape) {
+        if (e[0].kind_epoch != absent) return 0;
+    } else if (e[1].shape_id == shape) {
+        if (e[1].kind_epoch != absent) return 0;
+    } else if (e[2].shape_id == shape) {
+        if (e[2].kind_epoch != absent) return 0;
+    } else if (e[3].shape_id == shape) {
+        if (e[3].kind_epoch != absent) return 0;
+    } else {
+        if (shape >= 0x40000000u || !e[3].shape_id) return 0;
+        uint32_t key = (vm->cur_module_id << 16) | atom;
+        const MegaGetEntry *me = vm->mega_get + (((shape * 2654435761u) ^ (key * 40503u)) & 4094u);
+        if (me->shape_id != shape || me->mod_key != key) ++me;
+        if (me->shape_id != shape || me->mod_key != key || me->kind_epoch != absent) return 0;
+    }
+    *value = ETAG_UNDEFINED;
+    return 1;
+}
+
+/* @ref LLP 0004#named-native-calls — probe the live prototype slot only
+ * after checking the synthetic shape. The expected shape is a site hint. */
+IBEX_ALWAYS_INLINE int aot_proto_method(const VmState *vm, const uint8_t *cage,
+    uint64_t value, uint32_t shape, const Pic4 *pic, uint64_t *result) {
+    const PicEntry *e = pic->entries;
+    if ((value & PTAG_MASK) != PTAG_OBJECT || e->shape_id != shape ||
+        e->kind_epoch != (PIC_PROTO_INLINE | (vm->proto_epoch << 8))) return 0;
+    const uint8_t *p = cage + (uint32_t)value;
+    if (shape == SYNTH_SHAPE_ARRAY) {
+        if (*p != CELL_ARRAY || rd_u32(p + OFF_ARR_PROPS) || rd_u32(p + OFF_ARR_PROTO) != vm->array_proto ||
+            ibex_may_defer_fill_lookup(vm, value)) return 0;
+    } else if (shape == SYNTH_SHAPE_FUNCTION) {
+        if ((*p != CELL_NATIVE_FN && *p != CELL_CLOSURE) || rd_u32(p + OFF_NF_PROPS) ||
+            rd_u32(p + OFF_NF_PROTO) != vm->function_proto) return 0;
+    } else if (shape == SYNTH_SHAPE_REGEXP) {
+        if (*p != CELL_REGEXP || rd_u32(p + OFF_RE_PROPS) || rd_u32(p + OFF_RE_PROTO) != vm->regexp_proto) return 0;
+    } else if (shape == SYNTH_SHAPE_MAP) {
+        if (*p != CELL_MAP || rd_u32(p + 16) || !vm->map_proto || rd_u32(p + 8) != vm->map_proto) return 0;
+    } else return 0;
+    uint32_t sv = rd_u32(cage + e->aux_u32 + OFF_OBJ_SLOTS + (size_t)e->slot * 4u);
+    if ((sv & STAG_MASK) != STAG_OBJECT) return 0;
+    *result = PTAG_OBJECT | (uint64_t)sv;
+    return 1;
+}
+
+/* @ref LLP 0024#123-property-access — require a live transition and a young target. */
+IBEX_ALWAYS_INLINE int aot_young_add(VmState *vm, uint8_t *cage, uint64_t value,
+    uint64_t field, const Pic4 *pic) {
+    uint32_t off = (uint32_t)value;
+    if ((value & PTAG_MASK) != PTAG_OBJECT || off - vm->nursery_start >= vm->nursery_size) return 0;
+    uint8_t *o = cage + off;
+    uint32_t shape = rd_u32(o + 4), meta = rd_u32(o);
+    const PicEntry *e = pic->entries;
+    if (e->shape_id != shape) ++e;
+    if ((uint8_t)meta != CELL_OBJECT || !shape || e->shape_id != shape ||
+        e->kind_epoch != ((vm->proto_epoch << 8) | PIC_ADD_INLINE) || e->slot >= (meta >> 16))
+        return 0;
+    uint32_t packed;
+    if (!pack_sv_noalloc(field, &packed)) return 0;
+    memcpy(o + OFF_OBJ_SLOTS + 4u * e->slot, &packed, 4);
+    memcpy(o + 4, &e->aux_u32, 4);
     return 1;
 }
 

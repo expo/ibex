@@ -24,6 +24,7 @@ impl Vm {
         self.roots.template_cache.retain(|(id, _), _| (*id as usize) < keep);
         self.roots.template_cache_bytes = self.roots.template_cache.keys()
             .map(|(_, key)| key.capacity()).sum();
+        self.caches.filtered_copies.fill(Default::default());
         #[cfg(ibex_direct_dispatch)]
         for m in &self.modules[keep..] {
             self.dispatch_map_bytes -= m.dispatch_map.bytes();

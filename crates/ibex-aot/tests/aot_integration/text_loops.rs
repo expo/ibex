@@ -105,3 +105,135 @@ fn ascii_decode_preserves_push_spread_flushes_and_fuel() {
         &[(&[], locked), (&["--no-lockdown"], &unlocked)],
     );
 }
+
+#[test]
+fn string_search_checks_receiver_and_reloads_overridden_methods() {
+    let ibc = compile_js(r#"
+        function money(n) { return n.toFixed(2); }
+        function find(s, x) { return s.indexOf(x); }
+        function has(s, x) { return s.includes(x); }
+        const out = [];
+        for (const s of ["", "café", "a\0b", "雪!", "x".repeat(513)]) {
+            out.push(find(s, ""), has(s, "é"), find(s, "\0"), has(s, "!"));
+        }
+        out.push(find([1, 4], 4), has([3], 3), has("abc", {toString() { return "bc"; }}));
+        try { has("abc", /b/); } catch (e) { out.push(e.name); }
+        out.push(money(3.125));
+        if (!Object.isFrozen(String.prototype)) {
+            const fixed = Number.prototype.toFixed;
+            Number.prototype.toFixed = function () { return 49; };
+            out.push(money(3.125));
+            Number.prototype.toFixed = fixed;
+            String.prototype.includes = String.prototype.indexOf;
+            out.push(has("abc", "c"));
+            const original = String.prototype.indexOf;
+            String.prototype.indexOf = original.bind("abc");
+            out.push(find("zz", "b"));
+            String.prototype.indexOf = original;
+            Object.defineProperty(String.prototype, "includes", {get() { return () => 17; }});
+            out.push(has("abc", "z"));
+        }
+        print(out.join("|"));
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    for bid in ["BID_STRING_INCLUDES", "BID_STRING_INDEX_OF"] {
+        assert!(code.contains(&format!("if (_nbid == {bid} &&")));
+    }
+    assert!(code.contains("inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics["));
+    let base = "0|false|-1|false|0|true|-1|false|0|false|1|false|0|false|-1|true|0|false|-1|false|1|true|true|TypeError|3.13";
+    let unlocked = format!("{base}|49|2|1|17");
+    assert_selected_fuel_parity(&ibc, &[b"find", b"has", b"money"], &[(&[], base), (&["--no-lockdown"], &unlocked)]);
+}
+
+#[test]
+fn indexed_predicate_preserves_property_access_and_call_fuel() {
+    let source = include_str!("../fixtures/unit_predicate.js");
+    let ibc = compile_js(source);
+    let marker = " = (int)u64_to_f64(unit);";
+    assert!(ibex_aot::emit_c_module(&ibc).unwrap().contains(marker));
+    for changed in [
+        source.replace("charCodeAt(0)", "charCodeAt(1)"),
+        source.replace("n === 95", "n"),
+        source.replace(
+            "return accepts(s[i]);",
+            "const c = s[i]; return accepts(c) && c;",
+        ),
+    ] {
+        assert!(
+            !ibex_aot::emit_c_module(&compile_js(&changed))
+                .unwrap()
+                .contains(marker)
+        );
+    }
+    let base = "true|true|false|false|false|false|true|true|TypeError|TypeError|TypeError|TypeError|TypeError|true|false|stop|3";
+    let locked = format!("{base}|locked");
+    let unlocked = format!("{base}|true|4");
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"accepts", b"scan"],
+        &[(&[], &locked), (&["--no-lockdown"], &unlocked)],
+    );
+}
+
+#[test]
+fn exec_mask_misses_preserve_last_index_and_resolved_method() {
+    let ibc = compile_js(r#"
+        function probe(re, s) {
+            const m = re.exec(s);
+            return m === null ? -1 : m.index;
+        }
+        const re = /[!%]/, g = /[!%]/g, sticky = /[!%]/y;
+        re.lastIndex = 5;
+        g.lastIndex = 1;
+        sticky.lastIndex = 1;
+        const out = [];
+        for (const s of ["", "abc", "0123", "01234", "abcd!", "0%23", "é", "雪!"]) {
+            out.push(probe(re, s));
+        }
+        out.push(re.lastIndex, probe(g, "!a!"), g.lastIndex, probe(g, "a"), g.lastIndex);
+        out.push(probe(sticky, "a!"), sticky.lastIndex, probe(/[xZ]/, "abcdZ"));
+        let calls = 0;
+        const obj = {get exec() {++calls; return s => ({index:s.length});}};
+        out.push(probe(obj, "ab"), calls, probe({exec:re.exec.bind(/c/)}, "abc"));
+        out.push(probe(re, {toString(){++calls;return "!";}}), calls);
+        if (!Object.isFrozen(RegExp.prototype)) {
+            const orig = RegExp.prototype.exec;
+            RegExp.prototype.exec = () => ({index:42});
+            out.push(probe(re, "abc"));
+            RegExp.prototype.exec = orig;
+        }
+        print(out.join("|"));
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("&& aot_exec_miss(vm, cage, _tv,"));
+    let base = "-1|-1|-1|-1|4|1|-1|1|5|2|3|-1|0|1|2|4|2|1|2|0|2";
+    let unlocked = format!("{base}|42");
+    assert_selected_fuel_parity(&ibc, &[b"probe"], &[(&[], base), (&["--no-lockdown"], &unlocked)]);
+}
+
+#[test]
+fn short_string_scans_preserve_boundaries_case_and_first_match() {
+    let source = r#"
+        function scan(value, part) {
+            const lower = value.toLowerCase();
+            return [lower, lower.indexOf(part), lower.includes(part)];
+        }
+        for (const n of [0,1,14,15,16,17,30,31,32,33,127,241,255,256,257,511,512]) {
+            const prefix = "A".repeat(n);
+            for (const part of ["az","azaa","azzza","azzzzzzzzzzzzzza"]) {
+                const expected = "a".repeat(n) + part + part;
+                const actual = scan(prefix + part + part, part);
+                if (actual[0] !== expected || actual[1] !== n || !actual[2]) throw "missed";
+                const none = scan(prefix + "zzxa", "azza");
+                if (none[1] !== -1 || none[2]) throw "false match";
+            }
+        }
+        print(scan("ABCDEFGHIJKLMNOPQRéÎ", "éî").join("/"));
+        print(scan("ABCDEFGH🙂ABCDEFZ", "z").join("/"));
+        print(scan("a".repeat(16) + "B", "").join("/"));
+    "#;
+    let ibc = compile_js(source);
+    let expected =
+        "abcdefghijklmnopqréî/18/true\nabcdefgh🙂abcdefz/16/true\naaaaaaaaaaaaaaaab/0/true";
+    assert_selected_fuel_parity(&ibc, &[b"scan"], &[(&[], expected)]);
+}

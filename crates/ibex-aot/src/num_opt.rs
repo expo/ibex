@@ -652,6 +652,9 @@ pub(crate) fn emit_abs_eq(
     let _ = writeln!(out, " }}");
 }
 
+// @ref LLP 0007.007#1-aot-known-number-propagation--loop-invariant-getglobalbyid-hoisting — one Number suffices
+// for strict equality. Every tag encodes a quiet NaN, so a non-number on the
+// other side compares unordered without coercion. Also applies to emit_jstrict.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_strict_eq(
     out: &mut String,
@@ -665,7 +668,7 @@ pub(crate) fn emit_strict_eq(
     live_after: RegSet,
 ) {
     let (cmp, same, diff, xor) = if negate { ("!=", "0u", "1u", " ^ 1u") } else { ("==", "1u", "0u", "") };
-    if ctx.num_plan.is_num(inst_idx, a) && ctx.num_plan.is_num(inst_idx, b) {
+    if ctx.num_plan.is_num(inst_idx, a) || ctx.num_plan.is_num(inst_idx, b) {
         let _ = writeln!(out, "    r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {cmp} u64_to_f64(r{b}));");
         return;
     }
@@ -678,6 +681,21 @@ pub(crate) fn emit_strict_eq(
     let _ = write!(out, "        ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_strict_eq(vm, r{a}, r{b}){xor};"), &format!("r{dst} = ETAG_BOOL | _r;"));
     let _ = writeln!(out, "\n    }} else {{ r{dst} = ETAG_BOOL | {diff}; }}");
+}
+
+fn single_unit_bound(ctx: &EmitCtx<'_>, index: usize, rhs: u8) -> Option<u8> {
+    let fa = ctx.fa;
+    let DecodedOp::LoadStr { dst, sid } = fa.insts.get(index.checked_sub(1)?)?.op else {
+        return None;
+    };
+    if dst != rhs || fa.label_pcs.contains(&fa.insts[index].pc) {
+        return None;
+    }
+    let s = ctx.view.string_entry(sid)?;
+    match s.raw {
+        [unit] if !s.is_two_byte && unit.is_ascii() => Some(*unit),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,8 +715,17 @@ pub(crate) fn emit_rel_cmp(
         let _ = writeln!(out, "    r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
         return;
     }
-    let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-    let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
+    // @ref LLP 0031.009#single-unit-ordering — only a fallthrough from LoadStr proves the bound.
+    if let Some(unit) = single_unit_bound(ctx, inst_idx, b) {
+        let _ = writeln!(out, "    if ((r{a} & PTAG_MASK) == PTAG_STRING &&
+        (rd_u32(cage + (uint32_t)r{a}) & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE &&
+        rd_u32(cage + (uint32_t)r{a} + OFF_HDR_EXTRA) == 1u &&
+        rd_u32(cage + (uint32_t)r{a} + OFF_STR_INLINE_BYTE_LEN) >= 1u) {{
+        r{dst} = ETAG_BOOL | (uint32_t)(cage[(uint32_t)r{a} + OFF_STR_INLINE_DATA] {op} {unit});");
+    } else {
+        let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
+        let _ = writeln!(out, "        r{dst} = ETAG_BOOL | (uint32_t)(u64_to_f64(r{a}) {op} u64_to_f64(r{b}));");
+    }
     let _ = write!(out, "    }} else {{ ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = {slow}(vm, r{a}, r{b});"), &format!("r{dst} = ETAG_BOOL | _r;"));
     let _ = writeln!(out, " }}");
@@ -755,7 +782,7 @@ pub(crate) fn emit_jstrict(
     negate: bool,
     live_after: RegSet,
 ) {
-    if ctx.num_plan.is_num(inst_idx, a) && ctx.num_plan.is_num(inst_idx, b) {
+    if ctx.num_plan.is_num(inst_idx, a) || ctx.num_plan.is_num(inst_idx, b) {
         let cmp = if negate { "!=" } else { "==" };
         let _ = writeln!(out, "    if (u64_to_f64(r{a}) {cmp} u64_to_f64(r{b})) {{");
         if target <= pc {

@@ -1347,8 +1347,16 @@ pub(crate) fn helpers(
             plan.root_cls = top_cls.into_iter().next();
         }
     }
+    if roots.is_empty() {
+        return Graph::default();
+    }
+    // @ref LLP 0024#117-compile-time — a class can cross a long chain of wrappers
+    // without regenerating the entire graph at each hop. Keep the four-sweep
+    // instruction budget and bound the cheaper summary scans separately.
+    let analysis = |id: u32| all[id as usize].as_ref().unwrap();
+    let mut remaining = 4 * bodies.keys().map(|&id| analysis(id).insts.len()).sum::<usize>();
     let mut converged = false;
-    for _ in 0..4 {
+    'propagate: for _ in 0..16 {
         let mut next_ret = BTreeMap::new();
         for (&id, b) in &bodies {
             if let Some(rf) = b.ret_fact {
@@ -1389,28 +1397,42 @@ pub(crate) fn helpers(
             converged = true;
             break;
         }
-        plan.ret_facts = next_ret;
-        plan.param_facts = next_param;
-        // The facts can show that a call finds no method and always throws. Go on without them then.
-        let Some(next) = all_ids(&plan.owner, &plan.plain, &plan.closures)
-            .into_iter()
-            .map(|id| Some((id, plan.body(all[id as usize].as_ref().unwrap(), None)?)))
-            .collect()
-        else {
-            break;
-        };
-        bodies = next;
+        let old_ret = std::mem::replace(&mut plan.ret_facts, next_ret);
+        let old_param = std::mem::replace(&mut plan.param_facts, next_param);
+        for (&id, body) in &mut bodies {
+            if old_param.get(&id) == plan.param_facts.get(&id)
+                && body.callees.iter().all(|f| old_ret.get(f) == plan.ret_facts.get(f))
+            {
+                continue;
+            }
+            let fa = analysis(id);
+            if fa.insts.len() > remaining {
+                break 'propagate;
+            }
+            remaining -= fa.insts.len();
+            let Some(next) = plan.body(fa, None) else { break 'propagate };
+            *body = next;
+        }
+    }
+    // Regenerate every body with the final write sets and calling convention.
+    // Only publish facts if these exact bodies give the same input to the solver.
+    if converged {
+        for (&id, body) in &mut bodies {
+            let Some(next) = plan.body(analysis(id), None)
+                .filter(|b| b.ret_fact == body.ret_fact && b.call_args == body.call_args)
+            else {
+                converged = false;
+                break;
+            };
+            *body = next;
+        }
     }
     if !converged {
         plan.ret_facts.clear();
         plan.param_facts.clear();
-    }
-    bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
-        .into_iter()
-        .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
-        .collect();
-    if roots.is_empty() {
-        return Graph::default();
+        for (&id, body) in &mut bodies {
+            *body = plan.body(analysis(id), None).expect("typed in the last pass");
+        }
     }
     // Text and cost of the copies of each function that can leave the tier.
     let copies: BTreeMap<u32, (String, usize)> = bodies

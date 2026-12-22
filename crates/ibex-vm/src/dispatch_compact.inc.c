@@ -640,10 +640,13 @@ int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64
                 if ((getter & STAG_MASK) == STAG_OBJECT && (uint8_t)head == CELL_CLOSURE) {
                     memcpy(&module, cage + (getter & ~STAG_MASK) + 20, 4);
                     const FuncExecMeta *gm = module == vm->cur_module_id ? &vm->funcs[head >> 32] : NULL;
-                    if (gm != NULL && gm->code != NULL && fp + 1 < vm->frames_end && vm->aot_depth < IBEX_AOT_MAX_DEPTH
+                    /* @ref LLP 0032.003#2.1 — let the runtime recognize live export
+                     * getters on hits too. Those reads carry their own fuel charge. */
+                    if (gm != NULL && gm->code != NULL && gm->code[0] != OP_GET_UPVAL
+                        && fp + 1 < vm->frames_end && vm->aot_depth < IBEX_AOT_MAX_DEPTH
                         && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= gm->num_regs
                         && vm->fuel_remaining_u64 == UINT64_MAX) {
-                        vm->fuel_budget_left++; /* a getter behind a keyed read is not charged */
+                        vm->fuel_budget_left++; /* match the uncharged generic keyed call */
                         return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, pc + AOT_SITE_LEN(site),
                             PTAG_OBJECT | (uint64_t)getter, ov, NULL, 0u, AOT_SITE_DST(site), io_cr);
                     }

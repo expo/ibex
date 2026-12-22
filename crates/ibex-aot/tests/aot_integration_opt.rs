@@ -1168,3 +1168,96 @@ print(cap(pdA, pdB, 0, 0, 1));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
 }
+
+#[test]
+fn compact_loop_keeps_native_lookup_and_coercions() {
+    let source = format!(r#"
+        function run(ops, v) {{
+            for (let i = 0; i < 2; ++i) {{ {} }}
+            print(v);
+        }}
+        let calls = 0;
+        run(Math, -3);
+        run({{abs(x) {{ ++calls; return x + 1; }}}}, 2);
+        run(Math, {{valueOf() {{ ++calls; return -11; }} }});
+        print(calls);
+    "#, "v = ops.abs(v);".repeat(10));
+    let ibc = compile_js(&source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.lines().any(|line| line.contains("_nbid == BID_MATH_ABS") && line.contains("ibex_aot_call_leaf_1(")));
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("compact_loop_math");
+    let bin = compile_resume_binary(&ibc, &dir);
+    for step in [1, 5, fuel + 1] {
+        let out = Command::new(&bin).args(["--step-fuel", &step.to_string(), "--print-fuel"]).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        assert_eq!(parse_fuel_from_stderr(&err).0, fuel);
+    }
+}
+
+#[test]
+fn compact_frame_math_checks_actual_method_and_arguments() {
+    // Keep the receiver live in a large frame and cross the compact call threshold.
+    let params = (0..50).map(|i| format!("p{i}")).collect::<Vec<_>>().join(",");
+    let source = format!(r#"
+        function transform(ops, x, {params}) {{ {} return x; }}
+        let calls = 0;
+        print(transform(Math, -7));
+        print(transform({{get abs() {{ ++calls; return x => x - 1; }} }}, 3), calls);
+        print(transform(Math, {{valueOf() {{ ++calls; return -11; }} }}), calls);
+    "#, "x = ops.abs(x);".repeat(10));
+    let ibc = compile_js(&source);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.lines().any(|line| line.contains("_fl_hit") && line.contains("_nbid == BID_MATH_ABS")));
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("compact_frame_math");
+    let bin = compile_resume_binary(&ibc, &dir);
+    for step in [1, 3, 17, fuel + 1] {
+        let out = Command::new(&bin)
+            .args(["--step-fuel", &step.to_string(), "--print-fuel"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        assert_eq!(parse_fuel_from_stderr(&err).0, fuel);
+    }
+}
+
+#[test]
+fn native_extrema_propagate_nan_and_order_signed_zeros() {
+    let ibc = compile_js(r#"
+        function pair(x, y) {
+            print(1 / Math.min(x, y), 1 / Math.max(x, y));
+        }
+        function triple(x, y, z) {
+            print(1 / Math.min(x, y, z), 1 / Math.max(x, y, z));
+        }
+        for (const x of [-Infinity, -3, -0, 0, 3, Infinity, NaN]) {
+            for (const y of [-0, 0, NaN, 1]) {
+                pair(x, y);
+                triple(x, y, -0);
+                triple(0, x, y);
+            }
+        }
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    for op in ["ibex_js_min", "ibex_js_max"] {
+        assert!(code.contains(&format!("_nret = f64_to_u64({op}(")));
+    }
+    let (expected, fuel) = run_interpreted(&ibc);
+    let dir = TempDir::new("native_extrema");
+    let bin = compile_resume_binary(&ibc, &dir);
+    for step in [3, fuel + 1] {
+        let out = Command::new(&bin)
+            .args(["--step-fuel", &step.to_string(), "--print-fuel"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+        assert_eq!(parse_fuel_from_stderr(&err).0, fuel);
+    }
+}

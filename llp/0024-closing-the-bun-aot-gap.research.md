@@ -206,6 +206,8 @@ The stack limit counts every activation, also a closure that calls itself last, 
 
 The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 3,200 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
 
+Argument and return proofs can travel through a chain of small functions. When a parameter proof changes, regenerate its function. When a return proof changes, regenerate its callers. Limit these intermediate rebuilds to four times the graph’s instruction count and scan summaries at most 16 times. Before emitting unchecked field loads, regenerate every body with the final calling convention and write sets and confirm the same argument and return summaries. If any summary differs, a body is rejected or the solver runs out of budget, discard the interprocedural proofs and emit guarded bodies.
+
 ## 12. Calls, captures and property access in ordinary code (2026-12-18)
 
 On application code such as a React list, server rendering and an HTTP router, most time of ordinary AOT code went to the cost of simple operations: entering a function, copying its captured values and reading named properties. These changes make those operations cheaper for every function. They need no types and assume nothing about the program.
@@ -218,6 +220,8 @@ A table of register entries per module, indexed by function id, replaces the loa
 
 The table is fixed when the module is built. A host that leaves `aot_fn` empty for a function keeps the runtime from entering its native code, but compiled callers still call it directly.
 
+In full builds of non-entry functions with a loop and at least four call sites, use register entries for direct calls to predicted non-leaf functions. Keep the existing policy for unknown callbacks, leaves, constructors and calls with contiguous argument frames. Selective builds and profile-hot functions retain the previous thresholds. Count calls across the function because the expanded frame setup contributes to the whole body’s size. Changing all sites together more than doubled the time of a four-callback loop on ARM64. Selecting sites individually left the callback and constructor controls byte-identical in generated C and removed four expanded recursive calls from MiniReact.
+
 Calls with more than four arguments keep the older path.
 
 Calls from compiled code through `map`, `some`, `call` and similar natives used to lose their fast path after 64 nested native frames. React server rendering nests deeper than that and gains 7 to 8% from keeping the fast path up to the limit of 256, which applies to every compiled call. Results, fuel and the depth of the `RangeError` do not change. On macOS ARM64 254 levels of `map` and `call` fit in a native stack of 192 KB, as before.
@@ -226,10 +230,39 @@ Calls from compiled code through `map`, `some`, `call` and similar natives used 
 
 A function used to copy all its captured values to registers at entry. On the React list 84% of them were never read on the path that ran. A capture slot does not change after its closure is created, so a register that holds one capture for the whole function can be read from the closure at each use. It then needs no spills or reloads. Only cells and objects are decoded in place, because a function can read its captures in hundreds of places.
 
+The AOT compiler keeps the verifier’s cell mask for each function. A slot required to hold a cell can be expanded directly, including when a closure only forwards the cell to another function. This applies to entry copies, reads at the point of use and frame reconstruction on a pause. The slot holds the cell pointer, and the mutable value inside the cell is still read separately. Slots without that proof retain the object tag check and general unpack fallback.
+
 A register qualifies if its only definition is a capture load in the entry block, and neither a loop nor a call that takes its arguments from the frame reads it. Before the interpreter takes over a frame, for a fuel pause or a call that it has to finish, the skipped captures are written to the frame. Async functions and generators keep the copy at entry, and so do the copies of a function that resume after a graph exit.
 
 ### 12.3 Property access
 
+A named property cache hit decodes objects, small integers and strings inline. The object test comes first for chains of reads. The shared unpack helper handles every other tag. Unlike a closure slot, a JS property cannot hold an internal upvalue cell, so these sites can omit the string-versus-cell selection.
+
 The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
 
 A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.
+
+For a named read the getter costs one entry tick. A cached same-module
+getter compiled by AOT may return its receiver or a present tagged array
+element from a capture through the interpreter's verified leaf probe.
+Read the live capture on each hit, retain the guest stack and depth limits
+and leave at least one tick for the continuation. Keep the ordinary frame
+for an indexed descriptor, a hole, collection stress or a refill.
+
+An immediate branch on a named read or comparison to undefined can
+select a negative cache probe. Require a live absence entry for the
+receiver's shape and prototype epoch. For a megamorphic read, also match
+the module and atom. Strings and functions use their synthetic shapes
+only with the ordinary prototype rules. A failed test always continues
+to the full lookup, including getters.
+
+Check the first matching entry of all four even if the first entry at
+the site was a hit. For a function with its own properties object and
+the standard function prototype, use the properties shape tagged with
+bit 30, as in the shared property lookup.
+
+After a literal allocation a compact property write can check the first
+two transitions inline. The allocation only selects the probe. Require
+an ordinary object still in the nursery, the current shape and prototype
+epoch, an inline addition and enough slot space before updating the
+value and shape. A nursery destination needs no old-to-young barrier.
