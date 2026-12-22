@@ -321,6 +321,10 @@ impl<'a> RegState<'a> {
     fn get(&self, r: usize) -> &RegType { &self.regs[r] }
     #[inline(always)]
     fn set(&mut self, r: usize, ty: RegType) {
+        // @ref LLP 0007.012#2.3 — Any already has both mask bits clear.
+        if matches!(ty, RegType::Any) && matches!(self.regs[r], RegType::Any) {
+            return;
+        }
         self.regs[r] = ty;
         let bit = 1u64 << (r & 63);
         let word = r >> 6;
@@ -363,6 +367,126 @@ impl<'a> RegState<'a> {
             }
         }
         self.masks = masks;
+    }
+}
+
+// @ref LLP 0007.012#2.3 — Capturing the PC in per-instruction closures
+// forced stack stores even for opcodes with no operand checks. Only the
+// ordinary JS value gate needs to be inlined at every call site.
+struct OperandChecks<'a> {
+    func_id: u32,
+    child_demands: &'a HashMap<u32, UpvalDemands>,
+    enforce_complete: bool,
+}
+
+impl OperandChecks<'_> {
+    #[inline(always)]
+    fn js(&self, pc: usize, ty: &RegType, demands: &mut UpvalDemands) -> Result<(), VerifyError> {
+        if matches!(ty, RegType::Any | RegType::ConstStr(_) | RegType::Object)
+            && matches!(
+                check_js_val_operand_kind(*ty, demands.cell, self.enforce_complete, true),
+                JsValCheckResult::Ok
+            )
+        {
+            Ok(())
+        } else {
+            self.js_slow(pc, ty, demands)
+        }
+    }
+
+    #[inline(never)]
+    fn js_slow(
+        &self,
+        pc: usize,
+        ty: &RegType,
+        demands: &mut UpvalDemands,
+    ) -> Result<(), VerifyError> {
+        let func_id = self.func_id;
+        let closure_init = match *ty {
+            RegType::Closure {
+                fn_id: cfn,
+                cell_init,
+                ..
+            } => is_closure_initialized(cfn, cell_init, self.child_demands),
+            _ => true,
+        };
+        match check_js_val_operand_kind(*ty, demands.cell, self.enforce_complete, closure_init) {
+            JsValCheckResult::Ok => Ok(()),
+            JsValCheckResult::DemandUpvalValue(u) => {
+                demands.value.set(u);
+                Ok(())
+            }
+            JsValCheckResult::DemandUpvalValues(m) => {
+                demands.value = demands.value.bitor(m);
+                Ok(())
+            }
+            JsValCheckResult::UpvalConflict(u) => Err(VerifyError::new(
+                "inst.upval_type",
+                format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+            )),
+            JsValCheckResult::UpvalMaskConflict => Err(VerifyError::new(
+                "inst.upval_type",
+                format!("fn {func_id} pc {pc}: merged upvalue used as both cell and value"),
+            )),
+            JsValCheckResult::CellEscape => Err(VerifyError::new(
+                "inst.cell_escape",
+                format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
+            )),
+            JsValCheckResult::ClosureUninit => Err(VerifyError::new(
+                "inst.closure_uninit",
+                format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
+            )),
+            JsValCheckResult::ClosureMissingCells(cfn) => Err(VerifyError::new(
+                "inst.closure_uninit",
+                format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
+            )),
+        }
+    }
+
+    fn cell(&self, pc: usize, ty: RegType, demands: &mut UpvalDemands) -> Result<(), VerifyError> {
+        let func_id = self.func_id;
+        match check_cell_operand_kind(ty, demands.value) {
+            CellCheckResult::OkCell => Ok(()),
+            CellCheckResult::DemandUpvalCell(u) => {
+                demands.cell.set(u);
+                Ok(())
+            }
+            CellCheckResult::UpvalConflict(u) => Err(VerifyError::new(
+                "inst.upval_type",
+                format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
+            )),
+            CellCheckResult::WrongType => Err(VerifyError::new(
+                "inst.cell_type",
+                format!("fn {func_id} pc {pc}: expected UpvalCell operand"),
+            )),
+        }
+    }
+
+    fn capture(&self, pc: usize, ty: RegType) -> Result<(), VerifyError> {
+        let func_id = self.func_id;
+        match ty {
+            RegType::Conflict => Err(VerifyError::new(
+                "inst.cell_escape",
+                format!("fn {func_id} pc {pc}: conflicting cell/value type cannot be captured"),
+            )),
+            RegType::UninitClosure => Err(VerifyError::new(
+                "inst.closure_uninit",
+                format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
+            )),
+            RegType::Closure {
+                fn_id: cfn,
+                cell_init,
+                ..
+            } if self.enforce_complete
+                && !is_closure_initialized(cfn, cell_init, self.child_demands) =>
+            {
+                Err(VerifyError::new(
+                    "inst.closure_uninit",
+                    format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -480,6 +604,11 @@ fn analyze_fn_types(
         }
     };
 
+    let checks = OperandChecks {
+        func_id,
+        child_demands,
+        enforce_complete,
+    };
     while let Some(mut idx) = worklist.pop_front() {
         if !single_block {
             let lid = decoded.leader_id[idx] as usize;
@@ -488,7 +617,7 @@ fn analyze_fn_types(
         }
         loop {
             let pc = decoded.inst_pcs[idx] as usize;
-            let spec = crate::spec::spec_for_byte(code[pc]).unwrap();
+            let spec = verify_spec(code[pc]).unwrap();
             let op = spec.op;
             let len = spec.byte_len as usize;
             let ins = &code[pc..pc + len];
@@ -515,110 +644,6 @@ fn analyze_fn_types(
                 }
             }
 
-            let check_js_val_slow = |ty: &RegType,
-                                demands: &mut UpvalDemands|
-             -> Result<(), VerifyError> {
-                let closure_init = match *ty {
-                    RegType::Closure {
-                        fn_id: cfn,
-                        cell_init,
-                        ..
-                    } => is_closure_initialized(cfn, cell_init, child_demands),
-                    _ => true,
-                };
-                match check_js_val_operand_kind(*ty, demands.cell, enforce_complete, closure_init) {
-                    JsValCheckResult::Ok => Ok(()),
-                    JsValCheckResult::DemandUpvalValue(u) => {
-                        demands.value.set(u);
-                        Ok(())
-                    }
-                    JsValCheckResult::DemandUpvalValues(m) => {
-                        demands.value = demands.value.bitor(m);
-                        Ok(())
-                    }
-                    JsValCheckResult::UpvalConflict(u) => Err(VerifyError::new(
-                        "inst.upval_type",
-                        format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
-                    )),
-                    JsValCheckResult::UpvalMaskConflict => Err(VerifyError::new(
-                        "inst.upval_type",
-                        format!("fn {func_id} pc {pc}: merged upvalue used as both cell and value"),
-                    )),
-                    JsValCheckResult::CellEscape => Err(VerifyError::new(
-                        "inst.cell_escape",
-                        format!("fn {func_id} pc {pc}: UpvalCell cannot be used as a JS value"),
-                    )),
-                    JsValCheckResult::ClosureUninit => Err(VerifyError::new(
-                        "inst.closure_uninit",
-                        format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
-                    )),
-                    JsValCheckResult::ClosureMissingCells(cfn) => Err(VerifyError::new(
-                        "inst.closure_uninit",
-                        format!("fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"),
-                    )),
-                }
-            };
-
-            let check_js_val = |ty: &RegType, demands: &mut UpvalDemands| {
-                // Ordinary JS operands need no closure metadata. Keep the
-                // core verifier as the authority for their result.
-                if matches!(ty, RegType::Any | RegType::ConstStr(_) | RegType::Object)
-                    && matches!(
-                        check_js_val_operand_kind(*ty, demands.cell, enforce_complete, true),
-                        JsValCheckResult::Ok
-                    )
-                {
-                    Ok(())
-                } else {
-                    check_js_val_slow(ty, demands)
-                }
-            };
-            let check_cell = |ty: RegType, demands: &mut UpvalDemands| -> Result<(), VerifyError> {
-                match check_cell_operand_kind(ty, demands.value) {
-                    CellCheckResult::OkCell => Ok(()),
-                    CellCheckResult::DemandUpvalCell(u) => {
-                        demands.cell.set(u);
-                        Ok(())
-                    }
-                    CellCheckResult::UpvalConflict(u) => Err(VerifyError::new(
-                        "inst.upval_type",
-                        format!("fn {func_id} pc {pc}: upval {u} used as both cell and value"),
-                    )),
-                    CellCheckResult::WrongType => Err(VerifyError::new(
-                        "inst.cell_type",
-                        format!("fn {func_id} pc {pc}: expected UpvalCell operand"),
-                    )),
-                }
-            };
-
-            let check_not_uninit = |ty: RegType| -> Result<(), VerifyError> {
-                match ty {
-                    RegType::Conflict => Err(VerifyError::new(
-                        "inst.cell_escape",
-                        format!("fn {func_id} pc {pc}: conflicting cell/value type cannot be captured"),
-                    )),
-                    RegType::UninitClosure => Err(VerifyError::new(
-                        "inst.closure_uninit",
-                        format!("fn {func_id} pc {pc}: uninitialized closure escaped"),
-                    )),
-                    RegType::Closure {
-                        fn_id: cfn,
-                        cell_init,
-                        ..
-                    } if enforce_complete
-                        && !is_closure_initialized(cfn, cell_init, child_demands) =>
-                    {
-                        Err(VerifyError::new(
-                            "inst.closure_uninit",
-                            format!(
-                                "fn {func_id} pc {pc}: closure for fn {cfn} missing cell upvalues"
-                            ),
-                        ))
-                    }
-                    _ => Ok(()),
-                }
-            };
-
             let mut jump_target: Option<usize> = None;
             let mut falls_through = true;
 
@@ -627,7 +652,7 @@ fn analyze_fn_types(
                     falls_through = false;
                 }
                 Opcode::Ret | Opcode::Throw => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                     falls_through = false;
                 }
                 Opcode::LoadUndef
@@ -667,7 +692,7 @@ fn analyze_fn_types(
                     // Prove no `UpvalCell` or uninitialized closure can leak into the rest array.
                     let start = (ins[2] as usize).min(decoded.num_regs);
                     for ty in &state.regs[start..decoded.num_regs] {
-                        check_js_val(ty, &mut my_demands)?;
+                        checks.js(pc, ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }
@@ -677,7 +702,7 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, RegType::Object);
                 }
                 Opcode::NewObjectWithProto => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Object);
                 }
                 Opcode::Mov => {
@@ -685,7 +710,7 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, src_ty);
                 }
                 Opcode::IncDec => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::Neg
@@ -705,7 +730,7 @@ fn analyze_fn_types(
                 | Opcode::IterOpen
                 | Opcode::GetByIdx
                 | Opcode::GetByIdx16 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::ArrayPush
@@ -713,19 +738,19 @@ fn analyze_fn_types(
                 | Opcode::PutById8
                 | Opcode::PutByIdx
                 | Opcode::PutByIdx16 => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                 }
                 Opcode::PutGlobalById
                 | Opcode::PutGlobalById8
                 | Opcode::IterClose
                 | Opcode::RequireObject => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                 }
                 Opcode::DefineOwn => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                 }
                 Opcode::PutOwnBySlot => {
                     let obj_ty = *state.get(ins[1] as usize);
@@ -737,7 +762,7 @@ fn analyze_fn_types(
                             ),
                         ));
                     }
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                 }
                 Opcode::Add
                 | Opcode::AddN
@@ -766,14 +791,14 @@ fn analyze_fn_types(
                 | Opcode::DeleteByVal
                 | Opcode::InstanceOf
                 | Opcode::In => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::PutByVal => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                 }
                 Opcode::Jmp => {
                     let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
@@ -794,58 +819,58 @@ fn analyze_fn_types(
                     falls_through = false;
                 }
                 Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                     let rel = (ins[2] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::JLess | Opcode::JLessN | Opcode::JLeN | Opcode::JStrictEq | Opcode::JStrictNeq => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::JLess8 | Opcode::JLessN8 | Opcode::JLeN8 | Opcode::JStrictEq8 | Opcode::JStrictNeq8 => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 | Opcode::JTypeOf => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::JStrictEqI8_8 | Opcode::JStrictNeqI8_8 | Opcode::JTypeOf8 => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
                     let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::IncAndJLessN => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                     let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::IncAndJLessN8 => {
-                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                     let rel = (ins[3] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.boundaries.index(tgt).unwrap());
                 }
                 Opcode::IterNext | Opcode::IterNext8 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                     let rel = if op == Opcode::IterNext {
                         i16::from_le_bytes([ins[4], ins[5]]) as isize
                     } else {
@@ -867,16 +892,16 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::NewCell => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Cell);
                 }
                 Opcode::LoadCell => {
-                    check_cell(*state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.cell(pc, *state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::StoreCell => {
-                    check_cell(*state.get(ins[1] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.cell(pc, *state.get(ins[1] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                 }
                 Opcode::GetUpval => {
                     state.set(ins[1] as usize, RegType::Upval(ins[2]));
@@ -918,12 +943,12 @@ fn analyze_fn_types(
                     let req = child_demands.get(&target_fn).copied().unwrap_or_default();
                     let mut cell_init = UpvalMask::default();
                     if req.cell.contains(0) {
-                        check_cell(uv_ty, &mut my_demands)?;
+                        checks.cell(pc, uv_ty, &mut my_demands)?;
                         cell_init.set(0);
                     } else if req.value.contains(0) {
-                        check_js_val(&uv_ty, &mut my_demands)?;
+                        checks.js(pc, &uv_ty, &mut my_demands)?;
                     } else {
-                        check_not_uninit(uv_ty)?;
+                        checks.capture(pc, uv_ty)?;
                         if matches!(uv_ty, RegType::Cell) {
                             cell_init.set(0);
                         }
@@ -957,12 +982,12 @@ fn analyze_fn_types(
                             }
                             let req = child_demands.get(&target_fn).copied().unwrap_or_default();
                             if req.cell.contains(uv_idx) {
-                                check_cell(val_ty, &mut my_demands)?;
+                                checks.cell(pc, val_ty, &mut my_demands)?;
                                 cell_init.set(uv_idx);
                             } else if req.value.contains(uv_idx) {
-                                check_js_val(&val_ty, &mut my_demands)?;
+                                checks.js(pc, &val_ty, &mut my_demands)?;
                             } else {
-                                check_not_uninit(val_ty)?;
+                                checks.capture(pc, val_ty)?;
                                 if matches!(val_ty, RegType::Cell) {
                                     cell_init.set(uv_idx);
                                 }
@@ -990,30 +1015,30 @@ fn analyze_fn_types(
                     let base = ins[2] as usize;
                     let argc = ins[3] as usize;
                     for ty in &state.regs[base..base + 2 + argc] {
-                        check_js_val(ty, &mut my_demands)?;
+                        checks.js(pc, ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::Call0 | Opcode::CallProp0 | Opcode::CallProp0_8 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::Call1 | Opcode::CallProp1 | Opcode::CallProp1_8 | Opcode::CallThis0 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::Call2 | Opcode::CallProp2 | Opcode::CallProp2_8 | Opcode::CallThis1 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[4] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[4] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::Call3 | Opcode::CallThis2 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[4] as usize), &mut my_demands)?;
-                    check_js_val(state.get(ins[5] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[2] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[3] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[4] as usize), &mut my_demands)?;
+                    checks.js(pc, state.get(ins[5] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::CallBuiltin => {
@@ -1071,11 +1096,11 @@ fn analyze_fn_types(
                         // CallSuperForward reads `fp->regs[0..fp->argc]`; prove every frame register
                         // holds a valid JS value (no UpvalCell or uninitialized closure).
                         for ty in &state.regs[0..decoded.num_regs] {
-                            check_js_val(ty, &mut my_demands)?;
+                            checks.js(pc, ty, &mut my_demands)?;
                         }
                     }
                     for ty in &state.regs[base..base + argc] {
-                        check_js_val(ty, &mut my_demands)?;
+                        checks.js(pc, ty, &mut my_demands)?;
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }

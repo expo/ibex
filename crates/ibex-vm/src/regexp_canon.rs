@@ -334,6 +334,43 @@ pub(crate) fn is_word_cp_mode(cp: u32, icase: bool, unicode: bool) -> bool {
         || (icase && unicode && (cp == 0x017F || cp == 0x212A))
 }
 
+// The two /iu additions to the word set lie outside Latin-1.
+const fn byte_masks() -> [[u64; 4]; 3] {
+    let mut masks = [[0; 4]; 3];
+    let mut b = 0;
+    while b < 256 {
+        let u = b as u16;
+        masks[0][b / 64] |= (crate::regexp::is_digit(u) as u64) << (b % 64);
+        masks[1][b / 64] |= (crate::regexp::is_word(u) as u64) << (b % 64);
+        masks[2][b / 64] |= (crate::regexp::is_space(u) as u64) << (b % 64);
+        b += 1;
+    }
+    masks
+}
+
+pub(crate) const DIGITS: [u64; 4] = byte_masks()[0];
+pub(crate) const WORDS: [u64; 4] = byte_masks()[1];
+pub(crate) const SPACES: [u64; 4] = byte_masks()[2];
+
+pub(crate) fn byte_set([lo, hi]: [u64; 2], mut specials: u8, negated: bool) -> [u64; 4] {
+    let mut set = [lo, hi, 0, 0];
+    // Shorthands are positive/negative pairs. Take each complement before
+    // unioning it into the class, and apply the outer negation last.
+    for mask in [DIGITS, WORDS, SPACES] {
+        if specials == 0 {
+            break;
+        }
+        match specials & 3 {
+            1 => set = std::array::from_fn(|i| set[i] | mask[i]),
+            2 => set = std::array::from_fn(|i| set[i] | !mask[i]),
+            3 => return [if negated { 0 } else { u64::MAX }; 4],
+            _ => {}
+        }
+        specials >>= 2;
+    }
+    if negated { set.map(|v| !v) } else { set }
+}
+
 /// Invoke `f` for every code point in `cp`'s exact `/iu` Simple Case Folding equivalence class
 /// (always including `cp` itself), stopping early if `f` returns `true`.
 #[inline]
