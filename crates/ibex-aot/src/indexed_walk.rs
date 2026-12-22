@@ -96,7 +96,7 @@ fn integer_expr(op: DecodedOp, facts: &Integers) -> Option<(u8, Bounds, String)>
                 )
             }
         }
-        Mul { dst, a, b } => {
+        Mul { dst, a, b } | MulN { dst, a, b } => {
             let (x, y) = (get(a)?, get(b)?);
             // A positive scale cannot create negative zero.
             let (v, k) = if y.lo == y.hi && y.lo > 0 {
@@ -551,7 +551,7 @@ impl Walk {
         }
         let index_arrays = self.index_arrays(fa);
         self.emit_views(out, ctx.prefix, top, index_arrays, "r");
-        self.emit_turns(out, ctx, fa, top, index_arrays);
+        self.emit_turns(out, ctx, fa, top, index_arrays, None);
         let _ = writeln!(out, "      walk_end_{top}: ;\n    }}");
     }
 
@@ -591,6 +591,7 @@ impl Walk {
         fa: &FuncAnalysis,
         top: usize,
         index_arrays: RegSet,
+        known_index: Option<u8>,
     ) {
         let prefix = ctx.prefix;
         let integers = self.integer_plan(fa, index_arrays);
@@ -626,7 +627,11 @@ impl Walk {
                     "      unsigned turns = 0u, limit = budget-1u < 256u ? budget-1u : 256u;"
                 );
                 for r in self.index_regs.iter() {
-                    guard_word(out, r, top);
+                    if known_index == Some(r) {
+                        let _ = writeln!(out, "      wi{r} = next_slot; low{r} = (uint32_t)wi{r};");
+                    } else {
+                        guard_word(out, r, top);
+                    }
                 }
                 let _ = writeln!(out, "      for (; turns < limit; ++turns) {{");
             }
@@ -700,6 +705,19 @@ impl Walk {
                 Sub { dst, a, b } => (dst, format!("w{a} - w{b}")),
                 Mul { dst, a, b } => (dst, format!("w{a} * w{b}")),
                 Mod { dst, a, b } => (dst, format!("aot_fmod(w{a}, w{b})")),
+                GetByVal { dst, obj, .. }
+                    if !self.stores.is_empty()
+                        && self.loop_arrays.contains(obj)
+                        && !index_arrays.contains(obj) =>
+                {
+                    // Private doubles never enter a tagged slot. Stores, exits
+                    // and returns still canonicalize NaNs before publication.
+                    let _ = writeln!(
+                        out,
+                        "        memcpy(&w{dst}, data{obj} + (size_t)({index}) * 8u, 8);"
+                    );
+                    continue;
+                }
                 GetByVal { dst, obj, .. } => {
                     let kind = if self.loop_arrays.contains(obj) && !index_arrays.contains(obj) {
                         "8u".to_string()

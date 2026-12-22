@@ -127,6 +127,14 @@ result with the fuel grant. Leave ordered vectorization to the compiler.
 Independent transforms and separately proved exact integer reductions
 retain their hints.
 
+Mixed chunks accept `Uint32Array` with `Float64Array` or packed doubles
+in either operand order. Use one list of kind pairs for the entry guard
+and the switch so an unhandled pair cannot advance the induction variable
+or consume fuel. Widen unsigned words directly to double, which represents
+every 32-bit word exactly. On a word store, take the low 32 bits with
+the scalar loop's JavaScript integer conversion. Keep the byte-range
+disjointness check for writes and leave the final iteration to scalar code.
+
 Apply the same ordering to [callback reductions](0037.000-true-bun-style-aot.rfc.md#226-dispatch-on-an-invariant-callback-before-a-typed-reduction).
 Dispatching once fixes the function for a slice. Each addition still
 consumes the preceding result, including across a pause.
@@ -208,6 +216,14 @@ For four or more forward strict comparisons against short nonempty ASCII literal
 The unequal edge may reload the key from the same private data slot before the next comparison. Require the initial load to fall through into the dispatch with no other incoming edge. Each repeated load must use the same object register, atom, slot and destination. The literal register must be distinct from the object and key. This keeps getters and arbitrary property reads on the ordinary path.
 
 A switch inside a loop can also compare a string with live captured bindings. Follow four to twenty-four consecutive forward strict comparisons with distinct key, capture and value registers and no incoming edge inside the chain. Read each capture at the point of use, in source order. Accept a verified cell load or a present string at index zero of a packed value array without indexed properties. Compare identity first, then UTF-16 length and full string equality. Restore the exact capture and loaded string on the selected edge, including a final miss. Any failed guard can restart the original chain because the successful prefix ran no guest code. This leaves accessors, holes and nonstring cases to the ordinary instructions and observes mutations from earlier callbacks.
+
+### Absent discriminants
+
+A register entry may return `undefined` before filling the callee frame when every strict comparison on the forward path must fail. Follow one to four reads of the same named field of the sole parameter, each followed by a captured label and a forward unequal branch, ending at `RetUndef`. Keep the argument and capture registers intact and both temporary registers distinct. Exclude handlers, index names and `length`.
+
+The first read must have a live negative cache entry for the current prototype epoch and the receiver's synthetic shape. Accept primitive strings and arrays with the standard prototype, no property table, no indexed properties and no deferred lookup. Read each live string label in order from a verified cell or a present slot zero of a packed array as in literal dispatch. No intervening operation can call guest code, throw, allocate or pause. A failed guard restarts the original body before any effects.
+
+Keep the ordinary closure and module check, stack and depth limits, entry charge and caller cleanup. A short fuel slice takes the existing slow entry. All exits that can pause or throw retain the ordinary frame.
 
 ### String code units
 
@@ -332,6 +348,10 @@ Resolve destinations with write access. Save each checked index and numeric valu
 The [caller](../crates/ibex-aot/src/indexed_walk/caller.rs) can keep these views across repeated two- or three-argument calls. Require a staged walk at child PC zero, with only arguments live there, no captures or argument introspection, and a numeric return before the store tail. A predicted target selects the code. Check the live closure, module, function id, compiled entry, register count, frame capacity and depth before using it. This site uses ordinary framed dispatch even if the caller otherwise uses compact loop calls.
 
 Treat a successful child return as the next recovery point. Compute the caller suffix, taken counted backedge and next prefix in private numeric registers, with at most 32 operations around the call. Allow arithmetic, copies and checked reads of the same views. Keep the callee and array registers unchanged. If any check fails, or the branch falls through, continue after the completed call. Otherwise publish the caller changes and charge one tick for its backedge. Stop after 256 calls or before a refill.
+
+The [integer caller proof](../crates/ibex-aot/src/indexed_walk/caller/exact.rs) keeps the counted induction variable and one child subscript in integers. Check nonnegative Int32 seeds, including the actual subscript at the first call. Require an invariant bound and prove the next prefix exact as above. A bitwise AND with a nonnegative Int32 mask needs only the low bits of an exact integer. Require the final subscript to be nonnegative Int32 and unchanged in the suffix. If the child starts by indexing a word view and has one Float64 companion, guard equal lengths so the C compiler can merge redundant checks. Any failed entry guard keeps the original numeric continuation.
+
+When every child return gives the current index and no code before the store tail redefines it, a single direct addition may carry an integer total. Check an integral seed within ±2⁵² by bitwise round trip. At most 256 additions of a signed or unsigned word remain exact. Otherwise an unaliased final addition may carry a private double, preserving the original order. Materialize the pre-suffix total for both partial child exits and completed calls. Staged walks can load checked Float64 elements into private doubles directly. Canonicalize NaNs before publishing tagged values or committing Float64 stores.
 
 A selected repeated walk takes precedence over the single-call register entry. Each child entry also costs one tick. On a partial child exit, pass the saved header arguments to ordinary frame setup, preserving the caller's registers at that call. Refund just the entry tick that frame setup will charge again. The child resumes at PC zero with its prior writes and backedge charges intact. No cached pointer crosses a pause, callback or ordinary call.
 

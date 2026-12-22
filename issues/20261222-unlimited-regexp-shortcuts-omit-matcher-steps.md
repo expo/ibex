@@ -36,6 +36,29 @@ Metering those literal tests adds the remaining 1,920 units and
 reproduces the finite total of 73,492,891. The data and diagnostic
 relinks are in `target/bun-aot-0038.010/fuel/`. All runs match Node.
 
+A smaller control at `0f32e155` separates literal lowering from
+the input length. Both forms print `false` on Apple arm64. With
+`--fuel 10000000` both charge 16 units without a pause. With the
+default grant the first charges zero and the second still charges 16.
+
+```js
+const s = "x".repeat(512);
+print(/Z/.test(s));
+```
+
+```js
+print(/Z/.test("x".repeat(512)));
+```
+
+The first emits `RegExpLitTest` (410). The second uses the constructor
+and `CallThis1`. Even `print(/Z/.test("x"))` changes from zero to one
+unit. See `target/bun-aot-0038.013/visitor/` for the disassembly and
+matched runs. Finite grants of ten million, two million, 1,000,003
+and 65,537 per step also agree on the three-output Prettier driver
+with 0, 1, 3 and 53 pauses. Each costs 3,503,298 units compared with
+3,472,537 unlimited. Resolve the difference in grant policy separately
+from any difference between compilers.
+
 Preserve bounded dispatch and observable effects. Compare against
 the matcher’s exact charge on both hits and misses, including long
 subjects, and decline when the cost cannot be derived. See LLP 0003
