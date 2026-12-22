@@ -474,3 +474,21 @@ fn wide_assign_preserves_the_first_source_on_a_short_grant() {
     );
     assert_selected_fuel_parity(&ibc, &[b"copy"], &[(&[], "1 41 95 90")]);
 }
+
+// @ref LLP 0003#2 — retaining the unmatched scan cannot replay a
+// previous effect or a later successful replacement.
+#[test]
+fn replacement_scan_preserves_the_next_callback() {
+    let ibc = compile_js(
+        r#"
+        let calls = 0;
+        function format(s) {
+            ++calls;
+            const word = s.replace(/^([+-])?\./, "$10.").replace(/c(\d+)/, "$1");
+            return word.replaceAll(/(?=z)z/g, "?").replace(/3/, () => ++calls);
+        }
+        print(format("123"), format(".3"), format("αβγ"), format("c3z"), calls);
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"format"], &[(&[], "122 0.4 αβγ 7? 7")]);
+}

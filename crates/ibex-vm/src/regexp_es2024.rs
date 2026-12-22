@@ -373,6 +373,12 @@ pub fn builtin_regexp_symbol_replace(
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.replace] requires an object"));
     }
+    // @ref LLP 0003#2 — the caller may have observed a Symbol.replace
+    // getter. A later exec cannot restart that lookup or earlier matches.
+    vm.continue_after_effects(|vm| replace_with_exec(vm, rx, arg_s, arg_repl))
+}
+
+fn replace_with_exec(vm: &mut Vm, rx: Value, arg_s: Value, arg_repl: Value) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);
     let h_repl = scope.root(arg_repl);

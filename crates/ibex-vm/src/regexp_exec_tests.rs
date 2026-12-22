@@ -541,7 +541,6 @@ fn split_scan_cost_is_independent_of_match_density_and_grants() {
 // @ref LLP 0037.000#221 — re-entering the native call would repeat the getter.
 #[test]
 fn split_species_keeps_the_first_constructor_across_small_grants() {
-    use crate::{RunOutcome, Vm, VmConfig, VmError};
     let source = r#"
         globalThis.reads = 0;
         const x = /[ ]+/;
@@ -553,12 +552,36 @@ fn split_species_keeps_the_first_constructor_across_small_grants() {
         });
         globalThis.answer = "a b c d e f g h i j k".split(x).length;
     "#;
+    assert_eq!(check_resumable_matcher(source), 23);
+}
+
+// @ref LLP 0003#2 — a global replacement may need several calls to exec.
+// The symbol lookup is observable exactly once, even on a one-tick grant.
+#[test]
+fn replace_all_preserves_the_symbol_getter_before_matching() {
+    check_resumable_matcher(r#"
+        globalThis.reads = 0;
+        const x = /(?=z)z/g;
+        Object.defineProperty(x, Symbol.replace, {
+            get() {
+                if (++globalThis.reads !== 1) throw Error("repeated lookup");
+                return RegExp.prototype[Symbol.replace];
+            }
+        });
+        const result = "3z4z5z6z7z8".replaceAll(x, () => "!");
+        if (result !== "3!4!5!6!7!8") throw Error("result");
+        globalThis.answer = result.length;
+    "#);
+}
+
+fn check_resumable_matcher(source: &str) -> u64 {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
     let bytes = ibex_compile::compile_source(source, &ibex_compile::CompileOptions::classic_script()).unwrap();
     let create = |fuel_budget| Vm::new(VmConfig { lockdown: false, fuel_budget, ..VmConfig::default() }).unwrap();
     let mut reference = create(u64::MAX);
     reference.run_module(bytes.clone()).unwrap();
     let cost = reference.fuel_spent();
-    assert_eq!(cost, 23);
+    assert!(cost > 7);
     for stress in [false, true] {
         for grant in [1, 2, 5, 7, cost - 1, cost, cost + 1, u64::MAX] {
             let mut vm = create(grant);
@@ -585,6 +608,7 @@ fn split_species_keeps_the_first_constructor_across_small_grants() {
     assert!(matches!(bounded.run_module_stepped(bytes), Err(VmError::BudgetExceeded)));
     assert_eq!(bounded.get_global("reads").as_f64(), Some(1.0));
     assert!(bounded.get_global("answer").is_undefined());
+    cost
 }
 
 #[test]

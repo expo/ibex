@@ -162,6 +162,37 @@ pub(super) struct Reservation {
     ticks: u64,
 }
 
+// @ref LLP 0003#2 — a short grant can otherwise skip the full flat
+// prefilter and get a cheaper answer from the backtracker. The global
+// delimiter scan already prices hits and misses. For other programs
+// reserve only the cost of a proven miss, in code units.
+fn scan_price(re: &CompiledRegExp, bytes: &[u8], wide: bool) -> Option<usize> {
+    if wide {
+        let required = match re.fast_matcher {
+            FastMatcher::RequiredByte(byte) => byte,
+            _ => re.required_ascii_byte?,
+        };
+        return crate::simd::find_u16_le_bytes_simd(bytes, required.into())
+            .is_none()
+            .then_some(bytes.len() / 2);
+    }
+    match re.fast_matcher {
+        FastMatcher::RequiredByte(_) if re.flags & FLAG_G != 0 => {
+            return crate::regexp_exec_fast::pairs::charge(re, bytes);
+        }
+        FastMatcher::RequiredByte(_) | FastMatcher::FirstByteMask { .. } => {
+            re.fast_matcher.try_exec_all_latin1(
+                RegExpInput::Latin1(bytes),
+                re.flags & FLAG_G != 0,
+                re.flags,
+                re.num_captures,
+            )?;
+        }
+        _ => return None,
+    }
+    Some(bytes.len())
+}
+
 // Only a linear prefilter can establish the cost without running the
 // backtracker. Keep the bound independent of the guest's step quantum.
 pub(super) fn replace(
@@ -173,27 +204,30 @@ pub(super) fn replace(
     replacement: Value,
 ) -> bool {
     if !stepped(vm)
-        || re.flags & (FLAG_G | FLAG_Y) != FLAG_G
-        || !matches!(re.fast_matcher, FastMatcher::RequiredByte(_))
+        || re.flags & FLAG_Y != 0
         || !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, regex)
     {
         return false;
     }
     let remaining = vm.available_fuel();
     let (bytes, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject) };
-    if wide
-        || bytes.len() > TRIAL_BYTES
-        || remaining == 0
-        || remaining >= (bytes.len() as u64 * 7 + 4)
-    {
+    if bytes.len() > TRIAL_BYTES || remaining == 0 {
         return false;
     }
-    if !direct(
-        vm,
-        Value::from_string(subject),
-        &[regex, replacement],
-        BuiltinId::StringReplace,
-    ) {
+    let limit = if !wide
+        && re.flags & FLAG_G != 0
+        && matches!(re.fast_matcher, FastMatcher::RequiredByte(_))
+    {
+        bytes.len() as u64 * 7 + 4
+    } else {
+        (bytes.len() >> usize::from(wide)) as u64
+    };
+    if remaining >= limit {
+        return false;
+    }
+    let text = Value::from_string(subject);
+    let args = [regex, replacement];
+    if !direct(vm, text, &args, BuiltinId::StringReplace) {
         return false;
     }
     let slot = &mut vm.regexp_scratch.get_or_insert_default().reservation;
@@ -205,7 +239,7 @@ pub(super) fn replace(
     {
         r.ticks
     } else {
-        let Some(n) = crate::regexp_exec_fast::pairs::charge(re, bytes) else {
+        let Some(n) = scan_price(re, bytes, wide) else {
             return false;
         };
         n as u64

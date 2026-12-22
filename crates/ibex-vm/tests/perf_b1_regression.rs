@@ -1433,3 +1433,32 @@ fn single_class_exec_does_not_extend_strict_grants() {
         assert_eq!(vm.nested_overdraw_used, 0);
     }
 }
+
+// @ref LLP 0003#2 — a shorter grant cannot select a cheaper scan for
+// the same failed replacement. None of the callbacks may run.
+#[test]
+fn missing_regexp_byte_charges_the_full_flat_scan() {
+    let src = r#"
+        let calls = 0;
+        function repl(){ ++calls; return "x"; }
+        function fmt(s) {
+            return s.replace(/^([+-])?\./, "$10.")
+                .replace(/(\.\d+?)0+(?=e|$)/, "$1")
+                .replace(/\.(?=e|$)/, "");
+        }
+        const out = [fmt("123"), "αβγ".replace(/c(d+)/, repl),
+            "123".replace(/(?=z)z/, "x"), "123".replace(/([A-Z])?z/, repl)];
+        globalThis.__out = out.concat(calls).join("/");
+    "#;
+    let reference = run_metered(src, false, None);
+    assert_eq!(reference.0, "123/αβγ/123/123/0");
+    for step in 1..=7 {
+        for stress in [false, true] {
+            assert_eq!(
+                run_metered(src, stress, Some(step)),
+                reference,
+                "grant {step}, stress {stress}"
+            );
+        }
+    }
+}
