@@ -168,7 +168,22 @@ Compact calls use arity-specific native leaf helpers for one through four argume
 
 After ordinary lookup confirms the unbound native `RegExp.prototype.exec`, an unlimited-fuel call can prove a miss using the runtime’s character masks. Require an ordinary RegExp with its original prototype, no added properties, integer lastIndex, neither global nor sticky flags, and a readable one-byte string. Scan groups of four when only low ASCII matters. A possible match, an uncertain non-ASCII character or any failed guard takes the ordinary call with the resolved callee and original arguments. The probe never updates lastIndex.
 
-For one string argument, a resolved unbound native array push may append to existing packed value storage with spare capacity. Check the clean prototype epoch, ordinary array prototype, element kind, mutability, absence of indexed descriptors and exact value packing before writing. Apply the storage write barrier and update both lengths. A miss leaves all state untouched for ordinary dispatch.
+A resolved unbound native array push can append an object or string to
+packed value storage with spare capacity. In register-only functions with
+loops, two such arguments can append together when a nearby pop uses the
+same receiver register. This is a code size hint. Check the live clean
+prototype epoch, ordinary array prototype, element kind, mutability,
+absence of indexed descriptors and exact packing of every argument
+before writing. Apply the storage write barrier for one argument.
+For a pair, require young or already remembered storage.
+
+In the same loop functions, a resolved unbound native zero-argument pop
+can remove a present own element from the end of a mutable packed array
+with no indexed descriptors. Read doubles directly and decode tagged
+slots before clearing them.
+A hole can invoke an inherited getter and takes the ordinary path.
+Both operations publish the storage and array lengths after the slot
+change. Any failed guard leaves the array untouched for ordinary dispatch.
 
 A call with five to sixteen arguments can try a packed string append before spilling its operands.
 First check the entire tuple of tags and alignments, spare capacity, receiver
@@ -191,6 +206,8 @@ When the same membership check begins a [guarded own-property read](0037.000-tru
 For four or more forward strict comparisons against short nonempty ASCII literals, follow the unequal edge while the key and literal registers stay the same. A cached chain can dispatch inline one-byte strings by length and first byte. Compare remaining bytes within each bucket in source order. Restore the loaded literal register for the selected edge, including the last miss. Keep the ordinary bytecode sequence for cold literal caches, other representations, nonstrings and independent entries into the chain. Never skip a backward edge or a potentially allocating literal load.
 
 The unequal edge may reload the key from the same private data slot before the next comparison. Require the initial load to fall through into the dispatch with no other incoming edge. Each repeated load must use the same object register, atom, slot and destination. The literal register must be distinct from the object and key. This keeps getters and arbitrary property reads on the ordinary path.
+
+A switch inside a loop can also compare a string with live captured bindings. Follow four to twenty-four consecutive forward strict comparisons with distinct key, capture and value registers and no incoming edge inside the chain. Read each capture at the point of use, in source order. Accept a verified cell load or a present string at index zero of a packed value array without indexed properties. Compare identity first, then UTF-16 length and full string equality. Restore the exact capture and loaded string on the selected edge, including a final miss. Any failed guard can restart the original chain because the successful prefix ran no guest code. This leaves accessors, holes and nonstring cases to the ordinary instructions and observes mutations from earlier callbacks.
 
 ### String code units
 
@@ -302,13 +319,15 @@ Entry verifies numeric inputs and uses the typed-array hoist resolver to check t
 
 The [walk emitter](../crates/ibex-aot/src/indexed_walk.rs) keeps a signed 64-bit copy of a loaded index. At the header require a Number in the combined Int32 and Uint32 range that round-trips bit for bit, excluding negative zero. Prove the same fact at the backedge or recheck before committing. At forward joins retain only facts true on every incoming path, widening their ranges to cover all alternatives. In-bounds loads establish nonnegative subscripts. A single unsigned bounds comparison rejects negative signed indices as well as indices beyond the view.
 
+Keep the low 32 bits alongside each exact integer. A loaded word supplies those bits directly for the next index load. Its signed or unsigned interpretation supplies the full integer for checks and guest values. Check that full integer against the view length **before** using the low bits as an offset. For example, doubling 2³¹ gives a low word of zero but must miss every view. Use integer comparisons only when all operands are exact on every incoming path.
+
 Propagate exact integers through copies, addition, subtraction and multiplication by a positive integer constant only within the inclusive range from −2⁵³ to 2⁵³. Use integer remainder only for nonnegative dividends and positive divisors. These rules exclude operations that could produce negative zero. Keep ordinary double arithmetic wherever the proof ends. Preserve the numeric value for exits, returns and the next header.
 
 Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. A return of a lazily decoded capture must replay the final iteration so the normal return loads it. Skip a walk whose prefix would use such a capture before decoding it. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
 
 A walk with writes can use a single view and a copied index. Require ordinary entry without handlers, async or generator state. Start at the header without a prefix and exclude calls and lazily decoded inputs. Require one to four indexed stores in a straight-line tail. All reads precede the first store. No jump can enter the middle of that tail and only the final backedge can branch out of it.
 
-Resolve destinations with write access. Save each checked index and numeric value before the guest reuses either register. Finish all checks, including those on the next header's index, before applying any write. A taken backedge commits the stores in bytecode order and pays one tick. Overlapping views are valid because every read is complete and the next turn sees every committed write. If the final branch falls through after staging stores, replay that unpaid turn in ordinary code so it performs its writes exactly once. A return before the first store can still use the current result directly.
+Resolve destinations with write access. Save each checked index and numeric value before the guest reuses either register. Apply the same full-width bounds check to an exact store key. For guarded Int32 and Uint32 destinations stage the low 32 bits of an exact value or use the ordinary ToInt32 conversion. Keep the canonical Number for Float64 stores. Finish all checks, including those on the next header's index, before applying any write. A taken backedge commits the stores in bytecode order and pays one tick. Overlapping views are valid because every read is complete and the next turn sees every committed write. If the final branch falls through after staging stores, replay that unpaid turn in ordinary code so it performs its writes exactly once. A return before the first store can still use the current result directly.
 
 The [caller](../crates/ibex-aot/src/indexed_walk/caller.rs) can keep these views across repeated two- or three-argument calls. Require a staged walk at child PC zero, with only arguments live there, no captures or argument introspection, and a numeric return before the store tail. A predicted target selects the code. Check the live closure, module, function id, compiled entry, register count, frame capacity and depth before using it. This site uses ordinary framed dispatch even if the caller otherwise uses compact loop calls.
 

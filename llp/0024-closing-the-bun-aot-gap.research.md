@@ -696,3 +696,51 @@ from 65.03 to 17.94 MB but raised it by 34% on a retained graph. Keep
 the collector policy unchanged and investigate the [charge trace](../issues/20261222-audit-transient-charges-entering-major-collection.md)
 and [Search fuel change](../issues/20261222-account-for-the-search-fuel-change.md).
 The local evidence is in `target/bun-aot-0038.011/`.
+
+## 22. Dependent addresses and Prettier document walks (2026-12-22)
+
+Compare the C11 emitter at `1b36f988` with the same tree plus the
+[checked integer changes](0004-aot-native-compilation.rfc.md#indexed-buffer-walks),
+[live string comparisons](0004-aot-native-compilation.rfc.md#literal-dispatch)
+and [stack operations](0004-aot-native-compilation.rfc.md#named-native-calls).
+Bun used `build --compile --aot` at upstream `eb769f9e4`. These are
+paired warm guest times on an M5 Max. For each fresh process use the
+last eight of 16 numeric calls or ten of 30 formats. Report the
+median percentage change within blocks. The two compilers produced
+identical bytecode on 19 inputs.
+
+| Guest | Blocks | Before ms | After ms | Bun ms | Paired change vs before |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sparse decay | 24 | 0.466 | 0.378 | 0.428 | −16.45% |
+| Weighted find | 24 | 0.552 | 0.482 | 0.371 | −11.55% |
+| Drain | 24 | 0.366 | 0.256 | 0.165 | −21.76% |
+| Prettier handlers | 18 | 38.45 | 36.29 | 9.24 | −5.96% |
+
+Use the lower-load numeric repeat. The first sparse comparison on a
+busy host was inconclusive against the control. Paired 95% bootstrap
+intervals versus Bun favored sparse in both runs. In the repeat
+sparse took 10.97% less time than Bun [10.43%, 12.35%]. Weighted
+and drain still took longer. On an iPhone SE in 12 balanced launches
+before UIKit, sparse took 8.35% less time and weighted 18.96% less.
+Both preserved Node output and fuel. Check fast commits separately.
+One overlap test always fell back. A second recorded 3,759 commits
+across all four signed and unsigned word-view pairings under UBSan.
+
+The next address needs only the word just read. Use the full
+integer for the bound, signed sentinel and guest result. In a
+separate C control with the same visit order and four nodes per
+branch, four independent chains reduced 3 MiB random traversal
+from 6.707 to 1.872 ns per node at about 5.75 instructions per
+node. Exposing those chains required changing the link values.
+
+String leaves matched the tenth label in two document walkers.
+They accounted for 74.1% of 24.37 million comparisons in 30
+formats. Preserve visitor calls, read each live label in order
+and check actual push and pop methods. The combined compiler
+retired 7.30% fewer instructions on the unchanged module and
+spent 72,816,062 fuel in both arms. A separate driver checked
+complete formatted text against Node. Total time improved 5.70%
+on handlers, 3.51% on classes and 4.56% on JSX. Document generation
+alone on handlers still took 18.12 ms against Bun's 4.90 ms.
+The next useful target is the visitor call on a leaf. The local
+evidence and replay scripts are in `target/bun-aot-0038.012/`.

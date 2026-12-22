@@ -28,9 +28,9 @@ IBEX_ALWAYS_INLINE int aot_new_tagged_array(VmState *vm, uint8_t *cage, uint64_t
 
 /* @ref LLP 0004#named-native-calls — the caller resolved unbound push.
  * Check every input before changing the first slot. Growth, transitions and
- * the first write to an unremembered old buffer use the regular append. */
-IBEX_ALWAYS_INLINE int aot_push_strings(VmState *vm, uint8_t *cage, uint64_t receiver,
-                                       const uint64_t *values, uint32_t count, uint64_t *out) {
+ * bulk writes to unremembered old storage use the regular append. */
+IBEX_ALWAYS_INLINE int aot_push_refs(VmState *vm, uint8_t *cage, uint64_t receiver,
+                                    const uint64_t *values, uint32_t count, uint64_t *out) {
     if ((receiver & PTAG_MASK) != PTAG_OBJECT || count == 0u || count > 16u ||
         vm->array_push_clean_epoch != vm->proto_epoch) return 0;
     uint8_t *arr = cage + (uint32_t)receiver;
@@ -41,12 +41,22 @@ IBEX_ALWAYS_INLINE int aot_push_strings(VmState *vm, uint8_t *cage, uint64_t rec
     if (!storage || len > UINT32_MAX - count || len + count > rd_u32(cage + storage + 4)) return 0;
     if (count > 1u && storage - vm->nursery_start >= vm->nursery_size &&
         !(rd_u32(cage + storage) & FLAG_REMEMBERED)) return 0;
-    uint64_t diff = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        diff |= values[i] ^ PTAG_STRING;
-        packed[i] = (uint32_t)values[i] | STAG_STRING;
+    if (count <= 2u) {
+        // A work stack often holds both objects and strings. Check the whole
+        // pair before publishing either element. A wide push keeps its string test.
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t tag = values[i] & PTAG_MASK;
+            if ((tag != PTAG_OBJECT && tag != PTAG_STRING) || (values[i] & STAG_MASK)) return 0;
+            packed[i] = (uint32_t)values[i] | (tag == PTAG_OBJECT ? STAG_OBJECT : STAG_STRING);
+        }
+    } else {
+        uint64_t diff = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            diff |= values[i] ^ PTAG_STRING;
+            packed[i] = (uint32_t)values[i] | STAG_STRING;
+        }
+        if (diff & (PTAG_MASK | STAG_MASK)) return 0;
     }
-    if (diff & (PTAG_MASK | STAG_MASK)) return 0;
     memcpy(cage + storage + OFF_SVA_SLOTS + (size_t)len * 4u, packed, count * 4u);
     if (count == 1u) check_write_barrier(vm, cage, storage, packed[0]);
     len += count;
@@ -54,11 +64,6 @@ IBEX_ALWAYS_INLINE int aot_push_strings(VmState *vm, uint8_t *cage, uint64_t rec
     memcpy(arr + 4, &len, 4);
     *out = f64_to_u64((double)len);
     return 1;
-}
-
-IBEX_ALWAYS_INLINE int aot_push_string(VmState *vm, uint8_t *cage,
-                                      uint64_t receiver, uint64_t value, uint64_t *out) {
-    return aot_push_strings(vm, cage, receiver, &value, 1u, out);
 }
 
 /* @ref LLP 0004#named-native-calls — prove a RegExp.exec miss without
@@ -186,6 +191,35 @@ IBEX_ALWAYS_INLINE uint64_t aot_unpack_field(const uint8_t *cage, uint32_t sv) {
     if (tag == STAG_SMI) return aot_unpack_smi(sv);
     if (tag == STAG_STRING) return PTAG_STRING | (uint64_t)(sv & ~STAG_MASK);
     return ibex_aot_ool_unpack_sv(cage, sv);
+}
+
+/* @ref LLP 0004#named-native-calls — the last slot must be an own data
+ * element. A hole can read through the prototype and invoke a getter. */
+IBEX_ALWAYS_INLINE int aot_pop_packed(uint8_t *cage, uint64_t receiver, uint64_t *out) {
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint8_t *arr = cage + (uint32_t)receiver;
+    uint32_t meta = rd_u32(arr);
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN)) != CELL_ARRAY) return 0;
+    uint32_t storage = rd_u32(arr + OFF_ARR_STORAGE), len = rd_u32(arr + OFF_HDR_EXTRA);
+    if (!storage || !len || len > rd_u32(cage + storage + OFF_SVA_LEN)) return 0;
+    --len;
+    uint8_t *slots = cage + storage + OFF_SVA_SLOTS;
+    if ((meta >> 16) == 1u) {
+        uint8_t *last = slots + (size_t)len * 4u;
+        uint32_t sv = rd_u32(last), empty = SV_EMPTY;
+        if (sv == SV_EMPTY) return 0;
+        *out = aot_unpack_field(cage, sv);
+        memcpy(last, &empty, 4);
+    } else if ((meta >> 16) == 0u) {
+        double value;
+        memcpy(&value, slots + (size_t)len * 8u, 8);
+        *out = f64_to_u64(value);
+    } else {
+        return 0;
+    }
+    memcpy(cage + storage + OFF_SVA_LEN, &len, 4);
+    memcpy(arr + OFF_HDR_EXTRA, &len, 4);
+    return 1;
 }
 
 /* unpack_sv with small integers and GC pointers inline. Branches, unlike selecting the tag with
