@@ -226,6 +226,7 @@ impl Ir {
             self.remove_fallthrough_jumps();
         }
         self.thread_literal_edges();
+        capture_entry::rematerialize(&mut self, num_params, temp_start);
         self.remove_dead_cells(temp_start);
         self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
