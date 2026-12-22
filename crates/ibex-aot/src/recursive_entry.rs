@@ -9,7 +9,7 @@ use std::fmt::Write;
 // prototype follow the same chain, even for an inherited match.
 pub(super) fn shared_instance(out: &mut String, ctx: &EmitCtx<'_>) -> Option<()> {
     let f = ctx.fa;
-    if f.meta.flags != 0 || !f.handlers.is_empty() || ctx.frame_backed {
+    if f.meta.flags != 0 || !f.handlers.is_empty() || ctx.has_frame_slots {
         return None;
     }
     let test = |i: usize| {

@@ -23,12 +23,26 @@ use ibex_bc::liveness::compute_liveness;
 /// quadratic Clang frontend IRGen under full UBSan.
 pub const MAX_AOT_FN_CODE_LEN: u32 = 8192;
 
-/// Maximum CFG jump-label count eligible for AOT C emission.
+/// Default jump-label budget, including resumable and high-register bodies.
 pub const MAX_AOT_FN_LABELS: usize = 256;
+
+// These bound the additional code generated for short branch arms.
+// Keep eligibility independent of the emitter's local register policy.
+const MAX_BRANCH_LABELS: usize = 384;
+const MAX_BRANCH_REGS: u16 = 48;
 
 /// Returns `true` when `fa` is within the complexity bounds for AOT C emission.
 pub fn is_aot_eligible(fa: &FuncAnalysis) -> bool {
-    fa.meta.code_len <= MAX_AOT_FN_CODE_LEN && fa.label_pcs.len() <= MAX_AOT_FN_LABELS
+    // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — bounded branch-heavy bodies
+    // Large dispatch functions can have many short arms without needing
+    // the register file or resume points of a generated state machine.
+    let resumable = fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) != 0;
+    let label_limit = if !resumable && fa.meta.num_regs <= MAX_BRANCH_REGS {
+        MAX_BRANCH_LABELS
+    } else {
+        MAX_AOT_FN_LABELS
+    };
+    fa.meta.code_len <= MAX_AOT_FN_CODE_LEN && fa.label_pcs.len() <= label_limit
 }
 
 /// The instructions that produce the numeric limit at a top-tested loop header.
@@ -186,6 +200,8 @@ pub enum Start {
 pub struct FuncAnalysis {
     pub fn_id: u32,
     pub meta: FunctionMeta,
+    /// Cell requirements from module verification. Empty for standalone analyses.
+    pub cell_captures: ibex_bc::verify_core::UpvalMask,
     pub insts: Vec<Inst>,
     pub label_pcs: BTreeSet<usize>,
     /// Real CFG jump and exception-handler target PCs (excluding synthetic
@@ -447,6 +463,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
     let mut fa = FuncAnalysis {
         fn_id,
         meta,
+        cell_captures: Default::default(),
         insts,
         label_pcs,
         cfg_label_pcs,

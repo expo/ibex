@@ -673,21 +673,6 @@ pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8)
         .filter(|&id| is_callable(id))
 }
 
-// @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — native retry operands
-fn spill_call_regs(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, required: RegSet) {
-    // A native call or constructor can pause and retry the same instruction.
-    // Save last-use operands before dispatch, while GC has not moved them.
-    let retry = ctx.fa.live_in[inst_idx].difference(required);
-    if !ctx.frame_backed && !retry.is_empty() {
-        out.push_str("if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX, 0)) { ");
-        for r in retry.iter() {
-            let _ = write!(out, "fp->regs[{r}] = r{r}; ");
-        }
-        out.push_str("} ");
-    }
-    ctx.spill_regs(out, required);
-}
-
 /// Emit a call that passes its arguments and result in registers. Only the fast paths that
 /// avoid work stay inline: a devirtualized leaf known at compile time, and (when registers live in
 /// C locals, so a call means spilling them) zero-safepoint native leaves.
@@ -706,13 +691,14 @@ fn emit_compact_call_site(
     arg_exprs: &[String],
     live_after: RegSet,
     hint: Option<u32>,
+    register_entry: bool,
 ) {
     let prefix = ctx.prefix;
     let argc = arg_exprs.len();
     let arg = |i: usize| arg_exprs.get(i).map_or("ETAG_UNDEFINED", String::as_str);
     let hint_leaf = hint.filter(|id| !ctx.after_exit() && argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
-    let native_leaf = !ctx.frame_backed || ctx.after_exit();
-    let pre_spill = hint_leaf.is_some() || native_leaf;
+    let native = named_native::compact_native(ctx, inst_idx, arg_exprs);
+    let pre_spill = hint_leaf.is_some() || native.is_some();
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
         let _ = writeln!(out, "      int _fl_hit = 0;");
@@ -729,28 +715,19 @@ fn emit_compact_call_site(
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }}\n              }}\n          }}\n      }}");
     }
-    if native_leaf {
-        let _ = write!(out, "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ ");
-        // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf in loops
-        if !ctx.use_ool_helpers && ctx.fa.has_loops && argc > 0 {
-            let _ = write!(out, "_fl_hit = ibex_aot_call_leaf_{argc}(vm, cage, _cv, _tv, {}, &_cret);", arg_exprs.join(", "));
-        } else if argc > 0 {
-            let _ = write!(out, "uint64_t _na[{argc}] = {{ {} }}; _fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, _na, {argc}u, &_cret);", arg_exprs.join(", "));
-        } else {
-            let _ = write!(out, "_fl_hit = ibex_try_call_native_or_cap_fast(vm, cage, _cv, _tv, NULL, 0u, &_cret);");
-        }
-        let _ = writeln!(out, " }}");
+    if let Some(code) = native {
+        out.push_str(&code);
     }
     if pre_spill {
         let _ = write!(out, "      if (__builtin_expect(!_fl_hit, {})) ", u8::from(hint_leaf.is_none()));
     } else {
         out.push_str("      ");
     }
-    if !ctx.compact_calls {
+    if !register_entry {
         // Code after a graph exit charges fuel like the inline calls of the ordinary copy, which treat
         // bound functions differently. Native ones can pause or read the position.
         out.push_str("{ ");
-        spill_call_regs(out, ctx, inst_idx, live_after);
+        crate::registers::spill_retry_regs(out, ctx, inst_idx, live_after);
         let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
         let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u; int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {}, &_cret); ", call_site(pc, len, dst, argc));
         ctx.check_call(out, inst_idx, pc, live_after);
@@ -760,7 +737,7 @@ fn emit_compact_call_site(
     // Natives, proxies, other modules and interpreted callees share one entry with the same signature.
     let _ = write!(out, "{{ IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); if (__builtin_expect(_rf == NULL, 0)) {{ _rf = ibex_aot_reg_slow; ");
     // Such a call can pause and retry the instruction, which needs its last-use operands.
-    for r in ctx.fa.live_in[inst_idx].difference(live_after).iter().filter(|_| !ctx.frame_backed) {
+    for r in ctx.fa.live_in[inst_idx].difference(live_after).intersect(ctx.local_regs).iter() {
         let _ = write!(out, "fp->regs[{r}] = r{r}; ");
     }
     out.push_str("} ");
@@ -806,6 +783,7 @@ pub(super) fn emit_call(
             &arg_exprs,
             live_after,
             hint,
+            ctx.compact_calls,
         );
         return;
     }
@@ -818,10 +796,7 @@ pub(super) fn emit_call(
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
     let hint_leaf = hint.filter(|id| ctx.hints.dispatch_leaf_set.contains(id));
     let hint_is_non_leaf = hint.is_some() && hint_leaf.is_none();
-    let use_inline_fl = !hint_is_non_leaf
-        && !fast_leaves.is_empty()
-        && fast_leaves.len() <= 2
-        && argc <= 3;
+    let use_inline_fl = !hint_is_non_leaf && !fast_leaves.is_empty() && fast_leaves.len() <= 2 && argc <= 3;
     let use_dispatch_fl = !hint_is_non_leaf && !use_inline_fl && ctx.has_dispatch_leaves && argc <= 3;
     if (hint_leaf.is_some() && argc <= 3) || use_inline_fl || use_dispatch_fl {
         let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
@@ -936,6 +911,9 @@ pub(super) fn emit_call(
         if argc <= 3 {
             let _ = writeln!(out, "              else if (_nbid != 459u) {{ if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         }
+    } else if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
+        // @ref LLP 0004#named-native-calls — try the wide push before spilling its arguments.
+        let _ = writeln!(out, "          }} else if ((uint8_t)_cw0 == CELL_NATIVE_FN && (_cw0 >> 32) == {builtin} && !rd_u32(_cl + OFF_NF_BOUND_CAP)) {{ uint64_t _nret; if ({call}) {{ r{dst} = _nret; _called = 1; }}");
     }
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
@@ -969,7 +947,9 @@ pub(super) fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
+    // Keep unhinted callback dispatch and specialized leaf paths intact.
+    let loop_call = ctx.compact_loop_calls && hint.is_some_and(|id| !ctx.hints.dispatch_leaf_set.contains(&id));
+    if (ctx.compact_calls || ctx.after_exit() || loop_call) && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,
@@ -983,6 +963,7 @@ pub(super) fn emit_direct_call(
             &arg_exprs,
             live_after,
             hint,
+            ctx.compact_calls || loop_call,
         );
         return;
     }
@@ -1302,33 +1283,20 @@ pub(super) fn emit_call_prop(
         let _ = writeln!(out, "      if (__builtin_expect(!_m_hit, 0)) {{");
     }
 
-    // Inline zero-IC fast path for `str.charCodeAt(i)` in AOT functions (avoids PIC + native
-    // dispatch overhead in lexers/parsers/hashers while falling back on non-inline/OOB/monkey-patched).
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
-        let a0 = args[0];
-        let _ = writeln!(out, "    {{ int _cc_hit = 0;");
-        let _ = writeln!(out, "      if (__builtin_expect(((r{obj} & PTAG_MASK) == PTAG_STRING) & (r{a0} < FIRST_TAG_BITS), 1)) {{");
-        let _ = writeln!(out, "          const PicEntry *_ce = &ics[{ic}u].entries[0];");
-        let _ = writeln!(out, "          if (__builtin_expect(_ce->shape_id == SYNTH_SHAPE_STRING && (_ce->kind_epoch & 0xffu) == PIC_PROTO_INLINE && (_ce->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
-        let _ = writeln!(out, "              uint32_t _csv; memcpy(&_csv, cage + _ce->aux_u32 + 16 + (size_t)_ce->slot * 4u, 4);");
-        let _ = writeln!(out, "              if (__builtin_expect((_csv & STAG_MASK) == STAG_OBJECT, 1)) {{");
-        let _ = writeln!(out, "                  uint64_t _nfh; memcpy(&_nfh, cage + (_csv & ~7u), 8);");
-        let _ = writeln!(out, "                  if (__builtin_expect(((uint32_t)_nfh & 0xffu) == CELL_NATIVE_FN && (uint32_t)(_nfh >> 32) == 73u, 1)) {{");
-        let _ = writeln!(out, "                      const uint8_t *_sc = cage + (uint32_t)r{obj}; uint64_t _shdr; memcpy(&_shdr, _sc, 8);");
-        let _ = writeln!(out, "                      if (__builtin_expect(((uint32_t)_shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {{");
-        let _ = writeln!(out, "                          uint32_t _slen = (uint32_t)(_shdr >> 32); double _di = u64_to_f64(r{a0});");
-        let _ = writeln!(out, "                          if (__builtin_expect(_di >= 0.0 && _di < (double)_slen, 1)) {{ uint32_t _ii = (uint32_t)_di; if (__builtin_expect((double)_ii == _di, 1)) {{ r{dst} = f64_to_u64((double)_sc[16 + _ii]); _cc_hit = 1; }} }}");
-        let _ = writeln!(out, "                      }}");
-        let _ = writeln!(out, "                  }}");
-        let _ = writeln!(out, "              }}");
-        let _ = writeln!(out, "          }}");
-        let _ = writeln!(out, "      }}");
-        let _ = writeln!(out, "      if (__builtin_expect(!_cc_hit, 0)) {{");
+        let _ = writeln!(out, "    if (__builtin_expect(!ibex_aot_char_code_at(vm, cage, &ics[{ic}u], r{obj}, r{}, &r{dst}), 0)) {{", args[0]);
     }
 
     let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
     let get = if ctx.use_ool_helpers || fb_cold { "ibex_aot_get_callee" } else { "aot_get_callee" };
-    let _ = writeln!(out, "      if (__builtin_expect(!{get}(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv), 0)) {{");
+    let lookup = if fb_cold { String::new() }
+        else if named_native::static_method(atom_raw) {
+            format!("!aot_native_own(cage, _cp_ov, &ics[{ic}u], &_cp_cv) && ")
+        }
+        else if let Some(shape) = named_native::prototype(atom_raw) {
+            format!("!aot_proto_method(vm, cage, _cp_ov, {shape}, &ics[{ic}u], &_cp_cv) && ")
+        } else if ctx.use_ool_helpers { String::new() } else { named_native::primitive_lookup(atom_raw, ic) };
+    let _ = writeln!(out, "      if (__builtin_expect({lookup}!{get}(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv), 0)) {{");
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " uint64_t _ot = _cp_ov; _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
@@ -1359,7 +1327,7 @@ pub(super) fn emit_call_prop(
     emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
     let _ = writeln!(out, "    }}");
     if atom_raw == Some(b"charCodeAt") && argc == 1 {
-        let _ = writeln!(out, "      }} }}");
+        let _ = writeln!(out, "    }}");
     }
     if inline_math.is_some() {
         let _ = writeln!(out, "      }} }}");
@@ -1471,7 +1439,7 @@ pub(super) fn emit_construct(
         format!("&fp->regs[{base}u + 2u]")
     };
     let _ = write!(out, "      ");
-    spill_call_regs(out, ctx, inst_idx, if argc <= 8 { live_after } else { live_in });
+    crate::registers::spill_retry_regs(out, ctx, inst_idx, if argc <= 8 { live_after } else { live_in });
     let site = call_site(pc, len, dst, argc as usize);
     let ctor_helper = if inline_fast_ctor {
         "ibex_aot_compact_construct".to_owned()

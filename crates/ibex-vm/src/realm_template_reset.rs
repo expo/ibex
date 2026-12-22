@@ -910,6 +910,7 @@ impl crate::abi::VmCaches {
         }
         if dirty & 128 != 0 {
             self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+            self.filtered_copies.fill(Default::default());
         }
         if dirty & 256 != 0 {
             self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());

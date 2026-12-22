@@ -1,8 +1,8 @@
 //! Shape-check, receiver-narrowing, and slot-lookup helpers for `typed::Plan`.
 
 use crate::analyze::FuncAnalysis;
-use crate::typed::Plan;
-use crate::typed_emit::{NULL_BIT, NULLISH, UNDEF_BIT, bits, global_def};
+use crate::typed::{Body, Plan};
+use crate::typed_emit::{NULL_BIT, NULLISH, UNDEF_BIT, bits, global_def, single_fixed_or_null};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -24,6 +24,101 @@ pub(super) fn classifies(code: &str, reg: u8) -> bool {
 }
 
 impl<'a> Plan<'_, 'a> {
+    /// Carry argument and return classes through the call graph, then give every body its final code.
+    ///
+    /// @ref LLP 0024#117-compile-time — a class can cross a long chain of wrappers
+    /// without regenerating the entire graph at each hop. Keep the four-sweep
+    /// instruction budget and bound the cheaper summary scans separately.
+    pub(crate) fn settle_facts(
+        &mut self,
+        all: &[Option<FuncAnalysis>],
+        bodies: &mut BTreeMap<u32, Body>,
+        root_set: &BTreeSet<u32>,
+        any_dyn: bool,
+    ) {
+        let analysis = |id: u32| all[id as usize].as_ref().unwrap();
+        let mut remaining = 4 * bodies.keys().map(|&id| analysis(id).insts.len()).sum::<usize>();
+        let mut converged = false;
+        'propagate: for _ in 0..16 {
+            let mut next_ret = BTreeMap::new();
+            for (&id, b) in bodies.iter() {
+                if let Some(rf) = b.ret_fact {
+                    next_ret.insert(id, rf);
+                }
+            }
+            let mut arg_acc: BTreeMap<u32, Vec<Option<u32>>> = BTreeMap::new();
+            for b in bodies.values() {
+                for (callee, a) in &b.call_args {
+                    let fa_c = all[*callee as usize].as_ref().unwrap();
+                    if (root_set.contains(callee) && (any_dyn || self.is_var_abi(*callee, fa_c)))
+                        || (any_dyn && !self.owner.contains_key(callee))
+                    {
+                        continue;
+                    }
+                    let np = usize::from(all[*callee as usize].as_ref().unwrap().meta.num_params);
+                    let slot = arg_acc.entry(*callee).or_insert_with(|| vec![Some(0); np]);
+                    for (k, s) in slot.iter_mut().enumerate() {
+                        let v = a.get(k).copied().flatten().or_else(|| (k >= a.len()).then_some(UNDEF_BIT));
+                        *s = match (*s, v) {
+                            (Some(cur), Some(x)) => {
+                                let u = cur | x;
+                                single_fixed_or_null(&self.classes, u).then_some(u)
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            let mut next_param = BTreeMap::new();
+            for (id, v) in arg_acc {
+                let p: Vec<u32> = v.into_iter().map(|x| x.filter(|&m| (m & !NULLISH) != 0).unwrap_or(0)).collect();
+                if p.iter().any(|&m| m != 0) {
+                    next_param.insert(id, p);
+                }
+            }
+            if next_ret == self.ret_facts && next_param == self.param_facts {
+                converged = true;
+                break;
+            }
+            let old_ret = std::mem::replace(&mut self.ret_facts, next_ret);
+            let old_param = std::mem::replace(&mut self.param_facts, next_param);
+            for (&id, body) in bodies.iter_mut() {
+                if old_param.get(&id) == self.param_facts.get(&id)
+                    && body.callees.iter().all(|f| old_ret.get(f) == self.ret_facts.get(f))
+                {
+                    continue;
+                }
+                let fa = analysis(id);
+                if fa.insts.len() > remaining {
+                    break 'propagate;
+                }
+                remaining -= fa.insts.len();
+                let Some(next) = self.body(fa, None) else { break 'propagate };
+                *body = next;
+            }
+        }
+        // Regenerate every body with the final write sets and calling convention.
+        // Only publish facts if these exact bodies give the same input to the solver.
+        if converged {
+            for (&id, body) in bodies.iter_mut() {
+                let Some(next) = self.body(analysis(id), None)
+                    .filter(|b| b.ret_fact == body.ret_fact && b.call_args == body.call_args)
+                else {
+                    converged = false;
+                    break;
+                };
+                *body = next;
+            }
+        }
+        if !converged {
+            self.ret_facts.clear();
+            self.param_facts.clear();
+            for (&id, body) in bodies.iter_mut() {
+                *body = self.body(analysis(id), None).expect("typed in the last pass");
+            }
+        }
+    }
+
     pub(crate) fn is_var_abi(&self, id: u32, fa: &FuncAnalysis) -> bool {
         fa.meta.num_params > 3 || self.varargs.contains_key(&id)
     }

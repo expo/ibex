@@ -22,6 +22,7 @@ pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
 mod entries;
+mod registers;
 mod lazy_captures;
 mod literal;
 mod map_filter;
@@ -32,6 +33,7 @@ mod ascii_decode;
 mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
+mod filtered_copy;
 pub use record_diff::record_comparison;
 mod method_targets;
 pub mod loop_opt;
@@ -62,7 +64,7 @@ pub use select::{
     parse_selection_manifest, plan_selective_aot, plan_selective_aot_with_obj,
 };
 
-use ibex_bc::{VerifyCache, verify_function_cached, verify_module_header};
+use ibex_bc::{VerifyCache, verify_function_demands_cached, verify_module_header};
 use std::fmt::Write;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -180,8 +182,10 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
     let nf = view.header.num_functions;
     let mut verify_cache = VerifyCache::new(nf as usize);
+    let mut cell_masks = Vec::with_capacity(nf as usize);
     for id in 0..nf {
-        verify_function_cached(&view, id, &mut verify_cache).map_err(|e| e.to_string())?;
+        let demands = verify_function_demands_cached(&view, id, &mut verify_cache).map_err(|e| e.to_string())?;
+        cell_masks.push(demands.cell);
     }
     let hash = fnv1a64(ibc_bytes);
     let mut compiled = Vec::with_capacity(nf as usize);
@@ -190,14 +194,15 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let mut fast_ctors = Vec::new();
     let mut num_leaves: Vec<(u32, u16, Option<u64>)> = Vec::new();
     let mut numeric_twins: Vec<Option<direct_call::NumericTwinInfo>> = Vec::with_capacity(nf as usize);
-    for id in 0..nf {
+    for (id, cells) in (0..nf).zip(cell_masks) {
         let want_compile = opts
             .compile_mask
             .as_ref()
             .and_then(|m| m.get(id as usize).copied())
             .unwrap_or(true);
         if want_compile {
-            let fa = analyze::analyze_function(&view, id)?;
+            let mut fa = analyze::analyze_function(&view, id)?;
+            fa.cell_captures = cells;
             let fn_name_raw = view
                 .string_entry(fa.meta.name_str)
                 .filter(|se| !se.is_two_byte)
@@ -364,6 +369,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
     out.push_str(include_str!("char_apply.c"));
     out.push_str(include_str!("forms.h"));
+    out.push_str(include_str!("char_code_at.c"));
+    out.push_str(include_str!("enum_key.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers

@@ -8,11 +8,13 @@ impl Ir {
         use ibex_bc::spec::{OperandKind, spec_for_op};
 
         let first = num_params as usize;
-        let end = temp_start as usize;
+        let mut end = temp_start as usize;
         // The extra liveness pass pays for itself on wide dispatch functions.
         if end < first + 24 {
             return;
         }
+        let mut joined = [false; 256];
+        let mut has_iterator = false;
         let mut pinned = Registers::default();
         for &(_, _, _, exc) in &self.handlers {
             pinned.insert(exc);
@@ -21,11 +23,20 @@ impl Ir {
             match inst {
                 Instruction::Bytes(b) if !b.is_empty() => {
                     let op = Opcode::from_u8(b[0]).unwrap();
-                    // A call window must move as a unit with the temporaries.
+                    // Adjacent slots in any argument window must stay together.
+                    // Overlapping windows then form one contiguous range.
                     match op {
                         Opcode::Call | Opcode::Construct if u16::from(b[2]) < temp_start => return,
                         Opcode::CallBuiltin if u16::from(b[4]) < temp_start => return,
                         Opcode::GetUpvals => return,
+                        Opcode::Call | Opcode::Construct => {
+                            let base = b[2] as usize;
+                            joined[base + 1..base + 2 + b[3] as usize].fill(true);
+                        }
+                        Opcode::CallBuiltin if b[5] > 0 => {
+                            let base = b[4] as usize;
+                            joined[base + 1..base + b[5] as usize].fill(true);
+                        }
                         // Keep verifier-only cell types out of shared locals and
                         // preserve contiguous prologue loads.
                         Opcode::NewCell | Opcode::GetUpval => pinned.insert(b[1]),
@@ -35,12 +46,21 @@ impl Ir {
                 // On exhaustion IterNext leaves the destination untouched.
                 Instruction::Branch {
                     op: Opcode::IterNext,
+                    regs,
                     ..
-                } => return,
+                } => {
+                    has_iterator = true;
+                    pinned.insert(regs[0]);
+                }
                 _ => {}
             }
         }
 
+        // Iterator lowering reserves scratch registers across multiple arms.
+        // For ordinary functions retain the existing contiguous temporary area.
+        if has_iterator {
+            end = end.max(self.compute_max_regs(num_params) as usize);
+        }
         // Even a dead write must not overwrite a live value. Include all reads
         // in the conflict set to preserve distinct operands of a single opcode.
         let mut conflicts = vec![Registers::default(); end];
@@ -66,19 +86,33 @@ impl Ir {
         let mut map: [u8; 256] = std::array::from_fn(|r| r as u8);
         let mut blocked = vec![Registers::default(); end];
         let mut next = first;
-        for reg in first..end {
-            let slot = if pinned.contains(reg as u8) {
-                blocked[next] = Registers([u64::MAX; 4]);
-                next
-            } else {
-                let slot = (first..next)
-                    .find(|&s| !blocked[s].contains(reg as u8))
-                    .unwrap_or(next);
-                blocked[slot].union(conflicts[reg]);
-                slot
-            };
-            map[reg] = slot as u8;
-            next += usize::from(slot == next);
+        let mut base = first;
+        while base < end {
+            let mut stop = base + 1;
+            while stop < end && joined[stop] {
+                stop += 1;
+            }
+            // Appending always fits. At most one slot per preceding register
+            // has been used, so next <= base even for a full 256-slot frame.
+            let slot = (first..next)
+                .find(|&s| {
+                    (base..stop).all(|r| {
+                        let dst = s + r - base;
+                        dst >= next
+                            || (!pinned.contains(r as u8) && !blocked[dst].contains(r as u8))
+                    })
+                })
+                .unwrap_or(next);
+            for (dst, r) in (slot..).zip(base..stop) {
+                map[r] = dst as u8;
+                if pinned.contains(r as u8) {
+                    blocked[dst] = Registers([u64::MAX; 4]);
+                } else {
+                    blocked[dst].union(conflicts[r]);
+                }
+            }
+            next = next.max(slot + (stop - base));
+            base = stop;
         }
         if next == end {
             return;
@@ -164,6 +198,57 @@ mod tests {
         assert_eq!(builtin[4], call[2] + 2);
         assert_eq!(ir.compute_max_regs(1), u16::from(call[2]) + 6);
         assert!(ir.compute_max_regs(1) < 24);
+    }
+
+    #[test]
+    fn iterator_destination_is_private_on_both_edges() {
+        let mut ir = Ir::default();
+        let done = ir.label();
+        ir.emit(Opcode::Mov, &[20, 0]);
+        ir.emit(Opcode::Mov, &[21, 1]);
+        ir.branch_iter_next(20, 21, 2, done);
+        ir.emit(Opcode::Ret, &[20]);
+        ir.bind(done);
+        ir.emit(Opcode::Ret, &[20]);
+        ir.compact_locals(30, 3);
+
+        let Instruction::Branch { regs, .. } = &ir.instructions[2] else {
+            panic!()
+        };
+        assert_ne!(regs[0], regs[1]);
+        assert_eq!(regs[2], 2);
+        for i in [0, 3, 5] {
+            let Instruction::Bytes(b) = &ir.instructions[i] else {
+                panic!()
+            };
+            assert_eq!(b[1], regs[0]);
+        }
+        assert!(ir.compute_max_regs(3) < 20);
+    }
+
+    #[test]
+    fn iterator_scratch_shares_slots_but_keeps_overlapping_windows_contiguous() {
+        let mut ir = Ir::default();
+        let done = ir.label();
+        ir.branch_iter_next(31, 0, 1, done);
+        ir.emit(Opcode::Mov, &[32, 31]);
+        ir.emit(Opcode::Call, &[8, 32, 2]);
+        ir.emit(Opcode::CallBuiltin, &[9, 0, 0, 34, 3]);
+        ir.emit(Opcode::Ret, &[9]);
+        ir.bind(done);
+        ir.emit(Opcode::Ret, &[31]);
+        ir.compact_locals(30, 2);
+        let bytes = |i: usize| match &ir.instructions[i] {
+            Instruction::Bytes(b) => b,
+            _ => panic!(),
+        };
+        let base = bytes(2)[2];
+        assert_eq!(bytes(1)[1], base);
+        assert_eq!(bytes(3)[4], base + 2);
+        assert_eq!(bytes(1)[2], bytes(6)[1]);
+        assert!(!(base..base + 5).contains(&bytes(6)[1]));
+        assert!(!(base..base + 4).contains(&bytes(2)[1]));
+        assert!(ir.compute_max_regs(2) < 12);
     }
 
     #[test]

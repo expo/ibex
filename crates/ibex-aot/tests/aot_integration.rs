@@ -272,18 +272,20 @@ mod record_diff;
 mod text_loops;
 #[path = "aot_integration/map_value_filter.rs"]
 mod map_value_filter;
+#[path = "aot_integration/numeric_text.rs"]
+mod numeric_text;
 
 #[test]
 fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/literal_initialization.js"));
     let generated = ibex_aot::emit_c_module(&ibc).unwrap();
-    assert!(generated.contains("&& inline_new_object_buf_prefix(vm, cage,"));
+    assert!(generated.contains(".inline_cap == 4u && inline_new_object_buf_prefix(vm, cage,"));
+    assert!(generated.contains("_layout->shape_id") && generated.contains(".inline_cap != 10u || !inline_new_object_buf_prefix("));
+    assert!(generated.contains("= unpack_sv(cage, _fields[9]);"));
     assert!(generated.contains("if (aot_concat_three_inline(vm, cage, r"));
-    let expected = concat!(
-        "true|[object Object]|a,b,c,constant|17|one|two|9|41|true|true|true|17|",
-        "2.25|ab!|7!|éÿ!|55296|1|258|7!|ab|7|ab"
-    );
-    assert_selected_fuel_parity(&ibc, &[b"make", b"join"], &[(&[], expected)]);
+    let expected = "true|[object Object]|a,b,c,constant|17|one|two|9|41|true|true|true|17|\
+        2.25|ab!|7!|éÿ!|55296|1|258|7!|ab|7|ab|1|true|3|2.25|3|8|8|10|2.25|1|1|1";
+    assert_selected_fuel_parity(&ibc, &[b"make", b"join", b"copy"], &[(&[], expected)]);
 }
 
 #[test]
@@ -1468,15 +1470,15 @@ fn captured_limit_loops_preserve_results_and_fuel() {
 fn named_native_calls_preserve_lookup_coercions_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/named_native.js"));
     let generated = ibex_aot::emit_c_module(&ibc).unwrap();
-    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX"] {
+    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX", "BID_MATH_MIN", "BID_MATH_SQRT"] {
         assert!(generated.contains(&format!("if (_nbid == {id} &&")));
     }
     assert_selected_fuel_parity(
         &ibc,
-        &[b"identityText", b"actualArray", b"maximum", b"longer"],
+        &[b"identityText", b"actualArray", b"maximum", b"longer", b"root", b"shorter"],
         &[
-            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab"),
-            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|60|60|true|false|abab"),
+            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity"),
+            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|5|NaN|-Infinity|7|2|-Infinity|8|99|60|60|true|false|abab"),
         ],
     );
 }

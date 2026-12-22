@@ -63,3 +63,29 @@ for (let r = 0; r < 3; r++) {
 print(out);
 "##);
 }
+
+/// A middle closure only forwards the cell. The inner one uses it inside a loop, so
+/// the entry copy must decode it even when the loop takes zero iterations.
+#[test]
+fn aot_captures_verified_cells_and_values() {
+    let source = r#"
+function make(seed) {
+    let n = seed;
+    const label = "count" + seed;
+    return function forward() {
+        return function run(limit) {
+            for (let i = 0; i < limit; i++) n += i;
+            return label + n;
+        };
+    };
+}
+const forward = make(3), a = forward(), b = forward();
+print(a(0), b(5), a(2));
+"#;
+    let ibc = super::compile_js(source);
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &Default::default()).unwrap();
+    let captures: Vec<_> = code.lines().filter(|l| l.contains("fp->closure + 24 + (size_t)")).collect();
+    assert!(captures.iter().any(|l| l.contains("ibex_aot_ool_unpack_sv")));
+    assert!(captures.iter().any(|l| l.contains("PTAG_CELL") && l.contains("fp->regs[")));
+    super::in_op::check_parity("verified_cells", source);
+}
