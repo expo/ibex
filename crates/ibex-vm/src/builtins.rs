@@ -37,7 +37,12 @@ pub fn call_builtin(
         && vm.runtime_charge == RuntimeCharge::Ordinary
         && matches!(
             id,
-            BuiltinId::ArrayFrom
+            BuiltinId::ObjectKeys
+                | BuiltinId::ObjectValues
+                | BuiltinId::ObjectEntries
+                | BuiltinId::ObjectAssign
+                | BuiltinId::CopyDataProperties
+                | BuiltinId::ArrayFrom
                 | BuiltinId::ArrayJoin
                 | BuiltinId::ArrayToLocaleString
                 | BuiltinId::ArrayShift
@@ -52,7 +57,7 @@ pub fn call_builtin(
                 | BuiltinId::ArrayToReversed
         )
     {
-        vm.runtime_charge = RuntimeCharge::ArrayTraversal;
+        vm.runtime_charge = RuntimeCharge::Traversal;
         let result = call_builtin_inner(vm, id, this_val, args, bound_cap);
         vm.runtime_charge = RuntimeCharge::Ordinary;
         return result;

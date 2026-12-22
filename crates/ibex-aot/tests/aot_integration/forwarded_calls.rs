@@ -454,3 +454,23 @@ fn absent_discriminant_requires_the_same_field_and_only_unequal_edges() {
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert_eq!(code.matches("/* absent discriminant */").count(), 1);
 }
+
+// @ref LLP 0031.017#execution-mode — a later source may owe more than
+// one grant after the first getter has made an observable change.
+#[test]
+fn wide_assign_preserves_the_first_source_on_a_short_grant() {
+    let fields = (0..96).map(|i| format!("k{i}:{i},")).collect::<String>();
+    let ibc = compile_js(
+        &r#"
+        let calls = 0;
+        function copy(wide) {
+            const first = {get a() { if (++calls !== 1) throw "replayed"; return 41; }};
+            const result = Object.assign({}, first, wide);
+            print(calls, result.a, result.k95, {...result}.k90);
+        }
+        copy({FIELDS});
+        "#
+        .replace("FIELDS", &fields),
+    );
+    assert_selected_fuel_parity(&ibc, &[b"copy"], &[(&[], "1 41 95 90")]);
+}

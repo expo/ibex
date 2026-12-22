@@ -16,7 +16,7 @@ pub(crate) enum RuntimeCharge {
     #[default]
     Ordinary,
     OneShot,
-    ArrayTraversal,
+    Traversal,
 }
 
 pub(crate) const TURN_IDLE: u32 = 0;
@@ -249,7 +249,7 @@ impl Vm {
         // Borrow only for the charge itself. Return to the outer slice with the
         // usual one-unit sentinel so dispatch can commit the result before pausing.
         let committed = in_slice && self.allow_pause_active
-            && (synchronous || self.runtime_charge == RuntimeCharge::ArrayTraversal);
+            && (synchronous || self.runtime_charge == RuntimeCharge::Traversal);
         let res = self.charge_fuel_inner(units, committed);
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {
