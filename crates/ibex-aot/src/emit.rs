@@ -74,6 +74,7 @@ pub(crate) struct EmitCtx<'a> {
     chunks: &'a [loop_fast::Chunk],
     pub(crate) view: &'a ModuleView<'a>,
     pub(crate) fa: &'a FuncAnalysis,
+    pub(crate) analyses: &'a [Option<FuncAnalysis>],
     pub(crate) prefix: &'a str,
     pub(crate) fast_leaves: &'a [u32],
     pub(crate) has_dispatch_leaves: bool,
@@ -457,6 +458,7 @@ pub(super) fn emit_function_inner(
     };
     let ctx = EmitCtx {
         chunks: &chunks,
+        analyses: module.map_or(&[], |m| &m.analyses),
         view,
         fa,
         prefix,

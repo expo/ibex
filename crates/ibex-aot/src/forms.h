@@ -1,7 +1,11 @@
 /* @ref LLP 0024#19-loops-on-unboxed-registers-2026-12-19 — elements and slots in the forms that a typed loop keeps them in. */
 typedef struct { uint8_t *data; uint32_t len, kind; } FmArray;
 
-/* A dense array or a Float64Array that nothing in the loop can resize, freeze or give accessors. */
+/* @ref LLP 0004#indexed-integer-views — mode 0 reads, 1 may write, FM_OUTPUT only stores.
+ * Kinds 0..2 retain the dense array encoding (0 also for Float64Array). The two 32-bit
+ * integer views store identical bits, so output views can share one extra kind. */
+#define FM_OUTPUT 2
+#define FM_WORD 3u
 static inline int fm_array(VmState *vm, uint8_t *cage, uint64_t v, int write, FmArray *a) {
     if ((v & PTAG_MASK) != PTAG_OBJECT) return 0;
     uint8_t *o = cage + (uint32_t)v;
@@ -14,13 +18,16 @@ static inline int fm_array(VmState *vm, uint8_t *cage, uint64_t v, int write, Fm
         *a = (FmArray){ cage + s + OFF_DA_ELEMS, stored < len ? stored : len, m >> 16 };
         return 1;
     }
-    if ((m & (0xffu | FLAG_TA_AUTO_LEN | frozen)) != CELL_TYPED_ARRAY || (m >> 16) != 8u) return 0;
+    if ((m & (0xffu | FLAG_TA_AUTO_LEN | frozen)) != CELL_TYPED_ARRAY) return 0;
+    uint32_t kind = m >> 16;
+    if (kind != 8u && !(write == FM_OUTPUT && (kind == 5u || kind == 6u))) return 0;
     uint32_t buffer = rd_u32(o + OFF_TA_BUFFER), handle = rd_u32(o + OFF_TA_EPT), bytes;
     uint8_t *data;
     if (!buffer || !handle || !ept_resolve_typed_array_rw(vm, o, &data, &bytes) ||
-        (rd_u32(cage + buffer) & (0xffu | FLAG_AB_RESIZABLE)) != CELL_ARRAY_BUFFER ||
+        (rd_u32(cage + buffer) & (0xffu | FLAG_AB_RESIZABLE | FLAG_AB_SHARED)) != CELL_ARRAY_BUFFER ||
         rd_u32(cage + buffer + OFF_AB_EPT) != handle) return 0;
-    *a = (FmArray){ data, len < bytes >> 3 ? len : bytes >> 3, 0u };
+    uint32_t available = bytes >> (kind == 8u ? 3 : 2);
+    *a = (FmArray){ data, len < available ? len : available, kind == 8u ? 0u : FM_WORD };
     return 1;
 }
 
@@ -72,6 +79,7 @@ IBEX_ALWAYS_INLINE double fm_item_f64(const FmArray *a, int64_t k) {
     return d;
 }
 IBEX_ALWAYS_INLINE uint32_t fm_item_slot(const FmArray *a, int64_t k) {
+    if (a->kind == FM_WORD) return SV_EMPTY; /* Never decode a raw word as a tagged slot. */
     uint32_t sv;
     __builtin_memcpy(&sv, a->data + k * 4, 4);
     return sv;
@@ -95,7 +103,12 @@ IBEX_ALWAYS_INLINE int fm_load_box(const uint8_t *cage, const FmArray *a, int64_
     return 1;
 }
 /* Stores that neither allocate nor fill a hole, where an inherited setter could run. */
+IBEX_ALWAYS_INLINE int fm_store_word(const FmArray *a, int64_t k, uint32_t raw) {
+    __builtin_memcpy(a->data + k * 4, &raw, 4);
+    return 1;
+}
 IBEX_ALWAYS_INLINE int fm_store_int(const FmArray *a, int64_t k, int64_t i) {
+    if (a->kind == FM_WORD) return fm_store_word(a, k, (uint32_t)i);
     if (a->kind) {
         if (fm_item_slot(a, k) == SV_EMPTY || i != (int32_t)((uint32_t)i << 3) >> 3) return 0;
         uint32_t sv = (uint32_t)i << 3 | STAG_SMI;
@@ -107,6 +120,7 @@ IBEX_ALWAYS_INLINE int fm_store_int(const FmArray *a, int64_t k, int64_t i) {
     return 1;
 }
 IBEX_ALWAYS_INLINE int fm_store_f64(const FmArray *a, int64_t k, double d) {
+    if (a->kind == FM_WORD) return fm_store_word(a, k, (uint32_t)js_to_i32(d));
     if (a->kind) {
         int64_t i;
         return fm_exact(d, &i) && fm_store_int(a, k, i);

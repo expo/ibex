@@ -953,7 +953,8 @@ pub(crate) fn emit_ordinary_call(
     let argc = args.len();
     // Keep unhinted callback dispatch and specialized leaf paths intact.
     let loop_call = ctx.compact_loop_calls && hint.is_some_and(|id| !ctx.hints.dispatch_leaf_set.contains(&id));
-    if (ctx.compact_calls || ctx.after_exit() || loop_call) && argc <= 4 {
+    let walk = crate::indexed_walk::caller::emit(ctx, inst_idx, args, hint);
+    if (ctx.compact_calls || ctx.after_exit() || (loop_call && walk.is_none())) && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,
@@ -1021,10 +1022,18 @@ pub(crate) fn emit_ordinary_call(
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, " SAVE_BUDGET(); (void)ibex_slow_stack_overflow(vm); AOT_THROW_AT({pc}u);");
     let _ = writeln!(out, "              }}");
+    // @ref LLP 0004#indexed-buffer-walks — a partial walk resumes in this frame.
+    if let Some(code) = &walk {
+        out.push_str(code);
+    }
     let _ = write!(out, "              ");
     ctx.spill(out, live_after, pc);
     out.push('\n');
     for (i, &ar) in args.iter().enumerate() {
+        if walk.is_some() {
+            let _ = writeln!(out, "              _nr[{i}u] = walk_arg{i};");
+            continue;
+        }
         let _ = writeln!(out, "              _nr[{i}u] = r{ar};");
     }
     let _ = writeln!(out, "              if ({argc}u < (uint32_t)_nregs) {prefix}_fill_undef(_nr, {argc}u, _nregs);");
@@ -1060,6 +1069,9 @@ pub(crate) fn emit_ordinary_call(
     ctx.reload(out, live_after);
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
+    if walk.is_some() {
+        let _ = writeln!(out, "              walk_done_{inst_idx}: ;");
+    }
     let _ = writeln!(out, "              }}");
     if hint_leaf.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");

@@ -850,16 +850,20 @@ fn llp0024_19_loops_on_unboxed_registers() {
 }
 
 /// Build the C of `ibc` with counters on the paths that are easy to miss: entries of the copy of an
-/// inner loop for arrays of doubles, exits of a typed callee after it started, and appends or hole fills.
-fn counted_run(ibc: &[u8], dir: &Path) -> (String, String, [u64; 3]) {
+/// inner loop for arrays of doubles, exits of a typed callee after it started, appends or hole fills,
+/// and direct stores to integer views.
+fn counted_run(ibc: &[u8], dir: &Path) -> (String, String, [u64; 4]) {
     let c = ibex_aot::emit_c_module(ibc).unwrap();
     let fill = "static __attribute__((noinline, unused)) int fm_fill(";
     let end = c.find(fill).and_then(|at| c[at..].find("\n}\n").map(|e| at + e + 3)).expect("fm_fill");
     let (head, tail) = c.split_at(end);
     let wrapper = "static int fm_counted_fill(VmState *vm, uint8_t *cage, uint64_t v, FmArray *a, int64_t k, double d) { int ok = fm_fill(vm, cage, v, a, k, d); fm_n[2] += ok != 0; return ok; }\n";
-    let mut out = String::from("static unsigned long fm_n[3];\nextern int dprintf(int, const char *, ...);\n");
-    out += "__attribute__((destructor)) static void fm_print(void) { dprintf(2, \"counts %lu %lu %lu\\n\", fm_n[0], fm_n[1], fm_n[2]); }\n";
-    out += head;
+    let mut out = String::from(
+        "static unsigned long fm_n[4];\nextern int dprintf(int, const char *, ...);\n",
+    );
+    out += "__attribute__((destructor)) static void fm_print(void) { dprintf(2, \"counts %lu %lu %lu %lu\\n\", fm_n[0], fm_n[1], fm_n[2], fm_n[3]); }\n";
+    let word = "__builtin_memcpy(a->data + k * 4, &raw, 4);";
+    out += &head.replace(word, &format!("{word} fm_n[3]++;"));
     out += wrapper;
     for line in tail.replace("!fm_fill(vm, cage,", "!fm_counted_fill(vm, cage,").lines() {
         let twin = line.starts_with('G') && line.ends_with(": ;");
@@ -884,7 +888,11 @@ fn counted_run(ibc: &[u8], dir: &Path) -> (String, String, [u64; 3]) {
     let err = String::from_utf8_lossy(&run.stderr).into_owned();
     let counts = err.lines().find_map(|l| l.strip_prefix("counts ")).expect("counts");
     let n: Vec<u64> = counts.split(' ').map(|x| x.parse().unwrap()).collect();
-    (String::from_utf8_lossy(&run.stdout).trim_end().to_owned(), err, [n[0], n[1], n[2]])
+    (
+        String::from_utf8_lossy(&run.stdout).trim_end().to_owned(),
+        err,
+        [n[0], n[1], n[2], n[3]],
+    )
 }
 
 /// The tests above pass even if the risky paths never run. Count that they do.
@@ -893,10 +901,17 @@ fn llp0024_19_typed_loops_take_their_rare_paths() {
     let ibc = compile_js(include_str!("fixtures/forms.js"));
     let dir = TempDir::new("forms-counted");
     let (want, fuel) = run_interpreted(&ibc, false, false);
-    let (got, err, [twins, callee_exits, fills]) = counted_run(&ibc, dir.path());
+    let (got, err, [twins, callee_exits, fills, word_stores]) = counted_run(&ibc, dir.path());
     assert_eq!(got, want);
     assert!(err.contains(&format!("fuel_spent={fuel}\n")), "{err}, want {fuel}");
-    assert!(twins > 0 && callee_exits > 0 && fills > 0, "{twins} {callee_exits} {fills}");
+    // Two full scatters skip one turn in five. Both conversions skip their last turn.
+    // The short destination can leave after a partial write.
+    let minimum = 2 * (75 + 45) * 4 / 5 + 2 * 16;
+    assert!(word_stores >= minimum, "integer view stores: {word_stores}");
+    assert!(
+        twins > 0 && callee_exits > 0 && fills > 0,
+        "{twins} {callee_exits} {fills}"
+    );
 }
 
 /// A walk over properties keeps ordinary code. Element and number work gets the typed copy.
@@ -908,4 +923,20 @@ fn llp0024_19_property_walks_keep_ordinary_code() {
         let c = ibex_aot::emit_c_module(&compile_js(src)).unwrap();
         assert_eq!(c.contains("loop on unboxed registers"), typed, "{src}");
     }
+}
+
+/// Loading through an alias makes the open local ineligible for raw output.
+#[test]
+fn llp0024_19_integer_output_excludes_read_aliases() {
+    let src = "
+        function f(a, n) {
+            for (var i = 0; i < n; i++) {
+                var b = a;
+                a[i & 7] = b[(i + 1) & 7] + 1;
+            }
+        }
+        f(new Int32Array(8), 20);";
+    let c = ibex_aot::emit_c_module(&compile_js(src)).unwrap();
+    assert!(c.contains("loop on unboxed registers"));
+    assert!(!c.contains(", FM_OUTPUT, _a"));
 }

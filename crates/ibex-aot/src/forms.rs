@@ -83,6 +83,8 @@ pub(crate) struct Forms<'a> {
     invariant_arrays: RegSet,
     written: RegSet,
     opened: RegSet,
+    /// Array locals used by a load, including loads through a copied register.
+    loaded: RegSet,
     /// The state at the start of the current instruction, where a failed guess leaves.
     before: State,
     exits: BTreeMap<usize, State>,
@@ -271,6 +273,7 @@ impl<'a> Forms<'a> {
             invariant_arrays: arrays.difference(defs).intersect(fa.live_in[entry]),
             written,
             opened: RegSet::EMPTY,
+            loaded: RegSet::EMPTY,
             before,
             exits: BTreeMap::new(),
             misses: BTreeSet::new(),
@@ -407,8 +410,13 @@ impl<'a> Forms<'a> {
             };
         }
         for r in self.invariant_arrays.iter() {
-            let w = u8::from(self.written.contains(r));
-            let _ = writeln!(out, "        if (!FM_OPEN(r{r}, {w}, _a{r})) break;");
+            // @ref LLP 0004#indexed-integer-views — leave integer reads to the staged walk.
+            let mode = match (self.written.contains(r), self.loaded.contains(r)) {
+                (true, false) => "FM_OUTPUT",
+                (true, true) => "1",
+                (false, _) => "0",
+            };
+            let _ = writeln!(out, "        if (!FM_OPEN(r{r}, {mode}, _a{r})) break;");
         }
         let mut cells = String::new();
         for (r, form) in &self.cells {
@@ -1089,6 +1097,7 @@ impl<'a> Forms<'a> {
             }
             GetByVal { dst, obj, key } if st.form(obj) == Form::Box => {
                 let a = self.array(out, idx, st, obj);
+                self.loaded.insert(a);
                 let k = self.index(out, idx, st, key);
                 self.fail(out, idx, &format!("(uint64_t){k} >= _a{a}.len"));
                 st.narrow(st.value(key), 0, i64::from(u32::MAX));

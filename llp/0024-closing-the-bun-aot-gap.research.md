@@ -642,3 +642,57 @@ The compiler passes one fact from liveness, whether the result is read. An unrea
 Compiled V8 v7 RegExp needs 70% less CPU time on x86-64: 60 rounds take 0.49 s instead of 1.65 s, as in the interpreter, which had these trials before. Marked gains 3%. The other applications stay within 3%, and most of that is noise. C code per literal was measured against an earlier matcher and left out: it would have replaced 21% of the remaining time of V8 v7 RegExp and 7% of the matcher time of marked, which builds most of its patterns at run time.
 
 An undo log of single writes, instead of a copy of the captures on the first write after a choice, was also measured and left out. No application gained. One alternation with many captures ran 10% faster, but three long loops around captures ran 2.5 to 10 times slower and held 60 to 130 MB where the copies need 6 to 37 MB.
+
+## 21. Reuse checked views through a caller and an initializer (2026-12-22)
+
+The weighted disjoint-set loop spends most of its time in short queries.
+The sparse traversal spends more of its avoidable time initializing the
+index. The [caller](0004-aot-native-compilation.rfc.md#indexed-buffer-walks)
+now keeps a checked view across repeated queries. The unboxed loop can
+[write into a fixed 32-bit integer view](0004-aot-native-compilation.rfc.md#indexed-integer-views).
+Both decisions come from bytecode and live guards. The source and bytecode
+for each comparison stayed identical.
+
+| Whole guest, warm ms | Ibex at `4101e7de` | Both changes | Compiled Bun | Paired time saved vs Ibex, 95% interval |
+|---|---:|---:|---:|---:|
+| Weighted, M1 Max | 2.348 | 1.066 | 0.657 | 54.7% [54.5, 55.0] |
+| Sparse, M1 Max | 1.255 | 0.871 | 0.818 | 30.8% [30.2, 31.3] |
+| Weighted, M5 Max | 1.907 | 0.853 | 0.568 | 55.8% [53.5, 57.2] |
+| Sparse, M5 Max | 1.075 | 0.833 | 0.838 | 23.6% [12.7, 28.3] |
+
+Each row uses 18 balanced blocks after a primer. Take the median of
+passes 9–16 in each fresh process, then the median per build. Compute
+savings within each block and bootstrap 5,000 resamples of whole blocks.
+Bun `eb769f9e` used `build --compile --aot`. Load varied on both hosts.
+Sparse remained 6.1% slower than Bun on the M1. The first M5 interval
+against Bun includes zero. A second 18-block M5 run at lower load
+measured 0.462 vs 0.432 ms, a paired 8.7% deficit [4.8, 11.0].
+Weighted retired 64% fewer instructions on both Macs,
+with 3,354,966 fuel. Sparse retired 33% fewer, with 3,295,666 fuel.
+
+**Selection matters.** Allowing the unboxed loop to claim integer reads
+made sparse setup faster but raised whole-program instructions by 56%.
+It displaced the existing staged traversal. Excluding reads through the
+same local, including register copies, preserves that traversal. A separate
+counter build recorded 524,288 direct stores on weighted and 449,389 on
+sparse. Ten applications and four new library guests recorded zero.
+These are improvements to two classes of numeric loops. No application
+suite speedup follows from these measurements.
+
+After a completed child, compute the next caller iteration privately.
+A miss continues after the completed call. Inside an unfinished child,
+resume with its last committed cursor. A 290-call test covers the
+256-call bound. Host probes over 82 grants and actions compared saved
+registers, output and fuel with interpreter and mixed registration.
+The [mixed pause reason](../issues/20261222-preserve-requested-pause-reasons-across-mixed.md)
+already differed on the baseline.
+
+Separate diagnostics favor the document walkers for further Prettier work.
+On the M5, generating the document accounted for 16.44 ms of a 32.01 ms
+paired gap to Bun on handlers. By contrast, removing 1.72 million GraphQL
+return records after forwarding their fields saved another 0.46% of
+process instructions. Guarded early majors reduced Search peak footprint
+from 65.03 to 17.94 MB but raised it by 34% on a retained graph. Keep
+the collector policy unchanged and investigate the [charge trace](../issues/20261222-audit-transient-charges-entering-major-collection.md)
+and [Search fuel change](../issues/20261222-account-for-the-search-fuel-change.md).
+The local evidence is in `target/bun-aot-0038.011/`.

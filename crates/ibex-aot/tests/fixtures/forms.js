@@ -285,3 +285,44 @@ show('typeof', typeofs([1.5, true, null, 2], 9), typeofs([{}, 'x', undefined, 1]
 function lengths(list, a, n) { for (var i = 0; i < n; i++) { var o = list[i], x = i * -1; a[i] = 1 / (x + o.length); } return a.join(); }
 var short = new Float64Array(2); Object.defineProperty(short, 'length', { value: -0 });
 show('lengths', lengths([{ length: -0 }, [1], [1, 2]], [1, 2, 3], 3), lengths([short, [1], 'ab'], [1, 2, 3], 3));
+// Conditional stores through different views of overlapping bytes. The last
+// destination can miss after the first store, including inside a fuel slice.
+(function () {
+  function scatter(a, b, n, stride, seed) {
+    var prev = seed;
+    for (var i = 0; i < n; i++) {
+      if ((i + seed) % 5 === 0) continue;
+      var j = (i * stride + seed) & 15;
+      a[j] = prev;
+      prev = i - j;
+      b[j] = (i % 11) - 5;
+    }
+    return prev;
+  }
+  function convert(a, src, n) {
+    for (var i = 0; i < n; i++) {
+      if ((i + 1) % 17 === 0) continue;
+      a[(i * 3) & 15] = src[i];
+    }
+  }
+  function alias(a, n) {
+    for (var i = 0; i < n; i++) {
+      var copy = a;
+      a[i & 3] = copy[(i + 1) & 3] + 1;
+    }
+  }
+  var buf = new ArrayBuffer(80), all = new Uint32Array(buf);
+  var a = new Uint32Array(buf, 4, 16), b = new Int32Array(buf, 8, 16);
+  var short = new Int32Array(buf, 8, 9);
+  show('overlap', scatter(a, b, 75, 9, 2), all.join());
+  show('short', scatter(a, short, 49, 3, -7), all.join());
+  show('same', scatter(b, b, 45, 13, 7), all.join());
+  var src = new Float64Array([-0, NaN, Infinity, -Infinity, 0.4, -4.5, 2147483648, -2147483649,
+                             4294967295, 4294967297, -4294967297, 1e100, 9007199254740991, -5, 2, -1]);
+  convert(a, src, 17);
+  show('unsigned', all.join());
+  convert(b, src, 17);
+  show('signed', b.join());
+  alias(a, 19);
+  show('read', all.join());
+})();
