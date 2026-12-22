@@ -640,6 +640,9 @@ fn main() {
                 && (target_triple == "aarch64-apple-darwin" || mobile_interpreter)
                 && env::var_os("CARGO_FEATURE_JIT").is_none()
                 && env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_none()
+                // @ref LLP 0037.000#33 — promoted call handlers bypass PROFILE_CALL.
+                // Keep the training VM on the instrumented dispatch path.
+                && !cfg!(feature = "pgo-calls")
             {
                 println!("cargo:rustc-cfg=ibex_direct_dispatch");
                 build.define("IBEX_WANT_DIRECT_DISPATCH", "1");
