@@ -51,6 +51,9 @@
 #define PTAG_CELL           UINT64_C(0xffff000000000000)
 #define PTAG_MASK           UINT64_C(0xffff000000000000)
 
+/* Match record_instanceof_cache and INSTANCEOF_CACHE_LEN in Rust. */
+#define INSTANCEOF_CACHE_INDEX(shape) (((shape) * 2654435761u) & 63u)
+
 #define STAG_MASK           7u
 #define STAG_OBJECT         0u
 #define STAG_STRING         1u
