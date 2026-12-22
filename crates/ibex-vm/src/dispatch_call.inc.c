@@ -1029,7 +1029,8 @@
 
 /* @ref LLP 0037.000#12 — TRY_CALL_CLOSURE checked the resolved closure
  * and both stack limits. Only a completed early return spends the tick. */
-#ifdef IBEX_INTERP_LIMIT_GUARD
+/* @ref LLP 0037.000#33 — fused methods can hide a nested call. */
+#if defined(IBEX_INTERP_LIMIT_GUARD) && !defined(IBEX_PGO_CALLS)
 #define TRY_LIMIT_RETURN(receiver_, next_) do { \
     if (__builtin_expect(_fm->init_kind == IBEX_INTERP_LIMIT_GUARD || _fm->init_kind == LEAF_WRITE_ADVANCE, 0) && !_fm->aot_fn) { \
         uint32_t ticks = try_limit_return(vm, cage, _fm, receiver_, a0, budget, _nxt, new_regs); \

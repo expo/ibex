@@ -125,6 +125,10 @@ result with the fuel grant. Leave ordered vectorization to the compiler.
 Independent transforms and separately proved exact integer reductions
 retain their hints.
 
+Apply the same ordering to [callback reductions](0037.000-true-bun-style-aot.rfc.md#226-dispatch-on-an-invariant-callback-before-a-typed-reduction).
+Dispatching once fixes the function for a slice. Each addition still
+consumes the preceding result, including across a pause.
+
 ### Budget refill and backing storage
 
 A positive return from `ibex_slow_budget` continues native execution with the same live backing addresses, permissions and lengths. Do not enter guest code, collect, detach or resize a view on that path. Profiler sampling receives a read-only VM reference. A zero return exits the chunk and spills live values for dispatch. Never retain a raw pointer across a pause. See [LLP 0031.011](0031.011-affine-typed-reads.rfc.md#experiment-revision).

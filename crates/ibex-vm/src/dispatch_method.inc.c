@@ -45,7 +45,8 @@
 #define TRY_FIELD_READ(argc_, arg_) ((void)0)
 #endif
 
-#ifdef IBEX_VERIFIED_METHODS
+/* @ref LLP 0037.000#33 — fused methods can hide a nested call. */
+#if defined(IBEX_VERIFIED_METHODS) && !defined(IBEX_PGO_CALLS)
 #define TRY_LEAF_METHOD() do { \
     if (__builtin_expect((uint32_t)(_fm->init_kind - LEAF_INDEXED) <= LEAF_MEMO_READ - LEAF_INDEXED, 0) && \
         budget > 1u && !_fm->aot_fn && !vm->gc_stress) { \

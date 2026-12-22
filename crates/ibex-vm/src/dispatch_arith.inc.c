@@ -814,6 +814,8 @@ L_add_after_one:
                         const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget, &distance_plan);
                         NEXT_AT(next);
                     }
+#ifndef IBEX_PGO_CALLS
+                    /* @ref LLP 0037.000#33 — observe each append in the training VM. */
                     if (ip[ROW_ENTER] == OP_GET_BY_ID8 && ip[OP_LEN_JLESS8 + 1] == WRITE_EXIT) {
                         uint32_t left = ibex_write_rows(vm, fp, ip, budget);
                         if (left != budget) {
@@ -822,6 +824,7 @@ L_add_after_one:
                             NEXT_AT(ip);
                         }
                     }
+#endif
                     if (!planned_walk && starts_nullish_row(ip + ROW_ENTER)) {
                         uint32_t left = ibex_skip_nullish_rows(cage, regs, ip, budget);
                         if (left != budget) {

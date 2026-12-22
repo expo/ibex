@@ -3,6 +3,8 @@
 use crate::PreparedModule;
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
+#[path = "callback_loop.rs"]
+mod callback_loop;
 #[path = "record_loop.rs"]
 mod record_loop;
 #[path = "loop_opt_fields.rs"]
@@ -53,6 +55,17 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 return None;
             }
             let top = *fa.pc_to_idx.get(&pc)?;
+            if matches!(fa.insts.get(top)?.op, GetLength { .. })
+                && let Some(code) = callback_loop::emit(&ctx, top)
+            {
+                return Some(Chunk {
+                    pc,
+                    kind: "ordered_callback_fold",
+                    code,
+                    misses: Vec::new(),
+                    action: None,
+                });
+            }
             let (kind, code) = match fa.insts.get(top)?.op {
                 _ if !cached => return None,
                 CallProp0 { .. } => return method_loop::emit(&ctx, top),

@@ -260,6 +260,8 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/callback_loop.rs"]
+mod callback_loop;
 #[path = "aot_integration/forwarded_calls.rs"]
 mod forwarded_calls;
 #[path = "aot_integration/indexed_walk.rs"]
