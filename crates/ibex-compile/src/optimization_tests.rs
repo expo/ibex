@@ -1140,6 +1140,33 @@ fn branches_and_capture_ranges_invalidate_register_values() {
 }
 
 #[test]
+fn duplicate_parameters_use_the_last_argument_in_classic_scripts() {
+    let source = r#"
+        function root(x, x) { return x + 1; }
+        function caller() {
+            function inner(x, x) { return x + 1; }
+            function local(x, x) { var y = x; return y + 2; }
+            var log = "";
+            function arg(v) { log += v; return v; }
+            return [root(5, "a"), inner(3, "b"), local(1, "c"), inner("v", 4),
+                    inner(1), inner(arg(7), arg("d")), log].join("|");
+        }
+        caller();
+    "#;
+    for shared_script_realm in [false, true] {
+        let opts = crate::CompileOptions {
+            is_script: true,
+            shared_script_realm,
+            ..Default::default()
+        };
+        let bytes = crate::compile_source(source, &opts).unwrap();
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+        let value = vm.run_module(bytes).unwrap();
+        assert_eq!(vm.format_value(value), "a1|b1|c2|5|NaN|d1|7d");
+    }
+}
+
+#[test]
 fn inline_alias_after_initialization_preserves_early_reads_and_arguments() {
     let bytes = compile(
         "function outer() {
