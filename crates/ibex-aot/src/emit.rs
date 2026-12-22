@@ -53,7 +53,7 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
-    pub word_calls: &'a [(u32, u16, u16)],
+    pub leaves: &'a crate::forms::Leaves,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -274,7 +274,7 @@ pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnal
         || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
         || !crate::indexed_walk::plan(fa).is_empty()
         || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
-        || !loop_fast::plan(module, fa, prefix).is_empty()
+        || loop_fast::plan(module, fa, prefix).iter().any(|c| c.kind != "property_loop")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -529,7 +529,12 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
         }
     }
-    let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
+    let nests = if frame_backed || module.is_none() { Vec::new() } else { crate::forms::plan(&ctx) };
+    for nest in &nests {
+        let _ = writeln!(out, "    unsigned _tries_f{} = 4u;", nest.entry);
+    }
+    let misses: BTreeSet<_> =
+        chunks.iter().flat_map(|c| c.misses.iter().copied()).chain(nests.iter().flat_map(|n| n.misses.iter().copied())).collect();
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut paths = module.and_then(|m| m.paths.as_ref())
@@ -602,6 +607,9 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if let Some(nest) = nests.iter().find(|n| n.entry == inst_idx) {
+            nest.emit(out, &ctx);
+        }
         if fa.has_loops && counted.is_none() {
             crate::project_fields::emit(out, &mut helpers.code, &ctx, inst_idx, &mut record_resumes);
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);

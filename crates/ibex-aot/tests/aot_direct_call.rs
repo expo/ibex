@@ -25,6 +25,8 @@ mod method_graphs;
 mod register_bridge;
 #[path = "aot_direct_call/tail_dispatch.rs"]
 mod tail_dispatch;
+#[path = "aot_direct_call/number_graphs.rs"]
+mod number_graphs;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
@@ -792,7 +794,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         unique_fn_by_name: &Default::default(),
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
-        word_calls: &[],
+        leaves: &Default::default(),
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,

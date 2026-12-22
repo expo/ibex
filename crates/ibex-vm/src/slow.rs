@@ -172,6 +172,7 @@ pub(crate) fn inline_charge(vm: &mut Vm, count: u32) -> u32 {
 #[inline]
 fn refill_budget(vm: &mut Vm) -> u32 {
     vm.slow_budget_cnt += 1;
+    vm.heap.release_stale_old_pages();
     // The previous slice just reached zero — record exact spent fuel!
     vm.state.fuel_spent = vm
         .state

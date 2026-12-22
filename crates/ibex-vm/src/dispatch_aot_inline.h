@@ -253,6 +253,7 @@ IBEX_ALWAYS_INLINE uint32_t aot_fl_pic_probe_sv(
         memcpy(&sv, cage + fe->aux_u32 + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
         return sv;
     }
+    if (kd == PIC_PROTO_OVERFLOW) return aot_read_own_sv(cage, cage + fe->aux_u32, 0u, slot);
     return SV_EMPTY;
 }
 

@@ -50,3 +50,20 @@ fn bound_method_preserves_receiver_arguments_and_entry_fuel() {
     );
     assert_selected_fuel_parity(&ibc, &[b"invoke"], &[(&[], "68")]);
 }
+
+#[test]
+fn named_native_calls_preserve_lookup_coercions_and_fuel() {
+    let ibc = compile_js(include_str!("../fixtures/named_native.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX"] {
+        assert!(generated.contains(&format!("if (_nbid == {id} &&")));
+    }
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"identityText", b"actualArray", b"maximum", b"longer"],
+        &[
+            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab"),
+            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|60|60|true|false|abab"),
+        ],
+    );
+}

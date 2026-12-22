@@ -7,20 +7,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 /// C expression: slot of field `k` of family class `c` in the object in `reg` (255 absent, 254
-/// unknown). `y<reg>` says which of the four hot shapes the object has; the slots of a field in
-/// those shapes are the bytes of `LT<c>_<k>`.
-pub(super) fn hot_slot(reg: u8, c: usize, k: usize) -> String {
-    format!("(y{reg}<4u?(LT{c}_{k}>>(8u*y{reg}))&255u:ty_slot(vm,r{reg},{c},{k}))")
+/// unknown). `y<reg>` is the entry of its shape.
+pub(super) fn field_slot(reg: u8, c: usize, k: usize) -> String {
+    format!("ty_field(vm,r{reg},y{reg},{c},{k})")
 }
 
-/// C statements loading the header word of the family-class object in `reg` and classifying it
-/// against the hot shapes of class `c` (4 when it is none of them).
-pub(super) fn load_shape(reg: u8, c: usize) -> String {
-    let mut y = "4u".to_owned();
-    for i in (0..4).rev() {
-        y = format!("q{reg}-H{c}_{i}<=K{c}_{i}?{i}u:{y}");
-    }
-    format!("q{reg}=ty_shape(cage,r{reg});y{reg}={y};")
+/// C statements loading the header word of the family-class object in `reg` and the entry of its
+/// shape, 0 when that is not known.
+pub(super) fn load_shape(reg: u8) -> String {
+    format!("q{reg}=ty_shape(cage,r{reg});y{reg}=ty_qe(q{reg});")
+}
+
+/// Whether a check in `code` already did that for `reg`.
+pub(super) fn classifies(code: &str, reg: u8) -> bool {
+    code.contains(&format!("q{reg}=ty_shape(cage,r{reg});y{reg}="))
 }
 
 impl<'a> Plan<'_, 'a> {
@@ -40,7 +40,7 @@ impl<'a> Plan<'_, 'a> {
         if self.fixed(c) {
             if self.use_ctx { format!("q{reg}==ctx->s[{c}]") } else { format!("q{reg}==S{c}") }
         } else {
-            format!("(rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(q{reg}-H{c}_0<=K{c}_0||q{reg}-H{c}_1<=K{c}_1||q{reg}-H{c}_2<=K{c}_2||q{reg}-H{c}_3<=K{c}_3||ty_ec[ty_qe(q{reg})]=={}u))", c + 1)
+            format!("(rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&ty_ec[ty_qe(q{reg})]=={}u)", c + 1)
         }
     }
 
@@ -111,18 +111,22 @@ impl<'a> Plan<'_, 'a> {
                 code,
                 "if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};{}while(__builtin_expect(!({}),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};{}}}",
                 match family {
-                    Some(c) => load_shape(reg, c),
+                    Some(_) => load_shape(reg),
                     None if bits(cands).all(|c| self.fixed(c)) => format!("q{reg}=ty_header(cage,r{reg});"),
                     None => format!("q{reg}=ty_shape(cage,r{reg});"),
                 },
                 match family {
-                    Some(c) => format!("rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&(y{reg}<4u||ty_ec[ty_qe(q{reg})]=={}u)", c + 1),
+                    Some(c) => format!("rd_u32(cage+r{reg}+OFF_OBJ_PROTO)==ty_pv[{c}]&&ty_ec[y{reg}]=={}u", c + 1),
                     None => self.among(reg, cands),
                 },
-                bits(cands)
-                    .filter(|&c| self.fixed(c))
-                    .map(|c| if self.use_ctx { format!("ctx->s[{c}]=ty_s[{c}];") } else { format!("S{c}=ty_s[{c}];") })
-                    .collect::<String>()
+                if family.is_some() {
+                    format!("y{reg}=ty_qe(q{reg});")
+                } else {
+                    bits(cands)
+                        .filter(|&c| self.fixed(c))
+                        .map(|c| if self.use_ctx { format!("ctx->s[{c}]=ty_s[{c}];") } else { format!("S{c}=ty_s[{c}];") })
+                        .collect::<String>()
+                }
             );
             no_q.remove(&reg);
             cands
@@ -155,7 +159,7 @@ impl<'a> Plan<'_, 'a> {
         Some(m)
     }
 
-    pub(super) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
+    pub(crate) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
         (0..self.classes.len()).filter(|&c| has(c)).fold(0, |m, c| m | 1 << c)
     }
 
@@ -173,12 +177,18 @@ impl<'a> Plan<'_, 'a> {
 
     /// `(class, field index)` when `n` is a field some instances of the single class in `m` add
     /// after construction.
-    pub(super) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
+    pub(crate) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
         let c = bits(m).next().filter(|_| m.count_ones() == 1)?;
         self.slot(c, n).filter(|&k| k >= self.classes[c].base).map(|k| (c, k))
     }
 
-    pub(super) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
+    /// Whether a property leads to a constructor. An object that holds one can be an instance
+    /// itself, and `ty_enter` checks constructors only at entry, so ordinary code does the store.
+    pub(crate) fn on_path(&self, atom: u16) -> bool {
+        self.classes.iter().any(|c| c.path[1..].contains(&atom))
+    }
+
+    pub(crate) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
         self.classes[c].fields.iter().position(|f| f.0 == n)
     }
 }

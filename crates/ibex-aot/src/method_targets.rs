@@ -35,6 +35,10 @@ struct Facts {
     writes: Set<(u16, u16)>,
     dynamic: Set<u16>,
     installs: Vec<(u16, u16, Value)>,
+    /// `Ctor.prototype[key] = parameter`: owner, key, function and parameter.
+    param_installs: Vec<(u16, u16, u32, u8)>,
+    /// Direct calls: callee and arguments.
+    calls: Vec<(Value, Vec<Value>)>,
     targets: MethodTargets,
 }
 
@@ -97,10 +101,27 @@ impl MethodTargets {
             forwards,
             writes,
             dynamic,
-            installs,
+            mut installs,
+            param_installs,
+            calls,
             mut targets,
         } = facts;
         let resolve = |atom| globals.get(&atom).copied().flatten();
+        let function = |v: &Value| match *v {
+            Value::Closure(id) => Some(id),
+            Value::Global(name) => resolve(name),
+            _ => None,
+        };
+        // A method installed from a parameter is whatever the direct calls pass there.
+        for &(owner, atom, f, i) in &param_installs {
+            for (callee, args) in &calls {
+                if function(callee) == Some(f)
+                    && let Some(id) = args.get(usize::from(i)).and_then(function)
+                {
+                    installs.push((owner, atom, Value::Closure(id)));
+                }
+            }
+        }
         let mut parents = Map::new();
         for (helper, child, base) in links {
             let Some(&key) = resolve(helper).and_then(|id| helpers.get(&id)) else {
@@ -154,6 +175,8 @@ enum Value {
     Proto(u16),
     This,
     Arg,
+    /// A parameter of a function with more than one.
+    Param(u8),
     ArgProto,
     Instance(u32),
     Alias(u16, u16),
@@ -190,6 +213,10 @@ impl Facts {
         let mut regs = [Unknown; 256];
         if meta.num_params == 1 {
             regs[0] = Arg;
+        } else {
+            for i in 0..meta.num_params.min(255) as u8 {
+                regs[i as usize] = Param(i);
+            }
         }
         let mut bridge = None;
         let mut inherited = false;
@@ -223,6 +250,17 @@ impl Facts {
             }
             if let JTrue { target, .. } = op {
                 branch = Some(target);
+            }
+            let direct = match op {
+                Call { base, argc, .. } if usize::from(base) + 2 + usize::from(argc) <= 256 => Some((base, (0..argc).map(|j| base + 2 + j).collect())),
+                Call0 { callee, .. } => Some((callee, vec![])),
+                Call1 { callee, a0, .. } => Some((callee, vec![a0])),
+                Call2 { callee, a0, a1, .. } => Some((callee, vec![a0, a1])),
+                Call3 { callee, a0, a1, a2, .. } => Some((callee, vec![a0, a1, a2])),
+                _ => None,
+            };
+            if let Some((callee, args)) = direct {
+                self.calls.push((r(callee), args.into_iter().map(r).collect()));
             }
             let mut store = None;
             let mut call = None;
@@ -336,6 +374,12 @@ impl Facts {
                 Some((Global(g), None, _)) => {
                     self.dynamic.insert(g);
                 }
+                // A parameter install that no direct call resolves stays unknown: calls such as
+                // `setup.call(null, g)` or `setup(list[i])` pass something else. The calls add targets later.
+                Some((Proto(g), Some(k), v @ (Arg | Param(_)))) => {
+                    self.param_installs.push((g, k, id, if let Param(i) = v { i } else { 0 }));
+                    self.installs.push((g, k, Unknown));
+                }
                 Some((Proto(g), Some(k), v)) => self.installs.push((g, k, v)),
                 Some((Proto(g), None, _)) => {
                     self.targets.dynamic.insert(g);
@@ -442,6 +486,21 @@ mod tests {
                 true, true, false, true, true, false, true, true, false, false, false, true,
             ],
         );
+    }
+
+    #[test]
+    fn methods_installed_from_a_parameter() {
+        let src = "function am3(i, x) { return i + x; } function am2(i, x) { return i - x; }
+            function Big() {} var setup = function (fn, bits) { Big.prototype.am = fn; Big.prototype.bits = bits; };
+            setup(am3, 28); setup(am2, 26);";
+        let bytes = compile_source(src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+        let view = ibex_bc::verify_module_header(&bytes).unwrap();
+        let fs = (0..view.header.num_functions).map(|id| Some(crate::analyze::analyze_function(&view, id).unwrap())).collect::<Vec<_>>();
+        let atom = |s: &str| (0..view.header.num_strings).find(|&i| view.string_entry(i).unwrap().raw == s.as_bytes()).unwrap() as u16;
+        let name = |id: &u32| view.string_entry(view.function_meta(*id).unwrap().name_str).unwrap().raw.to_vec();
+        let mut found: Vec<_> = MethodTargets::infer(&view, &fs).candidates(atom("am")).iter().map(name).collect();
+        found.sort();
+        assert_eq!(found, [b"am2".to_vec(), b"am3".to_vec()]);
     }
 
     #[test]

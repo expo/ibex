@@ -6,6 +6,7 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, Start, analyze_function};
 use crate::closed_world::{self, Class, Types, name};
 use crate::typed::{Body, Plan};
 use crate::typed_cert::{CertPlan, FieldSpec, emit_certifier, infer_cert};
+use crate::typed_num::{Sites, args_of, define, entry, loop_back, proto};
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -98,10 +99,11 @@ fn emit(
     roots: Vec<u32>,
     live: BTreeSet<u32>,
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
+    sites: &Sites,
 ) -> Graph {
     let mut graph = Graph { roots: roots.iter().map(|&id| {
         let b = &bodies[&id];
-        (id, !plan.owner.contains_key(&id) && (b.has_dyn || b.callees.contains(&id)))
+        (id, !plan.owner.contains_key(&id) && b.num.is_none() && (b.has_dyn || b.callees.contains(&id)))
     }).collect(), decls: include_str!("typed_entry.h").to_owned(),
         // Bodies declare every register and argument, used or not.
         code: "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n".to_owned() };
@@ -120,12 +122,16 @@ fn emit(
         false
     };
     let any_dyn = live.iter().any(|f| bodies[f].has_dyn);
-    let dyn_targets: Vec<u32> = live.iter().copied().filter(|id| !plan.owner.contains_key(id)).collect();
+    let dyn_targets: Vec<u32> = live.iter().copied().filter(|id| !plan.owner.contains_key(id) && bodies[id].num.is_none()).collect();
     if roots.is_empty() {
         return Graph::default();
     }
     let used = live.iter().fold(0, |m, id| m | bodies[id].classes | bodies[id].news);
     let news = live.iter().fold(0, |m, id| m | bodies[id].news);
+    let maths: BTreeSet<(u16, &str)> = live.iter().filter_map(|id| bodies[id].num.as_ref()).flat_map(|n| n.maths.iter().copied()).collect();
+    let math = plan.gidx.iter().find(|(sid, _)| name(view, u32::from(**sid)) == Some(b"Math")).map(|x| *x.1);
+    let Some(math) = math.or(maths.is_empty().then_some(0)) else { return Graph::default() };
+    let inherits: BTreeSet<(usize, usize, u16)> = live.iter().filter_map(|id| bodies[id].num.as_ref()).flat_map(|n| n.inherits.iter().copied()).collect();
     let nf = plan.classes.iter().map(|c| c.fields.len()).max().unwrap_or(0).max(1);
     let fixed = (0..plan.classes.len()).filter(|&c| plan.fixed(c)).fold(0u32, |m, c| m | 1 << c);
     let mut defaults = Vec::new();
@@ -153,19 +159,24 @@ fn emit(
     let list_or = |items: Vec<String>, fallback: &str| {
         if items.is_empty() { fallback.to_owned() } else { items.join(",") }
     };
+    let inits: BTreeSet<u32> = live.iter().filter_map(|id| bodies[id].num.as_ref()).flat_map(|n| n.inits.iter().copied()).collect();
     let methods: Vec<(usize, u16, u32)> = plan
         .classes
         .iter()
         .enumerate()
-        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1)).map(move |m| (c, m.0, m.1)))
+        .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1) || inits.contains(&m.1)).map(move |m| (c, m.0, m.1)))
         .collect();
+    // Words checked per class: its prototype and instance shape, the forwarding call in its
+    // constructor, and two for each property on the path to it.
+    let levels = plan.classes.iter().map(|c| c.path.len() - 1).max().unwrap_or(0);
+    let cs = 7 + 2 * levels;
     // Dependency indices in the generated tables are uint16_t.
-    if nc * 7 + gtab.len() + methods.len() + defaults.len() > usize::from(u16::MAX)
+    if nc * (cs + 1) + gtab.len() + methods.len() + defaults.len() + 2 * inherits.len() + maths.len() > usize::from(u16::MAX)
         || view.header.num_functions > u32::from(u16::MAX)
     {
         return Graph::default();
     }
-    let observes_args = live.iter().any(|id| plan.varargs.get(id).is_some_and(|va| va.is_args));
+    let observes_args = live.iter().any(|id| plan.varargs.get(id).is_some_and(|va| va.is_args) || args_of(&bodies[id]) != 0);
     let _ = writeln!(out, "#define TY_ARGS {}u", u8::from(observes_args));
     let mut offsets = vec![0];
     for class in &plan.classes {
@@ -176,21 +187,27 @@ fn emit(
         "
 /* @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt */
 typedef struct {{ uint32_t v, st, b, pad; }} TyRet;
-enum {{ TY_NC={nc}, TY_NG={ng}, TY_NM={nm}, TY_NF={nf}, TY_ND={nd}, TY_NX={nx} }};
+enum {{ TY_PL={levels}, TY_CS={cs}, TY_NC={nc}, TY_NG={ng}, TY_NM={nm}, TY_NF={nf}, TY_ND={nd}, TY_NX={nx}, TY_NH={nh}, TY_NMF={nmf} }};
 /* Kind of each global after the class ones: 1 constant, 2 function, 3 variable, 255 unused. */
 static const uint8_t ty_gkind[TY_NG+1]={{{gkind}}};
 #define TY_USED {used}u
 #define TY_FIXED {fixed}u
 #define TY_NEW {news}u
 /* Globals the tier depends on: the one holding each class constructor, then those typed code
-   reads or writes. A constructor stored as `G.N` is property `ty_nsid[c]` of global `G`. */
+   reads or writes. A constructor stored as `G.N` is property `ty_nsid[c][0]` of global `G`, and
+   so on for the `ty_plen[c]` properties of a longer path. `ty_fwd[c]` is the method that the
+   constructor only forwards to, if there is one. */
 static const uint16_t ty_gsid[TY_NG+1]={{{gsid}}};
-static const uint16_t ty_nsid[TY_NC+1]={{{nsid}}};
+static const uint16_t ty_nsid[TY_NC+1][TY_PL+1]={{{nsid}}};
+static const uint8_t ty_plen[TY_NC+1]={{{plen}}};
+static const uint32_t ty_fwd[TY_NC+1]={{{fwd}}};
 static const uint16_t ty_psid[TY_NC+1]={{{psid}}};
 static const uint8_t ty_base[TY_NC+1]={{{base}}};
 /* Fields added after construction: with a prototype default, and without. */
 static const struct {{ uint8_t cls, k; uint16_t sid; }} ty_dk[TY_ND+1]={{{dk}{{0,0,0}}}};
 static const struct {{ uint16_t cls, sid; }} ty_xk[TY_NX+1]={{{xk}{{0,0}}}};
+/* Names that class `cls` gets from the prototype of `up`. */
+static const struct {{ uint16_t cls, up, sid; }} ty_inh[TY_NH+1]={{{inh}{{0,0,0}}}};
 /* Every string the tier looks up by name, interned once at the first entry. */
 static const uint16_t ty_atoms[]={{{atoms}0}};
 static int ty_interned;
@@ -212,12 +229,19 @@ static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
 /* Witnesses: every heap word the last full check relied on and the value it had. A root's
    entry rereads only the ones its call tree depends on (`ty_dep_<fn>`). */
-enum {{ TY_NW=TY_NG+6*TY_NC+TY_NM+TY_ND+1 }};
+enum {{ TY_NW=TY_NG+TY_CS*TY_NC+TY_NM+TY_ND+2*TY_NH+2+TY_NMF, TY_MW=TY_NG+TY_CS*TY_NC+TY_NM+TY_ND+2*TY_NH }};
+/* Functions of `Math`, global TY_MG, that numbers in registers are passed to. */
+enum {{ {mf}TY_MG={math} }};
+static const struct {{ uint32_t sid, bid; }} ty_mf[TY_NMF+1]={{{mb}{{0,0}}}};
 static uint32_t ty_wa[TY_NW], ty_wv[TY_NW], ty_gobj, ty_gov, ty_prslot[TY_NC+1];
 static uint64_t ty_prkey[TY_NC+1];
 static int ty_ok;
-static uint32_t ty_nslot[TY_NC+1], ty_dslot[TY_ND+1], ty_pd[TY_NC+1][TY_NF];
-static uint64_t ty_nkey[TY_NC+1];
+static uint32_t ty_nslot[TY_NC+1][TY_PL+1], ty_dslot[TY_ND+1], ty_pd[TY_NC+1][TY_NF];
+static uint64_t ty_nkey[TY_NC+1][TY_PL+1];
+/* Last shape seen at each read of a property of an object of unknown class, inverted so that 0 is
+   none, and the slot there. */
+typedef struct {{ uint32_t nshape, slot; }} TnSite;
+static TnSite tn_site[{nsites}];
 /* Allocation: final constructor shape, prototype and inline capacity, per class. */
 static uint32_t ty_cs[TY_NC+1], ty_cp[TY_NC+1], ty_cc[TY_NC+1], ty_xpv[TY_NC+1], ty_pv[TY_NC+1];
 static uint8_t ty_xok[TY_NC+1], ty_iok[TY_NC+1];
@@ -228,11 +252,6 @@ static uint8_t ty_xok[TY_NC+1], ty_iok[TY_NC+1];
 static uint8_t ty_map[TY_MAP], ty_ec[TY_NE], ty_sl[TY_NE][TY_NF], ty_ad[TY_NE][TY_NF];
 static uint16_t ty_en[TY_NE];
 static uint32_t ty_sh[TY_NE], ty_ne = 1;
-/* Four recently used shapes per family class, as masked-header key and tolerance (like
-   `ty_s`) plus slots: typed functions load them into locals and compare in registers. */
-static uint64_t ty_hs[TY_NC+1][4], ty_hk[TY_NC+1][4];
-static uint8_t ty_hl[TY_NC+1][4][TY_NF];
-static uint32_t ty_hr[TY_NC+1];
 /* Typed calls stop nesting at this frame. */
 static CallFrame *ty_top;
 ",
@@ -242,17 +261,27 @@ static CallFrame *ty_top;
         nm = methods.len(),
         gsid = list_or(plan.classes.iter().map(|c| c.path[0]).chain(gtab.iter().map(|g| g.0)).chain([0]).map(|s| s.to_string()).collect(), "0"),
         psid = list_or(plan.classes.iter().map(|c| c.proto_sid).chain([0]).map(|s| s.to_string()).collect(), "0"),
-        nsid = list_or(plan.classes.iter().map(|c| c.path.get(1).copied().unwrap_or(0)).chain([0]).map(|s| s.to_string()).collect(), "0"),
+        nsid = list_or(plan.classes.iter().map(|c| format!("{{{}}}", c.path[1..].iter().map(|s| format!("{s},")).collect::<String>() + "0")).map(|s| s.replace(",0}", "}")).chain(["{0}".to_owned()]).collect(), "{0}"),
+        plen = list_or(plan.classes.iter().map(|c| c.path.len() - 1).chain([0]).map(|s| s.to_string()).collect(), "0"),
+        fwd = list_or(plan.forwarding(all).into_iter().chain([u32::MAX]).map(|f| format!("{f}u")).collect(), "0"),
+        nsites = sites.count + 1,
         base = list_or(plan.classes.iter().map(|c| c.base).chain([0]).map(|s| s.to_string()).collect(), "0"),
         atoms = plan
             .classes
             .iter()
             .flat_map(|c| c.path.iter().copied().chain([c.proto_sid]).chain(c.fields.iter().map(|f| f.1)).chain(c.methods.values().map(|m| m.0)))
             .chain(gtab.iter().map(|g| g.0))
+            .chain(sites.sids.iter().copied())
+            .chain(maths.iter().map(|m| m.0))
             .map(|s| format!("{s},"))
             .collect::<String>(),
         nd = defaults.len(),
         nx = extras.len(),
+        nh = inherits.len(),
+        nmf = maths.len(),
+        mf = maths.iter().enumerate().map(|(k, m)| format!("TY_MF_{}={k},", m.0)).collect::<String>(),
+        mb = maths.iter().map(|m| format!("{{{},{}}},", m.0, m.1)).collect::<String>(),
+        inh = inherits.iter().map(|(c, p, sid)| format!("{{{c},{p},{sid}}},")).collect::<String>(),
         dk = defaults.iter().map(|d| format!("{d},")).collect::<String>(),
         xk = extras.iter().map(|x| format!("{x},")).collect::<String>(),
         gval = list_or(
@@ -274,7 +303,7 @@ static CallFrame *ty_top;
     loop {
         let mut changed = false;
         for id in live.iter().filter(|&id| !plan.cyclic.contains(id)) {
-            let n = 1 + bodies[id].callees.iter().filter_map(|c| chain.get(c)).max().copied().unwrap_or(0);
+            let n = 1 + bodies[id].callees.iter().filter_map(|c| chain.get(c)).max().copied().unwrap_or(0).max(bodies[id].num.as_ref().map_or(0, |n| n.depth));
             changed |= chain.insert(*id, n) != Some(n);
         }
         if !changed { break; }
@@ -294,14 +323,20 @@ static CallFrame *ty_top;
             let n = class.fields.iter().skip(class.base).filter(|f| class.defaults.contains(f.0)).count();
             if tree.iter().any(|f| (bodies[f].classes | bodies[f].news | bodies[f].insts) >> c & 1 == 1) {
                 deps.insert(c);
-                deps.extend((if class.path.len() == 1 { 1..5 } else { 0..6 }).map(|j| ng + 6 * c + j));
-                deps.extend((0..n).map(|j| ng + 6 * nc + nm + d + j));
+                let fwd = if tree.iter().any(|f| bodies[f].news >> c & 1 == 1) && class.init != class.ctor { 4..7 } else { 4..4 };
+                deps.extend((0..4).chain(fwd).chain(7..7 + 2 * (class.path.len() - 1)).map(|j| ng + cs * c + j));
+                deps.extend((0..n).map(|j| ng + cs * nc + nm + d + j));
             }
             if used >> c & 1 == 1 {
                 d += n;
             }
         }
-        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 6 * nc + k));
+        let up = ng + cs * nc + nm + defaults.len();
+        let at = up + 2 * inherits.len();
+        let used: BTreeSet<usize> = tree.iter().filter_map(|f| bodies[f].num.as_ref()).flat_map(|n| &n.maths).filter_map(|m| maths.iter().position(|x| x == m)).collect();
+        deps.extend(used.iter().flat_map(|k| [at, at + 1, at + 2 + k]));
+        deps.extend(inherits.iter().enumerate().filter(|(_, h)| tree.iter().any(|f| bodies[f].num.as_ref().is_some_and(|n| n.inherits.contains(h)))).flat_map(|(k, _)| [up + 2 * k, up + 2 * k + 1]));
+        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2) || tree.iter().any(|f| bodies[f].num.as_ref().is_some_and(|n| n.inits.contains(&m.2)))).map(|(k, _)| ng + cs * nc + k));
         deps
     };
     if any_dyn {
@@ -335,6 +370,9 @@ static CallFrame *ty_top;
         );
     }
     out.push_str(RUNTIME);
+    if live.iter().any(|id| bodies[id].num.is_some()) {
+        out.push_str(include_str!("typed_num.c"));
+    }
     if plan.use_ctx {
         let rnf = cert.map_or(0, |(cp, _)| cp.root_nf);
         if rnf > 0 {
@@ -399,6 +437,10 @@ static CallFrame *ty_top;
     };
     let ctx_sig = if plan.use_ctx { "TyCtx * __restrict, " } else { "" };
     for &id in &live {
+        if bodies[&id].num.is_some() {
+            let _ = writeln!(out, "{};", proto(id, &bodies[&id], is_pure_leaf(id, 40)));
+            continue;
+        }
         let l_ty = ty_link(id, true);
         let l_tg = ty_link(id, false);
         let sig = if plan.is_var_abi(id, all[id as usize].as_ref().unwrap()) {
@@ -420,6 +462,10 @@ static CallFrame *ty_top;
     // good at the first comparison the lean code cannot decide.
     // @ref LLP 0024#113-lean-and-general-copies — code size beats check count
     for &id in &live {
+        if bodies[&id].num.is_some() {
+            out.push_str(&define(id, &bodies[&id], is_pure_leaf(id, 40), root_set.contains(&id)));
+            continue;
+        }
         let l_ty = ty_link(id, true);
         let l_tg = ty_link(id, false);
         let link_pat = format!("TY_LINK_{id}");
@@ -459,7 +505,7 @@ static CallFrame *ty_top;
     let live_copies = || copies.iter().filter(|(id, _)| live.contains(id));
     for (id, _) in live_copies() {
         let _ = writeln!(out, "IBEX_AOT_FN_LINK int32_t {prefix}_resume_{id}(VmState *, CallFrame *, uint64_t *);");
-        if all[*id as usize].as_ref().unwrap().has_loops {
+        if all[*id as usize].as_ref().unwrap().has_loops && bodies[id].num.is_none() {
             let _ = writeln!(out, "IBEX_AOT_FN_LINK int32_t {prefix}_loop_{id}(VmState *, CallFrame *, uint64_t *);");
         }
     }
@@ -468,6 +514,15 @@ static CallFrame *ty_top;
         let _ = writeln!(out, "    case {id}: return {prefix}_resume_{id}(vm, f, ret);");
     }
     out.push_str("    }\n    __builtin_unreachable();\n}\n");
+    let again: Vec<(usize, u32)> = roots.iter().copied().enumerate().filter(|(_, id)| bodies[id].num.is_some()).collect();
+    for (_, id) in &again {
+        let _ = writeln!(out, "static int32_t ty_again_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);");
+    }
+    out.push_str("static int32_t ty_reenter(VmState *vm, CallFrame *f, uint64_t *ret) {\n    (void)ret;\n    if(!TY_LOCK()){vm->funcs[f->fn_id].init_data=TY_REFILL;return INT32_MIN;}\n    uint64_t fuel=ty_fuel(vm); int32_t st=INT32_MIN;\n    switch(f->fn_id){\n");
+    for (r, id) in &again {
+        let _ = writeln!(out, "    case {id}: ty_cur=&ty_stat[{r}]; ty_cur->misses=0u; st=ty_again_{id}(vm,f,ret); break;");
+    }
+    out.push_str("    }\n    ty_settle(&vm->funcs[f->fn_id],st,ty_fuel(vm)-fuel);\n    TY_UNLOCK();\n    return st;\n}\n");
     for (_, (text, _)) in live_copies() {
         out.push_str(text);
     }
@@ -494,19 +549,33 @@ static CallFrame *ty_top;
             deps.len()
         );
         let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
+        // A full nursery has no room for fractional arguments. It is no wrong guess, so the next call tries again.
+        // As many arguments as entry takes: more than that, and it refuses anyway.
+        let params = if plan.varargs.contains_key(&id) { let lim = fa.meta.num_regs.min(16); format!("(fp->argc<{lim}u?fp->argc:{lim}u)") } else { fa.meta.num_params.to_string() };
+        // A pass of a loop costs one unit of fuel. The price of an entry was measured on walks of up to 16 instructions.
+        let pass = fa.insts.iter().filter_map(|i| {
+            let top = fa.insts.binary_search_by_key(&i.op.jump_target().filter(|&t| t <= i.pc)?, |j| j.pc).ok()?;
+            Some(fa.insts[top..].iter().take_while(|j| j.pc <= i.pc).count() / 8)
+        }).min().unwrap_or(1).clamp(1, 8);
         let _ = writeln!(
             out,
             "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
-    if(!TY_LOCK())return INT32_MIN;
+    if(ty_no_room(vm,fp->regs,{params})||!TY_LOCK())return INT32_MIN;
     uint64_t fuel=ty_fuel(vm);
     ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    ty_settle(&vm->funcs[{id}],st,ty_fuel(vm)-fuel);
+    ty_settle(&vm->funcs[{id}],st,(ty_fuel(vm)-fuel)*{pass}u);
     TY_UNLOCK();
     return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"
         );
+        if bodies[&id].num.is_some() {
+            let class = plan.classes.iter().position(|c| c.methods.values().any(|m| m.1 == id)).expect("a method");
+            let args = tree.iter().fold(0, |m, f| m | args_of(&bodies[f]));
+            out.push_str(&entry(plan, id, args, class));
+            continue;
+        }
         let is_var = plan.is_var_abi(id, fa);
         let ctx_setup = if plan.use_ctx {
             let root_tv_expr = if !is_var && plan.owner.get(&id).copied() == plan.root_cls && plan.root_cls.is_some() {
@@ -571,7 +640,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                     "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[16]; uint32_t argc=fp->argc;
     if(argc>{lim}u||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}))return INT32_MIN;
-    for(uint32_t i=0;i<argc;i++)if(!pack_sv_noalloc(fp->regs[i],&a[i]))return INT32_MIN;
+    for(uint32_t i=0;i<argc;i++)if(!try_pack_sv_fast(vm,vm->cage_base,fp->regs[i],&a[i]))return INT32_MIN;
     {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,argc):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,argc);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
@@ -580,7 +649,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                 );
             } else {
                 let np = fa.meta.num_params.max(1);
-                let args: String = (0..fa.meta.num_params).map(|k| format!("||!pack_sv_noalloc(fp->regs[{k}],&a[{k}])")).collect();
+                let args: String = (0..fa.meta.num_params).map(|k| format!("||!try_pack_sv_fast(vm,vm->cage_base,fp->regs[{k}],&a[{k}])")).collect();
                 let _ = writeln!(
                     out,
                     "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
@@ -596,7 +665,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
             }
             continue;
         }
-        let args: String = (0..fa.meta.num_params).map(|k| format!("||!pack_sv_noalloc(fp->regs[{k}],&a[{k}])")).collect();
+        let args: String = (0..fa.meta.num_params).map(|k| format!("||!try_pack_sv_fast(vm,vm->cage_base,fp->regs[{k}],&a[{k}])")).collect();
         let mut pchecks = String::new();
         if let Some(pfs) = plan.param_facts.get(&id) {
             for (k, &m) in pfs.iter().enumerate() {
@@ -678,72 +747,6 @@ fn unroll_self(code: &str, id: u32, ok: bool) -> String {
     }
     let inner = code.replacen(&head, &format!("IBEX_ALWAYS_INLINE TyRet TYI_{id}("), 1);
     format!("{inner}{head}{}", code[head.len()..].replace(&call, &format!("TYI_{id}(")))
-}
-
-/// For closure calls whose callee was just read from a cell: the function a `StoreCell` in the
-/// module puts into that cell, followed through upvalues to the function that created it.
-/// Only a guess, checked against the closure at the call.
-pub(crate) fn cell_guesses(all: &[Option<FuncAnalysis>]) -> BTreeMap<(u32, usize), u32> {
-    use crate::analyze::{DecodedOp::*, op_use_def};
-    fn def(fa: &FuncAnalysis, reg: u8) -> Option<crate::analyze::DecodedOp> {
-        let mut defs = fa.insts.iter().filter(|i| op_use_def(i.op, fa.meta.num_regs).1.contains(reg));
-        defs.next().map(|i| i.op).filter(|_| defs.next().is_none())
-    }
-    fn held(all: &[Option<FuncAnalysis>], fa: &FuncAnalysis, cell: u8, depth: usize) -> Option<u32> {
-        let up = |idx: u8| {
-            // The function that creates `fa`'s closure, and the register it passes as upvalue.
-            all.iter().flatten().find_map(|p| {
-                p.insts.iter().enumerate().find_map(|(at, i)| match i.op {
-                    NewClosure1 { fn_id, uv, .. } if u32::from(fn_id) == fa.fn_id && idx == 0 => Some((p, uv)),
-                    NewClosure { dst, fn_id, .. } if u32::from(fn_id) == fa.fn_id => p.insts[at..].iter().find_map(|s| match s.op {
-                        SetClosureUpval { cl, idx: j, val } if cl == dst && j == idx => Some((p, val)),
-                        _ => None,
-                    }),
-                    _ => None,
-                })
-            })
-        };
-        if depth > 8 {
-            return None;
-        }
-        match def(fa, cell)? {
-            NewCell { .. } => {
-                // What each store puts into the cell: the closure created just before it.
-                let mut stored = fa.insts.iter().enumerate().filter_map(|(at, i)| match i.op {
-                    StoreCell { cell: c, val } if c == cell => {
-                        let made = fa.insts[..at].iter().rev().find(|p| op_use_def(p.op, fa.meta.num_regs).1.contains(val));
-                        Some(match made.map(|p| p.op) {
-                            Some(NewClosure { fn_id, .. } | NewClosure1 { fn_id, .. }) => u32::from(fn_id),
-                            _ => u32::MAX,
-                        })
-                    }
-                    _ => None,
-                });
-                stored.next().filter(|&f| f != u32::MAX && stored.all(|g| g == f))
-            }
-            GetUpval { idx, .. } => up(idx).and_then(|(p, r)| held(all, p, r, depth + 1)),
-            GetUpvals { dst, start, .. } => up(start + (cell - dst)).and_then(|(p, r)| held(all, p, r, depth + 1)),
-            _ => None,
-        }
-    }
-    let mut out = BTreeMap::new();
-    for fa in all.iter().flatten() {
-        for (pos, i) in fa.insts.iter().enumerate() {
-            let (Call { base: callee, .. } | Call0 { callee, .. } | Call1 { callee, .. } | Call2 { callee, .. } | Call3 { callee, .. }) = i.op else {
-                continue;
-            };
-            // The read of the cell must be the callee's last definition in this block, whose
-            // first instruction carries the label.
-            let block = fa.insts[..pos].iter().rposition(|p| fa.label_pcs.contains(&p.pc)).unwrap_or(0);
-            let read = fa.insts[block..pos].iter().rev().find(|p| op_use_def(p.op, fa.meta.num_regs).1.contains(callee));
-            if let Some(LoadCell { cell, .. }) = read.map(|p| p.op)
-                && let Some(f) = held(all, fa, cell, 0)
-            {
-                out.insert((fa.fn_id, pos), f);
-            }
-        }
-    }
-    out
 }
 
 /// A value a constructor stores: its `k`-th argument or a constant `SmallValue`.
@@ -1095,6 +1098,9 @@ pub(crate) fn helpers(
     let usable = |fa: &FuncAnalysis| compiled[fa.fn_id as usize] && !(fa.has_loops && special_loop(fa));
     let mut classes = closed_world::classes(view, &all);
     if classes.len() > 30 {
+        closed_world::drop_literal(&mut classes);
+    }
+    if classes.len() > 30 {
         return Graph::default();
     }
     for c in &mut classes {
@@ -1199,8 +1205,9 @@ pub(crate) fn helpers(
     }
     let cyclic: BTreeSet<u32> = all_ids(&owner, &plain, &closures).into_iter().collect();
     let mut gidx = BTreeMap::new();
-    for id in all_ids(&owner, &plain, &closures) {
-        let fa = all[id as usize].as_ref().unwrap();
+    let methods: BTreeSet<u32> = classes.iter().flat_map(|c| c.methods.values().map(|m| m.1).chain([c.ctor, c.init])).chain(all_ids(&owner, &plain, &closures)).collect();
+    for id in methods {
+        let Some(fa) = &all[id as usize] else { continue };
         for i in &fa.insts {
             if let GetGlobalById { atom, .. } | PutGlobalById { atom, .. } = i.op {
                 let k = classes.len() + gidx.len();
@@ -1220,7 +1227,7 @@ pub(crate) fn helpers(
         owner,
         plain,
         closures,
-        guesses: cell_guesses(&all),
+        guesses: crate::typed_cells::cell_guesses(&all),
         varargs,
         num_regs,
         num_params,
@@ -1235,7 +1242,13 @@ pub(crate) fn helpers(
         use_ctx: false,
         root_cls: None,
         inits,
+        num: BTreeMap::new(),
     };
+    let mut sites = Sites::default();
+    let num = plan.num_bodies(&all, &types, &mut sites, usable);
+    let num_cyclic = std::mem::take(&mut plan.cyclic);
+    plan.cyclic.extend(all_ids(&plan.owner, &plan.plain, &plan.closures));
+    plan.owner.retain(|id, _| !num.contains_key(id));
     let mut bodies: BTreeMap<u32, Body>;
     loop {
         bodies = BTreeMap::new();
@@ -1326,6 +1339,7 @@ pub(crate) fn helpers(
         })
         .collect();
     plan.cyclic = cyclic;
+    plan.cyclic.extend(num_cyclic);
     plan.batch_need = compute_batch_need(&bodies, &all, &plan.cyclic);
     let roots: Vec<u32> = bodies
         .keys()
@@ -1409,6 +1423,8 @@ pub(crate) fn helpers(
         .into_iter()
         .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
         .collect();
+    let roots: Vec<u32> = num.keys().copied().filter(|&id| all[id as usize].as_ref().unwrap().has_loops).chain(roots).collect();
+    bodies.extend(num);
     if roots.is_empty() {
         return Graph::default();
     }
@@ -1419,6 +1435,9 @@ pub(crate) fn helpers(
         .map(|(&id, b)| {
             let mut text = copy(id, Start::Exits(b.exits.clone()));
             let mut cost = text.len();
+            if b.num.is_some() {
+                return (id, (loop_back(&text, prefix, id), cost));
+            }
             let headers = crate::emit::loop_headers(all[id as usize].as_ref().unwrap());
             if !headers.is_empty() {
                 let loops = copy(id, Start::Headers(headers));
@@ -1434,7 +1453,7 @@ pub(crate) fn helpers(
         let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));
         cp.tree.iter().map(body).collect()
     });
-    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().zip(cbodies.as_ref()))
+    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().zip(cbodies.as_ref()), &sites)
 }
 
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
@@ -1444,7 +1463,9 @@ fn affordable(bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usiz
     // Each predicted cell target is already an edge in Body::callees.
     // Other live functions remain available to the checked
     // dispatch. Calls outside this set leave at the original call PC.
-    let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
+    // With numbers in registers, only a root has a second copy.
+    let twice: BTreeSet<u32> = roots.iter().copied().collect();
+    let cost_of = |f: &u32| if bodies[f].num.is_some() && !twice.contains(f) { 1 } else { 2 } * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
     // Put call chains before independent loops. Stable ordering keeps
     // equally connected roots in module order.
     let mut roots = roots;

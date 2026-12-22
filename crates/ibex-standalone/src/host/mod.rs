@@ -284,8 +284,9 @@ impl CliHostHandle {
             if !progressed {
                 let (nursery_dirty, _ext_live, ext_allocs, _major_gcs) = vm.reclaim_telemetry();
                 let ext_delta = ext_allocs.saturating_sub(self.last_idle_ext_epoch.get());
-                let armed = nursery_dirty >= IDLE_RECLAIM_THRESHOLD_BYTES
+                let collect = nursery_dirty >= IDLE_RECLAIM_THRESHOLD_BYTES
                     || ext_delta >= IDLE_RECLAIM_THRESHOLD_BYTES as u64;
+                let armed = collect || vm.heap.retained_old_bytes() > 0;
                 let ev = if armed {
                     let now = Instant::now();
                     let since = self.idle_since.get().unwrap_or_else(|| {
@@ -294,7 +295,10 @@ impl CliHostHandle {
                     });
                     let elapsed = now.duration_since(since);
                     if elapsed >= IDLE_RECLAIM_DELAY {
-                        let _ = vm.collect_major();
+                        if collect {
+                            let _ = vm.collect_major();
+                        }
+                        vm.heap.release_old_pages();
                         purge_allocator_pages();
                         let (_, _, new_ext_allocs, _) = vm.reclaim_telemetry();
                         self.last_idle_ext_epoch.set(new_ext_allocs);

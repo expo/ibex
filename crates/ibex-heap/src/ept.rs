@@ -445,7 +445,7 @@ impl Heap {
         let old_start = if self.old_in_b { self.old_b_start } else { self.old_a_start };
         for (start, end) in [
             (8u32, self.template_ptr),
-            (self.nursery_start, self.nursery_ptr),
+            (self.young_start(), self.nursery_ptr),
             (old_start, self.old_ptr),
         ] {
             let mut off = start;
