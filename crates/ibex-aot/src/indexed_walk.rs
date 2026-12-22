@@ -33,7 +33,133 @@ fn supported(op: DecodedOp) -> bool {
     )
 }
 
+// @ref LLP 0004#indexed-buffer-walks — integer shadows are exact JS Numbers,
+// including the sign of zero. A missing fact always selects the double path.
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: i128,
+    hi: i128,
+}
+
+type Integers = BTreeMap<u8, Bounds>;
+
+impl Bounds {
+    const WORD: Self = Self {
+        lo: i32::MIN as i128,
+        hi: u32::MAX as i128,
+    };
+
+    fn constant(n: impl Into<i128>) -> Self {
+        let n = n.into();
+        Self { lo: n, hi: n }
+    }
+
+    fn exact(lo: i128, hi: i128) -> Option<Self> {
+        // Even a product of two prior bounds fits in the compiler's i128.
+        // Only emit operations whose result fits in both int64_t and binary64.
+        (lo >= -(1 << 53) && hi <= 1 << 53).then_some(Self { lo, hi })
+    }
+}
+
+fn integer_expr(op: DecodedOp, facts: &Integers) -> Option<(u8, Bounds, String)> {
+    let get = |r| facts.get(&r).copied();
+    let result = match op {
+        LoadZero(dst) => (dst, Bounds::constant(0), "0".into()),
+        LoadI8 { dst, imm } => (dst, Bounds::constant(imm), imm.to_string()),
+        LoadI32 { dst, imm } => (dst, Bounds::constant(imm), imm.to_string()),
+        Mov { dst, src } => (dst, get(src)?, format!("wi{src}")),
+        AddI8N { dst, src, imm } => {
+            let v = get(src)?;
+            let d = i128::from(imm);
+            (
+                dst,
+                Bounds::exact(v.lo + d, v.hi + d)?,
+                format!("wi{src} + ({imm})"),
+            )
+        }
+        Add { dst, a, b } | AddN { dst, a, b } | Sub { dst, a, b } => {
+            let (x, y) = (get(a)?, get(b)?);
+            if matches!(op, Sub { .. }) {
+                (
+                    dst,
+                    Bounds::exact(x.lo - y.hi, x.hi - y.lo)?,
+                    format!("wi{a} - wi{b}"),
+                )
+            } else {
+                (
+                    dst,
+                    Bounds::exact(x.lo + y.lo, x.hi + y.hi)?,
+                    format!("wi{a} + wi{b}"),
+                )
+            }
+        }
+        Mul { dst, a, b } => {
+            let (x, y) = (get(a)?, get(b)?);
+            // A positive scale cannot create negative zero.
+            let (v, k) = if y.lo == y.hi && y.lo > 0 {
+                (x, y.lo)
+            } else if x.lo == x.hi && x.lo > 0 {
+                (y, x.lo)
+            } else {
+                return None;
+            };
+            (
+                dst,
+                Bounds::exact(v.lo * k, v.hi * k)?,
+                format!("wi{a} * wi{b}"),
+            )
+        }
+        Mod { dst, a, b } => {
+            let (x, y) = (get(a)?, get(b)?);
+            // A negative multiple has a negative-zero JS remainder.
+            if x.lo < 0 || y.lo <= 0 {
+                return None;
+            }
+            (
+                dst,
+                Bounds {
+                    lo: 0,
+                    hi: x.hi.min(y.hi - 1),
+                },
+                format!("wi{a} % wi{b}"),
+            )
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn merge(target: &mut Option<Integers>, incoming: &Integers) {
+    if let Some(target) = target {
+        target.retain(|r, v| {
+            let Some(other) = incoming.get(r) else {
+                return false;
+            };
+            v.lo = v.lo.min(other.lo);
+            v.hi = v.hi.max(other.hi);
+            true
+        });
+    } else {
+        *target = Some(incoming.clone());
+    }
+}
+
+fn guard_word(out: &mut String, r: u8, top: usize) {
+    let _ = writeln!(
+        out,
+        "      if (!(w{r} >= INT32_MIN && w{r} <= UINT32_MAX)) goto walk_restore_{top};\n      wi{r} = (int64_t)w{r};\n      if (f64_to_u64((double)wi{r}) != f64_to_u64(w{r})) goto walk_restore_{top};"
+    );
+}
+
+#[derive(Default)]
+struct IntegerPlan {
+    keys: std::collections::BTreeSet<usize>,
+    writes: BTreeMap<usize, (u8, String)>,
+    recheck: RegSet,
+}
+
 pub(crate) struct Walk {
+    index_regs: RegSet,
     entry: usize,
     initial: RegSet,
     loop_arrays: RegSet,
@@ -148,6 +274,7 @@ impl Walk {
             return None;
         }
         Some(Self {
+            index_regs: loaded.intersect(indices).intersect(live),
             entry,
             initial: initial.intersect(live),
             loop_arrays,
@@ -206,7 +333,77 @@ impl Walk {
         }
     }
 
-    fn edge(&self, fa: &FuncAnalysis, from: usize, to: usize) -> String {
+    // Prove integer inputs afresh each turn. Forward edges intersect facts,
+    // while the single backedge has to re-establish the header contract.
+    fn integer_plan(&self, fa: &FuncAnalysis, index_arrays: RegSet) -> IntegerPlan {
+        let mut plan = IntegerPlan::default();
+        let mut before = vec![None; self.active.len()];
+        before[0] = Some(self.index_regs.iter().map(|r| (r, Bounds::WORD)).collect());
+        for i in self.top..=self.back {
+            let Some(mut facts) = before[i - self.top].take() else {
+                continue;
+            };
+            let op = fa.insts[i].op;
+            let mut expr = integer_expr(op, &facts);
+            if let GetByVal { obj, key, dst } = op {
+                let integer_key = facts.contains_key(&key);
+                if integer_key {
+                    plan.keys.insert(i);
+                    // The load succeeds only for an in-bounds subscript.
+                    facts.insert(
+                        key,
+                        Bounds {
+                            lo: 0,
+                            hi: u32::MAX as i128,
+                        },
+                    );
+                }
+                if index_arrays.contains(obj) {
+                    let idx = if integer_key {
+                        format!("wi{key}")
+                    } else {
+                        format!("(uint32_t)w{key}")
+                    };
+                    let p = format!("data{obj} + (size_t)({idx}) * 4u");
+                    expr = Some((
+                        dst,
+                        Bounds::WORD,
+                        format!("(kind{obj} == 5u ? (int64_t)rd_i32({p}) : (int64_t)rd_u32({p}))"),
+                    ));
+                }
+            }
+            if let Some((dst, range, text)) = expr {
+                facts.insert(dst, range);
+                plan.writes.insert(i, (dst, text));
+            } else {
+                for dst in op_use_def(op, fa.meta.num_regs).1.iter() {
+                    facts.remove(&dst);
+                }
+            }
+            if i == self.back {
+                for r in self.index_regs.iter() {
+                    if !facts
+                        .get(&r)
+                        .is_some_and(|v| v.lo >= Bounds::WORD.lo && v.hi <= Bounds::WORD.hi)
+                    {
+                        plan.recheck.insert(r);
+                    }
+                }
+            }
+            for j in op_normal_succs(op, i, fa.insts.len(), &fa.pc_to_idx)
+                .into_iter()
+                .flatten()
+            {
+                if i < j && j <= self.back && self.active[j - self.top] {
+                    merge(&mut before[j - self.top], &facts);
+                }
+            }
+        }
+        plan
+    }
+
+    fn edge(&self, ctx: &EmitCtx<'_>, from: usize, to: usize) -> String {
+        let fa = ctx.fa;
         let top = self.top;
         if from == self.back && to == top {
             return format!("goto walk_commit_{top};");
@@ -224,7 +421,11 @@ impl Walk {
             {
                 op = fa.insts[index].op;
             }
-            if let Ret(r) = op {
+            // An exit-only capture may first be decoded at the ordinary Ret.
+            // Replay the final turn so that decode runs before reading it.
+            if let Ret(r) = op
+                && !ctx.lazy.contains_key(&r)
+            {
                 let val = if self.numbers.contains(r) {
                     format!("f64_to_u64(w{r})")
                 } else {
@@ -240,6 +441,15 @@ impl Walk {
 
     pub(crate) fn emit(&self, out: &mut String, ctx: &EmitCtx<'_>) {
         let fa = ctx.fa;
+        // A capture used only by the prefix may be absent from entry liveness.
+        // Leave its first use and decode together on the ordinary path.
+        if self.entry != self.top
+            && ctx.lazy.keys().any(|&r| {
+                self.numbers.contains(r) || self.arrays.contains(r) || self.pow.contains(r)
+            })
+        {
+            return;
+        }
         let prefix = ctx.prefix;
         let top = self.top;
         let _ = writeln!(
@@ -259,6 +469,7 @@ impl Walk {
             );
         }
         let index_arrays = self.index_arrays(fa);
+        let integers = self.integer_plan(fa, index_arrays);
         for r in self.arrays.iter() {
             let _ = writeln!(
                 out,
@@ -275,6 +486,13 @@ impl Walk {
             } else {
                 let _ = writeln!(out, "      if (kind{r} != 8u) goto walk_end_{top};");
             }
+        }
+        let mut shadows = self.index_regs;
+        for (dst, _) in integers.writes.values() {
+            shadows.insert(*dst);
+        }
+        for r in shadows.iter() {
+            let _ = writeln!(out, "      int64_t wi{r};");
         }
         for r in self.numbers.iter() {
             if self.inputs.contains(r) {
@@ -298,8 +516,12 @@ impl Walk {
                 }
                 let _ = writeln!(
                     out,
-                    "      unsigned turns = 0u, limit = budget-1u < 256u ? budget-1u : 256u;\n      for (; turns < limit; ++turns) {{"
+                    "      unsigned turns = 0u, limit = budget-1u < 256u ? budget-1u : 256u;"
                 );
+                for r in self.index_regs.iter() {
+                    guard_word(out, r, top);
+                }
+                let _ = writeln!(out, "      for (; turns < limit; ++turns) {{");
             }
             if i >= top && !self.active[i - top] {
                 continue;
@@ -307,6 +529,26 @@ impl Walk {
             let op = fa.insts[i].op;
             let _ = writeln!(out, "      walk_{top}_{i}: ;");
             let miss = if i < top { "end" } else { "restore" };
+            let mut index = String::new();
+            if let GetByVal { obj, key, .. } = op {
+                if integers.keys.contains(&i) {
+                    let _ = writeln!(
+                        out,
+                        "        if ((uint64_t)wi{key} >= len{obj}) goto walk_{miss}_{top};"
+                    );
+                    index = format!("(uint32_t)wi{key}");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "        if (!(w{key} >= 0.0 && w{key} < len{obj}) || (uint32_t)w{key} != w{key}) goto walk_{miss}_{top};"
+                    );
+                    index = format!("(uint32_t)w{key}");
+                }
+            }
+            if let Some((dst, expr)) = integers.writes.get(&i) {
+                let _ = writeln!(out, "        wi{dst} = {expr}; w{dst} = (double)wi{dst};");
+                continue;
+            }
             let expr = match op {
                 LoadZero(dst) => (dst, "0.0".to_string()),
                 LoadI8 { dst, imm } => (dst, imm.to_string()),
@@ -317,26 +559,15 @@ impl Walk {
                 Sub { dst, a, b } => (dst, format!("w{a} - w{b}")),
                 Mul { dst, a, b } => (dst, format!("w{a} * w{b}")),
                 Mod { dst, a, b } => (dst, format!("aot_fmod(w{a}, w{b})")),
-                GetByVal { dst, obj, key } => {
-                    let _ = writeln!(
-                        out,
-                        "        if (!(w{key} >= 0.0 && w{key} < len{obj}) || (uint32_t)w{key} != w{key}) goto walk_{miss}_{top};"
-                    );
+                GetByVal { dst, obj, .. } => {
+                    let kind = if self.loop_arrays.contains(obj) && !index_arrays.contains(obj) {
+                        "8u".to_string()
+                    } else {
+                        format!("kind{obj}")
+                    };
                     (
                         dst,
-                        if !self.loop_arrays.contains(obj) {
-                            format!(
-                                "u64_to_f64({prefix}_ta_hoist_load(data{obj}, kind{obj}, (uint32_t)w{key}))"
-                            )
-                        } else if index_arrays.contains(obj) {
-                            format!(
-                                "(kind{obj} == 5u ? u64_to_f64({prefix}_ta_hoist_load(data{obj}, 5u, (uint32_t)w{key})) : u64_to_f64({prefix}_ta_hoist_load(data{obj}, 6u, (uint32_t)w{key})))"
-                            )
-                        } else {
-                            format!(
-                                "u64_to_f64({prefix}_ta_hoist_load(data{obj}, 8u, (uint32_t)w{key}))"
-                            )
-                        },
+                        format!("u64_to_f64({prefix}_ta_hoist_load(data{obj}, {kind}, {index}))"),
                     )
                 }
                 Call2 { dst, a0, a1, .. } => {
@@ -345,7 +576,7 @@ impl Walk {
                 }
                 branch => {
                     let target = fa.pc_to_idx[&branch.jump_target().unwrap()];
-                    let then = self.edge(fa, i, target);
+                    let then = self.edge(ctx, i, target);
                     let cond = match branch {
                         Jmp { .. } | Jmp32 { .. } => {
                             let _ = writeln!(out, "        {then}");
@@ -358,7 +589,7 @@ impl Walk {
                         JStrictNeqI8 { a, imm, .. } => format!("w{a} != {imm}"),
                         _ => unreachable!(),
                     };
-                    let otherwise = self.edge(fa, i, i + 1);
+                    let otherwise = self.edge(ctx, i, i + 1);
                     let _ = writeln!(
                         out,
                         "        if ({cond}) {{ {then} }} else {{ {otherwise} }}"
@@ -369,6 +600,9 @@ impl Walk {
             let _ = writeln!(out, "        w{} = {};", expr.0, expr.1);
         }
         let _ = writeln!(out, "      walk_commit_{top}: ;");
+        for r in integers.recheck.iter() {
+            guard_word(out, r, top);
+        }
         for r in self.carried.iter() {
             let _ = writeln!(out, "        saved{r} = w{r};");
         }
