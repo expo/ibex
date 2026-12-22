@@ -745,3 +745,57 @@ on handlers, 3.51% on classes and 4.56% on JSX. Document generation
 alone on handlers still took 18.12 ms against Bun's 4.90 ms.
 The next useful target is the visitor call on a leaf. The local
 evidence and replay scripts are in `target/bun-aot-0038.012/`.
+
+## 23. Integer callers and absent fields (2026-12-22)
+
+Compare [indexed buffer walks](0004-aot-native-compilation.rfc.md#indexed-buffer-walks),
+[mixed typed reductions](0004-aot-native-compilation.rfc.md#ordered-typed-reductions)
+and [early visitor returns](0004-aot-native-compilation.rfc.md#absent-discriminants)
+with `0f32e155`. The main tree at `9ee314b2` has the same baseline
+emitter. Use the prior release runtime in both arms. The Apple
+arm64 Bun executable was built with `build --compile --aot` at
+`eb769f9e4`. Each numeric result uses the last eight of 16 calls in
+24 paired, order-balanced blocks after one discarded block.
+Differences are median within-block percentages.
+
+| Machine and guest | Before ms | After ms | Bun ms | Against before | Against Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M1 Max drain | 0.440 | 0.201 | 0.268 | −53.69% | −23.36% |
+| M5 Max drain | 0.256 | 0.117 | 0.166 | −54.78% | −29.83% |
+| M1 Max weighted | 0.919 | 0.693 | 0.659 | −24.55% | +5.32% |
+| M5 Max weighted | 0.478 | 0.383 | 0.371 | −20.56% | +3.46% |
+
+In a separate M1 Max diagnostic, proving only the sum changed drain
+by +0.31%, and proving only induction by −4.80%. Together they saved
+50.13%. Keeping the previous double loop on a failed seed check
+avoided a 261–303% slowdown on fractional, negative and wide seeds.
+Misses still retired 7–9% more instructions on the M5 Max. In 12
+paired iPhone SE blocks, drain saved 50.49% and weighted saved
+25.34%. There was no phone comparison with Bun.
+
+On M5 Max the weighted initialization phase took 67.7 µs against
+55.3 µs in Bun. The walk and sum were close at 294.1 and 17.2 µs
+against 295.3 and 18.9 µs. Omit the extra masked initialization loop.
+It improved weighted by 5.29% on M1 Max and slowed the all-double
+control 20.88%. The new loop never ran there. The old loop acquired
+more stack traffic. Training Clang on the same guest separately
+recovered 6.59% on weighted, with most of the change in initialization.
+These compiler comparisons use ordinary unprofiled optimization.
+
+Across 30 formats, four Prettier visitors took the checked return
+3,440,516 times. In 18 paired M5 Max blocks the last ten handler
+formats improved 3.20% [1.28%, 4.26%] from 36.217 to 35.114 ms.
+Process instructions fell 2.95%. A second driver checked every
+formatted byte and improved 3.19% on handlers and 2.58% on JSX.
+The interval on classes included zero. Moving the guard into three
+callers saved only another 0.41% of instructions in a sliced diagnostic.
+
+All 19 bytecode files were identical. Twelve generated C files also
+matched exactly. Among the other controls sparse improved 1.36%
+on M5 Max. The chain matrix was inconclusive. Palette slowed 0.84%
+in 18 blocks. An independent 72-block repeat gave −0.36%
+[−1.27%, +1.14%]. Match grant policies when comparing fuel.
+[Unlimited RegExp accounting](../issues/closed/20261222-unlimited-regexp-shortcuts-omit-matcher-steps.md)
+differed from finite grants on both builds. [LLP 0037.000 §225](0037.000-true-bun-style-aot.rfc.md#225-account-for-completed-scans-across-dispatch-and-compiled-loops)
+records the subsequent fix. The local raw data,
+diagnostics and checks are in `target/bun-aot-0038.013/`.

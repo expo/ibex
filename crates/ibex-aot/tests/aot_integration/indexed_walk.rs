@@ -24,6 +24,41 @@ fn indexed_buffer_walk_preserves_side_exits_calls_and_fuel() {
 }
 
 #[test]
+fn mixed_unsigned_double_chunks_preserve_order_conversions_overlap_and_fuel() {
+    let ibc = compile_js(
+        r#"
+        function copy(out, input, n) {
+            for (let i = 0; i < n; i++) out[i] = input[i];
+        }
+        function sum(a, b, n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += a[i] + b[i];
+            return s;
+        }
+        const words = new Uint32Array(8), doubles = new Float64Array(8);
+        copy(words, new Float64Array([-1.5, 2147483649.25, 4294967297, NaN,
+            Infinity, -Infinity, 3.5, 7]), 8);
+        copy(doubles, words, 8);
+        console.log(doubles.join("|"));
+        const zeros = new Uint32Array(8);
+        const cancels = new Float64Array([1e30, 1, -1e30, 2, 1e30, 3, -1e30, 4]);
+        console.log(sum(zeros, cancels, 8), sum(cancels, zeros, 8));
+        const shared = new Float64Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        const tail = new Uint32Array(shared.buffer, 32, 8);
+        copy(tail, shared, 8);
+        console.log(tail.join("|"));
+    "#,
+    );
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    for pair in ["0x68u", "0x86u"] {
+        assert_eq!(c.matches(&format!("_mpair == {pair}")).count(), 2);
+        assert_eq!(c.matches(&format!("case {pair}:")).count(), 2);
+    }
+    let expected = "4294967295|2147483649|1|0|0|0|3|7\n4 4\n1|2|3|4|0|0|0|8";
+    assert_selected_fuel_parity(&ibc, &[b"copy", b"sum"], &[(&[], expected)]);
+}
+
+#[test]
 fn nullish_slots_preserve_callbacks_holes_and_backedge_fuel() {
     let source = include_str!("../fixtures/nullish_walk.js");
     let ibc = compile_js(source);
@@ -515,4 +550,47 @@ fn indexed_words_separate_signed_values_from_low_address_bits() {
                     -2147483648 2,-2147483648,0,0\n\
                     2147483648 2,2147483648,0,0";
     assert_selected_fuel_parity(&ibc, &[b"mark", b"skip", b"wide"], &[(&[], expected)]);
+}
+
+#[test]
+fn repeated_walk_materializes_exact_sums_at_call_boundaries() {
+    let source = include_str!("../fixtures/caller_sums.js");
+    let ibc = compile_js(source);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let induction = "/* exact caller induction */";
+    let sum = "/* exact caller sum */";
+    assert!(c.contains(induction) && c.contains(sum));
+    // Returning the cursor register does not suffice if its value changed.
+    let changed = source.replace("return slot;", "{ slot = 0.5; return slot; }");
+    let code = ibex_aot::emit_c_module(&compile_js(&changed)).unwrap();
+    assert!(code.contains(induction) && !code.contains(sum));
+    // The product can exceed the exact range before masking.
+    let wide = source.replace("i * 47", "i * 4194305");
+    let code = ibex_aot::emit_c_module(&compile_js(&wide)).unwrap();
+    assert!(code.contains("/* repeated indexed walk */") && !code.contains(induction));
+    // Cross both the 256-call limit and Int32 range. The next seeds test
+    // precision, coercion and a throw after the child has committed stores.
+    let expected = "2147484549 -1,-1,-1,-1,-1,-1,-1,-1\n\
+                    4503599627370519 -1,-1,-1,-1,5,-1,-1,-1\n\
+                    31 1,2,-1,-1,-1,-1,-1,-1\n\
+                    25.25 -1,-1,-1,-1,-1,-1,-1,-1\n\
+                    9007199254741014 -1,-1,-1,-1,5,-1,-1,-1\n\
+                    x3776 -1,-1,-1,-1,5,-1,-1,-1\n\
+                    throw 1 -1,99,-1,0,0,0,-1,-1";
+    assert_selected_fuel_parity(&ibc, &[b"drain", b"sweep"], &[(&[], expected)]);
+}
+
+#[test]
+fn repeated_walk_canonicalizes_private_scores_and_checks_short_views() {
+    let ibc = compile_js(include_str!("../fixtures/caller_scores.js"));
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("double carried_sum = "));
+    assert!(code.contains("if (len1 != len0) goto walk_generic_"));
+    // The last two words check Ibex's canonical NaN in the written view.
+    let expected = "1158.75 3,3,3,3 0.5,-0.5,-3,0\n\
+                    NaN 3,3,3,3 NaN,NaN,NaN\n\
+                    Infinity 3,3,3,3 0,-1,-3,0,5\n\
+                    NaN 3,3,3,3 NaN,-1,-3,0\n\
+                    0 2146959360";
+    assert_selected_fuel_parity(&ibc, &[b"root", b"sweep"], &[(&[], expected)]);
 }

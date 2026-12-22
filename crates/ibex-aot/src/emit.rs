@@ -741,7 +741,7 @@ pub(super) fn emit_function_inner(
     }
     let _ = writeln!(out, "}}\n");
     if fa.start == Start::Entry {
-        crate::entries::emit(out, prefix, fa, lazy, cold_attr);
+        crate::entries::emit(out, &ctx, cold_attr);
     }
     if !helpers.code.is_empty() {
         out.insert_str(start, &helpers.code);
@@ -1460,7 +1460,7 @@ fn emit_inst(
 
 
 #[path = "literal_dispatch.rs"]
-mod literal_dispatch;
+pub(crate) mod literal_dispatch;
 #[path = "emit_call.rs"]
 mod emit_call;
 #[path = "unit_predicate.rs"]

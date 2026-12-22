@@ -1,6 +1,8 @@
 //! @ref LLP 0004#indexed-buffer-walks — keep checked storage across calls
 //! until the next frame, callback or budget boundary.
 use super::*;
+mod exact;
+use exact::Exact;
 
 // Starting just after a returned call, compute the next call's register file
 // privately. The only observable operations before publication are checked
@@ -11,10 +13,10 @@ fn continuation(
     dst: u8,
     arrays: &BTreeMap<u8, u8>,
     callee: u8,
+    back: usize,
+    exact: Option<&Exact>,
 ) -> Option<(RegSet, String)> {
     let fa = ctx.fa;
-    let back = (site + 1..fa.insts.len().min(site + 33))
-        .find(|&i| fa.insts[i].op.jump_target().is_some())?;
     let IncAndJLessN { target, ra, rb } = fa.insts[back].op else {
         return None;
     };
@@ -45,6 +47,22 @@ fn continuation(
             BitAndU16N { dst, src, imm } => {
                 format!("q{dst} = (double)(js_to_i32(q{src}) & (int32_t)({imm}u))")
             }
+            GetByVal { dst, obj, key } if obj != key && exact.is_some_and(|p| p.slot == key) => {
+                uses.remove(obj);
+                let r = arrays.get(&obj)?;
+                let _ = writeln!(
+                    code,
+                    "        if ((uint64_t)next_slot >= len{r}) goto walk_done_{site};"
+                );
+                if exact.is_some_and(|x| x.floats.contains(*r)) {
+                    format!("memcpy(&q{dst}, data{r} + (size_t)next_slot * 8u, 8)")
+                } else {
+                    format!(
+                        "q{dst} = u64_to_f64({}_ta_hoist_load(data{r}, kind{r}, (uint32_t)next_slot))",
+                        ctx.prefix
+                    )
+                }
+            }
             GetByVal { dst, obj, key } if obj != key => {
                 uses.remove(obj);
                 let r = arrays.get(&obj)?;
@@ -64,6 +82,7 @@ fn continuation(
         };
         inputs.union_with(uses.difference(written));
         written.union_with(defs);
+        let stmt = exact.and_then(|x| x.steps.get(&i)).unwrap_or(&stmt);
         let _ = writeln!(code, "        {stmt};");
     }
     let numbers = inputs.union(written);
@@ -77,7 +96,9 @@ fn continuation(
     }
     let mut body = String::new();
     for r in numbers.iter() {
-        if inputs.contains(r) || r == dst {
+        if exact.is_some_and(|x| x.carry == Some(r)) {
+            let _ = writeln!(body, "        double q{r} = carried_sum;");
+        } else if inputs.contains(r) || r == dst {
             let _ = writeln!(body, "        double q{r} = u64_to_f64(r{r});");
         } else {
             let _ = writeln!(body, "        double q{r};");
@@ -85,7 +106,13 @@ fn continuation(
     }
     body += &code;
     for r in written.iter() {
-        let _ = writeln!(body, "        r{r} = f64_to_u64(q{r});");
+        if exact.is_some_and(|x| x.carry == Some(r)) {
+            let _ = writeln!(body, "        carried_sum = q{r};");
+        } else if exact.is_some_and(|x| x.sum == Some(r)) {
+            let _ = writeln!(body, "        memcpy(&r{r}, &q{r}, 8);");
+        } else {
+            let _ = writeln!(body, "        r{r} = f64_to_u64(q{r});");
+        }
     }
     Some((inputs, body))
 }
@@ -140,7 +167,9 @@ pub(crate) fn emit(
         .iter()
         .map(|r| Some((*args.get(r as usize)?, r)))
         .collect::<Option<BTreeMap<_, _>>>()?;
-    let (mut inputs, body) = continuation(ctx, site, dst, &arrays, callee)?;
+    let back = (site + 1..fa.insts.len().min(site + 33))
+        .find(|&i| fa.insts[i].op.jump_target().is_some())?;
+    let (mut inputs, body) = continuation(ctx, site, dst, &arrays, callee, back, None)?;
     for r in walk.inputs.iter() {
         inputs.insert(*args.get(r as usize)?);
     }
@@ -169,32 +198,62 @@ pub(crate) fn emit(
     }
     let index_arrays = walk.index_arrays(child);
     walk.emit_views(&mut out, prefix, tag, index_arrays, "walk_arg");
-    let _ = writeln!(
-        out,
-        "        uint64_t walk_answer; unsigned calls = 0u;\n        walk_again_{tag}: --budget; {{"
-    );
-    for r in walk.inputs.iter() {
-        let _ = writeln!(out, "        uint64_t r{r} = walk_arg{r};");
+    // A failed seed guard still qualifies for the original repeated walk.
+    // Both paths share the views. A partial child must leave the region.
+    let exact = Exact::plan(fa, site, back, args, child, &walk);
+    let mut paths = Vec::new();
+    if let Some(plan) = &exact {
+        let (_, specialized) = continuation(ctx, site, dst, &arrays, callee, back, Some(plan))?;
+        paths.push((Some(plan), specialized));
     }
-    walk.emit_turns(&mut out, ctx, child, tag, index_arrays);
-    // Refund only entry, since the ordinary framed path charges it again.
-    // Keep committed child backedges and leave the caller's inputs untouched.
-    for r in walk.carried.iter() {
-        let _ = writeln!(out, "        walk_arg{r} = r{r};");
-    }
-    let _ = writeln!(
-        out,
-        "        ++budget; goto walk_end_{tag}; }}\n        walk_return_{tag}: r{dst} = walk_answer; _called = 1;\n        if (budget <= 3u || ++calls >= 256u) goto walk_done_{site};"
-    );
-    out.push_str(&body);
-    for (i, ar) in args.iter().enumerate() {
-        if !walk.arrays.contains(i as u8) {
-            let _ = writeln!(out, "        walk_arg{i} = r{ar};");
+    paths.push((None, body));
+    for (k, (plan, body)) in paths.into_iter().enumerate() {
+        let exit = tag;
+        let tag = tag + k * fa.insts.len();
+        if let Some(plan) = plan {
+            out.push_str(&plan.entry);
+        } else if k != 0 {
+            let _ = writeln!(out, "      walk_generic_{exit}: ;");
         }
+        out.push_str("      {\n");
+        let _ = writeln!(
+            out,
+            "        uint64_t walk_answer; unsigned calls = 0u;\n        walk_again_{tag}: --budget;"
+        );
+        // Both a partial child and a completed last call expose the
+        // accumulator *before* the caller suffix. Canonicalize on escape.
+        if let Some(r) = plan.and_then(|x| x.carry) {
+            let _ = writeln!(out, "        r{r} = f64_to_u64(carried_sum);");
+        }
+        out.push_str("        {\n");
+        for r in walk.inputs.iter() {
+            let _ = writeln!(out, "        uint64_t r{r} = walk_arg{r};");
+        }
+        walk.emit_turns(
+            &mut out,
+            ctx,
+            child,
+            tag,
+            index_arrays,
+            plan.map(|x| x.child_index),
+        );
+        // Refund only entry, since the ordinary framed path charges it again.
+        // Keep committed child backedges and leave the caller's inputs untouched.
+        for r in walk.carried.iter() {
+            let _ = writeln!(out, "        walk_arg{r} = r{r};");
+        }
+        let _ = writeln!(
+            out,
+            "        ++budget; goto walk_end_{exit}; }}\n        walk_return_{tag}: r{dst} = walk_answer; _called = 1;\n        if (budget <= 3u || ++calls >= 256u) goto walk_done_{site};"
+        );
+        out.push_str(&body);
+        for (i, ar) in args.iter().enumerate() {
+            if !walk.arrays.contains(i as u8) {
+                let _ = writeln!(out, "        walk_arg{i} = r{ar};");
+            }
+        }
+        let _ = writeln!(out, "        --budget; goto walk_again_{tag}; }}");
     }
-    let _ = writeln!(
-        out,
-        "        --budget; goto walk_again_{tag};\n      }}\n      walk_end_{tag}: ;"
-    );
+    let _ = writeln!(out, "      }}\n      walk_end_{tag}: ;");
     Some(out)
 }

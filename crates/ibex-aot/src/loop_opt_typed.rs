@@ -797,21 +797,26 @@ fn emit_mixed_pair_typed_chunk_loop(
         "1".to_string()
     };
     let _ = writeln!(out, "                        uint32_t _mpair = ((uint32_t)_mk0 << 4) | (uint32_t)_mk1;");
-    let _ = writeln!(
-        out,
-        "                        if ({disj_chk} && (_mpair == 0x70u || _mpair == 0x07u || _mpair == 0x80u || _mpair == 0x08u || _mpair == 0x87u || _mpair == 0x78u || _mpair == 0x75u || _mpair == 0x57u || _mpair == 0x85u || _mpair == 0x58u || _mpair == 0x82u || _mpair == 0x28u || _mpair == 0x72u || _mpair == 0x27u || _mpair == 0x52u || _mpair == 0x25u)) {{"
-    );
+    // @ref LLP 0004#ordered-typed-reductions — Keep the admission guard and mixed cases in sync.
+    let pairs = [
+        0x70u16, 0x07, 0x80, 0x08, 0x87, 0x78, 0x75, 0x57, 0x85, 0x58, 0x86, 0x68, 0x82, 0x28,
+        0x72, 0x27, 0x52, 0x25,
+    ];
+    let _ = write!(out, "                        if ({disj_chk} && (");
+    for (i, code) in pairs.iter().enumerate() {
+        if i != 0 {
+            out.push_str(" || ");
+        }
+        let _ = write!(out, "_mpair == 0x{code:02x}u");
+    }
+    out.push_str(")) {\n");
     let _ = writeln!(out, "                            while (_vi + 1u < _vlim) {{");
     let _ = writeln!(out, "                                uint32_t _rem = (_vlim - 1u) - _vi;");
     let _ = writeln!(out, "                                uint32_t _chunk = _rem < budget ? _rem : budget;");
     let _ = writeln!(out, "                                uint32_t _vend = _vi + _chunk;");
     let _ = writeln!(out, "                                switch (_mpair) {{");
-    let pairs: &[(u16, u16)] = &[
-        (7, 0), (0, 7), (8, 0), (0, 8), (8, 7), (7, 8), (7, 5), (5, 7), (8, 5), (5, 8),
-        (8, 2), (2, 8), (7, 2), (2, 7), (5, 2), (2, 5),
-    ];
-    for &(k0, k1) in pairs {
-        let code = ((k0 as u32) << 4) | (k1 as u32);
+    for code in pairs {
+        let (k0, k1) = (code >> 4, code & 15);
         let _ = writeln!(out, "                                case 0x{code:02x}u: {{");
         emit_chunk_hint(out, carried);
         let _ = writeln!(out, "                                    for (uint32_t _k = _vi; _k < _vend; _k++) {{");
@@ -887,6 +892,9 @@ fn emit_typed_load(out: &mut String, obj: u8, dst: u8, kind_id: u16, index: &str
         5 => {
             let _ = writeln!(out, "{indent}{{ int32_t _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 4u, 4); _d{dst} = (double)_tv; }}");
         }
+        6 => {
+            let _ = writeln!(out, "{indent}{{ uint32_t _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 4u, 4); _d{dst} = (double)_tv; }}");
+        }
         7 => {
             let _ = writeln!(out, "{indent}{{ float _tv; memcpy(&_tv, _tdp_{obj} + (size_t){index} * 4u, 4); _d{dst} = (double)_tv; }}");
         }
@@ -906,6 +914,9 @@ fn emit_typed_store(out: &mut String, obj: u8, val: u8, kind_id: u16, indent: &s
         }
         5 => {
             let _ = writeln!(out, "{indent}{{ int32_t _tv = js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}");
+        }
+        6 => {
+            let _ = writeln!(out, "{indent}{{ uint32_t _tv = (uint32_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}");
         }
         7 => {
             let _ = writeln!(out, "{indent}{{ float _tv = f64_to_f32_safe(_d{val}); memcpy(_tdp_{obj} + (size_t)_k * 4u, &_tv, 4); }}");

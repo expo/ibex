@@ -379,3 +379,78 @@ fn array_from_preserves_the_mapper_prefix_across_a_grant() {
     let cases: &[(&[&str], &str)] = &[(&[], "1 1024 1024 1023")];
     assert_selected_fuel_parity(&ibc, &[b"make", b"map"], cases);
 }
+
+#[test]
+fn absent_discriminant_checks_live_labels_and_prototypes() {
+    let ibc = compile_js(r#"
+function visit(fn, x) { return fn(x); }
+function main() {
+    let target = "a", reads = 0;
+    const other = ["b"];
+    function match(x) {
+        if (x.tag === target) return 1;
+        if (x.tag === other[0]) return 2;
+    }
+    const arr = [];
+    for (let i = 0; i < 20; ++i) {
+        visit(match, "s");
+        visit(match, arr);
+    }
+    print(visit(match, "s"), visit(match, arr));
+    Object.defineProperty(String.prototype, "tag", {
+        get() { ++reads; return "a"; }, configurable: true
+    });
+    Array.prototype.tag = "b";
+    print(visit(match, "s"), visit(match, arr), reads);
+    delete String.prototype.tag;
+    delete Array.prototype.tag;
+    reads = 0;
+    target = undefined;
+    print(visit(match, "s"), visit(match, arr));
+    target = "a";
+    other[0] = undefined;
+    print(visit(match, "s"), visit(match, arr));
+    other[0] = "b";
+    arr.tag = "b";
+    print(visit(match, arr));
+    const inherited = [];
+    Object.setPrototypeOf(inherited, { tag: "a" });
+    print(visit(match, inherited));
+    const obj = { get tag() { return ++reads === 1 ? "x" : "b"; } };
+    print(visit(match, obj), reads);
+    const proxy = new Proxy([], { get() { ++reads; return "a"; } });
+    print(visit(match, proxy), reads);
+    Object.defineProperty(other, "0", { get() { ++reads; return undefined; }, configurable: true });
+    print(visit(match, "s"), visit(match, []), reads);
+    Object.defineProperty(other, "0", { get() { throw "stop"; } });
+    try { visit(match, []); } catch (e) { print(e); }
+}
+main();
+"#);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("/* absent discriminant */").count(), 1);
+    let expected = "undefined undefined\n1 2 1\n1 1\n2 2\n2\n1\n2 2\n1 3\n2 2 5\nstop";
+    assert_selected_fuel_parity(&ibc, &[b"visit", b"match"], &[(&["--no-lockdown"], expected)]);
+}
+
+#[test]
+fn absent_discriminant_requires_the_same_field_and_only_unequal_edges() {
+    let ibc = compile_js(r#"
+        function main() {
+            const labels = ["b"];
+            function ok(x) { if (x.kind === labels[0]) return 1; }
+            function len(x) { if (x.length === labels[0]) return 1; }
+            function index(x) { if (x["0"] === labels[0]) return 1; }
+            function different(x) {
+                if (x.kind === labels[0]) return 1;
+                if (x.next === labels[0]) return 2;
+            }
+            function inverted(x) { if (x.kind !== labels[0]) return 1; }
+            function effect(x) { if (x.kind === labels[0]) return 1; print("else"); }
+            return [ok, len, index, different, inverted, effect];
+        }
+        main();
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* absent discriminant */").count(), 1);
+}
