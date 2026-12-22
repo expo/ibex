@@ -1410,7 +1410,7 @@ fn single_class_exec_does_not_extend_strict_grants() {
         Err(ibex_vm::VmError::BudgetExceeded)
     ));
     assert_eq!(vm.fuel_spent(), 1);
-    for cap in [0, 2] {
+    for cap in [0, 1, 2] {
         let mut vm = Vm::new(VmConfig {
             fuel_budget: 1,
             nested_overdraw_cap: cap,
@@ -1423,6 +1423,13 @@ fn single_class_exec_does_not_extend_strict_grants() {
         ));
         assert!(vm.get_global("__out").is_undefined());
         assert_eq!(vm.fuel_spent(), 1);
+        assert_eq!(vm.nested_overdraw_used, 0);
+        assert!(matches!(
+            vm.resume_with_fuel(4),
+            Ok(RunOutcome::Completed(_))
+        ));
+        assert_eq!(vm.get_global("__out").as_bool(), Some(true));
+        assert_eq!(vm.fuel_spent(), 3);
         assert_eq!(vm.nested_overdraw_used, 0);
     }
 }

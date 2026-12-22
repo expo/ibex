@@ -190,7 +190,7 @@ fn exec_with_grant(
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used, synchronous) = {
+    let (res, steps_used, budget) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
@@ -202,12 +202,12 @@ fn exec_with_grant(
         };
         let re = vm.regexps.get(compiled_id).unwrap();
         let budget = crate::regexp_retry::class_budget(vm, re, input, single, step_budget);
-        let (result, steps) = re.short_exec(input, start_index, budget, &mut scratch);
-        (result, steps, budget > step_budget)
+        let (result, steps) = re.short_exec(input, start_index, budget.steps, &mut scratch);
+        (result, steps, budget)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
-    if host_exhausted && crate::regexp_retry::read(
+    if host_exhausted && !budget.refused && crate::regexp_retry::read(
         vm, plain, str_ptr, step_budget, crate::builtins::BuiltinId::RegExpExec,
     ) {
         return Err(Value::UNDEFINED);
@@ -217,7 +217,7 @@ fn exec_with_grant(
     } else {
         steps_used as u64
     };
-    let charged = if synchronous {
+    let charged = if budget.steps > step_budget {
         vm.charge_synchronous_fuel(charge)
     } else {
         vm.charge_runtime_fuel(charge)
@@ -693,7 +693,7 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used, synchronous) = {
+    let (res, steps_used, budget) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_live);
             (r, tb)
@@ -705,12 +705,12 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         };
         let re = vm.regexps.get(compiled_id).unwrap();
         let budget = crate::regexp_retry::class_budget(vm, re, input, !global_or_sticky, step_budget);
-        let (result, steps) = re.short_test(input, last_idx, budget, &mut scratch);
-        (result, steps, budget > step_budget)
+        let (result, steps) = re.short_test(input, last_idx, budget.steps, &mut scratch);
+        (result, steps, budget)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
-    if host_exhausted && crate::regexp_retry::read(
+    if host_exhausted && !budget.refused && crate::regexp_retry::read(
         vm, Some(re_ptr), str_live, step_budget, crate::builtins::BuiltinId::RegExpTest,
     ) {
         vm.pop_roots(saved);
@@ -721,7 +721,7 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     } else {
         steps_used as u64
     };
-    let charged = if synchronous {
+    let charged = if budget.steps > step_budget {
         vm.charge_synchronous_fuel(charge)
     } else {
         vm.charge_runtime_fuel(charge)

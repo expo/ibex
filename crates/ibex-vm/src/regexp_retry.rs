@@ -12,6 +12,11 @@ use crate::regexp_fast::FastMatcher;
 use ibex_bc::decode::DecodedOp;
 use ibex_value::{HeapPtr32, Value};
 
+pub(super) struct ClassBudget {
+    pub steps: usize,
+    pub refused: bool,
+}
+
 // @ref LLP 0003#2 — one class scan has a bounded synchronous cost.
 // A positive grant is required. In particular, an ordinary one-shot
 // limit must never borrow from a future slice.
@@ -21,9 +26,13 @@ pub(super) fn class_budget(
     input: RegExpInput<'_>,
     single: bool,
     steps: usize,
-) -> usize {
+) -> ClassBudget {
+    let ordinary = ClassBudget {
+        steps,
+        refused: false,
+    };
     let RegExpInput::Latin1(bytes) = input else {
-        return steps;
+        return ordinary;
     };
     let limit = bytes.len().div_ceil(32);
     if single
@@ -31,15 +40,21 @@ pub(super) fn class_budget(
         && limit > steps
         && limit <= TRIAL_STEPS
         && stepped_outer(vm)
-        && ((limit - steps) as u64)
-            < vm.nested_overdraw_cap
-                .saturating_sub(vm.nested_overdraw_used)
         && matches!(re.fast_matcher, FastMatcher::SingleClass { non_ascii_bail, .. }
             if !non_ascii_bail || bytes.is_ascii())
     {
-        limit
+        // @ref LLP 0037.000#227 — a strict reservation refusal still
+        // pays for the inspected prefix. Do not retain it as a retry.
+        let left = vm
+            .nested_overdraw_cap
+            .saturating_sub(vm.nested_overdraw_used);
+        let refused = (limit - steps) as u64 >= left;
+        ClassBudget {
+            steps: if refused { steps } else { limit },
+            refused,
+        }
     } else {
-        steps
+        ordinary
     }
 }
 
