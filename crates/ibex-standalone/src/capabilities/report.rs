@@ -10,6 +10,8 @@ pub(super) struct Report {
     out: Mutex<(File, Budget)>,
 }
 
+// Launch reports need Unix descriptors.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum Budget {
     Events(usize),
     Distinct {

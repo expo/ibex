@@ -332,6 +332,10 @@ impl Connect {
             };
             socket.bind(SocketAddr::new(local, self.local_port))?;
         }
+        #[cfg(windows)]
+        if ip.is_loopback() {
+            refuse_quickly(&socket);
+        }
         if self.timeout_ms == 0 {
             return socket.connect(addr).await;
         }
@@ -339,6 +343,32 @@ impl Connect {
         tokio::time::timeout(timeout, socket.connect(addr))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+}
+
+// Windows retries a refused connection for about two seconds. Like libuv,
+// skip the retries for loopback, where a refusal is already the final answer.
+// Older versions lack this option and keep the slow behavior.
+#[cfg(windows)]
+fn refuse_quickly(socket: &TcpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_TCP_INITIAL_RTO, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS, TCP_INITIAL_RTO_PARAMETERS,
+        WSAIoctl,
+    };
+    let options = TCP_INITIAL_RTO_PARAMETERS {
+        // Leave the round-trip estimate alone.
+        Rtt: u16::MAX,
+        MaxSynRetransmissions: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8,
+    };
+    let mut count = 0;
+    // SAFETY: the socket is open and both buffers outlive this synchronous call.
+    unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as _, SIO_TCP_INITIAL_RTO, (&raw const options).cast(),
+            size_of_val(&options) as u32, std::ptr::null_mut(), 0, &mut count,
+            std::ptr::null_mut(), None,
+        );
     }
 }
 
