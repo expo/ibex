@@ -166,7 +166,7 @@ fn forwarded_entry_stops_before_the_first_effect() {
     assert_eq!(run_native(&bin, &["--step-fuel", "1"], true), finished);
 }
 
-// @ref LLP 0037.000#43 — keyed and named reads must pause at the same cached trap entry.
+// @ref LLP 0037.000#223 — charge each trap once, including the first lookup and a replacement.
 #[test]
 fn proxy_get_traps_keep_their_entry_cost_after_rebinding() {
     let ibc = compile_ts(
@@ -190,20 +190,19 @@ fn proxy_get_traps_keep_their_entry_cost_after_rebinding() {
     };
     compile_aot_binary_with_emit(&ibc, &empty, &opts, &emit).unwrap();
 
-    // The first trap fills the cache synchronously. Three
-    // hits enter guest frames, including the first read after replacing get.
-    let done = ("first x\nfirst x\n14\nnext x\nnext x\n16".to_owned(), true, Some(3));
+    // Both reads on each handler enter a resumable frame.
+    let done = ("first x\nfirst x\n14\nnext x\nnext x\n16".to_owned(), true, Some(4));
     for gc in [false, true] {
         assert_eq!(interpret(&ibc, None, gc), done);
         for bin in [&empty, &native] {
             assert_eq!(run_native(bin, &[], gc), done);
-            for step in ["1", "2", "3", "5"] {
+            for step in ["1", "2", "3", "4", "5"] {
                 assert_eq!(run_native(bin, &["--step-fuel", step], gc), done, "{bin:?} step={step} gc={gc}");
             }
         }
-        for grant in 1..=4 {
+        for grant in 1..=5 {
             let expected = interpret(&ibc, Some(grant), gc);
-            assert_eq!(expected.1, grant > 3);
+            assert_eq!(expected.1, grant > 4);
             for bin in [&empty, &native] {
                 assert_eq!(run_native(bin, &["--fuel", &grant.to_string()], gc), expected, "{bin:?} grant={grant} gc={gc}");
             }
