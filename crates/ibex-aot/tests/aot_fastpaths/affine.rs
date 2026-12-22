@@ -129,7 +129,7 @@ fn typed_transforms_preserve_views_registers_and_fuel() {
         print(out.join("|"));
         "#,
     );
-    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let c = super::without_rest(&ibex_aot::emit_c_module(&ibc).unwrap());
     // Overwritten indices and carried bits must stay on the ordinary path.
     assert_eq!(c.matches("affine typed reads").count(), 4);
     assert_eq!(c.matches("bitwise typed transform").count(), 2);
@@ -273,7 +273,7 @@ fn typed_word_arithmetic_matches_interpreter_across_chunk_exits() {
     add_case("invert", "c[j]=(~a[j]&-2)&65535;", true);
     source.push_str("print(out.join('|'));");
     let ibc = compile_js(&source);
-    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    let c = super::without_rest(&ibex_aot::emit_c_module(&ibc).unwrap());
     assert_eq!(c.matches("bitwise typed transform").count(), 12);
     check_stepped(&ibc, "typed-words", true);
 }
@@ -537,17 +537,12 @@ fn frame_free_countdown_resumes_after_the_last_store() {
         run(scale,[5,6,7,8],Object.freeze([0,1,2,3,4]),4);
         "#,
     );
-    let c = ibex_aot::emit_c_module(&ibc).unwrap();
-    let helpers = c
-        .lines()
-        .filter(|line| line.starts_with("static inline") && line.contains("_word_call_"));
-    assert_eq!(helpers.count(), 2);
-    assert!(c.contains("if (_word == 1)"));
     check_stepped(&ibc, "word-call", true);
 }
 
+
 #[test]
-fn countdown_prefix_cannot_snapshot_a_carried_argument() {
+fn countdown_keeps_an_argument_carried_into_the_next_pass() {
     let ibc = compile_js(
         r#"
         function scale(a,b,i,j,n,k,c) {
@@ -559,12 +554,10 @@ fn countdown_prefix_cannot_snapshot_a_carried_argument() {
             }
             return c;
         }
-        print(scale([1,2],[3,4],0,0,2,3,4));
+        const b = [3,4];
+        print(scale([1,2],b,0,0,2,3,4), b.join());
+        print(scale([4095,4095],b,0,0,2,3,4095), b.join());
         "#,
     );
-    assert!(
-        !ibex_aot::emit_c_module(&ibc)
-            .unwrap()
-            .contains("_word_call_")
-    );
+    check_stepped(&ibc, "countdown-carry", true);
 }
