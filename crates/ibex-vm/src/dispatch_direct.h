@@ -180,14 +180,6 @@ IBEX_ALWAYS_INLINE int verify_forward_target(VmState *vm, uint64_t target, CallF
     return id == UINT32_MAX || verify_forward_entry(vm, id, fp, ip, budget);
 }
 
-/* @ref LLP 0037.000#43 — same cached trap in the VM and compiled property reads.
- * -1 verification failure, 0 miss, 1 prepared guest frame. */
-int ibex_try_push_proxy_get_frame(
-    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
-    const uint8_t *ret_ip, uint8_t dst, uint8_t call_len, uint64_t proxy_v,
-    uint64_t key_v, uint32_t budget, CallFrame **out_nxt
-);
-
 /* -1 verification failure, 0 miss, 1 prepared guest frame, 2 native result. */
 int ibex_try_bound_fn_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,

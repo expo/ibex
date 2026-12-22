@@ -617,27 +617,6 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
     return vm->status;
 }
 
-/* @ref LLP 0037.000#43 — preserve the child frame and charge its entry once.
- * Return -1 only for a miss before entry. All other results are dispatch statuses. */
-static int32_t compact_proxy_get(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv,
-    uint64_t site, uint64_t *out) {
-    uint32_t pc = AOT_SITE_PC(site);
-    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
-    CallFrame *nxt;
-    int pushed = ibex_try_push_proxy_get_frame(vm, vm->cage_base, fp, fp->regs, fm->ics,
-        fm->code + pc + AOT_SITE_LEN(site), AOT_SITE_DST(site), AOT_SITE_LEN(site),
-        ov, kv, vm->fuel_budget_left, &nxt);
-    if (!pushed) return -1;
-    if (pushed < 0) return vm->status;
-    vm->fp = fp;
-    vm->cur_ip = fm->code + pc;
-    if (vm->aot_depth >= IBEX_AOT_MAX_DEPTH) {
-        (void)ibex_slow_stack_overflow(vm);
-        return DISPATCH_THROW;
-    }
-    return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out);
-}
-
 int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic,
     int gk, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
@@ -663,14 +642,6 @@ int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pi
         }
     }
 #endif
-    if ((ov & PTAG_MASK) == PTAG_OBJECT && vm->cage_base[(uint32_t)ov] == CELL_PROXY) {
-        uint16_t atom = (uint16_t)AOT_SITE_X(site);
-        if (atom < vm->num_mod_strings && vm->mod_strings[atom] != 0u) {
-            uint64_t key = PTAG_STRING | (uint64_t)vm->mod_strings[atom];
-            int32_t status = compact_proxy_get(vm, fp, ov, key, site, io_cr);
-            if (status >= 0) return status;
-        }
-    }
     return ibex_jit_compact_get_id_slow(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
         ov, (uint16_t)AOT_SITE_X(site), pic, AOT_SITE_DST(site), gk, io_cr);
 }
@@ -681,11 +652,6 @@ int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pi
 int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
     FuncExecMeta *fm = &vm->funcs[fp->fn_id];
-    uint8_t *cage = vm->cage_base;
-    if ((ov & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)ov] == CELL_PROXY) {
-        int32_t status = compact_proxy_get(vm, fp, ov, kv, site, io_cr);
-        if (status >= 0) return status;
-    }
     vm->fp = fp;
     vm->cur_ip = fm->code + pc;
     *io_cr = ibex_slow_get_by_val(vm, ov, kv);
