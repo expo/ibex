@@ -41,6 +41,7 @@ mod encode_region;
 mod single_map;
 mod registers;
 mod lazy_captures;
+mod lean;
 mod literal;
 mod map_filter;
 pub mod edit_distance;
@@ -117,7 +118,7 @@ pub fn predicted_captures(
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 14;
+pub const IBEX_AOT_ABI_VERSION: u32 = 15;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -454,9 +455,15 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
     let prefix = &opts.symbol_prefix;
     let nf = prep.nf;
     let hash = prep.hash;
+    let lean = lean::plan(prep);
+    for id in &lean {
+        let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) int32_t {prefix}_enter_{id}(VmState *vm, CallFrame *fp, uint64_t *out);");
+    }
     let _ = writeln!(out, "const IbexAotFn {prefix}_fns[{nf}] = {{");
     for id in 0..nf {
-        if prep.compiled[id as usize] {
+        if lean.contains(&id) {
+            let _ = writeln!(out, "    {prefix}_enter_{id},");
+        } else if prep.compiled[id as usize] {
             let _ = writeln!(out, "    {prefix}_fn_{id},");
         } else {
             let _ = writeln!(out, "    NULL,");
@@ -472,7 +479,7 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
     }
     let _ = writeln!(out, "__attribute__((visibility(\"hidden\"))) const IbexAotRegFn {prefix}_reg_fns[] = {{");
     for id in 0..nf {
-        let _ = if callable(&id) { writeln!(out, "    {prefix}_fn_{id}_reg,") } else { writeln!(out, "    NULL,") };
+        let _ = if callable(&id) && !lean.contains(&id) { writeln!(out, "    {prefix}_fn_{id}_reg,") } else { writeln!(out, "    NULL,") };
     }
     let _ = writeln!(out, "}};");
     let _ = writeln!(out, "const uint64_t {prefix}_ibc_hash = UINT64_C(0x{hash:016x});");
@@ -654,6 +661,8 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
             Some(prep),
         );
     }
+    let lean = lean::plan(prep);
+    if !lean.is_empty() { out += &lean::emit(prep, prefix, &lean); }
     emit_module_footer(&mut out, ibc_bytes, prep, opts);
     Ok(out)
 }
@@ -1091,6 +1100,13 @@ fn compile_aot_sharded(
         std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", graph.code))
             .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
         shard_files.push((cp, dir.join("shard_typed.o")));
+    }
+    let lean = lean::plan(prep);
+    if !lean.is_empty() {
+        let cp = dir.join("shard_lean.c");
+        std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", lean::emit(prep, prefix, &lean)))
+            .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
+        shard_files.push((cp, dir.join("shard_lean.o")));
     }
     for (si, fns) in buckets.into_iter().enumerate() {
         if fns.is_empty() {

@@ -349,7 +349,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 14;
+pub const IBEX_AOT_ABI_VERSION: u32 = 15;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -637,14 +637,6 @@ pub struct PrivBrandEntry {
     pub target_shape: u32,
     pub slot: u32,
     pub new_shape: u32,
-}
-
-impl PrivBrandEntry {
-    /// Shape IDs stay far below this bit, so a read never matches a tagged entry.
-    pub const INIT: u32 = 1 << 31;
-    pub fn index(brand_shape: u32, target_shape: u32) -> usize {
-        ((brand_shape.wrapping_mul(2654435761) ^ target_shape.wrapping_mul(40503)) & 63) as usize
-    }
 }
 
 /// 40-byte flat mirror of `BoundCallback::BoundFn` (0..=2 preset args) for C dispatch.
@@ -1213,6 +1205,14 @@ pub struct VmState {
     pub factory_owners: [[u32; 4]; 4],
     #[cfg(any(feature = "jit", target_arch = "aarch64"))]
     pub(crate) decimals: DecimalInputs,
+    /// Root slots of compact AOT frames: first free slot, base and limit.
+    pub lean_sp: *mut u32,
+    pub lean_base: *mut u32,
+    pub lean_end: *mut u32,
+    /// Lowest native stack address for compact AOT frames, and the module that owns the slots.
+    pub lean_limit: usize,
+    pub lean_owner: *const core::ffi::c_void,
+    pub lean_deep_chain: u32, // A property lookup has paid fuel for a long prototype chain.
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
     #[cfg(feature = "ssa-abi")]

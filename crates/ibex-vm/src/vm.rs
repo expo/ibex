@@ -157,6 +157,9 @@ pub struct VmRoots {
     pub jit_root_stack: Box<[Value]>,
     /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
+    /// Root slots of compact AOT frames, and how many are live.
+    pub lean_roots: Box<[u32]>,
+    pub lean_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
     /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
@@ -455,6 +458,8 @@ impl Vm {
             regexp_split_valid_epoch: 0,
             record_box_floor: 0, record_box_end: 0,
             jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
+            lean_sp: core::ptr::null_mut(), lean_base: core::ptr::null_mut(), lean_end: core::ptr::null_mut(),
+            lean_limit: 0, lean_owner: core::ptr::null(), lean_deep_chain: 0,
             jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
@@ -576,6 +581,7 @@ impl Vm {
                 live_object_shapes_committed: false,
                 jit_root_stack: Box::default(),
                 jit_root_active_len: 0,
+                lean_roots: Box::default(), lean_active_len: 0,
                 jit_handles: Vec::new(),
                 active_coll_cursors: Vec::new(),
             },
@@ -914,6 +920,9 @@ impl Vm {
             0
         }
         .min(self.roots.jit_root_stack.len());
+        self.roots.lean_active_len = ((self.state.lean_sp as usize - self.state.lean_base as usize)
+            / core::mem::size_of::<SmallValue>())
+        .min(self.roots.lean_roots.len());
     }
 
     #[inline(always)]

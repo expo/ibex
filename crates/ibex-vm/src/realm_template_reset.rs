@@ -669,12 +669,15 @@ impl Vm {
                 live_object_shapes_committed,
                 jit_root_stack,
                 jit_root_active_len,
+                lean_roots: _,
+                lean_active_len,
                 jit_handles,
                 active_coll_cursors,
             } = roots;
 
             *active_frames = 0;
             *jit_root_active_len = 0;
+            *lean_active_len = 0;
             jit_root_stack.fill(Value::UNDEFINED);
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
@@ -829,6 +832,8 @@ impl Vm {
         if !self.roots.jit_root_stack.is_empty() {
             self.state.jit_root_sp = self.roots.jit_root_stack.as_mut_ptr() as *mut u64;
         }
+        self.state.lean_sp = self.state.lean_base;
+        self.state.lean_owner = core::ptr::null();
         #[cfg(feature = "jit")]
         {
             self.state.jit_depth = 0;

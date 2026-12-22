@@ -206,6 +206,8 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_lean_allowed as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ambiguous_shape as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_read_slot as *const ()),

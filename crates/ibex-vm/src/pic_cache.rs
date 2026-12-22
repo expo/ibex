@@ -7,6 +7,14 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
 use ibex_value::{HeapPtr32, Value};
 
+impl crate::abi::PrivBrandEntry {
+    /// Shape IDs stay far below this bit, so a read never matches a tagged entry.
+    pub const INIT: u32 = 1 << 31;
+    pub fn index(brand_shape: u32, target_shape: u32) -> usize {
+        ((brand_shape.wrapping_mul(2654435761) ^ target_shape.wrapping_mul(40503)) & 63) as usize
+    }
+}
+
 impl Vm {
     /// @ref LLP 0007.017#2.3 — index both banks and all ways by their common bucket.
     #[inline]
@@ -1034,7 +1042,10 @@ pub(crate) fn fn_props_synth_shape(
     fn_proto: HeapPtr32,
     atom: u32,
 ) -> u32 {
-    if fn_proto != vm.roots.intrinsics.function_proto {
+    // Some functions have these without a slot, and others inherit them.
+    if fn_proto != vm.roots.intrinsics.function_proto
+        || [vm.wk.proto_key, vm.wk.prototype, vm.wk.name, vm.wk.length].contains(&atom)
+    {
         return 0;
     }
     if fn_props.is_null() {
@@ -1043,10 +1054,6 @@ pub(crate) fn fn_props_synth_shape(
     let ph_sh = unsafe { (*(vm.heap.ptr_to_raw(fn_props) as *const ObjectCell)).header.extra };
     if !vm.shapes.is_dict(ph_sh)
         && ph_sh < 0x4000_0000
-        && atom != vm.wk.proto_key
-        && atom != vm.wk.prototype
-        && atom != vm.wk.name
-        && atom != vm.wk.length
     {
         ph_sh | 0x4000_0000
     } else {
