@@ -458,6 +458,26 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
     }
 }
 
+/// Report a rejected module promise, or any rejections nothing handled, as `ibex3` does.
+/// Returns whether there were any, so that the process can fail. Runs no guest code.
+#[cold]
+fn report_rejections(vm: &mut Vm, result: Value) -> bool {
+    if let Some(reason) = vm.promise_rejection(result) {
+        let report = vm.inspect_thrown(reason);
+        eprintln!("ibex3-aot: uncaught rejection: {}", report.format_with_stack());
+        return true;
+    }
+    let (reasons, overflow) = vm.take_unhandled_rejections();
+    for &reason in &reasons {
+        let report = vm.inspect_thrown(reason);
+        eprintln!("ibex3-aot: unhandled promise rejection: {}", report.format_with_stack());
+    }
+    if overflow > 0 {
+        eprintln!("ibex3-aot: ... and {overflow} more unhandled promise rejections");
+    }
+    !reasons.is_empty() || overflow > 0
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn aot_main_impl(
     ibc_ptr: *const u8,
@@ -604,6 +624,8 @@ unsafe fn aot_main_impl(
     }
     match run_res {
         Ok(val) => {
+            // Formatting the result can run guest code and move `val`.
+            let rejected = report_rejections(&mut vm, val);
             if cli.print_result {
                 println!("{}", vm.format_value(val));
             }
@@ -637,7 +659,7 @@ unsafe fn aot_main_impl(
                     eprint!("{detail}");
                 }
             }
-            0
+            i32::from(rejected)
         }
         Err(e) => {
             eprintln!("ibex3-aot: {e}");
