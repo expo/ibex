@@ -77,6 +77,49 @@ mod wave17_tests {
     }
 
     #[test]
+    fn slice_and_apply_read_live_strict_arguments() {
+        let src = r#"
+            "use strict";
+            const slice = Array.prototype.slice;
+            let ok = true, calls = 0;
+            function collect(){ return slice.call(arguments); }
+            function probe(x, y, z) {
+                const a = arguments, same = {k:x};
+                a[1] = same;
+                const tail = slice.call(a, -2.7), end = slice.call(a, 1), pair = slice.apply(a, [1, 3]);
+                ok = ok && tail.length === 2 && tail[0] === same && tail[1] === z;
+                tail[0] = 3;
+                ok = ok && end[0] === same && pair[0] === same && a[1] === same && y !== same;
+                const copy = Reflect.apply(collect, null, a);
+                ok = ok && copy[0] === x && copy[1] === same && copy[2] === z;
+                a.length = 1;
+                ok = ok && slice.call(a, 1).length === 0 && collect.apply(0, a).length === 1;
+                a.length = 3;
+                delete a[1];
+                const sparse = slice.call(a);
+                ok = ok && sparse.length === 3 && !(1 in sparse);
+                Object.defineProperty(a, "1", { get(){ ++calls; return same; } });
+                ok = ok && slice.call(a, 1)[0] === same;
+            }
+            function mutate() {
+                const a = arguments;
+                const start = {valueOf(){ ++calls; a[0] = 17; return -Infinity; }};
+                return slice.call(a, start, Infinity);
+            }
+            for(let i=0; i<12; i++) probe(i,0,9);
+            const result = mutate(3);
+            ok = ok && result[0] === 17 && calls === 13 && collect().length === 0;
+            ok = ok && collect(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)[15] === 15;
+            ok = ok && collect(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)[16] === 16;
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn two_bound_slices_preserve_holes_species_and_evaluation_order() {
         let src = r#"
             function take(a, lo, hi) { return a.slice(lo, hi); }
@@ -135,6 +178,35 @@ mod wave17_tests {
             ok = ok && show(Number("12.34"), 2) === 2 && calls === 2;
             Number.prototype.toFixed = saved;
             globalThis.__out = ok && show(y, 2) === "11.21" ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_after_a_square_preserves_effects_and_numeric_edges() {
+        let src = r#"
+            function sum(pow, x, y, a, i) {
+                return pow(x, 2) + pow(y - a[2 * i + 1], 2);
+            }
+            const a = new Float64Array([1, 2, 3, 5]);
+            const pow = Math.pow;
+            let ok = true;
+            for (let i = 0; i < 80; ++i) ok = ok && sum(pow, 3, 9, a, 1) === 25;
+            ok = ok && sum(pow, 0, 0, a, 0.5) === 9 && Number.isNaN(sum(pow, 2, 0, a, 0.25));
+            ok = ok && sum(pow, Infinity, 4, a, 0) === Infinity && Number.isNaN(sum(pow, NaN, 0, a, 1));
+            ok = ok && 1 / sum(pow, -0, 5, a, 1) === Infinity && Number.isNaN(sum(pow, 3, 4, a, 9));
+            let calls = 0;
+            const r = sum(pow, 2, 7, {get 1(){ ++calls; return 4; }}, 0);
+            const s = sum(pow, 3, {valueOf(){ ++calls; return 8; }}, a, 1);
+            const t = sum((x,y) => { ++calls; return x+y; }, 2, 4, a, 0);
+            ok = ok && r === 13 && s === 18 && t === 8 && calls === 4;
+            const index = {valueOf(){ ++calls; a[1] = 3; return 0; }};
+            ok = ok && sum(pow, 4, 8, a, index) === 41 && calls === 5;
+            try { sum(pow, 1, 3, {get 1(){ ++calls; throw 17; }}, 0); ok = false; }
+            catch (e) { ok = ok && e === 17; }
+            globalThis.__out = ok && calls === 6 ? 1 : 0;
         "#;
         for stress in [false, true] {
             assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
@@ -238,7 +310,7 @@ mod wave17_tests {
         }
     }
 
-    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
     #[test]
     fn literal_suffix_reserves_only_the_final_string_and_declines_before_writing() {
         unsafe extern "C" {

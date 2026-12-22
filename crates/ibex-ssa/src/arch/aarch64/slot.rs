@@ -115,16 +115,24 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(buf);
         let slow = a.buf.new_label();
         let other = a.buf.new_label();
-        let hit = a.buf.new_label();
         a.ldr_w(X_SCR3, X_SCR2, 4);
-        let [(first, left), (second, right)] = pair;
-        a.mov_imm64(4, u64::from(left));
-        a.cmp_w_const(X_SCR3, X_TMP, first);
-        a.b_cond(ArmCond::Eq, hit);
-        a.mov_imm64(4, u64::from(right));
-        a.cmp_w_const(X_SCR3, X_TMP, second);
-        a.b_cond(ArmCond::Ne, slow);
-        a.buf.bind(hit);
+        if let Some(layout) = fields::Adjacent::select(&pair) {
+            layout.difference(&mut a, 4, X_SCR3, slow);
+            if layout.shift != 0 {
+                a.lsr_w_imm(4, 4, layout.shift);
+            }
+            a.add_x_imm(4, 4, u32::from(layout.slot));
+        } else {
+            let hit = a.buf.new_label();
+            let [(first, left), (second, right)] = pair;
+            a.mov_imm64(4, u64::from(left));
+            a.cmp_w_const(X_SCR3, X_TMP, first);
+            a.b_cond(ArmCond::Eq, hit);
+            a.mov_imm64(4, u64::from(right));
+            a.cmp_w_const(X_SCR3, X_TMP, second);
+            a.b_cond(ArmCond::Ne, slow);
+            a.buf.bind(hit);
+        }
         a.cmp_w(4, X_SCR1);
         a.b_cond(ArmCond::Cs, slow);
         a.add_x_imm(X_SCR2, X_SCR2, OBJ_OFF_SLOTS as u32);
@@ -261,7 +269,7 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.001#2.3 — mirror pack_sv_noalloc. FJCVTZS sets Z
     // only for an exact i32, excluding -0 and all NaN-boxed tags.
-    fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
+    pub(super) fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
         a.fmov_d_x(D_SCR0, 4);
         a.fjcvtzs_w_d(5, D_SCR0);
         a.b_cond(ArmCond::Ne, slow);
@@ -463,6 +471,68 @@ thread_local! {
     static REUSED_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NUMBER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn nested_construction_keeps_live_initializers_and_fuel_pauses() {
+    use super::{call::CONSTRUCT_ARITIES, packed::tests::run};
+    let src = r#"
+      function Point(){ this.init.apply(this,arguments); }
+      Point.prototype.init=function(x,y,z){ this.x=x; this.y=y||0; this.z=z; };
+      var Types={Point:Point};
+      function Row(){ this.init.apply(this,arguments); }
+      Row.prototype.init=function(){ this.point=new Types.Point(0,0,0); };
+      function score(x){ return x*2; }
+      function make(x,f) {
+        var row=new Row();
+        var n=f(x);
+        if(n<=0) return row;
+        var y=(n+1)*(x+2)-3;
+        row.key=x;
+        row.value=y;
+        return row;
+      }
+      var first=make(3,score);
+      first.point.x=9;
+      for(var i=0;i<80;i++) {
+        var next=make(i%5,score);
+        if(!Object.is(next.point.x,0) || next.point===first.point) throw i;
+      }
+      print(first.point.x, next.value, next.point instanceof Point);
+      var original=Point.prototype.init;
+      original.apply=function(obj,args){ obj.x=41; };
+      print(make(2,score).point.x);
+      delete original.apply;
+      Point.prototype.init=function(x,y,z){ this.x=17; };
+      print(make(1,score).point.x);
+      Point.prototype.init.apply=function(obj,args){ obj.x=23; };
+      print(make(2,score).point.x);
+      Types.Point=function(){ this.x=42; };
+      print(make(3,score).point.x);
+      Object.defineProperty(Types,"Point",{get:function(){throw "changed";}});
+      try{ make(4,score); }catch(e){ print(e); }
+      Row.prototype.init=function(){ this.point=null; };
+      print(make(5,score).point);
+    "#;
+    use super::call::composition::NESTED;
+    NESTED.set(false);
+    CONSTRUCT_ARITIES.set(0);
+    for step in [1, 4, 5, 7, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("9 51 true") && expected.0.contains("changed"));
+        assert!(expected.0.contains("41"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+        assert_ne!(CONSTRUCT_ARITIES.get() & 1, 0);
+    }
+    if ["IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_COMPOSITE", "IBEX_JIT_NO_ARM_NESTED",
+        "IBEX_JIT_NO_INIT_NESTED", "IBEX_JIT_NO_INIT_FORWARD", "IBEX_GC_STRESS"]
+        .iter().all(|key| std::env::var_os(key).is_none())
+    {
+        assert!(NESTED.get());
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -772,5 +842,240 @@ fn mixed_inline_pairs_preserve_links_and_replay_only_missed_operations() {
     if enabled() && fields::enabled() && std::env::var_os("IBEX_JIT_NO_INLINE_PAIR").is_none() {
         assert!(PAIR_WRITE.get());
         assert_ne!(fields::EMITTED.get() & 32, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Arm64Emitter<'_> {
+    // @ref LLP 0032.003#2.2 — no expanded register is needed on success.
+    // Count each live exit, even when two instructions share a snapshot.
+    fn private_transfer(&mut self, value: ValId, deopt: u32) -> bool {
+        let h = self.hir;
+        let uses = self.copy_uses.get_or_insert_with(|| {
+            let (mut uses, edges) = h.value_use_counts();
+            for (count, n) in uses.iter_mut().zip(edges) {
+                *count += n;
+            }
+            let mut add_exit = |id: u32| {
+                for &(_, v) in &h.deopts[id as usize].reg_map {
+                    uses[v.0 as usize] += 1;
+                }
+            };
+            for i in h.insts.iter().filter(|i| !i.dead) {
+                if let Some(id) = crate::rules::inst_deopt_id(&i.op) {
+                    add_exit(id);
+                }
+            }
+            for b in &h.blocks {
+                if let Terminator::Deopt { deopt } = b.term {
+                    add_exit(deopt);
+                }
+            }
+            uses
+        });
+        let saved = h.deopts[deopt as usize]
+            .reg_map
+            .iter()
+            .filter(|&&(_, v)| v == value)
+            .count();
+        uses[value.0 as usize] == 1 + saved as u32
+    }
+
+    pub(super) fn try_copy_field(
+        &mut self,
+        load: &HirInst,
+        rest: &[InstId],
+    ) -> Option<(InstId, Label)> {
+        let HirOp::LoadObjSlot {
+            obj: src,
+            slot: from,
+        } = load.op
+        else {
+            return None;
+        };
+        let next = rest
+            .iter()
+            .map(|id| &self.hir.insts[id.0 as usize])
+            .find(|i| !i.dead)?;
+        let HirOp::StoreObjSlot {
+            obj,
+            slot,
+            val,
+            deopt,
+        } = next.op
+        else {
+            return None;
+        };
+        if val != load.val
+            || !self.can_store_field(deopt)
+            || std::env::var_os("IBEX_JIT_NO_COMPRESSED_COPY").is_some()
+            || !self.private_transfer(val, deopt)
+        {
+            return None;
+        }
+        let HirOp::GuardObjShape {
+            shape_id,
+            min_inline_cap,
+            ..
+        } = self.hir.inst(obj).op
+        else {
+            return None;
+        };
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
+        if slot >= min_inline_cap || offset >= 4096 * 4 {
+            return None;
+        }
+
+        // @ref LLP 0032.003#2.2 — a mutable number box belongs to one slot.
+        // Fall through into the ordinary load and store before any effect.
+        let fallback = self.buf.new_label();
+        let done = self.buf.new_label();
+        self.load_field_bits(src, from, None);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_w(4, X_SCR0);
+        a.and_w_low_three(5, 4);
+        a.cmp_w_imm(5, SV_TAG_BOXED_DOUBLE);
+        a.b_cond(ArmCond::Eq, fallback);
+        a.cmp_w_imm(4, SV_EMPTY_BITS);
+        a.b_cond(ArmCond::Eq, fallback);
+
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.guard_shape(shape_id, min_inline_cap, None, false, fallback);
+        a.ldr_w(5, X_SCR2, 0);
+        let flags = C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_CELL_IS_PROTO;
+        a.mov_imm64(6, u64::from(flags));
+        a.and_w(5, 5, 6);
+        a.cbnz_w(5, fallback);
+        // An old destination may need a write barrier.
+        a.ldr_w(5, X_VM, VM_OFF_NURSERY_START as u32);
+        a.sub_w(5, X_SCR0, 5);
+        a.ldr_w(6, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.cmp_w(5, 6);
+        a.b_cond(ArmCond::Cs, fallback);
+        a.str_w(4, X_SCR2, offset);
+        a.b(done);
+        a.buf.bind(fallback);
+        #[cfg(test)]
+        COPY_FIELD.set(true);
+        Some((next.id, done))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static COPY_FIELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn copied_fields_keep_private_numbers_and_resume_before_setters() {
+    use super::packed::tests::run;
+    let src = r#"
+        function transfer(dst, src) {
+            var n = 0;
+            while (src) {
+                n += dst.tick;
+                dst.link = src.link;
+                src = src.next;
+            }
+            return n;
+        }
+        var tags = [true, void 0, "s", 73n, null, {}, Symbol(), -0, 3.25, NaN, 7];
+        var src = {link:0, next:null}, dst = {tick:5, link:0}, hits = 0;
+        for(var i=0; i<96; i++) {
+            var v = tags[i%tags.length];
+            src.link = v;
+            var n = transfer(dst, {link:i, next:src});
+            src.link = 4.25;
+            print(n, Object.is(dst.link, v));
+        }
+        var alias = {tick:2, link:src, next:null};
+        transfer(alias, alias);
+        print(alias.link === src);
+        var frozen = Object.freeze({tick:2, link:0});
+        try { transfer(frozen, src); } catch(e) { print(e.name); }
+        print(frozen.link);
+        Object.defineProperty(dst, "link", {set:function(v){ hits++; throw v; }});
+        try { transfer(dst, src); } catch(e) { print(hits, e); }
+    "#;
+    COPY_FIELD.set(false);
+    for step in [1, 7, 19, 37, 251, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_COMPRESSED_COPY").is_none() {
+        assert!(COPY_FIELD.get());
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Arm64Emitter<'_> {
+    // @ref LLP 0032.001#2.3 — the object guard proves the exact inline
+    // capacity. Check the current backing store and integer at each use.
+    pub(super) fn try_counter(&mut self, ids: &[InstId]) -> Option<(InstId, Label)> {
+        use crate::arch::packed::{self, PackedOp, PackedPlace};
+        let h = self.hir;
+        let (uses, terms) = self.counter_uses.get_or_insert_with(|| {
+            let (mut uses, terms) = h.value_use_counts();
+            packed::add_snapshots(h, &mut uses);
+            (uses, terms)
+        });
+        let (n, PackedPlace::Overflow(obj, slot), PackedOp::Add(delta, constant)) =
+            packed::window(h, self.lir, uses, terms, ids)?
+        else {
+            return None;
+        };
+        let end = ids[n - 1];
+        let HirOp::StoreObjOverflowSlot { deopt, .. } = h.insts[end.0 as usize].op else {
+            return None;
+        };
+        if !self.can_store_field(deopt) {
+            return None;
+        }
+        #[cfg(test)]
+        COUNTER_EMITTED.set(true);
+        let miss = self.buf.new_label();
+        let done = self.buf.new_label();
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR1, X_SCR2, 0);
+        a.mov_imm64(
+            X_SCR3,
+            u64::from(C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO),
+        );
+        a.and_w(X_SCR1, X_SCR1, X_SCR3);
+        a.cbnz_w(X_SCR1, miss);
+        a.ldr_w(X_SCR0, X_SCR2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(X_SCR0, miss);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+        a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
+        a.b_cond(ArmCond::Ls, miss);
+        let offset = SVA_OFF_DATA as u32 + 4 * u32::from(slot);
+        a.ldr_w(X_SCR1, X_SCR0, offset);
+        a.and_w_low_three(X_SCR2, X_SCR1);
+        a.cmp_w_imm(X_SCR2, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        // Adding an aligned delta preserves the low tag. Signed overflow
+        // detects both ends of the packed range before the sole store.
+        a.mov_imm64(X_SCR3, u64::from(delta as u32));
+        a.adds_w(X_SCR1, X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Vs, miss);
+        a.str_w(X_SCR1, X_SCR0, offset);
+        // Constants shared with the continuation need their allocated
+        // location, but it may overlap an input on the miss path.
+        if let Some(v) = constant {
+            let HirOp::ConstF64(bits) = self.hir.inst(v).op else {
+                unreachable!()
+            };
+            a.mov_imm64(X_SCR0, bits);
+            a.fmov_d_x(D_SCR0, X_SCR0);
+            self.store_fp(v, D_SCR0);
+        }
+        Arm64Asm::new(&mut self.buf).b(done);
+        self.buf.bind(miss);
+        self.last_store = None;
+        Some((end, done))
     }
 }

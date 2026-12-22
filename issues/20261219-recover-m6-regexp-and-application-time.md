@@ -197,3 +197,50 @@ In the [no-JIT decimal trial](../bench/js-engines-m6.md#reusing-decimal-inputs-i
 ## Array field copies on December 20
 
 In the [field copy comparison](../bench/js-engines-m6.md#copying-fields-in-a-packed-array-on-macos-arm64), NavierStokes used 0.39% more CPU than the parent (+0.12 to +0.59%). Against fixed `4e00e064`, Splay was +1.10%, Exact shop +0.77%, React server rendering +0.25%, React TSX +0.37% and access log +0.46%. No application showed a clear increase against the parent across both hosts. On the first mini, repeat runs of RegExp (114 rotations) and Exact shop, Prettier and React server rendering (96) found no increase against either the parent or the same binary with the new loop disabled.
+
+## Short product loops on December 20
+
+In the [ARM64 comparison](../bench/js-engines-m6.md#short-product-loops-on-macos-arm64), Prettier measured +0.81% process CPU (+0.009 to +3.22%) against `04e81dac`, and the SSE pipeline measured +1.28% (+0.11 to +6.13%) against fixed `4e00e064`. Both minis had concurrent build activity. Neither increase appeared against both references, and the total over all 13 applications had intervals spanning zero. Recheck these two under quieter conditions.
+
+## Returning an updated field on December 20
+
+In the [two-mini comparison](../bench/js-engines-m6.md#returning-an-updated-field-on-macos-arm64) RayTrace took 0.56% more CPU than on `f634cf44` (+0.12 to +0.94%). GraphQL, protocol parsing and React DOM SSR increased by 0.19%, 0.30% and 0.28%. Against the fixed baseline Exact shop, React TSX and the access log were up 0.53%, 0.25% and 0.32%. Continue tracking these workloads alongside the 8.63% cumulative reduction on fixed V8 work.
+
+## Enumerable record comparison on December 20
+
+The [M6 comparison](../bench/js-engines-m6.md#comparing-enumerable-fields-on-macos-arm64) flagged NavierStokes at +0.62% (+0.31 to +1.28%) versus `c6ee1eda` and −0.05% (−0.35 to +0.37%) versus `4e00e064`. Async SSE measured +0.44% (−0.65 to +1.16%) versus the parent and +0.93% (+0.40 to +1.46%) versus the fixed baseline.
+
+With two copies of each build on D, 36 rounds of NavierStokes gave +0.94% (−0.91 to +3.99%) and 56 of Async SSE gave +0.47% (−2.23 to +2.12%) against the parent. Both point estimates are still positive. The repeats leave the size of any regression uncertain.
+
+## Interpreter array scans on December 20
+
+In the [ARM64 interpreter comparison](../bench/js-engines-m6.md#batching-interpreter-array-and-character-scans-on-arm64), 18 V8 triples flagged NavierStokes at +1.15% (+0.08 to +1.67%) versus the parent. Against the fixed baseline, Richards was +1.91% (+0.12 to +2.25%) and RegExp +0.64% (+0.12 to +1.26%). The 27-round follow-up on E ran during a load spike above 770. NavierStokes and Richards no longer excluded zero against the parent. RegExp measured +7.11% (+1.31 to +10.59%). Treat this run as evidence under contention.
+
+The 111 short application repeats gave +0.37% (−0.19 to +0.89%) on Exact shop, −0.52% (−0.68 to −0.07%) on Hono and −0.28% (−0.74 to +0.25%) on access logs against the parent. The [extended Exact measurement](../bench/jitless-arm-mobile.md#arm64-interpreter-array-and-character-scans-on-december-20) also showed little incremental change.
+
+A separate 56-round RegExp run on E started at a one-minute load average of 11.83 and ended at 18.89. Each round averaged two copies of each build. CPU changed by −0.56% (−2.01 to +2.68%) against the parent. The large slowdown did not repeat, though this interval still allows a smaller regression.
+
+## Record factories on December 20
+
+In the [JIT comparison](../bench/js-engines-m6.md#composing-record-factories-on-macos-arm64) D and F measured PostCSS +1.38% against the parent. Relative to the fixed baseline they measured +2.87% for access logs, +3.13% for NavierStokes and +5.60% for RegExp. E repeated 117 application triples and 24 fixed triples with the same executables.
+
+| Process CPU on E | vs. parent `ab8fe66b` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| PostCSS | +0.10% (−0.09 to +0.36%) | +0.29% (+0.17 to +0.38%) |
+| Access logs | −0.02% (−0.22 to +0.10%) | +0.08% (−0.32 to +0.25%) |
+| NavierStokes | −0.24% (−0.40 to +0.04%) | +0.02% (−0.25 to +0.23%) |
+| RegExp | −0.10% (−0.42 to +0.18%) | +0.79% (+0.23 to +1.04%) |
+
+The PostCSS and RegExp gaps against the fixed baseline remain open. The combined time for the two applications also rose 0.18% (+0.005 to +0.31%) against the parent.
+
+### Direct three-field construction
+
+On December 20, the [macOS ARM64 constructor change](../bench/js-engines-m6.md#constructing-numeric-records-on-macos-arm64) kept total application CPU within noise. Access-log CPU remained above the fixed baseline on two Minis. Both had concurrent builds. Values compare median paired ratios with 95% intervals.
+
+| Access-log CPU | vs. parent `6a91a657` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| D, 144 triples | +1.06% (−0.70 to +3.39%) | +2.72% (+0.52 to +6.59%) |
+| E, 120 triples | +2.63% (−0.56 to +5.66%) | +3.64% (+0.70 to +6.32%) |
+| D, 87 triples with 128 timed iterations | −2.81% (−7.81 to −0.01%) | −2.46% (−6.90 to +2.34%) |
+
+The longer access-log runs measured −1.52% in-app time (−5.89 to +3.05%) against the fixed baseline. Keep the short-run cost open. React DOM SSR changed from +1.05% against the fixed baseline in the two-Mini suite to −1.27% (−5.11 to +1.62%) on D. Prettier changed by +1.27% against the parent on E and −1.15% (−5.07 to +1.93%) on D.

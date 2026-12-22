@@ -1,8 +1,14 @@
 //! @ref LLP 0032.002#2.1 — keep the caller compiled across a compact call.
 use super::*;
+#[cfg(target_os = "macos")]
+pub(crate) mod mismatch;
+#[cfg(target_os = "macos")]
+pub(crate) mod composition;
+#[cfg(target_os = "macos")]
+pub(crate) mod readers;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
-fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
+pub(in crate::arch) fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
     let len = u8::try_from(post_pc.checked_sub(pc)?).ok()?;
     let argc = u16::try_from(argc).ok()?;
     if len == 0 {
@@ -209,7 +215,7 @@ impl Arm64Emitter<'_> {
             && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
         {
             let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-            self.method(*obj, *atom, *ic, miss, false);
+            self.method(*obj, *atom, *ic, miss, None);
             self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
             self.load_gp(0, *arg);
             let mut a = Arm64Asm::new(&mut self.buf);
@@ -232,6 +238,10 @@ impl Arm64Emitter<'_> {
             && self.hir.insts.iter().any(|i| !i.dead && i.bc_pc < inst.bc_pc
                 && matches!(i.op, HirOp::PutByVal { val, .. }
                     if matches!(self.hir.inst(val).op, HirOp::LoadPackedValuesElem { .. })));
+        // A neighbouring call can miss even when the guarded reads hit.
+        #[cfg(target_os = "macos")]
+        let filter_tail = filter_tail || (!self.lir.readers.is_empty()
+            && matches!(inst.op, HirOp::Call { .. } | HirOp::CallProp { .. }));
         // @ref LLP 0032.001#2.2 — an unsupported call can leave the loop installed.
         let miss = if filter_tail || (matches!(inst.op, HirOp::Call { .. })
             && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls()))
@@ -240,6 +250,18 @@ impl Arm64Emitter<'_> {
         } else {
             self.alloc_deopt_stub(deopt)
         };
+        #[cfg(target_os = "macos")]
+        if let Some(done) = self.reader(inst)
+            .or_else(|| self.choice_call(inst))
+            .or_else(|| self.construct_pair(inst))
+            .or_else(|| self.compose(inst))
+        {
+            if !self.compact_call(inst, miss) {
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            self.buf.bind(done);
+            return;
+        }
         if !self.compact_call(inst, miss) {
             Arm64Asm::new(&mut self.buf).b(miss);
         }
@@ -330,6 +352,37 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
+        #[cfg(target_os = "macos")]
+        let indexed = if let [item] = args && let Some(p) = self.lir.indexed_updates.iter().find(|p| p.pc == pc) {
+            // @ref LLP 0032.003#2.1 — include both nested calls in the
+            // preflight. X5 stays live and X13 saves the outer receiver.
+            let ready = a.buf.new_label();
+            let basic = a.buf.new_label();
+            a.mov_x(13, 6);
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            for depth in [2, X_SCR1] {
+                a.cmp_w_imm(depth, C_AOT_MAX_DEPTH - 2);
+                a.b_cond(ArmCond::Cs, basic);
+            }
+            a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, basic);
+            check_child_space(&mut a, p.regs, basic);
+            self.load_gp(7, *item);
+            a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, basic);
+            a.b(ready);
+            a.buf.bind(basic);
+            a.mov_x(6, 13);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            Some(ready)
+        } else {
+            None
+        };
         // @ref LLP 0032.003#2.1 — closure_from_object checked X5 and the
         // caller checked JIT depth. Preserve X5 and X6 for the compact helper.
         #[cfg(target_os = "macos")]
@@ -362,14 +415,56 @@ impl Arm64Emitter<'_> {
             a.b(ready);
             return Some(ready);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self
+            .lir
+            .relay
+            .as_deref()
+            .filter(|p| p.pc == pc && argc == 0)
+            .copied()
+        {
+            let ready = a.buf.new_label();
+
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.add_x_imm(0, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            p.emit(&mut a, slow, 0);
+            a.b(ready);
+            return Some(ready);
+        }
         // The guard miss can still use the installed entry. Restore the
         // four volatile inputs it expects, preserving the saved X5 and X6.
         #[cfg(not(target_os = "macos"))]
         let selected = None;
         #[cfg(target_os = "macos")]
-        let mut selected = None;
+        let mut selected = indexed;
         #[cfg(target_os = "macos")]
-        if let Some(p) = self
+        if let [lhs, rhs] = args && let Some(p) = self.lir.mismatch.as_deref().copied().filter(|p| p.pc == pc) {
+            let ready = a.buf.new_label();
+            let retry = a.buf.new_label();
+            a.mov_x(13, 5);
+            a.mov_x(14, 6);
+            self.load_gp(12, *lhs);
+            self.load_gp(2, *rhs);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, retry);
+            a.b(ready);
+            a.buf.bind(retry);
+            a.mov_x(5, 13);
+            a.mov_x(6, 14);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            selected = Some(ready);
+        } else if let Some(p) = self
             .lir
             .selection
             .as_deref()
@@ -401,6 +496,15 @@ impl Arm64Emitter<'_> {
             selected = Some(ready);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0 && p.can_defer()) {
+            let returned = a.buf.new_label();
+            debug_assert_eq!(space, 32);
+            p.defer(&mut a, returned, slow, self.hir.fn_id, next, dst);
+            Self::invoke(&mut a, None);
+            a.buf.bind(returned);
+            return selected;
+        }
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
@@ -501,14 +605,25 @@ impl Arm64Emitter<'_> {
         a.str_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.add_x_imm(X_SCR1, X_SCR1, 1);
         a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        let returned = a.buf.new_label();
         #[cfg(target_os = "macos")]
         if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0) {
-            p.emit(&mut a, paired);
+            p.emit(&mut a, paired, returned, false);
         }
+        Self::invoke(&mut a, Some(returned));
+        selected
+    }
+
+    // A folded call with a published frame still owes the native depth
+    // decrement. A deferred one joins after this whole sequence instead.
+    fn invoke(a: &mut Arm64Asm<'_>, returned: Option<Label>) {
         a.mov_x(0, X_VM);
-        a.mov_x(1, CHILD);
+        a.mov_x(1, 14);
         a.add_x_imm(2, X_SP, 24);
-        a.blr(ENTRY);
+        a.blr(X_SCR2);
+        if let Some(label) = returned {
+            a.buf.bind(label);
+        }
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
         a.ldr_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.sub_w_imm(1, 1, 1);
@@ -519,11 +634,18 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Eq, paused);
         a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
         a.buf.bind(paused);
-        selected
     }
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
         let iterator_call = self.iterators && iteration::calls() && matches!(inst.op, HirOp::Call { .. });
+        // @ref LLP 0032.002#2.2 — a caller with guarded reads can also
+        // resume after a saved call. Reuse its exact call-site snapshot.
+        #[cfg(target_os = "macos")]
+        let reader_call = matches!(&inst.op, HirOp::Call { args, .. } if args.len() <= 2)
+            && !self.lir.readers.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_READER_CALL").is_none();
+        #[cfg(not(target_os = "macos"))]
+        let reader_call = false;
         if (self.hir.has_exc_handlers && !iterator_call) || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some() {
             return false;
         }
@@ -537,11 +659,15 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if (self.cold_calls && args.len() <= 5 || self.indexed_calls && args.len() <= 6
-                || iterator_call && args.len() <= 8)
+                || reader_call || iterator_call && args.len() <= 8)
                 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
                 #[cfg(all(test, target_os = "macos"))]
                 if self.cold_calls && args.len() == 1 && crate::build_calls::repeated_collection_reads(self.hir) {
                     SAVED_VISIT.set(true);
+                }
+                #[cfg(all(test, target_os = "macos"))]
+                if reader_call && args.len() == 2 {
+                    readers::SAVED.set(true);
                 }
                 self.load_gp(5, *callee);
                 (Some(*this_val), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
@@ -571,7 +697,7 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
-                self.method(*obj, *atom, *ic, miss, true);
+                self.method(*obj, *atom, *ic, miss, Some(*bc_pc));
                 #[cfg(test)]
                 METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
