@@ -5,7 +5,7 @@
 //! facts hold until the copy ends. A value that does not fit its form leaves for the ordinary copy at
 //! the same instruction, with the same registers: nothing is undone or repeated.
 //!
-//! @ref LLP 0024#14-loops-on-unboxed-registers-2026-12-19 — forms, guesses and exits
+//! @ref LLP 0024#18-loops-on-unboxed-registers-2026-12-19 — forms, guesses and exits
 
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_normal_succs, op_use_def};
 use crate::emit::EmitCtx;

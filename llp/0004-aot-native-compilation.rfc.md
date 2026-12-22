@@ -173,13 +173,35 @@ The [interpreter](../crates/ibex-vm/src/record_diff.rs) records the entry offset
 
 A compiled indexed loop can pass consecutive packed array elements to a method that appends its string argument to a captured string. Resolve an own data-property cache entry and check the live closure, module, installed entry and upvalue cell. Each successful call and backedge costs two ticks. Stop before a fuel boundary, a missing element, a coercion or an allocation that needs the collector. Publish the completed prefix with the ordinary write barrier and resume at the original loop header. The skipped scratch registers must be dead at that header.
 
+### Typed suffixes
+
+For a final straight-line block ending in a return, the [AOT emitter](../crates/ibex-aot/src/typed_suffix.rs) can combine at least eight indexed reads and writes with numeric operations. Scan back at most 384 instructions, stopping at a jump target or unsupported operation. Start at a read. Limit the region to four receiver registers, eight numeric inputs and 64 scalar temporaries. Exclude loops, handlers, generators, async functions and resumed entries.
+
+Decode captured inputs before the first guard. Each receiver must retain its entry value through its last access. Verify all scalar inputs as numbers and resolve each fixed Float64 view once through the typed-array hoist helper. Require write access for any destination. Check the greatest constant index against both the view length and the available bytes after the view offset. A miss or GC stress runs the original instructions from the first read, before any effect.
+
+If the block has a computed subscript, require all reads to precede all writes and at most 16 stores. Check each subscript against the accessible length before casting and require an exact unsigned round trip. Save the address index and numeric value of each pending store in locals, since the guest can reuse either register. Perform all stores in source order only after checking the last subscript. A late miss can replay the entire block without repeating a write. A block with only constant indices can read after writing because every access has already been checked.
+
+Keep the arithmetic in doubles and canonicalize NaNs at loads, stores and numeric returns. Preserve the order of accesses even across distinct receivers, since two views may overlap. After the guards there are no callbacks, allocations, exits or fuel charges before the return. Both frame-backed and scalar code return directly with the current budget.
+
+An interior block immediately before a `Call` can use the same guards for a read-only sequence of at most 96 instructions ending in a computed load. This can occur inside a loop. Reject a call that is itself a jump target so the shortcut cannot bypass loop entry resets. Trace subscript dependencies backwards to select Uint32 for views supplying indices and Float64 for data. Check those kinds at entry. A store, jump target or unsupported operation ends the backwards scan. Prefer a return suffix when available and emit at most one region per function.
+
+Keep results private through the last subscript check. A move from an unchanged input or an undefined receiver can be saved as a boxed call argument if the block never reads or overwrites its destination again. Publish every written register on success and rejoin before the ordinary call, including its capture decoding, fuel charge, exception handling and reloads. A miss starts at the first ordinary load. Recheck the views on each visit because even a single intervening call can change them.
+
+In functions with loops, consider a block ending immediately before a branch after trying the return and call cases. This block may contain up to 96 instructions starting at a read. Require a computed subscript, at least eight loads, and two to sixteen stores. All loads must precede all stores. A jump target can start the block but cannot occur inside it or at the branch.
+
+Read-only inputs may also be ordinary packed double arrays. Check the receiver kind, exclude indexed properties and auxiliary property storage, require a backing store and bound indices by both logical and storage lengths. Keep destinations on fixed writable Float64 views. Save store values and indices privately through the last check, apply stores in bytecode order and publish every written numeric register. Rejoin before the ordinary branch and its jump-site cache resets. A jump can enter another loop that must discard its previous views. The original test, backedge charge, pause and register spills still run. Resolve the inputs again on every visit.
+
 ### Indexed buffer walks
 
 A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.
 
 Entry verifies numeric inputs and uses the typed-array hoist resolver to check the backing buffer, element kind and accessible length. Backward dataflow identifies loop arrays supplying subscripts. Guard those arrays as signed or unsigned 32-bit indices and other loop arrays as Float64 data. Arrays used only in the prefix can retain any numeric kind supported by the resolver. Every load checks that the subscript is integral and in bounds. The only call in the region is a live native `Math.pow` with numeric arguments and exponent two. It uses the runtime’s multiplication with FP contraction disabled. Cold branches, other callees, unsupported storage and GC stress run through the ordinary code.
 
-Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
+The [walk emitter](../crates/ibex-aot/src/indexed_walk.rs) keeps a signed 64-bit copy of a loaded index. At the header require a Number in the combined Int32 and Uint32 range that round-trips bit for bit, excluding negative zero. Prove the same fact at the backedge or recheck before committing. At forward joins retain only facts true on every incoming path, widening their ranges to cover all alternatives. In-bounds loads establish nonnegative subscripts. A single unsigned bounds comparison rejects negative signed indices as well as indices beyond the view.
+
+Propagate exact integers through copies, addition, subtraction and multiplication by a positive integer constant only within the inclusive range from −2⁵³ to 2⁵³. Use integer remainder only for nonnegative dividends and positive divisors. These rules exclude operations that could produce negative zero. Keep ordinary double arithmetic wherever the proof ends. Preserve the numeric value for exits, returns and the next header.
+
+Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. A return of a lazily decoded capture must replay the final iteration so the normal return loads it. Skip a walk whose prefix would use such a capture before decoding it. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
 
 ### Indexed array loops
 
@@ -280,6 +302,10 @@ For direct, spread or forwarded `super()` with an object receiver, C11 code spil
 ### Cached setter calls
 
 When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay.
+
+### Proxy reads
+
+When a named, length, indexed or computed read misses on a Proxy, C11 code publishes its live inputs, instruction pointer, remaining fuel and lazy captures. The compact miss path saves the live inputs once, including when a read overwrites its receiver. A graph exit without an inline property probe uses the compact probe directly. Finish the caller in the interpreter from the property instruction, before converting the key or looking up the trap. The interpreter owns the entry charge, pauses, exceptions and the post-trap descriptor check. It runs this trap invocation even if the callee also has a compiled entry. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md).
 
 ## Android standalone arguments
 

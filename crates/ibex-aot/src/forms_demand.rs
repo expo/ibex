@@ -3,7 +3,7 @@
 //! `SIGN` and `VALUE` are facts: without `SIGN` nothing can tell -0 from 0, and without `VALUE` only
 //! `ToInt32` of the number matters. The other bits describe the uses and only help to guess a form.
 //!
-//! @ref LLP 0024#14-loops-on-unboxed-registers-2026-12-19 — guesses come from the uses
+//! @ref LLP 0024#18-loops-on-unboxed-registers-2026-12-19 — guesses come from the uses
 
 use crate::analyze::{DecodedOp, DecodedOp::*, FuncAnalysis, op_normal_succs, op_use_def};
 

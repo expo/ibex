@@ -18,8 +18,8 @@ use crate::dataview_opt::{
     emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
 };
 use crate::emit_ic::{
-    GetByIdCsePlan, emit_array_push, emit_dense_array_load, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
-    emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
+    GetByIdCsePlan, emit_array_push, emit_get_by_idx, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
+    emit_proxy_read, emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
 };
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop_with_helpers};
 use crate::num_opt::{
@@ -614,12 +614,14 @@ pub(super) fn emit_function_inner(
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
     let mut literal_end = None;
+    let typed = crate::typed_suffix::plan(fa);
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if literal_end == Some(inst_idx) {
             let _ = writeln!(out, "literal_end_{pc}: ;");
             literal_end = None;
         }
+        crate::typed_suffix::emit_join(out, typed.as_ref(), inst_idx);
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
@@ -696,8 +698,7 @@ pub(super) fn emit_function_inner(
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
         }
-        let uses_at = out.len();
-        let mut uses_end = inst_idx + 1;
+        let (uses_at, mut uses_end) = crate::typed_suffix::emit_at(out, &ctx, typed.as_ref(), inst_idx);
         if literal_end.is_none() {
             literal_end = crate::literal::emit_group(out, fa, inst_idx);
             uses_end = literal_end.unwrap_or(uses_end);
@@ -1090,12 +1091,7 @@ fn emit_inst(
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         }
         DecodedOp::GetByIdx { dst, obj, idx } => {
-            let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; uint32_t _idx = {idx}u; int _gbv_hit = 0;");
-            let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8);");
-            emit_dense_array_load(out);
-            let _ = write!(out, "      }}\n      if (__builtin_expect(!_gbv_hit, 0)) {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_cr = ibex_slow_get_by_val(vm, r{obj}, f64_to_u64({idx}.0));"), "");
-            let _ = writeln!(out, " }} r{dst} = _cr; }}");
+            emit_get_by_idx(out, ctx, inst_idx, pc, dst, obj, idx, live_after);
         }
         DecodedOp::PutByIdx { obj, val, idx } => {
             let key = format!("UINT64_C(0x{:x})", f64::from(idx).to_bits());
@@ -1126,6 +1122,7 @@ fn emit_inst(
             // @ref LLP 0032.003#2.1 — resolve and enter a custom length getter as a resumable JS call.
             let site = call_site(pc, len, dst, 0);
             ctx.spill(out, live_in, pc);
+            emit_proxy_read(out, ctx, pc, obj);
             let _ = write!(out, " uint64_t _getter = 0; _lv = ibex_slow_get_length_dispatch(vm, r{obj}, &_getter); int32_t _cst = vm->status; ");
             let _ = write!(out, "if (_getter && _cst == DISPATCH_OK) _cst = ibex_aot_compact_call_noleaf(vm, fp, _getter, _lv, NULL, {site}, &_lv); ");
             ctx.check_call(out, inst_idx, pc, live_after);
