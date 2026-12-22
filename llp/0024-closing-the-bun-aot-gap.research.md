@@ -206,6 +206,18 @@ The stack limit counts every activation, also a closure that calls itself last, 
 
 The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 3,200 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
 
+### 11.8 Numbers in registers
+
+Bodies of 11.3 hold raw slots, where a number that is not a small integer is a pointer to a box. Methods that compute with such numbers get another kind of body (`typed_num.rs`), and so do the methods that call them or are called by them. `closed_world.rs` follows where a constant, a division or `Math` can produce one.
+
+A register is a slot and a double in C locals. While the slot holds a reserved value, the double is the value, so a number gets its box only when it is stored into an object or passed to a parameter that is not always a number. Next to each register stands the class its object was last seen to have. The emitter tests a class at every use and Clang removes the tests that repeat, so the emitter follows no facts of its own. A property of an object of unknown class is read through the last shape seen at that place.
+
+Classes can also be made by a function that returns a closure, can sit under a longer property path, and can get their prototype as one literal, also one that passes through a call such as `extend(new Base(), {...})`. `new` runs the constructor on C locals and allocates the object last. A failed check inside the constructor repeats the whole `new` in ordinary code, because nothing outside has seen the object. This also holds for a constructor that only does `this.m.apply(this, arguments)`. Entry then checks that `m` has no own properties, that `apply` is the builtin, and that ordinary code has already built an arguments object of that length.
+
+An object on the path to a class can itself be an instance of a class. Entry checks each path once, so a store to a property named on any path goes to ordinary code, like a store to a global that names a class.
+
+These bodies come once, since they compare numbers of every kind inline.
+
 ## 12. Calls, captures and property access in ordinary code (2026-12-18)
 
 On application code such as a React list, server rendering and an HTTP router, most time of ordinary AOT code went to the cost of simple operations: entering a function, copying its captured values and reading named properties. These changes make those operations cheaper for every function. They need no types and assume nothing about the program.

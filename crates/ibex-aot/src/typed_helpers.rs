@@ -159,7 +159,7 @@ impl<'a> Plan<'_, 'a> {
         Some(m)
     }
 
-    pub(super) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
+    pub(crate) fn mask(&self, has: impl Fn(usize) -> bool) -> u32 {
         (0..self.classes.len()).filter(|&c| has(c)).fold(0, |m, c| m | 1 << c)
     }
 
@@ -177,12 +177,18 @@ impl<'a> Plan<'_, 'a> {
 
     /// `(class, field index)` when `n` is a field some instances of the single class in `m` add
     /// after construction.
-    pub(super) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
+    pub(crate) fn extra(&self, m: u32, n: &[u8]) -> Option<(usize, usize)> {
         let c = bits(m).next().filter(|_| m.count_ones() == 1)?;
         self.slot(c, n).filter(|&k| k >= self.classes[c].base).map(|k| (c, k))
     }
 
-    pub(super) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
+    /// Whether a property leads to a constructor. An object that holds one can be an instance
+    /// itself, and `ty_enter` checks constructors only at entry, so ordinary code does the store.
+    pub(crate) fn on_path(&self, atom: u16) -> bool {
+        self.classes.iter().any(|c| c.path[1..].contains(&atom))
+    }
+
+    pub(crate) fn slot(&self, c: usize, n: &[u8]) -> Option<usize> {
         self.classes[c].fields.iter().position(|f| f.0 == n)
     }
 }

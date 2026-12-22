@@ -1,6 +1,6 @@
 use super::*;
 
-fn compile_script(source: &str) -> Vec<u8> {
+pub(super) fn compile_script(source: &str) -> Vec<u8> {
     compile_source(source, &CompileOptions { is_script: true, ..Default::default() }).unwrap()
 }
 
@@ -13,7 +13,7 @@ fn unused() -> String {
     graph_context(40)
 }
 
-fn roots(source: &str) -> usize {
+pub(super) fn roots(source: &str) -> usize {
     ibex_aot::emit_c_module(&compile_script(source)).unwrap().matches("__attribute__((noinline)) int32_t ibex_aot_ty_root_").count()
 }
 
@@ -21,7 +21,7 @@ fn roots(source: &str) -> usize {
 /// must agree, also when fuel runs out inside the graph. The graph must finish `hits` and leave
 /// `exits` activations. The C as emitted, which waits for long loops, must agree too. Returns how
 /// many activations entered the graph there.
-fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
+pub(super) fn check_graph(name: &str, source: &str, hits: usize, exits: usize) -> usize {
     let ibc = compile_script(source);
     check_graph_c(name, &ibc, ibex_aot::emit_c_module(&ibc).unwrap(), hits, exits)
 }
@@ -97,7 +97,7 @@ fn method_graph_preserves_effects_across_polymorphic_calls_and_pauses() {
         var w = new Walk(new A(2), new B(1));
         function report(n) { console.log(w.run(n), w.n, w.a.hits, w.b.hits); }
         report(100);
-        w.a.v = 1.5;
+        w.a.v = parseFloat("1.5"); // The analysis sees no double, so the body holds slots.
         report(200);
         w.a.v = 2684354;
         report(400);
@@ -248,7 +248,7 @@ fn method_graph_without_checks_knows_every_object_it_can_reach() {
             return this.s;
         };
         function t(x) { var r = new R(new A(1), new B(1)); r.cur = new A(x); console.log(r.run()); }
-        t(1); t(2); t(1.5); t(0.25); t(1);
+        t(1); t(2); t(parseFloat("1.5")); t(parseFloat("0.25")); t(1);
     "#)), 3, 2);
 }
 
@@ -782,8 +782,8 @@ fn method_graph_waits_for_long_loops() {
     let classes: String = (0..12).map(|c| format!("function K{c}() {{ this.k{c} = 1; }} K{c}.prototype.m{c} = function() {{ return 1; }};\n")).collect();
     let rare: String = (0..12).map(|c| format!("new K{c}().m{c}();")).collect();
     let wide = format!("{classes} function g(o, n) {{ while (n > 0) {{ if (n > 100) return g(o, n - 100); n = n - 1; o.inc(); if (o.v < 0) {{ {rare} }} }} return o.v; }} {}", unused());
-    // The graph cannot hold 0.5, so it leaves at the first store.
-    let misses = "for (var i = 0; i < 200; i++) s += new C(0.5).run(2000);";
+    // A graph that expects no double cannot hold 0.5, so it leaves at the first store.
+    let misses = "for (var i = 0; i < 200; i++) s += new C(parseFloat('0.5')).run(2000);";
     for (name, calls, entered) in [
         ("graph_long", long.to_owned(), 150..200),
         ("graph_short", short.to_owned(), 1..40),
