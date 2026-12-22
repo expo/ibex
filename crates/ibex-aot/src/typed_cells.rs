@@ -4,6 +4,7 @@
 //! @ref LLP 0024#115-closures-and-arguments — loop variables a later closure captures
 
 use crate::analyze::{DecodedOp, DecodedOp::*, FuncAnalysis, op_use_def};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub(crate) struct PrivateCells {
@@ -152,4 +153,70 @@ impl PrivateCells {
             format!("regs[{r}]=ty_box(vm,cage,r{r});")
         }
     }
+}
+
+/// For closure calls whose callee was just read from a cell: the function a `StoreCell` in the
+/// module puts into that cell, followed through upvalues to the function that created it.
+/// Only a guess, checked against the closure at the call.
+pub(crate) fn cell_guesses(all: &[Option<FuncAnalysis>]) -> BTreeMap<(u32, usize), u32> {
+    use crate::analyze::{DecodedOp::*, op_use_def};
+    fn def(fa: &FuncAnalysis, reg: u8) -> Option<crate::analyze::DecodedOp> {
+        let mut defs = fa.insts.iter().filter(|i| op_use_def(i.op, fa.meta.num_regs).1.contains(reg));
+        defs.next().map(|i| i.op).filter(|_| defs.next().is_none())
+    }
+    fn held(all: &[Option<FuncAnalysis>], fa: &FuncAnalysis, cell: u8, depth: usize) -> Option<u32> {
+        let up = |idx: u8| {
+            // The function that creates `fa`'s closure, and the register it passes as upvalue.
+            all.iter().flatten().find_map(|p| {
+                p.insts.iter().enumerate().find_map(|(at, i)| match i.op {
+                    NewClosure1 { fn_id, uv, .. } if u32::from(fn_id) == fa.fn_id && idx == 0 => Some((p, uv)),
+                    NewClosure { dst, fn_id, .. } if u32::from(fn_id) == fa.fn_id => p.insts[at..].iter().find_map(|s| match s.op {
+                        SetClosureUpval { cl, idx: j, val } if cl == dst && j == idx => Some((p, val)),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+            })
+        };
+        if depth > 8 {
+            return None;
+        }
+        match def(fa, cell)? {
+            NewCell { .. } => {
+                // What each store puts into the cell: the closure created just before it.
+                let mut stored = fa.insts.iter().enumerate().filter_map(|(at, i)| match i.op {
+                    StoreCell { cell: c, val } if c == cell => {
+                        let made = fa.insts[..at].iter().rev().find(|p| op_use_def(p.op, fa.meta.num_regs).1.contains(val));
+                        Some(match made.map(|p| p.op) {
+                            Some(NewClosure { fn_id, .. } | NewClosure1 { fn_id, .. }) => u32::from(fn_id),
+                            _ => u32::MAX,
+                        })
+                    }
+                    _ => None,
+                });
+                stored.next().filter(|&f| f != u32::MAX && stored.all(|g| g == f))
+            }
+            GetUpval { idx, .. } => up(idx).and_then(|(p, r)| held(all, p, r, depth + 1)),
+            GetUpvals { dst, start, .. } => up(start + (cell - dst)).and_then(|(p, r)| held(all, p, r, depth + 1)),
+            _ => None,
+        }
+    }
+    let mut out = BTreeMap::new();
+    for fa in all.iter().flatten() {
+        for (pos, i) in fa.insts.iter().enumerate() {
+            let (Call { base: callee, .. } | Call0 { callee, .. } | Call1 { callee, .. } | Call2 { callee, .. } | Call3 { callee, .. }) = i.op else {
+                continue;
+            };
+            // The read of the cell must be the callee's last definition in this block, whose
+            // first instruction carries the label.
+            let block = fa.insts[..pos].iter().rposition(|p| fa.label_pcs.contains(&p.pc)).unwrap_or(0);
+            let read = fa.insts[block..pos].iter().rev().find(|p| op_use_def(p.op, fa.meta.num_regs).1.contains(callee));
+            if let Some(LoadCell { cell, .. }) = read.map(|p| p.op)
+                && let Some(f) = held(all, fa, cell, 0)
+            {
+                out.insert((fa.fn_id, pos), f);
+            }
+        }
+    }
+    out
 }

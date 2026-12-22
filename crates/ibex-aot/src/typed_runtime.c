@@ -5,6 +5,8 @@ extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_
 extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
 extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBEX_COLD;
 extern uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) IBEX_COLD;
+extern uint32_t ibex_aot_ty_read_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
+extern uint32_t ibex_aot_ty_apply(VmState *vm) IBEX_COLD;
 extern uint32_t ibex_aot_ty_addable(VmState *vm, uint32_t proto, uint32_t sid) IBEX_COLD;
 extern void ibex_aot_ty_fix_varargs(VmState *vm, void *fixes, uint32_t *count) IBEX_COLD;
 IBEX_ALWAYS_INLINE const InstanceOfEntry *instanceof_entry(const VmState *vm, uint32_t shape) {
@@ -223,17 +225,22 @@ IBEX_ALWAYS_INLINE int ty_new_array(VmState *vm, uint8_t *cage, uint32_t ctor, u
     *out = arr_off;
     return 1;
 }
-/* Constructor closure of class c, found through the live global (and its property). */
+/* The object that holds the own properties of the plain object or closure o, or 0. */
+static uint32_t ty_props(const uint8_t *cage, uint32_t o) {
+    if (cage[o] == CELL_CLOSURE) o = rd_u32(cage + o + OFF_CL_PROPS);
+    return o && cage[o] == CELL_OBJECT ? o : 0u;
+}
+/* Constructor closure of class c, found through the live global (and the path from it). */
 static uint32_t ty_ctor(VmState *vm, unsigned c) {
     uint8_t *cage = vm->cage_base; const uint8_t *g = cage + vm->global_obj;
     uint64_t h; memcpy(&h, g, 8); uint32_t sv;
     if (!inline_read_own_sv(cage, g, (uint16_t)(h>>16), ty_gslot[c], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
-    if (ty_nsid[c]) {
-        const uint8_t *o = cage + sv; uint32_t props = rd_u32(o + 16);
-        if (*o != CELL_CLOSURE || !props || cage[props] != CELL_OBJECT) return 0;
+    for (unsigned l = 0; l < ty_plen[c]; l++) {
+        uint32_t props = ty_props(cage, sv);
+        if (!props) return 0;
         uint64_t ph; memcpy(&ph, cage + props, 8);
-        if (ph >> 16 != ty_nkey[c]) { ty_nslot[c] = ibex_aot_own_slot(vm, props, ty_nsid[c]); ty_nkey[c] = ph >> 16; }
-        if (!inline_read_own_sv(cage, cage + props, (uint16_t)(ph>>16), ty_nslot[c], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
+        if (ph >> 16 != ty_nkey[c][l]) { ty_nslot[c][l] = ibex_aot_own_slot(vm, props, ty_nsid[c][l]); ty_nkey[c][l] = ph >> 16; }
+        if (!inline_read_own_sv(cage, cage + props, (uint16_t)(ph>>16), ty_nslot[c][l], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
     }
     const uint8_t *p = cage + sv;
     if (*p != CELL_CLOSURE || rd_u32(p+4) != ty_gval[c] || rd_u32(p+20) != vm->cur_module_id || !rd_u32(p+16)) return 0;
@@ -419,7 +426,7 @@ static TY_COLD int ty_enter(VmState *vm) {
         if (!ibex_aot_ty_atoms(vm, ty_atoms, sizeof ty_atoms / sizeof ty_atoms[0] - 1u)) return 0;
         ty_interned = 1;
         ty_gkey = 0;
-        for (unsigned c = 0; c < TY_NC; c++) { ty_pkey[c] = 0; ty_nkey[c] = 0; }
+        for (unsigned c = 0; c < TY_NC; c++) { ty_pkey[c] = 0; memset(ty_nkey[c], 0, sizeof ty_nkey[c]); }
     }
     const uint8_t *g = cage + vm->global_obj; uint64_t h; memcpy(&h, g, 8);
     if (h >> 16 != ty_gkey) {
@@ -475,33 +482,40 @@ static TY_COLD int ty_enter(VmState *vm) {
         }
         const uint8_t *p = cage + pv; uint64_t ph; memcpy(&ph, p, 8);
         int fresh = ph >> 16 != ty_pkey[c];
-        unsigned w = TY_NG + 6u * c;
+        unsigned w = TY_NG + TY_CS * c;
         uint32_t cl = ty_ctor(vm, c), props = rd_u32(cage + cl + OFF_CL_PROPS);
         uint64_t prh; memcpy(&prh, cage + props, 8);
-        if (ty_nsid[c]) {
+        for (unsigned l = 0, o = rd_u32(cage + ty_wa[c]); l < ty_plen[c]; o = ty_wv[w + 7u + 2u * l++]) {
             /* The slot moves when its object gets more properties, which changes the shape. */
-            uint32_t np = rd_u32(cage + rd_u32(cage + ty_wa[c]) + OFF_CL_PROPS);
-            TY_W(w, ty_where(cage, np, ty_nslot[c]));
-            TY_W(w + 5u, np + OFF_HDR_EXTRA);
+            uint32_t np = ty_props(cage, o);
+            TY_W(w + 7u + 2u * l, ty_where(cage, np, ty_nslot[c][l]));
+            TY_W(w + 8u + 2u * l, np + OFF_HDR_EXTRA);
         }
-        TY_W(w + 1u, props + OFF_HDR_EXTRA);
+        TY_W(w, props + OFF_HDR_EXTRA);
         if (prh >> 16 != ty_prkey[c]) { ty_prslot[c] = ibex_aot_own_slot(vm, props, ty_psid[c]); ty_prkey[c] = prh >> 16; }
-        TY_W(w + 2u, ty_where(cage, props, ty_prslot[c]));
-        if (ty_wv[w + 2u] != pv) { ty_wa[w + 2u] = 0u; }
-        TY_W(w + 3u, cl + OFF_CL_INSTANCE_SHAPE);
-        TY_W(w + 4u, cl + OFF_CL_PROTO);
+        TY_W(w + 1u, ty_where(cage, props, ty_prslot[c]));
+        if (ty_wv[w + 1u] != pv) { ty_wa[w + 1u] = 0u; }
+        TY_W(w + 2u, cl + OFF_CL_INSTANCE_SHAPE);
+        TY_W(w + 3u, cl + OFF_CL_PROTO);
         for (; k < TY_NM && ty_m[k].cls == c; k++) {
             uint32_t sv;
             if (fresh) ty_mslot[k] = ibex_aot_own_slot(vm, pv, ty_m[k].sid);
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_mslot[k], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) continue;
             const uint8_t *m = cage + sv;
             if (*m != CELL_CLOSURE || rd_u32(m+4) != ty_m[k].fid || rd_u32(m+20) != vm->cur_module_id) continue;
-            TY_W(TY_NG + 6u * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
+            TY_W(TY_NG + TY_CS * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
+            /* `this.m.apply(this, arguments)` is a plain call while `apply` is the builtin. */
+            uint32_t ap = ty_m[k].fid == ty_fwd[c] && !rd_u32(m + OFF_CL_PROPS) && rd_u32(m + OFF_CL_PROTO) == vm->function_proto ? ibex_aot_ty_apply(vm) : 0u;
+            if (ap) {
+                TY_W(w + 4u, sv + OFF_CL_PROTO);
+                TY_W(w + 5u, sv + OFF_CL_PROPS);
+                TY_W(w + 6u, ap);
+            }
         }
         for (; d < TY_ND && ty_dk[d].cls == c; d++) {
             if (fresh) ty_dslot[d] = ibex_aot_own_slot(vm, pv, ty_dk[d].sid);
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_dslot[d], &ty_pd[c][ty_dk[d].k])) continue;
-            TY_W(TY_NG + 6u * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
+            TY_W(TY_NG + TY_CS * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
         }
         if (fresh) { ty_pkey[c] = ph >> 16; ty_s[c] = TY_NONE; }
         if (pv != ty_xpv[c]) {
@@ -517,6 +531,24 @@ static TY_COLD int ty_enter(VmState *vm) {
     for (unsigned c = 0; c < TY_NC; c++)
         for (unsigned d = c + 1u; d < TY_NC; d++)
             if (ty_wa[c] && ty_wa[d] && ty_pv[c] == ty_pv[d]) ty_wa[c] = ty_wa[d] = 0u;
+    if (TY_NMF && ty_gslot[TY_MG] != UINT32_MAX) {
+        uint32_t at = ty_where(cage, vm->global_obj, ty_gslot[TY_MG]), o = at ? rd_u32(cage + at) : 0u;
+        if (o && !(o & STAG_MASK) && cage[o] == CELL_OBJECT) {
+            TY_W(TY_MW, at);
+            TY_W(TY_MW + 1u, o + OFF_HDR_EXTRA);
+            for (unsigned i = 0; i < TY_NMF; i++) {
+                uint32_t w = ty_where(cage, o, ibex_aot_ty_read_slot(vm, o, ty_mf[i].sid)), f = w ? rd_u32(cage + w) : 0u;
+                if (f && !(f & STAG_MASK) && cage[f] == CELL_NATIVE_FN && rd_u32(cage + f + OFF_HDR_EXTRA) == ty_mf[i].bid) TY_W(TY_MW + 2u + i, w);
+            }
+        }
+    }
+    for (unsigned i = 0; i < TY_NH; i++) {
+        unsigned c = ty_inh[i].cls, w = TY_NG + TY_CS * TY_NC + TY_NM + TY_ND + 2u * i;
+        if (!ty_wa[c] || !ty_wa[ty_inh[i].up] || rd_u32(cage + ty_pv[c] + OFF_OBJ_PROTO) != ty_pv[ty_inh[i].up] ||
+            ibex_aot_ty_read_slot(vm, ty_pv[c], ty_inh[i].sid) != UINT32_MAX - 1u) continue;
+        TY_W(w, ty_pv[c] + OFF_HDR_EXTRA);
+        TY_W(w + 1u, ty_pv[c] + OFF_OBJ_PROTO);
+    }
 #ifdef TY_HAS_DYN
     memset(ty_dyn_lim, 0, sizeof ty_dyn_lim);
     ty_ndyn_dep = 0u;
@@ -562,6 +594,7 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
         /* What follows was learned from another VM or another instance of this module. */
         ty_ok = 0; ty_interned = 0;
         memset(ty_prkey, 0, sizeof ty_prkey);
+        memset(tn_site, 0, sizeof tn_site);
         for (unsigned r = 0; r < sizeof ty_stat / sizeof *ty_stat; r++) ty_stat[r].general = 0u;
         ty_serial = serial; ty_module = vm->cur_module_id;
     }
@@ -816,7 +849,10 @@ static uint32_t ty_busy;
 #define TY_LOCK() (!__atomic_exchange_n(&ty_busy, 1u, __ATOMIC_ACQUIRE))
 #define TY_UNLOCK() __atomic_store_n(&ty_busy, 0u, __ATOMIC_RELEASE)
 #define TY_EXIT (INT32_MIN + 1)
+/* A resumed frame stands at a loop header, with its registers stored, and its function may go on there. */
+#define TY_LOOPED (INT32_MIN + 2)
 static int32_t ty_continue(VmState *vm, CallFrame *f, uint64_t *ret);
+static int32_t ty_reenter(VmState *vm, CallFrame *f, uint64_t *ret);
 /* Finish the materialized frames in ordinary code, innermost first. Each runs at the native
    depth it would have had there, so a callee overflows the stack at the same call. */
 static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_ret) {
@@ -826,7 +862,10 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
     for (CallFrame *f = vm->fp;; f--) {
         vm->fp = f;
         vm->aot_depth = depth + (uint32_t)(f - entry);
-        st = ty_continue(vm, f, &ret);
+        while ((st = ty_continue(vm, f, &ret)) == TY_LOOPED)
+            if ((st = ty_reenter(vm, f, &ret)) != INT32_MIN) break;
+        /* It left again, below new frames of its own. */
+        if (st == TY_EXIT) { f = vm->fp + 1; continue; }
         /* Typed functions have no handlers, so a throw leaves all of them. */
         if (st != DISPATCH_OK || f == entry) break;
         f->saved_regs[f->dst_reg] = ret;

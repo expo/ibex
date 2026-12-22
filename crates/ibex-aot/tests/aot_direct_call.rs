@@ -21,6 +21,8 @@ mod fields;
 mod typed_functions;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
+#[path = "aot_direct_call/number_graphs.rs"]
+mod number_graphs;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,

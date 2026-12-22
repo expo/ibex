@@ -63,6 +63,8 @@ pub(crate) struct Plan<'v, 'a> {
     /// Class -> what its constructor stores into each of its fields, when typed code can
     /// allocate the instance itself.
     pub(crate) inits: BTreeMap<usize, Vec<Src>>,
+    /// Functions whose bodies keep numbers in C locals (`typed_num.rs`).
+    pub(crate) num: BTreeMap<u32, crate::typed_num::NumFn>,
 }
 
 #[derive(Default)]
@@ -87,6 +89,8 @@ pub(crate) struct Body {
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
     /// Certified code only: some value may not fit the spec of the place it goes to.
     pub(crate) unproven: bool,
+    /// Present in bodies that keep numbers in C locals.
+    pub(crate) num: Option<crate::typed_num::NumBody>,
 }
 
 #[path = "typed_helpers.rs"]
@@ -1093,7 +1097,7 @@ impl<'a> Plan<'_, 'a> {
                         "{{uint32_t x=rd_u32(cage+r{obj}+OFF_OBJ_SLOTS+4u*{slot});IBEX_ASSERT(x!=SV_EMPTY);r{dst}=x;}}"
                     ))
                 }),
-                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).and_then(|nm| {
+                PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).filter(|_| !self.on_path(atom)).and_then(|nm| {
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
                     // The element address of an array in the root is cached for the whole run.
                     b.unproven |= cert.is_some_and(|cp| bits(m).any(|c| {
