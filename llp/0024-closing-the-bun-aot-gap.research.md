@@ -509,17 +509,66 @@ rebuilt on `505aed87` reproduced both results. Ibex took 2.393 and
 still spanning one. All 16 generated C files were byte-identical to
 the earlier candidate. See `target/bun-aot-0038.009/confirm/`.
 
-## 18. Loops on unboxed registers (2026-12-19)
+## 18. Calls inside getters and stores at loop backedges (2026-12-22)
+
+Two compiler changes reduce work in ordinary JavaScript. Both use
+local bytecode proofs and check current values at runtime. Neither
+requires a workload profile.
+
+**Rest forwarding on ARM64.** Prettier calls a selector through
+`call` and invokes the selected relative-index reader through `apply`.
+The selector loads element zero of a captured array. Returning the
+capture directly would miss every call at the hot wrapper. Checking
+the current element lets the [entry guard](0004-aot-native-compilation.rfc.md#rest-forwarding)
+replace two child calls. It keeps the getter, live stack read, rest
+allocation and two ticks. The full-text witness matched Node on
+handlers, classes and JSX, including newlines.
+
+| Eight paired processes per input | Instructions before → after | Paired saving, 95% interval | Cycles saved |
+|---|---:|---:|---:|
+| Handlers, 30 calls | 41.07 → 36.08 billion | 12.16% [12.14, 12.17] | 10.76% |
+| Classes, 5 calls | 3.89 → 3.28 billion | 15.56% [15.54, 15.59] | 12.63% |
+
+Compare fuel within each grant. Even before the change, unlimited
+handlers spent 72,816,062 units and a finite grant of 100 million
+spent 73,492,891 without pausing. A separate 12-block run reproduced
+the instruction saving. The paired warm time ratio against compiled
+Bun was still 5.24 [4.27, 6.94]. Host load was high enough for the
+new/old time interval to include one. Hono was the only other program
+in the ten-app suite with a new entry check. Its instruction ratio was
+1.0002 [0.9997, 1.0013].
+
+**Indexed writes.** On a taken backedge, the [walk](0004-aot-native-compilation.rfc.md#indexed-buffer-walks)
+can commit one to four staged stores in order after all reads and
+checks. It can reuse the checked views for up to 256 paid turns.
+Tests cover overlapping buffers, a later miss, cooperative interrupts
+and edits while paused. A single-turn limit made sparse worse than
+disabling the walk.
+
+| New JS kernels, calls 2–16 | Previous Ibex | New Ibex | Compiled Bun | Paired iPhone SE saving vs previous Ibex |
+|---|---:|---:|---:|---:|
+| Weighted disjoint sets | 4.967 ms | 2.250 ms | 0.633 ms | 55.62% |
+| Sparse linked vector | 2.331 ms | 1.305 ms | 0.835 ms | 45.83% |
+
+Mac timings include setup and checksum. We compared 20 fresh blocks
+on Apple arm64 with `4dbeab1a` and Bun `1.5.1-canary.1+eb769f9e4`
+using `--compile --aot`. The phone used 12 balanced foreground
+pairs. Spatial still emits identical C. It has reads between writes
+and multiple backedges. Separate phase measurements attribute 81%
+of the remaining weighted gap to queries and 92% of the sparse gap
+to setup. See `target/bun-aot-0038.010/` for raw data and replay.
+
+## 19. Loops on unboxed registers (2026-12-19)
 
 Ordinary code keeps every register as a boxed value and opens an array again at each access. Special loop emitters avoid that for single loops of a few known shapes. This pass works on any loop nest without exception handlers. It emits a second copy of the nest, in which a register is an `int64_t` with a known range, a `double`, a condition or a boxed value, and an array is a base, a length and an element kind.
 
-### 18.1 Forms
+### 19.1 Forms
 
 One walk over the nest computes the form of every register at every label and repeats until nothing changes. Ranges widen in steps. A branch or a passed bounds check narrows them. Integer arithmetic whose range stays within 2^53 needs no test. Wider results become doubles, unless a use asks for an integer. Those are tested once.
 
 Guesses come from the uses in the whole function: an index, an operand of a bit operator and a counter ask for an integer, other arithmetic for a double. Two facts come from the same analysis. If no use can tell -0 from 0, a product needs no test for it. If only bit operators use an element, it is loaded with `ToInt32`.
 
-### 18.2 Guesses and exits
+### 19.2 Guesses and exits
 
 Nothing in the copy can start a collection or run other JavaScript, so arrays stay open and prototypes stay as they are. A value that does not fit its form leaves for ordinary code at the start of the same instruction, with all registers boxed again. Nothing is undone or repeated. Property reads use the caches of ordinary code and leave where those do not match. Stores into an array may append within its capacity or fill a hole where no inherited setter can run, because the storage stays in place. Everything is checked before such a store, so it never runs twice. Others leave. An array that fails to open has length 0, so every access to it leaves.
 
@@ -531,7 +580,7 @@ A nest needs at least one element access or typed call, and at least as many ele
 
 If Clang can vectorize a loop in the nest through another emitter, or rows can be interleaved, the nest keeps ordinary code around that loop. On shifted reads and unit-stride cursors that code is about ten times as fast as a typed copy, whose exits prevent vectorization.
 
-### 18.3 Calls
+### 19.3 Calls
 
 A function with a loop and no calls that a nest may call gets a typed copy of its whole body, with unboxed parameters and result and no frame. Smaller functions gain too little for the copies they need. The target is a guess from the method name, the global name, a function in the same or an enclosing scope, or a method that a function installs from its parameter, resolved through the direct calls of that function. The code compares the function id of the actual callee.
 

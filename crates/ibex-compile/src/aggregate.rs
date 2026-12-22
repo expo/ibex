@@ -215,6 +215,29 @@ impl<'a> Lower<'_, '_, 'a> {
         self.define_class_prop(dst, key, if get { "get" } else { "set" }, value, true, None)
     }
 
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — grow
+    // past holes without writing an element. The next ArrayPush creates an own
+    // data property even when the prototype has a setter at that index.
+    pub(crate) fn array_elision(
+        &mut self,
+        dst: u8,
+        array: &ArrayExpression<'_>,
+        index: usize,
+        spread: bool,
+    ) -> Result<()> {
+        if !spread && matches!(array.elements.get(index + 1), Some(ArrayExpressionElement::Elision(_))) {
+            return Ok(());
+        }
+        let len = self.alloc()?;
+        if spread {
+            self.emit(Opcode::GetLength, &[len, dst]);
+            self.emit(Opcode::AddI8N, &[len, len, 1]);
+        } else {
+            self.number(len, (index + 1) as f64)?;
+        }
+        self.put_id(dst, "length", len)
+    }
+
     pub fn array(&mut self, array: &ArrayExpression<'a>, dst: u8) -> Result<()> {
         if self.is_resumable() && array_suspends(array) {
             return self.resumable_array(array, dst);
@@ -303,52 +326,21 @@ impl<'a> Lower<'_, '_, 'a> {
         let capacity = u16::try_from(array.elements.len())
             .map_err(|_| CompileError::new("dynamic array literal exceeds 65535 elements"))?;
         self.emit_u16(Opcode::NewArray, dst, capacity);
-        if spread {
-            for element in &array.elements {
-                let mark = self.mark();
-                match element {
-                    ArrayExpressionElement::Elision(_) => {
-                        let length = self.alloc()?;
-                        self.emit(Opcode::GetLength, &[length, dst]);
-                        self.emit(Opcode::AddI8N, &[length, length, 1]);
-                        self.put_id(dst, "length", length)?;
-                    }
-                    ArrayExpressionElement::SpreadElement(e) => {
-                        let value = self.expr(&e.argument)?;
-                        self.append_iterable(dst, value)?;
-                    }
-                    e => {
-                        let value = self.expr(e.to_expression())?;
-                        self.emit(Opcode::ArrayPush, &[dst, value]);
-                    }
-                }
-                self.release(mark);
-            }
-            return Ok(());
-        }
         for (index, element) in array.elements.iter().enumerate() {
             let mark = self.mark();
             match element {
-                ArrayExpressionElement::Elision(_) => {}
-                ArrayExpressionElement::SpreadElement(_) => unreachable!(),
-                expression => {
-                    let value = self.expr(expression.to_expression())?;
-                    if holes {
-                        let key = self.alloc()?;
-                        self.number(key, index as f64)?;
-                        self.emit(Opcode::PutByVal, &[dst, key, value]);
-                    } else {
-                        self.emit(Opcode::ArrayPush, &[dst, value]);
-                    }
+                ArrayExpressionElement::Elision(_) => {
+                    self.array_elision(dst, array, index, spread)?;
+                }
+                ArrayExpressionElement::SpreadElement(e) => {
+                    let value = self.expr(&e.argument)?;
+                    self.append_iterable(dst, value)?;
+                }
+                e => {
+                    let value = self.expr(e.to_expression())?;
+                    self.emit(Opcode::ArrayPush, &[dst, value]);
                 }
             }
-            self.release(mark);
-        }
-        if holes {
-            let mark = self.mark();
-            let length = self.alloc()?;
-            self.number(length, array.elements.len() as f64)?;
-            self.put_id(dst, "length", length)?;
             self.release(mark);
         }
         Ok(())

@@ -74,6 +74,7 @@ required-features = ["builder"]
 
 [dependencies]
 base64-simd = "0.8"
+dunce = "1"
 encoding_rs = "0.8"
 hex-simd = "0.8"
 memchr = "2"
@@ -161,7 +162,7 @@ aws-lc-sys = { version = "0.48", optional = true, default-features = false, feat
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1", default-features = false }
 tempfile = { version = "3", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
 # @ref LLP 0019.003#32-binary-data — opt into RustCrypto's runtime
 # dispatch to Arm SHA instructions in standalone crypto builds.
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]

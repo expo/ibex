@@ -1,4 +1,4 @@
-/* @ref LLP 0024#18-loops-on-unboxed-registers-2026-12-19 — elements and slots in the forms that a typed loop keeps them in. */
+/* @ref LLP 0024#19-loops-on-unboxed-registers-2026-12-19 — elements and slots in the forms that a typed loop keeps them in. */
 typedef struct { uint8_t *data; uint32_t len, kind; } FmArray;
 
 /* A dense array or a Float64Array that nothing in the loop can resize, freeze or give accessors. */

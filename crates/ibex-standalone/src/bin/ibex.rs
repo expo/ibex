@@ -126,7 +126,7 @@ Run Options:
   --no-web                   Disable Web Fetch globals
 
 Build Options:
-  -o, --outfile <path>       Output binary path (default: ./<stem>)
+  -o, --outfile <path>       Output binary path (default: ./<stem>, .exe for Windows)
   --no-emit                  Validate, resolve, and compile without packaging or writing output
   --json                     Emit structured JSON build/check report to stdout
   --aot[=speed|size]         Compile via GNU C11 AOT (auto-selects hot loops on large bundles)
@@ -606,7 +606,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     } else {
         match output {
             Some(p) => Some(p),
-            None => Some(derive_default_build_output(&entry)?),
+            None => Some(derive_default_build_output(&entry, target.as_deref().unwrap_or_else(|| host_target_name()))?),
         }
     };
     Ok(CliCommand::Build(Box::new(BuildOpts {

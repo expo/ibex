@@ -60,6 +60,10 @@ impl Vm {
         }
         let m = self.current_module_mut().unwrap();
         for (idx, &f) in fns.iter().enumerate() {
+            #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+            if f.is_some() {
+                crate::rest_index::clear_child(&mut m.funcs[idx]);
+            }
             m.funcs[idx].aot_fn = f;
         }
         Ok(())
