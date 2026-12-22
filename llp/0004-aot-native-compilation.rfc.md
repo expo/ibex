@@ -302,6 +302,12 @@ For a native `String.fromCharCode` target, compiled `Reflect.apply` can use the 
 
 For finite grants, an expanded dynamic call to a bound function also uses the compact call helper. It publishes the bound target’s frame before charging entry fuel, so a pause resumes with the original receiver, bound arguments and return site.
 
+### Rest forwarding
+
+On ARM64 without the JIT, an ordinary C11 function entry may use the [interpreter’s rest forwarding proof](0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md). Classify preverified bodies at binding. Leave host-supplied child entries in place. Drop child proofs when restoring compiled entries from a realm template, since the saved pointers can predate a rebind. A two-parameter wrapper can select a method via `call` and forward its rest array via `apply`. Require the current selector and relative index reader to have the proved bodies in this module. Recheck each builtin, property cache and capture. The selector may return its capture directly or read its current element zero. The latter requires a present own value in ordinary array storage. Read a present element of the current ordinary array, even when a previous read used the same index.
+
+Keep the original rest allocation. Both children must fit in the spare frame and register space. With more than two ticks, charge both entries and return the element. A miss leaves registers, nursery and fuel unchanged for the ordinary compiled body. Resuming mid-function skips this entry check.
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
