@@ -718,3 +718,90 @@ console.log(keep.length);
         "expected OOM diagnostic on stderr, got: {stderr}"
     );
 }
+
+/// Loops on unboxed registers: guesses that fail in the middle, aliases, holes, accessors, -0,
+/// replaced methods, callees that stop half-way and fuel slices that end inside them.
+#[test]
+fn llp0024_19_loops_on_unboxed_registers() {
+    let src = include_str!("fixtures/forms.js");
+    let ibc = compile_js(src);
+    let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c_src.contains("loop on unboxed registers"));
+    assert!(c_src.contains("_rest_"), "no typed callee");
+
+    let dir = TempDir::new("forms");
+    let bin = compile_aot_ubsan(&ibc, dir.path(), "forms");
+    let (want, fuel) = run_interpreted(&ibc, false, false);
+    for (step, gc_stress) in [(None, false), (None, true), (Some("1"), false), (Some("7"), false), (Some("1000"), false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(["--no-lockdown", "--print-fuel"]).args(step.iter().flat_map(|n| ["--step-fuel", n]));
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), want, "step {step:?}, stress {gc_stress}");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(err.contains(&format!("fuel_spent={fuel}\n")), "step {step:?}: {err}, want {fuel}");
+    }
+}
+
+/// Build the C of `ibc` with counters on the paths that are easy to miss: entries of the copy of an
+/// inner loop for arrays of doubles, exits of a typed callee after it started, and appends or hole fills.
+fn counted_run(ibc: &[u8], dir: &Path) -> (String, String, [u64; 3]) {
+    let c = ibex_aot::emit_c_module(ibc).unwrap();
+    let fill = "static __attribute__((noinline, unused)) int fm_fill(";
+    let end = c.find(fill).and_then(|at| c[at..].find("\n}\n").map(|e| at + e + 3)).expect("fm_fill");
+    let (head, tail) = c.split_at(end);
+    let wrapper = "static int fm_counted_fill(VmState *vm, uint8_t *cage, uint64_t v, FmArray *a, int64_t k, double d) { int ok = fm_fill(vm, cage, v, a, k, d); fm_n[2] += ok != 0; return ok; }\n";
+    let mut out = String::from("static unsigned long fm_n[3];\nextern int dprintf(int, const char *, ...);\n");
+    out += "__attribute__((destructor)) static void fm_print(void) { dprintf(2, \"counts %lu %lu %lu\\n\", fm_n[0], fm_n[1], fm_n[2]); }\n";
+    out += head;
+    out += wrapper;
+    for line in tail.replace("!fm_fill(vm, cage,", "!fm_counted_fill(vm, cage,").lines() {
+        let twin = line.starts_with('G') && line.ends_with(": ;");
+        if let Some(rest) = line.strip_prefix("X0_").filter(|l| l.contains("fill_undef_regs(frame")) {
+            let (label, code) = rest.split_once(": ").unwrap();
+            out += &format!("X0_{label}: fm_n[1]++; {code}\n");
+        } else {
+            out += line;
+            out += if twin { " fm_n[0]++;\n" } else { "\n" };
+        }
+    }
+    let src = dir.join("counted.c");
+    let bin = dir.join("counted").with_extension(EXE_EXTENSION);
+    std::fs::write(&src, out).unwrap();
+    let mut cc = Command::new("clang");
+    cc.args(["-std=gnu11", "-O1", "-w", "-DIBEX_AOT_CHECK_FACTS"]).arg(&src).arg(ensure_aot_rt_lib()).arg("-o").arg(&bin);
+    if cfg!(target_os = "linux") {
+        cc.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    assert!(cc.status().unwrap().success());
+    let run = Command::new(&bin).args(["--no-lockdown", "--print-fuel"]).output().unwrap();
+    let err = String::from_utf8_lossy(&run.stderr).into_owned();
+    let counts = err.lines().find_map(|l| l.strip_prefix("counts ")).expect("counts");
+    let n: Vec<u64> = counts.split(' ').map(|x| x.parse().unwrap()).collect();
+    (String::from_utf8_lossy(&run.stdout).trim_end().to_owned(), err, [n[0], n[1], n[2]])
+}
+
+/// The tests above pass even if the risky paths never run. Count that they do.
+#[test]
+fn llp0024_19_typed_loops_take_their_rare_paths() {
+    let ibc = compile_js(include_str!("fixtures/forms.js"));
+    let dir = TempDir::new("forms-counted");
+    let (want, fuel) = run_interpreted(&ibc, false, false);
+    let (got, err, [twins, callee_exits, fills]) = counted_run(&ibc, dir.path());
+    assert_eq!(got, want);
+    assert!(err.contains(&format!("fuel_spent={fuel}\n")), "{err}, want {fuel}");
+    assert!(twins > 0 && callee_exits > 0 && fills > 0, "{twins} {callee_exits} {fills}");
+}
+
+/// A walk over properties keeps ordinary code. Element and number work gets the typed copy.
+#[test]
+fn llp0024_19_property_walks_keep_ordinary_code() {
+    let walk = "function f(n) { var s = 0; while (n) { s = s + n.v; n = n.next; } return s; } f({ v: 1, next: null });";
+    let elements = "function f(a, n) { var s = 0; while (--n >= 0) { if (a[n] > 2) s += a[n]; else a[n] = s; } return s; } f([1, 2, 3], 3);";
+    for (src, typed) in [(walk, false), (elements, true)] {
+        let c = ibex_aot::emit_c_module(&compile_js(src)).unwrap();
+        assert_eq!(c.contains("loop on unboxed registers"), typed, "{src}");
+    }
+}

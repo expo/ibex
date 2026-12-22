@@ -55,7 +55,7 @@ pub(crate) fn emit_clear_dead(_out: &mut String, _regs_var: &str, _nregs: usize,
 pub(crate) mod loop_fast;
 
 pub struct ModuleCallHints<'a> {
-    pub word_calls: &'a [(u32, u16, u16)],
+    pub leaves: &'a crate::forms::Leaves,
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub dispatch_ctor_set: &'a BTreeSet<u32>,
@@ -604,7 +604,12 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "    unsigned _tries_{} = 2u;", chunk.pc);
         }
     }
-    let misses: BTreeSet<_> = chunks.iter().flat_map(|c| c.misses.iter().copied()).collect();
+    let nests = if frame_backed || module.is_none() { Vec::new() } else { crate::forms::plan(&ctx) };
+    for nest in &nests {
+        let _ = writeln!(out, "    unsigned _tries_f{} = 4u;", nest.entry);
+    }
+    let misses: BTreeSet<_> =
+        chunks.iter().flat_map(|c| c.misses.iter().copied()).chain(nests.iter().flat_map(|n| n.misses.iter().copied())).collect();
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
@@ -645,6 +650,9 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if let Some(nest) = nests.iter().find(|n| n.entry == inst_idx) {
+            nest.emit(out, &ctx);
+        }
         if fa.has_loops && counted.is_none() {
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
@@ -676,20 +684,7 @@ pub(super) fn emit_function_inner(
             } else {
                 let _ = writeln!(out, "    if (__builtin_expect(_tries_{pc} != 0u, 0)) {{ unsigned _before = budget;");
                 if !chunk.misses.is_empty() {
-                    // An interior exit can skip a header producer in ordinary code.
-                    for slot in 0..ctx.cse.num_slots {
-                        let _ = writeln!(out, "        _cse_hdr_{slot} = 0u;");
-                    }
-                    // Direct exits also bypass the jump-site resets for adjacent loops.
-                    for id in 0..ctx.glicm_plan.loops.len() {
-                        let _ = writeln!(out, "        _glicm_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.ta_plan.loops.len() {
-                        let _ = writeln!(out, "        _tah_ok_{id} = 0u;");
-                    }
-                    for id in 0..ctx.dv_plan.loops.len() {
-                        let _ = writeln!(out, "        _dvh_ok_{id} = 0u; _dvh_ret_{id} = 4u;");
-                    }
+                    crate::forms::reset_caches(out, &ctx);
                 }
                 let _ = writeln!(out, "        --_tries_{pc};");
                 out.push_str(&chunk.code);

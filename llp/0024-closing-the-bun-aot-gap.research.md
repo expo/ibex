@@ -569,3 +569,31 @@ pairs. Spatial still emits identical C. It has reads between writes
 and multiple backedges. Separate phase measurements attribute 81%
 of the remaining weighted gap to queries and 92% of the sparse gap
 to setup. See `target/bun-aot-0038.010/` for raw data and replay.
+
+## 19. Loops on unboxed registers (2026-12-19)
+
+Ordinary code keeps every register as a boxed value and opens an array again at each access. Special loop emitters avoid that for single loops of a few known shapes. This pass works on any loop nest without exception handlers. It emits a second copy of the nest, in which a register is an `int64_t` with a known range, a `double`, a condition or a boxed value, and an array is a base, a length and an element kind.
+
+### 19.1 Forms
+
+One walk over the nest computes the form of every register at every label and repeats until nothing changes. Ranges widen in steps. A branch or a passed bounds check narrows them. Integer arithmetic whose range stays within 2^53 needs no test. Wider results become doubles, unless a use asks for an integer. Those are tested once.
+
+Guesses come from the uses in the whole function: an index, an operand of a bit operator and a counter ask for an integer, other arithmetic for a double. Two facts come from the same analysis. If no use can tell -0 from 0, a product needs no test for it. If only bit operators use an element, it is loaded with `ToInt32`.
+
+### 19.2 Guesses and exits
+
+Nothing in the copy can start a collection or run other JavaScript, so arrays stay open and prototypes stay as they are. A value that does not fit its form leaves for ordinary code at the start of the same instruction, with all registers boxed again. Nothing is undone or repeated. Property reads use the caches of ordinary code and leave where those do not match. Stores into an array may append within its capacity or fill a hole where no inherited setter can run, because the storage stays in place. Everything is checked before such a store, so it never runs twice. Others leave. An array that fails to open has length 0, so every access to it leaves.
+
+Each backward jump costs the same fuel as in ordinary code and refills the slice at the same place. A nest may fail four times in one activation before it is given up. An exit after more than 16 backward jumps does not count.
+
+An innermost loop has another copy for the case that all its arrays hold doubles, without a test of the element kind at each access. The kinds are tested where the copy is entered, which happens only where all its arrays are open. The copy exists only if the loop assigns none of the registers whose arrays it uses, and each array is open in the local of its own register, at the head and where the copy is entered: an array can only be opened again through its register, and then it is the same array. Appends and filled holes keep the kind. Builds with UBSan check the kinds on every turn.
+
+A nest needs at least one element access or typed call, and at least as many element accesses, number operations and typed calls as property reads. Walks over properties gain little, and in large functions their copies cost more compile time than they save: on a React list 43 nests added 6.6% of compile time.
+
+If Clang can vectorize a loop in the nest through another emitter, or rows can be interleaved, the nest keeps ordinary code around that loop. On shifted reads and unit-stride cursors that code is about ten times as fast as a typed copy, whose exits prevent vectorization.
+
+### 19.3 Calls
+
+A function with a loop and no calls that a nest may call gets a typed copy of its whole body, with unboxed parameters and result and no frame. Smaller functions gain too little for the copies they need. The target is a guess from the method name, the global name, a function in the same or an enclosing scope, or a method that a function installs from its parameter, resolved through the direct calls of that function. The code compares the function id of the actual callee.
+
+The copy follows the same rules as a nest and cannot start a collection, so the caller keeps its arrays open across the call. If a guess fails before the copy has stored anything or jumped back, the caller makes the ordinary call instead. Later, the copy writes its registers to the frame that the call would have had. The rest of the function then runs there, in a separate copy that starts at that instruction, and the caller goes on in ordinary code. The copy does not call other functions.

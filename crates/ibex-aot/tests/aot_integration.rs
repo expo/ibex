@@ -59,6 +59,10 @@ impl Drop for TempDir {
     }
 }
 
+#[path = "util/without_rest.rs"]
+mod rest;
+use rest::without_rest;
+
 fn compile_js(src: &str) -> Vec<u8> {
     compile_source(src, &CompileOptions::default()).expect("JS compilation failed")
 }

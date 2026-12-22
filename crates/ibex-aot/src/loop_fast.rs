@@ -7,8 +7,6 @@ use crate::loop_opt::emit_unboxed_body;
 mod record_loop;
 #[path = "loop_opt_fields.rs"]
 mod fields;
-#[path = "loop_opt_indexed.rs"]
-mod indexed;
 #[path = "method_copy.rs"]
 mod method_copy;
 #[path = "method_loop.rs"]
@@ -56,8 +54,6 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
             }
             let top = *fa.pc_to_idx.get(&pc)?;
             let (kind, code) = match fa.insts.get(top)?.op {
-                LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
-                | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
                 _ if !cached => return None,
                 CallProp0 { .. } => return method_loop::emit(&ctx, top),
                 GetById { .. } => return fields::plan(fa, top),

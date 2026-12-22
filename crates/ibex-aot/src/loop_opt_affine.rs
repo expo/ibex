@@ -188,6 +188,8 @@ impl Reads {
             let (a, b) = (self.input, self.output);
             let name = format!("{prefix}_clamp_{}_{loop_top}", helpers.fn_id);
             let def = &mut helpers.code;
+            // Copies of the function repeat its helpers.
+            let _ = writeln!(def, "#ifndef {name}\n#define {name} {name}");
             def.push_str(GENERIC_X64);
             out.push_str(GENERIC_X64);
             let _ = write!(
@@ -213,7 +215,7 @@ impl Reads {
                 }
             }
             self.emit_loop(def, view, body, counter, Store::Rounded);
-            def.push_str("}\n#endif\n");
+            def.push_str("}\n#endif\n#endif\n");
         }
         self.emit_loop(out, view, body, counter, Store::Ordinary(2));
         if emit_helper {
