@@ -112,6 +112,7 @@ fn predicate(f: &FuncAnalysis, feedback: &PgoFeedback) -> bool {
 }
 
 struct Plan<'a> {
+    specialize_cases: bool,
     journal: bool,
     header: Option<usize>,
     functions: &'a [Option<FuncAnalysis>],
@@ -192,7 +193,9 @@ fn generate(
     });
     candidates.truncate(MAX_PREDICATES);
     let id = f.fn_id;
+    let traversal = std::env::var("IBEX_AOT_IBEX4_TRAVERSAL");
     let mut plan = Plan {
+        specialize_cases: matches!(traversal.as_deref(), Ok("decide" | "delay")),
         journal: false,
         header: None,
         functions,
@@ -210,8 +213,7 @@ fn generate(
         slots: [0; 2],
     };
     plan.header = resume::header(&plan, f, stack);
-    plan.journal = plan.header.is_some()
-        && std::env::var("IBEX_AOT_IBEX4_TRAVERSAL").as_deref() == Ok("delay");
+    plan.journal = plan.header.is_some() && traversal.as_deref() == Ok("delay");
     let params = if plan.journal {
         "uint64_t arr, WlJournal *journal"
     } else if plan.header.is_some() {
@@ -353,9 +355,7 @@ impl Plan<'_> {
         let segmented = stack.is_some() && self.header.is_some();
         // @ref LLP 0037.000#170 — reuse a decision or batch only inside
         // the segment. A callback can change keys and pending children.
-        let widen = segmented
-            && (self.journal
-                || std::env::var("IBEX_AOT_IBEX4_TRAVERSAL").as_deref() == Ok("decide"));
+        let widen = segmented && self.specialize_cases;
         let mut invariant = std::collections::BTreeMap::new();
         if let Some(worklist) = stack {
             let body = f
@@ -404,15 +404,23 @@ impl Plan<'_> {
             }
         }
         let partial = if level == 0 { None } else { records::prefix(f) };
-        let edges = stack.and_then(|st| edge_chain(f, st, &invariant, self.records.as_ref()));
+        let edges = stack.and_then(|st| {
+            edge_chain(
+                f,
+                st,
+                &invariant,
+                self.records.as_ref(),
+                self.specialize_cases,
+            )
+        });
         if edges.is_some() {
             s.push_str("    uint64_t wl_edges[16] = {0};\n");
         }
         let decision = edges
             .as_ref()
             .filter(|_| self.header.is_none() || widen)
-            .and_then(|(start, end, _)| {
-                transition::build(f, *start, *end, self.records.as_ref(), self.facts, widen)
+            .and_then(|chain| {
+                transition::build(f, chain, self.records.as_ref(), self.facts, widen)
             });
         if decision.is_some() {
             self.decisions = true;
@@ -460,11 +468,11 @@ impl Plan<'_> {
             if let Some(g) = decision.as_ref().filter(|g| g.first == idx) {
                 s.push_str(&g.before);
             }
-            if let Some((first, end, code)) = &edges {
-                if idx == *first {
-                    s.push_str(code);
+            if let Some(chain) = &edges {
+                if idx == chain.first {
+                    s.push_str(&chain.code);
                 }
-                if (*first..*end).contains(&idx) {
+                if (chain.first..chain.end).contains(&idx) {
                     continue;
                 }
             }
@@ -509,6 +517,9 @@ impl Plan<'_> {
                 }
             }
             if matches!(i.op, NewArray { .. }) {
+                if let Some(chain) = &edges {
+                    s.push_str(&chain.setup);
+                }
                 for (pc, (dst, expr)) in &invariant {
                     writeln!(s,"    uint64_t stable_{pc}; {{ uint64_t v{dst}; {expr} stable_{pc} = v{dst}; }}").unwrap();
                 }
@@ -552,50 +563,100 @@ impl Plan<'_> {
 
 // @ref LLP 0037.000#60 — remember the *first* matching edge, not the value
 // of a case operand. Distinct arms can have equal values or the same target.
+struct EdgeChain {
+    first: usize,
+    end: usize,
+    key: u8,
+    tmp: u8,
+    arms: Vec<(usize, usize)>,
+    setup: String,
+    code: String,
+}
+
+// @ref LLP 0037.000#232 — a short-lived capture can supply a case label.
+// Only the closure slot is immutable. Read its contents on each attempt,
+// and omit the scratch write only if it dies before the comparison.
+fn captured_label(f: &FuncAnalysis, index: usize, src: u8, idx: u8, tmp: u8) -> Option<String> {
+    let load = &f.insts[index];
+    let (from, dst) = match load.op {
+        GetByIdx { obj, dst, .. } => (obj, dst),
+        LoadCell { cell, dst } => (cell, dst),
+        _ => return None,
+    };
+    if src != from || dst != tmp || src == tmp || f.live_after[index].contains(src) {
+        return None;
+    }
+    let pc = load.pc;
+    let capture = upval(src, idx);
+    let expr = scalar(load, 0, true)?;
+    Some(format!(
+        "    uint64_t stable_{pc}; {{ uint64_t v{src}, v{tmp}; {capture} {expr} stable_{pc}=v{tmp}; }}\n"
+    ))
+}
+
 fn edge_chain(
     f: &FuncAnalysis,
     stack: u8,
     invariant: &std::collections::BTreeMap<usize, (u8, String)>,
     records: Option<&records::Records>,
-) -> Option<(usize, usize, String)> {
+    short_captures: bool,
+) -> Option<EdgeChain> {
     // One bounded table per attempt. No calls, effects or backedge fuel
     // inside the chain, and no path can enter partway through a miss.
-    for (first, i) in f.insts.iter().enumerate() {
-        let Some(&(tmp, _)) = invariant.get(&i.pc) else {
-            continue;
-        };
-        let JStrictEq { a: key, .. } = f.insts.get(first + 1)?.op else {
-            continue;
-        };
-        if key == tmp
-            || [key, tmp]
-                .iter()
-                .any(|&r| r == stack || records.is_some_and(|p| p.lazy == Some(r)))
-        {
-            continue;
-        }
+    // The declarations share the allocation's dominance proof.
+    let alloc = f
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, NewArray { .. }))?;
+    for (first, i) in f.insts.iter().enumerate().skip(alloc + 1) {
+        let mut end = first;
         let mut arms = Vec::new();
-        for pair in f.insts[first..].as_chunks::<2>().0.iter().take(32) {
-            let load = pair[0].pc;
-            let JStrictEq { a, b, target } = pair[1].op else {
+        let mut setup = String::new();
+        let mut operands = None;
+        while let Some(op) = f.insts.get(end) {
+            let short = matches!(op.op, GetUpval { .. });
+            let index = end + usize::from(short);
+            let Some([load, jump, ..]) = f.insts.get(index..) else {
                 break;
             };
-            if a != key
-                || b != tmp
-                || invariant.get(&load).map(|v| v.0) != Some(tmp)
-                || target <= pair[1].pc
-                || pair.iter().any(|op| {
-                    (op.pc != i.pc && f.cfg_label_pcs.contains(&op.pc))
-                        || records.is_some_and(|p| p.sites.contains_key(&op.pc))
+            let JStrictEq { a, b, target } = jump.op else {
+                break;
+            };
+            if a == b
+                || operands.is_some_and(|pair| pair != (a, b))
+                || [a, b]
+                    .iter()
+                    .any(|&r| r == stack || records.is_some_and(|p| p.lazy == Some(r)))
+                || target <= jump.pc
+                || f.insts[end..=index + 1].iter().any(|x| {
+                    (x.pc != i.pc && f.cfg_label_pcs.contains(&x.pc))
+                        || records.is_some_and(|p| p.sites.contains_key(&x.pc))
                 })
             {
                 break;
             }
-            arms.push((load, target));
+            if let GetUpval { dst: src, idx } = op.op {
+                if !short_captures || records.is_some() || src == stack {
+                    break;
+                }
+                let Some(init) = captured_label(f, index, src, idx, b) else {
+                    break;
+                };
+                setup.push_str(&init);
+            } else if invariant.get(&load.pc).map(|v| v.0) != Some(b) {
+                break;
+            }
+            operands = Some((a, b));
+            arms.push((load.pc, target));
+            end = index + 2;
+            if arms.len() == 32 {
+                break;
+            }
         }
         if arms.len() < 8 {
             continue;
         }
+        let (key, tmp) = operands?;
         let mut code = format!(
             "    {{ uint32_t word = (uint32_t)v{key}; unsigned slot = (word >> 4) & 15;
         uint64_t edge = wl_edges[slot];
@@ -624,7 +685,15 @@ fn edge_chain(
             .unwrap();
         }
         code.push_str("    }\n");
-        return Some((first, first + 2 * arms.len(), code));
+        return Some(EdgeChain {
+            first,
+            end,
+            key,
+            tmp,
+            arms,
+            setup,
+            code,
+        });
     }
     None
 }

@@ -557,11 +557,13 @@ pub(super) fn emit_function_inner(
         if matches!(inst.op, DecodedOp::GetLength { .. }) && let Some(m)=module {
             crate::encode_region::cursor::emit(out,&mut helpers.code,m,&ctx,inst_idx);
         }
-        if let Some(r) = &region { r.enter(out, &ctx, inst_idx); }
+        // @ref LLP 0037.000#232 — a loop exit resumes below both attempts.
+        // Offer the pure prefix first, then spill its remaining budget.
         if let Some((_, hook)) = worklist.as_ref().filter(|(header, _)| *header == pc) {
             out.push_str(hook);
             ctx.reset_after_region(out);
         }
+        if let Some(r) = &region { r.enter(out, &ctx, inst_idx); }
         if let Some(top) = affine_exits.get(&inst_idx) {
             let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
         }
