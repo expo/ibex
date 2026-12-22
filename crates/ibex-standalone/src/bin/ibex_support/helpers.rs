@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
+pub(super) fn derive_default_build_output(entry: &Path, target: &str) -> Result<PathBuf, String> {
     let raw_stem = entry
         .file_stem()
         .and_then(|s| s.to_str())
@@ -18,7 +18,9 @@ pub(super) fn derive_default_build_output(entry: &Path) -> Result<PathBuf, Strin
     } else {
         raw_stem
     };
-    let derived = PathBuf::from(name);
+    // @ref LLP 0022#2-settled-design — the output follows the selected target.
+    let derived = if target == "windows-x64" { PathBuf::from(format!("{name}.exe")) }
+        else { PathBuf::from(name) };
     if derived == entry {
         return Err(format!(
             "refusing to overwrite input file {}; specify -o <out-bin>",
@@ -764,14 +766,8 @@ pub(super) fn locate_stub(
             dirs.push(base);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        // Always search `~/.ibex/stubs/<host_target>/` where `ibex stubs pull host` installs (LLP 0022 §2.2).
-        dirs.push(
-            PathBuf::from(home)
-                .join(".ibex")
-                .join("stubs")
-                .join(effective_target),
-        );
+    if let Some(root) = ibex_standalone::stubs_fetch::user_stubs_root() {
+        dirs.push(root.join(effective_target));
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
@@ -781,7 +777,8 @@ pub(super) fn locate_stub(
             if let Some(td) = dir.parent() {
                 dirs.push(td.join("release-size").join(t));
             }
-        } else {
+        }
+        if effective_target == host_target_name() {
             dirs.push(dir.to_path_buf());
         }
     }
@@ -795,7 +792,10 @@ pub(super) fn locate_stub(
 
     for name in fallbacks {
         for dir in &dirs {
-            let cand = dir.join(name);
+            let mut cand = dir.join(name);
+            if effective_target == "windows-x64" {
+                cand.set_extension("exe");
+            }
             if cand.is_file() {
                 return Ok(cand);
             }

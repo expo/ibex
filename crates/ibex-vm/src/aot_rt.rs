@@ -22,6 +22,19 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
+// @ref LLP 0037.000#219 — a supplied entry need not implement the proved bytecode.
+// Apply the same rule when the entry is restored from a realm template.
+pub(crate) fn bind_host_entry(f: &mut crate::abi::FuncExecMeta, entry: IbexAotFn) {
+    use crate::abi::aot_kind::{AOT_LIMIT, AOT_REVERSE_PUSH, INDEXED};
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+    crate::rest_index::clear_child(f);
+    if matches!(f.pad0, AOT_LIMIT | INDEXED..=AOT_REVERSE_PUSH) {
+        f.pad0 = 0;
+        f.pad1 = 0;
+    }
+    f.aot_fn = Some(entry);
+}
+
 impl Vm {
     /// Bind AOT-compiled native function pointers to the currently loaded `.ibc` module after
     /// verifying ABI version, FNV-1a 64-bit `.ibc` content hash, and function table length.
@@ -68,7 +81,11 @@ impl Vm {
         }
         let m = self.current_module_mut().unwrap();
         for (idx, &f) in fns.iter().enumerate() {
-            m.funcs[idx].aot_fn = f;
+            if let Some(entry) = f {
+                bind_host_entry(&mut m.funcs[idx], entry);
+            } else {
+                m.funcs[idx].aot_fn = None;
+            }
         }
         Ok(())
     }

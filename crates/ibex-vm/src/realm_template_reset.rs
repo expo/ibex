@@ -277,8 +277,8 @@ impl Vm {
                     }
                 }
                 for (fi, &aot_fn) in tm.aot_fns.iter().enumerate() {
-                    if aot_fn.is_some() {
-                        m.funcs[fi].aot_fn = aot_fn;
+                    if let Some(entry) = aot_fn {
+                        crate::aot_rt::bind_host_entry(&mut m.funcs[fi], entry);
                     }
                 }
                 #[cfg(feature = "jit")]

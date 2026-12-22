@@ -83,7 +83,7 @@ impl Vm {
             }
         }
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_vendor = "apple"))]
-        if m.func_metas[idx].exc_count == 0 && m.funcs[idx].pad0 == 0 {
+        if m.func_metas[idx].exc_count == 0 && m.funcs[idx].pad0 == 0 && m.funcs[idx].aot_fn.is_none() {
             let f = &mut m.funcs[idx];
             if super::limit::limit_guard(f, code) {
                 f.pad0 = super::limit::LIMIT_GUARD;
@@ -133,6 +133,9 @@ impl Vm {
                 m.funcs[idx].pad1 = data;
             }
         }
+        // @ref LLP 0004#rest-forwarding — bind only in a free metadata slot.
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        crate::rest_index::bind(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
         m.funcs[idx].code = code.as_ptr();
         m.funcs[idx].aot_fn = Some(aot_fn);
         m.verified[idx] = true;

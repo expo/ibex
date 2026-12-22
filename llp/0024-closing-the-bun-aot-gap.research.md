@@ -452,3 +452,108 @@ the new path. The last ten calls were especially noisy on the shared
 host. The 95% paired bootstrap intervals for their savings over stock
 were 0.75–15.33%, 10.09–56.65% and 12.28–44.48%. The local records
 are in `target/bun-aot-0038.008/interior/`.
+
+## 17. The FFT gap inside native code (2026-12-22)
+
+A native loop can still pay to check, box and recover each value
+separately. The earlier pass handled the return and call sites. It left
+two large blocks in the middle of the transform on that per-access
+path. Each reads eight output values and six coefficients. The output
+is a fixed Float64 view. The coefficients are in an ordinary JS array.
+
+[LLP 0004](0004-aot-native-compilation.rfc.md#typed-suffixes) now also
+covers blocks ending at a branch. Resolve the views once on entry,
+check each subscript and keep the numbers in registers. A packed array
+of doubles can supply read-only values when ordinary indexed access is
+proved. Keep the four or eight stores private until the last check,
+then write in bytecode order. A failed check can retry the ordinary
+block from its first read. Rejoin **before** preparing the branch,
+including cache resets needed when entering another loop. A test
+entering a second loop twice with different arrays got 100 instead of
+550 when the rejoin skipped that reset.
+
+We compared the compiler at `4c348df6`, that compiler with this change
+and Bun `1.5.1-canary.1+eb769f9e4` built with `--compile --aot`. Both
+signals run the same program on Apple arm64. Each of 20 randomized
+blocks after a primer starts a process per signal and build. Time is
+the median of calls 21–30, then the median over blocks. Ratios pair
+within a block. Intervals use 5,000 paired bootstrap draws.
+
+| Signal | Previous Ibex | New Ibex | Bun | New / Bun time, 95% interval | New / Bun process cycles |
+|---|---:|---:|---:|---:|---:|
+| Original | 4.521 ms | 2.395 ms | 4.244 ms | 0.564 [0.562, 0.566] | 1.018 |
+| Second | 4.523 ms | 2.391 ms | 4.239 ms | 0.564 [0.563, 0.565] | 1.014 |
+
+**The kernel wins. Whole-process time is close.** Ibex won the timed
+region in 20 and 19 blocks respectively. Process wall ratios were
+1.012 [0.929, 1.176] and 0.988 [0.955, 1.094]. In a separate instrumented
+Ibex run on the original signal, 30 calls fell from 2.205 to 1.272
+billion instructions. The JS function that summarizes every output
+after the timer still spent 794 million instructions and 206 million
+cycles. The optimized measured work took 241 million cycles. We did
+not measure Bun's phase breakdown.
+
+All timed checks matched Node. Separate snapshots matched every one
+of 98,304 words on each input. Both Ibex builds spent 6,845,508 fuel
+on each timed program. Forcing an exit on alternating visits just
+before the first write also matched. Stepped runs preserved pause
+counts, including a grant of one on each snapshot. The added pass
+changed only the two signals and their snapshots among 16 emitted C
+comparisons, including ten applications and the matrix controls.
+The local evidence is in `target/bun-aot-0038.009/fft/` and `reach/`.
+
+A second 20-block run with the cache-reset fix and the release runtime
+rebuilt on `505aed87` reproduced both results. Ibex took 2.393 and
+2.389 ms to Bun's 4.246 and 4.244 ms. Both kernel comparisons won all
+20 pairs. Process wall ratios were 1.037 and 0.973, both intervals
+still spanning one. All 16 generated C files were byte-identical to
+the earlier candidate. See `target/bun-aot-0038.009/confirm/`.
+
+## 18. Calls inside getters and stores at loop backedges (2026-12-22)
+
+Two compiler changes reduce work in ordinary JavaScript. Both use
+local bytecode proofs and check current values at runtime. Neither
+requires a workload profile.
+
+**Rest forwarding on ARM64.** Prettier calls a selector through
+`call` and invokes the selected relative-index reader through `apply`.
+The selector loads element zero of a captured array. Returning the
+capture directly would miss every call at the hot wrapper. Checking
+the current element lets the [entry guard](0004-aot-native-compilation.rfc.md#rest-forwarding)
+replace two child calls. It keeps the getter, live stack read, rest
+allocation and two ticks. The full-text witness matched Node on
+handlers, classes and JSX, including newlines.
+
+| Eight paired processes per input | Instructions before → after | Paired saving, 95% interval | Cycles saved |
+|---|---:|---:|---:|
+| Handlers, 30 calls | 41.07 → 36.08 billion | 12.16% [12.14, 12.17] | 10.76% |
+| Classes, 5 calls | 3.89 → 3.28 billion | 15.56% [15.54, 15.59] | 12.63% |
+
+Compare fuel within each grant. Even before the change, unlimited
+handlers spent 72,816,062 units and a finite grant of 100 million
+spent 73,492,891 without pausing. A separate 12-block run reproduced
+the instruction saving. The paired warm time ratio against compiled
+Bun was still 5.24 [4.27, 6.94]. Host load was high enough for the
+new/old time interval to include one. Hono was the only other program
+in the ten-app suite with a new entry check. Its instruction ratio was
+1.0002 [0.9997, 1.0013].
+
+**Indexed writes.** On a taken backedge, the [walk](0004-aot-native-compilation.rfc.md#indexed-buffer-walks)
+can commit one to four staged stores in order after all reads and
+checks. It can reuse the checked views for up to 256 paid turns.
+Tests cover overlapping buffers, a later miss, cooperative interrupts
+and edits while paused. A single-turn limit made sparse worse than
+disabling the walk.
+
+| New JS kernels, calls 2–16 | Previous Ibex | New Ibex | Compiled Bun | Paired iPhone SE saving vs previous Ibex |
+|---|---:|---:|---:|---:|
+| Weighted disjoint sets | 4.967 ms | 2.250 ms | 0.633 ms | 55.62% |
+| Sparse linked vector | 2.331 ms | 1.305 ms | 0.835 ms | 45.83% |
+
+Mac timings include setup and checksum. We compared 20 fresh blocks
+on Apple arm64 with `4dbeab1a` and Bun `1.5.1-canary.1+eb769f9e4`
+using `--compile --aot`. The phone used 12 balanced foreground
+pairs. Spatial still emits identical C. It has reads between writes
+and multiple backedges. Separate phase measurements attribute 81%
+of the remaining weighted gap to queries and 92% of the sparse gap
+to setup. See `target/bun-aot-0038.010/` for raw data and replay.

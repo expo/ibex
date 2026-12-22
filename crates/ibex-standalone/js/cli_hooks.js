@@ -61,17 +61,18 @@ export function init(inspectModule, stripTypes) {
     if (spec.startsWith("node:") || Module.isBuiltin(spec)) {
       return {url:spec.startsWith("node:") ? spec : "node:" + spec, format:"builtin"};
     }
-    if (/^[a-z][a-z\d+.-]*:/i.test(spec) && !spec.startsWith("file:")) return {url:spec};
-    const parent = parentURL || baseURL();
     const conditions = conditionsFor(context);
     const require = conditions?.includes("require");
+    const absolute = require && modules["node:path"].isAbsolute(spec);
+    if (!absolute && /^[a-z][a-z\d+.-]*:/i.test(spec) && !spec.startsWith("file:")) return {url:spec};
+    const parent = parentURL || baseURL();
     // An absolute CommonJS filename is a filesystem path even when the
     // caller is a virtual module whose URL contains a different root.
-    const file = require && spec.startsWith("/") ? pathToFileURL(spec)
+    const file = absolute ? pathToFileURL(spec)
       : /^(?:\.{0,2}\/|file:)/.test(spec) ? new URL(spec,parent) : undefined;
     if (file && file.protocol !== "file:") return {url:file.href};
     const filename = fileURLToPath(file || parent);
-    const dir = filename.endsWith("/") ? filename : pathDirname(filename);
+    const dir = filename.endsWith(modules["node:path"].sep) ? filename : pathDirname(filename);
     const resolved = ctx.resolveHookPath(dir, file ? fileURLToPath(file) : spec, !require, conditions, !parentURL);
     if (!resolved) {
       const error = failure("ERR_MODULE_NOT_FOUND", "Cannot find module '" + spec + "' imported from " + parent);
@@ -357,7 +358,7 @@ export function init(inspectModule, stripTypes) {
     if (!virtual.has(key)) {
       const id = "/__ibex_hooks/" + virtual.size + (format === "json" ? ".json" : ".mjs");
       virtual.set(key,id);
-      originals.set(pathToFileURL(id).href,url);
+      originals.set(ctx.graphURL(id),url);
     }
     return virtual.get(key);
   }
@@ -366,7 +367,7 @@ export function init(inspectModule, stripTypes) {
   // Only the compiler knows whether an ambiguous .js file uses module syntax.
   // If it chose CommonJS, restore the filename before binding the initializer.
   ctx.commonJSPath = id => {
-    const url = originals.get(pathToFileURL(id).href);
+    const url = originals.get(ctx.graphURL(id));
     return url?.startsWith("file:") ? fileURLToPath(url) : id;
   };
 
@@ -496,7 +497,7 @@ export function init(inspectModule, stripTypes) {
     const conditions = ["require","node","node-addons",...sync,...ctx.extraConditions];
     const useWorker = asyncRequires.has(parent.filename);
     const parentURL = ctx.requireURLs.get(parent) ??
-      (parent.filename ? ctx.originalModuleURL(pathToFileURL(parent.filename).href) : undefined);
+      (parent.filename ? ctx.originalModuleURL(ctx.graphURL(parent.filename)) : undefined);
     const resolution = dispatchSync("resolve", spec, {parentURL,conditions}, (name, state) => {
       if (useWorker) return request("resolve",name,{...state,importAttributes:{}},[],true);
       if (name.startsWith("node:")) return {url:name,format:onlyResolve ? undefined : "builtin"};
