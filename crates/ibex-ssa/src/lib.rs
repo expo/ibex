@@ -151,6 +151,7 @@ fn compile_with_layout(
             && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
         {
             lir.readers = arch::aarch64::call::readers::plans(vm, module, &hir);
+            lir.choice_call = arch::aarch64::call::composition::choice::site(vm, module, &hir);
             if std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none() {
                 // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
                 // unrelated properties have lost their shape specialization.
@@ -185,6 +186,9 @@ fn compile_with_layout(
                 lir.links = arch::aarch64::forward::Append::select(vm, module, &hir, snap);
             }
             if std::env::var_os("IBEX_JIT_NO_CONDITIONAL_UPDATE").is_none() {
+                if std::env::var_os("IBEX_JIT_NO_INDEXED_UPDATE").is_none() {
+                    lir.indexed_updates = arch::aarch64::forward::indexed::plans(vm, module, &hir, snap, &cfg);
+                }
                 lir.selection = arch::aarch64::forward::Selection::select(vm, module, &hir, snap).map(Box::new);
             }
             if std::env::var_os("IBEX_JIT_NO_ARM_RELAY").is_none() && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none() {
@@ -193,9 +197,10 @@ fn compile_with_layout(
             if std::env::var_os("IBEX_JIT_NO_ARM_MISMATCH").is_none() {
                 lir.mismatch = arch::aarch64::call::mismatch::Mismatch::select(vm, module, &hir, snap).map(Box::new);
             }
-            lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap).map(Box::new);
+            lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap, &cfg).map(Box::new);
             arch::aarch64::forward::roots::select(vm, module, &hir, snap, &mut lir);
-            lir.transfer = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir).map(Box::new);
+            lir.repeated = arch::aarch64::forward::repeat::select(vm, module, &hir, &lir, &cfg);
+            lir.transfers = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir);
         }
         lir
     };

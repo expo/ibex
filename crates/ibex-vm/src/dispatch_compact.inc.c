@@ -105,9 +105,7 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
             uint32_t nbid = (uint32_t)(cw0 >> 32);
             if (reg_args) {
-                if (nbid == BID_MATH_FLOOR && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(floor(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_TRUNC && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(trunc(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_ABS && argc == 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(fabs(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (argc >= 1u && inline_unary_math(nbid, a0, out_ret)) return DISPATCH_OK;
                 if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
                     *out_ret = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1))));
                     return DISPATCH_OK;
@@ -117,7 +115,6 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                     *out_ret = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
                     return DISPATCH_OK;
                 }
-                if (nbid == BID_MATH_SQRT && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(sqrt(u64_to_f64(a0))); return DISPATCH_OK; }
             }
             /* @ref LLP 0031.007#charge — JIT property calls reach this native
              * entry after a data read. A getter exits before running it. */
@@ -239,6 +236,13 @@ int32_t ibex_jit_compact_call_noleaf(
     if (!jf) {
         /* @ref LLP 0032.002#2.2 — only the checked same-module closure can
          * bypass frame setup. Charge the calls committed by the probe. */
+        /* @ref LLP 0007.019#2.2 — args lives in native scratch.
+         * Check guest register space from nr for both elided frames. */
+        if (cfm->init_kind == ARG_SELECT && argc == 2u && vm->fuel_budget_left > 2u &&
+            vm->jit_hotness && ibex_select_argument(vm, vm->cage_base, cfm, cfid, tv, nxt, nr, args, out_ret)) {
+            vm->fuel_budget_left -= 2u;
+            return DISPATCH_OK;
+        }
         if ((uint32_t)(cfm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ
             && argc <= 1u && vm->compiled_fields && vm->jit_hotness) {
             uint32_t ticks = ibex_try_field_read(vm, vm->cage_base, cfm, cfid, tv, argc,
@@ -561,12 +565,14 @@ int32_t ibex_jit_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm,
     uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc,
     uint8_t dst, uint64_t *out_ret) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-    if (argc == 3u) {
-        uint32_t off = ibex_init_triple(vm, fp, cv, args);
+    /* Both forwarded calls require a warm arguments layout. Skip the
+     * probe when the program has never used one of those arities. */
+    if (argc == 3u || (!argc && vm->args_shapes[0] && vm->args_shapes[3])) {
+        uint32_t off = argc ? ibex_init_triple(vm, fp, cv, args) : ibex_init_nested(vm, fp, cv);
         if (off) {
             vm->fp = fp;
             vm->cur_ip = fm->code + pc;
-            vm->fuel_budget_left -= 2u;
+            vm->fuel_budget_left -= argc ? 2u : 4u;
             *out_ret = PTAG_OBJECT | off;
             return DISPATCH_OK;
         }

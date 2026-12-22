@@ -106,6 +106,17 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
 5. **Sound Specializations (Fork 4):** Never treat opcode names (`AddN`, etc.) as unconditional type proofs—guard `< FIRST_TAG_BITS` or prove via reaching definitions. Always canonicalize NaN via `f64_to_u64`, preserve `-0.0`, avoid signed `int32_t` overflow UB, check `Uint8Array` / `PackedDouble` bounds and aliasing across safepoint-free loop bodies, and chunk counted numeric loops by `min(trip, budget)` so Clang auto-vectorizes while charging exact 1-unit-per-backedge fuel. Inside a chunk, every read of the counter register must see the current iteration. Keep a `-0.0` counter, and a body-written bound that the header does not reload, on the scalar loop.
 6. **Interpreter Prerequisite Fixes:** Guard `(int32_t)` range in `pack_sv` (`dispatch_abi.h`) and `L_get_by_val`/`L_put_by_val` (`dispatch.c`), and ensure slow `ibex_slow_to_number` paths in `dispatch.c` call `PREP_SLOW()` + `CHECK_SLOW_STATUS()`.
 
+### Ordered typed reductions
+
+When a numeric register other than the induction variable carries a value
+between iterations, omit both forced vectorization and interleaving hints
+on the general typed loops. This applies to uniform and mixed element
+types. Clang may otherwise group additions into independent partial sums
+despite strict floating-point flags. A cancellation can then change the
+result with the fuel grant. Leave ordered vectorization to the compiler.
+Independent transforms and separately proved exact integer reductions
+retain their hints.
+
 ### Budget refill and backing storage
 
 A positive return from `ibex_slow_budget` continues native execution with the same live backing addresses, permissions and lengths. Do not enter guest code, collect, detach or resize a view on that path. Profiler sampling receives a read-only VM reference. A zero return exits the chunk and spills live values for dispatch. Never retain a raw pointer across a pause. See [LLP 0031.011](0031.011-affine-typed-reads.rfc.md#experiment-revision).
@@ -114,7 +125,7 @@ For a numeric store at the current length of an extensible packed double array, 
 
 ### Decimal builtin calls
 
-Expanded unary calls can inline the interpreter's short Latin-1 decimal parser after a global `Number` load. A resolved `toFixed` property call can format two decimal places for nonnegative primitive numbers below one million. Both paths require the actual native function ID. Property lookup and getters run normally. Values near a rounding tie, other digit counts, coercions, GC stress and insufficient nursery space use the ordinary formatter. Neither fast path calls guest code or changes fuel accounting.
+Expanded unary calls can inline the interpreter's short Latin-1 decimal parser after a global `Number` load. A resolved `toFixed` property call can format two decimal places for nonnegative primitive numbers below one million. Both paths require the actual native function ID. Property lookup and getters run normally. After rounding, the JIT-less ARM64 interpreter writes one or two integral digits and both fractional digits directly into a 24-byte inline string when the whole part is below 100. Values near a rounding tie, other digit counts, coercions, GC stress and insufficient nursery space use the ordinary formatter. Neither fast path calls guest code or changes fuel accounting.
 
 ### Named native calls
 
@@ -124,11 +135,19 @@ An expanded call can use its property name or a nearby callee load to predict a 
 
 At a verified `charCodeAt(index++)` loop, the C11 emitter can batch the branch that tests for an ASCII code unit and increments a counter or writes the character to a fixed byte array. Recheck the live string method, numeric cursors, storage and bounds before processing a run. A callback, non-ASCII code unit, shared or resizable storage, or insufficient fuel takes the ordinary path. Only the two updated cursors may escape the skipped instructions. Charge the intervening backedges and return to the original comparison before any refill.
 
+The ARM64 interpreter uses the same checked helper at a taken backward comparison. Require each temporary to be separate from the two cursors, the bound, the string and any destination array. Reserve the last matching unit for ordinary execution so even a live temporary is correct at the next pause. Each additional iteration consumes one tick. The C11 emitter can process that last unit when it proves the temporaries dead.
+
+A second ARM64 path handles text escaping. At a string length read, check that the loop tests `i < s.length` and calls the live native `s.charCodeAt(i)` on the true branch. A sequence of strict comparisons against ASCII constants must fall through directly or via forward jumps to an in-place increment of `i` by one. A short backward jump after the increment must return to that same length read. Only a primitive string and an exact, nonnegative index qualify. The length and code-unit registers must be separate from the string and index.
+
+Read at most 256 Latin-1 or UTF-16 code units and stop before the first matching case. Publish the final code unit and next index before the length read for the next comparison. This order also works when the code unit and length share a register. Charge one tick per completed iteration and reserve the last tick for the ordinary interpreter. A missing cache entry, replaced method or insufficient fuel leaves the loop unchanged.
+
 For a byte decoder that appends ASCII values to a JavaScript array, the emitter may append up to 16 values in one native push. Verify the numeric cursors, fixed unsigned byte view, accessible bounds, current push method, and numeric flush threshold. Stop before the first non-ASCII byte or an iteration that would flush. The ordinary latch handles the final check, and the skipped taken backedges consume their usual fuel. Require distinct persistent operands and dead temporary results at the latch.
 
 ### Byte edit distance rows
 
-For a unit-cost edit-distance row, the AOT compiler traces the three operands of `Math.min` to the diagonal, upper and left matrix entries. It checks the character comparison, the destination, the conditional running minimum and the unit column increment. All temporary expressions must belong to that calculation and be dead at the next header, including along exception paths. The matcher accepts register copies and repeated index calculations.
+For a unit-cost edit-distance row, the compiler and interpreter share a matcher in `ibex-bc`. It traces the three operands of `Math.min` to the diagonal, upper and left matrix entries. It checks the character comparison, the destination, the conditional running minimum and the unit column increment. All temporary expressions must belong to that calculation. The matcher accepts register copies and repeated index calculations. Both callers check that each property cache belongs to just one site.
+
+The C11 emitter requires all temporary results to be dead at the next header, including along exception paths. The JIT-less ARM64 interpreter instead reserves one column to execute normally. Each character through that column must have a cached ASCII string so execution cannot pause partway through restoring the temporaries. Reject a copy that carries a temporary across iterations. A surrounding handler is safe because all throwing cases resume at the original instructions.
 
 The chunk requires a fixed writable Uint8Array, in-bounds integral row and column offsets, flat Latin-1 character data and own data-property caches that still resolve to the native `Math.min`. It preserves sequential reads for overlapping matrix rows, rejects overlapping string reads and matrix writes, and compares the untruncated cost before carrying the minimum. It charges one backedge per completed column, up to 256 at a time, leaving the last fuel unit to ordinary bytecode. A failed guard or GC stress leaves the column, minimum and matrix untouched.
 
@@ -136,7 +155,19 @@ The chunk requires a fixed writable Uint8Array, in-bounds integral row and colum
 
 AOT can count differences between two records when the bytecode collects both key lists, compares corresponding values by strict equality, then counts keys missing from the second record. Both loops may skip the same literal key. The compiler checks data flow, exits and live registers before omitting the temporary arrays. The runtime checks the live enumeration builtin, ordinary data-field reads, an identical shape and its cached enumerable own string keys. The cache holds at most 16 keys. A successful scan commits the numeric counter and charges the original taken backedges. A guard miss, low nursery headroom, GC stress or a fuel boundary resumes the ordinary instructions with the original counter, so enumeration hooks, getters, exceptions and pauses occur in order.
 
+The JIT-less ARM64 interpreter uses the same bytecode recognizer and C comparison. During lazy verification it considers ordinary functions of 80 to 1,024 bytes with no handlers, distinct cache sites, a membership test and two indexed walks. Only the comparison metadata survives verification. The interpreter runs the first method and argument lookups normally. At the native call, check the exact return PC and require the actual argument to match the current data field. A getter may have replaced the field or method during evaluation. Verify the next collection against the live global and method caches. On any miss, execute the original call with its already evaluated argument.
+
+The same interpreter can copy enumerable fields into an empty young object. It shares the [ordered walk proof](0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc) with the baseline compiler. Check the live, unbound `Object.keys` and the array iteration epoch, or the `for…in` cache and the current unbound `hasOwnProperty.call` pair. Match the actual argument to the source. Resolve exclusions from current string roots. A selected literal key may instead supply a separate live result.
+
+Only consider up to 16 cached keys, distinct objects, a standard destination prototype and sufficient room for the original key array and all numeric boxes. Require each retained source slot to be present own data and each destination transition to be an inline addition from the current dynamic property cache. Confirm the entire sequence before the first write. Clear the [private number interval](0031.020-record-number-storage.rfc.md#revised-ownership-boundary) before duplicating raw slots. No GC, invocation or poll can occur between validation and commit.
+
+The interpreter can also recognize a terminal shallow equality test. Require two key lists, a length check and a forward loop that returns false on a missing own key or a failed `Object.is` comparison. Only constant returns may follow the exits. Prove that the key list and index survive each iteration and that the loop leaves both inputs and predicates intact. At the first resolved `Object.keys` call, verify the second collection and the live, unbound ownership and equality methods. Walk the first object's keys in order and probe both own data slots by name. The objects can have different slot orders. Preserve signed zeros and treat NaNs as equal. On a miss, discard the partial result and execute the original first call.
+
 The macOS ARM64 JIT also uses this proof for two field sources. The compiler supplies register and cache indices, the method atom, an optional excluded string and the number of fused backedges. The shared scan reads all objects through the current VM and frame. It retains no heap pointers across calls. See [LLP 0032.003 §2.3](0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc).
+
+The [register liveness analysis](../crates/ibex-bc/src/liveness.rs) and [comparison proof](../crates/ibex-bc/src/record_diff.rs) live with the bytecode decoder so the ARM64 interpreter can use them without linking a compiler. In builds without a JIT on macOS, iOS and Android, a taken forward strict equality branch can enter the scan. Verification looks for two consecutive compact calls on field values in an ordinary function of 80 to 512 bytes. Require separate cache sites and exclude exception handlers and implicit rest argument reads. Run liveness only after finding the calls and branch.
+
+The [interpreter](../crates/ibex-vm/src/record_diff.rs) records the entry offset, byte length, counter register and one-based excluded string index in four bytes. Zero means no excluded key. The function tag records how many of the two loops fuse the increment and backedge. A fused loop over a nonempty record takes one fewer backedge. Dispatch checks the exact entry and reads the remaining operands from the verified calls. A miss runs the first global lookup as usual.
 
 ### Captured string appends
 
@@ -152,13 +183,13 @@ Prefix results become visible together at the original loop header. The compiler
 
 ### Indexed array loops
 
-An indexed loop can advance past consecutive iterations whose active path reads an own null state and an own nullish entry, produces undefined and compares it to a non-undefined sentinel before incrementing. Prove that the index is the only live register changed on this path and that it takes one backedge per element. Recheck the length of the ordinary bound array and both tagged backing stores on entry. Stop at a hole, descriptor, callback or budget boundary. The original header rechecks the next index, including after a callback that mutates a captured array.
+The interpreter and AOT [recognize](../crates/ibex-bc/src/nullish_walk.rs) indexed loops that skip an absent entry. The active path may first check for a null state and may compare an undefined result to a non-undefined sentinel. Prove that each skipped iteration reaches a unit increment and exactly one backedge without a call or store. [Scan](../crates/ibex-vm/src/dispatch_nullish.h) at most 64 own tagged elements at a time. Recheck the bound array, the length of each backing store and the sentinel on entry. Stop at a hole, descriptor, callback or the last fuel unit. AOT requires dead scratch registers at the header. The interpreter can enter the comparison directly, so it checks the live length and publishes the final scratch values in order, including the refreshed length.
 
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor.
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
-A read-only interval search may test two adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Guard the effective length for both accesses and require distinct live inputs with dead intermediate registers at the backedge and exit. Preserve negative zero by leaving it to ordinary code. Publish both endpoints after each chunk and leave the last fuel unit for the original backward branch. A successful interval match takes the original early exit.
+The interpreter and AOT share the [matcher](../crates/ibex-bc/src/interval_search.rs) and [loop](../crates/ibex-vm/src/dispatch_interval.h) for a read-only interval search. Test adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Check the branch destinations, distinct inputs and effective length for both reads. Leave negative zero to ordinary execution. AOT requires dead intermediate registers at the backedge and exit. The interpreter writes them in instruction order so even a live midpoint survives either exit. Publish the endpoints after each chunk, charge one backward branch per iteration including an early match, and leave the last unit of fuel for the original branch.
 
 ### Literal initialization and string addition
 
@@ -259,7 +290,7 @@ For direct, spread or forwarded `super()` with an object receiver, C11 code spil
 
 ### Cached setter calls
 
-When a C11 named property store misses its fast paths and the receiver shape matches a cached own or prototype setter, publish the live input registers, instruction pointer and remaining fuel. Finish the current frame in the interpreter at that store. The interpreter checks the live accessor and controls the setter entry charge, pause point, exception handling and return to the caller. A cold cache continues through ordinary property assignment.
+When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay.
 
 ## Android standalone arguments
 

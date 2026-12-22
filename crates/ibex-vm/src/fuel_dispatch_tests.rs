@@ -207,6 +207,17 @@ fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
         "let v = a[lower + i + 1] = Math.min(sub, del, ins);",
         "let v = Math.min(sub, del, ins); a[lower + i + 1] = v;",
     );
+    // Alternate two loop PCs in one dispatch. An extra parameter shifts
+    // every register in the second row, which also uses the other store order.
+    let (other, _) = separate.split_once("    const a =").unwrap();
+    let other = other.replace("function row(", "function second(unused, ");
+    let alternating = other + &source.replace(
+        "row(a, \"letters\", \"e\", 0, 8, 0, 7, 300);",
+        r#"{
+            if (i & 1) second(null, a, "letters", "e", 0, 8, 0, 7, 300);
+            else row(a, "letters", "e", 0, 8, 0, 7, 300);
+        }"#,
+    );
     // Mismatch is a boolean, so this conversion agrees for every cell.
     let scalar = source.replace("(+mismatch)", "(mismatch ? 1 : 0)");
     let expected = run(&scalar, u64::MAX).0;
@@ -219,7 +230,7 @@ fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
     for step in [1, 2, 3, 5, 11, u64::MAX] {
         let reference = run(&scalar, step);
         assert_eq!(reference.0, expected);
-        for src in [source, &separate] {
+        for src in [source, &separate, &alternating] {
             assert_eq!(run(src, step), reference, "step {step}");
         }
     }
@@ -300,6 +311,81 @@ fn map_key_scan_preserves_iterators_getters_and_fuel_pauses() {
         let reference = run(&scalar, step);
         assert_eq!(run(source, step), reference, "short jumps, step {step}");
         assert_eq!(run(&long, step), reference, "long jumps, step {step}");
+    }
+}
+
+// @ref LLP 0001#3.4 — a failed numeric addition still owns its coercions.
+#[test]
+fn additions_after_one_preserve_order_and_coercion() {
+    let source = r#"
+    function add(x, y, one) { return x + 1 + y; }
+    let count = 0;
+    const value = {valueOf() { print('read', ++count); return 7; }};
+    const fail = {valueOf() { print('throw', ++count); throw 13; }};
+    for (let i = 0; i < 8; ++i) print(add(i, 2, 1));
+    print(add('x', 2, 1), add(7, 'x', 1), add(-0, -1, 1));
+    print(add(NaN, 0, 1), add(Infinity, -Infinity, 1));
+    print(add(value, value, 1), add(3, value, 1));
+    try { add(fail, value, 1); } catch (e) { print('first', e, count); }
+    try { add(1, fail, 1); } catch (e) { print('second', e, count); }
+"#;
+    let scalar = source.replace("x + 1", "x + one");
+    for step in [1, 2, 5, u64::MAX] {
+        let expected = run(&scalar, step);
+        assert!(expected.0.contains("x12 8x 0"));
+        assert!(expected.0.contains("first 13 4"));
+        assert!(expected.0.contains("second 13 5"));
+        assert_eq!(run(source, step), expected);
+    }
+}
+
+// @ref LLP 0032.003#2.3 — only equal pairs take the prefix backedge.
+#[test]
+fn string_prefix_reloads_both_layouts_and_preserves_every_pause() {
+    let source = r#"
+    function scan(m, src, base, skip) {
+        for (const k of m.keys()) {
+            if (k !== skip && src[base] === k[0]) {
+                let limit = Math.min(src.length - base, k.length);
+                let i = 1;
+                while (i < limit && src[base + i] === k[i]) ++i;
+                return i;
+            }
+        }
+        return -1;
+    }
+    const a = new Map([['q', 1], ['abcde', 2], ['f', 3]]);
+    const b = new Map([['', 0], ['abz', 1], ['éa', 2], ['丼b', 3]]);
+    for (let j = 0; j < 5; j++) {
+        print(scan(a, 'xabcde', 1, ''), scan(a, 'aXX', 0, ''), scan(b, 'abc', 0, ''));
+    }
+    print(scan(a, 'ab', -0, ''), scan(a, 'ff', 0, ''), scan(b, 'éa', 0, ''), scan(b, '丼x', 0, ''));
+    a.delete('abcde');
+    a.set('abzz', 4);
+    print(scan(a, 'abzz', 0, ''), scan(a, 'gg', 0, ''));
+    const obj = {length: 4, 0:'a', get 1() { print('get', scan(b, 'abz', 0, '')); return 'b'; },
+                 get 2() { throw 7; }};
+    try { scan(a, obj, 0, ''); } catch (e) { print('caught', e); }
+"#;
+    let (definition, _) = source.split_once("    const a =").unwrap();
+    let alternating = definition.replace("function scan(", "function second(unused, ")
+        + &source.replace("scan(b,", "second(null, b,");
+    // Make both indexed reads take the ordinary path, preserving the
+    // loop edges and every coercion for these short integer indices.
+    let scalar = source
+        .replace("src[base]", "src[base | 0]")
+        .replace("k[i]", "k[i | 0]");
+    let expected = run(&scalar, u64::MAX).0;
+    assert_eq!(expected.matches("5 1 2").count(), 5);
+    for marker in ["2 1 2 1", "4 -1", "get 3", "caught 7"] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for step in [1, 2, 3, 5, 11, 37, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        for src in [source, &alternating] {
+            assert_eq!(run(src, step), reference, "step {step}");
+        }
     }
 }
 
@@ -396,5 +482,373 @@ fn ascii_rows_preserve_partial_copies_method_changes_and_fuel_pauses() {
     assert!(output.contains("11 7 0,0,65,65,65,233"));
     for step in [1, 2, 3, 7, 17, u64::MAX] {
         assert_eq!(run(source, step), run(&scalar, step), "step {step}");
+    }
+}
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "x86_64",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn paired_appends_resume_after_the_last_completed_call() {
+    // @ref LLP 0032.002#2.4 — both wrappers must recheck the receiver after a forwarded call.
+    let src = r#"
+        function Bin() { this.data = []; }
+        Bin.prototype.put = function(x) { this.data.push(x); };
+        function Owner() { this.bin = new Bin; }
+        Owner.prototype.send = function(x) { this.bin.put(x); };
+        function Hook() {}
+        Hook.prototype.enter = function() {
+            this.log.send(this);
+            if (mode === 1) this.right = this.left;
+            if (mode === 2) throw 9;
+        };
+        function Pair(a,b) { this.left = a; this.right = b; this.log = new Owner; }
+        Pair.prototype.visit = function() {
+            Hook.prototype.enter.call(this);
+            this.left.send(this); this.right.send(this);
+        };
+        var mode = 0, a = new Owner, b = new Owner, p = new Pair(a,b);
+        var l = a.bin.data, r = b.bin.data;
+        for (var i = 0; i < 12; ++i) p.visit();
+        mode = 1; p.visit();
+        mode = 2; try { p.visit(); } catch(e) { print("hook",e,l.length); }
+        mode = 0; p.right = b;
+        r.push = function(x) { print("later",l.length,x === p); throw 7; };
+        try { p.visit(); } catch(e) { print("caught",e); }
+        delete r.push;
+        Object.defineProperty(p,"right",{get() { print("read",l.length); return b; }});
+        p.visit();
+        print("end",p.log.bin.data.length,l.length,r.length);
+    "#;
+    let code = ibex_compile::compile_source(
+        src,
+        &ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = |step, classify| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: step,
+            ..Default::default()
+        })
+        .unwrap();
+        if classify {
+            vm.jit_hotness_threshold = 2;
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+        }
+        let lines = Arc::new(Mutex::new(String::new()));
+        let log = lines.clone();
+        vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
+        let mut stops = Vec::new();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, RunOutcome::OutOfFuel) {
+            stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
+            assert!(stops.len() < 500);
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        if classify && std::env::var_os("IBEX_JIT_NO_PAIR_APPEND").is_none() {
+            let funcs = &vm.modules[0].funcs;
+            assert!(funcs.iter().any(|f| f.pad0 == 11));
+            if std::env::var_os("IBEX_JIT_NO_RETURN_APPEND").is_none() {
+                assert!(funcs.iter().any(|f| f.pad0 == 13));
+            }
+        }
+        (lines.lock().unwrap().clone(), stops, vm.fuel_spent())
+    };
+    for step in [1, 2, 3, 4, 5, 7, u64::MAX] {
+        let expected = run(step, false);
+        for marker in [
+            "hook 9 14",
+            "later 15 true",
+            "caught 7",
+            "read 16",
+            "end 16 16 13",
+        ] {
+            assert_eq!(
+                expected.0.matches(marker).count(),
+                1,
+                "{marker}: {}",
+                expected.0
+            );
+        }
+        assert_eq!(run(step, true), expected);
+    }
+}
+
+// @ref LLP 0032.003#2.3 — the last iterator slot can belong to a different
+// map or to a pair that has moved, been deleted or been replaced.
+#[test]
+fn map_lookup_rechecks_live_keys_values_and_methods() {
+    let source = r#"
+        function probe(m, k) { print(m.has(k), m.get(k)); }
+        let a = new Map([[7,'seven'],[0,'zero'],[NaN,'nan'],['x','letter']]);
+        let b = new Map([[0,40],[7,41],['x',42]]);
+        for (const k of a.keys()) {
+            probe(a, k);
+            probe(b, k);
+            for (const other of b.keys()) probe(b, other);
+            probe(a, k);
+        }
+        for (const k of b.keys()) {
+            b.delete(k);
+            probe(b, k);
+            b.set(k, 90);
+            probe(b, k);
+            break;
+        }
+        probe(a, -0);
+        probe(a, 0.25);
+        probe(a, NaN);
+        const get = Map.prototype.get;
+        Map.prototype.get = Map.prototype.has;
+        probe(a, 'x');
+        Map.prototype.get = get;
+        a.get = b.get.bind(b);
+        probe(a, 7);
+        delete a.get;
+        let reads = 0;
+        Object.defineProperty(a, 'get', {get(){ ++reads; return get; }});
+        probe(a, 'x');
+        a.clear();
+        probe(a, 'x');
+        print('reads', reads);
+    "#;
+    // A computed key keeps the reference on ordinary lookup and CallThis.
+    let reference = source.replace(
+        "print(m.has(k), m.get(k));",
+        "let h = 'has', g = 'get'; print(m[h](k), m[g](k));",
+    );
+    let log = run(&reference, u64::MAX).0;
+    for marker in [
+        "true seven",
+        "true nan",
+        "true zero",
+        "false undefined",
+        "true 90",
+        "true true",
+        "true 41",
+        "reads 2",
+    ] {
+        assert!(log.contains(marker), "{marker}: {log}");
+    }
+    for step in [1, 2, 3, 5, 13, u64::MAX] {
+        assert_eq!(run(source, step), run(&reference, step), "step {step}");
+    }
+}
+
+#[test]
+fn numeric_callback_rechecks_live_inputs_and_fuel() {
+    // @ref LLP 0032.003#2.3 — a forward branch forces ordinary dispatch
+    // without adding a guest call or a backedge.
+    let src = r#"
+        const evaluate = (a, b, c, d, {weight, scale, extra}) => {
+            return Math.abs(a - b) * scale + weight / c + extra * d;
+        };
+        const cfg = {weight: 1.25, scale: 2, extra: 1};
+        function show(o, c) { print(evaluate(1, 3, c, 2, o)); }
+        for (let i = 0; i < 24; i++) show(cfg, 2);
+        cfg.weight = 2.5;
+        show(cfg, 2);
+        show({weight: 1, scale: 2, extra: 0}, 2);
+        show(cfg, 0); show(cfg, -0); show(cfg, NaN);
+        cfg.scale = {valueOf() { print('coerce'); return 3; }};
+        show(cfg, 2);
+        cfg.scale = 4;
+        show(cfg, 2);
+        const abs = Math.abs;
+        Math.abs = Math.sqrt;
+        show(cfg, 2);
+        Math.abs = function(x) { print('custom'); return x; };
+        show(cfg, 2);
+        Math.abs = abs;
+        show(cfg, 2);
+        const original = Math;
+        Math = {abs: Math.sqrt};
+        show(cfg, 2);
+        Math = original;
+        show(cfg, 2);
+        const alternate = {scale: 4, extra: 1, weight: 5};
+        show(alternate, 2); show(cfg, 2);
+        Object.defineProperty(Math, 'abs', {get() { print('method'); return abs; }});
+        show(cfg, 2);
+        Object.defineProperty(cfg, 'weight', {get() { throw 37; }});
+        try { show(cfg, 2); } catch (x) { print('caught', x); }
+        try { show(null, 2); } catch (x) { print('null input'); }
+    "#;
+    let scalar = src.replace(
+        "return Math.abs",
+        "if (a === 744) return c; return Math.abs",
+    );
+    let expected = run(&scalar, u64::MAX);
+    for marker in [
+        "coerce",
+        "custom",
+        "method",
+        "caught 37",
+        "null input",
+        "-Infinity",
+    ] {
+        assert_eq!(expected.0.matches(marker).count(), 1, "{marker}");
+    }
+    for step in [1, 2, 3, 7, 17, 101, u64::MAX] {
+        let actual = run(src, step);
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual, run(&scalar, step));
+    }
+}
+
+// @ref LLP 0032.003#2.3 — the prefix and lookup consume the accepted
+// key once, even when a method changes between two iterator steps.
+#[test]
+fn matched_key_lookup_preserves_effects_and_fuel_pauses() {
+    let source = r#"
+    function walk(node, text, ignore) {
+        const n = text.length;
+        outer: for (let pos = 0; node && pos < n;) {
+            for (const key of node.keys()) {
+                if (key !== ignore && text[pos] === key[0]) {
+                    const len = Math.min(n - pos, key.length);
+                    let i = 1;
+                    while (i < len && text[pos + i] === key[i]) ++i;
+                    const child = node.get(key);
+                    if (i === key.length) node = child;
+                    else { print('partial', i); node = null; }
+                    pos += i;
+                    continue outer;
+                }
+            }
+            return 'absent';
+        }
+        return node;
+    }
+    const sub = new Map([['xy', 7]]);
+    const m = new Map([['', -1], ['q', -2], ['abc', sub], ['s', sub], ['é', 9]]);
+    m.delete('q');
+    for (let i=0; i<6; ++i) print(walk(m,'abcxy',''), walk(m,'sxy',''));
+    print(walk(m,'ab',''), walk(m,'abz',''), walk(m,'é',''), walk(m,'x',''));
+    sub.set('xy', 10);
+    print(walk(m,'abcxy',''));
+    const min = Math.min;
+    Math.min = (a,b) => { print('minimum'); sub.set('xy', 12); return min(a,b); };
+    print(walk(m,'abcxy',''));
+    Math.min = min;
+    const get = Map.prototype.get;
+    Map.prototype.get = function(k) { print('get', k); return get.call(this,k); };
+    print(walk(m,'sxy',''));
+    Map.prototype.get = get;
+    const other = new Map([['xy', 19]]);
+    sub.get = get.bind(other);
+    print(walk(m,'abcxy',''));
+    Object.defineProperty(sub, 'get', {get() { print('access'); throw 8; }});
+    const proto = Object.getPrototypeOf(m.keys());
+    proto.return = function() { print('close'); return {}; };
+    try { walk(m,'sxy',''); } catch (e) { print('caught', e); }
+"#;
+    let scalar = source
+        .replace("text[pos]", "text[pos | 0]")
+        .replace("key[i]", "key[i | 0]");
+    let expected = run(&scalar, u64::MAX).0;
+    assert_eq!(expected.matches("7 7").count(), 6);
+    for marker in [
+        "partial 2",
+        "absent",
+        "minimum",
+        "12",
+        "get xy",
+        "19",
+        "access",
+        "close",
+        "caught 8",
+    ] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for step in [1, 2, 3, 5, 11, 37, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        assert_eq!(run(source, step), reference, "step {step}");
+    }
+}
+
+
+// @ref LLP 0001#8 — overlapping views, overflow after a write and an out-of-bounds read.
+#[test]
+fn integer_loop_preserves_partial_writes_and_fuel() {
+    let src = r#"
+        function fold(a, dst, length, x, y) {
+          let v = 0, last = false;
+          for (let i = 0; i + 1 < length; ++i) {
+            const left = a[i], right = a[i+1];
+            const k = left ^ right, h = (k << 9) ^ (right >> 5);
+            a[i] = left + 1;
+            x = x + y;
+            let m = ((h | k) & 32767) - (x >> 7);
+            m = m + (i << 18) + 98303;
+            dst[i] = (m ^ v) + (x & 255);
+            const t = dst[i] ^ ((v >>> 3) | (k << 11));
+            v = (t + (m & 63)) | 0;
+            last = t <= x;
+          }
+          return [x, v, last];
+        }
+        let a = new Uint8Array(36), d = new Uint8Array(a.buffer, 1);
+        let r = fold(a, d, 35, 7, -3);
+        let t = fold(a, d, 35, 9007199254740986, 1);
+        let e = fold(a, d, 39, 10, -2);
+        let hits = 0;
+        let z = fold(a, d, 8, -0, { valueOf() { ++hits; return 1; } });
+        if (r.join() !== "-95,303076,false" || t.join() !== "9007199254740992,166697,true"
+            || e.join() !== "-66,6000,false" || z.join() !== "7,491535,false"
+            || a[6] !== 61 || a[33] !== 32) throw 1;
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, 17, 64, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(7.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
+// @ref LLP 0001#3.1 — a compact fraction in a capture group is not a singleton.
+#[test]
+fn mixed_captures_preserve_exact_fractions_on_resume() {
+    let src = r#"
+        function capture(a, b, c, d, e, f, g) {
+            return function read() {
+                return a.x === 1 && b === 0.5 && c === undefined && d === false &&
+                       e === 1/268435456 && f === 268435455/268435456 && g === -4;
+            };
+        }
+        let read = capture({x:1}, 0.5, undefined, false, 1/268435456, 268435455/268435456, -4);
+        for (let i = 0; i < 7; i++) if (!read()) throw Error("bad capture");
+        print("correct");
+    "#;
+    for step in [1, 3, 64, 10_000] {
+        let (out, _) = run(src, step);
+        assert_eq!(out.trim(), "correct");
     }
 }

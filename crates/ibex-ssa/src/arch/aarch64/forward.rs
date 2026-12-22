@@ -1,7 +1,12 @@
-//! @ref LLP 0032.002#2.2 — keep both frames but enter the child directly.
+//! @ref LLP 0032.002#2.2 — preserve both frames on entry to a forwarded child.
 use super::*;
+pub(crate) mod indexed;
 pub(crate) mod transfer;
+pub(crate) mod repeat;
+mod choice;
 mod returned;
+mod take;
+mod pending;
 pub(crate) mod roots;
 use crate::arch::forward::{Branch, Fields, Source};
 use returned::Leaf;
@@ -13,6 +18,7 @@ const OVERFLOW_SLOTS: u16 = (4096 - SVA_OFF_DATA / 4) as u16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Forward {
+    count: u16,
     pub(super) pc: u32,
     module: u32,
     id: u32,
@@ -30,6 +36,7 @@ pub(crate) struct Forward {
     out: u8,
     fields: Option<Fields>,
     leaves: Vec<Leaf>,
+    saved: Option<Leaf>,
     children: Vec<roots::Child>,
     epoch: u32,
 }
@@ -40,6 +47,7 @@ impl Forward {
         module: u32,
         hir: &HirFunction,
         snap: &crate::snapshot::FeedbackSnapshot,
+        cfg: &crate::CompileConfig,
     ) -> Option<Self> {
         use crate::snapshot::{IcHint::*, classify_live_pic};
         use ibex_bc::decode::{decode_all, distinct_inline_caches};
@@ -130,6 +138,7 @@ impl Forward {
             }
             let capacity = u16::try_from(pics[right as usize].entries[0].aux_u32).ok()?;
             let mut plan = Self {
+                count: meta.num_regs,
                 pc: *bc_pc,
                 module,
                 id,
@@ -148,36 +157,8 @@ impl Forward {
                 children: Vec::new(),
                 epoch: vm.shapes.proto_mutation_epoch,
                 fields: None,
-                // Isolate each possible prototype method for selection.
-                // Emission rechecks the actual target and receiver layout.
-                leaves: if std::env::var_os("IBEX_JIT_NO_ARM_RETURN").is_some()
-                    || std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_some()
-                {
-                    vec![]
-                } else {
-                    pics.get(site as usize)?
-                        .entries
-                        .iter()
-                        .filter_map(|&e| {
-                            let mut p = ibex_vm::abi::Pic4::default();
-                            p.entries[0] = e;
-                            let ProtoJsMethod {
-                                recv_shape_id,
-                                fn_id,
-                                ..
-                            } = classify_live_pic(
-                                vm,
-                                &p,
-                                vm.shapes.proto_epoch & 0x00ff_ffff,
-                                vm.state.proto_epoch,
-                            )?
-                            else {
-                                return None;
-                            };
-                            Leaf::select(vm, module, fn_id, recv_shape_id)
-                        })
-                        .collect()
-                },
+                leaves: Vec::new(),
+                saved: None,
             };
             if vm.shapes.all_own_props_writable(shape)
                 && !vm.shapes.is_immutable_proto(shape)
@@ -207,21 +188,155 @@ impl Forward {
                             && f.projection.1 < INLINE_SLOTS
                     });
             }
+            // Isolate each possible prototype method for selection.
+            // Emission rechecks the actual target and receiver layout.
+            if std::env::var_os("IBEX_JIT_NO_ARM_RETURN").is_none()
+                && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none()
+            {
+                for &e in &pics.get(site as usize)?.entries {
+                    let mut p = ibex_vm::abi::Pic4::default();
+                    p.entries[0] = e;
+                    let Some(ProtoJsMethod { recv_shape_id, fn_id, .. }) = classify_live_pic(
+                        vm, &p, vm.shapes.proto_epoch & 0x00ff_ffff, vm.state.proto_epoch,
+                    ) else { continue };
+                    if let Some(leaf) = Leaf::select(vm, &plan, fn_id, recv_shape_id, cfg, false) {
+                        plan.leaves.push(leaf);
+                    }
+                    if plan.saved.is_none() && plan.fields.is_some() {
+                        plan.saved = Leaf::select(vm, &plan, fn_id, recv_shape_id, cfg, true);
+                    }
+                }
+            }
             Some(plan)
         })
     }
 
-    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool, returned: Label) {
-        // enter_installed has published the wrapper. W3 holds its id, X6
+    pub(super) fn can_defer(&self) -> bool {
+        (!self.leaves.is_empty() || self.saved.is_some())
+            && std::env::var_os("IBEX_JIT_NO_VIRTUAL_WRAPPER").is_none()
+    }
+
+    // @ref LLP 0032.002#2.2 — reserve the largest inlined path before
+    // charging the wrapper. Both depth checks include it and up to four
+    // nested calls. A miss still has the incoming closure and receiver.
+    pub(super) fn defer(
+        &self,
+        a: &mut Arm64Asm<'_>,
+        returned: Label,
+        slow: Label,
+        caller: u32,
+        next: u32,
+        dst: u8,
+    ) {
+        // The module and id select immutable, verified, zero-parameter
+        // metadata with no flags. Recheck the live code and entry tables.
+        a.cmp_w_imm(10, C_AOT_MAX_DEPTH - 4);
+        a.b_cond(ArmCond::Cs, slow);
+        a.cmp_w_const(3, 0, self.id);
+        a.b_cond(ArmCond::Ne, slow);
+        a.cmp_w_const(9, 0, self.module);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_x(11, X_VM, VM_OFF_JIT_FNS as u32);
+        a.cbz_x(11, slow);
+        a.ldr_x_scaled(11, 11, 3);
+        a.cbz_x(11, slow);
+        a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
+        a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
+        a.ldr_x(2, 13, FM_OFF_CODE as u32);
+        a.cbz_x(2, slow);
+        a.ldr_x(2, 13, FM_OFF_AOT_FN as u32);
+        a.cbnz_x(2, slow);
+        a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+        a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 4);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(15, 1);
+        a.b_cond(ArmCond::Ls, slow);
+        a.add_x_imm(14, X_FP, SIZE_CALL_FRAME as u32);
+        a.ldr_x(2, X_VM, VM_OFF_FRAMES_END as u32);
+        a.add_x_imm(1, 14, 4 * SIZE_CALL_FRAME as u32);
+        a.cmp_x(1, 2);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_x(4, X_FP, FP_OFF_REGS as u32);
+        a.ldrh_w(2, X_FP, FP_OFF_NUM_REGS as u32);
+        a.add_x_lsl(7, 4, 2, 3);
+        let extra = self
+            .leaves
+            .iter()
+            .chain(&self.saved)
+            .map(|p| p.regs.max(p.take.as_ref().map_or(0, |t| t.regs)))
+            .max()
+            .unwrap_or_default();
+        a.add_x_offset(1, 7, 2, 8 * (u32::from(self.count) + u32::from(extra)));
+        a.ldr_x(2, X_VM, VM_OFF_REG_STACK_END as u32);
+        a.cmp_x(1, 2);
+        a.b_cond(ArmCond::Hi, slow);
+
+        // Only the forwarder sees these fields. The VM still points at
+        // the caller and there is no safepoint before return or publish.
+        a.sub_x_imm(X_SP, X_SP, 32);
+        a.stp_x(5, 6, 14, FP_OFF_CLOSURE as u32);
+        a.str_x(7, 14, FP_OFF_REGS as u32);
+        a.movk_x(3, self.count, 32);
+        a.movk_x(3, u16::from(dst), 48);
+        a.str_x(3, 14, FP_OFF_FN_ID as u32);
+        a.sub_w_imm(15, 15, 1);
+        a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+
+        let paired = std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none();
+        self.emit(a, paired, returned, true);
+        self.publish(a, caller, next, paired);
+    }
+
+    fn publish(&self, a: &mut Arm64Asm<'_>, caller: u32, next: u32, paired: bool) {
+        // X14 names either the wrapper on a guard miss, or its initialized
+        // child. Fill the wrapper window in both cases. Keep X11 and X14.
+        a.add_x_imm(3, X_FP, SIZE_CALL_FRAME as u32);
+        a.ldr_x(7, 3, FP_OFF_REGS as u32);
+        a.mov_imm64(8, u64::from(self.count));
+        a.add_x_offset(13, 7, 2, u32::from(self.count) * 8);
+        super::call::fill_unused(a, 7, 8, 13, 0, paired);
+        a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
+        let offset = u64::from(caller) * SIZE_FUNC_EXEC_META as u64;
+        if let Ok(off) = u32::try_from(offset) {
+            a.add_x_offset(12, 12, 2, off);
+        } else {
+            a.mov_imm64(2, offset);
+            a.add_x(12, 12, 2);
+        }
+        a.ldp_x(0, 1, 12);
+        a.add_x_offset(2, 0, 2, next);
+        a.ldr_x(4, X_FP, FP_OFF_REGS as u32);
+        a.stp_x(2, 4, 3, FP_OFF_SAVED_IP as u32);
+        a.stp_x(1, 7, 3, FP_OFF_SAVED_ICS as u32);
+        a.mov_imm64(1, u64::from(self.module));
+        a.stp_w(X_ZR, 1, 3, FP_OFF_ARGC as u32);
+        // The child path has already installed the nested call PC.
+        let done = a.buf.new_label();
+        a.cmp_x(3, 14);
+        a.b_cond(ArmCond::Ne, done);
+        a.add_x_offset(0, 0, 2, self.pc);
+        a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
+        a.buf.bind(done);
+        a.str_x(14, X_VM, VM_OFF_FP as u32);
+        a.ldr_w(10, X_VM, VM_OFF_JIT_DEPTH as u32);
+        a.add_x_imm(10, 10, 1);
+        a.str_w(10, X_VM, VM_OFF_JIT_DEPTH as u32);
+    }
+
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool, returned: Label, deferred: bool) {
+        // The wrapper has paid its tick. W3 holds its id, X6
         // its receiver, W9 the module, W10 the depth and W15 the fuel.
         // Preserve X11 and X14 up to the last guard. A miss enters the wrapper.
         let miss = a.buf.new_label();
-        a.cmp_w_const(3, 0, self.id);
-        a.b_cond(ArmCond::Ne, miss);
-        a.cmp_w_const(9, 0, self.module);
-        a.b_cond(ArmCond::Ne, miss);
-        a.cmp_w_imm(10, C_AOT_MAX_DEPTH);
-        a.b_cond(ArmCond::Cs, miss);
+        if !deferred {
+            a.cmp_w_const(3, 0, self.id);
+            a.b_cond(ArmCond::Ne, miss);
+            a.cmp_w_const(9, 0, self.module);
+            a.b_cond(ArmCond::Ne, miss);
+            a.cmp_w_imm(10, C_AOT_MAX_DEPTH);
+            a.b_cond(ArmCond::Cs, miss);
+        }
         a.cmp_w_imm(15, 1);
         a.b_cond(ArmCond::Ls, miss);
         a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
@@ -279,7 +394,7 @@ impl Forward {
             a.b_cond(other, miss);
         }
         // X6 now becomes the child receiver. The wrapper's receiver
-        // and closure are safe in its initialized frame on every miss.
+        // and closure are safe in its reserved frame on every miss.
         a.ldr_w(6, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.target));
         a.cbz_w(6, miss);
         a.and_w_low_three(1, 6);
@@ -288,16 +403,15 @@ impl Forward {
         a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
         a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
         self.child_method(a, miss);
-        // The alternate arm stages an object and its pending stores.
-        // Leave those to the normal path. Only the literal arm can finish
-        // inside the published wrapper with no further calls.
-        if !self.leaves.is_empty() {
+        // A staged object must never enter a literal return path.
+        if !self.leaves.is_empty() || self.saved.is_some() {
             let skip = a.buf.new_label();
+            let object = self.saved.as_ref().map(|_| a.buf.new_label());
             if self.fields.is_some() {
                 a.ldr_x(1, X_SP, 0);
                 a.mov_imm64(2, self.arg);
                 a.cmp_x(1, 2);
-                a.b_cond(ArmCond::Ne, skip);
+                a.b_cond(ArmCond::Ne, object.unwrap_or(skip));
             }
             for leaf in &self.leaves {
                 let next = a.buf.new_label();
@@ -315,11 +429,32 @@ impl Forward {
                     a.cmp_w_const(0, 1, SV_UNDEFINED_BITS);
                     a.b_cond(ArmCond::Eq, ok);
                     a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
-                    a.b_cond(ArmCond::Ne, skip);
+                    if leaf.alternate.is_some() || leaf.take.is_some() {
+                        a.b_cond(ArmCond::Eq, ok);
+                        if let Some(route) = &leaf.alternate {
+                            let replace = leaf.take.as_ref().map(|_| a.buf.new_label());
+                            route.emit(a, ok, skip, replace.unwrap_or(skip));
+                            if let Some(label) = replace {
+                                a.buf.bind(label);
+                            }
+                        }
+                        if let Some(take) = &leaf.take {
+                            take.emit(a, miss, returned, deferred);
+                        }
+                    } else {
+                        a.b_cond(ArmCond::Ne, skip);
+                    }
                     a.buf.bind(ok);
                 }
-                leaf.emit(a, miss, returned);
+                leaf.emit(a, miss, returned, deferred);
                 a.buf.bind(next);
+            }
+            if let (Some(label), Some(leaf)) = (object, &self.saved) {
+                a.b(skip);
+                a.buf.bind(label);
+                a.cmp_w_const(3, 0, leaf.id);
+                a.b_cond(ArmCond::Ne, skip);
+                leaf.emit(a, miss, returned, deferred);
             }
             a.buf.bind(skip);
         }
@@ -370,7 +505,9 @@ impl Forward {
         a.stp_w(2, 1, 12, FP_OFF_ARGC as u32);
         a.add_x_imm(0, 0, self.call);
         a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
-        a.str_x(12, X_VM, VM_OFF_FP as u32);
+        if !deferred {
+            a.str_x(12, X_VM, VM_OFF_FP as u32);
+        }
         a.sub_w_imm(15, 15, 1);
         a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         // Share the caller's native return path. On a pause both guest
@@ -526,6 +663,42 @@ pub(crate) struct Append {
 }
 
 impl Append {
+    // X4 is the first node, X6 the item and X8 the global object.
+    // Return the destination in X10 and the backedge count in W12.
+    fn tail(self, a: &mut Arm64Asm<'_>, miss: Label) {
+        use ibex_value::SmallValue;
+        let last = a.buf.new_label();
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot);
+        let node = a.buf.new_label();
+        a.mov_w(12, X_ZR);
+        a.buf.bind(node);
+        a.cmp_w(4, 6);
+        a.b_cond(ArmCond::Eq, miss);
+        self.header(a, 4, 10, miss);
+        a.ldr_w(2, 10, offset);
+        a.cmp_w_imm(2, SmallValue::NULL.0);
+        a.b_cond(ArmCond::Eq, last);
+        a.cmp_w_imm(2, SV_UNDEFINED_BITS);
+        if self.pair {
+            a.b_cond(ArmCond::Eq, last);
+            a.cbnz_w(12, miss);
+            a.mov_imm64(12, 1);
+            a.mov_w(4, 2);
+            a.b(node);
+        } else {
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        a.buf.bind(last);
+        // No write on a guard miss, including the old-to-young case.
+        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(2, 4, 0);
+        a.sub_w(3, 6, 0);
+        a.cmp_w(2, 1);
+        a.ccmp_w(3, 1, 2, ArmCond::Cs);
+        a.b_cond(ArmCond::Cc, miss);
+    }
+
     pub(crate) fn select(
         vm: &ibex_vm::Vm,
         module: u32,
@@ -637,7 +810,6 @@ impl Append {
         use ibex_value::SmallValue;
         let done = a.buf.new_label();
         let empty = a.buf.new_label();
-        let last = a.buf.new_label();
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot);
         #[cfg(test)]
         APPEND_EMITTED.set(true);
@@ -658,34 +830,7 @@ impl Append {
         a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
         a.mov_w(4, 7);
-        let node = a.buf.new_label();
-        a.mov_w(12, X_ZR);
-        a.buf.bind(node);
-        a.cmp_w(4, 6);
-        a.b_cond(ArmCond::Eq, miss);
-        self.header(a, 4, 10, miss);
-        a.ldr_w(2, 10, offset);
-        a.cmp_w_imm(2, SmallValue::NULL.0);
-        a.b_cond(ArmCond::Eq, last);
-        a.cmp_w_imm(2, SV_UNDEFINED_BITS);
-        if self.pair {
-            a.b_cond(ArmCond::Eq, last);
-            a.cbnz_w(12, miss);
-            a.mov_imm64(12, 1);
-            a.mov_w(4, 2);
-            a.b(node);
-        } else {
-            a.b_cond(ArmCond::Ne, miss);
-        }
-        a.buf.bind(last);
-        // No write on a guard miss, including the old-to-young case.
-        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
-        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
-        a.sub_w(2, 4, 0);
-        a.sub_w(3, 6, 0);
-        a.cmp_w(2, 1);
-        a.ccmp_w(3, 1, 2, ArmCond::Cs);
-        a.b_cond(ArmCond::Cc, miss);
+        self.tail(a, miss);
         a.sub_w(fuel, fuel, 12);
         a.mov_imm64(0, u64::from(SmallValue::NULL.0));
         a.str_w(0, 9, offset);
@@ -911,6 +1056,18 @@ impl Selection {
         })
     }
     pub(super) fn emit(self, a: &mut Arm64Asm<'_>, fid: u32, fuel: u32, miss: Label) {
+        self.emit_charged(a, fid, fuel, 2, None, miss);
+    }
+
+    fn emit_charged(
+        self,
+        a: &mut Arm64Asm<'_>,
+        fid: u32,
+        fuel: u32,
+        ticks: u32,
+        append: Option<indexed::Link>,
+        miss: Label,
+    ) {
         use ibex_value::SmallValue;
         #[cfg(test)]
         SELECTION_EMITTED.set(true);
@@ -936,7 +1093,16 @@ impl Selection {
         a.cmp_w_imm(0, SmallValue::NULL.0);
         a.b_cond(ArmCond::Eq, empty);
         a.cmp_w_imm(0, SV_UNDEFINED_BITS);
-        a.b_cond(ArmCond::Ne, miss);
+        let done = append.map(|link| {
+            a.b_cond(ArmCond::Eq, empty);
+            let done = a.buf.new_label();
+            link.emit(a, miss, ticks);
+            a.b(done);
+            done
+        });
+        if done.is_none() {
+            a.b_cond(ArmCond::Ne, miss);
+        }
         a.buf.bind(empty);
         a.ldr_w(0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
         a.cmp_w(0, 6);
@@ -945,7 +1111,7 @@ impl Selection {
         a.cmp_w_const(0, 1, self.epoch);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.cmp_w_imm(fuel, 2);
+        a.cmp_w_imm(fuel, ticks);
         a.b_cond(ArmCond::Ls, miss);
         a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
@@ -959,37 +1125,13 @@ impl Selection {
         a.cmp_w(2, 1);
         a.ccmp_w(3, 1, 2, ArmCond::Cs);
         a.b_cond(ArmCond::Cc, miss);
-        // Reload the direct holder's method before committing the receiver write.
-        a.ldr_w(0, X_SCR2, OBJ_OFF_PROTO as u32);
-        a.cbz_w(0, miss);
-        a.add_x(0, X_CAGE, 0);
-        a.ldrb_w(1, 0, 0);
-        a.cmp_w_imm(1, CELL_OBJECT as u32);
-        a.b_cond(ArmCond::Ne, miss);
-        let base = if self.holder_is_overflow {
-            a.ldr_w(0, 0, OBJ_OFF_OVERFLOW as u32);
-            a.cbz_w(0, miss);
-            a.add_x(0, X_CAGE, 0);
-            a.ldr_w(1, 0, SVA_OFF_LEN as u32);
-            SVA_OFF_DATA
-        } else {
-            a.ldrh_w(1, 0, 2);
-            OBJ_OFF_SLOTS
-        };
-        a.cmp_w_imm(1, self.holder_slot as u32);
-        a.b_cond(ArmCond::Ls, miss);
-        a.ldr_w(0, 0, base as u32 + 4 * self.holder_slot as u32);
-        a.cbz_w(0, miss);
-        a.and_w_low_three(1, 0);
-        a.cbnz_w(1, miss);
-        a.add_x(0, X_CAGE, 0);
-        a.ldrb_w(1, 0, 0);
-        a.cmp_w_imm(1, CELL_CLOSURE as u32);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
-        a.cmp_w_const(1, 2, self.module);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(3, 0, 4);
+        load_child(
+            a,
+            self.holder_is_overflow,
+            self.holder_slot,
+            self.module,
+            miss,
+        );
         a.ldr_w(1, X_SCR2, offset(self.left));
         a.mov_x(X_SCR0, 8);
         a.cbz_w(8, miss);
@@ -1008,12 +1150,15 @@ impl Selection {
         a.buf.bind(yes);
         a.mov_x(8, 6);
         a.buf.bind(chosen);
-        // Spend the wrapper tick locally. The child publishes both ticks
+        // Reserve the outer ticks locally. The child publishes all ticks
         // only after its own target and operand guards succeed.
-        a.sub_w_imm(fuel, fuel, 1);
+        a.sub_w_imm(fuel, fuel, ticks - 1);
         self.update.emit(a, 3, fuel, miss);
         a.str_w(7, 0, offset(self.store));
         a.mov_x(X_SCR2, 8);
+        if let Some(done) = done {
+            a.buf.bind(done);
+        }
     }
 }
 
@@ -1090,4 +1235,38 @@ print(bag.send(item)===null,calls,node.flags);
     {
         assert!(SELECTION_EMITTED.get());
     }
+}
+
+fn load_child(a: &mut Arm64Asm<'_>, overflow: bool, slot: u16, module: u32, miss: Label) {
+    // Reload the direct holder's method before committing the receiver write.
+    a.ldr_w(0, X_SCR2, OBJ_OFF_PROTO as u32);
+    a.cbz_w(0, miss);
+    a.add_x(0, X_CAGE, 0);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, CELL_OBJECT as u32);
+    a.b_cond(ArmCond::Ne, miss);
+    let base = if overflow {
+        a.ldr_w(0, 0, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(0, miss);
+        a.add_x(0, X_CAGE, 0);
+        a.ldr_w(1, 0, SVA_OFF_LEN as u32);
+        SVA_OFF_DATA
+    } else {
+        a.ldrh_w(1, 0, 2);
+        OBJ_OFF_SLOTS
+    };
+    a.cmp_w_imm(1, slot as u32);
+    a.b_cond(ArmCond::Ls, miss);
+    a.ldr_w(0, 0, base as u32 + 4 * slot as u32);
+    a.cbz_w(0, miss);
+    a.and_w_low_three(1, 0);
+    a.cbnz_w(1, miss);
+    a.add_x(0, X_CAGE, 0);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, CELL_CLOSURE as u32);
+    a.b_cond(ArmCond::Ne, miss);
+    a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
+    a.cmp_w_const(1, 2, module);
+    a.b_cond(ArmCond::Ne, miss);
+    a.ldr_w(3, 0, 4);
 }

@@ -1,6 +1,8 @@
 //! @ref LLP 0032.002#2.4 — construct three-field records or compose their arithmetic factories.
 use super::*;
 pub(crate) mod linked;
+mod numeric;
+pub(crate) mod choice;
 
 use crate::arch::composition::{Method, Operation};
 use crate::arch::leaf as forward;
@@ -15,9 +17,9 @@ use ibex_vm::{
 type Sample<'a> = crate::arch::composition::Sample<'a, Global>;
 type Composite = crate::arch::composition::Composite<Global>;
 
-#[derive(Clone, Copy, Debug)]
-struct Global {
-    overflow: Option<u16>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Global {
+    pub(super) overflow: Option<u16>,
     shape: u32,
     slot: u16,
 }
@@ -25,7 +27,7 @@ struct Global {
 struct Layout {
     props: Global,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Wrapper {
     shape: u32,
     keys: u32,
@@ -34,6 +36,24 @@ struct Wrapper {
     way: usize,
 }
 #[derive(Clone, Copy, Debug)]
+enum Allocation {
+    Triple,
+    Nested(Nested),
+    Composite(Composite),
+    Binary(numeric::Binary),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Nested {
+    path: [Option<Global>; 4],
+    layout: Layout,
+    wrapper: Wrapper,
+    shape: u32,
+    outer: u32,
+    ic: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Plan {
     result: ValId,
     module: u32,
@@ -41,7 +61,7 @@ pub(crate) struct Plan {
     regs: u16,
     wrapper: Wrapper,
     shape: u32,
-    operations: Option<Composite>,
+    allocation: Allocation,
 }
 
 fn header(vm: &Vm, p: ibex_value::HeapPtr32) -> Option<(u32, u16)> {
@@ -59,7 +79,18 @@ fn header(vm: &Vm, p: ibex_value::HeapPtr32) -> Option<(u32, u16)> {
 // Slots are LDR W immediates, including the header before the payload.
 const SLOT_LIMIT: u32 = 4096 - OBJ_OFF_SLOTS as u32 / 4;
 impl Global {
-    fn sample(vm: &Vm, p: ibex_value::HeapPtr32, k: u32) -> Option<(Self, ibex_value::Value)> {
+    // @ref LLP 0032.003#2.1 — the global may have outgrown its inline slots.
+    pub(super) fn load_object(self, a: &mut Arm64Asm<'_>, r: u32, miss: Label) {
+        header_guard(a, r, self, miss);
+        field(a, r, r, self.slot, miss);
+        a.cbz_w(r, miss);
+    }
+
+    pub(super) fn sample(
+        vm: &Vm,
+        p: ibex_value::HeapPtr32,
+        k: u32,
+    ) -> Option<(Self, ibex_value::Value)> {
         let (shape, cap) = header(vm, p)?;
         let prop = vm.shapes.lookup(shape, k)?;
         if k == u32::MAX
@@ -162,9 +193,6 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
             select(vm, module, h, callee, i.val)
         })
         .or_else(|| {
-            if std::env::var_os("IBEX_JIT_NO_ARM_TRIPLE").is_some() {
-                return None;
-            }
             live.find_map(|i| {
                 let HirOp::Construct {
                     callee,
@@ -176,12 +204,24 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
                 else {
                     return None;
                 };
-                if args.len() != 3 || bc_pc != h.deopts[deopt as usize].bc_pc {
+                if !matches!(args.len(), 0 | 3) || bc_pc != h.deopts[deopt as usize].bc_pc {
                     return None;
                 }
                 let v = predict(vm, module, h, callee, 14)?;
                 let cl = forward::closure(vm, module, v)?;
-                let (layout, wrapper, shape, regs, _) = Layout::sample(vm, module, cl)?;
+                let (layout, wrapper, shape, mut regs, _) =
+                    Layout::sample(vm, module, cl, args.len() as u16)?;
+                let allocation = if args.is_empty() {
+                    if std::env::var_os("IBEX_JIT_NO_ARM_NESTED").is_some() {
+                        return None;
+                    }
+                    Allocation::Nested(Nested::sample(vm, module, wrapper, &mut regs)?)
+                } else {
+                    if std::env::var_os("IBEX_JIT_NO_ARM_TRIPLE").is_some() {
+                        return None;
+                    }
+                    Allocation::Triple
+                };
                 wrapper.id.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
                 wrapper.target.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
                 (regs <= 500).then_some(Plan {
@@ -191,11 +231,25 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
                     wrapper,
                     regs,
                     shape,
-                    operations: None,
+                    allocation,
                 })
             })
         });
-    plan.into_iter().collect()
+    // Bound code growth to one extra two-argument call site. Existing
+    // composites and direct constructions are disjoint from these calls.
+    let mut out: Vec<_> = plan.into_iter().collect();
+    if let Some(p) = h.insts.iter().find_map(|i| numeric::select(vm, module, h, i))
+        && std::env::var_os("IBEX_JIT_NO_ARM_BINARY").is_none()
+    {
+        out.push(p);
+    }
+    // @ref LLP 0032.002#2.4 — bound the extra sites to two triples.
+    if crate::build_calls::nested_calls(h)
+        && std::env::var_os("IBEX_JIT_NO_ARM_OVERWRITE").is_none()
+    {
+        out.extend(h.insts.iter().filter_map(|i| numeric::overwrite(vm, module, h, i)).take(6));
+    }
+    out
 }
 
 fn select(vm: &Vm, module: u32, h: &HirFunction, callee: ValId, result: ValId) -> Option<Plan> {
@@ -233,7 +287,7 @@ fn select(vm: &Vm, module: u32, h: &HirFunction, callee: ValId, result: ValId) -
         regs: frame.checked_add(regs)?.checked_add(extra)?,
         wrapper,
         shape: c.shape,
-        operations: Some(c),
+        allocation: Allocation::Composite(c),
     })
 }
 
@@ -267,7 +321,7 @@ impl<'a> Sample<'a> {
             owner = value.as_ptr().filter(|_| value.is_object())?;
             last = Some(dst);
         }
-        let (layout, wrapper, shape, extra, p) = Layout::sample(vm, module, ctor?)?;
+        let (layout, wrapper, shape, extra, p) = Layout::sample(vm, module, ctor?, 3)?;
         let (proto_shape, capacity) = header(vm, p)?;
         Some((
             Self {
@@ -292,6 +346,7 @@ impl Layout {
         vm: &Vm,
         module: u32,
         cl: &ClosureCell,
+        argc: u16,
     ) -> Option<(Self, Wrapper, u32, u16, ibex_value::HeapPtr32)> {
         let (props, proto) = Global::sample(vm, cl.props, vm.wk.prototype)?;
         let m = vm.modules.get(module as usize)?;
@@ -315,9 +370,18 @@ impl Layout {
             .enumerate()
             .find(|(_, e)| e.shape == cl.instance_shape && e.shape != 0 && e.keys == f.pad1)?;
         let g = m.funcs.get(e.target as usize)?;
-        if !matches!(g.pad0, 2 | 3)
-            || g.num_params != 3
-            || g.num_ics != 3
+        // @ref LLP 0007.019#2.2 — 0x111 is three LoadZero arguments.
+        // A nested initializer has a live add transition instead of a
+        // final shape in the forwarding cache.
+        let supported = match argc {
+            0 => {
+                g.pad0 == 4 && g.pad1 == 0x111 && (2..=5).contains(&g.num_ics) && e.final_shape == 0
+            }
+            3 => matches!(g.pad0, 2 | 3) && g.num_ics == 3,
+            _ => false,
+        };
+        if !supported
+            || g.num_params != argc
             || g.aot_fn.is_some()
             || g.code.is_null()
             || m.jit_fns.get(e.target as usize)?.is_some()
@@ -325,7 +389,7 @@ impl Layout {
         {
             return None;
         }
-        let extra = f.num_regs.max(3).checked_add(g.num_regs)?;
+        let extra = f.num_regs.max(argc).checked_add(g.num_regs)?;
         let wrapper = Wrapper {
             shape: e.shape,
             keys: e.keys,
@@ -336,10 +400,145 @@ impl Layout {
         let p = proto.as_ptr().filter(|_| proto.is_object())?;
 
         let shape = e.final_shape;
-        if shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
+        if argc == 3 && (shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape)) {
             return None;
         }
         Some((Self { props }, wrapper, shape, extra, p))
+    }
+}
+
+impl Nested {
+    fn sample(vm: &Vm, module: u32, w: Wrapper, regs: &mut u16) -> Option<Self> {
+        let m = vm.modules.get(module as usize)?;
+        let view = m.view();
+        let body = ibex_bc::decode::decode_all(view.function_code(&view.function_meta(w.target)?)?)
+            .ok()?;
+        // The initializer verifier established one global and up to
+        // three named reads. Sample their slots without retaining pointers.
+        let ics = m.ics_storage.get(w.target as usize)?;
+        let ic = u8::try_from(ics.len().checked_sub(1)?).ok()?;
+        let mut path = [None; 4];
+        let mut owner = vm.state.global_obj;
+        let mut target = None;
+        for (index, step) in path.get_mut(..usize::from(ic))?.iter_mut().enumerate() {
+            let atom = match body.get(1 + index)?.op {
+                Op::GetGlobalById { atom, ic: 0, .. } if index == 0 => atom,
+                Op::GetById { atom, ic, .. } if index != 0 && usize::from(ic) == index => atom,
+                _ => return None,
+            };
+            let (field, value) = Global::sample(vm, owner, *m.mod_str_atoms.get(atom as usize)?)?;
+            *step = Some(field);
+            owner = value.as_ptr().filter(|_| value.is_object())?;
+            target = Some(value);
+        }
+        let child = forward::closure(vm, module, target?)?;
+        let (layout, wrapper, shape, extra, _) = Layout::sample(vm, module, child, 3)?;
+        *regs = regs.checked_add(extra)?;
+        wrapper.id.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
+        wrapper.target.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
+        let add = ics.last()?.entries[0];
+        let outer = add.aux_u32;
+        if add.shape_id != w.shape
+            || add.kind_epoch != ((vm.state.proto_epoch << 8) | C_PIC_ADD_INLINE)
+            || add.slot != 0
+            || outer == 0
+            || !vm.shapes.is_valid_id(outer)
+            || vm.shapes.is_dict(outer)
+        {
+            return None;
+        }
+        Some(Self {
+            path,
+            layout,
+            wrapper,
+            shape,
+            outer,
+            ic,
+        })
+    }
+
+    // @ref LLP 0032.002#2.4 — no call or collection can separate the two
+    // proofs. W12 saves the outer prototype while W8 takes the inner one.
+    fn emit(&self, p: &Plan, a: &mut Arm64Asm<'_>, miss: Label) {
+        const {
+            assert!(PIC_OFF_SHAPE_ID == 0 && PIC_OFF_AUX_U32 == 4);
+            assert!(PIC_OFF_SLOT == 8 && PIC_OFF_KIND_EPOCH == 12);
+        }
+        a.ldr_w(9, X_VM, offset_of!(VmState, args_shapes) as u32);
+        a.cbz_w(9, miss);
+        a.ldr_x(2, X_VM, VM_OFF_FUNCS as u32);
+        a.add_x_offset(3, 2, 9, p.wrapper.target * SIZE_FUNC_EXEC_META as u32);
+        a.ldr_x(3, 3, FM_OFF_ICS as u32);
+        a.cbz_x(3, miss);
+        a.add_x_imm(3, 3, self.ic as u32 * SIZE_PIC4 as u32);
+        a.ldr_w(4, X_VM, VM_OFF_PROTO_EPOCH as u32);
+        a.lsl_w_imm(4, 4, 8);
+        a.add_x_imm(4, 4, C_PIC_ADD_INLINE);
+        a.add_x_lsl(4, X_ZR, 4, 32);
+        a.ldp_x(9, 10, 3);
+        a.cmp_x(4, 10);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_imm64(
+            11,
+            u64::from(p.wrapper.shape) | (u64::from(self.outer) << 32),
+        );
+        a.cmp_x(9, 11);
+        a.b_cond(ArmCond::Ne, miss);
+        ordinary_prototype(a, miss);
+        a.mov_w(12, 8);
+        a.ldr_w(5, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        for step in self.path.into_iter().flatten() {
+            step.load_object(a, 5, miss);
+        }
+        target(a, self.wrapper.id, miss);
+        check(
+            a,
+            11,
+            offset_of!(ClosureCell, instance_shape) as u32,
+            self.wrapper.shape,
+            miss,
+        );
+        a.ldr_w(7, 11, offset_of!(ClosureCell, props) as u32);
+        self.layout.props.load_object(a, 7, miss);
+        a.mov_w(8, 7);
+        ordinary_prototype(a, miss);
+        // Only the second row needs checking. The module, cache epoch
+        // and three-argument layout were already checked for this pair.
+        a.add_x_offset(0, X_VM, 9, offset_of!(VmState, forward_cache) as u32);
+        Plan::forward_entry(a, miss, self.wrapper, self.shape);
+
+        // All misses above leave the allocation cursor and frame intact.
+        a.add_x(1, X_CAGE, 16);
+        record(a, self.outer, 12);
+        a.add_x_imm(3, 16, 64);
+        a.str_w(3, 1, OBJ_OFF_SLOTS as u32);
+        a.add_x_imm(1, 1, 64);
+        record(a, self.shape, 8);
+        a.mov_imm64(3, u64::from(SV_TAG_SMI) * 0x1_0000_0001);
+        a.str_x(3, 1, OBJ_OFF_SLOTS as u32);
+        a.str_w(3, 1, OBJ_OFF_SLOTS as u32 + 8);
+    }
+}
+
+fn ordinary_prototype(a: &mut Arm64Asm<'_>, miss: Label) {
+    a.add_x_uxtw(9, X_CAGE, 8);
+    a.ldrb_w(9, 9, 0);
+    a.cmp_w_imm(9, CELL_OBJECT as u32);
+    a.b_cond(ArmCond::Ne, miss);
+}
+
+// X1 addresses one fresh 64-byte receiver. The compressed prototype
+// occupies the high word after the header, above the null overflow.
+fn record(a: &mut Arm64Asm<'_>, shape: u32, proto: u32) {
+    a.mov_imm64(
+        2,
+        (u64::from(shape) << 32) | (12 << 16) | CELL_OBJECT as u64,
+    );
+    a.add_x_lsl(3, X_ZR, proto, 32);
+    a.stp_x(2, 3, 1, 0);
+    a.mov_imm64(2, u64::from(SV_EMPTY_BITS) * 0x1_0000_0001);
+    for offset in [16, 32, 48] {
+        a.stp_x(2, 2, 1, offset);
     }
 }
 
@@ -352,6 +551,10 @@ impl Arm64Emitter<'_> {
             .compositions
             .iter()
             .find(|p| p.result == inst.val)?;
+        // try_record_updates already emitted the fast path for this site.
+        if matches!(p.allocation, Allocation::Binary(b) if b.overwrite) {
+            return None;
+        }
         let (HirOp::Call {
             callee, ref args, ..
         }
@@ -369,12 +572,13 @@ impl Arm64Emitter<'_> {
         let miss = a.buf.new_label();
         let done = a.buf.new_label();
         #[cfg(test)]
-        if p.operations.is_some() {
-            EMITTED.set(true);
-        } else {
-            TRIPLE.set(true);
+        match p.allocation {
+            Allocation::Composite(_) => EMITTED.set(true),
+            Allocation::Binary(b) => b.mark_emitted(),
+            Allocation::Triple => TRIPLE.set(true),
+            Allocation::Nested(_) => NESTED.set(true),
         }
-        p.emit(&mut a, miss);
+        p.emit(&mut a, miss, &[]);
         self.store_gp(inst.val, 0);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.b(done);
@@ -426,13 +630,36 @@ fn target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
     check_target(a, id, miss);
 }
 
-fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
+fn load_number(a: &mut Arm64Asm<'_>, reg: u32, slot: u32, miss: Label) {
+    let number = a.buf.new_label();
+    let smi = a.buf.new_label();
+    a.ldr_w(9, reg, OBJ_OFF_SLOTS as u32 + slot * 4);
+    a.and_w_low_three(10, 9);
+    a.cmp_w_imm(10, SV_TAG_SMI);
+    a.b_cond(ArmCond::Eq, smi);
+    a.cmp_w_imm(10, SV_TAG_BOXED_DOUBLE);
+    a.b_cond(ArmCond::Ne, miss);
+    a.sub_x_imm(9, 9, SV_TAG_BOXED_DOUBLE);
+    a.add_x(9, X_CAGE, 9);
+    a.ldr_d(reg, 9, 8);
+    a.b(number);
+    a.buf.bind(smi);
+    a.asr_w_imm(9, 9, 3);
+    a.scvtf_d_w(reg, 9);
+    a.buf.bind(number);
+}
+
+fn finite(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
     // Reject non-finite results. They include every non-finite intermediate.
     a.fabs_d(7, d);
     a.fmov_x_d(9, 7);
     a.mov_imm64(10, f64::INFINITY.to_bits());
     a.cmp_x(9, 10);
     a.b_cond(ArmCond::Cs, miss);
+}
+
+fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
+    finite(a, d, miss);
     // @ref LLP 0032.002#2.4 — publish three independent boxes.
     // Every signed 29-bit integer has its low 24 fraction bits
     // clear. Leave those, either zero and other ties to dispatch.
@@ -440,11 +667,27 @@ fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
     a.cbz_w(9, miss);
 }
 impl Plan {
-    fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label) {
-        let c = self.operations;
+    fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, tail: &[numeric::Step]) {
+        let calls = 1 + tail.len() as u32;
         let w = self.wrapper;
-        let cost = c.map_or(2, |x| 10 + 2 * u32::from(x.blank));
-        check_target(a, c.map_or(w.id, |x| x.id), miss);
+        let binary = match self.allocation {
+            Allocation::Binary(b) => Some(b),
+            _ => None,
+        };
+        let (c, nested, frames, cost, reserve) = match self.allocation {
+            Allocation::Composite(c) => (
+                Some(c),
+                None,
+                4,
+                10 + 2 * u32::from(c.blank),
+                336 + 64 * u32::from(c.blank),
+            ),
+            Allocation::Binary(_) => (None, None, 3, 3 * calls, 112 * calls),
+            Allocation::Triple => (None, None, 2, 2, 112),
+            Allocation::Nested(n) => (None, Some(n), 4, 4, 128),
+        };
+        let callee = binary.map(|b| b.id).or_else(|| c.map(|c| c.id)).unwrap_or(w.id);
+        check_target(a, callee, miss);
         check(a, X_VM, VM_OFF_CUR_MODULE_ID as u32, self.module, miss);
         a.ldr_w(9, X_VM, VM_OFF_GC_STRESS as u32);
         a.cbnz_w(9, miss);
@@ -454,11 +697,7 @@ impl Plan {
             a.b_cond(ArmCond::Cs, miss);
         }
         check_child_space(a, self.regs, miss);
-        a.add_x_imm(
-            9,
-            X_FP,
-            if c.is_some() { 4 } else { 2 } * SIZE_CALL_FRAME as u32,
-        );
+        a.add_x_imm(9, X_FP, frames * SIZE_CALL_FRAME as u32);
         a.ldr_x(10, X_VM, VM_OFF_FRAMES_END as u32);
         a.cmp_x(9, 10);
         a.b_cond(ArmCond::Cs, miss);
@@ -469,7 +708,7 @@ impl Plan {
         a.b_cond(ArmCond::Ls, miss);
         a.ldr_w(16, X_VM, VM_OFF_NURSERY_PTR as u32);
         a.cbz_w(16, miss);
-        a.add_x_imm(9, 16, c.map_or(112, |x| 336 + 64 * u32::from(x.blank)));
+        a.add_x_imm(9, 16, reserve);
         a.ldr_w(10, X_VM, VM_OFF_NURSERY_END as u32);
         a.cmp_x(9, 10);
         a.b_cond(ArmCond::Hi, miss);
@@ -478,6 +717,23 @@ impl Plan {
         a.ldr_x(1, X_VM, VM_OFF_JIT_HOTNESS as u32);
         a.cbz_x(1, miss);
         a.ldr_x(2, X_VM, VM_OFF_FUNCS as u32);
+        if let Some(b) = binary {
+            // Direct-return arithmetic uses compiled factories. Verified
+            // overwrites require exhausted warmup and no compiled entry.
+            for id in std::iter::once(b.id).chain(tail.iter().map(|step| step.binary.id)) {
+                a.add_x_offset(3, 0, 9, id * 8);
+                a.ldr_x(9, 3, 0);
+                if b.overwrite {
+                    a.cbnz_x(9, miss);
+                    a.add_x_offset(3, 1, 9, id * 2);
+                    a.ldrh_w(9, 3, 0);
+                    a.cmp_w_const(9, 10, 65535);
+                    a.b_cond(ArmCond::Ne, miss);
+                } else {
+                    a.cbz_x(9, miss);
+                }
+            }
+        }
         let mut ids = [w.id, w.target, 0, 0, 0, 0];
         let count = if let Some(c) = c {
             ids[2..].copy_from_slice(&[
@@ -487,6 +743,10 @@ impl Plan {
                 c.join.id,
             ]);
             6
+        } else if let Some(n) = nested {
+            ids[2] = n.wrapper.id;
+            ids[3] = n.wrapper.target;
+            4
         } else {
             2
         };
@@ -497,7 +757,7 @@ impl Plan {
             a.add_x_offset(3, 0, 9, id * 8);
             a.ldr_x(9, 3, 0);
             a.cbnz_x(9, miss);
-            if id != w.id {
+            if id != w.id && nested.is_none_or(|n| id != n.wrapper.id) {
                 a.add_x_offset(3, 1, 9, id * 2);
                 a.ldrh_w(9, 3, 0);
                 a.cmp_w_const(9, 10, 65535);
@@ -509,9 +769,9 @@ impl Plan {
             a.ldr_x(9, 3, FM_OFF_CODE as u32);
             a.cbz_x(9, miss);
         }
-        if let Some(c) = c {
+        if let Some(path) = c.map(|c| c.path).or_else(|| binary.map(|b| b.path)) {
             a.ldr_w(5, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-            for step in c.path.into_iter().flatten() {
+            for step in path.into_iter().flatten() {
                 header_guard(a, 5, step, miss);
                 field(a, 5, 5, step.slot, miss);
             }
@@ -554,20 +814,39 @@ impl Plan {
             }
         }
         self.forward(a, miss);
-        if let Some(c) = c {
-            self.calculate(c, a, miss);
+        if let Some(n) = nested {
+            n.emit(self, a, miss);
+            a.add_x_imm(3, 16, 128);
         } else {
-            // @ref LLP 0007.019#2.2 — three non-integral doubles with no default needed.
-            for (i, reg) in ARG.into_iter().enumerate() {
-                a.fmov_d_x(4 + i as u32, reg);
-                checked_box(a, 4 + i as u32, miss);
+            if let Some(c) = c {
+                self.calculate(c, a, miss);
+            } else if let Some(b) = binary {
+                b.calculate(self.shape, a, miss);
+                for (i, step) in tail.iter().enumerate() {
+                    step.combine(self.shape, i as u32, a, miss);
+                }
+            } else {
+                // @ref LLP 0007.019#2.2 — three non-integral doubles with no default needed.
+                for (i, reg) in ARG.into_iter().enumerate() {
+                    a.fmov_d_x(4 + i as u32, reg);
+                    checked_box(a, 4 + i as u32, miss);
+                }
+            }
+            if binary.is_some_and(|b| b.overwrite) {
+                numeric::publish(self.shape, a);
+            } else {
+                self.publish_triple(a);
+                a.add_x_imm(3, 16, 112);
             }
         }
-        self.publish(a, cost);
+        a.str_w(3, X_VM, VM_OFF_NURSERY_PTR as u32);
+        a.sub_w_imm(15, 15, cost);
+        a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.mov_imm64(0, VAL_PTAG_OBJECT);
+        a.orr_x(0, 0, 16);
     }
 
     fn forward(&self, a: &mut Arm64Asm<'_>, miss: Label) {
-        let w = self.wrapper;
         a.add_x_offset(0, X_VM, 9, offset_of!(VmState, forward_cache) as u32);
         a.ldr_w(9, 0, offset_of!(ForwardCache, valid) as u32);
         a.cbz_w(9, miss);
@@ -589,6 +868,10 @@ impl Plan {
         }
         a.ldr_w(9, X_VM, offset_of!(VmState, args_shapes) as u32 + 12);
         a.cbz_w(9, miss);
+        Self::forward_entry(a, miss, self.wrapper, self.shape);
+    }
+
+    fn forward_entry(a: &mut Arm64Asm<'_>, miss: Label, w: Wrapper, shape: u32) {
         // Collections can change which entry of the pair fills first.
         // Validate the epoch before following either weak slot.
         const {
@@ -614,7 +897,7 @@ impl Plan {
         a.mov_x(0, 2);
         for (off, expected) in [
             (offset_of!(ForwardEntry, target), w.target),
-            (offset_of!(ForwardEntry, final_shape), self.shape),
+            (offset_of!(ForwardEntry, final_shape), shape),
         ] {
             check(a, 0, off as u32, expected, miss);
         }
@@ -681,22 +964,7 @@ impl Plan {
         }
         for slot in 0..3 {
             for i in 0..2 {
-                let number = a.buf.new_label();
-                let smi = a.buf.new_label();
-                a.ldr_w(9, 2 + i, OBJ_OFF_SLOTS as u32 + slot * 4);
-                a.and_w_low_three(10, 9);
-                a.cmp_w_imm(10, SV_TAG_SMI);
-                a.b_cond(ArmCond::Eq, smi);
-                a.cmp_w_imm(10, SV_TAG_BOXED_DOUBLE);
-                a.b_cond(ArmCond::Ne, miss);
-                a.sub_x_imm(9, 9, SV_TAG_BOXED_DOUBLE);
-                a.add_x(9, X_CAGE, 9);
-                a.ldr_d(2 + i, 9, 8);
-                a.b(number);
-                a.buf.bind(smi);
-                a.asr_w_imm(9, 9, 3);
-                a.scvtf_d_w(2 + i, 9);
-                a.buf.bind(number);
+                load_number(a, 2 + i, slot, miss);
                 op(a, c.leaves[i as usize].method, 2 + i, 2 + i, i);
             }
             let d = 4 + slot;
@@ -706,22 +974,9 @@ impl Plan {
     }
     // Every guard has passed. Publish only the final 12-slot object
     // and three doubles, after reserving space for all guest allocations.
-    fn publish(&self, a: &mut Arm64Asm<'_>, cost: u32) {
+    fn publish_triple(&self, a: &mut Arm64Asm<'_>) {
         a.add_x(1, X_CAGE, 16);
-        a.mov_imm64(
-            2,
-            (u64::from(self.shape) << 32) | (12 << 16) | CELL_OBJECT as u64,
-        );
-        a.mov_imm64(3, 0);
-        a.add_x_lsl(3, 3, 8, 32);
-        a.stp_x(2, 3, 1, 0);
-        a.mov_imm64(
-            2,
-            (u64::from(SV_EMPTY_BITS) << 32) | u64::from(SV_EMPTY_BITS),
-        );
-        for offset in [16, 32, 48] {
-            a.stp_x(2, 2, 1, offset);
-        }
+        record(a, self.shape, 8);
         a.mov_imm64(2, CELL_BOXED_DOUBLE as u64);
         for i in 0..3 {
             let offset = 64 + 16 * i;
@@ -730,17 +985,12 @@ impl Plan {
             a.add_x_imm(3, 16, offset + SV_TAG_BOXED_DOUBLE);
             a.str_w(3, 1, OBJ_OFF_SLOTS as u32 + 4 * i);
         }
-        a.add_x_imm(3, 16, 112);
-        a.str_w(3, X_VM, VM_OFF_NURSERY_PTR as u32);
-        a.sub_w_imm(15, 15, cost);
-        a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.mov_imm64(0, VAL_PTAG_OBJECT);
-        a.orr_x(0, 0, 16);
     }
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(in super::super) static NESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TRIPLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -1,5 +1,25 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [checking both constructors before allocation](js-engines-20261221.md#nested-constructors-on-macos-arm64) reduced fixed RayTrace CPU by 2.65% from `c92fbc75` and raised its upstream score 3.41%. The eight fixed workloads together used 20.28% less CPU than `4e00e064` on macOS ARM64 with JIT. Application CPU fell 0.35% from that baseline.
+
+On December 21, 2026, [reusing verified edit distance rows](js-engines-20261221.md) cut MiniSearch CPU time by 6.26% from `530ecd6e` and 37.71% from `4e00e064` without JIT. All 13 applications together used 11.50% less CPU than the fixed baseline. DeltaBlue showed a possible regression. The report also compares ARM64 and x86-64 JIT coverage.
+
+On December 21, 2026, [short-circuit field tests on macOS ARM64](#short-circuit-field-tests-on-macos-arm64) cut isolated DeltaBlue CPU time by 1.49% from `6ff89f02` and 39.74% from `4e00e064`. Across all eight fixed workloads, CPU time fell 19.65% from the fixed baseline. The 13 applications showed no clear aggregate change. NavierStokes took 0.74% more CPU than the parent in a repeat on two Minis.
+
+On December 21, 2026, [inlining indexed method calls on macOS ARM64](#indexed-method-calls-on-macos-arm64) cut isolated Richards CPU time by 12.22% and raised its upstream score by 12.22% in separate runs. Across the eight fixed V8-v7 workloads, CPU time fell 19.75% from `4e00e064`. The 13 applications showed no clear aggregate change.
+
+On December 21, 2026, [inlining setters on macOS ARM64](#inlining-setters-on-macos-arm64) cut isolated DeltaBlue CPU time by 4.26% and raised its upstream score by 3.23%. A separate repeat measured a 0.53% CPU cost on NavierStokes. The JIT-free ARM64 and Linux x86-64 executables matched their parents byte for byte.
+
+On December 21, 2026, [compiling repeated method calls](#repeated-method-calls-on-macos-arm64) reduced isolated DeltaBlue CPU time by 2.67% on two M6 Minis. The [x86-64 comparison](#what-keeps-arm64-behind) shows how much DeltaBlue benefits from inlining methods in loops and reducing call overhead.
+
+On December 21, 2026, [keeping ARM64 callers compiled across field reads](#saved-calls-in-compiled-arm64-readers) lowered fixed DeltaBlue CPU time by 9.50%. Across all eight fixed workloads, CPU fell 17.19% from `4e00e064`. DeltaBlue still lost to both peers in all 12 timed rounds.
+
+The [December 20 twelve-hour review](js-engines-20261220.md) covers 24 changes, all 21 head-to-head results on ARM64 and x86-64, and the remaining compiler bottlenecks.
+
+On December 20, 2026, [reading global bindings beyond inline storage](#global-bindings-in-compiled-arm64-readers) lowered CPU time by 4.92% for DeltaBlue with the whole V8-v7 suite loaded.
+
+On December 20, 2026, [batching string writes in the interpreter](#string-writes-in-the-arm64-interpreter) reduced React DOM process CPU time by 7.30% across two M6s. The 13 applications together used 11.09% less CPU than at `4e00e064` without a JIT.
+
 On December 20, 2026, [inlining a conditional update and its nested call](#conditional-updates-on-macos-arm64) brought Richards CPU time down 10.40% from the fixed baseline. The application suite was flat against the preceding commit.
 
 On December 20, 2026, [scanning Map keys in the ARM64 interpreter](#scanning-map-keys-in-the-arm64-interpreter) reduced MiniSearch CPU by another 7.40%. Together with [byte-backed edit distance](#byte-backed-edit-distance-in-the-interpreter) and the earlier interpreter changes, MiniSearch used 34.04% less CPU than at `4e00e064`.
@@ -14451,3 +14471,237 @@ Two M6 Minis ran the same macOS JIT release against parent `95aa530f` and fixed 
 In a separate 24 triples per host, EarleyBoyer took 4.91% less CPU than the parent (3.70 to 5.69%) and 5.66% less than the same executable with pair construction disabled (5.08 to 7.27%). Retired instructions fell from 30.77 to 29.27 billion on both hosts. The intervals for the suite totals against the parent include zero. RegExp remains uncertain at +1.71% (−0.14 to +6.24%) against the fixed baseline.
 
 On 450b the x86-64 machine code sections matched byte for byte. Ten V8 pairs and 48 application pairs showed no clear change to either total. Splay and access-log timings rose by 0.39% and 1.73% respectively in that sample despite identical code.
+
+## String writes in the ARM64 interpreter
+
+The interpreter can now recognize a counted walk that calls a string writer on successive array elements. It verifies the current method, the captured string, the array and the remaining fuel. When several strings fit in the active buffer it creates one final header. A hole, conversion or replacement method can still take the ordinary path. Both [mobile library builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed with the same dependencies.
+
+We measured the release without JIT support. Each round ran `4e00e064`, the parent `b82ecbb8` and this change in rotating order on one M6. Across 72 rounds on E and 108 on F, React DOM retired about 403 million instructions per run, down from 454 million. The median paired CPU change was −7.30% (95% interval −7.87% to −6.65%) from the parent and −9.30% from the fixed baseline. A separate 60-round high-resolution test on F measured −8.13% in the application itself (−11.47% to −2.97%). Total process CPU across 13 apps changed by −0.79% (−1.10% to −0.30%) from the parent and −11.09% (−11.57% to −10.72%) from the baseline. Exact shop used 4.60% less process CPU than at baseline. Its change from the parent was inconclusive.
+
+On E the eight fixed workloads together changed by +1.83% (−0.66% to +4.50%) from the parent in 15 rounds. EarleyBoyer cost 1.65% more. A 30-round repeat on F measured +0.18% (+0.05% to +0.51%) from the parent and +0.12% (−0.05% to +0.28%) from baseline. We are [tracking the increase](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Crypto initially cost 4.53% more than the baseline. A 24-round repeat on E measured +0.13% (−0.73% to +4.38%), leaving that difference unresolved.
+
+The ARM64 and Linux x86-64 JIT releases retained identical machine code to their respective parents. An initial ten pairs on D showed +3.72% fixed CPU despite the identical code. Eighteen more rounds with a duplicate parent measured +0.06% (−0.09% to +0.24%). See `interpreterStringWriters` in the [raw results](results-js-engines-m6-jit-followup.json). Intervals resample complete launch rotations within each host.
+
+## Global bindings in compiled ARM64 readers
+
+When the whole V8-v7 suite loads, one global binding used by DeltaBlue moves beyond the 64 inline slots. A method that compares fields could inline in the smaller test and fall back to an ordinary call in the full program. The macOS ARM64 JIT now uses the same checked slot access as compiled record constructors. The test moves the binding into the backing store and checks method and object replacement, a getter, mutation and low fuel. The generated code checks the current binding on each call.
+
+Two M6 Minis each ran 36 balanced triples with all suite definitions loaded and the final timed driver replaced by 432 DeltaBlue iterations. Every run used 56,321,879 fuel. Relative to the parent, process CPU changed by −4.92% (95% interval −5.08% to −4.76%) and instructions by −4.56%, from 6.51 to 6.21 billion. Relative to the same executable with `IBEX_JIT_NO_READER_OVERFLOW=1`, CPU changed by −4.48% (−4.59% to −4.36%). Restricting the suite list to DeltaBlue and keeping the upstream timer gave +6.20% in score (+5.83% to +6.34%) in 15 more triples per host against the parent. See `armReaderGlobalSlots` in the [data](results-js-engines-m6-jit-followup.json).
+
+In the original isolated fixed test the DeltaBlue change from the parent was inconclusive at −0.15% (−0.40% to +0.18%). For all eight fixed workloads together the change was +0.06% (−0.09% to +0.27%). For the 13 applications the change was −0.08% (−0.13% to −0.04%). Across 15 fixed triples and 54 application triples per machine, CPU fell 15.73% and 0.63% respectively against `4e00e064`. Small increases for RayTrace, EarleyBoyer and React DOM from the parent are [under investigation](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Intervals resample complete launch rotations within each host.
+
+## Saved calls in compiled ARM64 readers
+
+The macOS ARM64 JIT could inline a conditional field read but exit when the same call site saw a plain field read on another receiver. It also exited to call a saved method after evaluating its arguments. The compiler now handles both field layouts and can resume after the call. A two-argument wrapper that selects an object by comparing integer fields can reuse the interpreter’s guarded comparison. The tests replace a method during argument evaluation, change a field to a string and check results, side effects and fuel with small refills.
+
+On M6 D the isolated fixed DeltaBlue run recorded 3,178,315 exits before this change and 9,887 after. Both spent 312,885,625 fuel. Retired instructions fell 7.25% on D and 7.18% on F. In the complete fixed tests each Mini ran 15 balanced triples of the baseline, parent and candidate. The same builds ran 54 triples each on the 13 applications. The figures below give paired changes in process CPU with 95% intervals from resampling complete rotations within each host.
+
+| Work | From `b577cea1` | From `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue | −9.50% (−11.50 to −7.89%) | −34.81% (−36.33 to −33.81%) |
+| All eight fixed V8 workloads | −1.74% (−2.36 to −0.18%) | −17.19% (−18.58 to −15.11%) |
+| All 13 applications | −0.18% (−1.26 to +0.78%) | +0.82% (−0.10 to +1.77%) |
+
+With all suite definitions loaded and a fixed 432 DeltaBlue iterations, CPU fell 5.99% (−6.64 to −4.58%) from the parent and instructions fell 4.29%. Each Mini ran 36 triples. Using the upstream timer with only DeltaBlue selected gave an 8.40% score increase (+7.99 to +10.57%) over 15 triples per Mini. Against the same release with both `IBEX_JIT_NO_PLAIN_READ=1` and `IBEX_JIT_NO_READER_CALL=1`, the score rose 8.48%. These switches leave the compact comparison helper enabled.
+
+In 12 separate four-engine rotations on D the median DeltaBlue score was 11,822 for Ibex, 9,167 at the fixed baseline, 88,942 for Bun 1.5.0 and 129,399.5 for Node 26.15.1. Ibex won zero rounds. The machines were shared and the timed scores varied with load. On 450b, the same comparison for Richards yielded 46,351.5 for Ibex, 46,443 at baseline, 46,475 for Bun and 38,589 for Node. Ibex beat both in six rounds.
+
+The x86-64 JIT and ARM64 interpreter releases each matched their respective parent byte for byte. React DOM and access-log CPU increases in the initial ARM64 JIT run did not reproduce in 180 additional triples per host. [Open timing checks](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) include Splay, whose baseline comparison was inconclusive on repeat. See `armReaderCalls` in the [raw measurements](results-js-engines-20261220.json).
+
+## Repeated method calls on macOS ARM64
+
+On December 21, 2026 the ARM64 JIT began compiling short callers that repeatedly update and read the same receiver. For example, DeltaBlue’s `Constraint.prototype.satisfy` calls `chooseMethod`, tests `isSatisfied`, and can compare two strength objects. Treating the fields as numbers had made the compiled caller fall back to the interpreter. The [updated compiler](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md) guards object identity and keeps the evaluated arguments and methods available across the calls. Coercion can resume at the comparison without running either method again.
+
+On the isolated fixed DeltaBlue workload, M6 Minis D and E each ran 18 triples. Median process CPU changed by −2.67% (−2.95 to −2.23%) from `e2d57dd1` and −2.35% (−2.85 to −1.81%) from the new binary with `IBEX_JIT_NO_REPEATED_METHOD=1`. All runs spent 312,885,625 fuel. Retired instructions fell about 0.3%. The [measurements](results-js-engines-20261220.json) under `armRepeatedMethods` include all rounds. Intervals use 4,000 bootstrap samples of complete rotations within each host.
+
+D and E also ran the fixed baseline, parent and candidate together for 12 rounds of eight V8 workloads and 54 rounds of 13 applications per host. The following table compares process CPU. Each total uses the ratio of sums in each round.
+
+| Work | From `e2d57dd1` | From `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue | −4.27% (−5.01 to −3.31%) | −36.55% (−38.32 to −35.68%) |
+| Eight fixed V8 workloads | −0.12% (−3.18 to +0.95%) | −18.41% (−19.97 to −18.12%) |
+| 13 applications | −0.47% (−1.83 to +1.60%) | −1.41% (−3.12 to −0.44%) |
+
+In another 54 application triples on F the change from the parent was −0.65% (−2.40 to +2.71%). There is no clear application gain from this commit.
+
+With the entire suite loaded, 36 triples per host of 432 DeltaBlue iterations gave a CPU change of −1.83% (−2.63 to −1.12%). Using the upstream timer instead, 15 triples per host gave a score change of +0.60% (−6.36 to +1.59%). Load varied substantially. These timings do not establish an improvement in the upstream score.
+
+Mini F ran 12 rotations of the same upstream DeltaBlue timer with four engines. Median scores were 9,881.5 for this build, 8,311 for the baseline, 86,667.5 for Bun 1.5.0 and 124,735 for Node 26.15.1. Ibex beat both peers in zero rounds. The baseline and peer figures are specific to this run under shared load.
+
+### What keeps ARM64 behind
+
+Separate instrumented runs counted C dispatcher entries by bytecode function and offset. In the isolated DeltaBlue input, function 39 (`satisfy`) went from 18,931,201 to 95,166 entries on ARM64. Total entries fell from 94,482,223 to 74,874,195. The x86-64 JIT on 450b reached 3,125,255 entries. This counts interpreter work only. The much smaller change in retired instructions on ARM64 shows that the compiled path still does substantial work.
+
+On 450b, switching off one compiler feature at a time gave the following CPU ratios against the same executable with its defaults. The effects overlap and cannot be added. In particular, changing an admission decision can change which other functions compile.
+
+| Feature disabled | Fixed DeltaBlue CPU | Rounds |
+| --- | ---: | ---: |
+| Inlining several methods in one loop | 5.28× | 36 |
+| Repeated updates and reads of the receiver | 3.38× | 36 |
+| Forwarding a setter through another method | 1.92× | 36 |
+| Assigning a comparison result | 1.55× | 36 |
+| Direct method calls | 3.42× | 24 |
+
+Disabling direct methods left the x86-64 dispatch count almost unchanged at 3,121,857. The next comparison should measure the work inside compiled calls as well as how often execution returns to the interpreter. The strongest candidates for sharing across backends are the guarded loop-method and setter plans.
+
+On ARM64, separate trials on D disabling the compiled field readers increased fixed CPU by 21.80% (+16.48 to +24.92%). Disabling the method cache increased it by 3.83% (+1.80 to +5.56%). Disabling the broader cold-call path saved 1.52% (−2.59 to −0.06%). All 16 rotations ran under variable load. These options affect multiple decisions. The last result deserves a separate check before expanding that path.
+
+The first version moved x86-64 machine code and slowed RegExp, React DOM and access-log processing. Restoring the shared compiler’s evaluation order preserved the entire Linux executable except the build ID and 13 source line numbers. Against the parent, 10 fixed V8 rounds gave +0.10% (−0.50 to +0.72%) and 48 application rounds gave −0.04% (−0.15 to +0.35%). The no-JIT ARM64 executable matched the parent byte for byte.
+
+### What the interpreter build changes
+
+Before this change, on `e2d57dd1`, Mini E ran 48 four-way rotations of the 13 applications. All configurations used identical bytecode and produced the same answers and fuel totals.
+
+| Release configuration | Total process CPU vs JIT compiled out | Exact shop CPU vs JIT compiled out |
+| --- | ---: | ---: |
+| JIT compiled in, switched off at runtime | +12.73% | +4.64% |
+| JIT enabled at a fixed 60,000-call threshold | +9.55% | +4.65% |
+| JIT enabled with adaptive thresholds | −6.71% | +4.53% |
+
+In a separate diagnostic launch Exact shop compiled zero functions. On F the interpreter build had lower median in-app time on seven of the ten packaged applications in 36 rotations. The adaptive JIT led on MiniSearch, spatial indexing and protocol parsing. These are macOS ARM64 measurements. The differences include dispatch and runtime paths selected at build time. For Exact, keep measuring the actual no-JIT mobile build.
+
+## Inlining setters on macOS ARM64
+
+The opt-in JIT now handles a method that writes through a selector, a receiver reset and an empty method in callers that repeatedly query and update the same receiver. This removes guest frame setup while retaining the ordinary call on a failed check. The [method rules](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md) specify the bytecode, stack, fuel and mutation checks. The [measurements](results-js-engines-20261220.json) are under `armSelectorUpdates`.
+
+### Fixed work and upstream timing
+
+D and E ran 24 balanced rotations each of isolated DeltaBlue, including a copy of the candidate with the shortcut disabled. They separately ran 12 rotations of all eight fixed V8 workloads and 39 of all 13 packaged applications per Mini. All input hashes, answers and fuel totals matched. Entries are median paired changes in process CPU time with 95% bootstrap intervals over complete rotations within each host. Each suite total compares the sum of its times in a round.
+
+| macOS ARM64 JIT | From parent `2be5c371` | From fixed baseline `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue alone | −4.26% (−5.27 to −3.04%) | −38.36% (−39.16 to −37.14%) |
+| DeltaBlue in the fixed suite | −2.21% (−4.52 to +5.16%) | −37.35% (−38.48 to −34.06%) |
+| Eight fixed V8 workloads | −0.81% (−1.40 to +0.36%) | −18.66% (−19.75 to −18.21%) |
+| 13 applications | +0.37% (−0.31 to +0.82%) | −0.32% (−1.14 to +0.78%) |
+
+Isolated DeltaBlue used 3.23% fewer instructions than the parent across six counter runs per binary. Compared with the same executable running with `IBEX_JIT_NO_ARM_SETTER=1`, it used 4.09% less CPU (−5.60 to −3.70%) and 3.19% fewer instructions. In a separate counting build on F the number of interpreted bytecodes fell from 74,874,195 to 69,310,713. The method that writes through the selector went from 3,859,200 to 993,976. The reset to a global member went from 2,424,000 to 12,295. Forwarding through another method still took 2,203,203 in both runs. The comparable x86-64 total was 3,125,255.
+
+E and F also loaded the entire V8 suite and selected DeltaBlue. At 432 iterations per launch, 36 rotations per host showed 2.32% less CPU (−3.32 to −1.49%) than the parent. With the upstream timer, 15 rotations per host raised the score by 3.23% (+2.03 to +4.15%) from the parent and 2.23% (+0.72 to +3.49%) from the disabled option. Higher scores are better.
+
+In a separate 12 rotations on F the median scores were 17,683 for this build, 14,553 for the fixed baseline, 147,806.5 for Bun 1.5.0 and 204,860 for Node 26.15.1. Ibex beat both peers in zero rounds. The two peers scored 8.36× and 11.59× as high as Ibex. All machines were shared and load varied substantially. Use comparisons within a run.
+
+### Regression checks
+
+NavierStokes initially took 1.18% more CPU than the parent on D and E. F measured +0.59% in nine repeats. On D, 120 dedicated rotations measured +0.32% (+0.25 to +0.36%) against the parent and −0.06% (−0.10 to +0.05%) against the disabled option. D and E each ran 96 more rotations with two copies of each binary, summing each pair before computing the ratio. This confirmed a **0.53% increase** (+0.46 to +0.64%). The [regression tracker](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) records the unresolved cost.
+
+The initial increase on React DOM and the async pipeline on D did not recur in 108 rotations of eight applications on D or 66 rotations of all 13 on F. F measured −0.23% (−0.47 to +0.01%) for the application total. The ARM64 build with JIT support compiled out and the 450b Linux x86-64 JIT build were each byte-identical to their respective parents. No mobile performance change is attributed to this patch.
+
+### Close application races on 450b
+
+On Linux x86-64, 120 four-engine rotations used high-resolution in-application timers, the same source workloads, checked answers and unchanged guest fuel. Median times are milliseconds. Wins count rounds in which Ibex was faster than both peers.
+
+| Application | Baseline | Ibex | Bun 1.5.0 | Node 26.15.1 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React TSX | 12.967 | 12.964 | 12.960 | 29.656 | 67/120 |
+| GraphQL | 45.959 | 46.003 | 47.529 | 50.614 | 85/120 |
+| MiniSearch | 44.173 | 44.118 | 41.971 | 56.655 | 24/120 |
+
+Against Bun, median paired time changed by −0.33% (−1.47 to +0.05%) on React TSX, −3.10% (−4.50 to −1.50%) on GraphQL and +5.47% (+4.51 to +6.04%) on MiniSearch. None of the three changed clearly from `4e00e064`. In a separate 40-round comparison, fixed compilation thresholds from 4 to 512 did not consistently improve these three applications over the adaptive policy.
+
+## Indexed method calls on macOS ARM64
+
+The Richards scheduler repeatedly looks up a receiver in an array, updates fields and calls a second method that can append to a list. A [shared analysis](../crates/ibex-ssa/src/arch/forward.rs) now checks which fields these calls can read and write on both architectures. The [ARM64 emitter](../crates/ibex-ssa/src/arch/aarch64/forward/indexed.rs) can complete all three calls in the caller, including a one- or two-node append. If a method changes, a number overflows or the list is longer, it resumes the ordinary call before any write. See [LLP 0032.003 §2.1](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+On December 21, 2026, Minis D and F ran 20 balanced rounds each on fixed Richards. Each round included baseline `4e00e064`, parent `e4c7def5`, the candidate and the candidate with `IBEX_JIT_NO_INDEXED_UPDATE=1`. All executions returned the expected answer and consumed 104,262,006 fuel units. The table shows paired changes in process CPU time, with 95% intervals from 4,000 resamples of complete rotations within each host. For totals we sum CPU time in each round before comparing binaries.
+
+| ARM64 JIT workload | Rounds per Mini | From parent | From baseline |
+| --- | ---: | ---: | ---: |
+| Richards alone | 20 | −12.22% (−14.93 to −9.91%) | −30.50% (−30.82 to −29.05%) |
+| Richards in the fixed set | 9 | −9.68% (−12.75 to −6.26%) | −28.68% (−29.19 to −27.65%) |
+| All eight fixed V8-v7 workloads | 9 | −0.68% (−1.49 to +0.20%) | −19.75% (−20.48 to −18.84%) |
+| All 13 applications | 36 | −0.09% (−1.41 to +0.90%) | −0.64% (−1.29 to +0.42%) |
+
+Against the disabled path, isolated Richards used 11.21% less CPU (10.43 to 13.39%) and retired 10.86% fewer instructions. Twelve separate profiling runs per mode on F found 3,575 of 21,762 samples inside the two separately compiled methods (functions 35 and 44) with the path disabled, and only 4 of 19,266 with it enabled. Generated code still accounted for 97% of samples. The scheduler itself and the handler task together accounted for 66% of the new samples.
+
+### Richards against both peers
+
+We loaded the upstream V8-v7 suite and selected only Richards. Each host ran 25 balanced rounds using the upstream timer. Higher scores are better. Each cell gives the median for that engine. Wins count rounds beating both peers. Shared-machine load varied across runs.
+
+| Host | Baseline | Parent | Candidate | Bun 1.5.0 | Node 26.15.1 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M6 D | 14,364 | 17,379 | 19,518 | 96,519 | 84,446 | 0/25 |
+| M6 E | 13,694 | 16,564 | 18,816 | 97,098 | 81,318 | 0/25 |
+| 450b | 46,256 | 46,327 | 46,362 | 46,023 | 38,317 | 12/25 |
+
+Across D and E, the median paired score rose 12.22% (11.81 to 13.06%) from the parent and 37.73% (36.52 to 39.58%) from the baseline. Bun still scored about 5.1 times as high and Node 4.2 times as high. On 450b the change from the parent was +0.08% (−0.15 to +0.35%). Ibex beat Node, while the paired difference from Bun was −0.12% (−3.18 to +1.49%).
+
+On 450b, 24 application rounds gave +0.24% CPU (−0.12 to +0.66%) against the parent. Six rounds of the eight fixed workloads gave +0.11% (+0.05 to +0.90%), including +1.23% on Splay. In a separate 56-round comparison using two copies of each build, Splay measured +0.12% (−0.37 to +0.38%) and Richards −0.15% (−0.44 to +0.08%).
+
+On Mini E, 80 additional rounds measured +1.73% (+0.35 to +3.66%) against the parent for the MessagePack, XML and CSV application. In 120 rounds each on D and F it measured −0.17% (−0.33 to −0.01%) against the parent and 0.00% (−0.18 to +0.29%) against the disabled path. The earlier NavierStokes increase from baseline also failed to repeat on E, at −0.11% (−0.40 to +0.24%).
+
+The macOS ARM64 executable built without JIT support was byte-identical to the previous interpreter build. These results apply to the opt-in JIT. The [raw data](results-js-engines-20261220.json) under `armIndexedCalls` include binary hashes, launch order, per-process times, instruction counts, profile samples by function, scores and workload checks.
+
+## Short-circuit field tests on macOS ARM64
+
+In 48 isolated four-way rounds on M6 Minis D and F, fixed DeltaBlue CPU time changed by −1.49% (−2.46% to −0.81%) from [the parent](https://github.com/expo/ibex/commit/6ff89f0227099546d82ca1a8e1a698aa13b109d6). Wall time changed by −1.49% (−2.40% to −0.61%). CPU time changed by −2.56% (−4.08% to −2.03%) against the same executable with `IBEX_JIT_NO_READER_TEST=1` and −39.74% (−40.69% to −39.32%) against the fixed [baseline](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743). Lower is better. Each 95% interval uses 4,000 bootstrap samples of complete launch rotations within each host.
+
+A compiled loop can now take a verified early return from a method that calls a field selector. It can return true on an integer match or a literal true field. Another truthy value must keep its original value, so the call runs normally. Across two matching instrumented runs per setting, the method accounted for 5,553,600 interpreter handler visits with the shortcut disabled and 192,751 with it enabled. The workload fell from 69,310,713 to 63,949,864 visits. Fuel stayed at 312,885,625. Retired instructions fell by 2.19% against the parent. The earlier [x86-64 measurement](js-engines-20261220.md#why-arm64-still-trails) recorded just 3.13 million handler visits for the same amount of work.
+
+Minis D and F each ran nine three-way rounds over all eight fixed workloads and 30 over all 13 applications. CPU time is the sum per round, with paired changes summarized by the median.
+
+| M6 process CPU | Against parent | Against baseline |
+| --- | ---: | ---: |
+| Fixed V8-v7 | −0.55% (−0.99% to +0.48%) | −19.65% (−19.77% to −19.48%) |
+| Applications | +0.22% (−1.13% to +1.04%) | −0.05% (−1.85% to +0.38%) |
+
+A separate comparison on Minis E and F used 32 pairs per host. DeltaBlue changed by −1.84% (−2.81% to −1.07%), RegExp by +0.51% (−0.41% to +1.39%) and NavierStokes by +0.74% (+0.33% to +1.26%). On Mini D, 96 additional NavierStokes rounds with two copies of each build gave +1.12% (−1.14% to +2.81%).
+
+The initial fixed suite put NavierStokes at +1.46% against the parent. In 96 additional pairs on D the difference between enabling and disabling the shortcut was −0.06% (−1.56% to +1.17%). The [regression investigation](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) remains open. GraphQL initially cost 1.72% more CPU than the parent. A repeat over 112 four-way rounds on D gave −0.76% (−2.16% to +0.12%). Hono's initial +1.90% against the fixed baseline also failed to repeat at +0.03% (−3.59% to +2.57%).
+
+### Work per additional iteration
+
+Mini D ran setup, a fixed number of iterations per subtest, then teardown. Each engine ran both counts in alternating order. Subtract the smaller run's retired instructions from the larger run's and divide by the extra iterations. These medians of four rounds include changes in compilation and garbage collection as the run length grows. They estimate incremental work in millions of instructions. Lower is better.
+
+| Workload | Iterations per subtest | Base | Ibex | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 200 and 600 | 8.524 | 6.430 | 1.297 | 1.051 |
+| DeltaBlue | 144 and 432 | 14.747 | 12.890 | 1.882 | 1.536 |
+| RayTrace | 40 and 120 | 62.911 | 56.382 | 6.369 | 9.322 |
+| EarleyBoyer | 16 and 48 | 271.195 | 229.149 | 59.528 | 52.983 |
+
+DeltaBlue still costs 6.85× as many instructions per extra iteration as Bun and 8.39× as many as Node. Two callers, `chainTest` and `projectionTest`, account for 19.14 million of the remaining 63.95 million handler visits. Keeping callers and their loops in compiled code is a higher priority than adding more special cases for individual callees.
+
+### Races against Bun and Node
+
+We rechecked [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/index.json) against the release feeds. The unmodified V8-v7 driver rewards higher scores. The table shows medians across four rounds each on E and F and eight on 450b. Base is the fixed baseline. Wins count rounds where the candidate beat both peers. Bold marks Ibex medians ahead of both peers.
+
+| V8-v7 | M6 base | M6 Ibex | Bun | Node | Wins | 450b base | 450b Ibex | Bun | Node | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 11,738 | 17,626.5 | 83,803.5 | 70,221 | 0 | 46,379.5 | **46,353.5** | 45,560.5 | 38,943.5 | 4 |
+| DeltaBlue | 13,772.5 | 16,705 | 134,391 | 163,873.5 | 0 | 97,828.5 | **98,403.5** | 67,225 | 89,391.5 | 8 |
+| Crypto | 38,917 | 41,296.5 | 128,243 | 83,352 | 0 | 57,863.5 | **58,168.5** | 53,458 | 48,092 | 8 |
+| RayTrace | 30,488 | 40,880.5 | 275,979 | 198,058 | 0 | 76,404 | 76,552 | 108,926 | 104,190 | 0 |
+| EarleyBoyer | 26,109.5 | 29,371 | 146,165 | 153,944.5 | 0 | 55,889 | 56,269.5 | 72,121 | 72,118.5 | 0 |
+| RegExp | 48,825.5 | **49,740** | 41,520 | 23,172 | 7 | 18,501.5 | **19,274.5** | 18,174 | 10,354.5 | 8 |
+| Splay | 63,628.5 | **56,318.5** | 55,290.5 | 31,089 | 3 | 44,865 | **45,842.5** | 25,497 | 30,828 | 8 |
+| NavierStokes | 95,152.5 | **89,856** | 68,189.5 | 70,601 | 8 | 69,080 | **69,154** | 42,928.5 | 48,256 | 8 |
+| Score | 33,205.5 | 38,075 | 98,147.5 | 79,307.5 | 0 | 52,827.5 | **53,613.5** | 47,513.5 | 45,495.5 | 8 |
+
+Ibex led both peers by median on three of eight M6 workloads and six of eight on 450b. The median paired M6 score change from baseline was +8.45%. Each ARM64 host contributed one complete rotation of four rounds, so the bootstrap has no independent rotations to resample within hosts. Shared machine load varied considerably. Splay on ARM64 and Richards on x86-64 led by median but won only three and four of eight rounds respectively. On 450b the paired overall score change from baseline was +1.29% (+0.86% to +2.00%). On Mini E, running only DeltaBlue in the upstream suite gave 13,739 versus 102,966 for Bun and 150,564 for Node. Ibex won zero of 15 rounds. The paired score change from the parent was +3.62% (−2.25% to +11.97%).
+
+### Application execution on each host
+
+The table shows median in-application milliseconds over 48 balanced rounds per host with high-resolution timers. Lower is better. Wins count individual rounds faster than both peers. Mini F used the JIT, Mini E ran the interpreter, and 450b used the x86-64 JIT. Each group has its own Bun and Node timings. Different host loads make a direct JIT versus interpreter comparison unreliable.
+
+| Application | M6 JIT | Bun | Node | Wins | M6 interpreter | Bun | Node | Wins | 450b JIT | Bun | Node | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6.353 | 4.835 | 9.157 | 7 | 6.652 | 5.818 | 11.597 | 8 | **12.920** | 12.972 | 29.814 | 25 |
+| react-dom-ssr | 16.163 | 10.988 | 13.656 | 3 | 17.007 | 11.541 | 16.911 | 0 | 42.937 | 30.545 | 38.299 | 0 |
+| edge-api-hono | **3.067** | 3.651 | 3.731 | 38 | **2.814** | 3.526 | 4.045 | 42 | 11.177 | 9.453 | 13.654 | 1 |
+| graphql-engine | 22.335 | 14.908 | 15.262 | 5 | 22.752 | 17.765 | 19.574 | 0 | **45.819** | 48.034 | 50.956 | 37 |
+| search-etl-minisearch | 18.433 | 17.456 | 23.751 | 11 | 27.470 | 19.188 | 25.703 | 0 | 44.155 | 42.186 | 57.387 | 10 |
+| css-linter-postcss | 13.339 | 7.318 | 7.822 | 2 | 13.826 | 8.528 | 9.423 | 0 | 30.371 | 22.186 | 31.273 | 0 |
+| prettier-format-js | 51.609 | 31.581 | 30.165 | 0 | 55.637 | 33.684 | 37.327 | 0 | 119.105 | 102.763 | 99.121 | 0 |
+| async-sse-pipeline | 2.708 | 1.980 | 2.769 | 5 | 2.689 | 2.357 | 2.795 | 6 | 8.007 | 5.922 | 9.219 | 0 |
+| protocols-msgpack-xml-csv | 26.497 | 14.513 | 16.974 | 0 | 32.452 | 14.944 | 18.117 | 0 | 53.457 | 40.033 | 53.238 | 0 |
+| spatial-delaunay-rbush | 15.000 | 10.187 | 11.229 | 1 | 26.559 | 10.122 | 13.044 | 0 | 26.859 | 21.661 | 34.907 | 1 |
+| exact3-shop-page | **0.143** | 0.163 | 0.245 | 33 | **0.136** | 0.198 | 0.300 | 43 | 0.493 | 0.444 | 0.750 | 12 |
+| server-access-log | **0.319** | 0.336 | 0.552 | 42 | **0.346** | 0.445 | 0.722 | 41 | **1.092** | 1.190 | 1.996 | 44 |
+| server-position-feed | **0.340** | 0.383 | 0.681 | 45 | 0.564 | 0.472 | 0.781 | 10 | 1.213 | 1.005 | 1.742 | 0 |
+
+Ibex led both peers by median on four of 13 applications on F, three on E and three on 450b. On 450b, React TSX beat Bun by a paired 0.43% with an interval spanning zero. GraphQL and access log processing had clearer leads. On E, Exact's shop page took 11.58% less time than the interpreter baseline in the paired comparison (−12.85% to −8.31%).
+
+The 450b release executable and the ARM64 executable built without the JIT matched their respective parent binaries byte for byte. The no-JIT results show the cumulative work since the baseline. This change only affects the macOS ARM64 JIT. Measuring any phone speedup still requires device tests.
+
+See `armShortCircuitReaders` in the [raw results](results-js-engines-20261220.json) for build and input hashes, launch order, fuel, instruction counts, scores and timings.

@@ -209,7 +209,12 @@ pub(super) fn regexp_return(
     }
     // Compile only forward edges within the prefix. Registers remain in
     // the guest frame, including any cells needed by the continuation.
-    for d in &code[..pos] {
+    for (i, d) in code[..pos].iter().enumerate() {
+        if initialization_guard(&code[i..=pos]).is_some()
+            || (i > 0 && initialization_guard(&code[i - 1..=pos]).is_some())
+        {
+            continue;
+        }
         if d.op
             .jump_target()
             .is_some_and(|t| t <= d.pc || t > code[pos].pc)
@@ -245,6 +250,7 @@ pub(super) fn regexp_return(
         let slow = a.buf.new_label();
         a.mov_rm32(SCR0, R_FP, FP_OFF_CLOSURE as i32);
         plan.emit(&mut a, 0, slow, slow);
+        no_match::charge_miss(&mut a, 0);
         a.mov_rm64(SCR0, REGS, offset(0));
         a.jmp(b.done);
         a.buf.bind(slow);
