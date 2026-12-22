@@ -1195,26 +1195,35 @@ IBEX_ALWAYS_INLINE int index_native(const uint8_t *cage, uint64_t value, uint32_
 }
 
 IBEX_ALWAYS_INLINE uint32_t index_capture(
-    VmState *vm, uint8_t *cage, uint32_t parent, uint8_t slot, uint32_t expected,
+    VmState *vm, uint8_t *cage, uint32_t parent, uint32_t plan, uint32_t expected,
     const Pic4 *ic, uint32_t bid, size_t space
 ) {
     const uint8_t *cl = cage + parent;
+    uint8_t slot = (uint8_t)plan;
     if (slot >= (rd_u32(cl) >> 16)) return 0;
     uint32_t sv = rd_u32(cl + OFF_CL_UPVALS + slot * 4u);
     if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
+#ifndef IBEX_JIT
+    /* @ref LLP 0004#rest-forwarding — bit 8 means capture[0]. */
+    if (plan & 256u) {
+        const uint32_t *values = scan_value_slots(cage, PTAG_OBJECT | sv, 1u);
+        if (!values || (values[0] & STAG_MASK) != STAG_OBJECT || !values[0]) return 0;
+        sv = values[0];
+    }
+#endif
     const uint8_t *target = cage + sv;
     if (*target != CELL_CLOSURE || rd_u32(target + OFF_CL_MOD_ID) != vm->cur_module_id) return 0;
     uint32_t id = rd_u32(target + OFF_HDR_EXTRA);
     if (id >= vm->num_funcs) return 0;
     const FuncExecMeta *child = vm->funcs + id;
 #ifdef IBEX_JIT
-    if (id != expected) return 0;
+    if (id != expected || child->aot_fn) return 0;
 #else
     /* Every closure can have different captures, even for the same wrapper. */
     if (child->init_kind != expected) return 0;
 #endif
     uint64_t method;
-    if (!child->code || child->aot_fn || child->num_regs > space ||
+    if (!child->code || child->num_regs > space ||
         rd_u32(target + OFF_CL_PROTO) != vm->function_proto || rd_u32(target + OFF_CL_PROPS) ||
         !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_FUNCTION, ic, &method) ||
         !index_native(cage, method, bid)) return 0;
@@ -1263,7 +1272,7 @@ int ibex_rest_index(VmState *vm, CallFrame *fp, uint64_t *out, uint8_t slots, ui
 #else
     const FuncExecMeta *select = vm->funcs + rd_u32(cage + selector + OFF_HDR_EXTRA);
     const Pic4 *test = select->ics;
-    uint8_t method_slot = (uint8_t)select->init_data;
+    uint32_t method_slot = select->init_data;
 #endif
     uint64_t owner, check, rest;
     if (!inline_pic_get_own_props(cage, vm->global_obj, test, &owner) ||
@@ -1285,8 +1294,24 @@ miss:
 }
 #endif
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__)
+/* @ref LLP 0004#rest-forwarding — a hit replaces two child entries.
+ * JIT builds reserve these metadata fields for other purposes. */
+int ibex_aot_rest_index(VmState *vm, CallFrame *fp, uint64_t *out) {
+#ifndef IBEX_JIT
+    if (fp->mod_id != vm->cur_module_id || fp->fn_id >= vm->num_funcs) return 0;
+    const FuncExecMeta *entry = vm->funcs + fp->fn_id;
+    if (entry->init_kind == REST_WRAPPER &&
+        ibex_rest_index(vm, fp, out, (uint8_t)entry->init_data, vm->fuel_budget_left)) {
+        vm->fuel_budget_left -= 2u;
+        return 1;
+    }
+#endif
+    return 0;
+}
+#endif
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0032.003#2.3 — decode the two proved field sources and
  * the accumulator, then check every live value in the shared scan. */
 #include "dispatch_record_diff.h"

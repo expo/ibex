@@ -12,6 +12,22 @@ use crate::{
     scope::{Analysis, Unit},
 };
 
+// @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a non-strict
+// function may bind several arguments to one name. Only the last one wins.
+// Keep those calls out of both local and bottom-up argument specialization.
+fn inline_parameters(items: &[FormalParameter<'_>]) -> Option<FxHashSet<SymbolId>> {
+    let mut params = FxHashSet::default();
+    for item in items {
+        let BindingPattern::BindingIdentifier(id) = &item.pattern else {
+            return None;
+        };
+        if item.initializer.is_some() || !params.insert(id.symbol_id.get()?) {
+            return None;
+        }
+    }
+    Some(params)
+}
+
 /// Proven own data properties on an unescaped plain object literal (name -> guaranteed primitive).
 #[derive(Clone, Default)]
 pub(crate) struct PlainDataShape {
@@ -280,19 +296,7 @@ impl<'a> Facts<'a> {
                     continue;
                 }
             }
-            let params = params_list
-                .iter()
-                .map(|p| {
-                    if p.initializer.is_some() {
-                        return None;
-                    }
-                    let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                        return None;
-                    };
-                    id.symbol_id.get()
-                })
-                .collect::<Option<FxHashSet<_>>>();
-            let Some(params) = params else { continue };
+            let Some(params) = inline_parameters(params_list) else { continue };
             if let Some(body) = facts.returns[id as usize] {
                 if let Some(cost) = leaf_cost(body, analysis, &params, None, None)
                     && cost <= 24
@@ -333,23 +337,7 @@ impl<'a> Facts<'a> {
             {
                 continue;
             }
-            let Some(params) = f
-                .params
-                .items
-                .iter()
-                .map(|p| {
-                    if p.initializer.is_some() {
-                        return None;
-                    }
-                    let BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                        return None;
-                    };
-                    id.symbol_id.get()
-                })
-                .collect::<Option<FxHashSet<_>>>()
-            else {
-                continue;
-            };
+            let Some(params) = inline_parameters(&f.params.items) else { continue };
             if let Some(body) = facts.returns[id as usize] {
                 if let Some(cost) = leaf_cost(body, analysis, &params, None, None)
                     && cost <= 32

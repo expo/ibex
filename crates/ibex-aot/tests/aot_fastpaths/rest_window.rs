@@ -72,3 +72,48 @@ fn rest_reads_the_updated_argument_window() {
     assert!(c.contains("ibex_try_new_rest_array_fast(vm, cage, fp, 1u"));
     check_stepped(&ibc, "rest-window", true);
 }
+
+// @ref LLP 0004#rest-forwarding — a proved callee can still have different captures
+// or custom call properties. Always read the array again after a callback.
+#[test]
+fn rest_forwarding_rechecks_live_targets_and_the_index() {
+    let ibc = compile_js(r#"
+        function wrap(key, select) {
+            return (flag, x, ...args) => (flag | 1) && x == null
+                ? undefined : (select.call(x) ?? x[key]).apply(x, args);
+        }
+        function pick(fn) {
+            return function () {
+                if (Array.isArray(this) || typeof this === "string") return fn;
+            };
+        }
+        function item(i) { return this[i < 0 ? this.length + i : i]; }
+        const select = pick(item), read = wrap("at", select);
+        const a = ["first", { n: 1 }];
+        const path = { stack: a, get node() { return read(0, this.stack, -1); } };
+        let sum = 0;
+        for (let i = 0; i < 25; ++i) sum += path.node.n;
+        function visit(alias, cb) { alias[1] = { n: 3 }; cb(); }
+        visit(a, () => sum += path.node.n);
+        const other = wrap("at", pick(function () { return 8; }));
+        print(sum, other(0, a, 0), read(0, a, -2));
+        function pickFrom(box) {
+            return function () {
+                if (Array.isArray(this) || typeof this === "string") return box[0];
+            };
+        }
+        const box = [item], indirect = wrap("at", pickFrom(box));
+        for (let i = 0; i < 25; ++i) sum += indirect(0, a, -1).n;
+        box[0] = () => 17;
+        print(sum, indirect(0, a, -1));
+        Object.defineProperty(box, "0", { get() { return () => 21; } });
+        print(indirect(0, a, -1));
+        item.apply = (x, args) => args[0] + 10;
+        print(read(0, a, -1));
+        Object.defineProperty(select, "call", { get() { throw 42; } });
+        try { read(0, a, -1); } catch (e) { print(e); }
+    "#);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(c.contains("ibex_aot_rest_index(vm, fp, &item)"));
+    check_stepped(&ibc, "rest-forward", true);
+}

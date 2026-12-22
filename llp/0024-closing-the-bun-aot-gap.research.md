@@ -508,3 +508,52 @@ rebuilt on `505aed87` reproduced both results. Ibex took 2.393 and
 20 pairs. Process wall ratios were 1.037 and 0.973, both intervals
 still spanning one. All 16 generated C files were byte-identical to
 the earlier candidate. See `target/bun-aot-0038.009/confirm/`.
+
+## 18. Calls inside getters and stores at loop backedges (2026-12-22)
+
+Two compiler changes reduce work in ordinary JavaScript. Both use
+local bytecode proofs and check current values at runtime. Neither
+requires a workload profile.
+
+**Rest forwarding on ARM64.** Prettier calls a selector through
+`call` and invokes the selected relative-index reader through `apply`.
+The selector loads element zero of a captured array. Returning the
+capture directly would miss every call at the hot wrapper. Checking
+the current element lets the [entry guard](0004-aot-native-compilation.rfc.md#rest-forwarding)
+replace two child calls. It keeps the getter, live stack read, rest
+allocation and two ticks. The full-text witness matched Node on
+handlers, classes and JSX, including newlines.
+
+| Eight paired processes per input | Instructions before → after | Paired saving, 95% interval | Cycles saved |
+|---|---:|---:|---:|
+| Handlers, 30 calls | 41.07 → 36.08 billion | 12.16% [12.14, 12.17] | 10.76% |
+| Classes, 5 calls | 3.89 → 3.28 billion | 15.56% [15.54, 15.59] | 12.63% |
+
+Compare fuel within each grant. Even before the change, unlimited
+handlers spent 72,816,062 units and a finite grant of 100 million
+spent 73,492,891 without pausing. A separate 12-block run reproduced
+the instruction saving. The paired warm time ratio against compiled
+Bun was still 5.24 [4.27, 6.94]. Host load was high enough for the
+new/old time interval to include one. Hono was the only other program
+in the ten-app suite with a new entry check. Its instruction ratio was
+1.0002 [0.9997, 1.0013].
+
+**Indexed writes.** On a taken backedge, the [walk](0004-aot-native-compilation.rfc.md#indexed-buffer-walks)
+can commit one to four staged stores in order after all reads and
+checks. It can reuse the checked views for up to 256 paid turns.
+Tests cover overlapping buffers, a later miss, cooperative interrupts
+and edits while paused. A single-turn limit made sparse worse than
+disabling the walk.
+
+| New JS kernels, calls 2–16 | Previous Ibex | New Ibex | Compiled Bun | Paired iPhone SE saving vs previous Ibex |
+|---|---:|---:|---:|---:|
+| Weighted disjoint sets | 4.967 ms | 2.250 ms | 0.633 ms | 55.62% |
+| Sparse linked vector | 2.331 ms | 1.305 ms | 0.835 ms | 45.83% |
+
+Mac timings include setup and checksum. We compared 20 fresh blocks
+on Apple arm64 with `4dbeab1a` and Bun `1.5.1-canary.1+eb769f9e4`
+using `--compile --aot`. The phone used 12 balanced foreground
+pairs. Spatial still emits identical C. It has reads between writes
+and multiple backedges. Separate phase measurements attribute 81%
+of the remaining weighted gap to queries and 92% of the sparse gap
+to setup. See `target/bun-aot-0038.010/` for raw data and replay.
