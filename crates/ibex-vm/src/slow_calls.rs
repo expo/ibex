@@ -669,6 +669,95 @@ pub unsafe extern "C" fn ibex_slow_construct(
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
+    unsafe { construct(state, callee_raw, args_ptr, argc, None) }
+}
+
+// @ref LLP 0001#8 — only dispatch at a verified Construct may take this frame.
+// The caller owns the entry tick. No collection may intervene before it installs fp.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_begin_construct(
+    state: *mut VmState,
+    callee_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    dst: u8,
+    out: *mut u64,
+) -> i32 {
+    let mut ready = false;
+    let result = unsafe { construct(state, callee_raw, args_ptr, argc, Some((dst, &mut ready))) };
+    if !ready {
+        unsafe { out.write(result) };
+    }
+    i32::from(ready)
+}
+
+// @ref LLP 0032.001#2 — read the rooted operands after allocating the receiver.
+// The caller's C argument array can contain stale pointers after a collection.
+fn prepare_constructor<'vm>(
+    scope: &mut crate::root::RootScope<'vm>,
+    callee: crate::root::Handle<'vm>,
+    receiver: crate::root::Handle<'vm>,
+    args: crate::root::HandleSlice<'vm>,
+    target: (usize, usize),
+    dst: u8,
+) -> bool {
+    use crate::abi::{CALL_FRAME_CONSTRUCT_FLAG, CallFrame};
+    const LEN: usize = ibex_bc::Opcode::Construct.byte_len();
+    let (module, id) = target;
+    let argc = scope.slice_len(args);
+    let vm = scope.vm();
+    if vm.state.status != DISPATCH_OK || vm.state.fuel_remaining_u64 == u64::MAX
+        || vm.state.fuel_budget_left == 0 || vm.nested_rust_depth != 0
+        || module != vm.state.cur_module_id as usize || argc > u8::MAX as usize
+        || vm.ensure_verified_in(module as u32, id as u32).is_err()
+    {
+        return false;
+    }
+    let funcs = &vm.modules[module].funcs;
+    let fm = &funcs[id];
+    let fp = vm.state.fp;
+    let count = fm.num_regs.max(argc as u16);
+    if fm.code.is_null() || fm.flags & ibex_bc::FUNC_FLAG_DERIVED_CTOR != 0
+        || unsafe { fp.add(1) >= vm.state.frames_end }
+    {
+        return false;
+    }
+    // SAFETY: dispatch supplies an active frame at the verified Construct.
+    // The register window follows it and is bounded before the first write.
+    let parent = unsafe { &*fp };
+    let regs = unsafe { parent.regs.add(usize::from(parent.num_regs)) };
+    if unsafe { vm.state.reg_stack_end.offset_from(regs) } < count as isize {
+        return false;
+    }
+    let saved_ip = unsafe { vm.state.cur_ip.add(LEN) };
+    let saved_ics = funcs[parent.fn_id as usize].ics;
+    let saved_regs = parent.regs;
+    let frame = CallFrame {
+        saved_ip, saved_regs, saved_ics, regs,
+        closure: scope.get(callee),
+        this_val: scope.get(receiver),
+        fn_id: id as u32,
+        num_regs: count,
+        dst_reg: dst,
+        call_len: LEN as u8,
+        argc: argc as u32,
+        mod_id: module as u32 | CALL_FRAME_CONSTRUCT_FLAG,
+    };
+    for i in 0..usize::from(count) {
+        let value = if i < argc { scope.slice_get(args, i) } else { Value::UNDEFINED };
+        unsafe { regs.add(i).write(value.raw()) };
+    }
+    unsafe { fp.add(1).write(frame) };
+    true
+}
+
+unsafe fn construct(
+    state: *mut VmState,
+    callee_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+    prepared: Option<(u8, &mut bool)>,
+) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     let mut scope = vm.root_scope();
@@ -873,6 +962,18 @@ pub unsafe extern "C" fn ibex_slow_construct(
         }
         let inst_v = Value::from_object(inst);
         let h_inst = scope.root(inst_v);
+        if proto_is_plain_obj
+            && let Some((dst, ready)) = prepared
+            && prepare_constructor(&mut scope, h_callee, h_inst, h_args, (cl_mod, cl_fn_id), dst)
+        {
+            // There is no synchronous return here to learn the final shape.
+            // Subsequent cache hits must retain this receiver's inline capacity.
+            if cached_cap == 0 {
+                scope.vm().modules[cl_mod].funcs[cl_fn_id].ctor_inline_cap = init_cap as u8;
+            }
+            *ready = true;
+            return Value::UNDEFINED.raw();
+        }
         // @ref LLP 0001#8 — the fast paths charge when entering the prepared frame.
         // Rust re-entry starts a new slice without charging the constructor call.
         if scope.vm().charge_runtime_fuel(1).is_err() {

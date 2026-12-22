@@ -42,6 +42,13 @@ const head={mode:'skip',payload:lines};
 let good=0;
 for (let k=0;k<40;k++) if (fits(head,11,false,branch)) good++;
 print(good,fits(head,10,false,branch),fits(head,99,true,branch));
+// The first miss costs six ticks. The second traversal must abandon
+// its private prefix when the later match runs update().
+const long="z".repeat(200);
+const sample={mode:'skip',payload:[long,"a"]};
+for(let i=0;i<10;i++) if(!fits(sample,201,false,branch)) throw 2;
+sample.payload[1]="♥";
+print(fits(sample,201,false,branch),fits(sample,200,false,branch));
 head.mode='two';
 print(fits(head,99,false,branch));
 head.mode='skip';
@@ -68,7 +75,7 @@ print(events);
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(
         expected.0,
-        "40 false onetwothree\nfalse\ntrue\ntrue\ntrue\nbbbbbmpr33s37"
+        "40 false onetwothree\ntrue false\nfalse\ntrue\ntrue\ntrue\nbbbbbmpr33s37"
     );
     let dir = TempDir::new("records");
     check_traversal(&ibc, &emit, &expected, dir.path());

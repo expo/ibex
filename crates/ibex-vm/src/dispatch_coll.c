@@ -6,6 +6,7 @@
 #include "dispatch_abi.h"
 #include "dispatch_decimal.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_regexp_scan.h"
 
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_call_builtin_extra2(VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, uint32_t argc, uint64_t *out_val);
@@ -715,8 +716,8 @@ static inline const RegExpCtorEntry *regexp_ctor_lookup(const VmState *vm, uint3
 }
 
 /* Shared C fast path for RegExpLitTest (410) using regexp_ctor_cache + RegExpFastEntry. */
-int ibex_try_regexp_lit_test_fast(
-    const VmState *vm,
+static int ibex_try_regexp_lit_test_fast(
+    VmState *vm,
     const uint8_t *cage,
     uint64_t pat_v,
     uint64_t flg_v,
@@ -736,64 +737,12 @@ int ibex_try_regexp_lit_test_fast(
     if (!re_e || re_e->src_str == 0u) return 0;
     if ((re_e->flags & (1u | 32u)) != 0u || re_e->compiled_id >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[re_e->compiled_id];
-    if (fe->kind == 0u) return 0;
-    const uint8_t *sc = cage + (uint32_t)inp_v;
-    uint32_t smeta; memcpy(&smeta, sc, 4);
-    const uint8_t *sdata; uint32_t slen, sbytes;
-    if ((smeta & FLAG_TWO_BYTE) != 0u
-        || !str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
-        || (fe->kind != 2u && slen > 65536u)) {
-        return 0;
-    }
-    if (fe->kind == 1u || fe->kind == 6u) {
-        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
-        uint32_t bail = fe->aux;
-        int bailed = 0, hit = 0;
-        for (uint32_t _i = 0; _i < slen; _i++) {
-            uint8_t ch = sdata[_i];
-            if (ch < 128u) {
-                uint64_t m = (ch < 64u) ? m0 : m1;
-                if ((m >> (ch & 63u)) & 1ull) { hit = 1; break; }
-            } else if (bail) { bailed = 1; break; }
-        }
-        if (!hit && !bailed) { *out_val = ETAG_FALSE; return 1; }
-        if (hit && fe->kind == 1u) { *out_val = ETAG_TRUE; return 1; }
-    } else if (fe->kind == 3u) {
-        int hit = (slen > 0u && memchr(sdata, (int)fe->aux, slen) != NULL);
-        *out_val = hit ? ETAG_TRUE : ETAG_FALSE;
-        return 1;
-    } else if (fe->kind == 4u) {
-        if (slen == 0u) {
-            *out_val = (fe->aux & 1u) ? ETAG_FALSE : ETAG_TRUE;
-            return 1;
-        }
-        uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
-        uint32_t bail = fe->aux & 2u;
-        int bailed = 0, ok_all = 1;
-        for (uint32_t _i = 0; _i < slen; _i++) {
-            uint8_t ch = sdata[_i];
-            if (ch < 128u) {
-                uint64_t m = (ch < 64u) ? m0 : m1;
-                if (((m >> (ch & 63u)) & 1ull) == 0ull) { ok_all = 0; break; }
-            } else if (bail) { bailed = 1; break; }
-            else { ok_all = 0; break; }
-        }
-        if (!ok_all) { *out_val = ETAG_FALSE; return 1; }
-        if (!bailed) { *out_val = ETAG_TRUE; return 1; }
-    } else if (fe->kind == 5u || fe->kind == 21u) {
-        if (slen == 0u || memchr(sdata, (uint8_t)fe->aux, slen) == NULL) { *out_val = ETAG_FALSE; return 1; }
-    } else if (fe->kind == 2u) {
-        if (slen == 0u) { *out_val = ETAG_FALSE; return 1; }
-        if (fe->aux != 0u && (slen < (fe->aux & 0xffu) || slen > ((fe->aux >> 8) & 0xffu))) { *out_val = ETAG_FALSE; return 1; }
-        uint8_t ch = sdata[0];
-        if (ch < 128u) {
-            uint64_t m = (ch < 64u) ? fe->mask_lo : fe->mask_hi;
-            if (((m >> (ch & 63u)) & 1ull) == 0ull) { *out_val = ETAG_FALSE; return 1; }
-        }
-    } else if (fe->kind >= 12u && fe->kind <= 15u) {
-        if (ibex_try_regexp_w22_fast(vm, fe, BID_REGEXP_TEST, sdata, slen, out_val)) return 1;
-    }
-    return 0;
+    RegExpScan span;
+    int hit = ibex_regexp_scan(vm, cage, fe, re_e->flags, inp_v, 0u, &span);
+    if (hit < 0) return 0;
+    ibex_charge_regexp_scan(vm, span);
+    *out_val = hit ? ETAG_TRUE : ETAG_FALSE;
+    return 1;
 }
 
 /* Shared C fast path for OP_NEW_REST_ARRAY: bump-allocate PackedValues ArrayCell + SmallValueArray. */

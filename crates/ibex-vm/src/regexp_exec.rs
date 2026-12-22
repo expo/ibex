@@ -82,6 +82,7 @@ pub(crate) struct ExecScratch {
     costs: TrialCosts,
     /// Output buffer of a direct replacement.
     pub(crate) text: Vec<u8>,
+    pub(super) reservation: Option<crate::regexp_retry::Reservation>,
     #[cfg(feature = "jit")]
     pub(crate) scans: crate::jit_rt::regexp_scan::ScanCosts,
 }
@@ -452,6 +453,7 @@ impl ExecScratch {
             short: Default::default(),
             costs: TrialCosts::default(),
             text: Vec::new(),
+            reservation: None,
             #[cfg(feature = "jit")]
             scans: Default::default(),
         }
@@ -468,6 +470,7 @@ impl ExecScratch {
         self.short = Default::default();
         self.costs = TrialCosts::default();
         self.text = Vec::new();
+        self.reservation = None;
         #[cfg(feature = "jit")]
         {
             self.scans = Default::default();

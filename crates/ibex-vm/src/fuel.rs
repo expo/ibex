@@ -328,7 +328,10 @@ impl Vm {
 
     /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — complete a native call that cannot safely replay guest effects
     pub(crate) fn continue_after_effects<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        if !self.allow_pause_active
+        // @ref LLP 0031.017#review-and-revision — a one-shot run cannot
+        // repay a borrowed grant, even after an observable argument read.
+        if self.runtime_charge == RuntimeCharge::OneShot
+            || !self.allow_pause_active
             || self.nested_rust_depth != 0
             || self.state.fuel_remaining_u64 == u64::MAX
             || self.roots.active_frames == 0

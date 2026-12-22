@@ -210,6 +210,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_native_table.h");
     println!("cargo:rerun-if-changed=src/dispatch_string_unit.h");
+    println!("cargo:rerun-if-changed=src/dispatch_regexp_scan.h");
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
     println!("cargo:rerun-if-changed=src/dispatch_compact.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");

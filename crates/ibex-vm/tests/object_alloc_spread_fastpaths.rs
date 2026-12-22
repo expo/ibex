@@ -1102,11 +1102,9 @@ print(total);
         "unexpected BID_REGEXP_LIT_TEST (410) slow-path calls: {lit_test_slow}"
     );
 
-    // Also verify GC stress & stepped fuel output parity (RegExpLitTest intentionally
-    // falls back under finite fuel in dispatch_coll.c, so stepped fuel differs by regex steps).
-    assert_parity_gc_and_fuel(&src, &expected, true, false, false);
-    let (out_step, _) = run_vm_stepped(&ibc, 53, true);
-    assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
+    // @ref LLP 0003#2 — literal tests have the same charge on a constructor
+    // cache hit, a miss, a forced collection and a finite slice.
+    assert_parity_gc_and_fuel(&src, &expected, true, true, true);
 }
 
 #[test]

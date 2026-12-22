@@ -1,6 +1,11 @@
 #ifndef IBEX_DISPATCH_CTOR_INLINE_H
 #define IBEX_DISPATCH_CTOR_INLINE_H
 
+/* @ref LLP 0001#8 — true leaves a prepared, unpaid frame in fp[1].
+ * Otherwise the call is complete and the result is in out. */
+extern int32_t ibex_slow_begin_construct(VmState *vm, uint64_t callee, const uint64_t *args,
+    uint32_t argc, uint8_t dst, uint64_t *out) IBEX_COLD;
+
 /* Unrolled fill of `icap` (even, 2..=32) inline object slots with `SV_EMPTY`. */
 IBEX_ALWAYS_INLINE void init_empty_obj_slots(uint8_t *inst, uint32_t icap) {
     uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);

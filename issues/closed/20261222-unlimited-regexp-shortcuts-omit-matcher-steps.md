@@ -1,6 +1,7 @@
 # Unlimited RegExp shortcuts omit matcher steps from reported fuel
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Charge completed scans in the dispatcher, literal fallback and speculative worklist. The three probes now report 23, 23 and 78 ticks on both hosts (LLP 0037.000 §225).
 **Systems:** VM, RegExp, Fuel, AOT
 **Author:** Codex
 **Date:** 2026-12-22

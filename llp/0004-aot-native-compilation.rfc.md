@@ -457,6 +457,16 @@ On ARM64 without the JIT, an ordinary C11 function entry may use the [interprete
 
 Keep the original rest allocation. Both children must fit in the spare frame and register space. With more than two ticks, charge both entries and return the element. A miss leaves registers, nursery and fuel unchanged for the ordinary compiled body. Resuming mid-function skips this entry check.
 
+### Ordinary constructor calls
+
+On a finite grant the [compact constructor helper](../crates/ibex-vm/src/dispatch_compact.inc.c)
+can receive a prepared frame from the allocation path. Require a real
+`Construct` with the same continuation, destination and argument count.
+Use the normal entry charge, depth checks and constructor return rules.
+The helper must read every argument from the rooted copy if an allocation
+could move it. Keep other entry points synchronous on misses, including
+synthetic continuations. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md#8).
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.

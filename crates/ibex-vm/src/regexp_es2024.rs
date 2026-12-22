@@ -617,12 +617,7 @@ pub fn builtin_regexp_symbol_split(
 
     // @ref LLP 0037.000#221 — coercion, species constructors and exec
     // can run arbitrary guest code. A pause must not restart the call.
-    let split = |vm: &mut Vm| split_with_species(vm, rx, arg_s, arg_lim);
-    if vm.runtime_charge == crate::fuel::RuntimeCharge::OneShot {
-        split(vm)
-    } else {
-        vm.continue_after_effects(split)
-    }
+    vm.continue_after_effects(|vm| split_with_species(vm, rx, arg_s, arg_lim))
 }
 
 fn split_with_species(vm: &mut Vm, rx: Value, arg_s: Value, arg_lim: Value) -> Result<Value, Value> {

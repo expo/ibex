@@ -8,7 +8,7 @@ use crate::abi::VmState;
 use crate::object_fast::{FastOwnProp, fast_own_prop_desc};
 use ibex_bc::decode::{DecodedOp, decode_inst};
 
-fn inputs(vm: &Vm) -> Option<(DecodedOp, &[Value], &crate::modules_rt::LoadedModule)> {
+pub(crate) fn inputs(vm: &Vm) -> Option<(DecodedOp, &[Value], &crate::modules_rt::LoadedModule)> {
     let frame = unsafe { vm.state.fp.as_ref()? };
     let module = vm.modules.get(frame.module_id() as usize)?;
     let code = module

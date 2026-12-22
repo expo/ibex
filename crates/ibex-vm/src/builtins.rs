@@ -602,13 +602,13 @@ fn call_builtin_inner(
                     for (i, slot) in buf.iter_mut().enumerate().take(len) {
                         *slot = array_get(vm, ptr, i);
                     }
-                    return vm.call_value(this_val, arg0, &buf[..len]);
+                    return vm.call_with_list(this_val, arg0, &buf[..len]);
                 }
                 let mut call_args = Vec::with_capacity(len);
                 for i in 0..len {
                     call_args.push(array_get(vm, ptr, i));
                 }
-                return vm.call_value(this_val, arg0, &call_args);
+                return vm.call_with_list(this_val, arg0, &call_args);
             }
             let saved = vm.push_root(this_val);
             vm.push_root(arg0);
@@ -622,7 +622,7 @@ fn call_builtin_inner(
             let fn_live = vm.root_at(saved);
             let this_live = vm.root_at(saved + 1);
             vm.pop_roots(saved);
-            vm.call_value(fn_live, this_live, &call_args)
+            vm.call_with_list(fn_live, this_live, &call_args)
         }
 
         // ArrayBuffer & TypedArrays (optional subsystem hook)

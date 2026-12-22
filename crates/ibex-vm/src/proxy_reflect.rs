@@ -629,7 +629,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let call_args = crate::builtins::create_list_from_array_like(scope.vm(), list)?;
             let t_live = scope.get_local(h_t).value();
             let this_live = scope.get_local(h_this).value();
-            scope.vm().call_value(t_live, this_live, &call_args)
+            scope.vm().call_with_list(t_live, this_live, &call_args)
         }
         5 => {
             // Reflect.getPrototypeOf(target)

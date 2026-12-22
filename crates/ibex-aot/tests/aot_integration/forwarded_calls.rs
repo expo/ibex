@@ -289,3 +289,29 @@ fn native_static_method_observes_replacement_and_argument_order() {
         &[(&["--no-lockdown"], "a replaced 42\n17 1")],
     );
 }
+
+// @ref LLP 0001#8 — the very first body is longer than the nested-call allowance.
+#[test]
+fn cold_construct_enters_the_guest_frame_before_the_first_pause() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0;
+        function Item(box, n, mode) {
+            if (new.target !== Item) throw "wrong target";
+            visits++;
+            for (let i = 0; i < n; ++i) box.x = i + 1;
+            this.box = box;
+            if (mode === 1) return { box: box };
+            if (mode === 2) throw box;
+        }
+        function make(ctor, n, mode) { return new ctor({ x: -1 }, n, mode); }
+        const a = make(Item, 67001, 0), b = make(Item, 4, 1);
+        let caught;
+        try { make(Item, 11, 2); } catch (e) { caught = e.x; }
+        print(a.box.x, a instanceof Item, b.box.x, b instanceof Item, visits, caught);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "67001 true 4 false 3 11")];
+    assert_selected_fuel_parity(&ibc, &[b"make"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"make", b"Item"], cases);
+}

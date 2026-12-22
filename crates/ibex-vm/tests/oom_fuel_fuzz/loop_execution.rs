@@ -401,3 +401,73 @@ fn string_tests_preserve_first_match_and_fallthrough() {
     "#;
     super::check_stepped_scan(src, 350.0);
 }
+
+// @ref LLP 0001#8 — a cold Construct enters the same resumable frame as a cache hit.
+#[test]
+fn cold_constructors_pause_inside_the_body_without_nested_debt() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{RunOutcome, Vm, VmConfig, VmError};
+
+    let code = compile_source(
+        r#"
+        globalThis.visits = 0;
+        class Item {
+            constructor(box, mode) {
+                if (new.target !== Item) throw "wrong target";
+                globalThis.visits++;
+                for (let i = 0; i < 61; ++i) box.n++;
+                this.value = box;
+                if (mode === 1) return { value: box };
+                if (mode === 2) throw box;
+            }
+        }
+        let a = { n: 10 };
+        const first = new Item(a, 0);
+        const other = new Item({ n: 1 }, 1);
+        let caught = 0;
+        try { new Item({ n: 2 }, 2); } catch (e) { caught = e.n; }
+        globalThis.answer = first.value === a && first instanceof Item &&
+            !(other instanceof Item) && first.value.n + other.value.n + caught;
+        "#,
+        &CompileOptions::classic_script(),
+    ).unwrap();
+    let make = |fuel_budget, stress| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget,
+            nested_overdraw_cap: 8,
+            lockdown: false,
+            ..VmConfig::default()
+        }).unwrap();
+        vm.heap.gc_stress = stress;
+        vm.state.gc_stress = u32::from(stress);
+        vm
+    };
+    let mut control = make(u64::MAX, false);
+    control.run_module(code.clone()).unwrap();
+    let cost = control.fuel_spent();
+    assert_eq!(control.get_global("answer").as_f64(), Some(196.0));
+    for stress in [false, true] {
+        let mut hard = make(1, stress);
+        assert!(matches!(hard.run_module(code.clone()), Err(VmError::BudgetExceeded)));
+        assert_eq!(hard.fuel_spent(), 1);
+        assert_eq!(hard.get_global("visits").as_f64(), Some(0.0));
+        assert!(hard.get_global("answer").is_undefined());
+        for step in [1, 3, 17, 67] {
+            let mut vm = make(step, stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= cost / step);
+                assert_eq!(vm.fuel_spent(), pauses * step);
+                assert_eq!(vm.nested_overdraw_used, 0);
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(pauses, cost / step);
+            assert_eq!(vm.fuel_spent(), cost);
+            assert_eq!(vm.get_global("visits").as_f64(), Some(3.0));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(196.0));
+        }
+    }
+}

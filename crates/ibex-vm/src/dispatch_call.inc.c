@@ -633,6 +633,7 @@
         int ck = ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT,
                                         dst, base, argc | ((uint64_t)budget << 8), &cnxt, &ccode);
         if (__builtin_expect(ck == 1, 1)) {
+L_enter_construct: ;
             FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
             if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
                 slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
@@ -678,9 +679,15 @@
                 }
             }
         }
-        PREP_SLOW(); vm->fuel_budget_left = budget;
-        uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
-        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        PREP_SLOW();
+        uint64_t r;
+        int ready = ibex_slow_begin_construct(vm, regs[base], &regs[base + 2], argc, dst, &r);
+        CHECK_SLOW_STATUS();
+        if (ready) {
+            cnxt = fp + 1;
+            ccode = vm->funcs[cnxt->fn_id].code;
+            goto L_enter_construct;
+        }
         regs[dst] = r; NEXT_AT(ip + OP_LEN_CONSTRUCT);
     }
 
