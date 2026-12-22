@@ -11,10 +11,13 @@ standalone host has the explicit scope trade below.
 
 ## Not building
 
-- **A default or iOS JIT, and replacing the C11 AOT backend before 1.0.**
+- **A default or iOS JIT.**
   Scope trade (2026-12-12, LLP 0029 §7.3) — opt-in runtime compilation unlocks
   specialization on live types and call targets for competition with JSC and V8.
-  We defer replacing C11 with the SSA object emitter and retain both build-time options.
+  **Scope trade (2026-12-19, LLP 0037).** Replacing the C11 JS AOT backend with the SSA
+  object emitter is open. It unblocks Clang-free AOT builds, one compiler for the JIT and
+  AOT, and static whole-program AOT. By owner decision, no doing-list item was retired.
+  Keep `.ibx.ts` C11 leaves. Delete the JS C11 transpiler when SSA becomes the default.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
 - **Node runtime authority in embedded Exact3, a Bun runtime, package management,

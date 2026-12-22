@@ -1400,10 +1400,18 @@ pub fn string_split_regexp(
         return Ok(out);
     }
 
-    if crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit)? {
-        let out = vm.root_at(arr_root);
-        vm.pop_roots(saved);
-        return Ok(out);
+    // @ref LLP 0037.000#122 — drop both temporary roots on refusal as well as success.
+    match crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit) {
+        Ok(false) => {}
+        Ok(true) => {
+            let out = vm.root_at(arr_root);
+            vm.pop_roots(saved);
+            return Ok(out);
+        }
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
     }
 
     let mut count = 0usize;

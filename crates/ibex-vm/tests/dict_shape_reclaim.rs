@@ -16,6 +16,88 @@ fn get_out(vm: &mut Vm) -> String {
     vm.format_value(v)
 }
 
+// @ref LLP 0037.000#207 — sharing stops before an in-place edit.
+#[cfg(feature = "aot-small-dict")]
+#[test]
+fn small_dictionary_keeps_unique_values_through_snapshot_and_rewind() {
+    use ibex_heap::{CellHeader, DEFAULT_MAX_HEAP_BYTES};
+    let mut vm = run_vm(
+        r#"
+        function build(n) {
+            const o = {temp:n};
+            delete o.temp;
+            o.x = n;
+            return o;
+        }
+        globalThis.left = build(1);
+        globalThis.right = build(2);
+        "#,
+        VmConfig::default(),
+    ).unwrap();
+    let shape = |vm: &mut Vm, name| {
+        let ptr = vm.get_global(name).as_ptr().unwrap();
+        unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<CellHeader>()).extra }
+    };
+    let id = shape(&mut vm, "left");
+    assert_eq!(id, shape(&mut vm, "right"));
+    assert!(vm.shapes.is_dict(id));
+    assert!(vm.shapes.get(id).prop_map.is_none());
+    let image = ibex_vm::save_snapshot(&mut vm).unwrap();
+    let mut vm = Vm::from_snapshot(&image, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    let base = vm.capture_realm_template().unwrap();
+    let code = compile_source(
+        r#"
+        left.x++;
+        left.other = 7;
+        delete right.x;
+        right.y = 8;
+        Object.freeze(right);
+        globalThis.__out = JSON.stringify([left, right, Object.keys(left), Object.isFrozen(left)]);
+        "#,
+        &CompileOptions::default(),
+    ).unwrap();
+    for _ in 0..2 {
+        vm.reset_from_template(&base).unwrap();
+        vm.run_module(code.clone()).unwrap();
+        vm.collect_major().unwrap();
+        assert_eq!(get_out(&mut vm), r#"[{"x":2,"other":7},{"y":8},["x","other"],false]"#);
+        let materialized = shape(&mut vm, "left");
+        assert!(vm.shapes.is_dict(materialized));
+        assert!(vm.shapes.get(materialized).prop_map.is_some());
+    }
+}
+
+#[cfg(feature = "aot-small-dict")]
+#[test]
+fn small_dictionary_bounds_distinct_names_and_observes_prototypes() {
+    let mut vm = run_vm(
+        r#"
+        const a = {t:1}, b = {t:2};
+        delete a.t;
+        delete b.t;
+        const child = Object.create(a);
+        a.value = 12;
+        for (let i=0;i<12;i++) if (child.value !== 12 || b.value !== undefined) throw 1;
+        Object.defineProperty(a, "value", {get(){return 13}});
+        if (child.value !== 13) throw 2;
+        const k = Symbol("k");
+        b[k] = 18;
+        if (b[k] !== 18 || Object.keys(b).length !== 0) throw 3;
+        delete b[k];
+        for (let i=0; i<256; i++) {
+            b[i] = i;
+            if (b[i] !== i || !delete b[i] || i in b) throw 4;
+        }
+        globalThis.__out = b;
+        "#,
+        VmConfig::default(),
+    ).unwrap();
+    let p = vm.get_global("__out").as_ptr().unwrap();
+    let id = unsafe { (*vm.heap.ptr_to_raw(p).cast::<ibex_heap::CellHeader>()).extra };
+    assert!(vm.shapes.is_dict(id));
+    assert!(vm.shapes.get(id).prop_map.is_some());
+}
+
 // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — freezing leaves cached prototypes mutable
 #[test]
 fn intrinsic_freeze_leaves_cached_prototype_transition_mutable() {

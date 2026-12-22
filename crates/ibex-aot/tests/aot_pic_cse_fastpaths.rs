@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[path = "aot_pic_cse_fastpaths/profiled_method.rs"]
+mod profiled_method;
 #[path = "aot_pic_cse_fastpaths/proto_data.rs"]
 mod proto_data;
 
@@ -414,6 +416,7 @@ console.log(addMidBlock(o, o));
             verified_fns,
             ic_kinds,
             mono_calls: BTreeMap::new(),
+            ..Default::default()
         });
         let dir = TempDir::new("cse_pgo");
         let rt = ensure_aot_rt_lib();
@@ -750,6 +753,7 @@ console.log(acc);
         verified_fns: verified_fns.clone(),
         ic_kinds: ic_kinds.clone(),
         mono_calls: BTreeMap::new(),
+        ..Default::default()
     });
     let pgo_opts = EmitOptions {
         pgo_feedback: Some(fb),
@@ -772,6 +776,7 @@ console.log(acc);
         verified_fns,
         ic_kinds,
         mono_calls: BTreeMap::new(),
+        ..Default::default()
     });
     let bad_pgo_c = emit_c_module_with_options(
         &ibc,
@@ -995,6 +1000,8 @@ print(out.join(","));
     );
     let c_src = verify_aot_parity("callprop_mono_pic_edges", &src, 31);
     assert!(c_src.contains("!aot_get_callee("), "expected an inline prototype method lookup");
+
+    profiled_method::check(&src);
 }
 
 #[test]

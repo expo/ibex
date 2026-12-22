@@ -7,15 +7,10 @@ pub(crate) mod composition;
 #[cfg(target_os = "macos")]
 pub(crate) mod readers;
 
-// @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
-pub(in crate::arch) fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
-    let len = u8::try_from(post_pc.checked_sub(pc)?).ok()?;
-    let argc = u16::try_from(argc).ok()?;
-    if len == 0 {
-        return None;
-    }
-    Some(u64::from(pc) | (u64::from(len) << 32) | (u64::from(dst) << 40) | (u64::from(argc) << 48))
-}
+pub(in crate::arch) use super::aot_call::compact_site;
+use super::aot_call::{check_target, closure_from_object, same_module_closure};
+#[cfg(target_os = "macos")]
+pub(super) use super::aot_call::check_child_space;
 
 // @ref LLP 0032.002#2.4 — probe only ordinary closures. Preserve both
 // operands in X2 and X3 for the full check on a miss.
@@ -80,38 +75,6 @@ fn ordinary_instance(a: &mut Arm64Asm<'_>, row: u8, slow: Label, done: Label) {
     a.mov_imm64(0, 1);
 }
 
-// x5 holds the tagged callee. Leave the checked closure address in X_SCR2.
-fn same_module_closure(a: &mut Arm64Asm<'_>, miss: Label) {
-    a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
-    a.b_cond(ArmCond::Ne, miss);
-    closure_from_object(a, miss);
-}
-
-// X5 has the object tag. The offset, cell kind and module are still unchecked.
-fn closure_from_object(a: &mut Arm64Asm<'_>, miss: Label) {
-    a.cbz_w(5, miss);
-    a.add_x_uxtw(X_SCR2, X_CAGE, 5);
-    a.ldrb_w(X_SCR1, X_SCR2, 0);
-    a.cmp_w_imm(X_SCR1, u32::from(CELL_CLOSURE));
-    a.b_cond(ArmCond::Ne, miss);
-    a.ldr_w(X_SCR1, X_SCR2, CL_OFF_MOD_ID as u32);
-    a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
-    a.cmp_w(X_SCR0, X_SCR1);
-    a.b_cond(ArmCond::Ne, miss);
-}
-
-// @ref LLP 0032.003#2.1 — recheck the live callee before charging an inlined call.
-fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
-    same_module_closure(a, miss);
-    a.ldr_w(
-        X_SCR1,
-        X_SCR2,
-        core::mem::offset_of!(ibex_heap::ClosureCell, header.extra) as u32,
-    );
-    a.cmp_w_const(X_SCR1, X_SCR0, id);
-    a.b_cond(ArmCond::Ne, miss);
-}
-
 // @ref LLP 0032.002#2.2 — fill [base + argc * 8, end) before publishing
 // the frame. For four to eight slots, the first and last groups cover
 // the window even when they overlap. Clobbers X0, X2 and end.
@@ -157,23 +120,6 @@ pub(super) fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32,
         a.b_cond(ArmCond::Cc, scalar);
     }
     a.buf.bind(filled);
-}
-
-// @ref LLP 0032.003#2.1 — inlining still has to observe stack exhaustion.
-// The closure has been checked and X9–X11 are now scratch.
-#[cfg(target_os = "macos")]
-pub(super) fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
-    a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
-    a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
-    a.cmp_x(X_SCR0, X_SCR1);
-    a.b_cond(ArmCond::Cs, miss);
-    a.ldrh_w(X_SCR2, X_FP, FP_OFF_NUM_REGS as u32);
-    a.ldr_x(X_SCR0, X_FP, FP_OFF_REGS as u32);
-    a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 3);
-    a.add_x_imm(X_SCR0, X_SCR0, 8 * u32::from(regs));
-    a.ldr_x(X_SCR1, X_VM, VM_OFF_REG_STACK_END as u32);
-    a.cmp_x(X_SCR0, X_SCR1);
-    a.b_cond(ArmCond::Hi, miss);
 }
 
 impl Arm64Emitter<'_> {
@@ -710,7 +656,7 @@ impl Arm64Emitter<'_> {
             && this_val.is_none()
             && args.len() == 2
             && std::env::var_os("IBEX_JIT_NO_ARM_PAIR").is_none();
-        let site = if cfg!(target_os = "macos") && (this_val.is_some() || pair) {
+        let site = if this_val.is_some() || pair {
             let Some(site) = compact_site(bc_pc, post_pc, dst_bc_reg, args.len()) else {
                 return false;
             };

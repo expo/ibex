@@ -8,6 +8,11 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_w(X_SCR2, X_SCR0);
         a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        self.resolve_view_address(miss);
+    }
+
+    pub(super) fn resolve_view_address(&mut self, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_w(X_SCR3, X_SCR2, TA_OFF_EPT as u32);
         a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_ARENA_BIT as u64);
         a.and_w(X_SCR1, X_SCR3, X_SCR1);
@@ -247,5 +252,38 @@ fn rest_index_rechecks_captures_conversions_lookups_and_fuel() {
         if step == u64::MAX && std::env::var_os("IBEX_JIT_NO_REST_INDEX").is_none() {
             assert!(EMITTED.get());
         }
+    }
+}
+
+impl Arm64Emitter<'_> {
+    pub(super) fn gp_operand(&mut self, v: ValId, scratch: u32) -> u32 {
+        if let Loc::GpReg(r) = self.lir.val_loc[v.0 as usize] {
+            return ALLOC_GP[r as usize];
+        }
+        self.load_gp(scratch, v);
+        scratch
+    }
+
+    // @ref LLP 0037.000#17 — use the exact word that passed the
+    // unsigned bounds check as the scaled element offset.
+    pub(super) fn scaled_read(&mut self, dst: ValId, data: ValId, idx: ValId, kind: u8) {
+        let base = self.gp_operand(data, X_SCR2);
+        let index = self.gp_operand(idx, X_SCR3);
+        let out = match self.lir.val_loc[dst.0 as usize] {
+            Loc::FpReg(r) => ALLOC_FP[r as usize],
+            _ => D_SCR0,
+        };
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if kind == 8 {
+            a.ldr_d_uxtw_scaled(out, base, index);
+        } else {
+            a.ldr_w_uxtw_scaled(X_SCR0, base, index);
+            if kind == 5 {
+                a.scvtf_d_w(out, X_SCR0);
+            } else {
+                a.ucvtf_d_w(out, X_SCR0);
+            }
+        }
+        self.store_fp(dst, out);
     }
 }

@@ -328,12 +328,13 @@ pub(crate) fn fast_put_by_val_symbol(
     if sym.0 >= 0x7FFF_FFFF {
         return None;
     }
-    let (sh, icap, epoch_before) = (hdr.extra, hdr.aux() as u32, vm.shapes.proto_epoch);
     let atom = vm.roots.atoms.intern_symbol(sym);
-    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
-        vm.state.status = DISPATCH_OOM;
-        return Some(Err(Value::UNDEFINED));
+    match crate::symbol::sync_symbol_property(vm, [obj, val]) {
+        Ok(Some([obj, val])) => return Some(put_prop_with_ic(vm, obj, atom, val, None)),
+        Err(_) => return Some(Err(Value::UNDEFINED)),
+        Ok(None) => {}
     }
+    let (sh, icap, epoch_before) = (hdr.extra, hdr.aux() as u32, vm.shapes.proto_epoch);
     let mut tmp = Pic4::default();
     let res = put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp));
     if res.is_ok() && vm.shapes.proto_epoch == epoch_before {

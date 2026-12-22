@@ -747,7 +747,7 @@ fn cold_and_warm_getters_pause_at_the_same_call_boundary() {
 }
 
 fn check_getter_boundaries(name: &str) {
-    let code = ibex_compile::compile_source(
+    check_accessor_boundaries(
         &r#"
         let hits = 0;
         const own = { get item() { ++hits; return this; } };
@@ -758,9 +758,32 @@ fn check_getter_boundaries(name: &str) {
         }
         globalThis.answer = hits;
         "#.replace("item", name),
-        &ibex_compile::CompileOptions::default(),
-    )
-    .unwrap();
+        &format!("at get {name} "),
+    );
+}
+
+// @ref LLP 0001#8 — the first store must suspend in the setter too.
+#[test]
+fn cold_and_warm_setters_pause_at_the_same_call_boundary() {
+    check_accessor_boundaries(
+        r#"
+        let hits = 0;
+        const own = { saved: null, set item(v) { ++hits; this.saved = v; return 99; } };
+        const inherited = Object.create(own);
+        inherited.saved = null;
+        for (let i = 0; i < 10; ++i) {
+            const a = {i}, b = {i};
+            if ((own.item = a) !== a || (inherited.item = b) !== b) throw "rhs";
+            if (own.saved !== a || inherited.saved !== b) throw "receiver";
+        }
+        globalThis.answer = hits;
+        "#,
+        "at set item ",
+    );
+}
+
+fn check_accessor_boundaries(source: &str, frame: &str) {
+    let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
     for stress in [false, true] {
         for step in [1, 2, 7, u64::MAX] {
             let mut vm = Vm::new(VmConfig {
@@ -776,11 +799,11 @@ fn check_getter_boundaries(name: &str) {
                 assert!(vm.fuel_spent() <= 29);
                 if step == 1 {
                     let stack = crate::stack_trace::format_stack_trace(&vm, "", "", None);
-                    calls += usize::from(stack.contains(&format!("at get {name} ")));
+                    calls += usize::from(stack.contains(frame));
                 }
                 result = vm.resume_with_fuel(step).unwrap();
             }
-            // 20 getter entries and 9 loop backedges, even after collection.
+            // 20 accessor entries and 9 loop backedges, even after collection.
             assert_eq!(vm.get_global("answer").as_f64(), Some(20.0));
             assert_eq!(vm.fuel_spent(), 29, "stress={stress} step={step}");
             if step == 1 {
@@ -790,45 +813,8 @@ fn check_getter_boundaries(name: &str) {
     }
 }
 
-#[test]
-fn preverification_preserves_forwarded_call_fuel() {
-    for call in ["Reflect.apply(f, obj, args)", "f.apply(obj, args)", "obj.target(...args)"] {
-        let source = r#"
-            function target(node) { return node.value + this.offset; }
-            const obj = { offset: 4, get target() { ++reads; return target; } };
-            let reads = 0;
-            function invoke(f, args) { return CALL; }
-            let answer = 0;
-            for (let i = 0; i < 4; ++i) answer += invoke(target, [{value:i}, 0]);
-            globalThis.answer = answer;
-            globalThis.reads = reads;
-        "#.replace("CALL", call);
-        let code = ibex_compile::compile_source(&source, &Default::default()).unwrap();
-        for step in [1, 3, u64::MAX] {
-            let run = |preverify| {
-                let mut vm = Vm::new(VmConfig { fuel_budget: step, ..VmConfig::default() }).unwrap();
-                vm.load_module(code.clone()).unwrap();
-                if preverify {
-                    for id in 0..vm.state.num_funcs {
-                        vm.ensure_verified(id).unwrap();
-                    }
-                }
-                let mut outcome = vm.run_loaded_module_stepped().unwrap();
-                let mut stops = Vec::new();
-                while matches!(outcome, RunOutcome::OutOfFuel) {
-                    stops.push(vm.fuel_spent());
-                    outcome = vm.resume_with_fuel(step).unwrap();
-                }
-                assert!(matches!(outcome, RunOutcome::Completed(_)));
-                assert_eq!(vm.get_global("answer").as_f64(), Some(22.0));
-                let reads = if call.starts_with("obj.target") { 4.0 } else { 0.0 };
-                assert_eq!(vm.get_global("reads").as_f64(), Some(reads));
-                (stops, vm.fuel_spent())
-            };
-            assert_eq!(run(false), run(true), "{call}, grant={step}");
-        }
-    }
-}
+#[path = "fuel_tests/forwarded.rs"]
+mod forwarded;
 
 #[test]
 fn constructor_entry_cost_is_independent_of_allocation_path() {

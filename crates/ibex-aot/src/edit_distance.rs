@@ -1,6 +1,7 @@
 //! @ref LLP 0004#byte-edit-distance-rows — resume at the original loop header.
 use crate::emit::EmitCtx;
 use ibex_bc::edit_distance::{Row, recognize};
+pub use ibex_bc::edit_distance::{EditRow, find};
 use std::fmt::Write;
 
 pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, top: usize) {
@@ -24,7 +25,7 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, to
     if !crate::emit::loop_fast::distinct_sites(fa) {
         return;
     }
-    helpers.push_str(include_str!("../../ibex-vm/src/dispatch_edit_row.h"));
+    helpers.push_str(include_str!("../../ibex-vm/src/dispatch_edit_distance.h"));
     let _ = writeln!(
         out,
         "    {{ uint32_t n = ibex_aot_edit_row(vm, cage, &ics[{global_ic}], &ics[{method_ic}], r{matrix}, r{query}, r{letter}, r{column}, r{limit}, r{previous}, r{current}, &r{minimum}, budget, 0);"

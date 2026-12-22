@@ -1,5 +1,6 @@
 //! @ref LLP 0032.002#2.3 — read an own field or probe the live lookup cache.
 use super::*;
+pub(super) use super::reads::method_hit;
 
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -127,29 +128,6 @@ impl Arm64Emitter<'_> {
         EMITTED.set(EMITTED.get() | 1);
     }
 
-    pub(super) fn load_pic(&mut self, reg: u32, ic: u8) {
-        debug_assert!(u16::from(ic) < self.hir.num_ics);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.ldr_x(reg, X_VM, VM_OFF_FUNCS as u32);
-        // Fold the offset of the live ics pointer into the scaled load when it fits.
-        let off = u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64 + FM_OFF_ICS as u64;
-        if off < 4096 * 8 {
-            a.ldr_x(reg, reg, off as u32);
-        } else {
-            a.mov_imm64(X_SCR0, off);
-            a.add_x(reg, reg, X_SCR0);
-            a.ldr_x(reg, reg, 0);
-        }
-        match u32::from(ic) * SIZE_PIC4 as u32 {
-            0 => {}
-            delta @ 1..=4095 => a.add_x_imm(reg, reg, delta),
-            delta => {
-                a.mov_imm64(X_SCR0, u64::from(delta));
-                a.add_x(reg, reg, X_SCR0);
-            }
-        }
-    }
-
     pub(super) fn method_pic(&self, ic: u8) -> bool {
         cfg!(target_os = "macos")
             && u16::from(ic) < self.hir.num_ics
@@ -211,64 +189,7 @@ impl Arm64Emitter<'_> {
         };
         #[cfg(test)]
         EMITTED.set(EMITTED.get() | 8);
-        self.load_pic(4, ic);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        let bounds = a.buf.new_label();
-        a.ldr_w(2, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-        a.cbz_w(2, miss);
-        a.add_x(2, X_CAGE, 2);
-        a.ldr_w(0, 2, 0);
-        a.ldrb_w(1, 2, 0);
-        a.cmp_w_imm(1, u32::from(CELL_OBJECT));
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(1, 2, 4);
-        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
-        a.cbz_w(3, miss);
-        a.cmp_w(1, 3);
-        a.b_cond(ArmCond::Ne, miss);
-        a.lsr_w_imm(0, 0, 16);
-        a.ldrb_w(1, 4, PIC_OFF_KIND_EPOCH as u32);
-        a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
-        a.cmp_w_imm(1, C_PIC_OWN_INLINE);
-        a.b_cond(ArmCond::Eq, bounds);
-        a.cmp_w_imm(1, C_PIC_OWN_OVERFLOW);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(1, 4, PIC_OFF_AUX_U32 as u32);
-        a.cmp_w(0, 1);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
-        a.cbz_w(2, miss);
-        a.add_x(2, X_CAGE, 2);
-        a.ldr_w(0, 2, SVA_OFF_LEN as u32);
-        a.buf.bind(bounds);
-        a.cmp_w(3, 0);
-        a.b_cond(ArmCond::Cs, miss);
-        const { assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA) }
-        a.add_x_lsl(2, 2, 3, 2);
-        a.ldr_w(X_SCR0, 2, OBJ_OFF_SLOTS as u32);
-        self.emit_unpack_sv_scr0(None);
-        self.store_gp(dst, X_SCR0);
-    }
-
-    pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
-        if u16::from(ic) >= self.hir.num_ics {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
-        }
-        self.load_gp(2, obj);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_x(0, X_VM);
-        a.mov_x(1, X_CAGE);
-        a.mov_imm64(3, u64::from(atom));
-        self.load_pic(4, ic);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        // The first sixteen bytes below the spills are reserved scratch.
-        a.add_x_imm(5, X_SP, 0);
-        self.emit_call_helper(JitHelperId::CompactGetById);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        // A getter hit is a request to call it, not a finished read.
-        a.cmp_w_imm(0, 1);
-        a.b_cond(ArmCond::Ne, miss);
+        self.global_slot(dst, ic, miss);
     }
 
     // @ref LLP 0032.001#2.1 — the guarded base lives only across pure reads.
@@ -439,65 +360,6 @@ fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, l
 #[cfg(test)]
 thread_local! {
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-}
-
-// @ref LLP 0032.002#2.3 — X6 is the receiver, X4 its live Pic4.
-// Return the tagged callee in X5, leaving all allocated values intact.
-pub(super) fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
-    const {
-        assert!(SIZE_PIC4 == 4 * SIZE_PIC_ENTRY);
-        assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA && SV_TAG_OBJECT == 0);
-    }
-    a.cmp_pointer_tag(6, X_SCR0, VAL_PTAG_OBJECT);
-    a.b_cond(ArmCond::Ne, slow);
-    a.add_x_uxtw(0, X_CAGE, 6);
-    a.ldrb_w(1, 0, 0);
-    a.cmp_w_imm(1, u32::from(CELL_OBJECT));
-    a.b_cond(ArmCond::Ne, slow);
-    a.ldr_w(2, 0, 4);
-    a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
-    let more = a.buf.new_label();
-    let found = a.buf.new_label();
-    a.cmp_w(2, 3);
-    a.b_cond(ArmCond::Ne, more);
-    a.buf.set_section(Section::Far);
-    a.buf.bind(more);
-    for _ in 1..4 {
-        a.add_x_imm(4, 4, SIZE_PIC_ENTRY as u32);
-        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
-        a.cmp_w(2, 3);
-        a.b_cond(ArmCond::Eq, found);
-    }
-    a.b(slow);
-    a.buf.set_section(Section::Hot);
-    a.buf.bind(found);
-
-    // XOR leaves just the low kind byte iff the packed epoch is current.
-    a.ldr_w(0, 4, PIC_OFF_KIND_EPOCH as u32);
-    a.ldr_w(1, X_VM, VM_OFF_PROTO_EPOCH as u32);
-    a.eor_w_lsl(0, 0, 1, 8);
-    const { assert!(PIC_OFF_SLOT == PIC_OFF_AUX_U32 + 4) }
-    a.ldp_w(2, 3, 4, PIC_OFF_AUX_U32 as u32);
-    a.cbz_w(2, slow);
-    a.add_x(2, X_CAGE, 2);
-    let slot = a.buf.new_label();
-    a.cmp_w_imm(0, C_PIC_PROTO_INLINE);
-    a.b_cond(ArmCond::Eq, slot);
-    a.cmp_w_imm(0, C_PIC_PROTO_OVERFLOW);
-    a.b_cond(ArmCond::Ne, slow);
-    a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
-    a.cbz_w(2, slow);
-    a.add_x(2, X_CAGE, 2);
-    a.ldr_w(1, 2, SVA_OFF_LEN as u32);
-    a.cmp_w(3, 1);
-    a.b_cond(ArmCond::Cs, slow);
-    // As in CompactGetById, the cache certifies an inline holder slot.
-    a.buf.bind(slot);
-    a.add_x_lsl(2, 2, 3, 2);
-    a.ldr_w(5, 2, OBJ_OFF_SLOTS as u32);
-    a.and_w_low_three(0, 5);
-    a.cbnz_w(0, slow);
-    a.movk_x(5, (VAL_PTAG_OBJECT >> 48) as u16, 48);
 }
 
 #[cfg(all(test, target_os = "macos"))]

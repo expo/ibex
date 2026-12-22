@@ -14,7 +14,7 @@ pub(crate) fn candidate(code: &[DecodedInst]) -> bool {
 pub(crate) struct Scan {
     pub src: u8,
     pub atom: u16,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub ic: u8,
     pub copy: Option<(u8, u8)>,
 }
@@ -33,7 +33,7 @@ pub(crate) fn select(view: &ModuleView<'_>, code: &[DecodedInst]) -> Option<Scan
         dst: f,
         obj,
         atom,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         ic,
         ..
     } = code[4].op
@@ -179,25 +179,28 @@ pub(crate) fn select(view: &ModuleView<'_>, code: &[DecodedInst]) -> Option<Scan
     Some(Scan {
         src,
         atom,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         ic,
         copy,
     })
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn emit(
     view: &ModuleView<'_>,
     meta: &ibex_bc::format::FunctionMeta,
     code: &[DecodedInst],
 ) -> Option<Vec<u8>> {
+    #[cfg(feature = "jit")]
+    if std::env::var_os("IBEX_JIT_NO_ASCII_SCAN").is_some() {
+        return None;
+    }
     use super::{CodeBuf, aarch64_enc::Arm64Asm};
     use ibex_vm::jit_rt::JitHelperId;
 
     if meta.flags != 0
         || meta.code_len > 512
         || meta.exc_count != 0
-        || std::env::var_os("IBEX_JIT_NO_ASCII_SCAN").is_some()
+        || !candidate(code)
     {
         return None;
     }
@@ -231,7 +234,7 @@ pub(crate) fn emit(
     a.ldr_x(16, 0, crate::abi::VM_OFF_JIT_HELPERS as u32);
     a.ldr_x(16, 16, JitHelperId::AsciiScan as u32 * 8);
     a.buf.emit_u32(0xd61f_0200); // br x16
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
     EMITTED.set(EMITTED.get() | if scan.copy.is_some() { 2 } else { 1 });
     Some(buf.finish().ok()?.0)
 }
@@ -241,7 +244,7 @@ thread_local! {
     pub(crate) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 pub(crate) const SCANS: &str = r#"
     function count(s) {
         const size = s.length;

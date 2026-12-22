@@ -26,7 +26,7 @@ IBEX_ALWAYS_INLINE int inline_min_max(uint32_t bid, uint64_t a, uint64_t b, uint
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT) && !defined(IBEX_LASER_ARITH_DISPATCH)
 #define IBEX_FAST_NUMERIC_STEPS
 #include "dispatch_ascii_prefix.h"
-#include "dispatch_edit_row.h"
+#include "dispatch_edit_distance.h"
 #include "dispatch_interval.h"
 #include "dispatch_nullish.h"
 #include "dispatch_record_diff.h"
@@ -153,7 +153,7 @@ static __attribute__((noinline)) uint32_t nullish_walk(
     uint8_t index = ip[1];
     uint64_t last;
     uint32_t n = ibex_nullish_slots(cage, bound, regs[r[2]], regs[r[0]],
-        check ? regs[r[5]] : ETAG_TRUE, regs[index], budget, state, &last);
+        check ? regs[r[5]] : ETAG_TRUE, regs[index], budget, state, &last, 0, ETAG_UNDEFINED);
     if (!n) return 0;
     if (state) regs[r[3]] = regs[r[4]] = ETAG_NULL;
     regs[r[1]] = last;

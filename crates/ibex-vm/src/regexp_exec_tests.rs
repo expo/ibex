@@ -490,3 +490,45 @@ fn trial_buckets_match_only_full_keys_across_local_ranges() {
         assert_eq!(table.lookup(index, other), None);
     }
 }
+
+// @ref LLP 0037.000#122 — dense and sparse matches must cost the same across step sizes.
+#[test]
+fn split_class_cost_is_independent_of_match_density_and_grants() {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
+
+    for (src, cost, expected) in [
+        (r#"globalThis.answer = "cat,dog.cow,bat fox bar pig rat dog wolf".split(/[\n\r\p{Z}\p{P}]+/u).length"#, 5u64, 10.0),
+        (r#"globalThis.answer = "a b c d e f g h i j k l m n o p q r s t u v w x y z".split(/[ \n]/g).length"#, 6, 26.0),
+        (r#"globalThis.answer = "A".repeat(2048).split(/[ ]+/g).length"#, 256, 1.0),
+        (r#"globalThis.answer = /[ ,]+/g[Symbol.split]("a b, c d e f,g h i j k l m n o p q r s t u v w x y z").length"#, 6, 26.0),
+    ] {
+        let bytes =
+            ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script()).unwrap();
+        let create = |fuel_budget| Vm::new(VmConfig { fuel_budget, ..VmConfig::default() }).unwrap();
+        for stress in [false, true] {
+            for step in [1, 2, 5, 7, cost, u64::MAX] {
+                let mut vm = create(step);
+                vm.heap.gc_stress = stress;
+                vm.state.gc_stress = u32::from(stress);
+                let mut outcome = vm.run_module_stepped(bytes.clone()).unwrap();
+                for _ in 0..=cost {
+                    if !matches!(outcome, RunOutcome::OutOfFuel) {
+                        break;
+                    }
+                    outcome = vm.resume_with_fuel(step).unwrap();
+                }
+                assert!(matches!(outcome, RunOutcome::Completed(_)), "{src} {step}");
+                assert_eq!(vm.get_global("answer").as_f64(), Some(expected));
+                assert_eq!(vm.fuel_spent(), cost);
+            }
+        }
+        let mut strict = create(cost - 1);
+        assert!(matches!(strict.run_module(bytes.clone()), Err(VmError::BudgetExceeded)));
+        assert!(strict.get_global("answer").is_undefined());
+        // Leave one tick to execute the assignment after the paid split.
+        let mut strict = create(cost + 1);
+        strict.run_module(bytes).unwrap();
+        assert_eq!(strict.fuel_spent(), cost);
+        assert_eq!(strict.get_global("answer").as_f64(), Some(expected));
+    }
+}

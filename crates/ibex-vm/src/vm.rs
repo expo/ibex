@@ -197,6 +197,9 @@ pub struct Vm {
     pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
+    // @ref LLP 0037.000#33 — recording calls alone must not disable fast getters.
+    #[cfg(feature = "pgo-calls")]
+    pub(crate) call_observer: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
     /// True while `builtin_host_cap_resolve` has temporarily taken `capability_resolver`.
     /// Prevents re-entrant `load_module_id` from bypassing `verify_module_load`.
@@ -229,6 +232,8 @@ pub struct Vm {
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
     pub(crate) aot_serial: u32,
+    #[cfg(feature = "aot-census")]
+    pub(crate) aot_census: crate::aot_rt::census::Census,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
@@ -435,13 +440,15 @@ impl Vm {
             proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: caches.rest_cache.as_mut_ptr(), gen_proto_cache: caches.gen_proto_cache.as_mut_ptr(), instanceof_cache: caches.instanceof_cache.as_ptr(),
             map_proto_shape: 0, map_set_slot: 0, iter_proto_clean_epoch: 0,
             ta_subarray_clean_epoch: 0,
-            uint8_array_proto: HeapPtr32::NULL,
-            int32_array_proto: HeapPtr32::NULL,
-            float64_array_proto: HeapPtr32::NULL,
+            uint8_array_proto: HeapPtr32::NULL, int32_array_proto: HeapPtr32::NULL, float64_array_proto: HeapPtr32::NULL,
             #[cfg(feature = "host-async-context")]
             async_context_atom: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_window: [0; 3],
+            #[cfg(feature = "ssa-abi")]
+            aot_edit_rows: core::ptr::null(),
+            #[cfg(ibex_relative_getter)]
+            relative: [0; 24],
             proto_mutation_epoch: 1,
             match_props_shape: 0,
             obj_hash_epoch: 1,
@@ -591,6 +598,8 @@ impl Vm {
             spread_stack_available: None,
             eval_compiler: None,
             profiler: None,
+            #[cfg(feature = "pgo-calls")]
+            call_observer: None,
             locked_down: false,
             resolver_active: false,
             allow_eval: cfg.allow_eval,
@@ -621,6 +630,8 @@ impl Vm {
             nested_rust_depth: 0,
             overdraw_slice_active: false,
             aot_serial: crate::aot_typed_rt::next_serial(),
+            #[cfg(feature = "aot-census")]
+            aot_census: Default::default(),
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
@@ -647,14 +658,9 @@ impl Vm {
             json_trial: None,
             regexp_trial: None,
             regexp_scratch: None,
-            external_natives: cfg
-                .external_natives
-                .into_iter()
-                .map(|(name, func)| crate::host::ExternalNativeEntry {
-                    name: Some(name),
-                    func,
-                })
-                .collect(),
+            external_natives: cfg.external_natives.into_iter().map(|(name, func)| {
+                crate::host::ExternalNativeEntry { name: Some(name), func }
+            }).collect(),
             join: crate::array_generic::JoinState::default(),
             interrupt_handle: None,
             interrupted_abort: false,
@@ -1021,26 +1027,34 @@ impl Vm {
         if self.shapes.sync_to_heap(&mut self.heap).is_ok() {
             return Ok(());
         }
-        self.sync_heap_from_state();
-        if !self.heap.is_poisoned() {
-            let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-            if self.heap.collect_major(&mut self.roots).is_err() {
-                self.state.nursery_ptr = self.heap.nursery_ptr;
-                if self.heap.is_poisoned() {
-                    self.state.nursery_end = self.heap.nursery_ptr;
-                }
-                self.state.status = DISPATCH_OOM;
-                return Err(OutOfMemory);
-            }
-            self.after_gc_caches(prev_minor, prev_major);
+        self.collect_for_aux()?;
+        if self.shapes.sync_to_heap(&mut self.heap).is_ok() {
             self.sync_state_from_heap();
-            if self.shapes.sync_to_heap(&mut self.heap).is_ok() {
-                self.sync_state_from_heap();
-                return Ok(());
-            }
+            return Ok(());
         }
         self.heap.latch_oom();
         self.state.nursery_end = self.state.nursery_ptr;
+        self.state.status = DISPATCH_OOM;
+        Err(OutOfMemory)
+    }
+
+    /// @ref LLP 0013#5 — only at a rooted safepoint, before an auxiliary
+    /// charge. The caller must still check the full charge after collection.
+    #[cold]
+    pub(crate) fn collect_for_aux(&mut self) -> Result<(), OutOfMemory> {
+        self.sync_heap_from_state();
+        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+        if self.heap.collect_major(&mut self.roots).is_ok() {
+            self.after_gc_caches(prev_minor, prev_major);
+            self.sync_state_from_heap();
+            if !self.heap.is_poisoned() {
+                return Ok(());
+            }
+        }
+        self.state.nursery_ptr = self.heap.nursery_ptr;
+        if self.heap.is_poisoned() {
+            self.state.nursery_end = self.heap.nursery_ptr;
+        }
         self.state.status = DISPATCH_OOM;
         Err(OutOfMemory)
     }
@@ -1156,6 +1170,7 @@ impl Vm {
             .max(1024);
         if self.roots.bound_callbacks.len() >= cb_threshold
             || self.shapes.live_dict_shapes >= dict_threshold
+            || self.shapes.shared_pressure(&self.heap)
         {
             let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
             if self.heap.collect_major(&mut self.roots).is_err() {
@@ -1468,21 +1483,6 @@ impl Vm {
             crate::web_apis::finalizers::queue_cleanups(self).map_err(|_| VmError::OutOfMemory)?;
         }
         Ok(cleared)
-    }
-
-    /// Expose a global property on `globalThis` (used by host/tests to inject a `HostCap` or API).
-    pub fn set_global(&mut self, name: &str, val: Value) -> Result<(), VmError> {
-        let atom = self.roots.atoms.intern(name);
-        let g = self.roots.intrinsics.global_obj;
-        object::put_own_prop_unchecked(self, g, atom, val).map_err(|_| VmError::OutOfMemory)
-    }
-
-    pub fn get_global(&mut self, name: &str) -> Value {
-        let Some(atom) = self.roots.atoms.lookup(name) else {
-            return Value::UNDEFINED;
-        };
-        let g = self.roots.intrinsics.global_obj;
-        object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
 }
 

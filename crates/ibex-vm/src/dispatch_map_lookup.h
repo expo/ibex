@@ -21,7 +21,13 @@ IBEX_ALWAYS_INLINE int try_map_key(
     memcpy(&len, cage + entries + OFF_SVA_LEN, 4);
     if (len > cap) return 0;
     const uint32_t *sl = (const uint32_t *)(cage + entries + OFF_SVA_SLOTS);
+#if defined(IBEX_JIT) || defined(__aarch64__)
     uint32_t pos = vm->map_key_slot & ~1u;
+#else
+    /* @ref LLP 0037.000#113 — no previous-slot hint in the portable ABI.
+     * An index still needs a matching key. Misses use the normal lookup. */
+    uint32_t pos = 0;
+#endif
     /* Unsigned bit order admits only nonnegative numbers below 2^28.
      * Negative zero goes through SameValueZero in the general path. */
     if (key < f64_to_u64(268435456.0)) {
@@ -31,7 +37,11 @@ IBEX_ALWAYS_INLINE int try_map_key(
         uint32_t sv = (id << 3) | STAG_SMI;
         if (id * 2u + 1u < len && sl[id * 2u] == sv) pos = id * 2u;
         else if (pos + 1u >= len || sl[pos] != sv) {
+#if defined(IBEX_JIT) || defined(__aarch64__)
             return ibex_probe_map_number(cage, key, bid, map, sl, len, out_res);
+#else
+            return 0;
+#endif
         }
     } else if ((key & PTAG_MASK) != PTAG_STRING || pos + 1u >= len ||
                sl[pos] != ((uint32_t)key | STAG_STRING)) return 0;

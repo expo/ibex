@@ -193,6 +193,8 @@ impl Vm {
                 verified: vec![false; nf],
                 verify_cache: VerifyCache::new(0),
                 preverified: true,
+                #[cfg(feature = "aot-turns")]
+                turn_image: Default::default(),
                 entry_func: inner.entry_func,
                 declared_caps: inner.declared_caps.clone(),
                 #[cfg(feature = "jit")]
@@ -212,6 +214,8 @@ impl Vm {
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
                 jit_loops: None,
+                #[cfg(feature = "ssa-abi")]
+                edit_rows: None,
             },
             ns,
             no,

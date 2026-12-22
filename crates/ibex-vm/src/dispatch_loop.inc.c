@@ -1,5 +1,10 @@
 /* Dispatch body shared by all interpreter entries in dispatch.c. */
     CallFrame *fp = vm->fp;
+    DECLARE_VALUE_PROFILE
+#ifdef IBEX_AOT_CENSUS
+    extern void ibex_census_interpret(VmState *, CallFrame *, const uint8_t *);
+    ibex_census_interpret(vm, fp, ip);
+#endif
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
     FuncExecMeta *frame_meta;
     uint32_t frame_id, frame_size, frame_argc;
@@ -163,6 +168,16 @@ L_call_getter_slow: {
 #else
     TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {
         uint64_t value;
+#ifdef IBEX_VERIFIED_METHODS
+        if (_fm->init_kind == LEAF_RELATIVE_GETTER && budget > 1u && !_fm->aot_fn && !vm->gc_stress) {
+            uint32_t ticks = relative_getter(vm, cage, _fm, _nxt, new_regs, slow_callee, slow_this, &value);
+            if (ticks && budget > ticks) {
+                budget -= ticks;
+                regs[slow_dst] = value;
+                NEXT_AT(slow_ret_ip);
+            }
+        }
+#endif
         if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
             && try_leaf_getter(cage, slow_callee, slow_this, IBEX_GETTER_SOURCE(_fm, _code), &value)) {
             --budget;
@@ -220,9 +235,13 @@ L_call_setter_slow: {
     NEXT_AT(slow_ret_ip);
 }
 L_call_proxy_get_slow: {
-    CallFrame *pnxt = NULL; const uint8_t *pcode = NULL;
-    if (__builtin_expect(ibex_try_push_proxy_get_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, (uint8_t)slow_argc, slow_this, slow_callee, &pnxt, &pcode), 1)) {
+    CallFrame *pnxt = NULL;
+    int pushed = ibex_try_push_proxy_get_frame(vm, cage, fp, regs, ics, slow_ret_ip,
+        slow_dst, (uint8_t)slow_argc, slow_this, slow_callee, budget, &pnxt);
+    if (__builtin_expect(pushed < 0, 0)) return vm->status;
+    if (__builtin_expect(pushed, 1)) {
         FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
+        const uint8_t *pcode = pfm->code;
         if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
             slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
             goto L_call_aot_slow;
@@ -294,6 +313,7 @@ L_call_native_slow: {
                     if (!verify_forward_target(vm, ftgt, fp, ip, budget)) return vm->status;
                     int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
                     if (fk == 1) {
+                        if (slow_ret_ip == ip + OP_LENGTHS[*ip]) fnxt->call_len = OP_LENGTHS[*ip];
                         FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
                         if (__builtin_expect(ffm->aot_fn != NULL, 0)) {
                             slow_aot_fn = ffm->aot_fn; slow_aot_nxt = fnxt; slow_aot_code = fcode;
@@ -333,7 +353,9 @@ L_call_native_slow: {
             }
             case BID_BOUND_CALLBACK: {
                 CallFrame *bnxt = NULL; const uint8_t *bcode = NULL; uint64_t bres = ETAG_UNDEFINED;
-                int bk = ibex_try_bound_fn_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, nf, slow_args, slow_argc, &bnxt, &bcode, &bres);
+                int bk = ibex_try_bound_fn_fast(vm, cage, fp, regs, ics, ip, budget, slow_ret_ip,
+                                                 slow_dst, nf, slow_args, slow_argc, &bnxt, &bcode, &bres);
+                if (bk < 0) return vm->status;
                 if (bk == 1) {
                     FuncExecMeta *bfm = &vm->funcs[bnxt->fn_id];
                     if (__builtin_expect(bfm->aot_fn != NULL, 0)) {
@@ -475,6 +497,17 @@ L_dispatch_native_miss:
     regs[slow_dst] = res; NEXT_AT(slow_ret_ip);
 }
 L_call_aot_slow: {
+#ifdef IBEX_SSA_ABI
+    /* @ref LLP 0037.000#29 — a prepared, still unpaid native call. */
+    if (__builtin_expect(vm->aot_edit_rows != NULL && *ip == OP_CALL2, 0)) {
+        uint32_t pairs = ibex_resume_field_run(vm, fp, slow_aot_nxt, ip, regs, budget);
+        if (pairs) {
+            budget -= 2u * pairs;
+            const uint8_t *header = ip;
+            NEXT_AT(header);
+        }
+    }
+#endif
     uint64_t aot_ret = ETAG_UNDEFINED;
     uint32_t _tb = budget;
     int32_t st = ibex_dispatch_call_aot(vm, fp, slow_aot_nxt, slow_aot_code, slow_aot_fn, &_tb, &aot_ret);

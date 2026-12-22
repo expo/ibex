@@ -1398,3 +1398,5 @@ const uint8_t *ibex_compare_records(VmState *vm, CallFrame *fp, const uint8_t *i
     return ip + (uint8_t)(data >> 8);
 }
 #endif
+
+#include "dispatch_verified_walk.h"

@@ -1,5 +1,9 @@
 //! Literal branches, fresh object initialization, and short string addition.
 
+mod builder;
+mod record;
+mod pop;
+pub(crate) mod search;
 use crate::analyze::{DecodedOp, FuncAnalysis};
 use ibex_bc::ModuleView;
 use std::fmt::Write;
@@ -148,5 +152,26 @@ pub(crate) fn emit_group(out: &mut String, fa: &FuncAnalysis, index: usize) -> O
             Some(index + 3)
         }
         _ => None,
+    }
+}
+
+pub(crate) fn emit_at(
+    out: &mut String,
+    helpers: &mut String,
+    ctx: &crate::emit::EmitCtx<'_>,
+    module: Option<&crate::PreparedModule<'_>>,
+    index: usize,
+    resumes: &mut std::collections::BTreeSet<usize>,
+) -> Option<usize> {
+    match (ctx.fa.insts[index].op, module) {
+        (DecodedOp::LoadUndef(_), _) => pop::emit(out, ctx, index),
+        (DecodedOp::Call { .. }, Some(m)) => builder::emit(out, ctx, m, index)
+            .or_else(|| crate::empty_pair::emit(out, helpers, ctx, m, index)),
+        (DecodedOp::CallThis1 { .. }, Some(m)) => {
+            search::emit(out, helpers, ctx, m, index);
+            None
+        }
+        (DecodedOp::Call1 { .. }, Some(m)) => crate::single_map::emit(out, helpers, ctx, m, index),
+        _ => record::emit(out, ctx, index, resumes).or_else(|| emit_group(out, ctx.fa, index)),
     }
 }

@@ -2,6 +2,9 @@
 use crate::decode::DecodedOp::{self, *};
 
 pub struct Walk {
+    /// Positions of the non-null branch and the unit increment.
+    pub occupied: Option<usize>,
+    pub latch: usize,
     pub bound: u8,
     pub index: u8,
     pub length: u8,
@@ -62,13 +65,15 @@ pub fn recognize<T>(code: &[T], top: usize, read: fn(&T) -> (usize, DecodedOp)) 
     let mut i = forward(top + 1, target)?;
     let (mut entries, mut value) = indexed(i)?;
     let mut state = None;
+    let mut occupied = None;
     if let LoadNull(null) = op(i + 1)? {
-        let JStrictNeq { a, b, .. } = op(i + 2)? else {
+        let JStrictNeq { a, b, target } = op(i + 2)? else {
             return None;
         };
         if null == value || !((a, b) == (value, null) || (a, b) == (null, value)) {
             return None;
         }
+        occupied = forward(i + 2, target);
         state = Some([entries, value, null]);
         i += 3;
         (entries, value) = indexed(i)?;
@@ -114,6 +119,8 @@ pub fn recognize<T>(code: &[T], top: usize, read: fn(&T) -> (usize, DecodedOp)) 
         return None;
     }
     let walk = Walk {
+        latch: i,
+        occupied,
         bound,
         index,
         length,

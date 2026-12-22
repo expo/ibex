@@ -22,7 +22,8 @@ static inline int ibex_tagged_slots(const uint8_t *cage, uint64_t array, uint32_
 }
 static inline uint32_t ibex_nullish_slots(const uint8_t *cage, uint64_t bound, uint64_t states,
                                          uint64_t entries, uint64_t guard, uint64_t index,
-                                         uint32_t budget, int has_state, uint64_t *last) {
+                                         uint32_t budget, int has_state, uint64_t *last,
+                                         int skip_objects, uint64_t except) {
     if (budget <= 1u || guard == ETAG_UNDEFINED || index >= FIRST_TAG_BITS ||
         (bound & PTAG_MASK) != PTAG_OBJECT) return 0;
     const uint8_t *cell = cage + (uint32_t)bound;
@@ -40,8 +41,17 @@ static inline uint32_t ibex_nullish_slots(const uint8_t *cage, uint64_t bound, u
     if (count >= budget) count = budget - 1u;
     if (count > 64u) count = 64u;
     uint32_t n = 0;
-    while (n < count && (!flags || flags[first + n] == SV_NULL) &&
-           (values[first + n] == SV_UNDEFINED || values[first + n] == SV_NULL)) ++n;
+    /* @ref LLP 0037.000#67 — skip the second indexed read only with
+     * a live own object and no observable work on the occupied arm. */
+    while (n < count) {
+        uint32_t flag = flags ? flags[first + n] : SV_NULL;
+        if (flag == SV_NULL) {
+            uint32_t entry = values[first + n];
+            if (entry != SV_UNDEFINED && entry != SV_NULL) break;
+        } else if (last || !skip_objects || (flag & STAG_MASK) != STAG_OBJECT ||
+                   (PTAG_OBJECT | (uint64_t)flag) == except) break;
+        ++n;
+    }
     if (n && last) *last = values[first + n - 1] == SV_NULL ? ETAG_NULL : ETAG_UNDEFINED;
     return n;
 }

@@ -196,7 +196,7 @@ int ibex_try_construct_promise_fast(
     if (efm->aot_fn != NULL) {
         vm->aot_depth++;
         vm->fuel_budget_left = budget;
-        st = efm->aot_fn(vm, efp, &exec_ret);
+        st = IBEX_CALL_AOT(efm->aot_fn, vm, efp, &exec_ret);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
@@ -380,7 +380,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                 if (cfm->aot_fn != NULL && vm->aot_depth < IBEX_AOT_MAX_DEPTH) {
                     vm->aot_depth++;
                     vm->fuel_budget_left = budget;
-                    st = cfm->aot_fn(vm, base_fp, &cb_ret);
+                    st = IBEX_CALL_AOT(cfm->aot_fn, vm, base_fp, &cb_ret);
                     vm->aot_depth--;
                     budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
@@ -1142,7 +1142,7 @@ int ibex_try_iter_next_closure_fast(
     if (cfm->aot_fn != NULL) {
         vm->aot_depth++;
         vm->fuel_budget_left = budget;
-        st = cfm->aot_fn(vm, cfp, &res);
+        st = IBEX_CALL_AOT(cfm->aot_fn, vm, cfp, &res);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT

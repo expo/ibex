@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+linked-regions = ["dep:ibex-vm", "ibex-vm/ssa-abi"]
+
 [dependencies]
+ibex-vm = { path = "../ibex-vm", default-features = false, optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 libc = "0.2"

@@ -6,9 +6,12 @@
  *      for `Array.prototype.sort(50)` with GC-rooted backing arrays (zero Rust FFI per comparison).
  */
 #include "dispatch_abi.h"
+#include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
 #include <math.h>
 #include <string.h>
+
+extern void ibex_slow_array_hof_charge(VmState *vm);
 
 extern int32_t ibex_dispatch_enter(
     VmState *vm,
@@ -27,12 +30,6 @@ extern int ibex_try_fn_call_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
     const uint8_t *ret_ip, uint8_t dst, uint64_t target,
     const uint64_t *call_args, uint32_t call_argc, int is_apply,
-    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
-);
-extern int ibex_try_bound_fn_fast(
-    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
-    const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
-    const uint64_t *call_args, uint32_t call_argc,
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 );
 extern int ibex_try_coll_foreach_fast(
@@ -208,7 +205,7 @@ int ibex_try_proxy_set_fast(
     if (cfm->aot_fn != NULL) {
         vm->aot_depth++;
         vm->fuel_budget_left = budget;
-        rc = cfm->aot_fn(vm, cfp, &trap_res);
+        rc = IBEX_CALL_AOT(cfm->aot_fn, vm, cfp, &trap_res);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
     } else {
@@ -317,7 +314,7 @@ static inline int sort_less(
     if (cfm->aot_fn != NULL) {
         vm->aot_depth++;
         vm->fuel_budget_left = budget;
-        rc = cfm->aot_fn(vm, cfp, &rv);
+        rc = IBEX_CALL_AOT(cfm->aot_fn, vm, cfp, &rv);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
@@ -562,7 +559,9 @@ int ibex_try_array_sort_fast(
     if (__builtin_expect(alen > st_len, 0)) return 0;
 
     /* Zero-bytecode specialized C sort for `(a, b) => a - b` and `(a, b) => a.p - b.p`. */
-    if (ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
+    /* @ref LLP 0037.000#115 — the specialized helper commits its writes
+     * immediately. Use the metered path for a complete traversal block. */
+    if (alen < 1024u && ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
         return 1;
     }
 
@@ -627,6 +626,16 @@ int ibex_try_array_sort_fast(
     CallFrame *prev_entry_fp = vm->entry_fp;
     const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
+    /* The Rust collection phase charges each complete block before any
+     * comparator. Both snapshots now fit, so no retry can double-charge. */
+    for (uint32_t i = 1024u; i <= alen; i += 1024u) {
+        vm->fp = hfp;
+        vm->cur_ip = ret_ip;
+        vm->fuel_budget_left = budget;
+        ibex_slow_array_hof_charge(vm);
+        budget = vm->fuel_budget_left;
+        if (vm->status != DISPATCH_OK) goto L_sort_err;
+    }
 
     /* @ref LLP 0019.003#34-array-sorting — match array_sort.rs. Keep only indices
      * across callbacks, since both values and backing arrays may move. */
@@ -831,7 +840,9 @@ uint64_t ibex_aot_call_native_or_hof(
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
                 int fk;
                 if (nbid == BID_BOUND_CALLBACK) {
-                    fk = ibex_try_bound_fn_fast(vm, cage, caller_fp, caller_fp->regs, NULL, ret_ip, 0u, nf, args, argc, &fnxt, &fcode, &fres);
+                    fk = ibex_try_bound_fn_fast(vm, cage, caller_fp, caller_fp->regs, NULL,
+                        vm->cur_ip, vm->fuel_budget_left, ret_ip, 0u, nf, args, argc, &fnxt, &fcode, &fres);
+                    if (fk < 0) return ETAG_UNDEFINED;
                 } else {
                     uint64_t ftgt = (nbid == BID_REFLECT_APPLY) ? args[0] : this_val;
                     const uint64_t *fargs = (nbid == BID_REFLECT_APPLY) ? (args + 1) : args;
@@ -859,7 +870,7 @@ uint64_t ibex_aot_call_native_or_hof(
                     int32_t cst;
                     if (__builtin_expect(ffm->aot_fn != NULL, 1)) {
                         vm->aot_depth++;
-                        cst = ffm->aot_fn(vm, fnxt, &fres);
+                        cst = IBEX_CALL_AOT(ffm->aot_fn, vm, fnxt, &fres);
                         vm->aot_depth--;
 #ifdef IBEX_JIT
                     } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {

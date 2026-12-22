@@ -10,7 +10,7 @@
 use crate::abi::Pic4;
 use crate::object::read_own_slot;
 use crate::shape::PROP_ACCESSOR;
-use crate::vm::Vm;
+use crate::vm::{Vm, VmError};
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell,
     FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell, ObjectCell, PromiseCell, RegExpCell,
@@ -383,11 +383,27 @@ pub(crate) fn builtin_harden_export_graph(
 }
 
 impl Vm {
+    pub(crate) fn require_frozen_global(&self) -> Result<(), VmError> {
+        let g = self.roots.intrinsics.global_obj;
+        let g_frozen = !g.is_null() && unsafe {
+            let hdr = *(self.heap.ptr_to_raw(g) as *const CellHeader);
+            hdr.is_frozen_cell() || self.shapes.is_frozen(hdr.extra)
+        };
+        if !g_frozen {
+            return Err(VmError::Verify(
+                "multi-package bundle requires frozen globalThis (call lockdown_intrinsics_with_options(true))"
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Clear every inline PIC and `ByVal` cache across all loaded modules.
     ///
     /// Called during lockdown (after in-place `freeze_intrinsic_shape`) so no pre-warmed
     /// `PIC_OWN_INLINE` / `PIC_OWN_OVERFLOW` / `by_val_put` entry can bypass frozen attributes.
     pub fn invalidate_all_pics(&mut self) {
+        self.state.invalidate_relative_getter();
         for m in &mut self.modules {
             for fn_ics in &mut m.ics_storage {
                 fn_ics.fill(Pic4::default());

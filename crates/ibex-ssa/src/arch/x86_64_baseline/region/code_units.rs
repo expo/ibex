@@ -2,7 +2,8 @@
 use super::*;
 
 pub(crate) use crate::arch::code_units::candidate;
-use crate::arch::code_units::{Collect, select};
+use crate::arch::code_units::select;
+use ibex_aot::byte_proof::Collect;
 
 type Location = (Gpr, i32);
 

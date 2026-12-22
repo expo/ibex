@@ -79,7 +79,10 @@ pub struct FeedbackSnapshot {
     pub empty_ics: ibex_aot::analyze::RegSet,
     /// GetLength lacks a bytecode IC slot. Keep its speculative hint tied to one PC.
     pub length_getter: Option<(u32, IcHint)>,
-    /// Monomorphic same-module callee `(call_pc) -> callee_fn_id`.
+    /// @ref LLP 0037.000#18 — sampled edges use the return PC inside SSA.
+    /// Keep them separate from live predictions that can use a deopt-only miss.
+    pub profile_calls: HashMap<u32, u32>,
+    /// Live monomorphic same-module callee keyed by return PC.
     pub mono_callees: HashMap<u32, u32>,
     /// Observed same-module closure `fn_id` inside caller's upvalue `uv_idx` (direct or via `UpvalCell`).
     /// Used for guarded speculative leaf inlining (`GuardClosureFn` + entry-fuel check)!
@@ -169,6 +172,7 @@ impl FeedbackSnapshot {
             inline_pairs: Vec::new(),
             empty_ics: Default::default(),
             length_getter: None,
+            profile_calls: HashMap::new(),
             mono_callees: HashMap::new(),
             upval_closures: HashMap::new(),
             upval_natives: HashMap::new(),
@@ -191,9 +195,11 @@ impl FeedbackSnapshot {
                 snap.ic_hints.insert(slot, IcHint::Cardinality(kind));
             }
         }
-        for (&(caller, end_pc), &(callee, _hits)) in &pgo.mono_calls {
-            if caller == fn_id {
-                snap.mono_callees.insert(end_pc, callee);
+        // The sampler records saved IP minus one. Do not reinterpret
+        // out-of-range data as a wraparound prediction at PC zero.
+        for (&(_, last), &(callee, _)) in pgo.mono_calls.range((fn_id, 0)..=(fn_id, u32::MAX)) {
+            if let Some(post_pc) = last.checked_add(1) {
+                snap.profile_calls.insert(post_pc, callee);
             }
         }
         snap
@@ -240,6 +246,7 @@ impl FeedbackSnapshot {
             inline_pairs: Vec::new(),
             empty_ics: Default::default(),
             length_getter,
+            profile_calls: HashMap::new(),
             mono_callees,
             upval_closures: HashMap::new(),
             upval_natives: HashMap::new(),

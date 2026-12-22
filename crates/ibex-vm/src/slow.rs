@@ -1025,6 +1025,13 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
     }
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
     let saved = vm.push_root(Value(obj_raw));
+    // @ref LLP 0037.000#36 — growing the root stack can exhaust the heap.
+    // Stop before assignment can run guest code or publish a pending setter.
+    if vm.memory_exhausted() {
+        vm.pop_roots(saved);
+        vm.state.status = DISPATCH_OOM;
+        return 1;
+    }
     let is_full = pic_ref.as_ref().is_some_and(|p| {
         p.entries[3].shape_id != 0
             && (p.entries[3].shape_id != crate::fast_paths::PIC_DICT_SENTINEL_SHAPE || p.entries[2].shape_id != 0)

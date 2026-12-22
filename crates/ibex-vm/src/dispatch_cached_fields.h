@@ -90,42 +90,6 @@ static __attribute__((noinline)) const uint8_t *unpack_fields(
     return ip;
 }
 
-/* @ref LLP 0007.019#2.2 — both call paths require a present last element.
- * Leave sparse arrays and observable length changes to normal dispatch. */
-IBEX_ALWAYS_INLINE int pop_array_element(uint8_t *cage, uint32_t off, uint64_t *out) {
-    uint8_t *arr = cage + off;
-    uint64_t header;
-    memcpy(&header, arr, 8);
-    uint32_t meta = (uint32_t)header, len = (uint32_t)(header >> 32), storage;
-    if ((meta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY) return 0;
-    memcpy(&storage, arr + 12, 4);
-    if (!storage) return 0;
-    if (!len) { *out = ETAG_UNDEFINED; return 1; }
-    uint8_t *data = cage + storage;
-    uint32_t initialized;
-    memcpy(&initialized, data + OFF_SVA_LEN, 4);
-    if (len > initialized) return 0;
-    --len;
-    if ((meta >> 16) == 1) {
-        uint8_t *last = data + OFF_SVA_SLOTS + (size_t)len * 4;
-        uint32_t sv;
-        memcpy(&sv, last, 4);
-        if (sv == SV_EMPTY) return 0;
-        *out = unpack_sv(cage, sv);
-        sv = SV_EMPTY;
-        memcpy(last, &sv, 4);
-    } else if ((meta >> 16) == 0) {
-        double value;
-        memcpy(&value, data + OFF_SVA_SLOTS + (size_t)len * 8, 8);
-        *out = f64_to_u64(value);
-    } else {
-        return 0;
-    }
-    memcpy(data + OFF_SVA_LEN, &len, 4);
-    memcpy(arr + 4, &len, 4);
-    return 1;
-}
-
 #ifdef IBEX_JIT
 /* @ref LLP 0007.019#2.2 — no JavaScript and no allocation. A miss
  * must leave the entire call available for normal execution. */

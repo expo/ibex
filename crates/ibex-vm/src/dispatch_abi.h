@@ -19,7 +19,7 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 10u
+#define IBEX_AOT_ABI_VERSION 14u
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
 #define FUNC_FLAG_DERIVED_CTOR (1u << 7)
@@ -155,10 +155,7 @@ typedef struct { uint32_t rhs_props_shape, proto_epoch; uint16_t proto_slot, fla
 struct VmState {
     void *vm_ptr;
     uint8_t *cage_base;
-    uint32_t nursery_ptr;
-    uint32_t nursery_start;
-    uint32_t nursery_end;
-    uint32_t nursery_size;
+    uint32_t nursery_ptr, nursery_start, nursery_end, nursery_size;
     CallFrame *fp;
     CallFrame *frames_base;
     CallFrame *frames_end;
@@ -240,30 +237,29 @@ struct VmState {
     ForInCacheEntry *for_in_cache;
     uint32_t for_in_clean_epoch;
     uint32_t args_cache_epoch, args_iter_sv, args_callee_sv;
-    uint32_t args_shapes[17];
-    uint32_t set_proto_shape;
+    uint32_t args_shapes[17], set_proto_shape;
     uint8_t *str_append_base;
     uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
     uint32_t join_active, nursery_epoch_refs; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache; const InstanceOfEntry *instanceof_cache;
-    uint32_t map_proto_shape, map_set_slot;
-    uint32_t iter_proto_clean_epoch, ta_subarray_clean_epoch;
+    uint32_t map_proto_shape, map_set_slot, iter_proto_clean_epoch, ta_subarray_clean_epoch;
     uint32_t uint8_array_proto, int32_array_proto, float64_array_proto,
         proto_mutation_epoch, match_props_shape, obj_hash_epoch, regexp_split_valid_epoch;
     uint32_t record_box_floor, record_box_end; /* Clear floor before copying raw object fields. */
+#if !defined(IBEX_JIT) && defined(__aarch64__)
+    uint32_t map_key_slot; /* @ref LLP 0037.000#57 — use the alignment gap before the root cursor. */
+#endif
     uint64_t *jit_root_sp, *jit_root_end;
-    const void *const *jit_helpers;
-    const void *const *jit_stubs;
+    const void *const *jit_helpers, *const *jit_stubs;
 #ifdef IBEX_JIT
     IbexAotFn *jit_fns;
     uint16_t *jit_hotness;
     uint32_t jit_depth;
     uint32_t map_key_slot;
     struct JitLoop { IbexAotFn entry; uint32_t header; uint16_t misses, alternate; } *jit_loops;
-#elif defined(__aarch64__)
-    uint32_t map_key_slot;
+
 #endif
     uint64_t concat_keys[2];
     uint32_t concat_results[2];
@@ -303,6 +299,12 @@ struct VmState {
 #endif
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     uint32_t async_context_atom;
+#endif
+#ifdef IBEX_SSA_ABI
+    const struct AotEditRow *aot_edit_rows;
+#endif
+#ifdef IBEX_RELATIVE_PROOF
+    IbexRelativeProof relative;
 #endif
 #ifdef IBEX_WANT_DIRECT_DISPATCH
     struct { uintptr_t start, len, bias; } dispatch_window;
@@ -449,6 +451,8 @@ extern uint32_t ibex_slow_delete_by_id(VmState *vm, uint64_t obj, uint32_t mod_s
 extern uint32_t ibex_slow_delete_by_val(VmState *vm, uint64_t obj, uint64_t key) IBEX_COLD;
 extern uint64_t ibex_slow_new_closure(VmState *vm, uint32_t fn_id, uint32_t num_upvals) IBEX_COLD;
 extern uint64_t ibex_slow_new_closure1(VmState *vm, uint32_t fn_id, uint64_t uv0) IBEX_COLD;
+extern uint32_t ibex_aot_try_checked_method(VmState *, CallFrame *, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t *);
+extern int ibex_aot_try_forward_rest(VmState *vm, CallFrame *fp, uint64_t *out);
 extern uint64_t ibex_slow_new_rest_array(VmState *vm, uint32_t start) IBEX_COLD;
 extern uint64_t ibex_slow_new_cell(VmState *vm, uint64_t init_val) IBEX_COLD;
 extern int32_t ibex_slow_store_cell(VmState *vm, uint64_t cell, uint64_t val) IBEX_COLD;
@@ -723,26 +727,33 @@ IBEX_ALWAYS_INLINE uint32_t pack_sv(VmState *vm, CallFrame *fp, uint8_t **cage_i
     return sv;
 }
 
-IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
-    VmState *vm,
-    CallFrame *caller_fp,
-    CallFrame *nxt,
-    const uint8_t *code,
-    IbexAotFn aot_fn,
-    uint32_t *budget_io,
-    uint64_t *out_ret
+#ifdef IBEX_AOT_CENSUS
+extern int32_t ibex_census_call(IbexAotFn, VmState *, CallFrame *, uint64_t *);
+#define IBEX_CALL_AOT ibex_census_call
+#else
+#define IBEX_CALL_AOT(entry, vm, fp, out) (entry)((vm), (fp), (out))
+#endif
+
+/* A pause at either native entry resumes the prepared callee. */
+IBEX_ALWAYS_INLINE int ibex_charge_native_entry(
+    VmState *vm, CallFrame *nxt, const uint8_t *code, uint32_t *budget_io
 ) {
-    if (__builtin_expect(--(*budget_io) == 0u, 0)) {
-        vm->fp = nxt;
-        vm->cur_ip = code;
-        *budget_io = ibex_slow_budget(vm);
-        if (__builtin_expect(*budget_io == 0u, 0)) {
-            vm->paused_regs = nxt->regs;
-            vm->paused_ics = vm->funcs[nxt->fn_id].ics;
-            vm->fuel_budget_left = 0u;
-            return vm->status;
-        }
-    }
+    if (__builtin_expect(--(*budget_io) != 0u, 1)) return 1;
+    vm->fp = nxt;
+    vm->cur_ip = code;
+    *budget_io = ibex_slow_budget(vm);
+    if (__builtin_expect(*budget_io != 0u, 1)) return 1;
+    vm->paused_regs = nxt->regs;
+    vm->paused_ics = vm->funcs[nxt->fn_id].ics;
+    vm->fuel_budget_left = 0u;
+    return 0;
+}
+
+IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
+    VmState *vm, CallFrame *caller_fp, CallFrame *nxt, const uint8_t *code,
+    IbexAotFn aot_fn, uint32_t *budget_io, uint64_t *out_ret
+) {
+    if (!ibex_charge_native_entry(vm, nxt, code, budget_io)) return vm->status;
     if (__builtin_expect(vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
         vm->fp = caller_fp;
         vm->fuel_budget_left = *budget_io;
@@ -752,7 +763,7 @@ IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
     vm->fp = nxt;
     vm->fuel_budget_left = *budget_io;
     vm->aot_depth++;
-    int32_t st = aot_fn(vm, nxt, out_ret);
+    int32_t st = IBEX_CALL_AOT(aot_fn, vm, nxt, out_ret);
     vm->aot_depth--;
     if (__builtin_expect(st == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;
     *budget_io = vm->fuel_budget_left;
@@ -762,24 +773,10 @@ IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_aot(
 #ifdef IBEX_JIT
 
 IBEX_ALWAYS_INLINE int32_t ibex_dispatch_call_jit(
-    VmState *vm,
-    CallFrame *nxt,
-    const uint8_t *code,
-    IbexAotFn jit_fn,
-    uint32_t *budget_io,
-    uint64_t *out_ret
+    VmState *vm, CallFrame *nxt, const uint8_t *code,
+    IbexAotFn jit_fn, uint32_t *budget_io, uint64_t *out_ret
 ) {
-    if (__builtin_expect(--(*budget_io) == 0u, 0)) {
-        vm->fp = nxt;
-        vm->cur_ip = code;
-        *budget_io = ibex_slow_budget(vm);
-        if (__builtin_expect(*budget_io == 0u, 0)) {
-            vm->paused_regs = nxt->regs;
-            vm->paused_ics = vm->funcs[nxt->fn_id].ics;
-            vm->fuel_budget_left = 0u;
-            return vm->status;
-        }
-    }
+    if (!ibex_charge_native_entry(vm, nxt, code, budget_io)) return vm->status;
     vm->fp = nxt;
     vm->fuel_budget_left = *budget_io;
     vm->jit_depth++;
@@ -1120,11 +1117,7 @@ IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t t
 }
 
 IBEX_ALWAYS_INLINE int inline_pic_get_proto_synth(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint32_t synth_sh,
-    const Pic4 *pic,
-    uint64_t *out_val
+    const VmState *vm, const uint8_t *cage, uint32_t synth_sh, const Pic4 *pic, uint64_t *out_val
 ) {
     const PicEntry *e = pic->entries;
     if (__builtin_expect(e->shape_id != synth_sh, 0)) {
@@ -1251,10 +1244,7 @@ IBEX_ALWAYS_INLINE int inline_read_own_slot(
 }
 
 IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
-    const uint8_t *cage,
-    uint32_t props_off,
-    const Pic4 *pic,
-    uint64_t *out_val
+    const uint8_t *cage, uint32_t props_off, const Pic4 *pic, uint64_t *out_val
 ) {
     const uint8_t *po = cage + props_off;
     uint64_t phdr; memcpy(&phdr, po, 8);
@@ -1281,23 +1271,14 @@ extern int ibex_try_has_own_fast(VmState *vm, uint8_t *cage, uint64_t slow_this,
 extern int ibex_jit_coll_lookup(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
 #endif
 extern int ibex_pic_get_obj_non_obj_ool(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t ov,
-    const Pic4 *pic,
-    uint64_t *out_callee
+    const VmState *vm, const uint8_t *cage, uint64_t ov, const Pic4 *pic, uint64_t *out_callee
 );
 extern int ibex_call_dataview_fast_ool(
     const VmState *vm, const uint8_t *cage, uint32_t bid, uint64_t slow_this,
     const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res
 );
 extern int ibex_call_cap_fast_ool(
-    VmState *vm,
-    const uint8_t *nf,
-    uint64_t nhdr,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_res
+    VmState *vm, const uint8_t *nf, uint64_t nhdr, const uint64_t *args, uint32_t argc, uint64_t *out_res
 );
 
 IBEX_ALWAYS_INLINE int inline_pic_get_obj(
@@ -1310,6 +1291,27 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     uint64_t ohdr; memcpy(&ohdr, obj, 8);
     uint32_t meta = (uint32_t)ohdr;
     if (__builtin_expect((meta & 0xffu) != CELL_OBJECT, 0)) {
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
+        /* @ref LLP 0007.019#2.2 — reload the live method from a matching prototype slot.
+         * @ref LLP 0031.007#charge — leave possible stepped fills to the full probe. */
+        const PicEntry *first = pic->entries;
+        uint32_t kind = (uint8_t)meta;
+        if ((kind == CELL_CLOSURE || (kind == CELL_ARRAY && (ohdr >> 32) < 1024u))
+            && first->kind_epoch == ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) {
+            _Static_assert(OFF_CL_PROPS == OFF_ARR_PROPS && OFF_CL_PROTO == OFF_ARR_PROTO, "method receiver layout");
+            uint32_t props, proto, sv;
+            memcpy(&props, obj + OFF_CL_PROPS, 4);
+            memcpy(&proto, obj + OFF_CL_PROTO, 4);
+            if (!props && proto == (kind == CELL_ARRAY ? vm->array_proto : vm->function_proto)
+                && first->shape_id == (kind == CELL_ARRAY ? SYNTH_SHAPE_ARRAY : SYNTH_SHAPE_FUNCTION)) {
+                memcpy(&sv, cage + first->aux_u32 + OFF_OBJ_SLOTS + first->slot * 4u, 4);
+                if ((sv & STAG_MASK) == STAG_OBJECT) {
+                    *out_callee = PTAG_OBJECT | sv;
+                    return 1;
+                }
+            }
+        }
+#endif
         return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
     }
     uint32_t sh = (uint32_t)(ohdr >> 32);

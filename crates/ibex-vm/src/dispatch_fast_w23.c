@@ -500,7 +500,7 @@ int ibex_try_coll_foreach_fast(
         if (cfm->aot_fn != NULL) {
             vm->aot_depth++;
             vm->fuel_budget_left = budget;
-            st = cfm->aot_fn(vm, cb_fp, &cb_res);
+            st = IBEX_CALL_AOT(cfm->aot_fn, vm, cb_fp, &cb_res);
             vm->aot_depth--;
             budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
@@ -854,7 +854,7 @@ int ibex_try_iter_close_closure_fast(
     if (cfm->aot_fn != NULL) {
         vm->aot_depth++;
         vm->fuel_budget_left = budget;
-        st = cfm->aot_fn(vm, cfp, &res);
+        st = IBEX_CALL_AOT(cfm->aot_fn, vm, cfp, &res);
         vm->aot_depth--;
         budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
@@ -1108,7 +1108,7 @@ int ibex_try_array_append_iterable_w24(
         if (nfm->aot_fn != NULL) {
             vm->aot_depth++;
             vm->fuel_budget_left = budget;
-            st = nfm->aot_fn(vm, cfp, &res);
+            st = IBEX_CALL_AOT(nfm->aot_fn, vm, cfp, &res);
             vm->aot_depth--;
             budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT

@@ -1,5 +1,5 @@
 //! @ref LLP 0004#byte-edit-distance-rows — data flow for a unit-cost edit-distance row.
-use crate::{ModuleView, decode::DecodedOp};
+use crate::{ModuleView, Opcode, decode::DecodedOp};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
@@ -293,4 +293,63 @@ pub fn recognize(
         return Some(row);
     }
     None
+}
+
+/// Bytecode loop header and operands to guard in the live frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditRow {
+    pub pc: u32,
+    pub column: u8,
+    pub limit: u8,
+    pub minimum: u8,
+    pub matrix: u8,
+    pub previous: u8,
+    pub current: u8,
+    pub query: u8,
+    pub letter: u8,
+    pub global_ic: u8,
+    pub method_ic: u8,
+}
+
+/// Find the first verified edit-distance loop in a function at build time.
+pub fn find(view: &ModuleView<'_>, fn_id: u32) -> Option<EditRow> {
+    let meta = view.function_meta(fn_id)?;
+    let code = view.function_code(&meta)?;
+    // Skip full liveness analysis for unrelated functions. A match in an
+    // operand byte only costs a redundant analysis.
+    if ![Opcode::StrictNeq, Opcode::PutByVal, Opcode::Call]
+        .iter()
+        .all(|&op| code.contains(&(op as u8)))
+    {
+        return None;
+    }
+    crate::verify_function(view, fn_id).ok()?;
+    let insts = crate::decode::decode_all(code).ok()?;
+    if !crate::decode::distinct_inline_caches(code, &insts) {
+        return None;
+    }
+    // @ref LLP 0037.000#219 — share the proof with the VM's binding
+    // tests without linking a second copy of the runtime into its tests.
+    let ops: Vec<_> = insts.iter().map(|i| crate::liveness::Inst {
+        pc: i.pc, len: i.len, op: i.op,
+    }).collect();
+    let handlers = view.function_handlers(fn_id)?;
+    let (live, _, _) = crate::liveness::compute_liveness(&ops, &handlers, meta.num_regs);
+    (0..ops.len()).find_map(|top| {
+        let code = ops[top..].iter().map(|i| (i.pc, i.op));
+        let row = recognize(view, code, |r| live[top].contains(r))?;
+        Some(EditRow {
+            pc: ops[top].pc.try_into().ok()?,
+            column: row.column,
+            limit: row.limit,
+            minimum: row.minimum,
+            matrix: row.matrix,
+            previous: row.previous,
+            current: row.current,
+            query: row.query,
+            letter: row.letter,
+            global_ic: row.global_ic,
+            method_ic: row.method_ic,
+        })
+    })
 }

@@ -71,6 +71,7 @@ fn compile_c_probe(c_src: &str, name: &str) -> PathBuf {
 
 #[test]
 fn dispatch_abi_h_constants_and_ept_value_helpers_match_verified_rust_cores() {
+    use ibex_vm::abi::aot_kind::*;
     let jit = if cfg!(feature = "jit") { "#define IBEX_JIT 1" } else { "" };
     let c_src = format!(
         r#"
@@ -79,6 +80,22 @@ fn dispatch_abi_h_constants_and_ept_value_helpers_match_verified_rust_cores() {
 #include <stdlib.h>
 {jit}
 #include "dispatch_abi.h"
+
+/* @ref LLP 0037.000#219 — prevent an unrelated classifier from selecting a fast path. */
+_Static_assert(IBEX_AOT_LIMIT == {AOT_LIMIT}, "IBEX_AOT_LIMIT drift");
+_Static_assert(IBEX_INDEXED == {INDEXED}, "IBEX_INDEXED drift");
+_Static_assert(IBEX_STORE_CAPTURE == {STORE_CAPTURE}, "IBEX_STORE_CAPTURE drift");
+_Static_assert(IBEX_READ_ADVANCE == {READ_ADVANCE}, "IBEX_READ_ADVANCE drift");
+_Static_assert(IBEX_MEMO_READ == {MEMO_READ}, "IBEX_MEMO_READ drift");
+_Static_assert(IBEX_WRITE_ADVANCE == {WRITE_ADVANCE}, "IBEX_WRITE_ADVANCE drift");
+_Static_assert(IBEX_ARRAY_RETURN == {ARRAY_RETURN}, "IBEX_ARRAY_RETURN drift");
+_Static_assert(IBEX_REST_APPLY == {REST_APPLY}, "IBEX_REST_APPLY drift");
+_Static_assert(IBEX_RELATIVE_INDEX == {RELATIVE_INDEX}, "IBEX_RELATIVE_INDEX drift");
+_Static_assert(IBEX_NULLISH_SCAN == {NULLISH_SCAN}, "IBEX_NULLISH_SCAN drift");
+_Static_assert(IBEX_APPEND_LEAF == {APPEND_LEAF}, "IBEX_APPEND_LEAF drift");
+_Static_assert(IBEX_APPEND_LOOP == {APPEND_LOOP}, "IBEX_APPEND_LOOP drift");
+_Static_assert(IBEX_RELATIVE_GETTER == {RELATIVE_GETTER}, "IBEX_RELATIVE_GETTER drift");
+_Static_assert(IBEX_AOT_REVERSE_PUSH == {AOT_REVERSE_PUSH}, "IBEX_AOT_REVERSE_PUSH drift");
 
 /* 1. Compile-time _Static_assert parity against Verus-verified Rust value_core & ept_core. */
 _Static_assert(CANONICAL_NAN_BITS == UINT64_C({CANONICAL_NAN_BITS}), "CANONICAL_NAN_BITS drift");

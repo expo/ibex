@@ -5,6 +5,96 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "../clang_profile.rs"]
+mod clang_profile;
+#[path = "../helper_profile.rs"]
+mod helper_profile;
+
+// @ref LLP 0037.000#215 — Rust's profile format follows the compiler
+// that instrumented the staticlib. The final linker can be a different
+// version of Clang. Pull in rustc's own runtime in this pass only.
+fn train_rust(target: &str, c_generation: bool) {
+    println!("cargo:rustc-check-cfg=cfg(ibex_aot_train_rust)");
+    println!("cargo:rerun-if-env-changed=IBEX_AOT_RUST_TRAIN");
+    if env::var("IBEX_AOT_RUST_TRAIN").as_deref() != Ok("1") {
+        return;
+    }
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    assert!(
+        cfg!(all(feature = "ssa-abi", not(feature = "jit")))
+            && matches!(target, "aarch64-apple-darwin" | "x86_64-unknown-linux-gnu")
+            && !c_generation
+            && flags.split('\x1f').any(|f| {
+                let name = f.strip_prefix("-C").unwrap_or(f);
+                name == "profile-generate" || name.starts_with("profile-generate=")
+            }),
+        "IBEX_AOT_RUST_TRAIN needs a separate -Cprofile-generate pass for the AOT runtime on arm64 macOS or x86-64 Linux"
+    );
+    let output = Command::new(env::var_os("RUSTC").unwrap())
+        .args(["--target", target, "--print", "target-libdir"])
+        .output()
+        .expect("cannot find rustc's target library directory");
+    assert!(
+        output.status.success(),
+        "rustc --print target-libdir failed"
+    );
+    let path = String::from_utf8(output.stdout).unwrap();
+    let dir = path.trim_end();
+    let mut archives = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with("libprofiler_builtins-") && name.ends_with(".rlib"));
+    let archive = archives.next().expect("missing rustc profiler_builtins");
+    assert!(
+        archives.next().is_none(),
+        "ambiguous rustc profiler_builtins"
+    );
+    println!("cargo:rerun-if-changed={dir}/{archive}");
+    println!("cargo:rustc-link-search=native={dir}");
+    println!("cargo:rustc-link-lib=static:+verbatim={archive}");
+    println!(
+        "cargo:rustc-env=IBEX_AOT_TRAIN_MARK={}",
+        helper_profile::RUST_TRAIN
+    );
+    println!("cargo:rustc-cfg=ibex_aot_train_rust");
+}
+
+// @ref LLP 0037.000#32 — Clang PGO coalesces the arm64 interpreter's
+// computed-goto tails. Train the helpers and keep the ordinary dispatcher.
+fn isolate_dispatch(
+    build: &mut cc::Build,
+    compiler: &cc::Tool,
+    target: &str,
+    ibex_pgo: bool,
+) -> bool {
+    if target != "aarch64-apple-darwin" || !compiler.is_like_clang() {
+        return false;
+    }
+    let mut inherited = false;
+    for arg in compiler.args() {
+        let Some(arg) = arg.to_str() else { continue };
+        match arg.split('=').next() {
+            Some("-fcoverage-mapping") => return false,
+            Some(
+                "-fprofile-instr-generate"
+                | "-fprofile-generate"
+                | "-fprofile-instr-use"
+                | "-fprofile-use",
+            ) => inherited = true,
+            _ => {}
+        }
+    }
+    if inherited {
+        // cc appends environment flags after .flag(). Put the overrides
+        // last in the most specific CFLAGS, only for this translation unit.
+        let key = format!("CFLAGS_{target}");
+        let mut flags = env::var_os(&key).unwrap_or_default();
+        flags.push(" -fno-profile-instr-generate -fno-profile-generate -fno-profile-instr-use");
+        build.set_envs_snapshot(env::vars_os().chain([(key.into(), flags)]));
+    }
+    ibex_pgo || inherited
+}
+
 // @ref LLP 0001#3.4 — both native routers use the existing C builtin IDs.
 // Emit one invocation per declaration. The C compiler supplies the values.
 fn generate_builtin_ids() -> String {
@@ -52,7 +142,10 @@ fn generate_isa_header() -> String {
     let _ = writeln!(out, "#  define IBEX_ISA_UNUSED");
     let _ = writeln!(out, "#endif\n");
 
-    let _ = writeln!(out, "static const uint8_t OP_LENGTHS[256] IBEX_ISA_UNUSED = {{");
+    let _ = writeln!(
+        out,
+        "static const uint8_t OP_LENGTHS[256] IBEX_ISA_UNUSED = {{"
+    );
     for row in 0..16 {
         let _ = write!(out, "   ");
         for col in 0..16 {
@@ -106,6 +199,13 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_arm64_templates.h");
     println!("cargo:rerun-if-changed=src/dispatch_loop.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_actions.inc.c");
+    println!("cargo:rerun-if-changed=src/dispatch_values.h");
+    println!("cargo:rerun-if-changed=src/dispatch_turn.h");
+    println!("cargo:rerun-if-changed=src/dispatch_turn.c");
+    println!("cargo:rerun-if-changed=src/dispatch_edit_row.h");
+    println!("cargo:rerun-if-changed=src/dispatch_edit_band.h");
+    println!("cargo:rerun-if-changed=src/dispatch_map_prefix.h");
+    println!("cargo:rerun-if-changed=src/dispatch_edit_distance.h");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_native_table.h");
     println!("cargo:rerun-if-changed=src/dispatch_string_unit.h");
@@ -117,6 +217,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_numeric_memo.h");
     println!("cargo:rerun-if-changed=src/dispatch_distance.h");
     println!("cargo:rerun-if-changed=src/dispatch_append.h");
+    println!("cargo:rerun-if-changed=src/dispatch_append_run.h");
+    println!("cargo:rerun-if-changed=src/dispatch_aot_methods.h");
+    println!("cargo:rerun-if-changed=src/dispatch_verified_walk.h");
     println!("cargo:rerun-if-changed=src/dispatch_cached_fields.h");
     println!("cargo:rerun-if-changed=src/dispatch_index_path.h");
     println!("cargo:rerun-if-changed=src/dispatch_numeric.h");
@@ -128,13 +231,14 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_methods.h");
     println!("cargo:rerun-if-changed=src/dispatch_transfer.h");
     println!("cargo:rerun-if-changed=src/dispatch_ascii_prefix.h");
-    println!("cargo:rerun-if-changed=src/dispatch_edit_row.h");
     println!("cargo:rerun-if-changed=src/dispatch_interval.h");
     println!("cargo:rerun-if-changed=src/dispatch_nullish.h");
     println!("cargo:rerun-if-changed=src/dispatch_record_diff.h");
     println!("cargo:rerun-if-changed=src/dispatch_copy.h");
     println!("cargo:rerun-if-changed=src/dispatch_map_lookup.h");
     println!("cargo:rerun-if-changed=src/dispatch_key_filter.h");
+    println!("cargo:rerun-if-changed=src/dispatch_relative.h");
+    println!("cargo:rerun-if-changed=src/dispatch_map_method.h");
     println!("cargo:rerun-if-changed=src/dispatch_assign.h");
     println!("cargo:rerun-if-changed=src/dispatch_coll.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_extra.c");
@@ -192,6 +296,17 @@ fn main() {
     // Prefer clang so we get fast computed-goto register allocation on dispatch.c.
     // @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — single C dispatch kernel with portable switch fallback
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    // @ref LLP 0037.000#95 — C and Rust must agree on the optional weak
+    // cache at the tail of the state. The JIT never carries these offsets.
+    println!("cargo:rustc-check-cfg=cfg(ibex_relative_getter)");
+    let relative_linux = cfg!(all(feature = "aot-relative", not(feature = "jit")))
+        && target_arch == "x86_64"
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    if relative_linux || (cfg!(not(feature = "jit")) && target_arch == "aarch64"
+        && env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple"))
+    {
+        println!("cargo:rustc-cfg=ibex_relative_getter");
+    }
     let target_triple = env::var("TARGET").unwrap_or_default();
     let target_cc_var = format!("CC_{}", target_triple.replace('-', "_"));
     let explicit_cc = env::var(&target_cc_var).or_else(|_| env::var("CC")).ok();
@@ -210,6 +325,7 @@ fn main() {
         }
     }
     let compiler = base.get_compiler();
+    clang_profile::configure(&mut base, &compiler, &target_triple);
     // Even the switch handlers use GNU builtins and aligned types.
     if compiler.is_like_msvc() && !compiler.is_like_clang_cl() {
         eprintln!(
@@ -242,7 +358,7 @@ fn main() {
         println!("cargo:rerun-if-changed={use_path}");
     }
 
-    let configure_common = |build: &mut cc::Build, opt_flag: &str| {
+    let configure_plain = |build: &mut cc::Build, opt_flag: &str| {
         build.include(&out_dir);
         build.flag_if_supported(gnu(opt_flag));
         build.flag_if_supported(gnu("-ffp-contract=off"));
@@ -289,6 +405,26 @@ fn main() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");
         }
+        if cfg!(feature = "ssa-abi") {
+            build.define("IBEX_SSA_ABI", "1");
+        }
+        if cfg!(feature = "aot-turns") {
+            build.define("IBEX_AOT_TURNS", "1");
+        }
+        // @ref LLP 0037.000#139 — only the linked, non-JIT x86-64
+        // Linux runtime opts into the portable method checks.
+        if cfg!(all(feature = "aot-checked-methods", not(feature = "jit")))
+            && target_arch == "x86_64"
+            && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        {
+            build.define("IBEX_AOT_CHECKED_METHODS", "1");
+            if relative_linux {
+                build.define("IBEX_AOT_RELATIVE", "1");
+            }
+        }
+        if cfg!(feature = "aot-census") {
+            build.define("IBEX_AOT_CENSUS", "1");
+        }
         if env::var_os("CARGO_FEATURE_JIT").is_some() {
             // @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — opt-in runtime JIT hooks
             build.define("IBEX_JIT", "1");
@@ -303,20 +439,60 @@ fn main() {
             build.flag_if_supported(gnu("-Wno-parentheses-equality"));
             build.flag_if_supported(gnu("-Wno-unused-function"));
         }
+    };
+    let configure_common = |build: &mut cc::Build, opt_flag: &str| {
+        configure_plain(build, opt_flag);
         if let Some(ref gen_path) = pgo_gen {
             if gen_path.ends_with(".profraw") {
                 build.flag(format!("-fprofile-instr-generate={gen_path}"));
             } else {
-                build.flag(format!("-fprofile-instr-generate={gen_path}/c-%p-%m.profraw"));
+                build.flag(format!(
+                    "-fprofile-instr-generate={gen_path}/c-%p-%m.profraw"
+                ));
             }
         } else if let Some(ref use_path) = pgo_use {
             build.flag(format!("-fprofile-instr-use={use_path}"));
             build.flag_if_supported(gnu("-Wno-profile-instr-unprofiled"));
-            build.flag_if_supported(gnu("-Wno-profile-instr-out-of-date"));
         }
     };
 
+    // @ref LLP 0037.000#59 — leave dispatch native, import compact helpers into offline shards.
+    println!("cargo:rerun-if-env-changed=IBEX_AOT_THINLTO");
+    // @ref LLP 0037.000#191 — train the helper translation units with
+    // the guest. Keep the dispatcher and weak turn descriptor native.
+    println!("cargo:rerun-if-env-changed=IBEX_AOT_HELPER_PROFILE");
+    let program = env::var_os("IBEX_AOT_HELPER_PROFILE").map(PathBuf::from);
+    train_rust(
+        &target_triple,
+        pgo_gen.is_some() || program.as_deref() == Some(std::path::Path::new("generate")),
+    );
+    if let Some(path) = &program {
+        assert!(
+            cfg!(all(feature = "ssa-abi", not(feature = "jit")))
+                && matches!(
+                    target_triple.as_str(),
+                    "aarch64-apple-darwin" | "x86_64-unknown-linux-gnu"
+                )
+                && opt_level == "3"
+                && compiler.is_like_clang()
+                && env::var("IBEX_AOT_THINLTO").as_deref() != Ok("1")
+                && pgo_gen.is_none(),
+            "IBEX_AOT_HELPER_PROFILE needs a release Clang AOT runtime on arm64 macOS or x86-64 Linux"
+        );
+        if path.as_os_str() != "generate" {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let thin = cfg!(feature = "ssa-abi")
+        && !cfg!(feature = "jit")
+        && target_triple == "aarch64-apple-darwin"
+        && opt_level == "3"
+        && compiler.is_like_clang()
+        && env::var("IBEX_AOT_THINLTO").as_deref() == Ok("1");
     let add_helpers = |build: &mut cc::Build| {
+        if cfg!(feature = "aot-turns") && program.is_none() {
+            build.file("src/dispatch_turn.c");
+        }
         build.file("src/dispatch_native.c");
         build.file("src/dispatch_coll.c");
         build.file("src/dispatch_fast_extra.c");
@@ -327,11 +503,26 @@ fn main() {
         build.file("src/dispatch_fast_w23.c");
         build.file("src/dispatch_fast_w25.c");
         build.file("src/dispatch_fast_w26.c");
-        build.file("src/dispatch_aot_helpers.c");
+        if !thin {
+            build.file("src/dispatch_aot_helpers.c");
+        }
     };
     let mut build = base.clone();
+    let ibex_pgo = pgo_gen.is_some() || pgo_use.is_some();
+    let separate = isolate_dispatch(&mut build, &compiler, &target_triple, ibex_pgo);
     build.file("src/dispatch.c");
-    configure_common(&mut build, "-O3");
+    // @ref LLP 0037.000#33 — instrument only the offline training interpreter.
+    if cfg!(feature = "pgo-calls") {
+        build.define("IBEX_PGO_CALLS", "1");
+    }
+    if cfg!(feature = "pgo-values") {
+        build.define("IBEX_PGO_VALUES", "1");
+    }
+    if separate {
+        configure_plain(&mut build, "-O3");
+    } else {
+        configure_common(&mut build, "-O3");
+    }
     if is_size_profile {
         build.compile("ibex_dispatch");
         let mut helpers = base.clone();
@@ -384,19 +575,63 @@ fn main() {
                     env::var("CARGO_CFG_TARGET_OS").as_deref(),
                     Ok("android" | "ios")
                 );
-            if compiler.is_like_clang()
+            let keep_tails = compiler.is_like_clang()
                 && (target_triple == "aarch64-apple-darwin" || mobile_interpreter)
                 && opt_level == "3"
-                && pgo_gen.is_none()
-                && pgo_use.is_none()
+                && (!ibex_pgo || separate)
                 && build.is_flag_supported(KEEP_TAILS).unwrap_or(false)
-                && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
-            {
-                build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
-                // @ref LLP 0001#3.4 — avoid extra calls on hot dispatch and helper paths.
-                if target_triple == "aarch64-apple-darwin" && env::var_os("CARGO_FEATURE_JIT").is_some() {
-                    build.flag_if_supported("-mno-outline");
+                && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false);
+            let layout = |unit: &mut cc::Build| {
+                if keep_tails {
+                    unit.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+                    if target_triple == "aarch64-apple-darwin"
+                        && env::var_os("CARGO_FEATURE_JIT").is_some()
+                    {
+                        unit.flag_if_supported("-mno-outline");
+                    }
                 }
+            };
+            layout(&mut build);
+            if thin {
+                let mut compact = base.clone();
+                configure_common(&mut compact, "-O3");
+                layout(&mut compact);
+                compact.file("src/dispatch_aot_helpers.c").flag("-flto=thin");
+                build.objects(compact.compile_intermediates());
+            }
+            if let Some(profile) = &program {
+                let mut helpers = base.clone();
+                add_helpers(&mut helpers);
+                configure_plain(&mut helpers, "-O3");
+                layout(&mut helpers);
+                let input = (profile.as_os_str() != "generate").then_some(profile.as_path());
+                let stamp = helper_profile::stamp(input).expect("read helper profile");
+                let mark = out_dir.join("ibex_helper_profile.c");
+                fs::write(&mark, format!(
+                    r#"__attribute__((used,visibility("hidden"))) const char ibex_helper_profile[] = "{stamp}";"#
+                )).expect("write helper profile identity");
+                build.file(mark);
+                if cfg!(feature = "aot-turns") {
+                    build.file("src/dispatch_turn.c");
+                }
+                if let Some(file) = input {
+                    helpers
+                        .flag("-flto=thin")
+                        .flag(format!("-fprofile-use={}", file.display()))
+                        .flag("-Werror=profile-instr-out-of-date")
+                        .flag("-Werror=backend-plugin");
+                } else {
+                    helpers.flag("-fprofile-generate");
+                }
+                build.objects(helpers.compile_intermediates());
+            } else if separate {
+                let mut helpers = base.clone();
+                add_helpers(&mut helpers);
+                configure_common(&mut helpers, "-O3");
+                layout(&mut helpers);
+                build.objects(helpers.compile_intermediates());
+            } else {
+                add_helpers(&mut build);
             }
             // @ref LLP 0001#3.4 — use direct threading only with the
             // ARM64 interpreter. Both entries share the same C helpers.
@@ -416,7 +651,6 @@ fn main() {
                     build.define("IBEX_NATIVE_LEAVES", "1");
                 }
             }
-            add_helpers(&mut build);
         }
         build.compile("ibex_dispatch");
     }

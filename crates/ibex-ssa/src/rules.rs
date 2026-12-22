@@ -1,6 +1,6 @@
 //! Declarative algebraic, NaN-box cancellation, constant-folding, and `i32` narrowing rules
-//! (`LLP 0029` §4/§5 — every rule below corresponds 1-to-1 with a theorem in
-//! `formal/IbexFormal/JitOpt.lean` and an SMT-LIB2 obligation in `formal/z3/jit_rules.smt2`).
+//! (`LLP 0029` §4/§5). Selected rules have models in `formal/IbexFormal/JitOpt.lean`
+//! and `formal/z3/jit_rules.smt2`. Unsigned widening is tested in `build/unsigned_tests.rs`.
 //!
 //! @ref LLP 0029#5-verification-along-the-way-honest-tcb--continuous-formalsymbolic-checks — declarative rewrite rules
 
@@ -155,9 +155,9 @@ fn simplify_trivial_block_params(hir: &mut HirFunction, idom: &[Option<usize>], 
 
 /// Apply declarative SSA rewrite rules until fixpoint (bounded at 6 iterations).
 ///
-/// Proved sound in `formal/IbexFormal/JitOpt.lean` & `formal/z3/jit_rules.smt2`:
+/// Key rewrites include
 /// 1. `GuardNum(BoxF64(x)) -> x` (IEEE-754 canonical NaN / `-0.0` preserving: `BoxF64` produces `< FIRST_TAG_BITS`)
-/// 2. `F64ToI32(I32ToF64(x)) -> x` (every `i32` embeds losslessly in `f64` and round-trips through `ToInt32`)
+/// 2. `F64ToI32(I32ToF64(x)) -> x` and `F64ToI32(U32ToF64(x)) -> x` (both embed exactly and retain the low word)
 /// 3. `I32Bin(BitOr, x, ConstI32(0)) -> x` (`x | 0 == x` on `i32`)
 /// 4. `I32Bin(BitXor, x, ConstI32(0)) -> x` (`x ^ 0 == x` on `i32`)
 /// 5. `I32Bin(BitAnd, x, ConstI32(-1)) -> x` (`x & -1 == x` on `i32`)
@@ -376,7 +376,11 @@ pub(crate) fn run_with_dominators(
                     }
                 }
                 HirOp::GuardIndex { val: inner, .. } | HirOp::F64ToI32(inner) => match hir.inst(inner).op {
-                    HirOp::I32ToF64(x) => {
+                    // ToInt32 retains the low word. GuardIndex must still
+                    // reject unsigned property keys beyond i32::MAX.
+                    HirOp::I32ToF64(x) | HirOp::U32ToF64(x)
+                        if matches!(hir.insts[idx].op, HirOp::F64ToI32(_))
+                            || matches!(hir.inst(inner).op, HirOp::I32ToF64(_)) => {
                         replace[val.0 as usize] = Some(x);
                         hir.insts[idx].dead = true;
                         changed = true;
@@ -592,9 +596,14 @@ pub(crate) fn run_with_dominators(
                         changed = true;
                     }
                 }
-                HirOp::I32ToF64(inner) => {
+                HirOp::I32ToF64(inner) | HirOp::U32ToF64(inner) => {
                     if let HirOp::ConstI32(iv) = hir.inst(inner).op {
-                        hir.insts[idx].op = HirOp::ConstF64((iv as f64).to_bits());
+                        let num = if matches!(hir.insts[idx].op, HirOp::U32ToF64(_)) {
+                            f64::from(iv as u32)
+                        } else {
+                            f64::from(iv)
+                        };
+                        hir.insts[idx].op = HirOp::ConstF64(num.to_bits());
                         hir.insts[idx].ty = ValueType::UNBOXED_F64;
                         changed = true;
                     }

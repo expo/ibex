@@ -14,7 +14,7 @@ use ibex_bc::{ExceptionHandler, FunctionMeta, ModuleView, Opcode, decode_inst};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use ibex_bc::liveness::{Inst, RegSet, RegSetIter, op_use_def};
-pub(crate) use ibex_bc::liveness::op_normal_succs;
+pub use ibex_bc::liveness::op_normal_succs;
 use ibex_bc::liveness::compute_liveness;
 
 /// Maximum single-function bytecode length eligible for AOT C emission. Larger synthetic
@@ -186,6 +186,8 @@ pub enum Start {
 pub struct FuncAnalysis {
     pub fn_id: u32,
     pub meta: FunctionMeta,
+    /// Closure slot kinds proven by module verification. Empty for independent analyses.
+    pub(crate) upval_demands: ibex_bc::UpvalDemands,
     pub insts: Vec<Inst>,
     pub label_pcs: BTreeSet<usize>,
     /// Real CFG jump and exception-handler target PCs (excluding synthetic
@@ -445,6 +447,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         && insts.len() <= 16;
 
     let mut fa = FuncAnalysis {
+        upval_demands: ibex_bc::UpvalDemands::EMPTY,
         fn_id,
         meta,
         insts,

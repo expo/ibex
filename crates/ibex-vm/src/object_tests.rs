@@ -135,6 +135,42 @@ fn check_cached_calls(src: &str, answer: f64, lockdown: bool) {
 }
 
 #[test]
+fn array_and_closure_calls_recheck_the_prototype_slot_and_own_properties() {
+    // @ref LLP 0007.019#2.2 — the method can change without changing the receiver.
+    let src = r#"
+        const array = [], fn = function() {};
+        function useArray(a) { return a.read(3) }
+        function useFunction(f) { return f.read(3) }
+        function check(value) {
+            if (useArray(array) !== value || useFunction(fn) !== value) throw value;
+        }
+        Array.prototype.read = Function.prototype.read = x => x;
+        check(3); check(3);
+        Array.prototype.read = Function.prototype.read = x => x + 1;
+        check(4);
+        array.read = fn.read = x => x + 2;
+        check(5);
+        delete array.read; delete fn.read;
+        let calls = 0;
+        for (const proto of [Array.prototype, Function.prototype]) {
+            Object.defineProperty(proto, "read", { get() {
+                ++calls;
+                return function(x) { return this === array || this === fn ? x + 3 : -1 };
+            }});
+        }
+        check(6);
+        if (calls !== 2) throw "getter count";
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.run_module(code).unwrap();
+}
+
+#[test]
 fn literal_branches_preserve_string_values_and_backedge_fuel() {
     // @ref LLP 0001#3.4 — cached strings compare by value. A backward jump still pays its tick.
     let src = r#"
@@ -1250,4 +1286,47 @@ fn freezing_dense_and_sparse_arrays_preserves_descriptors_and_trap_entry() {
         globalThis.answer = reads;
     "#;
     check_cached_calls(src, 24.0, true);
+}
+// @ref LLP 0037.000#211 — a shared deletion arms one collection.
+// A live set above the floor must not force GC at every allocation.
+#[cfg(feature = "aot-small-dict")]
+#[test]
+fn shared_deletion_pressure() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    let code = ibex_compile::compile_source(
+        "const o={x:1}; delete o.x; o.keep=9; globalThis.held=o;",
+        &Default::default(),
+    ).unwrap();
+    for _ in 0..2 {
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.shapes.shared_delete_target, usize::MAX);
+        vm.run_module(code.clone()).unwrap();
+        let target = vm.shapes.shared_delete_target;
+        assert!(target >= 12 * 1024 * 1024 && target != usize::MAX);
+        assert!(!vm.shapes.shared_pressure(&vm.heap));
+        // Model hitting the old-space limit without growing a large heap
+        // in the stress suite. Another deletion cannot move this limit.
+        let occupied = vm.heap.old_space_usage().0;
+        vm.shapes.shared_delete_target = occupied;
+        vm.shapes.shared_delete(&vm.heap);
+        assert_eq!(vm.shapes.shared_delete_target, occupied);
+        assert_eq!(vm.shapes.shared_pressure(&vm.heap), !vm.heap.gc_stress);
+        let before = vm.heap.major_gcs;
+        if vm.heap.gc_stress {
+            vm.collect_major().unwrap();
+        }
+        for _ in 0..2 {
+            let proto = vm.roots.intrinsics.object_proto;
+            alloc_object_with_proto(&mut vm, proto, 1).unwrap();
+            assert_eq!(vm.heap.major_gcs, before + 1);
+            assert_eq!(vm.shapes.shared_delete_target, usize::MAX);
+        }
+        let check = ibex_compile::compile_source(
+            "if(held.keep!==9 || 'x' in held)throw 1;",
+            &Default::default(),
+        ).unwrap();
+        vm.run_module(check).unwrap();
+        vm.shapes.shared_delete(&vm.heap);
+    }
 }

@@ -2,7 +2,11 @@
 //!
 //! @ref LLP 0014.001#24-hardened-ibex3--ibex3c-clis — stdin/stdout piping, --diagnostics-json, --admit, limits
 
+mod aot_inspect;
+mod aot_report;
 mod feedback;
+mod ssa_aot;
+mod typed_turn;
 mod ibx_cli;
 mod ibx_init;
 mod ibx_test;
@@ -22,7 +26,7 @@ use ibex_compile::{
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed|--aot=ssa] [--emit-obj <out.o> [--aot-inspect <new-dir>] [--aot-unit <name> --apple-target <macos|ios|ios-simulator>:<major.minor>]] [--target-cpu <cpu>] [--aot-select all|auto|observed|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
   ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
 
@@ -45,9 +49,13 @@ struct Arguments {
     aot_size: bool,
     ssa_aot: bool,
     emit_obj: Option<PathBuf>,
+    aot_inspect: Option<PathBuf>,
+    aot_unit: Option<String>,
+    apple_target: Option<ibex_ssa::driver_obj::AppleTarget>,
     target_cpu: Option<String>,
     aot_select: Option<PathBuf>,
     aot_feedback: Option<PathBuf>,
+    machine_profile: Option<ibex_aot::MachineProfile>,
     aot_text_budget_kb: Option<u64>,
     aot_text_report: bool,
     aot_report: bool,
@@ -78,9 +86,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut aot_size = false;
     let mut ssa_aot = false;
     let mut emit_obj = None;
+    let mut aot_inspect = None;
+    let mut aot_unit = None;
+    let mut apple_target = None;
     let mut target_cpu = None;
     let mut aot_select = None;
     let mut aot_feedback = None;
+    let mut machine_profile = None;
     let mut aot_text_budget_kb = None;
     let mut aot_text_report = false;
     let mut aot_report = false;
@@ -111,9 +123,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     aot_size: false,
                     ssa_aot: false,
                     emit_obj: None,
+                    aot_inspect: None,
+                    aot_unit: None,
+                    apple_target: None,
                     target_cpu: None,
                     aot_select: None,
                     aot_feedback: None,
+                    machine_profile: None,
                     aot_text_budget_kb: None,
                     aot_text_report: false,
                     aot_report: false,
@@ -200,7 +216,30 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 aot = true;
                 ssa_aot = true;
             }
+            Some("--aot-unit") => {
+                let name = args.next().ok_or("--aot-unit requires a name")?;
+                let name = name.into_string().map_err(|_| "invalid --aot-unit name")?;
+                if aot_unit.replace(name).is_some() {
+                    return Err("--aot-unit specified twice".into());
+                }
+            }
+            Some("--apple-target") => {
+                let target = args.next().ok_or("--apple-target requires a platform:version")?;
+                let target = target.to_str().ok_or("invalid --apple-target")?.parse()?;
+                if apple_target.replace(target).is_some() {
+                    return Err("--apple-target specified twice".into());
+                }
+            }
+            Some("--aot-inspect") => {
+                let dir = args.next().ok_or("--aot-inspect requires a new directory")?;
+                if aot_inspect.replace(PathBuf::from(dir)).is_some() {
+                    return Err("--aot-inspect specified twice".into());
+                }
+            }
             Some("--emit-obj") => {
+                if emit_obj.is_some() {
+                    return Err("--emit-obj specified twice".into());
+                }
                 emit_obj = Some(PathBuf::from(
                     args.next().ok_or("--emit-obj requires an output .o path")?,
                 ));
@@ -226,6 +265,17 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 aot_select = Some(PathBuf::from(
                     args.next().ok_or("--aot-select requires a manifest path")?,
                 ));
+            }
+            Some(mode @ ("--aot-profile-generate" | "--aot-profile-use")) => {
+                if machine_profile.is_some() {
+                    return Err("choose one AOT profile phase".into());
+                }
+                machine_profile = Some(if mode == "--aot-profile-generate" {
+                    ibex_aot::MachineProfile::Generate
+                } else {
+                    let path = args.next().ok_or("--aot-profile-use requires a .profdata path")?;
+                    ibex_aot::MachineProfile::Use(path.into())
+                });
             }
             Some("--aot-feedback") => {
                 if aot_feedback.is_some() {
@@ -274,6 +324,42 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         }
     }
     let input = input.ok_or("missing input file")?;
+    let observed = aot_select.as_deref() == Some(std::path::Path::new("observed"));
+    if observed && aot_feedback.is_none() {
+        return Err("--aot-select observed requires --aot-feedback".into());
+    }
+    if (observed || machine_profile.is_some())
+        && (!aot || ssa_aot || aot_size || emit_obj.is_some() || ubsan || emit_c.is_some()
+            || aot_text_report || aot_text_budget_kb.is_some() || aot_select.is_some() && !observed)
+    {
+        return Err("offline AOT profiles require --aot speed output with default or observed selection and no text budget, --emit-c or --ubsan".into());
+    }
+    if aot_unit.is_some() || apple_target.is_some() {
+        if aot_unit.is_none() || apple_target.is_none() || emit_obj.is_none() || aot {
+            return Err("host units require --emit-obj, --aot-unit and --apple-target together, without --aot".into());
+        }
+        // @ref LLP 0037.000#18 — portable call-site predictions do
+        // not select build-host CPU features for a linked Apple unit.
+        if target_cpu.is_some() {
+            return Err("host units target baseline arm64 without --target-cpu".into());
+        }
+    }
+    if let Some(dir) = &aot_inspect {
+        if emit_obj.is_none() {
+            return Err("--aot-inspect requires --emit-obj".into());
+        }
+        if dir.file_name().is_none() || [&emit_obj, &output, &emit_dts].into_iter()
+            .flatten().any(|path| path.starts_with(dir))
+        {
+            return Err("--aot-inspect requires a new directory separate from other outputs".into());
+        }
+    }
+    if emit_obj.is_some() && emit_obj == output {
+        return Err("--emit-obj and -o require distinct output paths".into());
+    }
+    if emit_obj.is_some() && (aot && !ssa_aot || emit_c.is_some()) {
+        return Err("--emit-obj requires SSA output".into());
+    }
     if aot && output.is_none() {
         return Err("--aot requires -o <output_bin>".into());
     }
@@ -283,15 +369,17 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     if (aot_select.is_some() || aot_feedback.is_some() || aot_text_budget_kb.is_some())
         && !aot
         && emit_c.is_none()
+        && emit_obj.is_none()
         && !aot_text_report
     {
         return Err(
-            "--aot-select, --aot-feedback, and --aot-text-budget-kb require --aot, --emit-c, or --aot-text-report"
+            "--aot-select, --aot-feedback, and --aot-text-budget-kb require --aot, --emit-obj, --emit-c, or --aot-text-report"
                 .into(),
         );
     }
     if output.is_none()
         && emit_c.is_none()
+        && emit_obj.is_none()
         && emit_dts.is_none()
         && !aot_text_report
         && !aot_report
@@ -324,9 +412,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         aot_size,
         ssa_aot,
         emit_obj,
+        aot_inspect,
+        aot_unit,
+        apple_target,
         target_cpu,
         aot_select,
         aot_feedback,
+        machine_profile,
         aot_text_budget_kb,
         aot_text_report,
         aot_report,
@@ -525,6 +617,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         println!("{}", format_boundary_report_json(rep));
         if args.output.is_none()
             && args.emit_c.is_none()
+            && args.emit_obj.is_none()
             && !args.aot_text_report
             && !args.disasm
         {
@@ -534,7 +627,13 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
     let is_auto_select = args.aot_select.as_deref() == Some(std::path::Path::new("auto"));
+    let observed = args.aot_select.as_deref() == Some(std::path::Path::new("observed"));
     let manifest = match args.aot_select {
+        Some(_) if observed => None,
+        Some(ref path) if path == std::path::Path::new("all") => Some(ibex_aot::SelectionManifest {
+            weights: (0..module.header.num_functions).map(|i| (format!("fn#{i}"), 1)).collect(),
+            ..Default::default()
+        }),
         Some(_) if is_auto_select => Some(ibex_aot::auto_select_manifest(&bytes)?),
         Some(ref path) => Some(ibex_aot::load_selection_manifest(path)?),
         None => None,
@@ -547,27 +646,23 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
 
     let stdout_is_ibc =
         !args.aot && args.output.as_deref() == Some(std::path::Path::new("-"));
-    if args.aot_report || args.aot_report_json {
-        if stdout_is_ibc {
-            return Err(
-                "--aot-report/--aot-report-json cannot be combined with `-o -` (stdout carries binary .ibc)"
-                    .to_owned()
-                    .into(),
-            );
-        }
-        let rep = ibex_aot::analyze_module_report(&bytes)?;
-        if args.aot_report_json {
-            println!("{}", rep.to_json());
-        } else {
-            print!("{}", rep.format_text());
-        }
+    if stdout_is_ibc && (args.aot_report || args.aot_report_json || args.aot_text_report) {
+        return Err("AOT reports cannot be combined with `-o -` (stdout carries binary .ibc)".to_owned().into());
     }
 
     let pgo_feedback = match args.aot_feedback {
         Some(ref path) => {
             let fb = ibex_aot::load_pgo_feedback(path)?;
             let mod_hash = ibex_aot::fnv1a64(&bytes);
-            if !fb.matches_hash(mod_hash) {
+            if (observed || args.machine_profile.is_some())
+                && (fb.module_hash == 0 || fb.module_hash != mod_hash)
+            {
+                return Err("offline profiles require guest feedback bound to this module".to_owned().into());
+            }
+            if args.aot_unit.is_some() && fb.module_hash == 0 {
+                eprintln!("ibex3c: warning: ignoring unbound PGO feedback for a linked host unit");
+                None
+            } else if !fb.matches_hash(mod_hash) {
                 eprintln!(
                     "ibex3c: warning: PGO feedback {} hash ({:016x}) does not match module ({:016x}); ignoring feedback",
                     path.display(),
@@ -581,45 +676,74 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         }
         None => None,
     };
+    // @ref LLP 0037.000#40 — select before call and leaf analysis. Unseen functions retain bytecode.
+    let compile_mask = if observed {
+        let fb = pgo_feedback.as_deref()
+            .ok_or_else(|| "--aot-select observed requires --aot-feedback".to_owned())?;
+        Some(fb.observed_mask(module.header.num_functions)?)
+    } else {
+        None
+    };
     let base_emit = ibex_aot::EmitOptions {
+        compile_mask,
         trim_subsystems: args.aot_size,
         pgo_feedback,
         ..ibex_aot::EmitOptions::default()
     };
 
+    let write_ibc = || -> Result<(), String> {
+        let Some(out_ibc) = &args.output else {
+            return Ok(());
+        };
+        if stdout_is_ibc {
+            std::io::stdout()
+                .lock()
+                .write_all(&bytes)
+                .map_err(|e| format!("stdout: {e}"))
+        } else {
+            std::fs::write(out_ibc, &bytes)
+                .map_err(|e| format!("{}: {e}", out_ibc.display()))
+        }
+    };
     if args.ssa_aot || args.emit_obj.is_some() {
         let nf = module.header.num_functions as usize;
-        let target_arch = if args.target_cpu.as_deref() == Some("aarch64") {
-            ibex_ssa::arch::TargetArch::Aarch64
+        use ibex_ssa::{arch::TargetArch, driver_obj::ObjFormat};
+        let target_arch = if args.apple_target.is_some() || args.target_cpu.as_deref() == Some("aarch64") {
+            TargetArch::Aarch64
         } else {
-            ibex_ssa::arch::TargetArch::HOST
+            TargetArch::HOST
         };
         let obj_fmt = match target_arch {
-            ibex_ssa::arch::TargetArch::X86_64 => ibex_ssa::driver_obj::ObjFormat::Elf64X86_64,
-            ibex_ssa::arch::TargetArch::Aarch64 => {
-                if cfg!(target_os = "macos") {
-                    ibex_ssa::driver_obj::ObjFormat::MachOAarch64
-                } else {
-                    ibex_ssa::driver_obj::ObjFormat::Elf64Aarch64
-                }
+            TargetArch::X86_64 => ObjFormat::Elf64X86_64,
+            TargetArch::Aarch64 if args.apple_target.is_some() || cfg!(target_os = "macos") => {
+                ObjFormat::MachOAarch64
             }
+            TargetArch::Aarch64 => ObjFormat::Elf64Aarch64,
         };
-        let mut compiled = Vec::new();
-        for fid in 0..nf as u32 {
-            let snap = match base_emit.pgo_feedback.as_deref() {
-                Some(pgo) => ibex_ssa::snapshot::FeedbackSnapshot::from_pgo(fid, pgo),
-                None => ibex_ssa::snapshot::FeedbackSnapshot::default(),
-            };
-            let cfg = ibex_ssa::CompileConfig {
-                target: target_arch,
-                ..ibex_ssa::CompileConfig::default()
-            };
-            if let Ok(cc) = ibex_ssa::compile_function(&module, fid, &snap, cfg) {
-                compiled.push(cc);
-            }
+        if args.aot_unit.is_some() && aot_inspect::probes().is_some() {
+            return Err("block probes require a standalone object".to_owned().into());
         }
-        let obj_bytes = ibex_ssa::driver_obj::emit_standalone_object(obj_fmt, &bytes, nf, &compiled)
-            .map_err(|e| format!("ssa-obj emit: {e}"))?;
+        let inspect = args.aot_inspect.map(aot_inspect::Bundle::new).transpose()?;
+        let (obj_bytes, mut report) = ssa_aot::compile(
+            &module,
+            obj_fmt,
+            manifest.as_ref(),
+            effective_budget_kb,
+            base_emit.pgo_feedback.as_deref(),
+            inspect.as_ref(),
+            |compiled, rows| match (args.aot_unit.as_deref(), args.apple_target) {
+                (Some(name), Some(target)) => ibex_ssa::driver_obj::emit_apple_unit_with_regions(
+                    name, target, &bytes, nf, compiled, rows,
+                ),
+                _ => ibex_ssa::driver_obj::emit_standalone_object_with_regions(
+                    obj_fmt, &bytes, nf, compiled, rows,
+                ),
+            },
+        )?;
+        let obj_bytes = typed_turn::attach(
+            &module, &mut report, obj_bytes, args.ssa_aot && args.aot_unit.is_none()
+                && args.apple_target.is_none() && inspect.is_none() && aot_inspect::probes().is_none(),
+        )?;
         if let Some(ref obj_path) = args.emit_obj {
             std::fs::write(obj_path, &obj_bytes)
                 .map_err(|e| format!("{}: {e}", obj_path.display()))?;
@@ -656,92 +780,102 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
                 return Err(format!("linker {cc} exited with {status}").into());
             }
         }
+        if !args.aot {
+            write_ibc()?;
+        }
+        if args.disasm && !stdout_is_ibc {
+            print!("{}", ibex_bc::disassemble_module(&module));
+        }
+        warn_unmatched(&report.unmatched_selectors);
+        let print_report = args.aot_report || args.aot_text_report || args.aot_report_json;
+        if print_report || inspect.is_some() {
+            report.unit = args.aot_unit;
+            report.object_sha256 = Some(sha256_hex_bytes(&obj_bytes));
+            if let Some(bundle) = inspect {
+                bundle.finish(&report)?;
+            }
+            if print_report {
+                report.print(args.aot_report_json);
+            }
+        }
         return Ok(());
     }
 
-    if args.aot {
-        let out_bin = args
-            .output
-            .as_ref()
-            .ok_or_else(|| "--aot requires -o <output_bin>".to_owned())?;
-        let aot_opts = ibex_aot::CompileAotOptions {
-            emit_c_path: args.emit_c.clone(),
-            ubsan,
-            target_cpu: args.target_cpu.clone(),
-            optimize_size: args.aot_size,
-            ..ibex_aot::CompileAotOptions::default()
-        };
-        if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
-            // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT CLI
-            let report = ibex_aot::compile_selective_aot_binary_with_emit(
+    let aot_opts = ibex_aot::CompileAotOptions {
+        emit_c_path: args.emit_c.clone(),
+        ubsan,
+        target_cpu: args.target_cpu.clone(),
+        optimize_size: args.aot_size,
+        ..ibex_aot::CompileAotOptions::default()
+    };
+    // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT CLI
+    let selective = manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report;
+    let text = if selective {
+        if args.aot {
+            Some(ibex_aot::compile_selective_aot_binary_with_emit(
                 &bytes,
-                out_bin,
+                args.output.as_deref().ok_or_else(|| "--aot requires -o".to_owned())?,
                 &aot_opts,
                 &base_emit,
                 manifest.as_ref(),
                 effective_budget_kb,
-            )?;
-            for sel in &report.unmatched_selectors {
-                eprintln!("ibex3c: warning: AOT selector \"{sel}\" matched no function in module");
-            }
-            if args.aot_text_report {
-                print!("{}", report.format_report());
-            }
+            )?)
         } else {
-            ibex_aot::compile_aot_binary_with_emit(&bytes, out_bin, &aot_opts, &base_emit)?;
+            Some(ibex_aot::plan_selective_aot(
+                &bytes,
+                manifest.as_ref(),
+                effective_budget_kb,
+                &aot_opts,
+                &base_emit,
+            )?)
         }
     } else {
-        if let Some(ref out_ibc) = args.output {
-            if out_ibc == std::path::Path::new("-") {
-                std::io::stdout()
-                    .lock()
-                    .write_all(&bytes)
-                    .map_err(|e| format!("stdout: {e}"))?;
-            } else {
-                std::fs::write(out_ibc, &bytes)
-                    .map_err(|e| format!("{}: {e}", out_ibc.display()))?;
-            }
+        None
+    };
+    let emit = ibex_aot::EmitOptions {
+        compile_mask: text.as_ref().map(|t| t.compile_mask.clone()).or(base_emit.compile_mask),
+        ..base_emit
+    };
+    if args.aot {
+        if !selective {
+            let output = args.output.as_deref().ok_or_else(|| "--aot requires -o".to_owned())?;
+            ibex_aot::compile_aot_binary_with_profile(
+                &bytes, output, &aot_opts, &emit, args.machine_profile.as_ref(),
+            )?;
         }
-        let selective_report =
-            if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
-                let aot_opts = ibex_aot::CompileAotOptions {
-                    ubsan,
-                    ..ibex_aot::CompileAotOptions::default()
-                };
-                Some(ibex_aot::plan_selective_aot(
-                    &bytes,
-                    manifest.as_ref(),
-                    effective_budget_kb,
-                    &aot_opts,
-                    &base_emit,
-                )?)
-            } else {
-                None
-            };
+    } else {
+        write_ibc()?;
         if let Some(ref c_path) = args.emit_c {
-            let emit_opts = ibex_aot::EmitOptions {
-                compile_mask: selective_report.as_ref().map(|r| r.compile_mask.clone()),
-                ..base_emit.clone()
-            };
-            let c_src = ibex_aot::emit_c_module_with_options(&bytes, &emit_opts)?;
+            let c_src = ibex_aot::emit_c_module_with_options(&bytes, &emit)?;
             std::fs::write(c_path, c_src).map_err(|e| format!("{}: {e}", c_path.display()))?;
         }
-        if let Some(ref report) = selective_report {
-            for sel in &report.unmatched_selectors {
-                eprintln!("ibex3c: warning: AOT selector \"{sel}\" matched no function in module");
-            }
+    }
+    if let Some(t) = &text {
+        warn_unmatched(&t.unmatched_selectors);
+        if args.aot_text_report && !stdout_is_ibc && !args.aot_report_json {
+            print!("{}", t.format_report());
         }
-        if args.aot_text_report
-            && !stdout_is_ibc
-            && let Some(report) = selective_report
-        {
-            print!("{}", report.format_report());
-        }
+    }
+    if args.aot_report || args.aot_report_json {
+        let phase = if args.aot {
+            "native"
+        } else if args.emit_c.is_some() {
+            "c-source"
+        } else {
+            "analysis"
+        };
+        aot_report::Report::c11(&module, &emit, text.as_ref(), phase)?.print(args.aot_report_json);
     }
     if args.disasm && args.output.as_deref() != Some(std::path::Path::new("-")) {
         print!("{}", ibex_bc::disassemble_module(&module));
     }
     Ok(())
+}
+
+fn warn_unmatched(selectors: &[String]) {
+    for selector in selectors {
+        eprintln!("ibex3c: warning: AOT selector \"{selector}\" matched no function in module");
+    }
 }
 
 fn sha256_hex_bytes(bytes: &[u8]) -> String {
@@ -843,6 +977,23 @@ mod tests {
         arguments(args.iter().map(OsString::from))
     }
 
+    #[test]
+    fn offline_profiles_are_explicit_speed_builds() {
+        let args = ["in.mjs", "--aot", "-o", "app", "--aot-select", "observed", "--aot-feedback", "calls.pgo"];
+        let train = parse(&[&args[..], &["--aot-profile-generate"]].concat()).unwrap().unwrap();
+        assert_eq!(train.machine_profile, Some(ibex_aot::MachineProfile::Generate));
+        let use_args = [&args[..], &["--aot-profile-use", "app.profdata"]].concat();
+        let use_profile = parse(&use_args).unwrap().unwrap();
+        assert_eq!(use_profile.machine_profile, Some(ibex_aot::MachineProfile::Use("app.profdata".into())));
+        for extra in [&["--aot=ssa"][..], &["--ubsan"], &["--aot-profile-generate"],
+            &["--emit-c", "app.c"], &["--aot-text-budget-kb", "32"], &["--aot-text-report"]] {
+            assert!(parse(&[&use_args[..], extra].concat()).is_err(), "{extra:?}");
+        }
+        assert!(parse(&args[..6]).is_err());
+        assert!(parse(&["in.js", "--aot-profile-use"]).is_err());
+        assert!(parse(&["in.js", "--aot-profile-generate"]).is_err());
+    }
+
     fn base_args(input: PathBuf, output: Option<PathBuf>) -> Arguments {
         Arguments {
             input,
@@ -862,9 +1013,13 @@ mod tests {
             aot_size: false,
             ssa_aot: false,
             emit_obj: None,
+            aot_inspect: None,
+            aot_unit: None,
+            apple_target: None,
             target_cpu: None,
             aot_select: None,
             aot_feedback: None,
+            machine_profile: None,
             aot_text_budget_kb: None,
             aot_text_report: false,
             aot_report: false,
@@ -875,6 +1030,23 @@ mod tests {
             script: false,
             show_version: false,
         }
+    }
+
+    #[test]
+    fn host_units_require_an_explicit_target_and_distinct_artifacts() {
+        let valid = ["lib.ts", "--emit-obj", "lib.o", "--aot-unit", "core",
+                     "--apple-target", "ios-simulator:16.2", "--aot-select", "all"];
+        let args = parse(&valid).unwrap().unwrap();
+        assert_eq!(args.aot_unit.as_deref(), Some("core"));
+        let trained = parse(&[&valid[..], &["--aot-feedback", "core.pgo"]].concat()).unwrap().unwrap();
+        assert_eq!(trained.aot_feedback, Some("core.pgo".into()));
+        assert!(!args.aot);
+        assert!(parse(&valid[..5]).is_err());
+        for extra in [["--aot", "--aot=ssa"], ["--target-cpu", "native"],
+                      ["--apple-target", "ios:15.0"], ["-o", "lib.o"]] {
+            assert!(parse(&[&valid[..], &extra].concat()).is_err());
+        }
+        assert!(parse(&["in.js", "--emit-obj", "x.o", "--aot-text-budget-kb", "4"]).is_ok());
     }
 
     #[test]

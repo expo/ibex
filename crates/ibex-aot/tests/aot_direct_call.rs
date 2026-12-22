@@ -21,6 +21,10 @@ mod fields;
 mod typed_functions;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
+#[path = "aot_direct_call/register_bridge.rs"]
+mod register_bridge;
+#[path = "aot_direct_call/tail_dispatch.rs"]
+mod tail_dispatch;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,

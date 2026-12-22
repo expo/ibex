@@ -997,6 +997,14 @@ impl<'a> X64Emitter<'a> {
                 X64Asm::new(&mut self.buf).cvtsi2sd_r32(F_SCR0, SCR0);
                 self.store_fp(dst, F_SCR0);
             }
+            HirOp::U32ToF64(val) => {
+                self.load_gp(SCR0, *val);
+                let mut a = X64Asm::new(&mut self.buf);
+                // A zero-count shift may leave the upper half of the input intact.
+                a.mov32_rr(SCR0, SCR0);
+                a.cvtsi2sd_r64(F_SCR0, SCR0);
+                self.store_fp(dst, F_SCR0);
+            }
             HirOp::BoxBool(val) => {
                 self.load_gp(SCR0, *val);
                 {

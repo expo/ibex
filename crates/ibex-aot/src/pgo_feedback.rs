@@ -58,6 +58,33 @@ impl IcFeedbackKind {
     }
 }
 
+/// @ref LLP 0037.000#132 — three unions of observed representation classes.
+/// These are hints for emitting guards, never a proof that a class holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ValueFeedback {
+    pub first: u16,
+    pub second: u16,
+    pub result: u16,
+    pub native: u32,
+    pub hits: u64,
+}
+
+impl ValueFeedback {
+    pub const SMI: u16 = 1;
+    pub const NUMBER: u16 = 2;
+    pub const STRING: u16 = 4;
+    pub const BOOL: u16 = 8;
+    pub const OBJECT: u16 = 16;
+    pub const PLAIN: u16 = 32;
+    pub const ARRAY: u16 = 64;
+    pub const TYPED: u16 = 128;
+    pub const CELL: u16 = 256;
+    pub const SYMBOL: u16 = 512;
+    pub const UNDEFINED: u16 = 1024;
+    pub const NULL: u16 = 2048;
+    pub const OTHER: u16 = 4096;
+}
+
 /// Parsed offline PGO feedback for one `.ibc` module.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PgoFeedback {
@@ -69,9 +96,23 @@ pub struct PgoFeedback {
     pub ic_kinds: BTreeMap<(u32, u8), IcFeedbackKind>,
     /// Monomorphic `(caller_fn_id, call_end_pc) -> (callee_fn_id, hits)` edges.
     pub mono_calls: BTreeMap<(u32, u32), (u32, u64)>,
+    /// Opcode start for operands and results, last byte for resolved builtins.
+    pub values: BTreeMap<(u32, u32), ValueFeedback>,
 }
 
 impl PgoFeedback {
+    /// Build an exact-length native selection. Unset entries keep the ordinary VM fallback.
+    pub fn observed_mask(&self, count: u32) -> Result<Vec<bool>, String> {
+        if self.verified_fns.is_empty() || self.verified_fns.last().is_some_and(|&id| id >= count) {
+            return Err("missing or out-of-range observed function IDs in AOT feedback".into());
+        }
+        let mut mask = vec![false; count as usize];
+        for &id in &self.verified_fns {
+            mask[id as usize] = true;
+        }
+        Ok(mask)
+    }
+
     /// Returns `true` when this feedback applies to an `.ibc` with content hash `hash`.
     #[inline]
     pub fn matches_hash(&self, hash: u64) -> bool {
@@ -124,6 +165,8 @@ pub fn load_pgo_feedback(path: &Path) -> Result<PgoFeedback, String> {
 /// Parse deterministic line-oriented `.pgo` feedback text.
 pub fn parse_pgo_feedback(text: &str) -> Result<PgoFeedback, String> {
     let mut fb = PgoFeedback::default();
+    let mut saw_hash = false;
+    let mut mixed_sites = BTreeSet::new();
     for (line_no, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
@@ -132,8 +175,13 @@ pub fn parse_pgo_feedback(text: &str) -> Result<PgoFeedback, String> {
         if let Some(rest) = line.strip_prefix('#') {
             let r = rest.trim();
             if let Some(hex) = r.strip_prefix("hash=") {
-                fb.module_hash = u64::from_str_radix(hex.trim(), 16)
+                let hash = u64::from_str_radix(hex.trim(), 16)
                     .map_err(|_| format!("line {}: invalid hash '{hex}'", line_no + 1))?;
+                if saw_hash && hash != fb.module_hash {
+                    return Err(format!("line {}: conflicting module hash", line_no + 1));
+                }
+                saw_hash = true;
+                fb.module_hash = hash;
             }
             continue;
         }
@@ -189,7 +237,47 @@ pub fn parse_pgo_feedback(text: &str) -> Result<PgoFeedback, String> {
                     .unwrap_or("1")
                     .parse()
                     .map_err(|_| format!("line {}: invalid call hits", line_no + 1))?;
-                fb.mono_calls.insert((caller, end_pc), (callee, hits));
+                // @ref LLP 0037.000#33 — once a site has two targets, later
+                // samples cannot make it monomorphic again.
+                let site = (caller, end_pc);
+                if hits == 0 || mixed_sites.contains(&site) {
+                    continue;
+                }
+                let (target, count) = fb.mono_calls.entry(site).or_insert((callee, 0));
+                if *target == callee {
+                    *count = count.saturating_add(hits);
+                } else {
+                    fb.mono_calls.remove(&site);
+                    mixed_sites.insert(site);
+                }
+            }
+            Some("values") => {
+                let invalid = || format!("line {}: invalid value feedback", line_no + 1);
+                let mut field = || parts.next().ok_or_else(invalid);
+                let id: u32 = field()?.parse().map_err(|_| invalid())?;
+                let pc: u32 = field()?.parse().map_err(|_| invalid())?;
+                let masks: u64 = field()?.parse().map_err(|_| invalid())?;
+                let native: u32 = field()?.parse().map_err(|_| invalid())?;
+                let hits: u64 = field()?.parse().map_err(|_| invalid())?;
+                if parts.next().is_some()
+                    || hits == 0
+                    || masks & !0x1fff_1fff_1fff != 0
+                    || (masks != 0 && native != 0)
+                {
+                    return Err(invalid());
+                }
+                // Never select bodies from this table. Duplicate observations
+                // can only widen the mask or veto a builtin prediction.
+                let seen = fb.values.entry((id, pc)).or_default();
+                if seen.hits == 0 {
+                    seen.native = native;
+                } else if seen.native != native {
+                    seen.native = 0;
+                }
+                seen.hits = seen.hits.saturating_add(hits);
+                seen.first |= masks as u16;
+                seen.second |= (masks >> 16) as u16;
+                seen.result |= (masks >> 32) as u16;
             }
             Some(other) => {
                 return Err(format!("line {}: unknown record '{other}'", line_no + 1));
@@ -203,6 +291,70 @@ pub fn parse_pgo_feedback(text: &str) -> Result<PgoFeedback, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_classes_only_widen() {
+        let text = concat!(
+            "values 3 7 4294967298 0 17\nvalues 3 7 65537 0 1\n",
+            "values 2 5 0 133 100\nvalues 2 5 0 43 1\nvalues 2 5 0 133 10\n"
+        );
+        let fb = parse_pgo_feedback(text).unwrap();
+        let s = fb.values[&(3, 7)];
+        assert_eq!((s.first, s.second, s.result, s.hits), (3, 1, 1, 18));
+        assert_eq!(fb.values[&(2, 5)].native, 0);
+        assert!(fb.verified_fns.is_empty());
+        for bad in [
+            "values 3 7 8192 0 1",
+            "values 0 0 1 2 1",
+            "values 2 1 0 89 0",
+        ] {
+            assert!(parse_pgo_feedback(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn observed_functions_include_ic_free_bodies_and_keep_holes() {
+        let feedback = parse_pgo_feedback("# hash=ab\nfn 1\nic 3 0 1").unwrap();
+        assert_eq!(feedback.observed_mask(5).unwrap(), [false, true, false, true, false]);
+        assert!(feedback.observed_mask(3).is_err());
+        assert!(PgoFeedback::default().observed_mask(5).is_err());
+    }
+
+    #[test]
+    fn mixed_calls_stay_excluded_even_after_a_strong_majority() {
+        let fb = parse_pgo_feedback(
+            "call 3 18 7 1000\ncall 3 18 9 1\ncall 3 18 7 2000\n\
+             call 3 19 8 2\ncall 4 18 8 3\ncall 4 20 9 0\n",
+        )
+        .unwrap();
+        assert_eq!(fb.mono_callee(3, 14, 5), None);
+        assert_eq!(fb.mono_callee(3, 15, 5), Some(8));
+        assert_eq!(fb.mono_callee(4, 14, 5), Some(8));
+        assert_eq!(fb.mono_calls.len(), 2);
+        assert_eq!(fb.hot_callees(), BTreeMap::from([(8, 5)]));
+    }
+
+    #[test]
+    fn repeated_target_counts_saturate_and_omitted_counts_default_to_one() {
+        let fb = parse_pgo_feedback(
+            "call 3 18 7\ncall 3 18 7 4\n\
+             call 3 19 8 18446744073709551615\ncall 3 19 8 1\n",
+        )
+        .unwrap();
+        assert_eq!(fb.mono_calls[&(3, 18)], (7, 5));
+        assert_eq!(fb.mono_calls[&(3, 19)], (8, u64::MAX));
+    }
+
+    #[test]
+    fn repeated_hash_headers_must_agree_even_for_an_explicit_wildcard() {
+        let fb = parse_pgo_feedback("# hash=ab\ncall 3 18 7\n# hash=00AB\ncall 3 18 7").unwrap();
+        assert_eq!(fb.module_hash, 0xab);
+        assert_eq!(fb.mono_calls[&(3, 18)], (7, 2));
+        for (a, b) in [("ab", "cd"), ("0", "ab"), ("ab", "0")] {
+            let err = parse_pgo_feedback(&format!("# hash={a}\n# hash={b}")).unwrap_err();
+            assert_eq!(err, "line 2: conflicting module hash");
+        }
+    }
 
     #[test]
     fn roundtrip_and_lookup_pgo_feedback() {

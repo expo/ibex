@@ -39,28 +39,6 @@ impl Arm64Emitter<'_> {
         self.store_gp(dst, X_SCR0);
     }
 
-    pub(super) fn indexed_add(&mut self, dst: ValId, lhs: ValId, rhs: ValId, deopt: u32) {
-        // The call has returned. On a type miss resume at the addition
-        // with both evaluated operands, so the callee runs exactly once.
-        let miss = self.alloc_deopt_stub(deopt);
-        self.load_gp(X_SCR0, lhs);
-        self.load_gp(X_SCR1, rhs);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR2, VAL_FIRST_TAG_BITS);
-        for reg in [X_SCR0, X_SCR1] {
-            a.cmp_x(reg, X_SCR2);
-            a.b_cond(ArmCond::Cs, miss);
-        }
-        a.fmov_d_x(D_SCR0, X_SCR0);
-        a.fmov_d_x(D_SCR1, X_SCR1);
-        a.fadd_d(D_SCR0, D_SCR0, D_SCR1);
-        a.fmov_x_d(X_SCR0, D_SCR0);
-        // Never publish NaN bits that alias a tag.
-        a.cmp_x(X_SCR0, X_SCR2);
-        a.b_cond(ArmCond::Cs, miss);
-        self.store_gp(dst, X_SCR0);
-    }
-
     // Leave the backing in SCR2, the exact index in SCR1 and the kind in
     // SCR3. Recheck them at each access, including after a getter or call.
     fn indexed_storage(&mut self, obj: ValId, key: ValId, miss: Label, write: Option<(Label, Label)>) {
@@ -118,17 +96,7 @@ impl Arm64Emitter<'_> {
         if matches!(self.hir.inst(key).op, HirOp::GetUpval(_))
             && std::env::var_os("IBEX_JIT_NO_ARM_CAPTURED_READ").is_none()
         {
-            self.load_gp(2, obj);
-            self.load_gp(3, key);
-            let mut a = Arm64Asm::new(&mut self.buf);
-            a.mov_x(0, X_VM);
-            a.mov_x(1, X_CAGE);
-            a.add_x_imm(4, X_SP, 0);
-            self.emit_call_helper(JitHelperId::CompactGetByVal);
-            let mut a = Arm64Asm::new(&mut self.buf);
-            a.cbz_w(0, miss);
-            a.ldr_x(X_SCR0, X_SP, 0);
-            self.store_gp(dst, X_SCR0);
+            self.compact_indexed_load(dst, obj, key, miss);
             #[cfg(test)]
             CAPTURED_READ.set(true);
             return;

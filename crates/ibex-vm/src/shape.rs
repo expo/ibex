@@ -23,6 +23,9 @@ pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
 /// Generator instances keep their brand when their methods or prototype change.
 /// Distinct from SHAPE_FLAG_ITERATOR, which requires reserved cursor slots.
 pub const SHAPE_FLAG_GENERATOR: u16 = 1 << 10;
+/// Immutable empty or singleton layout with dictionary lookup semantics.
+/// @ref LLP 0037.000#207 — postpone allocating a private map after deletion
+const SHAPE_FLAG_SMALL_DICT: u16 = 1 << 11;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 const GLOBAL_DECLARATION_LIMIT: u32 = 1024;
@@ -217,6 +220,9 @@ pub struct ShapeTable {
     pub(crate) free_dict_shapes: Vec<u32>,
     /// Count of active (`SHAPE_FLAG_DICT`) shapes currently in `shapes`.
     pub(crate) live_dict_shapes: usize,
+    // @ref LLP 0037.000#211 — armed by the first shared deletion after a major GC.
+    #[cfg(feature = "aot-small-dict")]
+    pub(crate) shared_delete_target: usize,
 }
 
 impl ShapeTable {
@@ -268,6 +274,8 @@ impl ShapeTable {
             promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
             free_dict_shapes,
             live_dict_shapes,
+            #[cfg(feature = "aot-small-dict")]
+            shared_delete_target: usize::MAX,
         }
     }
 
@@ -386,7 +394,19 @@ impl ShapeTable {
             promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
             free_dict_shapes: Vec::new(),
             live_dict_shapes: 0,
+            #[cfg(feature = "aot-small-dict")]
+            shared_delete_target: usize::MAX,
         }
+    }
+
+    #[inline]
+    fn tracked_bytes(&self) -> usize {
+        self.shapes.len() * core::mem::size_of::<Shape>() + self.approx_bytes
+    }
+
+    #[inline]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.tracked_bytes().saturating_sub(self.charged_bytes)
     }
 
     /// Charge any uncharged `ShapeTable` growth to `Heap::charge_aux` (or release on shrink).
@@ -395,7 +415,7 @@ impl ShapeTable {
         &mut self,
         heap: &mut ibex_heap::Heap,
     ) -> Result<(), ibex_heap::OutOfMemory> {
-        let cur = self.shapes.len() * core::mem::size_of::<Shape>() + self.approx_bytes;
+        let cur = self.tracked_bytes();
         if cur > self.charged_bytes {
             let delta = cur - self.charged_bytes;
             heap.charge_aux(delta)?;
@@ -498,7 +518,67 @@ impl ShapeTable {
 
     #[inline(always)]
     pub fn is_dict(&self, id: u32) -> bool {
+        (self.shapes[id as usize].flags & (SHAPE_FLAG_DICT | SHAPE_FLAG_SMALL_DICT)) != 0
+    }
+
+    /// Only the private representation permits in-place edits.
+    #[inline(always)]
+    pub(crate) fn has_dictionary_storage(&self, id: u32) -> bool {
         (self.shapes[id as usize].flags & SHAPE_FLAG_DICT) != 0
+    }
+
+    // Sharing can defer the ordinary dictionary trigger indefinitely.
+    // Measure growth from the first deletion, not from each allocation.
+    #[cfg(feature = "aot-small-dict")]
+    pub(crate) fn shared_delete(&mut self, heap: &ibex_heap::Heap) {
+        if self.shared_delete_target == usize::MAX {
+            self.shared_delete_target =
+                (12 * 1024 * 1024).max(heap.old_space_usage().0.saturating_mul(2));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shared_pressure(&self, heap: &ibex_heap::Heap) -> bool {
+        #[cfg(feature = "aot-small-dict")]
+        {
+            !heap.gc_stress && heap.old_space_usage().0 >= self.shared_delete_target
+        }
+        #[cfg(not(feature = "aot-small-dict"))]
+        {
+            let _ = heap;
+            false
+        }
+    }
+
+    /// Keep the original prototype-specific root distinct from the
+    /// empty dictionary. Returning the root would enable getter PICs
+    /// and change the interpreter's fuel and suspension behavior.
+    #[cfg(feature = "aot-small-dict")]
+    pub(crate) fn empty_after_delete(&mut self, id: u32, key: u32, desc: PropDesc) -> Option<u32> {
+        let shape = self.get(id);
+        if shape.flags & !SHAPE_FLAG_SMALL_DICT != 0
+            || shape.parent == 0
+            || shape.prop_count != 1
+            || shape.key != key
+            || shape.slot != 0
+            || desc.slot != 0
+            || desc.attrs != PROP_DEFAULT
+            || shape.attrs != PROP_DEFAULT
+        {
+            return None;
+        }
+        let parent = shape.parent;
+        let root = self.get(parent);
+        if root.parent != 0
+            || root.key != u32::MAX
+            || root.prop_count != 0
+            || root.flags != shape.flags
+            || root.transitions.len() > DICT_PROPERTY_THRESHOLD as usize
+            || !root.transitions.as_slice().contains(&(key, PROP_DEFAULT, id))
+        {
+            return None;
+        }
+        Some(self.derive_with_attrs_cleared(parent, SHAPE_FLAG_SMALL_DICT, 0))
     }
 
     #[inline(always)]
@@ -514,7 +594,8 @@ impl ShapeTable {
     #[inline(always)]
     pub fn has_non_config(&self, id: u32) -> bool {
         (self.shapes[id as usize].flags
-            & (SHAPE_FLAG_HAS_NON_CONFIG | SHAPE_FLAG_DICT | SHAPE_FLAG_SEALED | SHAPE_FLAG_FROZEN))
+            & (SHAPE_FLAG_HAS_NON_CONFIG | SHAPE_FLAG_DICT | SHAPE_FLAG_SMALL_DICT
+                | SHAPE_FLAG_SEALED | SHAPE_FLAG_FROZEN))
             != 0
     }
 
@@ -637,7 +718,18 @@ impl ShapeTable {
     pub(crate) fn transition_add_for_receiver(
         &mut self, parent_id: u32, key: u32, attrs: u8, global: bool,
     ) -> Option<(u32, u32)> {
-        let parent_count = self.shapes[parent_id as usize].prop_count;
+        let parent = &self.shapes[parent_id as usize];
+        let parent_count = parent.prop_count;
+        // Bound the number of shared children per empty dictionary.
+        // Any other addition uses the ordinary private dictionary path.
+        if parent.flags & SHAPE_FLAG_SMALL_DICT != 0
+            && (parent.flags != SHAPE_FLAG_SMALL_DICT
+                || parent_count != 0
+                || attrs != PROP_DEFAULT
+                || parent.transitions.len() >= 64)
+        {
+            return None;
+        }
         let declared = attrs == (PROP_WRITABLE | PROP_ENUMERABLE);
         let extended = global && (declared || parent_count > DICT_PROPERTY_THRESHOLD);
         let limit = if extended { GLOBAL_DECLARATION_LIMIT } else { DICT_PROPERTY_THRESHOLD };
@@ -1027,6 +1119,7 @@ impl ShapeTable {
                 | SHAPE_FLAG_NON_EXTENSIBLE
                 | SHAPE_FLAG_IMMUTABLE_PROTO
                 | SHAPE_FLAG_DICT
+                | SHAPE_FLAG_SMALL_DICT
                 | SHAPE_FLAG_HAS_ACCESSOR
                 | SHAPE_FLAG_IS_PROTO))
             == 0
@@ -1152,7 +1245,7 @@ impl ShapeTable {
             .approx_bytes
             .saturating_add(Self::dict_map_approx_bytes(&map));
         self.live_dict_shapes += 1;
-        let shape_flags = (flags & !SHAPE_FLAG_RECLAIMED) | SHAPE_FLAG_DICT;
+        let shape_flags = (flags & !(SHAPE_FLAG_RECLAIMED | SHAPE_FLAG_SMALL_DICT)) | SHAPE_FLAG_DICT;
         if let Some(id) = self.free_dict_shapes.pop() {
             if id < self.rewind_base_len {
                 self.rewind_tainted = true;
@@ -1277,6 +1370,10 @@ impl ShapeTable {
     /// Reclaim unreachable dictionary shapes (`id >= rewind_base_len`) after a compacting major GC,
     /// freeing their `prop_map` allocations and recycling or popping their shape IDs.
     pub(crate) fn sweep_dead_dict_shapes(&mut self, live_bits: &[u64]) -> usize {
+        #[cfg(feature = "aot-small-dict")]
+        {
+            self.shared_delete_target = usize::MAX;
+        }
         if self.live_dict_shapes == 0 {
             return 0;
         }

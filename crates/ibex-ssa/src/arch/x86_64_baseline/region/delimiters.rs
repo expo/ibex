@@ -1,5 +1,6 @@
 //! @ref LLP 0032.003#2.3 — scan one-byte strings up to a matching code unit.
 use super::*;
+use super::append::StepSpills;
 
 enum Test {
     Constant(i8),

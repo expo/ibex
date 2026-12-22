@@ -669,7 +669,7 @@ int ibex_try_array_flat_map_fast(
         int32_t st;
         if (cfm->aot_fn != NULL) {
             vm->aot_depth++; vm->fuel_budget_left = budget;
-            st = cfm->aot_fn(vm, cb_fp, &cb_res);
+            st = IBEX_CALL_AOT(cfm->aot_fn, vm, cb_fp, &cb_res);
             vm->aot_depth--; budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
         } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
@@ -975,7 +975,7 @@ uint64_t ibex_jit_get_length(VmState *vm, uint64_t ov) {
                                 int32_t cst;
                                 if (__builtin_expect(gfm->aot_fn != NULL, 0)) {
                                     vm->aot_depth++;
-                                    cst = gfm->aot_fn(vm, nxt, &gres);
+                                    cst = IBEX_CALL_AOT(gfm->aot_fn, vm, nxt, &gres);
                                     vm->aot_depth--;
 #ifdef IBEX_JIT
                                 } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {

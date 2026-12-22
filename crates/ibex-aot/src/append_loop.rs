@@ -166,6 +166,7 @@ pub(crate) fn emit(
         return;
     }
     if !helpers.contains("#define IBEX_AOT_APPEND_LOOP") {
+        helpers.push_str(include_str!("../../ibex-vm/src/dispatch_append_run.h"));
         helpers.push_str(include_str!("append_loop.c"));
     }
     let _ = writeln!(

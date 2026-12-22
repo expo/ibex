@@ -372,6 +372,34 @@ mod tests {
         }
     }
 
+    // @ref LLP 0007.001#3.2 — CallThis1/2 must use the saved method and operands exactly once.
+    #[test]
+    fn direct_view_uses_saved_method_and_preserves_conversion_order() {
+        let src = r#"
+            const b=new ArrayBuffer(8), v=new DataView(b,1,5), other=new DataView(b,7,1);
+            const raw=new Uint8Array(b), results=[];
+            let calls=0;
+            function read(view, offset) { return view.getUint8(offset()) }
+            function write(view, offset, x) { view.setUint16(offset(),x) }
+            write(v,()=>{calls++;return 1},0x1234);
+            results.push(raw[2],raw[3],v.getUint16(1));
+            results.push(read(v,()=>{calls++;v.getUint8=()=>74;return 1}));
+            results.push(read(v,()=>{calls++;return 1}));
+            other.setUint8(0,89);
+            v.getUint8=DataView.prototype.getUint8.bind(other);
+            results.push(read(v,()=>0));
+            write(v,()=>{calls++;return 1},{valueOf(){calls++;return 42}});
+            results.push(v.getUint16(1));
+            try { write(v,()=>4,5) } catch(e) { results.push(e.name) }
+            results.push(calls,raw[6]);
+            globalThis.__out=JSON.stringify(results);
+        "#;
+        for stress in [false, true] {
+            let (mut vm, value) = run_vm(src, stress);
+            assert_eq!(vm.format_value(value), r#"[18,52,4660,18,74,89,42,"RangeError",5,0]"#);
+        }
+    }
+
     #[test]
     fn wave22_dataview_flag_map_subclass_sym_and_gen_proto_fast_paths() {
         let src = r#"

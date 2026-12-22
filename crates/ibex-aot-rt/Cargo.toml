@@ -7,5 +7,12 @@ license.workspace = true
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+aot-census = ["ibex-vm/aot-census"]
+aot-turns = ["ibex-vm/aot-turns"]
+aot-small-dict = ["ibex-vm/aot-small-dict"]
+aot-checked-methods = ["ibex-vm/aot-checked-methods"]
+aot-relative = ["ibex-vm/aot-relative"]
+
 [dependencies]
 ibex-vm = { path = "../ibex-vm", features = ["ssa-abi"] }

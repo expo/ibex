@@ -89,6 +89,7 @@ impl Vm {
         }
         let was_oom = self.heap.is_oom_latched();
         // Restore can replace cage contents before a later budget check fails.
+        self.state.invalidate_relative_getter();
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.state.invalidate_forward_proofs();
         let dst_old_start = self
@@ -119,6 +120,10 @@ impl Vm {
             self.shapes.mark_rewind_base();
         }
         self.shapes.charged_bytes = 0;
+        #[cfg(feature = "aot-small-dict")]
+        {
+            self.shapes.shared_delete_target = usize::MAX;
+        }
         if same_tmpl && self.roots.atoms.names.len() >= tmpl.atoms.names.len() {
             self.roots.atoms.rewind_to(&tmpl.atoms);
         } else {
@@ -226,6 +231,8 @@ impl Vm {
                 {
                     m.dispatch_map = Default::default();
                 }
+                #[cfg(feature = "ssa-abi")]
+                m.edit_rows.clone_from(&tm.edit_rows);
                 // Keep any functions verified during earlier turns on the same immutable Arc<[u8]>;
                 // selectively prune reclaimed-shape PICs on O(Δ) rewind so SYNTH_SHAPE_* and
                 // template-shape PICs stay hot across resets!
@@ -426,6 +433,8 @@ impl Vm {
                     }),
                     verified,
                     preverified: tm.preverified,
+                    #[cfg(feature = "aot-turns")]
+                    turn_image: Default::default(),
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
                     #[cfg(feature = "jit")]
@@ -445,6 +454,8 @@ impl Vm {
                     batch_sample: Default::default(),
                     #[cfg(feature = "jit")]
                     jit_loops: None,
+                    #[cfg(feature = "ssa-abi")]
+                    edit_rows: tm.edit_rows.clone(),
                 });
             }
         }
@@ -519,6 +530,8 @@ impl Vm {
                 #[cfg(feature = "host-source-text")]
                 spread_stack_available: _host_preserved_stack_check,
                 profiler: _host_preserved_profiler,
+                #[cfg(feature = "pgo-calls")]
+                call_observer: _host_preserved_call_observer,
                 locked_down,
                 resolver_active,
                 allow_eval,
@@ -543,6 +556,8 @@ impl Vm {
                 slow_call_cnt,
                 slow_budget_cnt,
                 slow_stats: _host_preserved_slow_stats,
+                #[cfg(feature = "aot-census")]
+                aot_census,
                 pause_pending,
                 nested_overdraw_used,
                 nested_overdraw_cap: _host_preserved_overdraw_cap,
@@ -609,6 +624,8 @@ impl Vm {
                 host_native_state: _host_native_state_cleared,
             } = self;
             *host_seam_registry = None;
+            #[cfg(feature = "aot-census")]
+            aot_census.clear();
 
             let crate::vm::VmRoots {
                 reg_stack: _reg_stack_reused,
@@ -833,6 +850,10 @@ impl Vm {
             self.state.cur_module_id = 0;
             self.state.funcs = core::ptr::null_mut();
             self.state.num_funcs = 0;
+            #[cfg(feature = "ssa-abi")]
+            {
+                self.state.aot_edit_rows = core::ptr::null();
+            }
             self.state.consts = core::ptr::null();
             self.state.mod_strings = core::ptr::null();
             self.state.num_mod_strings = 0;
@@ -860,6 +881,7 @@ impl Vm {
     #[inline(always)]
     pub fn sync_epoch_and_caches(&mut self) {
         if self.state.proto_epoch != self.shapes.proto_epoch {
+            self.state.invalidate_relative_getter();
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             self.state.invalidate_forward_proofs();
             self.clear_dirty_caches();
@@ -982,6 +1004,30 @@ fn clear_blocks<T: Copy + Default>(bank: &mut [T], mut blocks: u64) {
         bank[start..start + 64].fill(T::default());
         blocks &= blocks - 1;
     }
+}
+
+// @ref LLP 0037.000#95 — neither a recycled cage offset nor a new realm can inherit a proof.
+#[cfg(all(test, ibex_relative_getter))]
+#[test]
+fn relative_getter_key_expires_with_weak_offsets_and_lookup_state() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    vm.state.relative[0] = 24;
+    vm.collect_minor().unwrap();
+    assert_eq!(vm.state.relative[0], 0);
+    vm.state.relative[0] = 48;
+    vm.collect_major().unwrap();
+    assert_eq!(vm.state.relative[0], 0);
+    vm.state.relative[0] = 72;
+    vm.invalidate_all_pics();
+    assert_eq!(vm.state.relative[0], 0);
+    vm.state.relative[0] = 96;
+    vm.shapes.bump_proto_epoch();
+    vm.sync_epoch_and_caches();
+    assert_eq!(vm.state.relative[0], 0);
+    vm.state.relative[0] = 120;
+    vm.reset_from_template(&template).unwrap();
+    assert_eq!(vm.state.relative[0], 0);
 }
 
 #[test]

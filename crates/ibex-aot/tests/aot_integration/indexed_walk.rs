@@ -47,3 +47,46 @@ fn nullish_slots_preserve_callbacks_holes_and_backedge_fuel() {
         &[(&[], expected), (&["--no-lockdown"], expected)],
     );
 }
+
+// @ref LLP 0037.000#67 — skip occupied slots only along a no-effect edge.
+#[test]
+fn nullish_slots_preserve_identity_and_second_read() {
+    let src = r#"
+function build(owners, states, entries, marker) {
+    return function leave(...args) {
+        const node = args[0];
+        for (let i = 0; i < owners.length; i++) {
+            if (states[i] === null) {
+                const result = entries[i]?.apply(owners[i], args);
+                if (result === marker) states[i] = marker;
+                else if (result !== undefined && result !== false) return result;
+            } else if (states[i] === node) {
+                states[i] = null;
+            }
+        }
+    };
+}
+const one={}, two={}, states=[two,one,two,null,two,two,one,null];
+const actions=Array(8).fill(undefined), log=[];
+const leave=build(Array(8).fill(0),states,actions,{});
+actions[3]=()=>{ log.push("call");states[4]=one; actions[7]=()=>"end" };
+print(leave(one),states.map(x=>x===null?0:1).join(""),log.join(""));
+let gets=0;
+delete states[1];
+const proto=Object.create(Array.prototype);
+Object.defineProperty(proto,"1",{get(){ ++gets; return gets===1?one:two }});
+Object.setPrototypeOf(states,proto);
+print(leave(one),gets,log.join(""));
+"#;
+    let ibc = compile_js(src);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(
+        c.lines()
+            .any(|line| line.contains(" = ibex_nullish_slots(") && line.contains(", NULL, 1, r"))
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"leave"],
+        &[(&[], "end 10100100 call\nend 2 callcall")],
+    );
+}

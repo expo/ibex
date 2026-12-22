@@ -9,6 +9,56 @@ use ibex_bc::decode::{DecodedInst, DecodedOp};
 use std::collections::BTreeMap;
 pub(crate) mod rebuild;
 
+/// Admission and specialization options for the verified bytecode builder.
+#[derive(Clone, Debug)]
+pub struct BuildConfig {
+    pub specialize_math: bool,
+    /// Predict from the lookup path, then guard the actual loaded function.
+    pub predict_unary_builtins: bool,
+    /// Optional build-time predictions (upvalue, same-module function).
+    /// Only the guarded numeric predicate inliner consumes these.
+    pub aot_captures: Vec<(u8, u32)>,
+    /// @ref LLP 0037.000#21 — try a forward entry branch with this hot return PC.
+    pub aot_return_pc: Option<u32>,
+    pub specialize_str_char_code: bool,
+    pub specialize_pic_shapes: bool,
+    pub specialize_typed_loops: bool,
+    pub skip_profitability: bool,
+    /// @ref LLP 0032.003#2.1 — replay cold prototype lookups in admitted bitwise wrappers and callers.
+    pub guard_bit_calls: bool,
+    pub method_loop: bool,
+    /// Per-PC de-speculation list populated from prior deopts on recompile (`LLP 0032.000` §2.3):
+    /// any `GetById`/`PutById`/`GetByVal`/inline site at these PCs lowers to generic non-deopting ops!
+    pub despec_pcs: Vec<u32>,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            specialize_math: true,
+            predict_unary_builtins: false,
+            aot_captures: Vec::new(),
+            aot_return_pc: None,
+            specialize_str_char_code: true,
+            specialize_pic_shapes: true,
+            specialize_typed_loops: true,
+            skip_profitability: false,
+            guard_bit_calls: false,
+            method_loop: false,
+            despec_pcs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum BuildError {
+    TooLarge { code_len: usize },
+    HasExceptionHandlers,
+    Decode(String),
+    TooManyHirNodes,
+    NotWorthCompiling,
+}
+
 // @ref LLP 0032.002#2.4 — reconsider short loops that branch on an indexed field
 // Bytecode register reuse is only a cost hint. Lowering still checks each
 // literal, and only the same SSA value can share an extraction.
@@ -1193,6 +1243,7 @@ pub(crate) fn is_hir_worth_compiling(
                 | HirOp::GetGlobalById { .. }
                 | HirOp::AllocObj { .. }
                 | HirOp::AllocArr { .. }
+                | HirOp::AllocRest { .. }
                 | HirOp::AllocClosure { .. }
                 | HirOp::AllocClosure1 { .. }
                 | HirOp::SetClosureUpval { .. }
@@ -1397,3 +1448,23 @@ pub(crate) fn is_hir_worth_compiling(
 
 #[cfg(test)]
 mod tests;
+
+// @ref LLP 0037.000#21 — check the original bytecode graph independently
+// of the profile and optimized SSA. No loops, handlers or synthetic joins.
+pub(crate) fn return_path(
+    blocks: &[Vec<DecodedInst>], successors: &[Vec<usize>], pc: u32,
+) -> Option<[usize; 3]> {
+    let &[left, right] = successors.first()?.as_slice() else { return None };
+    if left == right || successors.iter().enumerate().any(|(i, edges)| edges.iter().any(|&t| t <= i)) {
+        return None;
+    }
+    for (hot, cold) in [(left, right), (right, left)] {
+        if let [ret] = blocks[hot].as_slice()
+            && ret.pc == pc as usize && matches!(ret.op, DecodedOp::Ret(_) | DecodedOp::RetUndef)
+            && !blocks[cold].is_empty()
+        {
+            return Some([0, hot, cold]);
+        }
+    }
+    None
+}

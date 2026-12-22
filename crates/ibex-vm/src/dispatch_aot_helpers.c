@@ -29,6 +29,12 @@ uint64_t ibex_aot_ool_unpack_sv(const uint8_t *cage, uint32_t sv) {
 }
 
 uint32_t ibex_aot_str_eq(VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b) {
+    /* @ref LLP 0037.000#99 — all string layouts carry the UTF-16 length.
+     * Different lengths cannot match, even across encodings or slices. */
+    if (a == b) return 1;
+    uint32_t length = rd_u32(cage + (uint32_t)a + OFF_HDR_EXTRA);
+    if (length != rd_u32(cage + (uint32_t)b + OFF_HDR_EXTRA)) return 0;
+    if (!length) return 1;
     return inline_str_strict_eq(vm, cage, a, b);
 }
 
@@ -1210,12 +1216,6 @@ extern int ibex_try_fn_call_fast(
     const uint64_t *call_args, uint32_t call_argc, int is_apply,
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
 );
-extern int ibex_try_bound_fn_fast(
-    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
-    const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
-    const uint64_t *call_args, uint32_t call_argc,
-    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
-);
 
 IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
     VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc,
@@ -1244,7 +1244,7 @@ IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
     int32_t cst;
     if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
         vm->aot_depth++;
-        cst = cfm->aot_fn(vm, nxt, out_ret);
+        cst = IBEX_CALL_AOT(cfm->aot_fn, vm, nxt, out_ret);
         vm->aot_depth--;
 #ifdef IBEX_JIT
     } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {

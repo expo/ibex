@@ -97,10 +97,19 @@ pub(crate) fn store_all(out: &mut String, lazy: &LazyCaptures) {
     }
 }
 
+/// @ref LLP 0037.000#106 — verification follows cell uses through moves and child closures.
+/// Reconstruct the cell pointer only. Its contents can change at every call.
 /// Copy captures `start..start + count` to registers from `dst` on, except the lazy ones.
-pub(crate) fn load_others(out: &mut String, lazy: &LazyCaptures, dst: u8, start: u8, count: u8) {
-    for j in (0..count).filter(|j| !lazy.contains_key(&(dst + j))) {
-        load(out, &format!("r{}", dst + j), start + j, false);
+pub(crate) fn load_others(
+    out: &mut String,
+    ctx: &crate::emit::EmitCtx<'_>,
+    dst: u8,
+    start: u8,
+    count: u8,
+) {
+    for j in (0..count).filter(|j| !ctx.lazy.contains_key(&(dst + j))) {
+        let cell = ctx.fa.upval_demands.cell.contains(start + j);
+        load(out, &format!("r{}", dst + j), start + j, cell);
     }
 }
 

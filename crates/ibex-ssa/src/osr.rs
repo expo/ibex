@@ -300,7 +300,7 @@ pub fn compile_osr_host_detailed(
         && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::AllocClosure1 { .. } | HirOp::AllocClosure { .. }))
     {
         crate::rules::run_rules(&mut hir);
-        crate::build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap);
+        crate::build_inline::run_post_ssa_leaf_inlining(&mut hir, view, snap, &[]);
     }
     // Check OSR profitability on the pruned loop-only HIR: require compact live HIR AND at most 1
     // cold call/construct (e.g. cold `throw new Error(...)` path) so OSR compile latency stays

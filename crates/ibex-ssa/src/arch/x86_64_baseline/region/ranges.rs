@@ -1,5 +1,6 @@
 //! @ref LLP 0032.003#2.3 — classify byte-sized code units in a counted scan.
 use super::*;
+use super::append::StepSpills;
 
 #[derive(Clone, Copy)]
 enum Input {

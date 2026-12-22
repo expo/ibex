@@ -119,7 +119,7 @@ impl SymbolTable {
     }
 
     pub fn sync_to_heap(&mut self, heap: &mut Heap) -> Result<(), OutOfMemory> {
-        let delta = self.tracked_bytes.saturating_sub(self.charged_bytes);
+        let delta = self.pending_bytes();
         if delta > 0 {
             heap.charge_aux(delta)?;
             self.charged_bytes += delta;
@@ -136,10 +136,13 @@ impl SymbolTable {
         SymbolId(id)
     }
 
+    fn pending_bytes(&self) -> usize {
+        self.tracked_bytes.saturating_sub(self.charged_bytes)
+    }
+
     pub fn try_create(&mut self, heap: &mut Heap, desc: Option<String>) -> Result<SymbolId, OutOfMemory> {
         let delta = Self::entry_bytes(desc.as_deref(), false);
-        let uncharged = self.tracked_bytes.saturating_sub(self.charged_bytes);
-        let charge = uncharged.saturating_add(delta);
+        let charge = self.pending_bytes().saturating_add(delta);
         heap.charge_aux(charge)?;
         self.tracked_bytes = self.tracked_bytes.saturating_add(delta);
         self.charged_bytes = self.charged_bytes.saturating_add(charge);
@@ -164,8 +167,7 @@ impl SymbolTable {
             return Ok(id);
         }
         let delta = Self::entry_bytes(Some(key), true);
-        let uncharged = self.tracked_bytes.saturating_sub(self.charged_bytes);
-        let charge = uncharged.saturating_add(delta);
+        let charge = self.pending_bytes().saturating_add(delta);
         heap.charge_aux(charge)?;
         self.tracked_bytes = self.tracked_bytes.saturating_add(delta);
         self.charged_bytes = self.charged_bytes.saturating_add(charge);
@@ -199,6 +201,35 @@ impl SymbolTable {
     }
 }
 
+/// @ref LLP 0013#5 — a rejected atom charge is terminal. Check all three
+/// tables before committing. Some returns the relocated operands. The
+/// caller must discard its old header and finish without caching the slot.
+#[inline]
+pub(crate) fn sync_symbol_property<const N: usize>(
+    vm: &mut Vm,
+    operands: [Value; N],
+) -> Result<Option<[Value; N]>, OutOfMemory> {
+    let pending = vm.roots.atoms.pending_bytes()
+        .saturating_add(vm.shapes.pending_bytes())
+        .saturating_add(vm.symbols.pending_bytes());
+    if pending != 0
+        && !vm.roots.atoms.is_oom()
+        && pending > vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes())
+    {
+        let mut scope = vm.root_scope();
+        let roots = operands.map(|value| scope.root(value));
+        scope.vm().collect_for_aux()?;
+        scope.vm().sync_atom_aux_bytes()?;
+        scope.vm().clamp_nursery_to_heap_limit();
+        return Ok(Some(roots.map(|root| scope.get(root))));
+    }
+    vm.sync_atom_aux_bytes()?;
+    if pending != 0 {
+        vm.clamp_nursery_to_heap_limit();
+    }
+    Ok(None)
+}
+
 pub fn builtin_symbol_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let desc = match args.first().copied() {
         None => None,
@@ -206,6 +237,13 @@ pub fn builtin_symbol_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         Some(v) => Some(crate::coerce::to_string_val(vm, v)?),
     };
     vm.sync_heap_from_state();
+    // @ref LLP 0013#5 — the description is now an owned string. Reclaim
+    // garbage before rejecting its charge without repeating ToString.
+    let delta = SymbolTable::entry_bytes(desc.as_deref(), false);
+    let charge = vm.symbols.pending_bytes().saturating_add(delta);
+    if charge > vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes()) {
+        vm.collect_for_aux().map_err(|_| Value::UNDEFINED)?;
+    }
     let Ok(id) = vm.symbols.try_create(&mut vm.heap, desc) else {
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Err(Value::UNDEFINED);
@@ -252,5 +290,105 @@ pub fn builtin_symbol_key_for(vm: &mut Vm, args: &[Value]) -> Result<Value, Valu
             Ok(Value::from_string(p))
         }
         None => Ok(Value::UNDEFINED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{alloc_object_with_proto, get_prop_by_atom};
+    use ibex_heap::CellHeader;
+    use ibex_value::HeapPtr32;
+
+    // @ref LLP 0013#5 — leave only one old string eligible for reclamation.
+    fn fill_heap(vm: &mut Vm, keep_live: bool) {
+        let pad = vm.alloc_str(&"x".repeat(8192)).unwrap();
+        let saved = vm.push_root(Value::from_string(pad));
+        vm.collect_major().unwrap();
+        if !keep_live {
+            vm.pop_roots(saved);
+        }
+        vm.heap.charge_aux(vm.heap.max_heap_bytes - vm.heap.charged_bytes()).unwrap();
+        vm.sync_state_from_heap();
+    }
+
+    #[test]
+    fn symbol_charge_collects_before_committing_the_description() {
+        for keep_live in [false, true] {
+            let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+            let desc = vm.alloc_str("assignment").unwrap();
+            let saved = vm.push_root(Value::from_string(desc));
+            fill_heap(&mut vm, keep_live);
+            let before = vm.heap.major_gcs;
+            let entries = vm.symbols.descriptions.len();
+            let arg = vm.root_at(saved);
+            let result = builtin_symbol_ctor(&mut vm, &[arg]);
+            assert_eq!(vm.heap.major_gcs, before + 1);
+            if keep_live {
+                assert!(result.is_err() && vm.memory_exhausted());
+                assert_eq!(vm.symbols.descriptions.len(), entries);
+            } else {
+                let id = result.unwrap().as_symbol().unwrap();
+                assert_eq!(vm.symbols.description(id), Some("assignment"));
+                assert_eq!(vm.symbols.descriptions.len(), entries + 1);
+                assert_eq!(vm.symbols.charged_bytes, vm.symbols.tracked_bytes);
+            }
+            assert!(vm.heap.charged_bytes() <= vm.heap.max_heap_bytes);
+        }
+    }
+
+    #[test]
+    fn symbol_read_collects_for_pending_shapes_even_with_a_known_key() {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        let key = builtin_symbol_ctor(&mut vm, &[]).unwrap();
+        let atom = vm.roots.atoms.intern_symbol(key.as_symbol().unwrap());
+        vm.sync_atom_aux_bytes().unwrap();
+        let obj = Value::from_object(alloc_object_with_proto(&mut vm, HeapPtr32::NULL, 4).unwrap());
+        let saved = vm.push_root(obj);
+        crate::object::put_prop_with_ic(&mut vm, obj, atom, obj, None).unwrap();
+        fill_heap(&mut vm, false);
+        let before = vm.heap.major_gcs;
+        vm.shapes.new_root_shape();
+        assert!(vm.shapes.pending_bytes() > 0);
+        assert_eq!(vm.roots.atoms.pending_bytes(), 0);
+        let obj = vm.root_at(saved);
+        let ptr = obj.as_ptr().unwrap();
+        let hdr = unsafe { *vm.heap.ptr_to_raw(ptr).cast::<CellHeader>() };
+        let result = crate::pic_cache::fast_get_by_val_symbol(&mut vm, obj, ptr, hdr, key);
+        assert_eq!(vm.heap.major_gcs, before + 1);
+        assert_ne!(vm.root_at(saved), obj);
+        assert_eq!(result, Some(vm.root_at(saved).raw()));
+        assert_eq!(vm.shapes.pending_bytes(), 0);
+        assert!(vm.heap.charged_bytes() <= vm.heap.max_heap_bytes);
+    }
+
+    #[test]
+    fn symbol_store_reloads_both_operands_after_collecting_for_the_atom() {
+        for keep_live in [false, true] {
+            let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+            let key = builtin_symbol_ctor(&mut vm, &[]).unwrap();
+            let roots = [(); 2].map(|_| {
+                let ptr = alloc_object_with_proto(&mut vm, HeapPtr32::NULL, 4).unwrap();
+                vm.push_root(Value::from_object(ptr))
+            });
+            fill_heap(&mut vm, keep_live);
+            let before = vm.heap.major_gcs;
+            let [obj, rhs] = roots.map(|r| vm.root_at(r));
+            let hdr = unsafe { *vm.heap.ptr_to_raw(obj.as_ptr().unwrap()).cast::<CellHeader>() };
+            let result = crate::fast_paths::fast_put_by_val_symbol(&mut vm, obj, hdr, key, rhs).unwrap();
+            assert_eq!(vm.heap.major_gcs, before + 1);
+            if keep_live {
+                assert!(result.is_err() && vm.memory_exhausted());
+            } else {
+                result.unwrap();
+                let [live, value] = roots.map(|r| vm.root_at(r));
+                assert_ne!(live, obj);
+                assert_ne!(value, rhs);
+                let atom = vm.roots.atoms.lookup_symbol(key.as_symbol().unwrap()).unwrap();
+                assert_eq!(get_prop_by_atom(&mut vm, live, atom), value);
+                assert_eq!(vm.roots.atoms.pending_bytes(), 0);
+            }
+            assert!(vm.heap.charged_bytes() <= vm.heap.max_heap_bytes);
+        }
     }
 }

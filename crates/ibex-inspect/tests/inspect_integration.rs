@@ -1426,3 +1426,71 @@ driver();
     .expect("emit_c_module_with_options failed");
     assert!(c_src.contains("ibex_aot_fn_"));
 }
+
+#[cfg(feature = "pgo-calls")]
+#[test]
+fn resolved_calls_count_once_and_do_not_change_getter_fuel() {
+    let ibc = compile_named(
+        "resolved.js",
+        r#"
+        let reads = 0, binding = 9;
+        const a = [2];
+        function leaf(x, y) { return x * y }
+        function other(x, y) { return x + y }
+        function once(f, x, y) { return f(x, y) }
+        function mixed(f, x, y) { return f(x, y) }
+        function native(f, x, y) { return f(x, y) }
+        function method(o) { return o.f(3, 4) }
+        const obj = {get f() { ++reads; return leaf }};
+        const exports = {get cell() { return binding }, get index() { return a[0] }};
+        binding++;
+        once(leaf, 1, 2);
+        mixed(leaf, 1, 2); mixed(other, 1, 2); mixed(leaf, 1, 2);
+        native(Math.max, 1, 2); native(leaf, 1, 2);
+        const v = Object.values(exports);
+        if (method(obj) + method(obj) !== 24 || reads !== 2 || v[0] !== 10 || v[1] !== 2)
+            throw Error('unexpected getter');
+    "#,
+    );
+    let mut control = Vm::new(VmConfig::default()).unwrap();
+    control.run_module(ibc.clone()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let config = ProfilerConfig {
+        record_calls: true,
+        record_cpu: false,
+        record_fuel: false,
+        ..ProfilerConfig::default()
+    };
+    Profiler::attach(&mut vm, config);
+    assert!(vm.profiler.is_none());
+    vm.run_module(ibc.clone()).unwrap();
+    let mut buf = Vec::new();
+    Profiler::detach(&mut vm)
+        .unwrap()
+        .write_pgo_call_feedback(&mut buf)
+        .unwrap();
+    assert!(vm.profiler_sink().is_none());
+    assert_eq!(vm.fuel_spent(), control.fuel_spent());
+    let fb = ibex_aot::parse_pgo_feedback(std::str::from_utf8(&buf).unwrap()).unwrap();
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let id = |name: &str| {
+        (0..view.header.num_functions)
+            .find(|&i| {
+                view.string_to_rust(view.function_meta(i).unwrap().name_str)
+                    .as_deref()
+                    == Some(name)
+            })
+            .unwrap()
+    };
+    for (name, hits) in [("once", 1), ("mixed", 0), ("native", 0), ("method", 2)] {
+        let fid = id(name);
+        let code = view
+            .function_code(&view.function_meta(fid).unwrap())
+            .unwrap();
+        let insts = ibex_bc::decode::decode_all(code).unwrap();
+        let call = &insts[insts.len() - 2];
+        let pc = (call.pc + call.len - 1) as u32;
+        let expected = (hits != 0).then(|| (id("leaf"), hits));
+        assert_eq!(fb.mono_calls.get(&(fid, pc)).copied(), expected, "{name}");
+    }
+}

@@ -13,6 +13,22 @@
 
 #ifndef IBEX_DISPATCH_CELL_LAYOUT_H
 #define IBEX_DISPATCH_CELL_LAYOUT_H
+/* @ref LLP 0037.000#219 — FuncExecMeta.init_kind, checked against abi::aot_kind.
+ * Keep indexed through memo read contiguous for the method range check. */
+#define IBEX_AOT_LIMIT 67u
+#define IBEX_INDEXED 72u
+#define IBEX_STORE_CAPTURE 73u
+#define IBEX_READ_ADVANCE 74u
+#define IBEX_MEMO_READ 75u
+#define IBEX_WRITE_ADVANCE 76u
+#define IBEX_ARRAY_RETURN 77u
+#define IBEX_REST_APPLY 78u
+#define IBEX_RELATIVE_INDEX 79u
+#define IBEX_NULLISH_SCAN 80u
+#define IBEX_APPEND_LEAF 81u
+#define IBEX_APPEND_LOOP 82u
+#define IBEX_RELATIVE_GETTER 83u
+#define IBEX_AOT_REVERSE_PUSH 84u
 
 #include <stddef.h>
 #include <stdint.h>
@@ -50,6 +66,19 @@
 #define SV_NULL             ((2u << 3) | 7u)
 #define SV_FALSE            ((3u << 3) | 7u)
 #define SV_TRUE             ((4u << 3) | 7u)
+/* @ref LLP 0037.000#95 — the key is the first word. All offsets are weak. */
+#if !defined(IBEX_JIT) && ((defined(__APPLE__) && defined(__aarch64__)) || defined(IBEX_AOT_RELATIVE))
+#define IBEX_RELATIVE_PROOF 1
+typedef struct {
+    uint32_t closure, module, getter, epoch;
+    uint16_t regs;
+    uint8_t selector_capture, choices_capture;
+    uint32_t binding, wrapper, selector, target;
+    uint32_t choices, index, proto, call_slot, call, apply_slot, apply;
+    uint32_t global, global_shape, owner_slot, owner, props, props_shape, test_slot, test;
+} IbexRelativeProof;
+_Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState relative proof");
+#endif
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
 #define PIC_EMPTY           0u

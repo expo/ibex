@@ -281,6 +281,9 @@ pub enum HirOp {
     F64ToI32(ValId),
     /// Convert unboxed `i32` to exact unboxed `f64` (`cvtsi2sd` / `scvtf`).
     I32ToF64(ValId),
+    /// Interpret the low word as unsigned before widening. A return or exit must
+    /// keep the double, since ordinary i32 materialization sign-extends the word.
+    U32ToF64(ValId),
     /// Convert unboxed `bool` (`0`/`1`) to tagged `ETAG_BOOL | b`.
     BoxBool(ValId),
     /// Unbox tagged `val` to truthy `bool` (handles bool/number/undef/null/obj/string inline + slow).
@@ -316,6 +319,10 @@ pub enum HirOp {
     GuardTypedArray { val: ValId, kind: u8, deopt: u32 },
     /// Resolve & cache a guarded TypedArray's raw host data pointer (`Repr::RawPtr`, valid only across GC-free regions!).
     LoadTaDataPtr { ta: ValId, deopt: u32 },
+    /// @ref LLP 0037.000#17 — optional private view. A failed probe
+    /// returns a null base with length zero, never an eager side exit.
+    TryView { ta: ValId, kind: u8 },
+    ViewLen { ta: ValId, data_ptr: ValId },
     /// Guard `val` is a `PTAG_OBJECT` pointing to a `CELL_CLOSURE` with `fn_id` and `module_id == vm->cur_module_id`.
     GuardClosureFn { val: ValId, fn_id: u32, deopt: u32 },
     /// Pure non-deopting predicate: returns unboxed `bool` (`1` iff `val` is a same-module
@@ -423,6 +430,10 @@ pub enum HirOp {
     LoadTypedArrayElem { ta: ValId, idx: ValId, kind: u8, deopt: u32 },
     /// Direct raw-pointer `data_ptr[idx]` load after `LoadTaDataPtr` + `GuardBounds` -> unboxed `f64` (2 x86-64 instructions!).
     LoadTaElemFast { data_ptr: ValId, idx: ValId, kind: u8 },
+    /// The checked word bits, with signedness applied only on conversion.
+    LoadTaWord { data_ptr: ValId, idx: ValId },
+    /// @ref LLP 0037.000#17 — compare a checked subscript modulo a positive constant.
+    IndexRemCmp { idx: ValId, divisor: u32, op: CmpOp, rhs: u32 },
     /// Vectorized SSE2 `psadbw` horizontal sum `sum(data_ptr[0..len])` for `Uint8Array` (`kind == 0`)!
     /// Charge the taken backedges within the current dispatch slice, or replay at loop entry.
     SumU8RangeFast { data_ptr: ValId, len: ValId, final_backedge: bool, deopt: u32 },
@@ -478,6 +489,8 @@ pub enum HirOp {
     AllocObj { cap: u8, deopt: u32 },
     /// Allocate empty `ArrayCell` with capacity `cap`.
     AllocArr { cap: u16, deopt: u32 },
+    /// @ref LLP 0032.003#2.3 — implicit argument reads are valid only at function entry.
+    AllocRest { start: u8, deopt: u32 },
     /// Allocate array literal from template `tid` (`NewArrayWithBuffer`).
     AllocArrBuf { tid: u16, deopt: u32 },
     /// Push `val` onto `arr`.
@@ -632,6 +645,9 @@ pub struct HirFunction {
     pub guarded_method_update: bool,
     /// Live own data slot hints for generic named reads, indexed by result.
     pub soft_reads: Vec<(ValId, InlineSlots)>,
+    /// @ref LLP 0037.000#14 — candidate calls still check the live prototype method.
+    pub char_code_at_atom: Option<u16>,
+    pub(crate) set_has_atom: Option<u16>,
     /// @ref LLP 0032.002#2.4 — hint only, recheck the saved native before using either input.
     #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) power_calls: Vec<u32>,
@@ -645,8 +661,9 @@ pub struct HirFunction {
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     pub(crate) repeated_methods: bool,
     /// @ref LLP 0032.003#2.1 — function ID and register count of each omitted predicate frame.
-    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) type_frames: Vec<(u32, u16)>,
+    /// @ref LLP 0037.000#25 — Call result, checked target and verified leaf plan.
+    pub(crate) leaf_calls: Vec<(ValId, u32, crate::build_inline::profile::Leaf)>,
     /// Top-level own reads with an unambiguous inline cache and property name.
     pub poly_atoms: std::collections::HashMap<ValId, u16>,
     /// Verified String.prototype.slice loads and their prototype epochs.
@@ -660,18 +677,28 @@ pub struct HirFunction {
     pub overflow_caps: std::collections::HashMap<u32, u32>,
     /// Count of unsupported opcodes declined to `Deopt` (for diagnostics).
     pub declined_ops: Vec<Opcode>,
-    /// True if this `.ibc` function has `meta.exc_count > 0` (`try/catch` or `for..of` finally).
-    /// When true, every throwing call/helper hands off to `ibex_jit_throw_to_interp` after
-    /// materializing live bytecode registers so enclosing handlers execute identically in `dispatch.c`!
+    /// For `meta.exc_count > 0`, throwing calls materialize live bytecode registers
+    /// before `ibex_jit_throw_to_interp` so dispatch runs the enclosing handlers.
     pub has_exc_handlers: bool,
-    /// Entry bytecode PC for prologue root-stack-exhausted direct bypass (`0` for normal entry,
-    /// `osr_pc` for selective loop-header OSR entry, `LLP 0032.003` §2.3.1!).
+    /// Root stack exhaustion resumes at 0 or the OSR loop header (LLP 0032.003 §2.3.1).
     pub entry_bc_pc: u32,
     /// Bytecode register index corresponding to each block parameter `blocks[bi].params[pi]`.
     pub block_param_bc_regs: Vec<Vec<u8>>,
 }
 
 impl HirFunction {
+    /// Guarded calls with an omitted frame. Count entry code separately.
+    pub fn inlined_predicates(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.insts.iter().filter_map(|inst| match inst.op {
+            HirOp::GuardClosureFn { fn_id, .. }
+                if !inst.dead && self.type_frames.iter().any(|&(id, _)| id == fn_id) =>
+            {
+                Some((inst.bc_pc, fn_id))
+            }
+            _ => None,
+        })
+    }
+
     pub fn new(fn_id: u32, num_bc_regs: u16, num_ics: u16) -> Self {
         Self {
             fn_id,
@@ -684,6 +711,8 @@ impl HirFunction {
             has_cold_deopt: false,
             guarded_method_update: false,
             soft_reads: Vec::new(),
+            char_code_at_atom: None,
+            set_has_atom: None,
             #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
             power_calls: Vec::new(),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -692,8 +721,8 @@ impl HirFunction {
             factory_loop: false,
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             repeated_methods: false,
-            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             type_frames: Vec::new(),
+            leaf_calls: Vec::new(),
             string_slices: Vec::new(),
             regexp_tests: Vec::new(),
             last_index_atom: None,
@@ -783,6 +812,21 @@ impl HirFunction {
         self.emit(bb, pc, ValueType::UNBOXED_BOOL, cmp)
     }
 
+    // @ref LLP 0032.001#2.1 — only a nonzero masked count guarantees that
+    // the logical shift's result fits a signed word. Share this rule with both inliners.
+    pub(crate) fn bitwise(&mut self, bb: BlockId, pc: u32, op: IntBinOp, a: ValId, b: ValId) -> ValId {
+        let bin = HirOp::I32Bin { op, a, b };
+        if op != IntBinOp::UShr {
+            return self.emit(bb, pc, ValueType::UNBOXED_I32, bin);
+        }
+        let bits = match self.inst(b).op {
+            HirOp::ConstI32(k) if k & 31 == 0 => a,
+            HirOp::ConstI32(_) => return self.emit(bb, pc, ValueType::UNBOXED_I32, bin),
+            _ => self.emit(bb, pc, ValueType::UNBOXED_I32, bin),
+        };
+        self.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::U32ToF64(bits))
+    }
+
     pub fn emit(&mut self, bb: BlockId, bc_pc: u32, ty: ValueType, op: HirOp) -> ValId {
         let inst_id = InstId(self.insts.len() as u32);
         let val_id = ValId(self.val_to_inst.len() as u32);
@@ -845,7 +889,7 @@ impl HirOp {
         matches!(
             self,
             Self::AllocObj { .. } | Self::AllocObjBuf { .. }
-                | Self::AllocArr { .. } | Self::AllocArrBuf { .. }
+                | Self::AllocArr { .. } | Self::AllocArrBuf { .. } | Self::AllocRest { .. }
                 | Self::AllocClosure { .. } | Self::AllocClosure1 { .. }
         )
     }
@@ -864,6 +908,7 @@ impl HirOp {
             | Self::BoxF64(_)
             | Self::F64ToI32(_)
             | Self::I32ToF64(_)
+            | Self::U32ToF64(_)
             | Self::BoxBool(_)
             | Self::F64Bin { .. }
             | Self::F64Neg(_)
@@ -874,6 +919,7 @@ impl HirOp {
             | Self::F64Max { .. }
             | Self::F64Cmp { .. }
             | Self::I32Bin { .. }
+            | Self::IndexRemCmp { .. }
             | Self::I32BitNot(_)
             | Self::I32Cmp { .. }
             | Self::TaggedStrictEq { .. }
@@ -926,8 +972,8 @@ impl HirOp {
             Self::StoreObjSlot { .. } | Self::StoreObjOverflowSlot { .. } => {
                 Effect::WRITE_OBJ.union(Effect::MAY_GC).union(Effect::MAY_DEOPT)
             }
-            Self::ArrOrTaLen(_) => Effect::READ_ARR,
-            Self::LoadTaElemFast { .. } => Effect::READ_ARR,
+            Self::ArrOrTaLen(_) | Self::TryView { .. } | Self::ViewLen { .. } => Effect::READ_ARR,
+            Self::LoadTaWord { .. } | Self::LoadTaElemFast { .. } => Effect::READ_ARR,
             Self::LoadPackedDoubleElem { .. }
             | Self::LoadNumericElem { .. }
             | Self::LoadArrayRef { .. }
@@ -950,6 +996,7 @@ impl HirOp {
             | Self::AllocObjBuf { .. }
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
+            | Self::AllocRest { .. }
             | Self::AllocArrBuf { .. }
             | Self::AllocClosure { .. }
             | Self::AllocClosure1 { .. }
@@ -1001,6 +1048,7 @@ impl HirOp {
             | Self::AllocObjBuf { .. }
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
+            | Self::AllocRest { .. }
             | Self::AllocArrBuf { .. }
             | Self::AllocClosure { .. }
             | Self::GetGlobalById { .. }
@@ -1019,6 +1067,7 @@ impl HirOp {
             | Self::BoxF64(val)
             | Self::F64ToI32(val)
             | Self::I32ToF64(val)
+            | Self::U32ToF64(val)
             | Self::BoxBool(val)
             | Self::ToTruthy(val)
             | Self::TaggedIsNullish(val)
@@ -1031,6 +1080,8 @@ impl HirOp {
             | Self::GuardRefStorage { val, .. }
             | Self::GuardPackedValuesArr { val, .. }
             | Self::GuardTypedArray { val, .. }
+            | Self::IndexRemCmp { idx: val, .. }
+            | Self::TryView { ta: val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
             | Self::IsClosureFn { val, .. }
@@ -1086,6 +1137,8 @@ impl HirOp {
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::DataViewGetU16Be { dv: a, idx: b, .. }
             | Self::DataViewGetF64Be { dv: a, idx: b, .. }
+            | Self::ViewLen { ta: a, data_ptr: b }
+            | Self::LoadTaWord { data_ptr: a, idx: b }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -1161,6 +1214,7 @@ impl HirOp {
             | Self::AllocObjBuf { .. }
             | Self::AllocObj { .. }
             | Self::AllocArr { .. }
+            | Self::AllocRest { .. }
             | Self::AllocArrBuf { .. }
             | Self::AllocClosure { .. }
             | Self::GetGlobalById { .. }
@@ -1179,6 +1233,7 @@ impl HirOp {
             | Self::BoxF64(val)
             | Self::F64ToI32(val)
             | Self::I32ToF64(val)
+            | Self::U32ToF64(val)
             | Self::BoxBool(val)
             | Self::ToTruthy(val)
             | Self::TaggedIsNullish(val)
@@ -1191,6 +1246,8 @@ impl HirOp {
             | Self::GuardRefStorage { val, .. }
             | Self::GuardPackedValuesArr { val, .. }
             | Self::GuardTypedArray { val, .. }
+            | Self::IndexRemCmp { idx: val, .. }
+            | Self::TryView { ta: val, .. }
             | Self::LoadTaDataPtr { ta: val, .. }
             | Self::GuardClosureFn { val, .. }
             | Self::IsClosureFn { val, .. }
@@ -1246,6 +1303,8 @@ impl HirOp {
             | Self::DataViewGetU8 { dv: a, idx: b, .. }
             | Self::DataViewGetU16Be { dv: a, idx: b, .. }
             | Self::DataViewGetF64Be { dv: a, idx: b, .. }
+            | Self::ViewLen { ta: a, data_ptr: b }
+            | Self::LoadTaWord { data_ptr: a, idx: b }
             | Self::LoadTaElemFast { data_ptr: a, idx: b, .. }
             | Self::SumU8RangeFast { data_ptr: a, len: b, .. }
             | Self::StoreCell { cell: a, val: b, .. }
@@ -1425,21 +1484,5 @@ impl HirFunction {
     }
 }
 
-#[test]
-fn shared_caches_decline_inline_pairs() {
-    use ibex_bc::{Opcode, decode::decode_all};
-    let mut snap = crate::snapshot::FeedbackSnapshot { live_realm: true, ..Default::default() };
-    snap.inline_pairs.push((1, [(24, 0), (42, 1)]));
-    snap.ic_hints.insert(0, crate::snapshot::IcHint::PolyOwnInline {
-        slots: InlineSlots([(24, 0), (42, 1), (0, 0), (0, 0)]),
-    });
-    snap.ic_hints.insert(1, crate::snapshot::IcHint::StringSlice { proto_mutation_epoch: 17 });
-    for first in [0, 1] {
-        let code = [Opcode::GetById8 as u8, 2, 0, 1, first, Opcode::PutById8 as u8, 1, 2, 2, 1];
-        let mut hir = HirFunction::new(0, 3, 2);
-        let (track, slice) = hir.record_inline_hints(&snap, &decode_all(&code).unwrap(), &code, true);
-        assert_eq!(slice, first != 1);
-        assert_eq!(track, first != 1 && std::env::var_os("IBEX_JIT_NO_POLY_LOAD_GVN").is_none());
-        assert_eq!(hir.inline_pairs.is_empty(), first == 1);
-    }
-}
+#[cfg(test)]
+mod tests;

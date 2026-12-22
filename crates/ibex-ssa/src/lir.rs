@@ -45,6 +45,12 @@ pub const NUM_ALLOC_FP: u8 = NUM_ALLOC_FP_X64;
 /// Complete register-allocated LIR metadata accompanying an `HirFunction`.
 #[derive(Clone, Debug)]
 pub struct LirFunction {
+    #[cfg(not(feature = "jit"))]
+    pub(crate) count_blocks: bool,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) record_cmp: Option<Box<crate::regions::Predicate>>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) exchange: Option<Box<crate::regions::exchange::Plan>>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
     pub(crate) instance_row: Option<u8>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
@@ -121,6 +127,7 @@ pub struct LirFunction {
     pub(crate) update: Option<crate::arch::x86_64_update::Update>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) loop_methods: Vec<crate::arch::x86_64_baseline::access::loop_methods::Site>,
+    pub(crate) recovery: crate::recovery::Plan,
     pub val_loc: Vec<Loc>,
     pub num_root_slots: u16,
     pub num_int_stack: u16,
@@ -151,6 +158,14 @@ pub struct LirFunction {
 }
 
 impl LirFunction {
+    /// @ref LLP 0037.000#20 — report the plan the emitter consumed.
+    pub fn record_predicate(&self) -> Option<&crate::regions::Predicate> {
+        #[cfg(not(feature = "jit"))]
+        { self.record_cmp.as_deref() }
+        #[cfg(feature = "jit")]
+        { None }
+    }
+
     pub(crate) fn caller_mask(&self, result: ValId) -> (u8, u16) {
         self.site_masks.get(result.0 as usize).copied()
             .unwrap_or((self.call_live_gp_mask, self.call_live_fp_mask))
@@ -197,6 +212,15 @@ pub fn allocate_registers_for_target(
     hir: &HirFunction,
     clobber_dead: bool,
     max_fp_regs: u8,
+) -> LirFunction {
+    allocate_with_recovery(hir, clobber_dead, max_fp_regs, Default::default())
+}
+
+pub(crate) fn allocate_with_recovery(
+    hir: &HirFunction,
+    clobber_dead: bool,
+    max_fp_regs: u8,
+    recovery: crate::recovery::Plan,
 ) -> LirFunction {
     let nblocks = hir.blocks.len();
     let nvals = hir.val_to_inst.len();
@@ -593,6 +617,23 @@ pub fn allocate_registers_for_target(
     let mut num_int_stack: u16 = 0;
     let mut num_fp_stack: u16 = 0;
 
+    // @ref LLP 0037.000#16 — arm64 AOT can pause on the incoming
+    // edge before the parallel copy. A parameter with no live range
+    // (including guard snapshots and outgoing arguments) then needs
+    // neither a location nor an assignment on any predecessor.
+    let edge_pause = !cfg!(feature = "jit") && max_fp_regs == NUM_ALLOC_FP_ARM64
+        && std::env::var_os("IBEX_AOT_NO_ARM_EDGE_PAUSE").is_none();
+    // Even an orphaned snapshot retained by HIR verification requires
+    // concrete locations. Keep these without extending their intervals.
+    let mut snapshot = Vec::new();
+    if edge_pause {
+        snapshot.resize(nvals, false);
+        for map in &hir.deopts {
+            for &(_, v) in &map.reg_map {
+                snapshot[v.0 as usize] = true;
+            }
+        }
+    }
     let mut order: Vec<usize> = (0..nvals)
         .filter(|&vi| {
             let inst = hir.inst(ValId(vi as u32));
@@ -600,6 +641,9 @@ pub fn allocate_registers_for_target(
                 && inst.ty.repr != Repr::Void
                 && !matches!(inst.op, HirOp::VirtualObj { .. })
                 && inst_pos[vi] > 0
+                && recovery.bits(inst.val).is_none()
+                && !(edge_pause && !snapshot[vi] && interval_start[vi] == interval_end[vi]
+                    && matches!(inst.op, HirOp::BlockParam { .. }))
         })
         .collect();
     // @ref LLP 0032.003#2.2 — reserve registers for arithmetic chains
@@ -842,6 +886,13 @@ pub fn allocate_registers_for_target(
         repeated: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         update: None,
+        #[cfg(not(feature = "jit"))]
+        record_cmp: None,
+        #[cfg(not(feature = "jit"))]
+        exchange: None,
+        #[cfg(not(feature = "jit"))]
+        count_blocks: false,
+        recovery,
         val_loc,
         num_root_slots,
         num_int_stack,
@@ -995,4 +1046,40 @@ fn dedicated_call_masks_keep_the_snapshot_and_the_continuation() {
         assert_eq!(lir.caller_mask(last).1 & bit, 0);
     }
     assert_ne!(lir.call_live_fp_mask & bit, 0);
+}
+
+#[cfg(all(test, not(feature = "jit")))]
+#[test]
+fn arm64_uses_the_incoming_edge_only_for_pause_only_parameters() {
+    use crate::hir::{DeoptState, ValueType};
+    let mut h = HirFunction::new(0, 3, 0);
+    let entry = h.new_block(0);
+    let header = h.new_block(2);
+    let end = h.new_block(9);
+    let ty = ValueType::ANY_TAGGED;
+    let seed = h.emit(entry, 0, ty, HirOp::EntryReg(0));
+    let live = h.add_block_param(header, ty);
+    let pause = h.add_block_param(header, ty);
+    let guarded = h.add_block_param(header, ty);
+    h.block_param_bc_regs = vec![vec![], vec![2, 1, 0], vec![]];
+    let deopt = h.add_deopt(DeoptState { bc_pc: 2, reg_map: vec![(0, guarded)] });
+    h.emit(header, 2, ValueType::UNBOXED_F64, HirOp::GuardNum { val: live, deopt });
+    let cond = h.emit(header, 3, ValueType::UNBOXED_BOOL, HirOp::ToTruthy(live));
+    h.blocks[0].term = Terminator::Jump {
+        target: header, args: vec![seed; 3], is_backedge: false,
+    };
+    h.blocks[1].term = Terminator::Branch {
+        cond, then_bb: header, then_args: vec![seed, live, seed], then_backedge: true,
+        else_bb: end, else_args: vec![], else_backedge: false,
+    };
+    h.blocks[2].term = Terminator::Return(live);
+    h.recompute_preds();
+    for fp in [NUM_ALLOC_FP_ARM64, NUM_ALLOC_FP_X64] {
+        let lir = allocate_registers_for_target(&h, true, fp);
+        let missing = |v: ValId| lir.val_loc[v.0 as usize] == Loc::None;
+        assert!(!missing(live) && !missing(guarded) && !missing(seed));
+        assert_eq!(missing(pause), fp == NUM_ALLOC_FP_ARM64
+            && std::env::var_os("IBEX_AOT_NO_ARM_EDGE_PAUSE").is_none());
+        crate::check::check_lir(&h, &lir).unwrap();
+    }
 }

@@ -165,3 +165,48 @@ fn forwarded_entry_stops_before_the_first_effect() {
     assert_eq!(run_native(&bin, &["--fuel", "2"], false), finished);
     assert_eq!(run_native(&bin, &["--step-fuel", "1"], true), finished);
 }
+
+// @ref LLP 0037.000#43 — keyed and named reads must pause at the same cached trap entry.
+#[test]
+fn proxy_get_traps_keep_their_entry_cost_after_rebinding() {
+    let ibc = compile_ts(
+        r#"
+        const handler = { get(o, k) { console.log("first", k); return o[k]; } };
+        const proxy = new Proxy({ x: 7 }, handler);
+        const key = "x";
+        console.log(proxy[key] + proxy.x);
+        handler.get = (o, k) => { console.log("next", k); return o[k] + 1; };
+        console.log(proxy[key] + proxy.x);
+        "#,
+    );
+    let dir = TempDir::new("proxy_get");
+    let native = compile_native(&dir, &ibc);
+    let empty = dir.path().join("empty").with_extension(EXE_EXTENSION);
+    let opts = CompileAotOptions { rt_lib_path: Some(ensure_aot_rt_lib()), ..Default::default() };
+    let n = analyze_module_report(&ibc).unwrap().functions.len();
+    let emit = EmitOptions {
+        compile_mask: Some(vec![false; n]),
+        ..Default::default()
+    };
+    compile_aot_binary_with_emit(&ibc, &empty, &opts, &emit).unwrap();
+
+    // The first trap fills the cache synchronously. Three
+    // hits enter guest frames, including the first read after replacing get.
+    let done = ("first x\nfirst x\n14\nnext x\nnext x\n16".to_owned(), true, Some(3));
+    for gc in [false, true] {
+        assert_eq!(interpret(&ibc, None, gc), done);
+        for bin in [&empty, &native] {
+            assert_eq!(run_native(bin, &[], gc), done);
+            for step in ["1", "2", "3", "5"] {
+                assert_eq!(run_native(bin, &["--step-fuel", step], gc), done, "{bin:?} step={step} gc={gc}");
+            }
+        }
+        for grant in 1..=4 {
+            let expected = interpret(&ibc, Some(grant), gc);
+            assert_eq!(expected.1, grant > 3);
+            for bin in [&empty, &native] {
+                assert_eq!(run_native(bin, &["--fuel", &grant.to_string()], gc), expected, "{bin:?} grant={grant} gc={gc}");
+            }
+        }
+    }
+}

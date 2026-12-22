@@ -94,6 +94,14 @@ All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on t
    ABI 7 introduced the compact call, construct, and getter helpers. ABI 8 adds [private number storage bounds](0031.020-record-number-storage.rfc.md#revised-ownership-boundary) to `VmState`. Rebuild AOT modules and their runtime together. The emitter packs the bytecode PC, instruction length, destination, and argument count into one argument. Speculative and framed AOT constructors use the same per-function inline slot capacity as interpreter construction. A speculative constructor rolls back its nursery allocation on bailout before framed execution resumes. Speculative zero-frame leaves and constructors (`fast_leaf.rs`) admit zero-fuel, GC-stress-guarded, unpublished-nursery allocations (`NewObjectWithBuffer`, all-numeric `NewArrayWithBuffer` with `len <= 16`, and zero-argument `GetGlobalById("Array")` `Construct`/`Call0` runtime-guarded against `vm->array_ctor`) alongside own-data `GetGlobalById` loads (monomorphic `Pic4` + dict `mega_get`), rolling back `vm->nursery_ptr` on any bailout without double-retrying `fast_ctor` on fallback; entry-block literal string-concat `Add` is filtered statically, while newly admitted constructors that bail dynamically on untyped string `+` pay a single speculative rollback plus `ibex_aot_compact_construct` instead of `inline_direct_ctor`.
    ABI 9 places those bounds after the extra VM epochs and before the JIT root stack. Reject earlier modules at registration because their VM field offsets differ.
    ABI 10 adds the register entry that compiled functions use to call each other ([LLP 0024 §12.1](0024-closing-the-bun-aot-gap.research.md#121-register-entries)). Runtime entry through `aot_fn` keeps its signature.
+   ABI 11 uses the packed compact-call helper at slot 45 across arm64 builds, including
+   JIT-less carriers. Rebuild native objects and the runtime together. See
+   [LLP 0037.000 §8](0037.000-true-bun-style-aot.rfc.md#8-first-implementation-on-arm64).
+   ABI 12 adds the active module's optional row table to the SSA VM layout.
+   The 56-byte arm64 Mach-O `IBU2` descriptor counts the row records after
+   the function pointer table. ABI 13 reserves shared slots 60 and 61 for
+   [string loops](0037.000-true-bun-style-aot.rfc.md#11-messagepack-and-short-strings).
+   Keep the same descriptor layout. Rebuild the runtime and all native objects together.
 2. **GC Rooting Invariant (Fork 2A — Complete Frame Materialization at Safepoints):** Before exposing a new frame, copy args and fill `fp->regs[argc..num_regs]` with `ETAG_UNDEFINED`. Inside safepoint-free regions/loops, keep live registers in C scalar locals (`uint64_t r*`, plus unboxed `double` when proven numeric). At **every** safepoint (any slow helper, `pack_sv`, JS call, throw, or `DISPATCH_BUDGET` exit), materialize ALL `r0..r{num_regs-1}` into `fp->regs` (re-boxing numerics via `f64_to_u64` canonical NaN), set `vm->fp = fp` and `vm->cur_ip = &fm->code[bc_pc]`, and reload `cage = vm->cage_base` + live registers + recompute derived pointers on return.
 3. **Mixed-Mode Interop & Exception Unwinding (Fork 3):**
    - `FuncExecMeta::aot_fn: Option<IbexAotFn>` where `typedef int32_t (*IbexAotFn)(VmState *vm, CallFrame *fp, uint64_t *out_ret);` (`sizeof(FuncExecMeta)` grows 32 → 40 bytes on 64-bit, locked by static asserts in both `abi.rs` and `dispatch_abi.h`).
@@ -144,6 +152,15 @@ Read at most 256 Latin-1 or UTF-16 code units and stop before the first matching
 For a byte decoder that appends ASCII values to a JavaScript array, the emitter may append up to 16 values in one native push. Verify the numeric cursors, fixed unsigned byte view, accessible bounds, current push method, and numeric flush threshold. Stop before the first non-ASCII byte or an iteration that would flush. The ordinary latch handles the final check, and the skipped taken backedges consume their usual fuel. Require distinct persistent operands and dead temporary results at the latch.
 
 ### Byte edit distance rows
+
+The [shared row helper](../crates/ibex-vm/src/dispatch_edit_distance.h) serves
+generated C11 and [arm64 Mach-O SSA](0037.000-true-bun-style-aot.rfc.md#9-entering-native-loops-from-bytecode).
+SSA records the function, comparison PC, eight registers and two cache indices
+in 20 bytes. Bind at most one row per function, only for bytecode matching the
+linked unit exactly. Changed bytecode cannot supply records. Modules with any
+rows allocate a dense table of 20 bytes per function. Switch and restore it
+with the active module. The interpreter tries the row only on the taken
+comparison at the recorded header and rechecks that comparison after progress.
 
 For a unit-cost edit-distance row, the compiler and interpreter share a matcher in `ibex-bc`. It traces the three operands of `Math.min` to the diagonal, upper and left matrix entries. It checks the character comparison, the destination, the conditional running minimum and the unit column increment. All temporary expressions must belong to that calculation. The matcher accepts register copies and repeated index calculations. Both callers check that each property cache belongs to just one site.
 
@@ -282,7 +299,7 @@ For direct, spread or forwarded `super()` with an object receiver, C11 code spil
 
 ### Cached setter calls
 
-When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay.
+When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. Preserve both store operands even when they die at this instruction. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay. See [LLP 0037.000 §36](0037.000-true-bun-style-aot.rfc.md#36-charge-every-cacheable-named-setter-on-entry).
 
 ## Android standalone arguments
 

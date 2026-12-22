@@ -19,13 +19,11 @@ pub mod aarch64_enc;
 pub(crate) mod aarch64_baseline;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod array_scan;
-#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod ascii;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod byte_reader;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod rest;
-#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod code_units;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod leaf;
@@ -125,9 +123,61 @@ pub struct CompiledCode {
     pub hot_len: usize,
     pub num_root_slots: u16,
     pub deopt_stubs: usize,
+    /// @ref LLP 0037.000#21 — BL relocation offsets in diagnostic objects only.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) block_calls: Vec<u32>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) block_ranges: Vec<std::ops::Range<u32>>,
+}
+
+/// @ref LLP 0037.000#11 — a complete entry proof can bypass generic SSA.
+/// Emit for the object target even when the compiler runs on another CPU.
+pub fn arm64_string_entry(
+    view: &ibex_bc::ModuleView<'_>, fn_id: u32,
+) -> Option<(&'static str, CompiledCode)> {
+    let meta = view.function_meta(fn_id)?;
+    if meta.code_len as usize > crate::build::MAX_SSA_CODE_BYTES || meta.flags != 0
+        || meta.exc_count != 0 || meta.num_params == 0
+    {
+        return None;
+    }
+    use ibex_bc::Opcode;
+    let body = view.function_code(&meta)?;
+    let decode = || ibex_bc::decode::decode_all(body).ok();
+    let (kind, bytes) = match Opcode::from_u8(*body.first()?)? {
+        Opcode::GetLength if std::env::var_os("IBEX_AOT_NO_ASCII_SCAN").is_none() =>
+            ("ascii_scan", ascii::emit(view, &meta, &decode()?)?),
+        Opcode::GetUpval | Opcode::Mov if std::env::var_os("IBEX_AOT_NO_CODE_UNITS").is_none() =>
+            ("byte_string", code_units::emit(view, &meta, &decode()?)?),
+        _ => return None,
+    };
+    ibex_bc::verify_function(view, fn_id).ok()?;
+    Some((kind, CompiledCode {
+        arch: TargetArch::Aarch64, fn_id, hot_len: bytes.len(), bytes,
+        num_root_slots: 0, deopt_stubs: 0,
+        #[cfg(not(feature = "jit"))]
+        block_calls: Vec::new(),
+        #[cfg(not(feature = "jit"))]
+        block_ranges: Vec::new(),
+    }))
 }
 
 impl CompiledCode {
+    /// Half-open hot byte ranges by SSA block ID, excluding frame entry and padding.
+    pub fn block_ranges(&self) -> &[std::ops::Range<u32>] {
+        #[cfg(not(feature = "jit"))]
+        { &self.block_ranges }
+        #[cfg(feature = "jit")]
+        { &[] }
+    }
+
+    pub fn block_calls(&self) -> &[u32] {
+        #[cfg(not(feature = "jit"))]
+        { &self.block_calls }
+        #[cfg(feature = "jit")]
+        { &[] }
+    }
+
     #[inline]
     pub fn farcode_len(&self) -> usize {
         self.bytes.len().saturating_sub(self.hot_len)

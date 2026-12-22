@@ -398,7 +398,7 @@ pub(crate) fn add_own_prop_with_attrs(
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
-    if vm.shapes.is_dict(shape_id) {
+    if vm.shapes.has_dictionary_storage(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot
             .checked_add(1)

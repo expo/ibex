@@ -47,6 +47,11 @@ impl SavedPairs {
         .chain(Self::pairs(&ALLOC_FP, self.fp).map(|(x, y)| RegPair::Fp(x, y)))
     }
 
+    #[cfg(not(all(unix, feature = "jit", target_arch = "aarch64")))]
+    pub(super) fn below_fp(self) -> u32 {
+        (self.registers().count() as u32 - 1) * 16
+    }
+
     // The highest pair starts 16 bytes below the incoming SP. Reserve
     // spills separately when that offset won't fit in STP/LDP.
     fn layout(self, spills: u32) -> (u32, u32) {
@@ -316,8 +321,65 @@ impl Arm64Emitter<'_> {
         a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
 
-    pub(super) fn emit_backedge_fuel(&mut self, target_pc: u32, target_bb: usize) {
-        let params = &self.hir.blocks[target_bb].params;
+    // @ref LLP 0037.000#17 — compose two parallel assignments when
+    // the backedge lands on an empty forwarding block. Its parameters
+    // must have no users outside the jump, including exit snapshots.
+    #[cfg(not(feature = "jit"))]
+    fn forward_edge(&self, bb: usize, args: &[ValId]) -> Option<(usize, Vec<ValId>)> {
+        let b = &self.hir.blocks[bb];
+        let Terminator::Jump { target, args: out, is_backedge: false } = &b.term else {
+            return None;
+        };
+        if args.is_empty() || b.params.len() != args.len() || out.len() != args.len()
+            || b.insts.iter().any(|i| !self.hir.insts[i.0 as usize].dead)
+            || std::env::var_os("IBEX_AOT_NO_ARM_EDGE_FORWARD").is_some()
+        {
+            return None;
+        }
+        let (uses, terms) = self.hir.value_use_counts();
+        let mut forwarded = Vec::with_capacity(out.len());
+        for &val in out {
+            let p = b.params.iter().position(|&x| x == val)?;
+            if uses[val.0 as usize] != 0 || terms[val.0 as usize] != 1
+                || matches!(self.lir.val_loc[args[p].0 as usize], Loc::None | Loc::RematUpval(_))
+            {
+                return None;
+            }
+            forwarded.push(args[p]);
+        }
+        if self.hir.deopts.iter().flat_map(|d| &d.reg_map).any(|(_, x)| b.params.contains(x)) {
+            return None;
+        }
+        Some((target.0 as usize, forwarded))
+    }
+
+    // @ref LLP 0037.000#16 — a taken branch already has all header
+    // inputs live, including values needed only by a fuel pause. Read
+    // them before a cyclic assignment can overwrite a source. The
+    // refill preserves allocated registers and spills on this target.
+    pub(super) fn emit_branch_edge(&mut self, target_bb: usize, args: &[ValId], backedge: bool) -> Label {
+        #[cfg(not(feature = "jit"))]
+        if backedge && let Some((dest, direct)) = self.forward_edge(target_bb, args) {
+            // A pause observes the original header before either copy.
+            self.emit_backedge_fuel(target_bb, args);
+            self.emit_edge_moves(dest, &direct);
+            return self.bb_labels[dest];
+        }
+        let target = &self.hir.blocks[target_bb];
+        let incoming = backedge && target.params.iter().any(|p| self.lir.val_loc[p.0 as usize] == Loc::None);
+        if incoming {
+            debug_assert_eq!(args.len(), target.params.len());
+            self.emit_backedge_fuel(target_bb, args);
+        }
+        self.emit_edge_moves(target_bb, args);
+        if backedge && !incoming {
+            self.emit_backedge_fuel(target_bb, &self.hir.blocks[target_bb].params);
+        }
+        self.bb_labels[target_bb]
+    }
+
+    fn emit_backedge_fuel(&mut self, target_bb: usize, params: &[ValId]) {
+        let target_pc = self.hir.blocks[target_bb].bc_pc;
         let pregs = self.hir.block_param_bc_regs.get(target_bb);
         let registers: Vec<_> = params
             .iter()
@@ -399,7 +461,12 @@ impl Arm64Emitter<'_> {
             if Some(bc_reg) == child_dst {
                 continue;
             }
+            // @ref LLP 0037.000#19 — consume only checked, pointer-free immediates.
             let src = match (self.hir.val_ty(v).repr, self.lir.val_loc[v.0 as usize]) {
+                (_, Loc::None) if let Some(bits) = self.lir.recovery.bits(v) => {
+                    Arm64Asm::new(&mut self.buf).mov_imm64(X_SCR0, bits);
+                    X_SCR0
+                }
                 (Repr::Tagged, Loc::GpReg(r)) => ALLOC_GP[r as usize],
                 _ => {
                     self.materialize_val_to_scr0(v);

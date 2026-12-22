@@ -77,6 +77,8 @@ pub(super) struct ModuleTemplate {
     ///
     /// @ref LLP 0007.003#21-preserving-funcexecmetaaot_fn-in-realmtemplate — preserve AOT pointers across resets
     aot_fns: Vec<Option<IbexAotFn>>,
+    #[cfg(feature = "ssa-abi")]
+    edit_rows: Option<Arc<[crate::abi::AotEditRow]>>,
     entry_func: u32,
     preverified: bool,
     declared_caps: HashSet<(String, String)>,
@@ -693,6 +695,8 @@ impl Vm {
                     arr_tmpl_doubles: m.arr_tmpl_doubles.clone(),
                     verified_code_offsets,
                     aot_fns,
+                    #[cfg(feature = "ssa-abi")]
+                    edit_rows: m.edit_rows.clone(),
                     entry_func: m.entry_func,
                     preverified: m.preverified,
                     declared_caps: m.declared_caps.clone(),

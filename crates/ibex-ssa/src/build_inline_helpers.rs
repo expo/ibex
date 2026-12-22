@@ -876,7 +876,7 @@ pub(crate) fn is_eligible_cfg_callee(
     if insts.is_empty() || insts.len() > MAX_INLINE_CFG_INSTS {
         return false;
     }
-    let mut predicate = false;
+    let mut needs_repeatable_reads = false;
     let mut seen_store = false;
     let mut seen_nested_call = false;
     let mut has_effect_or_branch = false;
@@ -888,8 +888,9 @@ pub(crate) fn is_eligible_cfg_callee(
             has_effect_or_branch = true;
         }
         match di.op {
-            DecodedOp::Eq { .. } | DecodedOp::Neq { .. } | DecodedOp::GetGlobalById { .. } => {
-                predicate = true;
+            DecodedOp::Eq { .. } | DecodedOp::Neq { .. } | DecodedOp::GetGlobalById { .. }
+            | DecodedOp::UShr { .. } | DecodedOp::UShrI8 { .. } => {
+                needs_repeatable_reads = true;
             }
             DecodedOp::PutByVal { .. } | DecodedOp::PutByIdx { .. } => {
                 seen_store = true;
@@ -911,8 +912,6 @@ pub(crate) fn is_eligible_cfg_callee(
                 has_effect_or_branch = true;
             }
             DecodedOp::Add { .. } => {}
-            // @ref LLP 0032.001#2.1 — zero-count logical shifts can exceed i32::MAX.
-            DecodedOp::UShrI8 { imm, .. } if imm & 31 == 0 => return false,
             // @ref LLP 0032.009#15 — even a read-only nested call has charged
             // both entries. A failed step guard would replay the outer call.
             DecodedOp::IncDec { .. } if seen_nested_call => return false,
@@ -936,7 +935,6 @@ pub(crate) fn is_eligible_cfg_callee(
             | DecodedOp::ShlI8 { .. }
             | DecodedOp::Shr { .. }
             | DecodedOp::ShrI8 { .. }
-            | DecodedOp::UShrI8 { .. }
             | DecodedOp::Lt { .. }
             | DecodedOp::Le { .. }
             | DecodedOp::Gt { .. }
@@ -1074,7 +1072,7 @@ pub(crate) fn is_eligible_cfg_callee(
     }
     // @ref LLP 0032.003#2.1 — a failed numeric or global guard replays the
     // original call. All reads must be repeatable until the return charges fuel.
-    if predicate {
+    if needs_repeatable_reads {
         return !seen_store && !seen_nested_call
             && insts.iter().all(|d| match d.op {
                 DecodedOp::GetGlobalById { ic, .. } | DecodedOp::GetById { ic, .. } => matches!(

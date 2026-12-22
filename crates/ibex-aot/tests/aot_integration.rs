@@ -264,6 +264,8 @@ mod indexed_walk;
 mod interval_search;
 #[path = "aot_integration/record_diff.rs"]
 mod record_diff;
+#[path = "aot_integration/project_fields.rs"]
+mod project_fields;
 #[path = "aot_integration/text_loops.rs"]
 mod text_loops;
 #[path = "aot_integration/map_value_filter.rs"]
@@ -1486,3 +1488,9 @@ fn indexed_appends_keep_captures_lookups_and_fuel() {
         &ibc, &[b"push", b"flush"], &[(&[], "aβdexyz123a11c|aβde|aβdex!!!")],
     );
 }
+
+#[path = "aot_integration/packed_strings.rs"]
+mod packed_strings;
+
+#[path = "aot_integration/sort_fuel.rs"]
+mod sort_fuel;

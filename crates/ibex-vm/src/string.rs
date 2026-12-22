@@ -1001,14 +1001,17 @@ impl AtomTable {
         self.max_bytes = max_bytes;
     }
 
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.allocated_bytes.saturating_sub(self.charged_bytes)
+    }
+
     /// Charge any uncharged `AtomTable` growth to `heap` via `Heap::charge_aux`.
     pub fn sync_to_heap(&mut self, heap: &mut Heap) -> Result<(), OutOfMemory> {
         if self.oom {
             return Err(OutOfMemory);
         }
         if self.allocated_bytes > self.charged_bytes {
-            let delta = self.allocated_bytes - self.charged_bytes;
-            if let Err(e) = heap.charge_aux(delta) {
+            if let Err(e) = heap.charge_aux(self.pending_bytes()) {
                 self.oom = true;
                 return Err(e);
             }
@@ -1027,8 +1030,7 @@ impl AtomTable {
             return Err(OutOfMemory);
         }
         let delta = Self::entry_cost(s.len());
-        let uncharged = self.allocated_bytes.saturating_sub(self.charged_bytes);
-        let total_charge = uncharged.saturating_add(delta);
+        let total_charge = self.pending_bytes().saturating_add(delta);
         if let Err(e) = heap.charge_aux(total_charge) {
             self.oom = true;
             return Err(e);
@@ -1112,8 +1114,7 @@ impl AtomTable {
         }
         let lossy = String::from_utf16_lossy(units);
         let delta = Self::entry_cost(units.len().saturating_mul(2).saturating_add(lossy.len()));
-        let uncharged = self.allocated_bytes.saturating_sub(self.charged_bytes);
-        let total_charge = uncharged.saturating_add(delta);
+        let total_charge = self.pending_bytes().saturating_add(delta);
         if let Err(e) = heap.charge_aux(total_charge) {
             self.oom = true;
             return Err(e);

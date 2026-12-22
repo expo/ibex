@@ -2,6 +2,9 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — AOT module hash verification & standalone entry
 
+#[cfg(feature = "aot-census")]
+pub(crate) mod census;
+
 use crate::abi::{
     DISPATCH_OK, DISPATCH_THROW, DISPATCH_VERIFY_ERR, IBEX_AOT_ABI_VERSION, IbexAotFn, VmState,
 };
@@ -52,6 +55,11 @@ impl Vm {
                 fns.len()
             ));
         }
+        self.bind_verified_entries(fns)
+    }
+
+    /// The caller checked the bytecode identity, ABI and function count.
+    pub(crate) fn bind_verified_entries(&mut self, fns: &[Option<IbexAotFn>]) -> Result<(), String> {
         for (idx, &f) in fns.iter().enumerate() {
             if f.is_some() {
                 self.ensure_verified(idx as u32)
@@ -341,9 +349,32 @@ pub unsafe extern "C" fn ibex_aot_main(
             abi_version,
             fns_ptr,
             num_fns,
+            0,
             core::ptr::null(),
             crate::subsystems::SubsystemHooks::all(),
             true,
+        )
+    }
+}
+
+/// # Safety
+/// The linked table contains `num_fns` entries followed by `num_rows`
+/// precompiled edit-row plans for the embedded module. Like `ibex_aot_main`,
+/// this is only for trusted standalone images.
+#[cfg(feature = "ssa-abi")]
+pub unsafe extern "C" fn ibex_aot_main_regions(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    num_rows: usize,
+) -> i32 {
+    unsafe {
+        aot_main_impl(
+            ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns,
+            num_rows, core::ptr::null(), crate::subsystems::SubsystemHooks::all(), true,
         )
     }
 }
@@ -368,6 +399,7 @@ pub unsafe extern "C" fn ibex_aot_main_ssa(
             abi_version,
             fns_ptr,
             num_fns,
+            0,
             stubs_ptr,
             crate::subsystems::SubsystemHooks::all(),
             true,
@@ -401,6 +433,7 @@ pub unsafe extern "C" fn ibex_aot_main_trimmed(
             abi_version,
             fns_ptr,
             num_fns,
+            0,
             core::ptr::null(),
             hooks,
             false,
@@ -416,10 +449,22 @@ unsafe fn aot_main_impl(
     abi_version: u32,
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
+    num_rows: usize,
     stubs_ptr: *const *const core::ffi::c_void,
     subsystems: crate::subsystems::SubsystemHooks,
     include_stats: bool,
 ) -> i32 {
+    // @ref LLP 0037.000#215 — retain the profiler initializer even
+    // when a native linker discards unreferenced archive members.
+    #[cfg(ibex_aot_train_rust)]
+    {
+        #[used]
+        static STAMP: &[u8] = concat!(env!("IBEX_AOT_TRAIN_MARK"), "\0").as_bytes();
+        unsafe extern "C" {
+            static __llvm_profile_runtime: i32;
+        }
+        std::hint::black_box(&raw const __llvm_profile_runtime);
+    }
     if ibc_ptr.is_null() || ibc_len == 0 {
         eprintln!("ibex3-aot: empty embedded .ibc module");
         return 1;
@@ -465,6 +510,22 @@ unsafe fn aot_main_impl(
         vm.state.jit_stubs = stubs_ptr;
     }
 
+    // @ref LLP 0037.000.000#4 — test recovery with moving collection and
+    // observe the VM-owned state between grants. Absent from timing builds.
+    #[cfg(feature = "aot-census")]
+    if std::env::var("IBEX_AOT_GC_STRESS").as_deref() == Ok("1") {
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+    }
+    let bind_regions = |vm: &mut Vm| -> Result<(), VmError> {
+        #[cfg(feature = "ssa-abi")]
+        // SAFETY: ibex_aot_main_regions is the only caller with a nonzero
+        // row count. Hash, ABI and function count have already been checked.
+        unsafe { vm.bind_linked_rows(fns_ptr, num_fns, num_rows) }.map_err(VmError::Verify)?;
+        #[cfg(not(feature = "ssa-abi"))]
+        let _ = (vm, num_rows);
+        Ok(())
+    };
     let run_res = if let Some(slice) = cli.step_fuel {
         let mut pauses = 0u64;
         let res = (|| -> Result<Value, VmError> {
@@ -476,8 +537,25 @@ unsafe fn aot_main_impl(
             vm.load_module(ibc_bytes)?;
             vm.register_aot_functions(expected_hash, abi_version, fns)
                 .map_err(VmError::Verify)?;
+            bind_regions(&mut vm)?;
             let mut outcome = vm.run_loaded_module_stepped()?;
+            // @ref LLP 0037.000#27 — observe one real suspension before the
+            // first refill. No work in the resume loop or the timing runtime.
+            #[cfg(feature = "aot-census")]
+            if matches!(outcome, RunOutcome::OutOfFuel)
+                && std::env::var("IBEX_AOT_FIRST_PAUSE").as_deref() == Ok("1")
+            {
+                vm.write_first_pause(std::io::stderr().lock())
+                    .map_err(|e| VmError::Verify(format!("cannot write first pause counts: {e}")))?;
+            }
+            #[cfg(feature = "aot-census")]
+            let trace = std::env::var("IBEX_AOT_TRACE_PAUSES").as_deref() == Ok("1");
             while matches!(outcome, RunOutcome::OutOfFuel) {
+                #[cfg(feature = "aot-census")]
+                if trace {
+                    vm.write_pause(std::io::stderr().lock())
+                        .map_err(|e| VmError::Verify(format!("cannot record pause: {e}")))?;
+                }
                 pauses += 1;
                 outcome = vm.resume_with_fuel(slice)?;
             }
@@ -497,10 +575,16 @@ unsafe fn aot_main_impl(
             // their matching `expected_hash`, `abi_version`, and generated AOT function table.
             unsafe { vm.register_aot_functions_preverified(expected_hash, abi_version, fns) }
                 .map_err(VmError::Verify)?;
+            bind_regions(&mut vm)?;
             vm.run_module_once(Vm::run_loaded_module_stepped)
         })()
     };
 
+    #[cfg(feature = "aot-census")]
+    if let Err(error) = vm.write_aot_census(std::io::stderr().lock()) {
+        eprintln!("ibex3-aot: cannot write diagnostic counts: {error}");
+        return 1;
+    }
     match run_res {
         Ok(val) => {
             if cli.print_result {
@@ -537,6 +621,19 @@ unsafe fn aot_main_impl(
             1
         }
     }
+}
+
+/// @ref LLP 0037.000#93 — invalidate activation-local offsets even on a
+/// nursery collection that preserves the prototype caches. All three
+/// counters are monotone within an activation. Saturation disables reuse.
+///
+/// # Safety
+/// `state` belongs to the active, single-threaded VM. This is a read-only
+/// probe with no safepoint, including when the caller has unspilled roots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_layout_epoch(state: *const VmState) -> u64 {
+    let vm = unsafe { &*((*state).vm_ptr as *const Vm) };
+    vm.heap.minor_gcs.saturating_add(vm.heap.major_gcs).saturating_add(vm.shapes.mutation_epoch)
 }
 
 /// Single-frame exception handler lookup for AOT-compiled frames.
@@ -609,9 +706,89 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
     status
 }
 
+// @ref LLP 0037.000#103 — never derive a module capability from the sampled run.
+/// # Safety
+/// Called from the standalone dispatcher while the current module is active.
+/// `bytes` covers the statically linked, verified image for the descriptor.
+/// This address must identify the same immutable image for the module lifetime.
+#[cfg(feature = "aot-turns")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_turn_matches(
+    state: *const VmState,
+    bytes: *const u8,
+    len: usize,
+    owner: u32,
+) -> i32 {
+    // SAFETY: the dispatcher owns the VM and the emitter supplies a static slice.
+    let (s, image) = unsafe { (&*state, core::slice::from_raw_parts(bytes, len)) };
+    // SAFETY: live dispatch state points back to its owning VM.
+    let vm = unsafe { &*s.vm_ptr.cast::<Vm>() };
+    // Typed length depends on the intrinsic chain. A mutable realm stays generic.
+    i32::from(vm.locked_down && vm.current_module().is_some_and(|m| {
+        (m.preverified || m.verified.get(owner as usize) == Some(&true))
+            && m.funcs.as_ptr() == s.funcs
+            && {
+                // @ref LLP 0037.000#113 — bind both sides of the equality. An
+                // activation or module reset cannot inherit another image.
+                if m.turn_image.get().is_some_and(|(addr, arc)| {
+                    *addr == bytes as usize && arc.len() == len && std::sync::Arc::ptr_eq(arc, &m.bytes)
+                }) {
+                    true
+                } else if &m.bytes[..] == image {
+                    let _ = m.turn_image.set((bytes as usize, m.bytes.clone()));
+                    true
+                } else {
+                    false
+                }
+            }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "aot-turns")]
+    #[test]
+    fn turn_binding_follows_verified_active_image() {
+        use ibex_bc::{FuncBuild, ModuleBuilder, Opcode};
+        fn image(name: &str) -> Vec<u8> {
+            let mut b = ModuleBuilder::new();
+            let name_str = b.intern_string(name);
+            b.add_function(FuncBuild {
+                name_str,
+                num_regs: 1,
+                num_params: 0,
+                num_ics: 0,
+                num_upvalues: 0,
+                flags: 0,
+                code: vec![Opcode::RetUndef as u8],
+                handlers: vec![],
+            });
+            b.set_entry(0);
+            b.finish()
+        }
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let a = image("original");
+        let b = image("reloaded");
+        let matches = |vm: &mut Vm, bytes: &[u8]| {
+            vm.state.vm_ptr = core::ptr::from_mut(vm).cast();
+            // SAFETY: the owner and provided image are live throughout the probe.
+            unsafe { ibex_turn_matches(&*vm.state, bytes.as_ptr(), bytes.len(), 0) }
+        };
+        vm.load_module(a.clone()).unwrap();
+        assert_eq!(matches(&mut vm, &a), 0);
+        vm.ensure_verified(0).unwrap();
+        assert_eq!(matches(&mut vm, &a), 1);
+        assert_eq!(matches(&mut vm, &a[..a.len() - 1]), 0);
+        assert_eq!(matches(&mut vm, &b), 0);
+        vm.load_module(b.clone()).unwrap();
+        vm.ensure_verified(0).unwrap();
+        assert_eq!(matches(&mut vm, &a), 0);
+        assert_eq!(matches(&mut vm, &b), 1);
+        vm.activate_module(0);
+        assert_eq!(matches(&mut vm, &a), 1);
+    }
 
     #[test]
     fn android_c_main_arguments_preserve_boundaries_and_ignore_argv_zero() {

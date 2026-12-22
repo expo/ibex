@@ -41,6 +41,7 @@ pub fn call_builtin(
                 | BuiltinId::ArrayToLocaleString
                 | BuiltinId::ArrayShift
                 | BuiltinId::ArrayUnshift
+                | BuiltinId::ArraySort // @ref LLP 0037.000#115 — avoid replaying collection on a short grant.
                 | BuiltinId::ArraySlice
                 | BuiltinId::ArraySplice
                 | BuiltinId::ArrayIndexOf
