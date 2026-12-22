@@ -37,7 +37,8 @@ pub fn call_builtin(
         && vm.runtime_charge == RuntimeCharge::Ordinary
         && matches!(
             id,
-            BuiltinId::ArrayJoin
+            BuiltinId::ArrayFrom
+                | BuiltinId::ArrayJoin
                 | BuiltinId::ArrayToLocaleString
                 | BuiltinId::ArrayShift
                 | BuiltinId::ArrayUnshift

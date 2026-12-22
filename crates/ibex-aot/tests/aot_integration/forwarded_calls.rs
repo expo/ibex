@@ -354,3 +354,28 @@ fn for_each_resumes_nested_calls_and_throwing_index_reads() {
     assert_selected_fuel_parity(&ibc, &[b"invoke"], cases);
     assert_selected_fuel_parity(&ibc, &[b"invoke", b"visit", b"tick"], cases);
 }
+
+// @ref LLP 0031.017#execution-mode — compare a mixed callback and an
+// empty native table where the block charge follows the first 1,023 maps.
+#[test]
+fn array_from_preserves_the_mapper_prefix_across_a_grant() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0;
+        function map(x, i) {
+            if (i !== calls++) throw "replayed mapper";
+            return i;
+        }
+        function make() {
+            const a = Array.from({get length() {
+                if (++reads !== 1) throw "replayed getter";
+                return 1024;
+            }}, map);
+            print(reads, calls, a.length, a[1023]);
+        }
+        make();
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 1024 1024 1023")];
+    assert_selected_fuel_parity(&ibc, &[b"make", b"map"], cases);
+}

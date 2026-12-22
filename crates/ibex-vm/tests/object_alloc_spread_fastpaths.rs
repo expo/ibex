@@ -1379,3 +1379,64 @@ fn saved_array_calls_recheck_the_receiver_and_preserve_the_callee() {
         assert_eq!(run_vm_stepped(&ibc, 1, lockdown), normal);
     }
 }
+
+// @ref LLP 0031.017#execution-mode — neither input conversion nor the
+// first 1,023 callback effects may repeat at a block charge.
+#[test]
+fn array_from_keeps_iterator_and_mapper_effects_across_short_grants() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0, nexts = 0, closes = 0;
+        const source = {get length() {
+            if (++reads > 1) throw "replayed length";
+            return 1024;
+        }};
+        const a = Array.from(source, (_, i) => { ++calls; return i; });
+        const stream = {
+            [Symbol.iterator]() {
+                if (nexts) throw "restarted iterator";
+                return this;
+            },
+            next() { return {value: ++nexts, done: false}; },
+            return() { ++closes; return {}; }
+        };
+        let caught;
+        try {
+            Array.from(stream, x => {
+                if (x >= 1024) throw x;
+                return x;
+            });
+        } catch (e) { caught = e; }
+        print(reads, calls, a.length, a[1023], nexts, caught, closes);
+        "#,
+    );
+    let mut hard = Vm::new(VmConfig {
+        fuel_budget: 31,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        hard.run_module(ibc.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(hard.fuel_spent(), 31);
+    assert!(hard.resume_with_fuel(4096).is_err());
+    let mut bounded = Vm::new(VmConfig {
+        fuel_budget: 31,
+        nested_overdraw_cap: 8,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        bounded.run_module_stepped(ibc.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert!(bounded.resume_with_fuel(4096).is_err());
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "1 1024 1024 1023 1024 1024 1");
+    assert!(expected.1 >= 2048);
+    assert_eq!(run_vm(&ibc, true, true), expected);
+    for grant in [1, 31, 1023, 4096] {
+        assert_eq!(run_vm_stepped(&ibc, grant, true), expected, "{grant}");
+    }
+}
