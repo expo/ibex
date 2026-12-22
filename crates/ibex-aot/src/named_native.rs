@@ -31,8 +31,24 @@ pub(super) fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'st
         }
         None
     };
-    let extremum = |atom, a0, a1| {
+    let stack_loop = ctx.fa.has_loops && !ctx.has_frame_slots;
+    // Pair appends without nearby pops often build numeric buffers. Keep
+    // this a bounded code-size hint. The call checks the live receiver.
+    let stack_receiver = |receiver| {
+        stack_loop
+            && ctx.fa.insts[index.saturating_sub(128)..(index + 129).min(ctx.fa.insts.len())]
+                .iter()
+                .any(|inst| matches!(inst.op, CallProp0 { obj, atom, .. }
+                    if obj == receiver && name(atom) == Some(b"pop")))
+    };
+    let binary = |atom, receiver, a0, a1| {
         let (builtin, op) = match name(atom)? {
+            b"push" if stack_receiver(receiver) => {
+                return Some((
+                    "BID_ARRAY_PUSH",
+                    format!("aot_push_refs(vm, cage, _tv, (const uint64_t[]){{ r{a0}, r{a1} }}, 2u, &_nret)"),
+                ));
+            }
             b"max" => ("BID_MATH_MAX", "ibex_js_max"),
             b"min" => ("BID_MATH_MIN", "ibex_js_min"),
             _ => return None,
@@ -57,7 +73,7 @@ pub(super) fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'st
             b"push" => {
                 return Some((
                     "BID_ARRAY_PUSH",
-                    format!("aot_push_string(vm, cage, _tv, r{a0}, &_nret)"),
+                    format!("aot_push_refs(vm, cage, _tv, (const uint64_t[]){{ r{a0} }}, 1u, &_nret)"),
                 ));
             }
             b"exec" => {
@@ -109,10 +125,14 @@ pub(super) fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'st
             Some((
                 "BID_ARRAY_PUSH",
                 format!(
-                    "(aot_push_strings(vm, cage, r{this}, (const uint64_t[]){{ {args} }}, {argc}u, &_nret) || ibex_try_call_native_fast(vm, cage, BID_ARRAY_PUSH, r{this}, (const uint64_t[]){{ {args} }}, {argc}u, &_nret))"
+                    "(aot_push_refs(vm, cage, r{this}, (const uint64_t[]){{ {args} }}, {argc}u, &_nret) || ibex_try_call_native_fast(vm, cage, BID_ARRAY_PUSH, r{this}, (const uint64_t[]){{ {args} }}, {argc}u, &_nret))"
                 ),
             ))
         }
+        CallProp0 { atom, .. } if stack_loop && name(atom)? == b"pop" => Some((
+            "BID_ARRAY_POP",
+            "aot_pop_packed(cage, _tv, &_nret)".to_owned(),
+        )),
         CallProp1 { atom, a0, .. } => match name(atom)? {
             b"toFixed" => Some((
                 "BID_NUMBER_TO_FIXED",
@@ -155,12 +175,12 @@ pub(super) fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'st
             };
             unary(atom, a0)
         }
-        CallProp2 { atom, a0, a1, .. } => extremum(atom, a0, a1),
-        CallThis2 { callee, a0, a1, .. } => {
+        CallProp2 { obj, atom, a0, a1, .. } => binary(atom, obj, a0, a1),
+        CallThis2 { callee, this_r, a0, a1, .. } => {
             let GetById { atom, .. } = origin(callee)? else {
                 return None;
             };
-            extremum(atom, a0, a1)
+            binary(atom, this_r, a0, a1)
         }
         _ => None,
     }
@@ -177,7 +197,7 @@ pub(super) fn compact_native(ctx: &EmitCtx<'_>, index: usize, args: &[String], n
         .filter(|(builtin, _)| {
             (generic && inline)
                 || builtin.starts_with("BID_MATH_")
-                || matches!(*builtin, "BID_ARRAY_PUSH" | "BID_REGEXP_EXEC" | "BID_ARRAY_IS_ARRAY")
+                || matches!(*builtin, "BID_ARRAY_PUSH" | "BID_ARRAY_POP" | "BID_REGEXP_EXEC" | "BID_ARRAY_IS_ARRAY")
         });
     if !generic && predicted.is_none() {
         return None;

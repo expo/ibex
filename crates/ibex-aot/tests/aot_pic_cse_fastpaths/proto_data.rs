@@ -252,7 +252,7 @@ try { append(Object.freeze([]), 2); } catch (e) { console.log(e.name); }
     let ibc = compile_js(source);
     for name in ["append", "many", "text"] {
         let body = extract_fn_body(&c, find_fn_id(&ibc, name));
-        assert!(body.contains("aot_push_strings(vm, cage,"));
+        assert!(body.contains("aot_push_refs(vm, cage,"));
         assert!(body.contains("ibex_try_call_native_fast(vm, cage, BID_ARRAY_PUSH,"));
     }
 }
@@ -337,6 +337,53 @@ for (let i=0; i<3; i++)
     let body = extract_fn_body(&c, id);
     assert!(body.contains("/* literal dispatch */"));
     assert!(body.contains("inline_str_strict_eq"));
+}
+
+#[test]
+fn captured_dispatch_reads_live_labels_and_stops_before_accessors() {
+    // A large capture set and a non-specialized call cause point-of-use GetUpval.
+    let source = r#"
+function run() {
+  const a = ["aa"], b = ["bb"], d = ["dd"], e = ["🧪"], f = ["ff"];
+  const g = ["g"], h = ["h"], j = ["j"], l = ["l"], m = ["m"], n = ["n"];
+  const p = ["p"], q = ["q"], r = ["r"], s = ["s"], t = ["t"], u = ["u"];
+  const v = ["v"], w = ["w"], x = ["x"], y = ["y"];
+  let c = "cc", visits = 0;
+  function classify(xs, edit) {
+    let total = 0;
+    for (let i = 0; i < xs.length; i++) {
+      const k = xs[i];
+      edit(i, xs, k, total);
+      switch (k) {
+        case a[0]: total += 1; break;
+        case b[0]: total += 2; break;
+        case c: total += 4; break;
+        case d[0]: total += 8; break;
+        case e[0]: total += 16; break;
+        case f[0]: total += 32; break;
+        case g[0]: case h[0]: case j[0]: case l[0]:
+        case m[0]: case n[0]: case p[0]: case q[0]:
+        case r[0]: case s[0]: case t[0]: case u[0]:
+        case v[0]: case w[0]: case x[0]: case y[0]: total += 128; break;
+        default: total += 64;
+      }
+    }
+    return total;
+  }
+  function mutate(i) {
+    if (i === 3) { c = "dd"; a[0] = "bc"; }
+    if (i === 6) Object.defineProperty(d, "0", { get() { visits++; return "xx"; } });
+    if (i === 9) b[0] = 20;
+  }
+  print(classify(["aa", "🧪", "xx", "dd", "bc", "ff", "aa", "bc", "xx", 20, "ff"], mutate), visits);
+}
+run();
+"#;
+    let c = verify_aot_parity("captured_dispatch", source, 7);
+    let id = find_fn_id(&compile_js(source), "classify");
+    let body = extract_fn_body(&c, id);
+    assert!(body.contains("/* captured string dispatch */"));
+    assert!(body.contains("cap + OFF_UPVAL_VALUE"));
 }
 
 #[test]
@@ -454,5 +501,76 @@ try { append(c, "no"); } catch (e) { print(e.name, c.length); }
 "#;
     let c = verify_aot_parity("string_push", source, 3);
     let body = extract_fn_body(&c, find_fn_id(&compile_js(source), "append"));
-    assert!(body.contains("aot_push_string("));
+    assert!(body.contains("aot_push_refs("));
+}
+
+#[test]
+fn stack_loops_check_both_arguments_and_the_live_last_slot() {
+    let source = r#"
+function visit(a, first, last) {
+    let ok = 0;
+    for (let i = 0; i < 5; ++i) {
+        const n = a.push(first, last);
+        if (n !== a.length) throw Error("length");
+        if (Object.is(a.pop(), last)) ok++;
+        if (Object.is(a.pop(), first)) ok++;
+    }
+    return ok;
+}
+function take(a) {
+    let last;
+    for (let i = 0; i < 1; ++i) last = a.pop();
+    return last;
+}
+function add(a, x) {
+    let n = 0;
+    for (let i = 0; i < 2; ++i) n += a.push(x, x.value);
+    return n + (a.pop() === x ? 1 : 0);
+}
+function append(a, x) {
+    for (let i = 0; i < 3; ++i) a.push(i, x);
+    return a.length;
+}
+print(append([0.5], 3.75));
+let reads = 0;
+const token = {}, a = ["seed"];
+for (const x of [token, "two", undefined, null, -0, NaN, 6.25, Symbol("s")]) {
+    print(visit(a, token, x), a.length, a[0]);
+}
+const changed = {get value() {
+    ++reads;
+    a.push = function() { return 11; };
+    return token;
+}};
+print(add(a, changed), reads, a.length, take(a) === token, take(a) === changed);
+print(take(a), take(a), a.length);
+const doubles = [-0, 2.5, NaN];
+print(Object.is(take(doubles), NaN), take(doubles), Object.is(take(doubles), -0), doubles.length);
+const hole = ["start", "end"];
+delete hole[1];
+const proto = Object.create(Array.prototype);
+Object.defineProperty(proto, "1", { get() { ++reads; return token; } });
+Object.setPrototypeOf(hole, proto);
+print(take(hole) === token, reads, hole.length);
+const own = ["old"];
+Object.defineProperty(own, "0", { get() { ++reads; return token; }, configurable: true });
+print(take(own) === token, reads, own.length);
+const bound = [token];
+print(take({pop: Array.prototype.pop.bind(bound)}) === token, bound.length);
+print(take({get pop() { ++reads; return function() { return 33; }; }}), reads);
+const fixed = [token];
+Object.defineProperty(fixed, "length", {writable: false});
+for (const locked of [fixed, Object.seal([token]), Object.freeze([token])]) {
+    try { take(locked); } catch (e) { print(e.name, locked.length, 0 in locked); }
+    try { visit(locked, token, "text"); } catch (e) { print(e.name, locked.length); }
+}
+"#;
+    let c = verify_aot_parity("stack_loops", source, 7);
+    let module = compile_js(source);
+    let body = |name| extract_fn_body(&c, find_fn_id(&module, name));
+    assert!(body("visit").contains("aot_push_refs("));
+    assert!(body("visit").contains("aot_pop_packed("));
+    assert!(body("add").contains("aot_push_refs("));
+    assert!(!body("append").contains("aot_push_refs("));
+    assert!(body("take").contains("aot_pop_packed("));
 }

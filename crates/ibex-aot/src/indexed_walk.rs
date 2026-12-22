@@ -150,13 +150,13 @@ fn merge(target: &mut Option<Integers>, incoming: &Integers) {
 fn guard_word(out: &mut String, r: u8, top: usize) {
     let _ = writeln!(
         out,
-        "      if (!(w{r} >= INT32_MIN && w{r} <= UINT32_MAX)) goto walk_restore_{top};\n      wi{r} = (int64_t)w{r};\n      if (f64_to_u64((double)wi{r}) != f64_to_u64(w{r})) goto walk_restore_{top};"
+        "      if (!(w{r} >= INT32_MIN && w{r} <= UINT32_MAX)) goto walk_restore_{top};\n      wi{r} = (int64_t)w{r};\n      if (f64_to_u64((double)wi{r}) != f64_to_u64(w{r})) goto walk_restore_{top};\n      low{r} = (uint32_t)wi{r};"
     );
 }
 
 #[derive(Default)]
 struct IntegerPlan {
-    keys: std::collections::BTreeSet<usize>,
+    exact: BTreeMap<usize, RegSet>,
     writes: BTreeMap<usize, (u8, String)>,
     recheck: RegSet,
 }
@@ -398,11 +398,18 @@ impl Walk {
                 continue;
             };
             let op = fa.insts[i].op;
+            // An operand proof belongs to the incoming value. A load may
+            // overwrite its own subscript, and a later move may reuse it.
+            let (uses, defs) = op_use_def(op, fa.meta.num_regs);
             let mut expr = integer_expr(op, &facts);
+            let mut exact = RegSet::EMPTY;
+            for r in uses.iter().filter(|r| facts.contains_key(r)) {
+                exact.insert(r);
+            }
+            plan.exact.insert(i, exact);
             if let GetByVal { obj, key, dst } = op {
                 let integer_key = facts.contains_key(&key);
                 if integer_key {
-                    plan.keys.insert(i);
                     // The load succeeds only for an in-bounds subscript.
                     facts.insert(
                         key,
@@ -414,23 +421,19 @@ impl Walk {
                 }
                 if index_arrays.contains(obj) {
                     let idx = if integer_key {
-                        format!("wi{key}")
+                        format!("low{key}")
                     } else {
                         format!("(uint32_t)w{key}")
                     };
                     let p = format!("data{obj} + (size_t)({idx}) * 4u");
-                    expr = Some((
-                        dst,
-                        Bounds::WORD,
-                        format!("(kind{obj} == 5u ? (int64_t)rd_i32({p}) : (int64_t)rd_u32({p}))"),
-                    ));
+                    expr = Some((dst, Bounds::WORD, format!("rd_i32({p})")));
                 }
             }
             if let Some((dst, range, text)) = expr {
                 facts.insert(dst, range);
                 plan.writes.insert(i, (dst, text));
             } else {
-                for dst in op_use_def(op, fa.meta.num_regs).1.iter() {
+                for dst in defs.iter() {
                     facts.remove(&dst);
                 }
             }
@@ -596,7 +599,7 @@ impl Walk {
             shadows.insert(*dst);
         }
         for r in shadows.iter() {
-            let _ = writeln!(out, "      int64_t wi{r};");
+            let _ = writeln!(out, "      int64_t wi{r}; uint32_t low{r};");
         }
         for r in self.numbers.iter() {
             if self.inputs.contains(r) {
@@ -633,9 +636,10 @@ impl Walk {
             let op = fa.insts[i].op;
             let _ = writeln!(out, "      walk_{top}_{i}: ;");
             let miss = if i < self.top { "end" } else { "restore" };
+            let exact = integers.exact.get(&i).copied().unwrap_or_default();
             let mut index = String::new();
             if let GetByVal { obj, key, .. } | PutByVal { obj, key, .. } = op {
-                if integers.keys.contains(&i) {
+                if exact.contains(key) {
                     let _ = writeln!(
                         out,
                         "        if ((uint64_t)wi{key} >= len{obj}) goto walk_{miss}_{top};"
@@ -649,16 +653,41 @@ impl Walk {
                     index = format!("(uint32_t)w{key}");
                 }
             }
-            if let PutByVal { val, .. } = op {
+            if let PutByVal { obj, val, .. } = op {
                 // Both guest registers can be reused before the backedge.
-                let _ = writeln!(
-                    out,
-                    "        uint32_t at{i} = {index}; double value{i} = u64_to_f64(f64_to_u64(w{val}));"
-                );
+                let value = if index_arrays.contains(obj) {
+                    if exact.contains(val) {
+                        format!("uint32_t value{i} = (uint32_t)wi{val}")
+                    } else {
+                        format!("uint32_t value{i} = (uint32_t)js_to_i32(w{val})")
+                    }
+                } else {
+                    format!("double value{i} = u64_to_f64(f64_to_u64(w{val}))")
+                };
+                let _ = writeln!(out, "        uint32_t at{i} = {index}; {value};");
                 continue;
             }
             if let Some((dst, expr)) = integers.writes.get(&i) {
-                let _ = writeln!(out, "        wi{dst} = {expr}; w{dst} = (double)wi{dst};");
+                // @ref LLP 0004#indexed-buffer-walks — the next address needs
+                // only the raw word. Bounds still depend on the full integer.
+                match op {
+                    GetByVal { obj, .. } => {
+                        let _ = writeln!(
+                            out,
+                            "        int32_t word{i} = {expr}; low{dst} = (uint32_t)word{i}; wi{dst} = (int64_t)word{i} & (kind{obj} == 5u ? INT64_C(-1) : UINT32_MAX);"
+                        );
+                    }
+                    Mov { src, .. } => {
+                        let _ = writeln!(out, "        low{dst} = low{src}; wi{dst} = {expr};");
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            out,
+                            "        wi{dst} = {expr}; low{dst} = (uint32_t)wi{dst};"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "        w{dst} = (double)wi{dst};");
                 continue;
             }
             let expr = match op {
@@ -689,16 +718,21 @@ impl Walk {
                 branch => {
                     let target = fa.pc_to_idx[&branch.jump_target().unwrap()];
                     let then = self.edge(ctx, fa, top, i, target);
+                    let reg = if op_use_def(op, fa.meta.num_regs).0 == exact {
+                        "wi"
+                    } else {
+                        "w"
+                    };
                     let cond = match branch {
                         Jmp { .. } | Jmp32 { .. } => {
                             let _ = writeln!(out, "        {then}");
                             continue;
                         }
-                        JLess { a, b, .. } | JLessN { a, b, .. } => format!("w{a} < w{b}"),
-                        JStrictEq { a, b, .. } => format!("w{a} == w{b}"),
-                        JStrictNeq { a, b, .. } => format!("w{a} != w{b}"),
-                        JStrictEqI8 { a, imm, .. } => format!("w{a} == {imm}"),
-                        JStrictNeqI8 { a, imm, .. } => format!("w{a} != {imm}"),
+                        JLess { a, b, .. } | JLessN { a, b, .. } => format!("{reg}{a} < {reg}{b}"),
+                        JStrictEq { a, b, .. } => format!("{reg}{a} == {reg}{b}"),
+                        JStrictNeq { a, b, .. } => format!("{reg}{a} != {reg}{b}"),
+                        JStrictEqI8 { a, imm, .. } => format!("{reg}{a} == {imm}"),
+                        JStrictNeqI8 { a, imm, .. } => format!("{reg}{a} != {imm}"),
                         _ => unreachable!(),
                     };
                     let otherwise = self.edge(ctx, fa, top, i, i + 1);
@@ -716,10 +750,17 @@ impl Walk {
             guard_word(out, r, top);
         }
         for &(i, obj) in &self.stores {
-            let _ = writeln!(
-                out,
-                "        {prefix}_ta_hoist_store(data{obj}, kind{obj}, at{i}, value{i});"
-            );
+            if index_arrays.contains(obj) {
+                let _ = writeln!(
+                    out,
+                    "        memcpy(data{obj} + (size_t)at{i} * 4u, &value{i}, 4);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        {prefix}_ta_hoist_store(data{obj}, 8u, at{i}, value{i});"
+                );
+            }
         }
         for r in self.carried.iter() {
             let _ = writeln!(out, "        saved{r} = w{r};");

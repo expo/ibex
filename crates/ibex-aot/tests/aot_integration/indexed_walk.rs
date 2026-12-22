@@ -495,3 +495,24 @@ fn repeated_walk_preserves_caller_and_partial_child_on_misses() {
                     throw 1 0,1072693248 1,0";
     assert_selected_fuel_parity(&ibc, &[b"consume", b"scan"], &[(&[], expected)]);
 }
+
+#[test]
+fn indexed_words_separate_signed_values_from_low_address_bits() {
+    let ibc = compile_js(include_str!("../fixtures/indexed_words.js"));
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("/* staged indexed buffer walk */").count(), 3);
+    assert!(c.contains("rd_i32(data0 + (size_t)(low"));
+    // The high bit changes the returned Number across signed and unsigned
+    // views. Fractional stores still need ToInt32. A join with an arbitrary
+    // input needs a fresh guard. Doubling either extreme has low word zero
+    // but must miss the view without committing a store.
+    let expected = "-1 -2147483648 -1,-1,-1,2\n\
+                    -2147483648 2,3,-1,-2147483647\n\
+                    4294967296\n\
+                    4294967295 2147483648 4294967295,4294967295,4294967295,2\n\
+                    2147483648 2,3,4294967295,2147483649\n\
+                    4294967296\n\
+                    -2147483648 2,-2147483648,0,0\n\
+                    2147483648 2,2147483648,0,0";
+    assert_selected_fuel_parity(&ibc, &[b"mark", b"skip", b"wide"], &[(&[], expected)]);
+}
