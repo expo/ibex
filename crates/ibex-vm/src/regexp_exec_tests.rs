@@ -662,6 +662,19 @@ fn stepped_regexp_replacement_keeps_the_original_operands_and_each_effect() {
         ),
         (
             r#"
+            let calls = 0;
+            const re = /~([^]*?)~/gm;
+            const text = "中~" + "台🎵".repeat(201) + "~文~é~";
+            const s = text.replace(re, (whole, part, start) => {
+                calls++;
+                return start + ":" + part.length;
+            });
+            globalThis.answer = [s, calls, re.lastIndex].join("/");
+        "#,
+            "中1:603文607:1/2/0",
+        ),
+        (
+            r#"
             let reads = 0;
             const obj = { get text() { reads++; return "abc".repeat(1024); } };
             const r = /\r\n?/g;
@@ -806,7 +819,7 @@ fn stepped_regexp_replacement_keeps_the_original_operands_and_each_effect() {
             strict.fuel_spent()
         );
         for stress in [false, true] {
-            for grant in [1, 3, 17, cost - 1, cost, cost + 1, u64::MAX] {
+            for grant in [1, 3, 17, 503, cost - 1, cost, cost + 1, u64::MAX] {
                 let mut vm = create(grant);
                 vm.heap.gc_stress = stress;
                 vm.state.gc_stress = u32::from(stress);

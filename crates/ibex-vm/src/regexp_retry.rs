@@ -167,6 +167,14 @@ pub(super) struct Reservation {
 // delimiter scan already prices hits and misses. For other programs
 // reserve only the cost of a proven miss, in code units.
 fn scan_price(re: &CompiledRegExp, bytes: &[u8], wide: bool) -> Option<usize> {
+    if re.flags & FLAG_G != 0 && matches!(re.fast_matcher, FastMatcher::RequiredByte(_)) {
+        let input = if wide {
+            RegExpInput::Utf16(bytes)
+        } else {
+            RegExpInput::Latin1(bytes)
+        };
+        return crate::regexp_exec_fast::pairs::charge(re, input);
+    }
     if wide {
         let required = match re.fast_matcher {
             FastMatcher::RequiredByte(byte) => byte,
@@ -177,9 +185,6 @@ fn scan_price(re: &CompiledRegExp, bytes: &[u8], wide: bool) -> Option<usize> {
             .then_some(bytes.len() / 2);
     }
     match re.fast_matcher {
-        FastMatcher::RequiredByte(_) if re.flags & FLAG_G != 0 => {
-            return crate::regexp_exec_fast::pairs::charge(re, bytes);
-        }
         FastMatcher::RequiredByte(_) | FastMatcher::FirstByteMask { .. } => {
             re.fast_matcher.try_exec_all_latin1(
                 RegExpInput::Latin1(bytes),
@@ -214,13 +219,12 @@ pub(super) fn replace(
     if bytes.len() > TRIAL_BYTES || remaining == 0 {
         return false;
     }
-    let limit = if !wide
-        && re.flags & FLAG_G != 0
-        && matches!(re.fast_matcher, FastMatcher::RequiredByte(_))
+    let units = (bytes.len() >> usize::from(wide)) as u64;
+    let limit = if re.flags & FLAG_G != 0 && matches!(re.fast_matcher, FastMatcher::RequiredByte(_))
     {
-        bytes.len() as u64 * 7 + 4
+        units * 7 + 4
     } else {
-        (bytes.len() >> usize::from(wide)) as u64
+        units
     };
     if remaining >= limit {
         return false;
