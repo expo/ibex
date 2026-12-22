@@ -98,7 +98,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     let entry = if crate::capabilities::restricted() {
         std::path::absolute(entry)
     } else {
-        entry.canonicalize()
+        dunce::canonicalize(entry)
     }
     .or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -628,7 +628,8 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
                 return Ok(Value::UNDEFINED);
             }
         };
-        return alloc_str_val(vm, &found.path().to_string_lossy());
+        // Match the spelling used by the compiled graph and require.cache.
+        return alloc_str_val(vm, &dunce::simplified(found.path()).to_string_lossy());
     }
 
     // Source imports and requires use nested VM calls. Only the outer entry

@@ -559,6 +559,7 @@ pub(super) fn emit_function_inner(
             let _ = writeln!(out, "literal_end_{pc}: ;");
             literal_end = None;
         }
+        crate::typed_suffix::emit_join(out, typed.as_ref(), inst_idx);
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);

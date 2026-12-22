@@ -452,3 +452,59 @@ the new path. The last ten calls were especially noisy on the shared
 host. The 95% paired bootstrap intervals for their savings over stock
 were 0.75–15.33%, 10.09–56.65% and 12.28–44.48%. The local records
 are in `target/bun-aot-0038.008/interior/`.
+
+## 17. The FFT gap inside native code (2026-12-22)
+
+A native loop can still pay to check, box and recover each value
+separately. The earlier pass handled the return and call sites. It left
+two large blocks in the middle of the transform on that per-access
+path. Each reads eight output values and six coefficients. The output
+is a fixed Float64 view. The coefficients are in an ordinary JS array.
+
+[LLP 0004](0004-aot-native-compilation.rfc.md#typed-suffixes) now also
+covers blocks ending at a branch. Resolve the views once on entry,
+check each subscript and keep the numbers in registers. A packed array
+of doubles can supply read-only values when ordinary indexed access is
+proved. Keep the four or eight stores private until the last check,
+then write in bytecode order. A failed check can retry the ordinary
+block from its first read. Rejoin **before** preparing the branch,
+including cache resets needed when entering another loop. A test
+entering a second loop twice with different arrays got 100 instead of
+550 when the rejoin skipped that reset.
+
+We compared the compiler at `4c348df6`, that compiler with this change
+and Bun `1.5.1-canary.1+eb769f9e4` built with `--compile --aot`. Both
+signals run the same program on Apple arm64. Each of 20 randomized
+blocks after a primer starts a process per signal and build. Time is
+the median of calls 21–30, then the median over blocks. Ratios pair
+within a block. Intervals use 5,000 paired bootstrap draws.
+
+| Signal | Previous Ibex | New Ibex | Bun | New / Bun time, 95% interval | New / Bun process cycles |
+|---|---:|---:|---:|---:|---:|
+| Original | 4.521 ms | 2.395 ms | 4.244 ms | 0.564 [0.562, 0.566] | 1.018 |
+| Second | 4.523 ms | 2.391 ms | 4.239 ms | 0.564 [0.563, 0.565] | 1.014 |
+
+**The kernel wins. Whole-process time is close.** Ibex won the timed
+region in 20 and 19 blocks respectively. Process wall ratios were
+1.012 [0.929, 1.176] and 0.988 [0.955, 1.094]. In a separate instrumented
+Ibex run on the original signal, 30 calls fell from 2.205 to 1.272
+billion instructions. The JS function that summarizes every output
+after the timer still spent 794 million instructions and 206 million
+cycles. The optimized measured work took 241 million cycles. We did
+not measure Bun's phase breakdown.
+
+All timed checks matched Node. Separate snapshots matched every one
+of 98,304 words on each input. Both Ibex builds spent 6,845,508 fuel
+on each timed program. Forcing an exit on alternating visits just
+before the first write also matched. Stepped runs preserved pause
+counts, including a grant of one on each snapshot. The added pass
+changed only the two signals and their snapshots among 16 emitted C
+comparisons, including ten applications and the matrix controls.
+The local evidence is in `target/bun-aot-0038.009/fft/` and `reach/`.
+
+A second 20-block run with the cache-reset fix and the release runtime
+rebuilt on `505aed87` reproduced both results. Ibex took 2.393 and
+2.389 ms to Bun's 4.246 and 4.244 ms. Both kernel comparisons won all
+20 pairs. Process wall ratios were 1.037 and 0.973, both intervals
+still spanning one. All 16 generated C files were byte-identical to
+the earlier candidate. See `target/bun-aot-0038.009/confirm/`.

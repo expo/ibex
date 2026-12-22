@@ -204,6 +204,10 @@ An interior block immediately before a `Call` can use the same guards for a read
 
 Keep results private through the last subscript check. A move from an unchanged input or an undefined receiver can be saved as a boxed call argument if the block never reads or overwrites its destination again. Publish every written register on success and rejoin before the ordinary call, including its capture decoding, fuel charge, exception handling and reloads. A miss starts at the first ordinary load. Recheck the views on each visit because even a single intervening call can change them.
 
+In functions with loops, consider a block ending immediately before a branch after trying the return and call cases. This block may contain up to 96 instructions starting at a read. Require a computed subscript, at least eight loads, and two to sixteen stores. All loads must precede all stores. A jump target can start the block but cannot occur inside it or at the branch.
+
+Read-only inputs may also be ordinary packed double arrays. Check the receiver kind, exclude indexed properties and auxiliary property storage, require a backing store and bound indices by both logical and storage lengths. Keep destinations on fixed writable Float64 views. Save store values and indices privately through the last check, apply stores in bytecode order and publish every written numeric register. Rejoin before the ordinary branch and its jump-site cache resets. A jump can enter another loop that must discard its previous views. The original test, backedge charge, pause and register spills still run. Resolve the inputs again on every visit.
+
 ### Indexed buffer walks
 
 A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.

@@ -1,5 +1,5 @@
 // Core Tier 1 CLI shim: streams, process and runtime event dispatcher.
-export function init(host, standalone, buffers, createEvents) {
+export function init(host, standalone, buffers, createEvents, createEnvNames) {
   const { bufferMod, normEnc, toUtf8Bytes } = buffers;
   const { Buffer } = bufferMod;
   const { EventEmitter, iterateEvents } = createEvents(() => handle._ctx);
@@ -944,17 +944,8 @@ export function init(host, standalone, buffers, createEvents) {
 
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
   // @ref LLP 0019#102-implemented--measured-results-2026-12-06-macos-arm64 — drive entries are private and environment names follow the runtime platform.
-  const envKey = key => typeof key === "string" && osInfo.platform === "win32"
-    ? Object.getOwnPropertyNames(envObj).find(k => k.toUpperCase() === key.toUpperCase()) ?? key : key;
-  function rememberDrive(key,value) {
-    Object.defineProperty(envObj,envKey(key),{value,writable:true,configurable:true});
-  }
-  function expandDrivePath(path) {
-    if (osInfo.platform !== "win32" || !/^[a-z]:(?![\\/])/i.test(path)) return path;
-    const base = envObj[envKey("=" + path.slice(0,2))];
-    return base ? base + (base.endsWith("\\") ? "" : "\\") + path.slice(2) : path;
-  }
   const envObj = {};
+  const {envNamesEqual, envKey, rememberDrive, expandDrivePath} = createEnvNames(host, envObj, () => osInfo.platform);
   let warnedEnv = false;
   let osInfo = host.osInfo();
   // @ref LLP 0019.003#45-worker-threads — keep one proxy even after sharing.
@@ -1354,6 +1345,12 @@ export function init(host, standalone, buffers, createEvents) {
     handle._ctx.resetWarnings?.();
     handle._ctx.configureWarnings?.();
     handle._ctx.restoreIpc?.();
+    // Snapshot listeners survive, but the Windows console watches are new.
+    if (osInfo.platform === "win32" && !osInfo.restricted) {
+      for (const name of ["SIGINT","SIGBREAK"])
+        if (proc.listenerCount(name)) host.signalWatch(name,true);
+      syncSigwinchWatch();
+    }
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
@@ -1485,7 +1482,7 @@ export function init(host, standalone, buffers, createEvents) {
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath,
+      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath, envNamesEqual,
       bindBuiltin, syncBuiltinESMExports, setupReadable, setupWritable, initTransform, encodeString:buffers.encodeString,
       untransferable: buffers.attach(host, proc, modules, () => handle._ctx.pendingDeprecation),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
