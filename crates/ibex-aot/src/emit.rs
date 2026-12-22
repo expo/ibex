@@ -664,7 +664,15 @@ pub(super) fn emit_function_inner(
             pair_end = Some(inst_idx + 1);
             let _ = writeln!(out, "    if (ibex_aot_enum_key(vm, cage, r{obj}, r{key}, r{receiver}, &r{dst})) {{ r{found} = ETAG_TRUE; goto pair_done_{}; }}", inst_idx + 1);
         }
+        let entry = if let DecodedOp::Call { dst, base, argc } = inst.op
+            && fa.start == Start::Entry && fa.has_loops && !has_frame_slots
+            && let Some(module) = module
+            && let Some(id) = emit_call::resolve_call_hint_with_pgo(&ctx, inst_idx, pc, inst.len, base)
+        {
+            loop_fast::entry(out, &mut helpers.code, module, &ctx, id, (pc, dst, base, argc)).is_some()
+        } else { false };
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        if entry { out.push_str("    }\n"); }
         if pair_end == Some(inst_idx) {
             pair_end = None;
             let _ = writeln!(out, "pair_done_{inst_idx}: ;");

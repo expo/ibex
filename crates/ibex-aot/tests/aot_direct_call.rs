@@ -19,6 +19,8 @@ mod records;
 mod fields;
 #[path = "aot_direct_call/typed_functions.rs"]
 mod typed_functions;
+#[path = "aot_direct_call/indexed_leaf.rs"]
+mod indexed_leaf;
 #[path = "aot_direct_call/method_graphs.rs"]
 mod method_graphs;
 
@@ -782,13 +784,13 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
     let view = ibex_bc::verify_module_header(&ibc).unwrap();
     let fa = ibex_aot::analyze::analyze_function(&view, 1).unwrap();
     let hints = ibex_aot::emit::ModuleCallHints {
-        indexed_leaves: &[],
         compiled_fns: &Default::default(),
         dispatch_leaf_set: &Default::default(),
         dispatch_ctor_set: &Default::default(),
         unique_fn_by_name: &Default::default(),
         unique_ctor_by_name: &Default::default(),
         upval_fn_hints: &Default::default(),
+        indexed_leaves: &[],
         word_calls: &[],
         num_leaves: &[],
         numeric_twins: &[],

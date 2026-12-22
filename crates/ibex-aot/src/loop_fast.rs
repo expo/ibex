@@ -3,6 +3,13 @@
 use crate::PreparedModule;
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, RegSet, op_use_def};
 use crate::loop_opt::emit_unboxed_body;
+#[path = "math_fill.rs"]
+mod math_fill;
+#[path = "indexed_call_loop.rs"]
+mod indexed_call_loop;
+#[path = "indexed_entry.rs"]
+mod indexed_entry;
+pub(crate) use indexed_entry::entry;
 #[path = "record_loop.rs"]
 mod record_loop;
 #[path = "loop_opt_fields.rs"]
@@ -55,21 +62,25 @@ pub(crate) fn plan(module: &PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str)
                 return None;
             }
             let top = *fa.pc_to_idx.get(&pc)?;
+            let mut filter = String::new();
             let (kind, code) = match fa.insts.get(top)?.op {
+                _ if crate::ta_opt::emit_filter(&mut filter, fa, top, prefix).is_some() =>
+                    ("typed_array_filter", filter),
+                _ if let Some(chunk) = indexed_call_loop::update(&ctx, top) => return Some(chunk),
+                _ if cached && let Some(chunk) = indexed_call_loop::emit(&ctx, top) => return Some(chunk),
                 LoadCell { .. } | JLess { .. } | JLessN { .. } | Le { .. } | Lt { .. }
                 | Ge { .. } | Gt { .. } => ("indexed_array", indexed::emit(&ctx, top)?),
+                GetLength { .. } if (cached || !fa.needs_ics) && let Some(code) = math_fill::emit(&ctx, top) => ("numeric_output", code),
                 _ if !cached => return None,
                 CallProp0 { .. } => return method_loop::emit(&ctx, top),
                 GetById { .. } => return fields::plan(fa, top),
                 GetGlobalById { .. } => ("numeric_call_chain", emit_chain(&ctx, top)?),
-                GetLength { .. } | GetByVal { .. } => {
-                    ("numeric_record_loop", emit_rows(&ctx, top)?)
-                }
+                GetLength { .. } | GetByVal { .. } => ("numeric_record_loop", emit_rows(&ctx, top)?),
                 _ => return None,
             };
             Some(Chunk { pc, kind, code, misses: Vec::new(), action: None })
         })
-        .take(2)
+        .take(3)
         .collect()
 }
 
