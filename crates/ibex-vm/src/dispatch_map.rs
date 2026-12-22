@@ -316,6 +316,14 @@ mod active_tests {
         ibex_compile::compile_source(source, &Default::default()).unwrap()
     }
 
+    // @ref LLP 0001#8 — GC stress deliberately bypasses integer plan training.
+    fn vm_without_gc_stress() -> Vm {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        vm
+    }
+
     #[test]
     fn native_routers_preserve_operands_and_decline_unhandled_ids() {
         use crate::builtin_ids::BuiltinId;
@@ -361,9 +369,7 @@ mod active_tests {
             Some(Value(out))
         }
 
-        let mut vm = Vm::new(VmConfig::default()).unwrap();
-        vm.heap.gc_stress = false;
-        vm.state.gc_stress = 0;
+        let mut vm = vm_without_gc_stress();
         let receiver = Some(Value::UNDEFINED);
         let zeros = [0.0_f64.to_bits(), (-0.0_f64).to_bits()];
         for (id, expected) in [(BuiltinId::MathMin, zeros[1]), (BuiltinId::MathMax, zeros[0])] {
@@ -537,7 +543,7 @@ mod active_tests {
     fn threaded_integer_plans_rebind_after_kind_changes_detachment_and_nested_calls() {
         let bytes = typed_program(3, true);
         assert_same_execution(bytes.clone(), 50.0);
-        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let mut vm = vm_without_gc_stress();
         let code = crate::VerifiedModule::from_bytes(bytes).unwrap();
         let id = vm.load_verified_module_id(&code).unwrap();
         for _ in 0..2 {
@@ -566,7 +572,7 @@ mod active_tests {
 
     #[test]
     fn integer_plan_belongs_to_the_verified_module() {
-        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let mut vm = vm_without_gc_stress();
         let load = |vm: &mut Vm, index| {
             let code = crate::VerifiedModule::from_bytes(integer_program(index)).unwrap();
             vm.load_verified_module_id(&code).unwrap()
