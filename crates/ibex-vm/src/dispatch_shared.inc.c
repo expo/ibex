@@ -244,12 +244,14 @@ L_jmp_body:
             }
         }
 #endif
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#ifdef IBEX_FAST_METHOD_LOOPS
         if (sh_rel <= -64 && *ip == OP_JMP) {
             uint8_t op = ip[sh_rel];
             if (op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE)
                 budget -= method_loop(vm, cage, fp, regs, ip + sh_rel, ip, budget, ics);
         }
+#endif
+#ifdef IBEX_FAST_NUMERIC_STEPS
         if (sh_rel <= -128 && *ip == OP_JMP && integer_candidate(ip[sh_rel])) {
             /* @ref LLP 0001#8 — throttle repeated side exits at the same
              * backedge. Only the bytecode address escapes a failed lap. */

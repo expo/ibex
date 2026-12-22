@@ -1,6 +1,7 @@
 # Preserve requested pause reasons across mixed AOT frames
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** At refill, recognize guest return links across dispatcher boundaries and defer a pause through synchronous holders. All four registration modes preserve Interrupt and the original cursor at 290 ticks on both hosts.
 **Systems:** VM, AOT, Fuel
 **Author:** Codex
 **Date:** 2026-12-22

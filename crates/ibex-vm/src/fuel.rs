@@ -16,7 +16,7 @@ pub(crate) enum RuntimeCharge {
     #[default]
     Ordinary,
     OneShot,
-    ArrayTraversal,
+    Traversal,
 }
 
 pub(crate) const TURN_IDLE: u32 = 0;
@@ -249,7 +249,7 @@ impl Vm {
         // Borrow only for the charge itself. Return to the outer slice with the
         // usual one-unit sentinel so dispatch can commit the result before pausing.
         let committed = in_slice && self.allow_pause_active
-            && (synchronous || self.runtime_charge == RuntimeCharge::ArrayTraversal);
+            && (synchronous || self.runtime_charge == RuntimeCharge::Traversal);
         let res = self.charge_fuel_inner(units, committed);
         if in_slice && res.is_ok() && self.take_fuel_slice() == 0 {
             if self.nested_rust_depth > 0 {
@@ -328,7 +328,10 @@ impl Vm {
 
     /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — complete a native call that cannot safely replay guest effects
     pub(crate) fn continue_after_effects<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
-        if !self.allow_pause_active
+        // @ref LLP 0031.017#review-and-revision — a one-shot run cannot
+        // repay a borrowed grant, even after an observable argument read.
+        if self.runtime_charge == RuntimeCharge::OneShot
+            || !self.allow_pause_active
             || self.nested_rust_depth != 0
             || self.state.fuel_remaining_u64 == u64::MAX
             || self.roots.active_frames == 0

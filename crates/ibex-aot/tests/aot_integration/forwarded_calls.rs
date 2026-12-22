@@ -290,6 +290,96 @@ fn native_static_method_observes_replacement_and_argument_order() {
     );
 }
 
+// @ref LLP 0001#8 — the very first body is longer than the nested-call allowance.
+#[test]
+fn cold_construct_enters_the_guest_frame_before_the_first_pause() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0;
+        function Item(box, n, mode) {
+            if (new.target !== Item) throw "wrong target";
+            visits++;
+            for (let i = 0; i < n; ++i) box.x = i + 1;
+            this.box = box;
+            if (mode === 1) return { box: box };
+            if (mode === 2) throw box;
+        }
+        function make(ctor, n, mode) { return new ctor({ x: -1 }, n, mode); }
+        const a = make(Item, 67001, 0), b = make(Item, 4, 1);
+        let caught;
+        try { make(Item, 11, 2); } catch (e) { caught = e.x; }
+        print(a.box.x, a instanceof Item, b.box.x, b instanceof Item, visits, caught);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "67001 true 4 false 3 11")];
+    assert_selected_fuel_parity(&ibc, &[b"make"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"make", b"Item"], cases);
+}
+
+// @ref LLP 0037.000#231 — the interrupted callback and the next Get
+// both unwind to the original forEach, including on an AOT return.
+#[test]
+fn for_each_resumes_nested_calls_and_throwing_index_reads() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0, total = 0, reads = 0;
+        function tick(v) {
+            for (let n = 0; n < v; ++n) ++total;
+        }
+        function visit(v, i, array) {
+            ++visits;
+            [v].forEach(tick);
+            if (i === 0) {
+                Object.defineProperty(array, 1, {get() {
+                    ++reads;
+                    if (v === 2) throw 41;
+                    return 3;
+                }});
+                delete array[2];
+                array.push(8);
+            }
+            if (v === 5) throw 43;
+            return {};
+        }
+        function invoke(n, last) {
+            try {
+                const result = [n, 99, 4, last].forEach(visit);
+                return result === undefined ? 1 : 0;
+            } catch (e) { return e; }
+        }
+        print(invoke(67001, 6), invoke(2, 6), invoke(7, 5), visits, reads, total);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 41 43 7 3 67027")];
+    assert_selected_fuel_parity(&ibc, &[b"invoke"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"invoke", b"visit", b"tick"], cases);
+}
+
+// @ref LLP 0031.017#execution-mode — compare a mixed callback and an
+// empty native table where the block charge follows the first 1,023 maps.
+#[test]
+fn array_from_preserves_the_mapper_prefix_across_a_grant() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0;
+        function map(x, i) {
+            if (i !== calls++) throw "replayed mapper";
+            return i;
+        }
+        function make() {
+            const a = Array.from({get length() {
+                if (++reads !== 1) throw "replayed getter";
+                return 1024;
+            }}, map);
+            print(reads, calls, a.length, a[1023]);
+        }
+        make();
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 1024 1024 1023")];
+    assert_selected_fuel_parity(&ibc, &[b"make", b"map"], cases);
+}
+
 #[test]
 fn absent_discriminant_checks_live_labels_and_prototypes() {
     let ibc = compile_js(r#"
@@ -363,4 +453,42 @@ fn absent_discriminant_requires_the_same_field_and_only_unequal_edges() {
     "#);
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     assert_eq!(code.matches("/* absent discriminant */").count(), 1);
+}
+
+// @ref LLP 0031.017#execution-mode — a later source may owe more than
+// one grant after the first getter has made an observable change.
+#[test]
+fn wide_assign_preserves_the_first_source_on_a_short_grant() {
+    let fields = (0..96).map(|i| format!("k{i}:{i},")).collect::<String>();
+    let ibc = compile_js(
+        &r#"
+        let calls = 0;
+        function copy(wide) {
+            const first = {get a() { if (++calls !== 1) throw "replayed"; return 41; }};
+            const result = Object.assign({}, first, wide);
+            print(calls, result.a, result.k95, {...result}.k90);
+        }
+        copy({FIELDS});
+        "#
+        .replace("FIELDS", &fields),
+    );
+    assert_selected_fuel_parity(&ibc, &[b"copy"], &[(&[], "1 41 95 90")]);
+}
+
+// @ref LLP 0003#2 — retaining the unmatched scan cannot replay a
+// previous effect or a later successful replacement.
+#[test]
+fn replacement_scan_preserves_the_next_callback() {
+    let ibc = compile_js(
+        r#"
+        let calls = 0;
+        function format(s) {
+            ++calls;
+            const word = s.replace(/^([+-])?\./, "$10.").replace(/c(\d+)/, "$1");
+            return word.replaceAll(/(?=z)z/g, "?").replace(/3/, () => ++calls);
+        }
+        print(format("123"), format(".3"), format("αβγ"), format("c3z"), calls);
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"format"], &[(&[], "122 0.4 αβγ 7? 7")]);
 }

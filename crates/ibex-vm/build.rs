@@ -188,6 +188,7 @@ fn main() {
     emoji_strings();
     println!("cargo:rustc-check-cfg=cfg(ibex_direct_dispatch)");
     println!("cargo:rerun-if-changed=src/dispatch.c");
+    println!("cargo:rerun-if-changed=src/dispatch_for_each.h");
     println!("cargo:rerun-if-changed=src/dispatch_arm64_map.h");
     println!("cargo:rerun-if-changed=src/dispatch_strings.h");
     println!("cargo:rerun-if-changed=src/dispatch_string_copy.h");
@@ -210,6 +211,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_native_table.h");
     println!("cargo:rerun-if-changed=src/dispatch_string_unit.h");
+    println!("cargo:rerun-if-changed=src/dispatch_regexp_scan.h");
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
     println!("cargo:rerun-if-changed=src/dispatch_compact.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");

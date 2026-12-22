@@ -74,7 +74,7 @@ static inline int wl_defer(const uint8_t *cage, uint64_t base, uint64_t right, u
 /* The read-only no-match case of native_regexp. Limit the proof to a
  * bounded one-byte input and an ASCII mask. Do not alter lastIndex or
  * cross the finite-fuel matcher, even when the answer is predictable. */
-static inline int wl_char_test(VmState *vm, uint64_t recv, uint64_t arg, uint64_t *out) {
+static inline int wl_char_test(VmState *vm, uint64_t recv, uint64_t arg, uint64_t *out, uint32_t *left) {
     WL_REQUIRE(WL_TAG(recv, PTAG_OBJECT) && WL_TAG(arg, PTAG_STRING) &&
                vm->fuel_remaining_u64 == UINT64_MAX &&
                vm->regexp_replace_valid_epoch == vm->proto_epoch);
@@ -85,7 +85,8 @@ static inline int wl_char_test(VmState *vm, uint64_t recv, uint64_t arg, uint64_
     uint32_t cid = rd_u32(re + OFF_HDR_EXTRA);
     WL_REQUIRE(cid < vm->num_regexp_fast);
     const RegExpFastEntry *fe = &vm->regexp_fast[cid];
-    WL_REQUIRE(fe->kind == 1u || fe->kind == 6u || fe->kind == 7u);
+    /* @ref LLP 0037.000#225 — the prefilter alone does not prove a charge. */
+    WL_REQUIRE(fe->kind == 1u && fe->flat_replace);
     const uint8_t *str = cage + (uint32_t)arg, *bytes;
     uint32_t meta = rd_u32(str), n, num_bytes;
     WL_REQUIRE(!(meta & FLAG_TWO_BYTE) &&
@@ -95,12 +96,17 @@ static inline int wl_char_test(VmState *vm, uint64_t recv, uint64_t arg, uint64_
         uint64_t mask = ch < 64u ? fe->mask_lo : fe->mask_hi;
         WL_REQUIRE(ch < 128u && !((mask >> (ch & 63u)) & 1u));
     }
+    /* Debit only the private budget. A later guard can discard this
+     * scan along with all other work since the last checkpoint. */
+    uint32_t ticks = n < 32u ? 1u : n / 32u;
+    WL_REQUIRE(*left > ticks);
+    *left -= ticks;
     *out = ETAG_FALSE;
     return 1;
 }
 
 typedef struct { uint64_t receiver; uint16_t atom, id; } WlPredicate;
-static inline int wl_predicate(VmState *vm, uint64_t recv, uint64_t arg, uint16_t atom, const Pic4 *ic, WlPredicate *memo, uint64_t *out) {
+static inline int wl_predicate(VmState *vm, uint64_t recv, uint64_t arg, uint16_t atom, const Pic4 *ic, WlPredicate *memo, uint64_t *out, uint32_t *left) {
     uint8_t *cage = vm->cage_base;
     WL_REQUIRE(WL_TAG(recv, PTAG_OBJECT));
     if (memo->receiver != recv || memo->atom != atom) {
@@ -114,7 +120,7 @@ static inline int wl_predicate(VmState *vm, uint64_t recv, uint64_t arg, uint16_
         *memo = (WlPredicate){recv, atom, bid};
     }
     if (memo->id == BID_ARRAY_IS_ARRAY) return inline_try_array_is_array(vm, cage, arg, out);
-    if (memo->id == BID_REGEXP_TEST) return wl_char_test(vm, recv, arg, out);
+    if (memo->id == BID_REGEXP_TEST) return wl_char_test(vm, recv, arg, out, left);
     WL_REQUIRE(memo->id == BID_SET_HAS && wl_has(vm, recv, arg));
     *out = ETAG_TRUE;
     return 1;

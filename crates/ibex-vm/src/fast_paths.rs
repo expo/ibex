@@ -564,7 +564,7 @@ fn dense_fill_range(vm: &mut Vm, this_val: Value, args: &[Value]) -> Option<Fill
 }
 
 mod fill_retry;
-pub(crate) use fill_retry::{defer_array_fill, defer_fill_lookup};
+pub(crate) use fill_retry::{defer_array_fill, defer_fill_lookup, inputs as saved_call};
 
 /// Dense-storage Rust fast path for `Array.prototype.fill(val, start, end)` (handles `len > 64`
 /// and empty-storage `new Array(n).fill(x)` while warming `array_push_clean_epoch`).

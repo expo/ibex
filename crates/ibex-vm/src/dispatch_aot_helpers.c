@@ -14,6 +14,7 @@
 #define IBEX_ARRAY_STORE_INLINE IBEX_ALWAYS_INLINE
 #include "dispatch_fast_inline.h"
 #include "dispatch_ctor_inline.h"
+#include "ibex_isa_gen.h"
 #include <string.h>
 
 uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
@@ -1273,6 +1274,7 @@ IBEX_ALWAYS_INLINE int32_t aot_enter_compact_frame(
     return cst;
 }
 
+#include "dispatch_for_each.h"
 #include "dispatch_compact.inc.c"
 
 /*

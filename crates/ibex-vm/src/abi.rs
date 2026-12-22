@@ -506,7 +506,8 @@ pub struct CallFrame {
 /// Bit 31 of `CallFrame::mod_id` marks fast-path `new Ctor(...)` frames so `Ret`/`RetUndef`
 /// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..30`.
 /// With bit 31 set, bit 30 marks `super(...)` so `GetNewTarget` walks to the enclosing `new`.
-/// Alone, bit 30 marks an interpreter Proxy get continuation, an ordinary call for `new.target`.
+/// Alone, bit 30 marks an interpreter continuation (Proxy get or array
+/// forEach), an ordinary call for `new.target`. The saved opcode selects it.
 /// @ref LLP 0001#8 — preserve the module index and the 64-byte frame
 pub const CALL_FRAME_CONSTRUCT_FLAG: u32 = 0x8000_0000;
 pub const CALL_FRAME_SUPER_FLAG: u32 = 0x4000_0000;

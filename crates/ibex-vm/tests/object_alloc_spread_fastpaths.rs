@@ -1102,11 +1102,9 @@ print(total);
         "unexpected BID_REGEXP_LIT_TEST (410) slow-path calls: {lit_test_slow}"
     );
 
-    // Also verify GC stress & stepped fuel output parity (RegExpLitTest intentionally
-    // falls back under finite fuel in dispatch_coll.c, so stepped fuel differs by regex steps).
-    assert_parity_gc_and_fuel(&src, &expected, true, false, false);
-    let (out_step, _) = run_vm_stepped(&ibc, 53, true);
-    assert_eq!(out_step, expected, "stepped fuel interpreter output mismatch");
+    // @ref LLP 0003#2 — literal tests have the same charge on a constructor
+    // cache hit, a miss, a forced collection and a finite slice.
+    assert_parity_gc_and_fuel(&src, &expected, true, true, true);
 }
 
 #[test]
@@ -1379,5 +1377,115 @@ fn saved_array_calls_recheck_the_receiver_and_preserve_the_callee() {
         assert_eq!(normal.0, expected);
         assert_eq!(run_vm(&ibc, true, lockdown), normal);
         assert_eq!(run_vm_stepped(&ibc, 1, lockdown), normal);
+    }
+}
+
+// @ref LLP 0031.017#execution-mode — neither input conversion nor the
+// first 1,023 callback effects may repeat at a block charge.
+#[test]
+fn array_from_keeps_iterator_and_mapper_effects_across_short_grants() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0, nexts = 0, closes = 0;
+        const source = {get length() {
+            if (++reads > 1) throw "replayed length";
+            return 1024;
+        }};
+        const a = Array.from(source, (_, i) => { ++calls; return i; });
+        const stream = {
+            [Symbol.iterator]() {
+                if (nexts) throw "restarted iterator";
+                return this;
+            },
+            next() { return {value: ++nexts, done: false}; },
+            return() { ++closes; return {}; }
+        };
+        let caught;
+        try {
+            Array.from(stream, x => {
+                if (x >= 1024) throw x;
+                return x;
+            });
+        } catch (e) { caught = e; }
+        print(reads, calls, a.length, a[1023], nexts, caught, closes);
+        "#,
+    );
+    let mut hard = Vm::new(VmConfig {
+        fuel_budget: 31,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        hard.run_module(ibc.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(hard.fuel_spent(), 31);
+    assert!(hard.resume_with_fuel(4096).is_err());
+    let mut bounded = Vm::new(VmConfig {
+        fuel_budget: 31,
+        nested_overdraw_cap: 8,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        bounded.run_module_stepped(ibc.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert!(bounded.resume_with_fuel(4096).is_err());
+    let expected = run_vm(&ibc, false, true);
+    assert_eq!(expected.0, "1 1024 1024 1023 1024 1024 1");
+    assert!(expected.1 >= 2048);
+    assert_eq!(run_vm(&ibc, true, true), expected);
+    for grant in [1, 31, 1023, 4096] {
+        assert_eq!(run_vm_stepped(&ibc, grant, true), expected, "{grant}");
+    }
+}
+
+// @ref LLP 0031.017#execution-mode — a wide source can charge more than
+// an entire slice, including after an earlier source's getter.
+#[test]
+fn wide_enumeration_advances_once_on_a_short_grant() {
+    let fields = (0..96).map(|i| format!("k{i}:{i},")).collect::<String>();
+    let script = |body: &str| compile_js(&format!("const x = {{{fields}}};{body}"));
+    let keys = script("print(Object.keys(x).length);");
+    let mut strict = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        strict.run_module(keys.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(strict.fuel_spent(), 1);
+    assert!(strict.resume_with_fuel(3).is_err());
+    let mut bounded = Vm::new(VmConfig {
+        fuel_budget: 1,
+        nested_overdraw_cap: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        bounded.run_module_stepped(keys.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert!(bounded.resume_with_fuel(3).is_err());
+    let copy = script(
+        r#"
+        let calls = 0;
+        const first = {get a() { if (++calls !== 1) throw "replayed"; return 41; }};
+        const y = Object.assign({}, first, x);
+        const z = {head: 0, ...x, ..."a".repeat(96)};
+        print(calls, y.a, y.k95, Object.values(x)[93], Object.entries(x)[94][0], z.k94, z[95]);
+        "#,
+    );
+    for (ibc, output) in [(keys, "96"), (copy, "1 41 95 93 k94 94 a")] {
+        let expected = run_vm(&ibc, false, true);
+        assert_eq!(expected.0, output);
+        assert!(expected.1 >= 3);
+        assert_eq!(run_vm(&ibc, true, true), expected);
+        for grant in [1, 2, 3, 31] {
+            assert_eq!(run_vm_stepped(&ibc, grant, true), expected, "{grant}");
+        }
     }
 }

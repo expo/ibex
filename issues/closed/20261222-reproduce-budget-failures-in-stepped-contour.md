@@ -1,6 +1,7 @@
 # Reproduce budget failures in stepped contour generation
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Direct forEach callbacks resume on the guest stack. The contour replay matches Node and 7,994,804 ticks with 503, 1,000 and 65,536 tick grants in C11 and empty SSA on both hosts.
 **Systems:** VM, AOT, Fuel
 **Author:** Codex
 **Date:** 2026-12-22

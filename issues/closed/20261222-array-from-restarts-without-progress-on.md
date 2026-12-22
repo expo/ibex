@@ -1,6 +1,7 @@
 # Array.from restarts without progress on small fuel grants
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Charge Array.from inside the bounded traversal scope. Preserve the mapper prefix, iterator close and one-shot refusal on short grants.
 **Systems:** VM, Arrays, Fuel
 **Author:** Claude Code
 **Date:** 2026-12-22

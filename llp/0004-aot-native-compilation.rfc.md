@@ -496,6 +496,16 @@ On ARM64 without the JIT, an ordinary C11 function entry may use the [interprete
 
 Keep the original rest allocation. Both children must fit in the spare frame and register space. With more than two ticks, charge both entries and return the element. A miss leaves registers, nursery and fuel unchanged for the ordinary compiled body. Resuming mid-function skips this entry check.
 
+### Ordinary constructor calls
+
+On a finite grant the [compact constructor helper](../crates/ibex-vm/src/dispatch_compact.inc.c)
+can receive a prepared frame from the allocation path. Require a real
+`Construct` with the same continuation, destination and argument count.
+Use the normal entry charge, depth checks and constructor return rules.
+The helper must read every argument from the rooted copy if an allocation
+could move it. Keep other entry points synchronous on misses, including
+synthetic continuations. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md#8).
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
@@ -507,6 +517,17 @@ When a C11 named property store misses its fast paths, publish the live input re
 ### Proxy reads
 
 When a named, length, indexed or computed read misses on a Proxy, C11 code publishes its live inputs, instruction pointer, remaining fuel and lazy captures. The compact miss path saves the live inputs once, including when a read overwrites its receiver. A graph exit without an inline property probe uses the compact probe directly. Finish the caller in the interpreter from the property instruction, before converting the key or looking up the trap. The interpreter owns the entry charge, pauses, exceptions and the post-trap descriptor check. It runs this trap invocation even if the callee also has a compiled entry. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md).
+
+### Array callback returns
+
+A [compact C11 call](../crates/ibex-vm/src/dispatch_compact.inc.c) can enter
+an interpreter frame for a verified, finite-fuel `forEach` callback.
+Preserve the destination and exact call continuation. Enter at the
+first instruction with the existing budget. A callback return reads
+the next element or returns `undefined` to the compiled caller.
+On a pause, preserve the innermost guest frame for interpreter
+resumption. See [LLP 0031.002](0031.002-larger-array-callbacks.rfc.md#resumption)
+for the traversal charge.
 
 ## Android standalone arguments
 

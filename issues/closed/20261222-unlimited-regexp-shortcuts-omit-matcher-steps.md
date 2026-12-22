@@ -1,6 +1,7 @@
 # Unlimited RegExp shortcuts omit matcher steps from reported fuel
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Charge completed scans in the dispatcher, literal fallback and speculative worklist. The three probes now report 23, 23 and 78 ticks on both hosts (LLP 0037.000 §225).
 **Systems:** VM, RegExp, Fuel, AOT
 **Author:** Codex
 **Date:** 2026-12-22
@@ -65,3 +66,11 @@ subjects, and decline when the cost cannot be derived. See LLP 0003
 §2 on completed native trials. This observation concerns reporting
 in unlimited mode. Additional variation with small grants needs
 separate investigation.
+
+Replayed the two 512-character examples and the one-character
+literal as scripts after the §225 fix. On macOS arm64 and Linux
+x86-64 they printed `false` and charged 16, 16 and 1 ticks respectively
+in the interpreter and with empty and populated AOT tables. Unlimited,
+ten-million-tick and stepped grants of one and three agreed in both
+compiled binaries. The command-line interpreter checked the first
+two grant modes.

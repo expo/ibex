@@ -684,8 +684,9 @@ A miss continues after the completed call. Inside an unfinished child,
 resume with its last committed cursor. A 290-call test covers the
 256-call bound. Host probes over 82 grants and actions compared saved
 registers, output and fuel with interpreter and mixed registration.
-The [mixed pause reason](../issues/20261222-preserve-requested-pause-reasons-across-mixed.md)
-already differed on the baseline.
+The [mixed pause reason](../issues/closed/20261222-preserve-requested-pause-reasons-across-mixed.md)
+already differed on the baseline. [LLP 0037.000 §230](0037.000-true-bun-style-aot.rfc.md#230-honor-a-pause-across-a-mixed-call)
+restores the requested reason across guest frames.
 
 Separate diagnostics favor the document walkers for further Prettier work.
 On the M5, generating the document accounted for 16.44 ms of a 32.01 ms
@@ -794,6 +795,7 @@ matched exactly. Among the other controls sparse improved 1.36%
 on M5 Max. The chain matrix was inconclusive. Palette slowed 0.84%
 in 18 blocks. An independent 72-block repeat gave −0.36%
 [−1.27%, +1.14%]. Match grant policies when comparing fuel.
-[Unlimited RegExp accounting](../issues/20261222-unlimited-regexp-shortcuts-omit-matcher-steps.md)
-still differs from finite grants on both builds. The local raw data,
+[Unlimited RegExp accounting](../issues/closed/20261222-unlimited-regexp-shortcuts-omit-matcher-steps.md)
+differed from finite grants on both builds. [LLP 0037.000 §225](0037.000-true-bun-style-aot.rfc.md#225-account-for-completed-scans-across-dispatch-and-compiled-loops)
+records the subsequent fix. The local raw data,
 diagnostics and checks are in `target/bun-aot-0038.013/`.

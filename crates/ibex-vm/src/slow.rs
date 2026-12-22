@@ -1360,6 +1360,8 @@ pub unsafe extern "C" fn ibex_slow_delete_by_val(
 }
 
 
+#[path = "for_each.rs"]
+mod for_each;
 #[path = "slow_calls.rs"]
 mod slow_calls;
 pub use slow_calls::*;

@@ -114,3 +114,29 @@ fn warm_calls_keep_recording_all_arities_and_receivers() {
         assert_eq!(count, 10000, "{name}");
     }
 }
+
+#[test]
+fn recorded_string_writer_includes_all_calls_after_the_first_append() {
+    let ibc = compile_named(
+        "writer.js",
+        r#"
+        let total = "";
+        function push(x) { if (x !== null) total += x; return true }
+        function flush(destination, chunks, i) {
+            for (; i < chunks.length - 1; ++i) destination.push(chunks[i]);
+            return i;
+        }
+        const chunks = [];
+        for (let i = 0; i < 10001; ++i) chunks.push("word");
+        flush({push}, chunks, 0);
+        if (total.length !== 40000) throw Error("lost chunk");
+        "#,
+    );
+    let fb = profile(&ibc);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let writer = fb.mono_calls.values().find(|&&(id, _)| {
+        let meta = view.function_meta(id).unwrap();
+        view.string_to_rust(meta.name_str).as_deref() == Some("push")
+    });
+    assert_eq!(writer.map(|&(_, count)| count), Some(10_000));
+}

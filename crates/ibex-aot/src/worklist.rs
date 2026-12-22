@@ -720,7 +720,7 @@ fn scalar_code(i: &Inst, level: usize) -> Option<String> {
             ic,
             a0,
         } => format!(
-            "WL_REQUIRE(wl_predicate(vm, v{obj}, v{a0}, {atom}u, &ics[{ic}], &last->pred[{ic}%4], &v{dst}));"
+            "WL_REQUIRE(wl_predicate(vm, v{obj}, v{a0}, {atom}u, &ics[{ic}], &last->pred[{ic}%4], &v{dst}, left));"
         ),
         GetLength { dst, obj } => format!(
             "WL_REQUIRE(WL_TAG(v{obj},PTAG_STRING)||(WL_TAG(v{obj}, PTAG_OBJECT) && cage[(uint32_t)v{obj}] == CELL_ARRAY)); v{dst} = f64_to_u64((double)rd_u32(cage + (uint32_t)v{obj} + OFF_HDR_EXTRA));"

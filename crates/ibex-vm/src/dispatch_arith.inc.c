@@ -720,11 +720,14 @@ L_add_after_one:
             ShortLoop result = run_stream_short(vm, cage, regs, ip, budget, &cache, ics);
             next = result.next;
             budget = result.budget;
-        } else if (rel <= -18 && (method_loop_header(next) ||
+        }
+#ifdef IBEX_FAST_METHOD_LOOPS
+        else if (rel <= -18 && (method_loop_header(next) ||
                    (*next == OP_GET_LENGTH && vm->str_append_base &&
                     append_candidate(vm, regs, next, ip, &cache)))) {
             budget -= method_loop(vm, cage, fp, regs, next, ip, budget, ics);
         }
+#endif
 #endif
         NEXT_AT(next);
     }
