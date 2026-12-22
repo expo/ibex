@@ -84,7 +84,7 @@ impl Vm {
                 }
             });
             let base = self.heap.cage_base();
-            let mut off = self.heap.nursery_start;
+            let mut off = self.heap.young_start();
             while off < self.heap.nursery_ptr {
                 let p = unsafe { base.add(off as usize) };
                 let hdr = unsafe { *(p as *const CellHeader) };

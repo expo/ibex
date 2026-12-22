@@ -347,7 +347,7 @@ pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnal
         || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
         || !crate::indexed_walk::plan(fa).is_empty()
         || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
-        || !loop_fast::plan(module, fa, prefix).is_empty()
+        || loop_fast::plan(module, fa, prefix).iter().any(|c| c.kind != "property_loop")
 }
 
 #[allow(clippy::too_many_arguments)]

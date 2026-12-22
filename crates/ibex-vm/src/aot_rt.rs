@@ -514,8 +514,9 @@ unsafe fn aot_main_impl(
                 eprintln!("fuel_spent={}", vm.fuel_spent());
             }
             if include_stats && cli.print_stats {
+                let gc = vm.heap.stats();
                 eprintln!(
-                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
+                    "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={} minor_gc_total_us={} minor_gc_max_us={} major_gc_total_us={} major_gc_max_us={} direct_windows={}",
                     vm.heap.minor_gcs,
                     vm.heap.major_gcs,
                     vm.slow_get_by_id_cnt,
@@ -527,7 +528,12 @@ unsafe fn aot_main_impl(
                     vm.slow_stats.put_by_val,
                     vm.slow_stats.construct,
                     vm.slow_stats.call_builtin,
-                    vm.slow_stats.add
+                    vm.slow_stats.add,
+                    gc.minor_gc_total_us,
+                    gc.minor_gc_max_us,
+                    gc.major_gc_total_us,
+                    gc.major_gc_max_us,
+                    vm.heap.direct_windows
                 );
                 let detail = vm.format_slow_stats_detail();
                 if !detail.is_empty() {
