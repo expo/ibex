@@ -904,7 +904,7 @@ fn execute_run(opts: RunOpts, package: bool) -> i32 {
         String::from("ibex")
     } else {
         env::current_exe()
-            .map(|p| p.canonicalize().unwrap_or(p))
+            .map(|p| ibex_standalone::paths::realpath(&p).unwrap_or(p))
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "ibex".to_owned())
     };
@@ -1384,8 +1384,8 @@ fn main() {
         eprintln!("ibex: {e}");
         process::exit(EXIT_USAGE_OR_IO)
     });
-    // SAFETY: claim any inherited IPC socket before opening files or launching threads.
-    #[cfg(unix)]
+    // SAFETY: claim any inherited IPC channel before opening files or launching threads.
+    #[cfg(any(unix, windows))]
     if !launch.limited()
         && let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(true) }
     {

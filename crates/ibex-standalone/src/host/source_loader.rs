@@ -95,10 +95,11 @@ pub fn install_command_loader(
 
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
     let command = matches!(kind, Entry::Command);
-    let entry = if crate::capabilities::restricted() {
+    // The compiler names command text after the launch directory as spelled.
+    let entry = if command || crate::capabilities::restricted() {
         std::path::absolute(entry)
     } else {
-        dunce::canonicalize(entry)
+        crate::paths::realpath(entry)
     }
     .or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

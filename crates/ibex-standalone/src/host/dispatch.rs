@@ -35,7 +35,7 @@ pub(super) fn dispatch_cli_host(
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         os_ops::QUERY => os_ops::dispatch(vm, args),
         fs_watch::WATCH => fs_watch::dispatch(vm, args),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         ipc::IPC => ipc::dispatch(vm, args),
         child_ops::SPAWN_SYNC | child_ops::SPAWN..=child_ops::KILL => child_ops::dispatch(vm, args, op),
         1..=9 | 22..=23 | 29..=35 | 45..=46 | 48

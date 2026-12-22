@@ -365,7 +365,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
     }
     // @ref LLP 0019#102-implemented--measured-results-2026-12-06-macos-arm64 — preserve explicit SystemRoot spelling.
     #[cfg(windows)]
-    if !env.chunks_exact(2).any(|p| p[0].eq_ignore_ascii_case("SystemRoot"))
+    if !env.as_chunks::<2>().0.iter().any(|p| p[0].eq_ignore_ascii_case("SystemRoot"))
         && let Some(root) = std::env::var_os("SystemRoot")
     {
         command.env("SystemRoot", root);
@@ -387,6 +387,11 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
         .as_f64()
         .filter(|_| !sync)
         .map(|fd| (fd as i32, get(&scope, 8).as_bool() == Some(true)));
+    #[cfg(windows)]
+    let ipc = get(&scope, 6)
+        .as_f64()
+        .filter(|_| !sync)
+        .map(|_| get(&scope, 8).as_bool() == Some(true));
     let timeout = get(&scope, 7).as_f64().unwrap_or(0.) as u32;
     let signal = get(&scope, 8).as_f64().unwrap_or(15.) as i32;
     let limit = get(&scope, 9).as_f64().unwrap_or(1048576.) as usize;
@@ -436,8 +441,12 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
             }
             pipes
         };
-        let child = match command.spawn() {
-            Ok(c) => c,
+        #[cfg(windows)]
+        let started = super::ipc::spawn(&mut command, ipc);
+        #[cfg(not(windows))]
+        let started = command.spawn().map(|child| (child, ()));
+        let (child, _endpoint) = match started {
+            Ok(started) => started,
             Err(e) => {
                 let error =
                     throw_errno(vm, &e, if sync { "spawnSync" } else { "spawn" }, Some(&cmd));
@@ -483,10 +492,18 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 let mut el = el.borrow_mut();
                 (el.alloc_child_id(), el.sender())
             });
+            #[cfg(windows)]
+            let (mut child, endpoint) = (child, _endpoint);
             #[cfg(unix)]
-            let channel = match ends.ipc {
+            let endpoint = ends.ipc;
+            #[cfg(any(unix, windows))]
+            let channel = match endpoint {
                 Some(endpoint) => {
-                    match super::ipc::Channel::start(id, endpoint, None, tx.clone()) {
+                    #[cfg(unix)]
+                    let started = super::ipc::Channel::start(id, endpoint, None, tx.clone());
+                    #[cfg(windows)]
+                    let started = super::ipc::Channel::start(id, endpoint, tx.clone());
+                    match started {
                         Ok(channel) => Some(channel),
                         Err(e) => {
                             let _ = child.kill();
@@ -501,7 +518,7 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
                 .map_err(|e| throw_errno(vm, &e, "spawn", Some(&cmd)))?;
             EVENT_LOOP.with_borrow_mut(|el| {
                 el.children.insert(id, control);
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(channel) = channel {
                     el.channels.insert(id, channel);
                 }

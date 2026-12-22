@@ -783,7 +783,7 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 }
                 let Ok(v) = v.into_string() else { continue };
                 #[cfg(unix)]
-                if matches!(k.as_str(), "NODE_CHANNEL_FD" | "NODE_CHANNEL_SERIALIZATION_MODE") {
+                if matches!(k.as_str(), "NODE_CHANNEL_FD" | "NODE_CHANNEL_SERIALIZATION_MODE" | "IBEX_CHANNEL_HANDLE") {
                     continue;
                 }
                 pairs.push(k);

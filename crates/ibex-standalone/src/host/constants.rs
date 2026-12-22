@@ -9,6 +9,8 @@ pub(super) const OP_CONSTANTS: u16 = 49;
 
 type Group = &'static [(&'static str, i32)];
 
+// libc types the mode bits differently on each platform.
+#[allow(clippy::unnecessary_cast)]
 const FS: Group = &[
     ("UV_FS_SYMLINK_DIR", 1),
     ("UV_FS_SYMLINK_JUNCTION", 2),

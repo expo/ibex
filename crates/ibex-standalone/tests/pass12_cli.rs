@@ -228,10 +228,10 @@ console.log(JSON.stringify([path,seen,checks.indexOf(false),codes]));
     // Node v26.7.0. The third field identifies the first violated identity.
     assert_eq!(
         run_node_fixture(&dir, "id.mjs", &[]),
-        concat!(
-            r#"["a/b",42,-1,["TypeError","ERR_INVALID_ARG_TYPE","ERR_UNKNOWN_BUILTIN_MODULE"]]"#,
-            "\n"
-        )
+        format!(
+            r#"[{:?},42,-1,["TypeError","ERR_INVALID_ARG_TYPE","ERR_UNKNOWN_BUILTIN_MODULE"]]"#,
+            std::path::Path::new("a").join("b")
+        ) + "\n"
     );
 }
 
@@ -258,7 +258,7 @@ if (process.argv[2] !== "--run") return;
 console.log(join(from,sql));
 "#,
     );
-    assert_eq!(run_node_fixture(&dir, "cli.js", &["--run"]), "root/package\n");
+    assert_eq!(run_node_fixture(&dir, "cli.js", &["--run"]).replace('\\', "/"), "root/package\n");
     assert_eq!(run_node_fixture(&dir, "cli.js", &[]), "");
 
     write(
@@ -747,9 +747,9 @@ export { instance };"#,
         "main.mjs",
         r#"import {instance} from "./shared.mjs";
 import * as fs from "node:fs";
-const plugin = process.argv[2];
+const plugin = process.argv[2], {join} = process.getBuiltinModule("path");
 const [a,b] = await Promise.all([import(plugin),import(plugin)]);
-console.log(import.meta.main, a.info.main, a.info.filename === a.info.dirname + "/plugin.mjs",
+console.log(import.meta.main, a.info.main, a.info.filename === join(a.info.dirname, "plugin.mjs"),
   import.meta.resolve(plugin) === a.info.url, a.info.resolve("fs"), Object.getPrototypeOf(a.info));
 const shared = await import("./shared." + "mjs");
 const cjs = await import("./cjs." + "cjs");
