@@ -852,15 +852,15 @@ process.on("SIGWINCH", () => {
 // Send SIGWINCH to ourselves via /bin/kill; must NOT terminate the process.
 setTimeout(() => {
   spawnSync("/bin/kill", ["-WINCH", String(process.pid)]);
+  setTimeout(report, 100); // A slow spawn must not use up this wait.
 }, 20);
-
-setTimeout(() => {
+function report() {
   console.log(JSON.stringify({
     resizeEvents,
     winchEvents,
     hasWinSize: winSize.length === 2 && winSize[0] > 0 && winSize[1] > 0,
   }));
-}, 120);
+}
 "#,
     )
     .unwrap();
