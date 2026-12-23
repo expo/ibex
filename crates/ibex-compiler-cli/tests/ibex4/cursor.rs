@@ -272,3 +272,59 @@ try{x.walk(4,1)}catch(e){console.log(e,x.count)}
     });
     fs::remove_dir_all(dir).unwrap();
 }
+
+// @ref LLP 0037.000#259 — a mandatory call through a handler cannot
+// complete in the native-only arm. Preserve a path around a cold call.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn predicted_backedge() {
+    for conditional in [false, true] {
+        let dir = workspace(if conditional {
+            "conditional-edge"
+        } else {
+            "mandatory-edge"
+        });
+        let source = r#"
+function touch(i){this.count+=1; return i+1}
+function visit(i){try{if(i===2) throw "halt"; return i}finally{this.seen+=1}}
+function walk(n,at){
+   let total=0
+   for(let i=0;i<n;i++){
+      GUARD this.visit(i)
+      total+=this.touch(i)
+   }
+   return total
+}
+const x={visit,touch,walk,count:0,seen:0}
+console.log(x.walk(2,-1),x.count,x.seen)
+try{x.walk(4,2)}catch(e){console.log(e,x.count,x.seen)}
+x.visit=[i=>i].pop()
+console.log(x.walk(3,2),x.count,x.seen)
+"#
+        .replace("GUARD", if conditional { "if(i===at)" } else { "" });
+        fs::write(dir.join("main.mjs"), source).unwrap();
+        let control = compile(&dir, "empty");
+        profile(&dir, Some("walk"));
+        let modes = ["check-index", "check-demand"];
+        for mode in modes {
+            assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
+            let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+            assert_eq!(
+                c.contains("ibex_aot_loop_path_"),
+                conditional || mode == "check-index",
+                "conditional={conditional}, {mode}"
+            );
+        }
+        compare_budgets(&dir, &modes, |log| {
+            assert_eq!(
+                log.trim(),
+                if conditional {
+                    "3 2 0\nhalt 4 1\n6 7 1"
+                } else {
+                    "3 2 2\nhalt 4 5\n6 7 5"
+                }
+            );
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
