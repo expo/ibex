@@ -523,13 +523,13 @@ pub(crate) fn record_instanceof_cache(
     if fp.is_null() || rproto.is_null() || rprops.is_null() {
         return;
     }
-    // Walk `rproto` up to `Function.prototype` (1..=4 hops, covering `Uint8Array -> %TypedArray%`,
-    // `RangeError -> Error`, and ES6 `class Sub extends Base`), ensuring no intermediate object
+    // Walk `rproto` up to `Function.prototype` (covering `Uint8Array -> %TypedArray%`,
+    // `RangeError -> Error`, and class chains as deep as Node's streams), ensuring no intermediate object
     // shadows `[Symbol.hasInstance]`.
     if rproto != fp {
         let mut cur = rproto;
         let mut reached_fp = false;
-        for _ in 0..4 {
+        for _ in 0..16 {
             if cur == fp {
                 reached_fp = true;
                 break;
@@ -597,6 +597,11 @@ pub(crate) fn record_instanceof_cache(
         return;
     }
     let idx = (psh.wrapping_mul(2654435761) as usize) & (crate::abi::INSTANCEOF_CACHE_LEN - 1);
+    // Classes with equal shapes meet in one row. Move a live entry aside for C to probe second.
+    let old = vm.caches.instanceof_cache[idx];
+    if old.proto_epoch == vm.shapes.proto_epoch && (old.rhs_props_shape, old.rhs_proto) != (psh, rproto.raw()) {
+        vm.caches.instanceof_cache[idx ^ 1] = old;
+    }
     vm.caches.instanceof_cache[idx] = crate::abi::InstanceOfEntry {
         rhs_props_shape: psh,
         proto_epoch: vm.shapes.proto_epoch,

@@ -245,6 +245,69 @@ fn a3_instanceof_cache_respects_has_instance_and_prototype_accessors_and_proxies
     vm.run_module(ibc_run).expect("Function.prototype[Symbol.hasInstance] accessor must not be cached");
 }
 
+/// @ref LLP 0004#inline-direct-instanceof-probe-2026-12-14 — deep chains and classes that
+/// share a shape use the cache, and still see each later change to the chain.
+#[test]
+fn cached_instanceof_follows_changes_anywhere_in_a_deep_class_chain() {
+    let out = run_js_with_cfg(
+        r#"
+        const make = () => {
+            class A {} class B extends A {} class C extends B {}
+            class D extends C {} class E extends D {} class F extends E {}
+            return { A, B, C, D, E, F };
+        };
+        const out = [];
+        const count = (v, C) => { let n = 0; for (let i = 0; i < 4; i++) n += v instanceof C; return n; };
+        {
+            const { A, B, C, D, E, F } = make(), all = [A, B, C, D, E, F], made = all.map(K => new K);
+            // The classes share a shape. Alternate them, so entries keep replacing each other.
+            let rows = "";
+            for (let i = 0; i < 3; i++) rows = made.map(v => all.map(K => +(v instanceof K)).join("")).join();
+            out.push(rows);
+            Object.defineProperty(C, Symbol.hasInstance, { value: () => true, configurable: true });
+            out.push(count(made[0], F), count(1, F), count(made[0], B));
+            delete C[Symbol.hasInstance];
+            out.push(count(made[0], F), count(1, F), count(made[5], F));
+        }
+        {
+            const { B, D, F } = make(), f = new F;
+            out.push(count(f, F));
+            Object.setPrototypeOf(D, { __proto__: Function.prototype, [Symbol.hasInstance]() { return false; } });
+            out.push(count(f, F));
+            Object.setPrototypeOf(D, null);
+            out.push(count(f, F));
+            Object.setPrototypeOf(D, B);
+            out.push(count(f, F));
+        }
+        {
+            const { E, F } = make(), f = new F;
+            out.push(count(f, F));
+            let reads = 0;
+            Object.defineProperty(E, Symbol.hasInstance, { get() { reads++; }, configurable: true });
+            out.push(count(f, F), count({}, F), reads);
+        }
+        {
+            const { F } = make();
+            function G() {}
+            Object.setPrototypeOf(G, F);
+            const g = new G;
+            out.push(count(g, G));
+            G.prototype = {};
+            out.push(count(g, G));
+            G.prototype = 3;
+            try { count(g, G); } catch (e) { out.push(e.name); }
+            out.push(count(1, G));
+        }
+        print(out.join(";"));
+        "#,
+        VmConfig { lockdown: false, ..VmConfig::default() },
+    );
+    assert_eq!(
+        out,
+        "100000,110000,111000,111100,111110,111111;4;4;0;0;0;4;4;0;4;4;4;4;0;8;4;0;TypeError;0"
+    );
+}
+
 #[test]
 fn regexp_split_observes_species_after_warmup_and_converts_numeric_limits() {
     let out = run_js_with_cfg(
