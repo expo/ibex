@@ -103,6 +103,7 @@ fn record(graph: &Program, report: &mut Report) {
                 source: match edge.prediction {
                     Some(Prediction::Closure(_)) => "closure",
                     Some(Prediction::Capture(_)) => "capture",
+                    Some(Prediction::Origin(_)) => "origin",
                     Some(Prediction::Profile(_)) => "profile",
                     None => "dynamic",
                 },

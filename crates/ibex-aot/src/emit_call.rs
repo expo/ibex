@@ -5,9 +5,11 @@ use super::*;
 #[path = "register_call.rs"]
 mod register_call;
 
-/// Resolve an offline PGO monomorphic callee `fn_id` for a call instruction at `(pc, len)`.
-pub(super) fn resolve_pgo_call_hint(ctx: &EmitCtx<'_>, pc: usize, len: usize) -> Option<u32> {
-    let id = ctx.feedback?.mono_callee(ctx.fa.fn_id, pc, len)?;
+/// @ref LLP 0037#5 — keep feedback ahead of static origin predictions.
+/// The existing direct-call guard still verifies every candidate in the live VM.
+pub(super) fn resolve_linked_call_hint(ctx: &EmitCtx<'_>, pc: usize, len: usize) -> Option<u32> {
+    let id = ctx.feedback.and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len))
+        .or_else(|| ctx.origins?.get(&(ctx.fa.fn_id, pc)).copied())?;
     let flags = ctx.view.function_meta(id)?.flags;
     (ctx.hints.compiled_fns.contains(&id) && flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
         .then_some(id)
@@ -21,7 +23,7 @@ pub(super) fn resolve_call_hint_with_pgo(
     len: usize,
     reg: u8,
 ) -> Option<u32> {
-    resolve_pgo_call_hint(ctx, pc, len).or_else(|| resolve_call_hint(ctx, inst_idx, reg))
+    resolve_linked_call_hint(ctx, pc, len).or_else(|| resolve_call_hint(ctx, inst_idx, reg))
 }
 
 /// Registers that `op` may overwrite (including `IterNext.dst`, which `op_use_def`
@@ -1231,7 +1233,7 @@ pub(super) fn emit_call_prop(
         ctx.spill(out, live_in, pc);
         let _ = writeln!(out, " if (ibex_defer_fill_lookup(vm, r{obj}, {}, {}, {argc}u)) return vm->status; }}", arg(0), arg(1));
     }
-    let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
+    let hint = resolve_linked_call_hint(ctx, pc, len).or_else(|| {
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
     });
     let fb_cold = matches!(

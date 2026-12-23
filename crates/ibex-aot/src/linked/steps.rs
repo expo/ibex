@@ -14,7 +14,12 @@ pub(crate) struct Steps {
 }
 
 impl Steps {
-    pub(crate) fn plan(ctx: &EmitCtx<'_>, helpers: &mut String) -> Option<Self> {
+    pub(crate) fn plan(
+        ctx: &EmitCtx<'_>,
+        helpers: &mut String,
+        graph: &crate::program::Program,
+    ) -> Option<Self> {
+        use crate::program::Predictions;
         let f = ctx.fa;
         let owner = f.fn_id;
         let p = ctx.prefix;
@@ -34,7 +39,10 @@ impl Steps {
             Ok("methods") => (Reuse::Methods, false),
             _ => (Reuse::None, false),
         };
-        let plans = plan(ctx.view, owner, selected, ctx.feedback?, reuse).ok()?;
+        let calls = ctx
+            .feedback
+            .map_or(Predictions::Static(graph), Predictions::Observed);
+        let plans = plan(ctx.view, owner, selected, calls, reuse).ok()?;
         if plans.is_empty() {
             return None;
         }

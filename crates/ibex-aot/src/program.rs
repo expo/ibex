@@ -10,6 +10,8 @@ use ibex_bc::{ModuleView, VerifyCache, verify_function_demands_cached};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod effects;
+mod reach;
+pub(crate) use reach::{Predictions, Reach, Targets};
 pub mod flow;
 pub use effects::{Effects, Locations};
 
@@ -109,12 +111,14 @@ pub enum Prediction {
     Closure(u32),
     Capture(u32),
     Profile(u32),
+    /// A speculative target reached via the whole-program value graph.
+    Origin(u32),
 }
 
 impl Prediction {
     pub fn id(self) -> u32 {
         match self {
-            Self::Closure(id) | Self::Capture(id) | Self::Profile(id) => id,
+            Self::Closure(id) | Self::Capture(id) | Self::Profile(id) | Self::Origin(id) => id,
         }
     }
 }
@@ -131,6 +135,8 @@ pub struct Edge {
 #[derive(Debug, Default)]
 pub struct Summary {
     pub calls: Vec<Edge>,
+    /// Guarded alternatives by bytecode PC when there is no single prediction.
+    pub alternatives: BTreeMap<usize, Box<[u32]>>,
     /// Effects of normal execution, including misses.
     pub effects: Effects,
     /// Hypothetical effects if *all* calls and operations take the predicted

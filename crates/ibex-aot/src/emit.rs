@@ -69,6 +69,7 @@ pub struct ModuleCallHints<'a> {
 pub(crate) use emit_call::{emit_ordinary_call, infer_upval_fn_hints};
 
 pub(crate) struct EmitCtx<'a> {
+    pub(crate) origins: Option<&'a crate::program::Targets>,
     pub(crate) virtuals: Option<&'a crate::virtual_frames::Plan>,
     pub(crate) regions: Option<&'a crate::fast_leaf::region::Regions>,
     chunks: &'a [loop_fast::Chunk],
@@ -414,6 +415,7 @@ pub(super) fn emit_function_inner(
         module.map_or_else(Vec::new, |module| loop_fast::plan(module, fa, prefix))
     };
     let ctx = EmitCtx {
+        origins: module.map(|m| &m.origins),
         virtuals: module.map(|m| &m.virtuals),
         regions: module.map(|m| &m.regions),
         chunks: &chunks,
@@ -509,7 +511,7 @@ pub(super) fn emit_function_inner(
         .and_then(|_| crate::linked::Window::plan(&ctx, &mut helpers.code));
     #[cfg(feature="linked-regions")]
     let steps = module.and_then(|m| m.paths.as_ref()).filter(|p|p.steps())
-        .and_then(|_| crate::linked::Steps::plan(&ctx, &mut helpers.code));
+        .and_then(|p| crate::linked::Steps::plan(&ctx, &mut helpers.code, &p.graph));
     let mut run_end = 0;
     let mut literal_end = None;
     let mut record_resumes = BTreeSet::new();

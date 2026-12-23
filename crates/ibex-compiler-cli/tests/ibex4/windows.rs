@@ -22,7 +22,7 @@ fn link_and_compare(dir: &Path, mode: &str, source: &str, check: impl Fn(&str)) 
             1
         );
     }
-    if mode == "check-steps" {
+    if matches!(mode, "steps" | "check-steps") {
         let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert_eq!(code.matches("Ib4MapKey key").count(), 1);
         assert_eq!(code.matches("TRY(ib4_map_read(vm,c,").count(), 2);
@@ -143,11 +143,16 @@ try { visit(f,g,{d:2},score,0) } catch(e) { console.log("missing",e.name) }
     );
     fs::write(dir.join("main.mjs"), &source).unwrap();
     predict_call(&dir, "visit", "score", 80, |call| call.args.len() == 5);
-    link_and_compare(&dir, "check-steps", &source, |log| {
+    let verify = |log: &str| {
         assert!(log.contains("\"closed\",17]"), "{log}");
         assert!(log.contains("sparse 2\nreplaced 4"), "{log}");
         assert!(log.contains("reordered 14\nmissing TypeError"), "{log}");
-    });
+    };
+    link_and_compare(&dir, "check-steps", &source, verify);
+    // The same guest with no observed calls, including the other callback.
+    let dir = workspace("static-step");
+    assert!(!dir.join("predicted.pgo").exists());
+    link_and_compare(&dir, "steps", &source, verify);
 }
 
 // @ref LLP 0037.000#243 — stop at every delimiter, including
@@ -222,4 +227,77 @@ console.log("mid",p.length,p.charCodeAt(5),p.charCodeAt(12))
             );
         },
     );
+}
+
+/// @ref LLP 0037.000#3 — follow two allocations of the same closure.
+/// Both captures must stay live. Replacing an entry with a previously
+/// unseen closure, accessor or proxy must execute its effects once.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn closure_origins() {
+    let dir = workspace("origins");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function make(scale){
+  return function step(i){return i*scale+1}
+}
+const after={n:0}
+function apply(fn, count) {
+  let sum=0
+  let i=0
+  while(i<count){sum+=fn(i++)}
+  return sum+after.n
+}
+function invoke(o,x){return o.run(x)}
+function loop(o,n){
+  let total=0
+  for(let j=0;j<n;++j)total+=invoke(o,j)
+  return total
+}
+let hits=0
+const box={base:3,run(x){hits++;return this.base+x}}
+const a=make(2),b=make(7)
+const items=[a,b]
+for(let i=0;i<4;i++)console.log("ok",i,apply(items[i%2],4),loop(box,5),hits)
+const alt=function(i){if(i===3)throw 103;hits++;return i+100}
+Object.defineProperty(items,"0",{value:alt})
+try {apply(items[0],6)} catch(e){console.log("thrown",e,hits)}
+let reads=0
+Object.defineProperty(box,"run",{get(){reads++;return reads<4?b:alt},configurable:true})
+try{loop(box,6)}catch(e){console.log("changed",e,reads,hits)}
+const proxy=new Proxy(box,{get(o,k){reads++;if(reads>9)throw 52;return o[k]}})
+try{loop(proxy,10)}catch(e){console.log("proxy",e,reads,hits)}
+Object.defineProperty(box,"run",{get(){throw 71}})
+try{loop(box,6)}catch(e){console.log("getter",e,reads,hits)}
+console.log("last",apply(a,5),apply(b,6),hits,reads)
+"#,
+    )
+    .unwrap();
+    let reference = compile(&dir, "empty");
+    let control = compile(&dir, "ordinary");
+    let linked = compile(&dir, "origins");
+    assert_eq!(reference["ibcSha256"], linked["ibcSha256"]);
+    assert_eq!(control["ibcSha256"], linked["ibcSha256"]);
+    let target = linked["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["name"] == "step")
+        .unwrap();
+    let direct = format!("_cfid == {target}u && _cfm->aot_fn == ibex_aot_fn_{target},");
+    let before = fs::read_to_string(dir.join("ordinary.c")).unwrap();
+    let after = fs::read_to_string(dir.join("origins.c")).unwrap();
+    assert!(after.matches(&direct).count() > before.matches(&direct).count());
+    assert!(after.contains("else if (__builtin_expect(_cfm->aot_fn != NULL"));
+    let steps = compile(&dir, "steps");
+    assert_eq!(reference["ibcSha256"], steps["ibcSha256"]);
+    compare_budgets(&dir, &["ordinary", "origins", "steps"], |log| {
+        assert_eq!(
+            log.trim(),
+            "ok 0 16 25 5\nok 1 46 25 10\nok 2 16 25 15\nok 3 46 25 20\n\
+             thrown 103 23\nchanged 103 4 23\nproxy 52 11 26\ngetter 71 11 26\nlast 25 111 26 11"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
 }
