@@ -452,8 +452,9 @@ static inline int sort_str_gt(const VmState *vm, const uint8_t *cage, const Sort
 /*
  * Pure-C default lexicographical sort for dense one-byte string arrays (`arr.sort()` with argc == 0).
  * Zero Rust FFI, zero callbacks, stable insertion + merge sort directly in the backing array.
+ * Never inline it: its caller runs comparators, which can nest, and must not carry these buffers.
  */
-static int try_array_sort_ascii_default(VmState *vm, uint8_t *cage, uint64_t arr_v, uint32_t alen, uint32_t st_off, uint64_t *out_res) {
+static __attribute__((noinline)) int try_array_sort_ascii_default(VmState *vm, uint8_t *cage, uint64_t arr_v, uint32_t alen, uint32_t st_off, uint64_t *out_res) {
     if (alen >= 1024u) return 0;
     uint32_t *sp = (uint32_t *)(cage + st_off + 16);
     SortStr buf_a[1024], buf_b[1024];

@@ -16,7 +16,7 @@ for (const [f, make] of Object.entries(forms)) for (const [c, call] of Object.en
 { const h = Object.freeze([1, 2, 3].values().map(id)); assert.equal(h.next().value + h.next().value, 3); const g = [1, 2].values().map(id); for (let i = 0; i < 40; i++) g["k" + i] = i; delete g.k3; assert.equal(g.next().value + g.next().value, 3); assert(g.next().done); }
 for (const receiver of [{}, 1, [1].values()]) assert.throws(() => Object.getPrototypeOf([1].values().map(id)).next.call(receiver), TypeError);
 // A long chain throws instead of exhausting the native stack.
-for (const n of [500, 100000]) for (const op of ["next", "return"]) {
+for (const n of [400, 100000]) for (const op of ["next", "return"]) {
   let it = [1, 2].values(); for (let i = 0; i < n; i++) it = it.map(x => x + 1);
   if (n > 1000) assert.throws(() => it[op](), RangeError); else it[op]();
 }

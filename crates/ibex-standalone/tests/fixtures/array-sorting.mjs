@@ -39,4 +39,7 @@ assert.deepEqual(Object.freeze([3, 1, 2]).toSorted((x, y) => x - y), [1, 2, 3]);
     assert.deepEqual(src.toSorted(cmp).map(o => o.i), want); assert.deepEqual(src.sort(cmp).map(o => o.i), want);
   } }
 assert.deepEqual(a.map(() => 0).toSorted.call([2, 1]), [1, 2]);
+{ // A comparator that sorts holds no buffer of the sort around it.
+  let depth = 0; const nest = () => { if (++depth < 500) [1, 2].sort(nest); return 0; }; nest(); assert.equal(depth, 500);
+}
 console.log("ok");

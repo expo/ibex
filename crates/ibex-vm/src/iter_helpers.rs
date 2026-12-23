@@ -363,9 +363,10 @@ thread_local! {
 
 /// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — limit nested helpers
 /// A chain steps and closes its source on the native stack, so bound how long it can get.
+/// Unoptimized frames take over half an 8 MiB stack at 1,000.
 fn nested<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, Value>) -> Result<T, Value> {
     let depth = NESTED.get();
-    if depth >= 1000 {
+    if depth >= 500 {
         return Err(vm.make_range_error("Maximum call stack size exceeded"));
     }
     NESTED.set(depth + 1);
@@ -414,6 +415,11 @@ fn iter_close_normal(vm: &mut Vm, iter: Value) -> Result<(), Value> {
     if !is_callable(vm, ret_fn) {
         vm.pop_roots(r_it);
         return Err(vm.make_type_error("Iterator return is not callable"));
+    }
+    if is_native_op(vm, ret_fn, BuiltinId::IteratorHelperOp, IH_OP_HELPER_RETURN) {
+        let iter = vm.root_at(r_it);
+        vm.pop_roots(r_it);
+        return nested(vm, |vm| return_iterator_helper(vm, iter)).map(drop);
     }
     let res = vm
         .call_value(ret_fn, vm.root_at(r_it), &[])
