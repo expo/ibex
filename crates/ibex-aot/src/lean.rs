@@ -1125,7 +1125,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
 /// Functions of the module that this unit holds. The frame-based code has whole-loop forms for numbers
 /// and elements, so only large programs without many such loops come here. `IBEX_AOT_LEAN` overrides that,
 /// and its value `stress` keeps this code under GC stress, where every allocation collects.
-pub(crate) fn plan(prep: &PreparedModule<'_>) -> BTreeSet<u32> {
+pub(crate) fn plan(prep: &PreparedModule<'_>, opts: &crate::EmitOptions) -> BTreeSet<u32> {
     let fas = || prep.analyses.iter().flatten();
     let wanted = match std::env::var("IBEX_AOT_LEAN").as_deref() {
         Ok("0") => false,
@@ -1134,7 +1134,8 @@ pub(crate) fn plan(prep: &PreparedModule<'_>) -> BTreeSet<u32> {
             let total: usize = fas().map(|fa| fa.insts.len()).sum();
             // Only the interpreter charges the traps of a proxy as it should.
             let proxies = (0..prep.view.header.num_strings).any(|id| prep.view.string_entry(id).is_some_and(|s| s.raw == b"Proxy"));
-            !proxies && fas().count() >= 320 && fas().map(loop_arithmetic).sum::<usize>() * 20 < total
+            // A host with its own `main` installs an interrupt handle, so `ln_enter` would never use this code.
+            opts.emit_main && !proxies && fas().count() >= 320 && fas().map(loop_arithmetic).sum::<usize>() * 20 < total
         }
     };
     if wanted { fas().filter(|fa| supported(fa)).map(|fa| fa.fn_id).collect() } else { BTreeSet::new() }

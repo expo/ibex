@@ -824,7 +824,7 @@ A lookup pays fuel for every 64 prototypes it passes, and each site of the inter
 
 Async functions, generators, derived constructors and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.
 
-Ordinary code is much faster on loops over numbers, strings and typed arrays, which have their own forms. Calls between the two kinds of code are slow, so a module uses one or the other. It takes this convention if it has at least 320 functions, less than 5% of its instructions are arithmetic or element accesses inside loops, and it does not mention `Proxy`. The interpreter charges proxy traps in a way this code cannot repeat. `IBEX_AOT_LEAN=0` and `=1` override the choice. `=stress` also keeps the code under GC stress, to test its roots.
+Ordinary code is much faster on loops over numbers, strings and typed arrays, which have their own forms. Calls between the two kinds of code are slow, so a module uses one or the other. It takes this convention if it has at least 320 functions, less than 5% of its instructions are arithmetic or element accesses inside loops, and it does not mention `Proxy`. The interpreter charges proxy traps in a way this code cannot repeat. Executables of `ibex build` never qualify: their host always installs an interrupt handle, and their main turn can pause. `IBEX_AOT_LEAN=0` and `=1` override the choice. `=stress` also keeps the code under GC stress, to test its roots.
 
 ### 24.4 Results and limits
 

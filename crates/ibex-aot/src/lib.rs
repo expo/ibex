@@ -455,7 +455,7 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
     let prefix = &opts.symbol_prefix;
     let nf = prep.nf;
     let hash = prep.hash;
-    let lean = lean::plan(prep);
+    let lean = lean::plan(prep, opts);
     for id in &lean {
         let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) int32_t {prefix}_enter_{id}(VmState *vm, CallFrame *fp, uint64_t *out);");
     }
@@ -661,7 +661,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
             Some(prep),
         );
     }
-    let lean = lean::plan(prep);
+    let lean = lean::plan(prep, opts);
     if !lean.is_empty() { out += &lean::emit(prep, prefix, &lean); }
     emit_module_footer(&mut out, ibc_bytes, prep, opts);
     Ok(out)
@@ -1101,7 +1101,7 @@ fn compile_aot_sharded(
             .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
         shard_files.push((cp, dir.join("shard_typed.o")));
     }
-    let lean = lean::plan(prep);
+    let lean = lean::plan(prep, emit_opts);
     if !lean.is_empty() {
         let cp = dir.join("shard_lean.c");
         std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", lean::emit(prep, prefix, &lean)))
