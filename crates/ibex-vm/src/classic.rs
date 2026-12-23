@@ -65,7 +65,7 @@ pub(crate) fn sloppy_set_fast(
             return Err(vm.make_range_error("Out of memory"));
         }
         if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, ptr) {
-            let _ = (hooks.set)(vm, ptr, atom, value, receiver)?;
+            let _ = crate::proxy::call_host_set(vm, hooks, ptr, atom, value, receiver)?;
             return Ok(());
         }
         object::set_property(vm, receiver, atom, value, None, false)?;

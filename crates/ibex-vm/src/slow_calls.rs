@@ -718,7 +718,7 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_get(
     };
     let proxy_ptr = proxy.as_ptr().unwrap();
     if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr) {
-        let result = (hooks.get)(vm, proxy_ptr, atom, proxy);
+        let result = crate::proxy::call_host_get(vm, hooks, proxy_ptr, atom, proxy);
         unsafe { *out = crate::slow::settle_slow_call(vm, result) };
         return 0;
     }

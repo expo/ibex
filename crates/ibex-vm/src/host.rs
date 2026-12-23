@@ -540,6 +540,9 @@ pub(crate) struct ExternalNativeEntry {
 /// - Hooks bypass ES2024 Proxy post-trap invariant checks (intended for host objects backed by
 ///   native state).
 /// - When the proxy sits on a prototype chain, `receiver` may differ from `proxy_ptr`.
+/// - Hook calls enforce the same pre/post deadline, interrupt-abort, OOM, and root-balance checks
+///   as [`Vm::dispatch_native`], and intentionally do not emit `ProfilerSink` `on_native_enter` /
+///   `on_native_exit` events (they represent property operations rather than function calls).
 #[derive(Copy, Clone)]
 pub struct NativeProxyHooks {
     pub get: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value) -> Result<Value, Value>,
