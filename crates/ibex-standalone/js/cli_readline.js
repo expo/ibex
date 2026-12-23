@@ -83,6 +83,17 @@ export function init(host, handle) {
       let start = this._cr !== null && text[0] === "\n" && now() - this._cr <= this.crlfDelay ? 1 : 0;
       this._cr = text.endsWith("\r") ? now() : null;
       // Keep the scan local so a line listener can synchronously write again.
+      if (!text.includes("\r") && !text.includes("\u2028") && !text.includes("\u2029")) {
+        const lines = (start ? text.slice(start) : text).split("\n");
+        const last = lines.length - 1;
+        for (let i = 0; i < last; i++) {
+          const line = this._buf + lines[i];
+          this._buf = "";
+          this._deliver(line);
+        }
+        this._buf += lines[last];
+        return;
+      }
       const boundaries = /\r\n|[\r\n\u2028\u2029]/g;
       boundaries.lastIndex = start;
       let match;

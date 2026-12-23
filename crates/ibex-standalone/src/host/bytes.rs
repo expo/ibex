@@ -1,10 +1,13 @@
 //! @ref LLP 0019.003#32-binary-data — bulk operations over bounded Uint8Array views.
 //! No guest call or allocation can intervene between validation and the last access.
 use ibex_heap::{CellHeader, CellKind, EPT_KIND_BUFFER, TypedArrayCell, TypedArrayKind};
-use ibex_value::Value;
+use ibex_value::{HeapPtr32, Value};
 use ibex_vm::{
     Vm,
-    typed_array::{is_typed_array_detached, typed_array_effective_byte_len},
+    typed_array::{
+        alloc_typed_array, alloc_typed_array_view, is_typed_array_detached,
+        typed_array_effective_byte_len,
+    },
 };
 
 pub(super) const COMPARE: u16 = 182;
@@ -15,7 +18,11 @@ pub(super) const ENCODE: u16 = 186;
 pub(super) const VALID: u16 = 187;
 pub(super) const REPEAT: u16 = 188;
 pub(super) const SWAP: u16 = 190;
-pub(super) const FLOAT: u16 = 191;
+pub(super) const NUMBER: u16 = 191;
+pub(super) const VIEW: u16 = 195;
+pub(super) const PUT: u16 = 196;
+pub(super) const COPY: u16 = 197;
+pub(super) const NEW: u16 = 198;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferRepeat", REPEAT),
@@ -26,7 +33,11 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferFind", FIND),
     ("bufferUtf8Length", UTF8_LENGTH),
     ("bufferSwap", SWAP),
-    ("bufferFloat", FLOAT),
+    ("bufferNumber", NUMBER),
+    ("bufferView", VIEW),
+    ("bufferPut", PUT),
+    ("bufferCopy", COPY),
+    ("bufferNew", NEW),
 ];
 
 struct Span {
@@ -90,11 +101,14 @@ fn index(v: Value) -> Option<usize> {
 
 // Undefined asks the shim to handle shared storage or nonstandard receivers.
 pub(super) fn compare(vm: &Vm, args: &[Value]) -> Option<Value> {
-    let &[a, a0, an, b, b0, bn] = args else {
-        return None;
+    let (a, b) = match *args {
+        [a, b] => (bytes(vm, a)?, bytes(vm, b)?),
+        [a, a0, an, b, b0, bn] => (
+            bytes(vm, a)?.get(index(a0)?..index(an)?)?,
+            bytes(vm, b)?.get(index(b0)?..index(bn)?)?,
+        ),
+        _ => return None,
     };
-    let a = bytes(vm, a)?.get(index(a0)?..index(an)?)?;
-    let b = bytes(vm, b)?.get(index(b0)?..index(bn)?)?;
     Some(Value::from_f64(a.cmp(b) as i8 as f64))
 }
 
@@ -121,36 +135,191 @@ pub(super) fn find(vm: &Vm, args: &[Value]) -> Option<Value> {
     Some(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
 }
 
-// @ref LLP 0019.003#32-binary-data — no intermediate DataView for a
-// numeric float operation. Fall back for coercions or shared memory.
-pub(super) fn float(vm: &mut Vm, args: &[Value]) -> Option<Value> {
-    let (&[view, offset, width, le], rest) = args.split_first_chunk::<4>()?;
+// @ref LLP 0019.003#32-binary-data — make a Buffer over fresh zeroed storage
+// in one step. The shim passes the prototype, and allocates large ones itself.
+pub(super) fn new(vm: &mut Vm, args: &[Value]) -> Option<Value> {
+    let &[size, proto] = args else {
+        return None;
+    };
+    let size = index(size).filter(|&n| n <= 1 << 20)?;
+    with_proto(vm, proto, |vm| alloc_typed_array(vm, TypedArrayKind::Uint8, size))
+}
+
+// @ref LLP 0019.003#32-binary-data — make a Buffer over a clamped range of an
+// existing view. Other receivers and index types fall back.
+pub(super) fn view(vm: &mut Vm, args: &[Value]) -> Option<Value> {
+    let &[source, start, end, proto] = args else {
+        return None;
+    };
+    let len = span(vm, source)?.len;
+    let clamp = |v: Value, missing: usize| {
+        if v.is_undefined() {
+            return Some(missing);
+        }
+        // The cast saturates, and takes NaN to zero.
+        let n = v.as_f64()? as i64;
+        Some(if n < 0 {
+            len.saturating_sub(n.unsigned_abs() as usize)
+        } else {
+            len.min(n as usize)
+        })
+    };
+    let (start, end) = (clamp(start, 0)?, clamp(end, len)?);
+    subview(vm, source, start, end.saturating_sub(start), proto)
+}
+
+// The caller has checked that the range lies inside a live Uint8Array.
+fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
+    // SAFETY: span accepts only a typed-array cell, and nothing has allocated since.
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(source.as_ptr()?) as *const TypedArrayCell) };
+    let (buffer, offset) = (ta.buffer, ta.byte_offset as usize + start);
+    if buffer.is_null() {
+        return None;
+    }
+    with_proto(vm, proto, |vm| {
+        alloc_typed_array_view(vm, TypedArrayKind::Uint8, buffer, offset, len)
+    })
+}
+
+// Allocating the view can move the prototype, so read it back from a root.
+fn with_proto(
+    vm: &mut Vm,
+    proto: Value,
+    alloc: impl FnOnce(&mut Vm) -> Result<HeapPtr32, ibex_heap::gc::OutOfMemory>,
+) -> Option<Value> {
+    let root = vm.push_root(proto);
+    let view = alloc(vm);
+    let proto = vm.root_at(root);
+    vm.pop_roots(root);
+    let (view, proto) = (view.ok()?, proto.as_ptr().filter(|_| proto.is_object())?);
+    ibex_vm::object::set_prototype_of(vm, view, proto).ok()?;
+    Some(Value::from_object(view))
+}
+
+// @ref LLP 0019.003#32-binary-data — encode into existing storage. Without a
+// prototype, write as much as fits and return the count. With one, return a
+// Buffer over the whole result, or undefined if the range cannot hold it.
+pub(super) fn put(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[target, s, mode, start, end, proto] = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    let (Some(start), Some(end), true) = (index(start), index(end), s.is_string()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(room) = end.checked_sub(start) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let mode = mode.as_f64().unwrap_or(-1.0);
+    let decoded = match decoded(vm, s, mode) {
+        None if mode == 0.0 => decoded(vm, s, 7.0),
+        other => other,
+    };
+    charge_decoded(vm, s, decoded.as_deref())?;
+    let Some(data) = decoded else {
+        return Ok(Value::UNDEFINED);
+    };
+    let mut n = data.len().min(room);
+    if proto.is_object() {
+        if n == 0 || n < data.len() {
+            return Ok(Value::UNDEFINED);
+        }
+    } else if mode == 6.0 {
+        n &= !1;
+    } else if mode == 0.0 && n < data.len() {
+        // Never leave part of a character behind.
+        while n > 0 && data[n] & 0xc0 == 0x80 {
+            n -= 1;
+        }
+    }
+    let Some(target_bytes) = read_target(vm, target, end) else {
+        return Ok(Value::UNDEFINED);
+    };
+    target_bytes[start..start + n].copy_from_slice(&data[..n]);
+    if !proto.is_object() {
+        return Ok(Value::from_f64(n as f64));
+    }
+    Ok(subview(vm, target, start, n, proto).unwrap_or(Value::UNDEFINED))
+}
+
+// @ref LLP 0019.003#32-binary-data — copy between byte views, which may
+// overlap. Undefined leaves coercion, range errors and shared memory to the shim.
+pub(super) fn copy(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[source, target, at, start, end] = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    let copied = (|| {
+        let (at, start) = (index(at)?, index(start)?);
+        let source = bytes(vm, source)?;
+        let source = source.get(start..index(end)?.min(source.len()))?;
+        let (from, len) = (source.as_ptr(), source.len());
+        let room = span(vm, target)?.len.saturating_sub(at);
+        let n = len.min(room);
+        if n == 0 {
+            return Some(0);
+        }
+        let target = read_target(vm, target, at + n)?;
+        // SAFETY: both ranges were just checked against live buffers, and
+        // nothing has run since. The copy allows them to overlap.
+        unsafe { std::ptr::copy(from, target[at..].as_mut_ptr(), n) };
+        Some(n)
+    })();
+    let Some(n) = copied else {
+        return Ok(Value::UNDEFINED);
+    };
+    charge(vm, n)?;
+    Ok(Value::from_f64(n as f64))
+}
+
+// @ref LLP 0019.003#32-binary-data — no intermediate DataView for a wide
+// numeric operation. The last argument is a value to write, a BigInt's sign
+// when reading one, or undefined to read a float. Fall back for coercions,
+// bad offsets or shared memory.
+pub(super) fn number(vm: &mut Vm, args: &[Value]) -> Option<Value> {
+    use ibex_vm::bigint::{BigIntVal, alloc_bigint, read_bigint};
+    let &[view, offset, width, le, extra] = args else {
+        return None;
+    };
     let start = index(offset)?;
     let range = start..start.checked_add(index(width)?)?;
     let le = le.as_bool()?;
-    if let &[value] = rest {
-        let x = value.as_f64()?;
+    let ordered = |mut bytes: [u8; 8]| {
+        if !le {
+            bytes.reverse();
+        }
+        bytes
+    };
+    let written = if extra.is_bigint() {
+        // The shim has checked that the value fits in 64 bits.
+        let n = read_bigint(vm, extra.as_ptr()?);
+        let limb = |i: usize| u64::from(n.limbs.get(i).copied().unwrap_or(0));
+        let bits = limb(1) << 32 | limb(0);
+        Some(if n.neg { bits.wrapping_neg() } else { bits })
+    } else {
+        extra.as_f64().map(f64::to_bits)
+    };
+    if let Some(bits) = written {
         let dst = read_target(vm, view, range.end)?.get_mut(range)?;
-        match dst.len() {
-            4 => dst.copy_from_slice(&if le {
-                (x as f32).to_le_bytes()
-            } else {
-                (x as f32).to_be_bytes()
-            }),
-            8 => dst.copy_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() }),
-            _ => return None,
+        if let Ok(dst) = <&mut [u8; 8]>::try_from(&mut *dst) {
+            *dst = ordered(bits.to_le_bytes());
+        } else {
+            let x = f64::from_bits(bits) as f32;
+            let dst = <&mut [u8; 4]>::try_from(dst).ok()?;
+            *dst = if le { x.to_le_bytes() } else { x.to_be_bytes() };
         }
         return Some(Value::TRUE);
     }
     let src = bytes(vm, view)?.get(range)?;
-    let x = match (src.len(), le) {
-        (4, true) => f32::from_le_bytes(src.try_into().ok()?) as f64,
-        (4, false) => f32::from_be_bytes(src.try_into().ok()?) as f64,
-        (8, true) => f64::from_le_bytes(src.try_into().ok()?),
-        (8, false) => f64::from_be_bytes(src.try_into().ok()?),
-        _ => return None,
+    if let Ok(src) = <[u8; 4]>::try_from(src) {
+        let x = if le { f32::from_le_bytes(src) } else { f32::from_be_bytes(src) };
+        return Some(Value::from_f64(f64::from(x)));
+    }
+    let bits = u64::from_le_bytes(ordered(src.try_into().ok()?));
+    let big = match extra.as_bool() {
+        Some(true) => BigIntVal::from_i64(bits as i64),
+        Some(false) => BigIntVal::from_u64(bits),
+        None => return Some(Value::from_f64(f64::from_bits(bits))),
     };
-    Some(Value::from_f64(x))
+    alloc_bigint(vm, &big).ok()
 }
 
 pub(super) fn utf8_length(vm: &Vm, value: Value) -> Option<Value> {
@@ -269,17 +438,36 @@ fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
 // The mode numbers are shared with codecMode in cli_buffer.js. Keep the
 // permissive hex/Base64 fallback and TextEncoder for unsupported layouts.
 pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    use base64_simd::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
     let &[s, mode] = args else {
         return Ok(Value::UNDEFINED);
     };
+    let bytes = decoded(vm, s, mode.as_f64().unwrap_or(-1.0));
+    charge_decoded(vm, s, bytes.as_deref())?;
+    match bytes {
+        Some(bytes) => super::alloc_u8_array(vm, bytes),
+        None => Ok(Value::UNDEFINED),
+    }
+}
+
+// A rejected string was still scanned.
+fn charge_decoded(vm: &mut Vm, s: Value, bytes: Option<&[u8]>) -> Result<(), Value> {
+    let Some(ptr) = s.as_ptr().filter(|_| s.is_string()) else {
+        return Ok(());
+    };
+    // SAFETY: this only reads the length of the live string argument.
+    let len = unsafe { ibex_vm::string::string_parts(&vm.heap, ptr) }.0.len();
+    charge(vm, len.max(bytes.map_or(0, <[u8]>::len)))
+}
+
+fn decoded(vm: &Vm, s: Value, mode: f64) -> Option<Vec<u8>> {
+    use base64_simd::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
     if !s.is_string() {
-        return Ok(Value::UNDEFINED);
+        return None;
     }
     // SAFETY: read only the live string argument until the decoder returns owned bytes.
-    let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, s.as_ptr().unwrap()) };
+    let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, s.as_ptr()?) };
     let len = raw.len();
-    let bytes = match mode.as_f64() {
+    match Some(mode) {
         Some(0.0) if !wide && raw.is_ascii() => Some(raw.to_vec()),
         // @ref LLP 0019.003#32-binary-data — keep the maximum temporary
         // allocation within the heap budget. The encoder replaces lone surrogates.
@@ -294,7 +482,7 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
             // SAFETY: every u16 bit pattern is valid. Borrow the live string
             // until conversion ends. Unaligned input retains the JS fallback.
             let ([], units, []) = (unsafe { raw.align_to::<u16>() }) else {
-                return Ok(Value::UNDEFINED);
+                return None;
             };
             let mut bytes = vec![0; units.len() * 3];
             let n = encoding_rs::mem::convert_utf16_to_utf8(units, &mut bytes);
@@ -320,12 +508,7 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         Some(4.0 | 5.0) => Some(raw.to_vec()),
         Some(6.0) if wide => Some(raw.to_vec()),
         Some(6.0) => Some(widen(raw)),
-        _ => return Ok(Value::UNDEFINED),
-    };
-    charge(vm, len.max(bytes.as_ref().map_or(0, Vec::len)))?;
-    match bytes {
-        Some(bytes) => super::alloc_u8_array(vm, bytes),
-        None => Ok(Value::UNDEFINED),
+        _ => None,
     }
 }
 
@@ -410,6 +593,27 @@ pub(super) fn copy_input(vm: &mut Vm, view: Value) -> Result<Vec<u8>, Value> {
 #[cfg(feature = "crypto")]
 pub(super) fn hex_digest(vm: &mut Vm, data: &[u8]) -> Result<Value, Value> {
     hex(data).charged(vm, data.len())
+}
+
+/// Pass on the bytes of a view, or the UTF-8 encoding of a short string.
+#[cfg(feature = "crypto")]
+pub(super) fn with_input<R>(
+    vm: &mut Vm,
+    value: Value,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Result<R, Value> {
+    if value.is_string() {
+        let data = decoded(vm, value, 0.0).or_else(|| decoded(vm, value, 7.0));
+        charge_decoded(vm, value, data.as_deref())?;
+        return Ok(f(&match data {
+            Some(data) => data,
+            None => ibex_vm::coerce::to_string_val(vm, value)?.into_bytes(),
+        }));
+    }
+    if let Some(data) = bytes(vm, value) {
+        return Ok(f(data));
+    }
+    Ok(f(&copy_input(vm, value)?))
 }
 
 pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {

@@ -34,7 +34,7 @@ pub(super) fn percent_encode_utf16(units: &[u16], full_uri: bool) -> Result<Stri
             if unescaped {
                 out.push(b as char);
             } else {
-                out.push_str(&format!("%{b:02X}"));
+                push_percent(&mut out, b);
             }
             i += 1;
             continue;
@@ -56,10 +56,17 @@ pub(super) fn percent_encode_utf16(units: &[u16], full_uri: bool) -> Result<Stri
         let ch = char::from_u32(cp).ok_or_else(|| "URI malformed".to_string())?;
         let mut buf = [0u8; 4];
         for &b in ch.encode_utf8(&mut buf).as_bytes() {
-            out.push_str(&format!("%{b:02X}"));
+            push_percent(&mut out, b);
         }
     }
     Ok(out)
+}
+
+fn push_percent(out: &mut String, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[usize::from(b >> 4)] as char);
+    out.push(HEX[usize::from(b & 15)] as char);
 }
 
 fn hex_u16(u: u16) -> Option<u8> {

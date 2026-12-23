@@ -285,7 +285,7 @@ fn copy_array_values(vm: &mut Vm, dst: Value, src: Value) -> bool {
         || vm.state.gc_stress != 0
         || vm.profiler.is_some()
         || vm.deadline.is_some()
-        || vm.interrupt_handle.is_some()
+        || vm.interrupt_requested()
     {
         return false;
     }
@@ -367,8 +367,7 @@ fn copy_array_values(vm: &mut Vm, dst: Value, src: Value) -> bool {
 }
 
 /// `BuiltinId::ArrayAppendIterable(dst_arr, iterable)`: append all elements of `iterable`
-/// into `dst_arr` with zero-allocation fast paths for standard `Array` and built-in iterators
-/// (`Map.values/keys`, `Set.values`, `Array.values`), falling back to full ES262 iteration.
+/// into `dst_arr`, reading unmodified built-in sources from storage.
 pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let dst = args.first().copied().unwrap_or(Value::UNDEFINED);
     let src = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -381,12 +380,18 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
     let saved = vm.push_root(dst);
     vm.push_root(src);
 
-    // Fast path 1: standard unmodified Array.
+    if let Some(Err(e)) = crate::direct_iter::charge_source(vm, src) {
+        vm.pop_roots(saved);
+        return Err(e);
+    }
+    if let Some(done) = crate::direct_iter::append(vm, saved, saved + 1) {
+        vm.pop_roots(saved);
+        return done.map(|()| Value::UNDEFINED).map_err(|_| vm.make_range_error("Out of memory"));
+    }
+
+    // An array of numbers, or one with holes.
+    let src = vm.root_at(saved + 1);
     if builtin_is_fast_array(vm, &[src]) == Value::TRUE {
-        if crate::fast_paths::try_fast_append_array(vm, vm.root_at(saved).as_ptr().unwrap(), vm.root_at(saved + 1).as_ptr().unwrap()) {
-            vm.pop_roots(saved);
-            return Ok(Value::UNDEFINED);
-        }
         let len = array_len(vm, src.as_ptr().unwrap());
         // Upfront O(1) T2 storage check: pushing `len` elements cannot possibly fit if `len * 4 > max_heap_bytes`.
         if len.saturating_mul(4) > vm.heap.max_heap_bytes {
@@ -406,144 +411,6 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
         }
         vm.pop_roots(saved);
         return Ok(Value::UNDEFINED);
-    }
-
-    // Fast path 2: built-in heap iterator with unmodified `iter_proto` (e.g. `[...map.values()]`).
-    if src.is_object() {
-        let iter_ptr = src.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(iter_ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Object)
-            && vm.shapes.is_iterator(hdr.extra)
-            && vm.shapes.get(hdr.extra).prop_count == 4
-            && !vm.roots.iter_proto.is_null()
-        {
-            let proto = unsafe { (*(vm.heap.ptr_to_raw(iter_ptr) as *const ObjectCell)).proto };
-            let proto_ok = proto == vm.roots.iter_proto && {
-                let cur_epoch = vm.shapes.proto_epoch;
-                if vm.fast_array_iter_epoch == cur_epoch {
-                    vm.fast_array_iter_ok
-                } else {
-                    let ok = check_array_iterator_unmodified(vm);
-                    vm.fast_array_iter_epoch = cur_epoch;
-                    vm.fast_array_iter_ok = ok;
-                    ok
-                }
-            };
-            if proto_ok {
-                let (target_sv, idx_sv, kind_sv, slot3_sv) = unsafe {
-                    let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
-                    (slots[0], slots[1], slots[2], slots[3])
-                };
-                let kind_raw = kind_sv.as_smi().unwrap_or(ITER_EXHAUSTED_BIT);
-                if (kind_raw & ITER_EXHAUSTED_BIT) != 0 {
-                    vm.pop_roots(saved);
-                    return Ok(Value::UNDEFINED);
-                }
-                if let Some(kind) = iter_kind_from_u8((kind_raw & 0xff) as u8) {
-                    let raw_idx = idx_sv.as_smi().unwrap_or(0) as u32;
-                    let cur_ent = if slot3_sv.tag() == ibex_value::STAG_CELL {
-                        slot3_sv.as_ptr().unwrap_or(HeapPtr32::NULL)
-                    } else {
-                        HeapPtr32::NULL
-                    };
-                    let target = vm.unpack_small_value(target_sv);
-                    let t_root = vm.push_root(target);
-                    match kind {
-                        IterKind::MapKeys | IterKind::MapValues => {
-                            let col = target.as_ptr().unwrap();
-                            let (entries, resolved_idx) =
-                                crate::collections::resolve_entries_cursor(vm, col, cur_ent, raw_idx);
-                            if !entries.is_null() {
-                                let elen = unsafe {
-                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
-                                        .len as usize
-                                };
-                                let mut i = (resolved_idx as usize) * 2;
-                                while i + 2 <= elen {
-                                    let col_live = vm.root_at(t_root).as_ptr().unwrap();
-                                    let ent_live = unsafe {
-                                        (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell))
-                                            .entries
-                                    };
-                                    let raw = vm.heap.ptr_to_raw(ent_live);
-                                    let k_sv = unsafe {
-                                        *(raw.add(
-                                            core::mem::size_of::<SmallValueArrayCell>() + i * 4,
-                                        )
-                                            as *const SmallValue)
-                                    };
-                                    if k_sv != SmallValue::EMPTY {
-                                        let pick = if kind == IterKind::MapKeys {
-                                            k_sv
-                                        } else {
-                                            unsafe {
-                                                *(raw.add(
-                                                    core::mem::size_of::<SmallValueArrayCell>()
-                                                        + (i + 1) * 4,
-                                                )
-                                                    as *const SmallValue)
-                                            }
-                                        };
-                                        let v = vm.unpack_small_value(pick);
-                                        let d_ptr = vm.root_at(saved).as_ptr().unwrap();
-                                        if array_push(vm, d_ptr, v).is_err() {
-                                            vm.pop_roots(saved);
-                                            return Err(vm.make_range_error("Out of memory"));
-                                        }
-                                    }
-                                    i += 2;
-                                }
-                            }
-                            let it_live = vm.root_at(saved + 1).as_ptr().unwrap();
-                            mark_exhausted(vm, it_live, kind_raw);
-                            vm.pop_roots(saved);
-                            return Ok(Value::UNDEFINED);
-                        }
-                        IterKind::SetValues => {
-                            let col = target.as_ptr().unwrap();
-                            let (entries, resolved_idx) =
-                                crate::collections::resolve_entries_cursor(vm, col, cur_ent, raw_idx);
-                            if !entries.is_null() {
-                                let elen = unsafe {
-                                    (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
-                                        .len as usize
-                                };
-                                let mut i = resolved_idx as usize;
-                                while i < elen {
-                                    let col_live = vm.root_at(t_root).as_ptr().unwrap();
-                                    let ent_live = unsafe {
-                                        (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell))
-                                            .entries
-                                    };
-                                    let raw = vm.heap.ptr_to_raw(ent_live);
-                                    let v_sv = unsafe {
-                                        *(raw.add(
-                                            core::mem::size_of::<SmallValueArrayCell>() + i * 4,
-                                        )
-                                            as *const SmallValue)
-                                    };
-                                    if v_sv != SmallValue::EMPTY {
-                                        let v = vm.unpack_small_value(v_sv);
-                                        let d_ptr = vm.root_at(saved).as_ptr().unwrap();
-                                        if array_push(vm, d_ptr, v).is_err() {
-                                            vm.pop_roots(saved);
-                                            return Err(vm.make_range_error("Out of memory"));
-                                        }
-                                    }
-                                    i += 1;
-                                }
-                            }
-                            let it_live = vm.root_at(saved + 1).as_ptr().unwrap();
-                            mark_exhausted(vm, it_live, kind_raw);
-                            vm.pop_roots(saved);
-                            return Ok(Value::UNDEFINED);
-                        }
-                        _ => {}
-                    }
-                    vm.pop_roots(t_root);
-                }
-            }
-        }
     }
 
     // Warm C-side caches for `Map` / `Set` / generator spread before general ES262 fallback.

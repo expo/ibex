@@ -322,6 +322,8 @@ enum ValueKind {
     Symbol = -14,
     BigInt = -15,
     Date = -16,
+    ArrayBuffer = -17,
+    SharedArrayBuffer = -18,
 }
 
 fn value_kind(vm: &mut Vm, value: Value, h: ibex_heap::CellHeader) -> ValueKind {
@@ -889,7 +891,16 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_VALUE_KIND => {
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let kind = object_header(vm, value).map_or(ValueKind::Other, |h| value_kind(vm, value, h));
+            let kind = object_header(vm, value).map_or(ValueKind::Other, |h| {
+                // A context sends its buffers as copies, so only this query tells them apart.
+                if h.kind() != Some(ibex_heap::CellKind::ArrayBuffer) {
+                    value_kind(vm, value, h)
+                } else if h.flags() & ibex_heap::FLAG_AB_SHARED != 0 {
+                    ValueKind::SharedArrayBuffer
+                } else {
+                    ValueKind::ArrayBuffer
+                }
+            });
             Ok(Value::from_f64(kind as i32 as f64))
         }
         OP_IS_EXTERNAL => {

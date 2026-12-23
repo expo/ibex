@@ -172,13 +172,30 @@ pub fn promise_get_prop(
 
 /// `[[Set]]` on `PromiseCell`: stores own properties in `PromiseCell.props`.
 pub fn promise_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result<(), Value> {
+    let receiver = Value::from_object(ptr);
+    let props = crate::object_es2024::aux_props_of(vm, ptr);
+    let own = if props.is_null() {
+        None
+    } else {
+        let shape = unsafe { (*(vm.heap.ptr_to_raw(props) as *const CellHeader)).extra };
+        vm.shapes.lookup(shape, atom)
+    };
+    match own {
+        Some(desc) if desc.attrs & crate::shape::PROP_ACCESSOR != 0 => {
+            let pair = crate::object::read_own_slot(vm, props, desc.slot);
+            return crate::descriptor::set_accessor(vm, receiver, atom, pair, val, true);
+        }
+        // Map.prototype.size and the like have no setter, so an assignment fails.
+        None if crate::es2024_ops::inherited_put(vm, receiver, atom, val, true)? => return Ok(()),
+        _ => {}
+    }
     let mut scope = vm.root_scope();
     let h_p = scope.root(Value::from_object(ptr));
     let h_val = scope.root(val);
     let props = crate::object::ensure_aux_props(scope.vm(), ptr)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     if props.is_null() {
-        return Err(scope.vm().make_type_error("Cannot mutate frozen Promise"));
+        return Err(scope.vm().make_type_error("Cannot add property, object is not extensible"));
     }
     let _ = scope.get(h_p);
     let vv = scope.get(h_val);

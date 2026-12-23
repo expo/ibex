@@ -12,12 +12,15 @@ export function init(host, handle, web) {
   const {structuredClone:copyBuffer, SharedArrayBuffer, Blob, File, ReadableStream, WritableStream, TransformStream, Date, URL, URLSearchParams} = globalThis;
   const quota = handle && Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "quota").get;
   const requested = handle && Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, "requested").get;
+  const datePrototype = Date.prototype;
   const detach = ArrayBuffer.prototype.transfer;
   const detached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"detached").get;
   const resizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"resizable").get;
   const maximum = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,"maxByteLength").get;
   let ports;
   const uncloneable = new WeakSet();
+  let marks = false;
+  function markUncloneable(x) { marks = true; uncloneable.add(x); }
   function cloneError(message) { return new DOMException(message, "DataCloneError"); }
   function object(value) { return value !== null && (typeof value === "object" || typeof value === "function"); }
 
@@ -586,7 +589,10 @@ export function init(host, handle, web) {
       {code:"ERR_MISSING_ARGS"});
     if (options != null && !object(options)) throw invalid("Options cannot be converted to a dictionary");
     const list = options?.transfer;
-    if (list === undefined) return decode(pack(value,undefined,true).fields);
+    if (list === undefined) {
+      if (!object(value)) return decode(pack(value,undefined,true).fields);
+      return (!marks && host.plainClone(value,datePrototype)) || decode(pack(value,undefined,true).fields);
+    }
     const iterator = object(list) && list[Symbol.iterator];
     if (typeof iterator !== "function") throw invalid("transfer in Options cannot be converted to sequence.");
     const transfer = {[Symbol.iterator]() { return iterator.call(list); }};
@@ -603,7 +609,7 @@ export function init(host, handle, web) {
   };
   ctx.attachPorts = hooks => {
     ports = hooks;
-    return {pack, decode, transferList, untransferable, uncloneable, errors};
+    return {pack, decode, transferList, untransferable, markUncloneable, errors};
   };
   return structuredClone;
 }

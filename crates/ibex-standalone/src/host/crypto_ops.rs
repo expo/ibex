@@ -435,31 +435,22 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             };
             b[6] = (b[6] & 0x0f) | version;
             b[8] = (b[8] & 0x3f) | 0x80;
-            let uuid = format!(
-                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                b[0],
-                b[1],
-                b[2],
-                b[3],
-                b[4],
-                b[5],
-                b[6],
-                b[7],
-                b[8],
-                b[9],
-                b[10],
-                b[11],
-                b[12],
-                b[13],
-                b[14],
-                b[15]
-            );
+            let mut uuid = String::with_capacity(36);
+            for (i, byte) in b.into_iter().enumerate() {
+                if matches!(i, 4 | 6 | 8 | 10) {
+                    uuid.push('-');
+                }
+                for digit in [byte >> 4, byte & 15] {
+                    uuid.push(char::from(b"0123456789abcdef"[digit as usize]));
+                }
+            }
             alloc_str_val(vm, &uuid)
         }
         OP_CRYPTO_TIMING_SAFE_EQ => {
             // @ref LLP 0019.003#32-binary-data — borrow both exact views
             // through the constant-time comparison. Shared bytes need a snapshot.
-            let &[a, b] = args else {
+            // With a third argument, leave unusual and mismatched inputs to JS.
+            let &[a, b, ref direct @ ..] = args else {
                 return Err(throw_io(vm, "Missing comparison inputs"));
             };
             let compare = |a: &[u8], b: &[u8]| {
@@ -479,22 +470,25 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             };
             let result = match (super::bytes::bytes(vm, a), super::bytes::bytes(vm, b)) {
                 (Some(a), Some(b)) => compare(a, b),
+                _ if !direct.is_empty() => return Ok(Value::UNDEFINED),
                 _ => compare(
                     &super::bytes::copy_input(vm, a)?,
                     &super::bytes::copy_input(vm, b)?,
                 ),
             };
-            result.ok_or_else(|| throw_io(vm, "timingSafeEqual: length mismatch"))
+            match result {
+                None if !direct.is_empty() => Ok(Value::UNDEFINED),
+                _ => result.ok_or_else(|| throw_io(vm, "timingSafeEqual: length mismatch")),
+            }
         }
         HASH | OPEN => {
             let [algorithm, rest @ ..] = args else {
                 return Err(throw_io(vm, "Missing digest algorithm"));
             };
             let name = to_string_val(vm, *algorithm)?;
-            let key = if op == OPEN && !rest.is_empty() {
-                Some(extract_bytes(vm, rest[0])?)
-            } else {
-                None
+            let key = match rest.get(if op == OPEN { 0 } else { 3 }) {
+                Some(&key) if key.is_object() => Some(extract_bytes(vm, key)?),
+                _ => None,
             };
             let mut engine = Engine::new(&name, key.as_deref())
                 .ok_or_else(|| throw_io(vm, "Unsupported digest"))?;
@@ -504,11 +498,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let [data, length, ..] = rest else {
                 return Err(throw_io(vm, "Missing digest input"));
             };
-            if let Some(bytes) = super::bytes::bytes(vm, *data) {
-                engine.update(bytes);
-            } else {
-                engine.update(&super::bytes::copy_input(vm, *data)?);
-            }
+            super::bytes::with_input(vm, *data, |bytes| engine.update(bytes))?;
             engine.finish(
                 vm,
                 *length,
@@ -540,16 +530,10 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             // @ref LLP 0019.003#32-binary-data — update consumes the view
             // synchronously. No input storage survives in the digest state.
             let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let copy;
-            let bytes = if let Some(b) = super::bytes::bytes(vm, value) {
-                b
-            } else {
-                copy = super::bytes::copy_input(vm, value)?;
-                &copy
-            };
-            HASHES
-                .with_borrow_mut(|map| map.get_mut(&id).map(|h| h.update(bytes)))
-                .ok_or_else(|| throw_io(vm, "Digest already called"))?;
+            super::bytes::with_input(vm, value, |bytes| {
+                HASHES.with_borrow_mut(|map| map.get_mut(&id).map(|h| h.update(bytes)))
+            })?
+            .ok_or_else(|| throw_io(vm, "Digest already called"))?;
             Ok(Value::UNDEFINED)
         }
         OP_CRYPTO_PBKDF2 | OP_CRYPTO_HKDF => derive(vm, args, op),

@@ -192,7 +192,7 @@ pub struct Vm {
     pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Trusted source hosts may check the calling thread's native stack
-    /// before continuing a deeply nested spread call.
+    /// before continuing deeply nested calls.
     #[cfg(feature = "host-source-text")]
     pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.

@@ -1,8 +1,7 @@
 //! @ref LLP 0019.003#6-source-loader — on a cache miss, non-strict CommonJS
-//! ignores a false [[Set]] result. Keep ordinary writable slots on the same
-//! cache path as strict code. No flags in IBC and no change to host writes.
+//! ignores a false [[Set]] result. Every other store takes the same cache path
+//! as strict code. No flags in IBC and no change to host writes.
 use super::*;
-use crate::shape::{PROP_ACCESSOR, PROP_WRITABLE};
 
 pub(crate) fn sloppy(vm: &Vm) -> bool {
     // SAFETY: the interpreter publishes its current frame on entry to a slow path.
@@ -21,58 +20,46 @@ pub(crate) fn sloppy(vm: &Vm) -> bool {
     file.sloppy.get((id - u32::from(file.base)) as usize) == Some(&true)
 }
 
-fn ordinary(vm: &Vm, obj: Value, atom: u32) -> bool {
+/// `set_property` drops a false result itself for these receivers. The hooks of
+/// the other kinds only throw, and a frozen array or function can hold a setter.
+fn cached(vm: &Vm, obj: Value) -> bool {
     let Some(ptr) = obj.as_ptr().filter(|_| obj.is_object()) else {
-        return false;
+        return true;
     };
     // SAFETY: ptr is a live object and this predicate never allocates.
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object)
-        || hdr.is_frozen_cell()
-        || vm.shapes.is_frozen(hdr.extra)
-        || vm.shapes.is_immutable_proto(hdr.extra)
-    {
-        return false;
+    match hdr.kind() {
+        Some(CellKind::Object | CellKind::Proxy) => true,
+        Some(CellKind::Array | CellKind::Closure | CellKind::NativeFn) => !hdr.is_frozen_cell(),
+        _ => false,
     }
-    if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
-        return desc.attrs & (PROP_ACCESSOR | PROP_WRITABLE) == PROP_WRITABLE;
-    }
-    let proto = crate::es2024_ops::prototype_of(vm, obj);
-    (proto.is_null() || proto == vm.roots.intrinsics.object_proto)
-        && crate::descriptor::is_object_extensible(vm, ptr)
 }
 
-pub(super) fn by_id(vm: &mut Vm, obj: Value, atom: u32, val: Value) -> Option<i32> {
-    if !sloppy(vm) || ordinary(vm, obj, atom) {
-        return None;
-    }
-    Some(assign(vm, obj, Key::Atom(atom), val))
-}
-
-pub(super) fn by_value(vm: &mut Vm, obj: Value, key: Value, val: Value) -> Option<i32> {
+/// Whether a false result throws, or the status of an assignment made here.
+pub(super) fn by_id(vm: &mut Vm, obj: Value, atom: u32, val: Value) -> Result<bool, i32> {
     if !sloppy(vm) {
-        return None;
+        return Ok(true);
     }
-    if obj.is_object() {
+    if cached(vm, obj) {
+        return Ok(false);
+    }
+    Err(assign(vm, obj, Key::Atom(atom), val))
+}
+
+pub(super) fn by_value(vm: &mut Vm, obj: Value, key: Value, val: Value) -> Result<bool, i32> {
+    if !sloppy(vm) {
+        return Ok(true);
+    }
+    let indexed = |vm: &Vm| {
         let ptr = obj.as_ptr().unwrap();
-        // SAFETY: the receiver is live. No pointer is kept across a collection.
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if matches!(hdr.kind(), Some(CellKind::Array | CellKind::TypedArray))
-            && key.is_number()
-            && !hdr.is_frozen_cell()
-            && let Some(index) = value_to_array_index(vm, key)
-            && (hdr.kind() == Some(CellKind::TypedArray) || array_has(vm, ptr, index))
-        {
-            return None;
-        }
-        if hdr.kind() == Some(CellKind::Object) && key.is_string() {
-            let atom = crate::collections::prop_key_to_atom(vm, key);
-            if ordinary(vm, obj, atom) {
-                return None;
-            }
-        }
+        // SAFETY: the receiver is live.
+        let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
+        kind == Some(CellKind::TypedArray) && value_to_array_index(vm, key).is_some()
+    };
+    if cached(vm, obj) || indexed(vm) {
+        return Ok(false);
     }
-    Some(assign(vm, obj, Key::Computed(key), val))
+    Err(assign(vm, obj, Key::Computed(key), val))
 }
 
 enum Key {

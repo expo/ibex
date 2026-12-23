@@ -60,7 +60,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if self.analysis.writes[&symbol].is_empty()
                     && opt::is_number(arg_expr, self.analysis, &saved_numbers)
                 {
-                    self.numbers.insert(symbol);
+                    self.numbers.to_mut().insert(symbol);
                 }
                 let single_expr_inline =
                     self.analysis.facts.returns[function as usize].is_some();
@@ -103,13 +103,13 @@ impl<'a> Lower<'_, '_, 'a> {
                                     if self.analysis.writes[&sym].is_empty()
                                         && opt::is_number(init, self.analysis, &self.numbers)
                                     {
-                                        self.numbers.insert(sym);
+                                        self.numbers.to_mut().insert(sym);
                                     } else {
-                                        self.numbers.remove(&sym);
+                                        self.numbers.to_mut().remove(&sym);
                                     }
                                 } else {
                                     self.emit(Opcode::LoadUndef, &[reg]);
-                                    self.numbers.remove(&sym);
+                                    self.numbers.to_mut().remove(&sym);
                                 }
                                 saved_bindings.push((sym, self.bindings.insert(sym, reg)));
                             }

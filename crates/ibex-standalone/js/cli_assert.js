@@ -3,29 +3,10 @@ export function init(host, handle) {
   const {Date, URL} = globalThis;
   const { modules, viewType } = handle._ctx;
   const inspect = value => modules["node:util"].inspect(value, { customInspect: false });
-  const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
-  const _sabByteLength = typeof SharedArrayBuffer === "function"
-    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
-    : null;
   const _reSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
   const _reFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
   const _mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
   const _setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
-
-  function isArrayBufferInstance(x) {
-    if (!_abByteLength) return x instanceof ArrayBuffer;
-    try { _abByteLength.call(x); return true; } catch { return false; }
-  }
-
-  function isSharedArrayBufferInstance(x) {
-    if (!_sabByteLength) return false;
-    try { _sabByteLength.call(x); return true; } catch { return false; }
-  }
-
-  function isRegExpInstance(x) {
-    if (!_reSource || !_reFlags) return x instanceof RegExp;
-    try { _reSource.call(x); _reFlags.call(x); return true; } catch { return false; }
-  }
 
   // @ref LLP 0019.003#63-script-contexts — the local proxy target has
   // neither the original prototype nor the collection's internal slots.
@@ -44,6 +25,9 @@ export function init(host, handle) {
     return kind === -1 ? reference(value)?.valueKind ?? kind : kind;
   }
   const isPromise = value => nativeKind(value) === -2;
+  const isRegExp = value => valueKind(value) === -10;
+  const isArrayBuffer = value => valueKind(value) === -17;
+  const isSharedArrayBuffer = value => valueKind(value) === -18;
 
   function isArrayIndexKey(k, len) {
     if (typeof k !== "string" || k.length === 0) return false;
@@ -97,6 +81,8 @@ export function init(host, handle) {
 
   function bytes(a,b,mode) {
     if (a.length < b.length || (mode !== partial && a.length !== b.length)) return false;
+    const order = mode === partial ? undefined : host.bufferCompare(a,0,a.length,b,0,b.length);
+    if (order !== undefined) return order === 0;
     let i = 0;
     for (let j = 0; j < b.length; j++) {
       if (mode === partial) while (i < a.length && a[i] !== b[j]) i++;
@@ -196,24 +182,23 @@ export function init(host, handle) {
     const bError = host.isNativeError(b) || b instanceof Error;
     if (aError || bError) return aError && bError && errors(a,b,state);
     const kind = collectionKind(a);
-    if (kind !== collectionKind(b) || kind === 7 || kind === 8 || isPromise(a) || isPromise(b)) return false;
+    const left = nativeKind(a), right = nativeKind(b);
+    if (kind !== collectionKind(b) || kind === 7 || kind === 8 || left === -2 || right === -2) return false;
     if (kind === 1 || kind === 2) {
       return collection(contents(a),contents(b),state,kind === 1) && properties(a,b,state,false,false);
     }
     // A user-supplied toStringTag alone is not evidence of internal slots.
     if (brand === "[object Object]" && !(Symbol.toStringTag in a) && !(Symbol.toStringTag in b))
       return properties(a,b,state,false,false);
-    if (isRegExpInstance(a) || isRegExpInstance(b)) {
-      if (!isRegExpInstance(a) || !isRegExpInstance(b) || _reSource.call(a) !== _reSource.call(b) ||
+    // Brands cover ordinary objects, and native kinds the values with slots.
+    if (left === -10 || right === -10) {
+      if (left !== right || _reSource.call(a) !== _reSource.call(b) ||
           _reFlags.call(a) !== _reFlags.call(b) || a.lastIndex !== b.lastIndex) return false;
-    } else if (isArrayBufferInstance(a) || isSharedArrayBufferInstance(a)) {
-      if (isArrayBufferInstance(a) !== isArrayBufferInstance(b) ||
-          isSharedArrayBufferInstance(a) !== isSharedArrayBufferInstance(b) ||
-          !bytes(new Uint8Array(a),new Uint8Array(b),state.mode)) return false;
-    } else if (isArrayBufferInstance(b) || isSharedArrayBufferInstance(b)) return false;
-    else if (typeof URL === "function" && (a instanceof URL || b instanceof URL)) {
+    } else if (left === -17 || left === -18 || right === -17 || right === -18) {
+      if (left !== right || !bytes(new Uint8Array(a),new Uint8Array(b),state.mode)) return false;
+    } else if (typeof URL === "function" && (a instanceof URL || b instanceof URL)) {
       if (!(a instanceof URL) || !(b instanceof URL) || a.href !== b.href) return false;
-    } else {
+    } else if (left || right) {
       let x, y;
       try { x = unbox(a,brand); } catch { x = noSlot; }
       try { y = unbox(b,brand); } catch { y = noSlot; }
@@ -226,8 +211,13 @@ export function init(host, handle) {
   function same(a,b,state) {
     if (Object.is(a,b)) return true;
     if (!object(a) || !object(b)) return state.mode === loose && !object(a) && !object(b) && equivalent(a,b);
-    if (state.mode === strict && !state.skipPrototype && prototype(a) !== prototype(b))
-      return false;
+    if (state.mode === strict && !state.skipPrototype) {
+      // Plain data needs no guest code. Explaining a difference does, since
+      // only the full walk records the values it read.
+      const result = host.plainEqual(a,b);
+      if (result || (result === false && !state.detail)) return result;
+      if (prototype(a) !== prototype(b)) return false;
+    }
     // Only active pairs constrain cycles. Shared references in independent
     // branches, and failed unordered candidates, must not affect each other.
     if (state.left.has(a) || state.right.has(b)) return state.left.get(a) === b && state.right.get(b) === a;
@@ -588,7 +578,7 @@ export function init(host, handle) {
   }
   for (const op of ["match","doesNotMatch"]) {
     methods[op] = function (value,pattern,message,...args) {
-      if (!isRegExpInstance(pattern)) throw argument("regexp","an instance of RegExp",pattern);
+      if (!isRegExp(pattern)) throw argument("regexp","an instance of RegExp",pattern);
       if (typeof value === "string" && matches(pattern,value) === (op === "match")) return;
       const text = messageFor(value,pattern,message || mismatch(value,pattern,op === "match"),args);
       failure(value,pattern,op,text,this,arguments.length === 2);
@@ -626,7 +616,7 @@ export function init(host, handle) {
         const has = key in actual;
         const received = has ? actual[key] : undefined;
         const pattern = expected[key];
-        const match = typeof received === "string" && isRegExpInstance(pattern) && matches(pattern,received);
+        const match = typeof received === "string" && isRegExp(pattern) && matches(pattern,received);
         if (!has || (!match && !isDeepStrictEqual(received,pattern,settings.get(receiver)?.skipPrototype))) {
           if (message) failure(actual,expected,operator,messageFor(actual,expected,message,[]),receiver);
           ok = false;
@@ -661,7 +651,7 @@ export function init(host, handle) {
     }
     if (expected == null) return;
     const generated = !message;
-    if (isRegExpInstance(expected)) {
+    if (isRegExp(expected)) {
       const input = String(actual);
       if (matches(expected,input)) return;
       if (generated) message = mismatch(input,expected,true);
@@ -684,7 +674,7 @@ export function init(host, handle) {
   function unwanted(actual,expected,operator,message,receiver) {
     if (actual === noError) return;
     if (typeof expected === "string") { message = expected; expected = undefined; }
-    if (isRegExpInstance(expected)) {
+    if (isRegExp(expected)) {
       if (!matches(expected,String(actual))) throw actual;
     } else if (typeof expected === "function") {
       if (!instance(actual,expected) &&
@@ -752,7 +742,7 @@ export function init(host, handle) {
     isGeneratorObject: value => nativeKind(value) === -8,
     isArgumentsObject: value => nativeKind(value) === -9,
     // Dates, regexps and boxed primitives cross contexts as native copies.
-    isRegExp: value => valueKind(value) === -10,
+    isRegExp,
     isBooleanObject: value => valueKind(value) === -11,
     isNumberObject: value => valueKind(value) === -12,
     isStringObject: value => valueKind(value) === -13,
@@ -761,9 +751,9 @@ export function init(host, handle) {
     isBoxedPrimitive(value) { const k = valueKind(value); return k <= -11 && k >= -15; },
     isDate: value => valueKind(value) === -16,
     isExternal: value => host.isExternal(value),
-    isArrayBuffer: isArrayBufferInstance,
-    isSharedArrayBuffer: isSharedArrayBufferInstance,
-    isAnyArrayBuffer: value => isArrayBufferInstance(value) || isSharedArrayBufferInstance(value),
+    isArrayBuffer,
+    isSharedArrayBuffer,
+    isAnyArrayBuffer(value) { const k = valueKind(value); return k === -17 || k === -18; },
     isArrayBufferView: ArrayBuffer.isView,
     isTypedArray: value => viewType.call(value) !== undefined,
     isDataView: value => ArrayBuffer.isView(value) && viewType.call(value) === undefined,

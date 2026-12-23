@@ -733,8 +733,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   }
   // @ref LLP 0019.003#6-source-loader — initialize after --env-file and
   // before any preload. Workers consult their own process.env.
-  const compileCacheStatus = Object.freeze({__proto__:null,FAILED:0,ENABLED:1,ALREADY_ENABLED:2,DISABLED:3});
-  Module.constants = Object.freeze({__proto__:null,compileCacheStatus});
+  const {compileCacheStatus} = Module.constants;
   let cacheDirectory;
   const debugCache = !restricted && /(?:^|[, ])COMPILE_CACHE(?:$|[, ])/i.test(proc.env.NODE_DEBUG_NATIVE ?? "");
   Module.getCompileCacheDir = function getCompileCacheDir() { return cacheDirectory; };

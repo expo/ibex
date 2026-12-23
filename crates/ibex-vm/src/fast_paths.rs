@@ -8,7 +8,7 @@ use crate::abi::{
     ByValEntry, DISPATCH_OOM, MegaGetEntry, PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE,
     PIC_OWN_OVERFLOW, PIC_PROTO_INLINE, Pic4, PicEntry,
 };
-use crate::object::{get_prop_with_ic, put_prop_with_ic};
+use crate::object::get_prop_with_ic;
 use crate::pic_cache::{record_by_val_get_raw, record_mega_get_key_impl};
 use crate::shape::{PROP_ACCESSOR, PROP_WRITABLE};
 use crate::vm::Vm;
@@ -264,6 +264,7 @@ pub(crate) fn fast_put_by_val_obj_num(
     hdr: CellHeader,
     idx: u32,
     val: Value,
+    strict: bool,
 ) -> Option<Result<(), Value>> {
     if idx >= 0x7FFF_0000 {
         return None;
@@ -277,7 +278,7 @@ pub(crate) fn fast_put_by_val_obj_num(
         return Some(Err(Value::UNDEFINED));
     }
     let mut tmp = Pic4::default();
-    let res = put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp));
+    let res = crate::object::set_property(vm, obj, atom, val, Some(&mut tmp), strict);
     if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
         let ktag = 0x8000_0000u32 | idx;
         if vm.shapes.is_dict(sh) {
@@ -323,6 +324,7 @@ pub(crate) fn fast_put_by_val_symbol(
     hdr: CellHeader,
     key: Value,
     val: Value,
+    strict: bool,
 ) -> Option<Result<(), Value>> {
     let sym = key.as_symbol()?;
     if sym.0 >= 0x7FFF_FFFF {
@@ -330,13 +332,13 @@ pub(crate) fn fast_put_by_val_symbol(
     }
     let atom = vm.roots.atoms.intern_symbol(sym);
     match crate::symbol::sync_symbol_property(vm, [obj, val]) {
-        Ok(Some([obj, val])) => return Some(put_prop_with_ic(vm, obj, atom, val, None)),
+        Ok(Some([obj, val])) => return Some(crate::object::set_property(vm, obj, atom, val, None, strict)),
         Err(_) => return Some(Err(Value::UNDEFINED)),
         Ok(None) => {}
     }
     let (sh, icap, epoch_before) = (hdr.extra, hdr.aux() as u32, vm.shapes.proto_epoch);
     let mut tmp = Pic4::default();
-    let res = put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp));
+    let res = crate::object::set_property(vm, obj, atom, val, Some(&mut tmp), strict);
     if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
         let mkey = sym.0 | 0x8000_0000;
         if vm.shapes.is_dict(sh) {
@@ -665,107 +667,6 @@ pub(crate) fn try_fast_array_fill(
         return crate::array::fill_dense_full_range(vm, this_val, fill_val, len).map(Some);
     }
     Ok(None)
-}
-
-/// Dense batch append for `ArrayAppendIterable(dst, src)` when both are clean `CELL_ARRAY`s.
-pub(crate) fn try_fast_append_array(vm: &mut Vm, dst: HeapPtr32, src: HeapPtr32) -> bool {
-    if dst == src {
-        return false;
-    }
-    let (dhdr, shdr) = unsafe {
-        (
-            *(vm.heap.ptr_to_raw(dst) as *const CellHeader),
-            *(vm.heap.ptr_to_raw(src) as *const CellHeader),
-        )
-    };
-    if dhdr.kind() != Some(CellKind::Array)
-        || shdr.kind() != Some(CellKind::Array)
-        || (dhdr.meta & (ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS)) != 0
-        || (shdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) != 0
-    {
-        return false;
-    }
-    let (dlen, slen) = (dhdr.extra as usize, shdr.extra as usize);
-    if slen == 0 {
-        return true;
-    }
-    let (dek, sek) = (dhdr.aux(), shdr.aux());
-    let pv = ibex_heap::ElementsKind::PackedValues as u16;
-    let hv = ibex_heap::ElementsKind::HoleyValues as u16;
-    if !((dek == pv || dek == hv) && (sek == pv || sek == hv)) {
-        return false;
-    }
-    let (d_st, s_st) = unsafe {
-        (
-            (*(vm.heap.ptr_to_raw(dst) as *const ibex_heap::ArrayCell)).storage,
-            (*(vm.heap.ptr_to_raw(src) as *const ibex_heap::ArrayCell)).storage,
-        )
-    };
-    if s_st.is_null() {
-        return false;
-    }
-    let s_slen = unsafe { (*(vm.heap.ptr_to_raw(s_st) as *const ibex_heap::SmallValueArrayCell)).len as usize };
-    if slen > s_slen {
-        return false;
-    }
-    if sek == hv {
-        let ss = unsafe {
-            core::slice::from_raw_parts(
-                vm.heap
-                    .ptr_to_raw(s_st)
-                    .add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
-                    as *const ibex_value::SmallValue,
-                slen,
-            )
-        };
-        if ss.contains(&ibex_value::SmallValue::EMPTY) {
-            return false;
-        }
-    }
-    let Some(nlen) = dlen.checked_add(slen) else {
-        return false;
-    };
-    if nlen > u32::MAX as usize {
-        return false;
-    }
-    if !d_st.is_null() {
-        let (dcap, d_slen) = unsafe {
-            let sva = &*(vm.heap.ptr_to_raw(d_st) as *const ibex_heap::SmallValueArrayCell);
-            (sva.header.extra as usize, sva.len as usize)
-        };
-        if nlen <= dcap && d_slen >= dlen {
-            unsafe {
-                let s_raw = vm.heap.ptr_to_raw(s_st);
-                let d_raw = vm.heap.ptr_to_raw(d_st);
-                let src_sl = core::slice::from_raw_parts(
-                    s_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
-                        as *const ibex_value::SmallValue,
-                    slen,
-                );
-                let dst_sl = core::slice::from_raw_parts_mut(
-                    d_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
-                        as *mut ibex_value::SmallValue,
-                    nlen,
-                );
-                dst_sl[dlen..nlen].copy_from_slice(src_sl);
-                (*(d_raw as *mut ibex_heap::SmallValueArrayCell)).len = nlen as u32;
-                (*(vm.heap.ptr_to_raw(dst) as *mut ibex_heap::ArrayCell)).header.extra = nlen as u32;
-            }
-            if !vm.heap.is_nursery(d_st) {
-                let d_raw = vm.heap.ptr_to_raw(d_st);
-                for i in dlen..nlen {
-                    let sv = unsafe {
-                        *(d_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
-                            as *const ibex_value::SmallValue)
-                            .add(i)
-                    };
-                    vm.heap.write_barrier_sv(d_st, sv);
-                }
-            }
-            return true;
-        }
-    }
-    false
 }
 
 /// Fast-path `Array.prototype.{map,filter,forEach,some,every,find,findIndex}` on dense clean arrays

@@ -97,7 +97,7 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
         + RECORD_SLOTS as usize * ibex_heap::string_inline_size(1) + LIMIT;
     if !input.is_string() || !vm.can_nursery_bump()
         || vm.preempt_check.is_some() || vm.deadline.is_some() || vm.timed_out
-        || vm.interrupt_handle.is_some() || vm.interrupted_abort
+        || vm.interrupt_requested()
         || vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) < MAX_BYTES as u32
     {
         return None;

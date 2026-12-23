@@ -624,19 +624,7 @@ pub fn ta_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result
         };
         return typed_array_set_val(scope.vm(), p_live, idx, coerced);
     }
-    let mut scope = vm.root_scope();
-    let h_ta = scope.root(Value::from_object(ptr));
-    let h_val = scope.root(val);
-    let props = crate::object::ensure_aux_props(scope.vm(), ptr)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    if props.is_null() {
-        return Err(scope
-            .vm()
-            .make_type_error("Cannot mutate frozen TypedArray"));
-    }
-    let _ = scope.get(h_ta);
-    let vv = scope.get(h_val);
-    crate::object::put_prop_with_ic(scope.vm(), Value::from_object(props), atom, vv, None)
+    crate::subsystems::promise_put_prop(vm, ptr, atom, val)
 }
 
 /// ES2024 §10.4.5.2 `[[HasProperty]]` for `TypedArray` (returns `Some(bool)` for canonical numeric index

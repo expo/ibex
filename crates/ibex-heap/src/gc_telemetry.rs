@@ -30,6 +30,12 @@ impl crate::gc::Heap {
         self.cumulative_external_alloc_bytes
     }
 
+    /// Let this many more bytes of external payloads die before a major GC (`LLP 0026.001` §2.2).
+    /// The heap cap still applies.
+    pub fn set_external_gc_slack(&mut self, bytes: usize) {
+        self.external_gc_slack = bytes;
+    }
+
     /// Current adaptive external-allocation major-GC trigger threshold in bytes.
     pub fn external_gc_bytes(&self) -> usize {
         self.external_gc_bytes

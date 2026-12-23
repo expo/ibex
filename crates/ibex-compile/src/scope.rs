@@ -353,6 +353,10 @@ pub(crate) struct Analysis<'a> {
     pub owned_synths_by_fn: Vec<Vec<SynthId>>,
     pub root_const_globals: Vec<(SymbolId, String)>,
     pub captured: FxHashSet<SymbolId>,
+    /// How many functions capture each symbol, for lowering.
+    pub(crate) capture_counts: FxHashMap<SymbolId, u32>,
+    /// Class field initializers and the functions that evaluate them, by start.
+    pub(crate) field_inits: Vec<(Span, u16)>,
     pub self_bindings: FxHashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
     pub synth_owners: FxHashMap<SynthId, u16>,
@@ -617,6 +621,8 @@ impl<'a> Analysis<'a> {
             owned_synths_by_fn: Vec::new(),
             root_const_globals: Vec::new(),
             captured: FxHashSet::default(),
+            capture_counts: FxHashMap::default(),
+            field_inits: Vec::new(),
             self_bindings: FxHashSet::default(),
             numeric: FxHashSet::default(),
             writes: FxHashMap::default(),
@@ -868,6 +874,11 @@ impl<'a> Analysis<'a> {
             }
         }
         result.analyze_module_bindings(&nodes, raw_exports);
+        for (export, _) in &result.module_exports {
+            if let ModuleExport::Local { symbol, .. } = export {
+                result.exported_local_syms.insert(*symbol);
+            }
+        }
         result.analyze_classes(&nodes)?;
         result.analyze_arguments(&nodes, cjs_wrapper)?;
         if result.functions.len() > u16::MAX as usize + 1 {
@@ -915,6 +926,9 @@ impl<'a> Analysis<'a> {
         result.finalize_raw_arguments(&nodes);
         result.finalize_resumables();
         result.finalize_frame_spills();
+        for &symbol in result.upvalues.iter().flatten() {
+            *result.capture_counts.entry(symbol).or_insert(0) += 1;
+        }
         let (inline_leaves, immutable_upvalues) =
             crate::inline::collect_inline_leaves(&result, &nodes);
         result.inline_leaves = inline_leaves;
@@ -1249,11 +1263,7 @@ impl<'a> Analysis<'a> {
         if self.is_elided_const(symbol) {
             return false;
         }
-        if self
-            .module_exports
-            .iter()
-            .any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol))
-        {
+        if self.exported_local_syms.contains(&symbol) {
             return true;
         }
         if let Some(&owner) = self.owners.get(&symbol)
@@ -1411,10 +1421,7 @@ impl<'a> Analysis<'a> {
                 continue;
             };
             let in_root = self.scoping.symbol_scope_id(symbol) == root;
-            let exported = self
-                .module_exports
-                .iter()
-                .any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol));
+            let exported = self.exported_local_syms.contains(&symbol);
             let needs = exported
                 || self.scoping.get_resolved_references(symbol).any(|r| {
                     if in_switch {

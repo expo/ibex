@@ -24,6 +24,13 @@ fn compile_shim(out_dir: &Path, src_rel: &str, out_name: &str) {
     };
     let ibc = compile_source(&src, &opts)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {src_rel}: {e}"));
+    // The host loads the embedded shims without verifying them again.
+    let view = ibex_bc::verify_module_header(&ibc)
+        .unwrap_or_else(|e| panic!("invalid header in {src_rel}: {e}"));
+    for id in 0..view.header.num_functions {
+        ibex_bc::verify_function(&view, id)
+            .unwrap_or_else(|e| panic!("invalid function {id} in {src_rel}: {e}"));
+    }
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
     enc.write_all(&ibc)
         .unwrap_or_else(|e| panic!("failed to deflate {out_name}: {e}"));

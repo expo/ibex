@@ -499,7 +499,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
     let entry = dir.path().join("snapshot.mjs");
     for (start, reason) in [
         (
-            "const h = c.createHash('sha256').update('abc');",
+            "const h = c.createHash('sha256').update('ab').update('c');",
             "active digest",
         ),
         (
@@ -508,6 +508,16 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
         ),
         ("c.pbkdf2('abc','xyz',1,32,'sha256',()=>{});", "crypto jobs"),
         ("c.scrypt('abc','xyz',32,{N:16},()=>{});", "crypto jobs"),
+        // A single short input is held as a value. It has no native state to lose.
+        (
+            r#"const h = c.createHash('sha256').update('abc'), k = c.createHmac('sha256','k').update(Buffer.from('abc'));
+               globalThis.check = () => {
+                 if (h.digest('hex') !== c.hash('sha256','abc') ||
+                     k.digest('hex') !== c.createHmac('sha256','k').update('abc').digest('hex')) throw Error('digest changed');
+                 console.log('held');
+               };"#,
+            "",
+        ),
         // Neither authentication failure nor early destroy may strand a handle.
         (
             r#"const key = Buffer.alloc(16), iv = Buffer.alloc(12);
@@ -520,7 +530,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
     ] {
         std::fs::write(
             &entry,
-            format!("import c from 'node:crypto'; {start}\nexport function main() {{}}"),
+            format!("import c from 'node:crypto'; {start}\nexport function main() {{ globalThis.check?.(); }}"),
         )
         .unwrap();
         let out = crate::compat::snapshot()
@@ -539,6 +549,10 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
             .unwrap();
         if reason.is_empty() {
             assert!(out.status.success(), "{out:?}");
+            let run = std::process::Command::new(dir.path().join("snapshot")).output().unwrap();
+            assert!(run.status.success(), "{run:?}");
+            let held = if start.contains("held") { "held\n" } else { "" };
+            assert_eq!(String::from_utf8_lossy(&run.stdout), held);
         } else {
             assert!(!out.status.success(), "{out:?}");
             assert!(

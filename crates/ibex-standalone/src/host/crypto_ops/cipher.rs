@@ -5,9 +5,9 @@ use super::{
     CIPHER_AAD, CIPHER_FINISH, CIPHER_OPEN, NEXT, alloc_u8_array, extract_bytes, throw_io,
 };
 use aes::cipher::{
-    BlockCipher, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, InnerIvInit,
+    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, InnerIvInit,
     KeyInit, StreamCipher,
-    block_padding::{Pkcs7, RawPadding},
+    block_padding::{Padding, Pkcs7},
     consts::U16,
 };
 use ghash::{GHash, universal_hash::UniversalHash};
@@ -47,7 +47,7 @@ enum Cipher {
 impl Cipher {
     fn open<C>(mode: &str, key: &[u8], iv: &[u8], decrypt: bool, tag_len: usize) -> Option<Self>
     where
-        C: BlockCipher<BlockSize = U16> + BlockEncrypt + BlockDecrypt + KeyInit + 'static,
+        C: BlockCipherEncrypt<BlockSize = U16> + BlockCipherDecrypt + KeyInit + 'static,
     {
         let aes = C::new_from_slice(key).ok()?;
         let apply: BlockOp = match mode {
@@ -56,7 +56,7 @@ impl Cipher {
             }
             "ctr" if iv.len() == 16 => {
                 return Some(Self::Counter(Box::new(ctr::Ctr128BE::from_core(
-                    ctr::CtrCore::inner_iv_init(aes, iv.into()),
+                    ctr::CtrCore::inner_iv_init(aes, iv.try_into().ok()?),
                 ))));
             }
             "ecb" if iv.is_empty() && decrypt => {
@@ -64,12 +64,12 @@ impl Cipher {
             }
             "ecb" if iv.is_empty() => Box::new(move |block| aes.encrypt_block(block.into())),
             "cbc" if iv.len() == 16 && decrypt => {
-                let mut cbc = cbc::Decryptor::inner_iv_init(aes, iv.into());
-                Box::new(move |block| cbc.decrypt_block_mut(block.into()))
+                let mut cbc = cbc::Decryptor::inner_iv_init(aes, iv.try_into().ok()?);
+                Box::new(move |block| cbc.decrypt_block(block.into()))
             }
             "cbc" if iv.len() == 16 => {
-                let mut cbc = cbc::Encryptor::inner_iv_init(aes, iv.into());
-                Box::new(move |block| cbc.encrypt_block_mut(block.into()))
+                let mut cbc = cbc::Encryptor::inner_iv_init(aes, iv.try_into().ok()?);
+                Box::new(move |block| cbc.encrypt_block(block.into()))
             }
             _ => return None,
         };
@@ -158,7 +158,7 @@ struct Gcm {
 impl Gcm {
     fn new<C>(aes: C, iv: &[u8], decrypt: bool, tag_len: usize) -> Self
     where
-        C: BlockCipher<BlockSize = U16> + BlockEncrypt + 'static,
+        C: BlockCipherEncrypt<BlockSize = U16> + 'static,
     {
         let mut h = ghash::Key::default();
         aes.encrypt_block(&mut h);

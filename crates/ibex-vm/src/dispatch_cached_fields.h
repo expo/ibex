@@ -213,6 +213,7 @@ IBEX_ALWAYS_INLINE const uint8_t *global_result(
 
 #ifdef IBEX_INLINE_LEAF_GETTERS
 #include "dispatch_leaf_getter.h"
+#include "dispatch_export_read.h"
 #endif
 
 #if defined(IBEX_JIT) && (defined(__x86_64__) || \

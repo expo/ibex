@@ -249,21 +249,75 @@ impl StandaloneResolver {
     }
 }
 
+/// Which build runs, for entries that stay on this machine. Every launch needs it, and
+/// hashing the whole executable costs more than starting a small program.
+#[cfg(target_os = "macos")]
+fn host_identity() -> Option<Digest> {
+    // The linker's image ID needs no file read.
+    leaf_cache::exe_fingerprint()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_identity() -> Option<Digest> {
+    let exe = std::env::current_exe().ok()?;
+    let file = std::fs::metadata(&exe).ok()?;
+    let mut h = Sha256Hasher::new();
+    h.update_field(b"file-id");
+    h.update_field(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_field(exe.to_str()?.as_bytes());
+    h.update(&file.len().to_le_bytes());
+    let modified = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    h.update(&modified.as_nanos().to_le_bytes());
+    #[cfg(unix)]
+    {
+        // Replacing the file changes one of these even when its other times are kept.
+        use std::os::unix::fs::MetadataExt;
+        for part in [file.dev() as i64, file.ino() as i64, file.ctime(), file.ctime_nsec()] {
+            h.update(&part.to_le_bytes());
+        }
+    }
+    Some(h.finalize())
+}
+
 struct Pending {
     path: String,
     payload: Vec<u8>,
 }
+
+// Reading and replaying an entry costs about as much as compiling this much source.
+const HOST_MIN_SOURCE: usize = 16 * 1024;
 
 pub(crate) struct CompileCache {
     storage: TrustedCacheDir,
     pub(crate) directory: std::path::PathBuf,
     debug: bool,
     portable: bool,
+    host: bool,
     queued: HashMap<Digest, Pending>,
     bytes: usize,
 }
 
 impl CompileCache {
+    /// @ref LLP 0019.004#5-where-to-enforce — the launcher's own cache. A
+    /// guest can neither choose nor observe it. Replay reads every source
+    /// through the current policy, so a hit never widens a grant.
+    pub(crate) fn host() -> Option<Self> {
+        // Read the launcher's own environment, which a policy hides from the guest.
+        if std::env::var_os("NODE_DISABLE_COMPILE_CACHE").is_some() {
+            return None;
+        }
+        let directory = leaf_cache::resolve_source_cache_dir()?;
+        Some(Self {
+            storage: TrustedCacheDir::open_at(&directory)?,
+            directory,
+            debug: false,
+            portable: false,
+            host: true,
+            queued: HashMap::new(),
+            bytes: 0,
+        })
+    }
+
     pub(crate) fn open(root: &Path, debug: bool, portable: bool) -> Option<Self> {
         // Keep Ibex entries and eviction separate from V8's cache and
         // from other users when the parent's location is shared.
@@ -283,6 +337,7 @@ impl CompileCache {
             directory,
             debug,
             portable,
+            host: false,
             queued: HashMap::new(),
             bytes: 0,
         })
@@ -298,7 +353,7 @@ impl CompileCache {
         }
         let mut h = Sha256Hasher::new();
         h.update_field(b"ibex/node/compile-cache");
-        h.update(&leaf_cache::exe_fingerprint()?);
+        h.update(&if self.host { host_identity() } else { leaf_cache::exe_fingerprint() }?);
         // Match a move only if entry and cache keep their relative layout.
         // Hooks own their module identifiers and may use arbitrary URLs.
         let root = if self.portable && matches!(resolver.mode, super::GraphMode::Runtime { .. }) {
@@ -326,6 +381,9 @@ impl CompileCache {
         h.update(&[
             opts.return_module_namespace as u8,
             resolver.check_node_attributes() as u8,
+            // A denied edge differs from a missing one. Keep both graphs.
+            crate::capabilities::restricted() as u8,
+            matches!(resolver.mode, super::GraphMode::Source { .. }) as u8,
         ]);
         Some((h.finalize(), root))
     }
@@ -338,6 +396,11 @@ impl CompileCache {
         StandaloneResolver,
         Result<Vec<u8>, ibex_compile::CompileError>,
     ) {
+        // A restricted guest's hooks make up module text, which it may not have the right to store.
+        let invented = matches!(resolver.mode, super::GraphMode::Hooks(_));
+        if self.host && invented && crate::capabilities::restricted() {
+            return resolver.compile(opts);
+        }
         let Some((key, root)) = self.key(&resolver, opts) else {
             return resolver.compile(opts);
         };
@@ -404,6 +467,7 @@ impl CompileCache {
         if let (Ok(bytes), Some(trace)) = (&result, resolver.trace.take())
             && resolver.fatal_error.is_none()
             && resolver.unsupported_node.is_empty()
+            && (!self.host || resolver.total_source_bytes >= HOST_MIN_SOURCE)
             && let Some(payload) = resolver.encode(nonce, trace, bytes)
         {
             if let Some(old) = self.queued.remove(&key) {
@@ -432,9 +496,12 @@ impl CompileCache {
     }
 
     pub(crate) fn flush(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
         for (key, pending) in self.queued.drain() {
             let name = leaf_cache::hex_encode(&key);
-            let written = self.storage.write_envelope(&name, &key, &pending.payload);
+            let written = self.storage.store_envelope(&name, &key, &pending.payload);
             if self.debug {
                 let status = if written { "success" } else { "failed" };
                 eprintln!(
@@ -444,6 +511,7 @@ impl CompileCache {
             }
         }
         self.bytes = 0;
+        self.storage.maybe_evict();
     }
 }
 

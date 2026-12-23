@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#51-duplex-tcp — pipe connections and their event
 // subscriptions have separate lifetimes from the queues they connect.
 export function init(host, handle) {
-  const {Stream, Readable, proc} = handle._ctx;
+  const {Buffer, Stream, Readable, proc} = handle._ctx;
 
   // @ref LLP 0019.003#47-node-and-web-streams — legacy Stream subclasses
   // emit their own data and may have neither a Readable queue nor resume().
@@ -130,4 +130,69 @@ export function init(host, handle) {
   }
   for (const name of ["pipe","unpipe"])
     Object.defineProperty(Readable.prototype,name,Object.getOwnPropertyDescriptor(PipeMethods.prototype,name));
+
+  function streamError(Type,code,message) {
+    const e = new Type(message);
+    e.code = code;
+    Object.defineProperty(e,"toString",{value() { return this.name + " [" + this.code + "]: " + this.message; }});
+    return e;
+  }
+  handle._ctx.streamError = streamError;
+  Readable.from = function (iterable, opts) {
+    if (typeof iterable === "string" || Buffer.isBuffer(iterable))
+      return new Readable({objectMode:true,...opts,read() { this.push(iterable); this.push(null); }});
+    const asyncMethod = iterable?.[Symbol.asyncIterator];
+    const method = asyncMethod ?? iterable?.[Symbol.iterator];
+    if (typeof method !== "function") throw handle._ctx.argumentTypeError("iterable","Iterable",iterable);
+    const it = method.call(iterable);
+    let exhausted = false, pulling = false;
+    async function release(err) {
+      if (err && typeof it.throw === "function") {
+        const result = await it.throw(err);
+        await result.value;
+        if (result.done) return;
+      }
+      if (typeof it.return === "function") await (await it.return()).value;
+    }
+    // Whether the stream wants another item after this one.
+    function deliver(stream,step,value) {
+      if (step.done) { exhausted = true; stream.push(null); return false; }
+      if (value === null) throw streamError(TypeError,"ERR_STREAM_NULL_VALUES","May not write null values to stream");
+      return !stream.destroyed && stream.push(value);
+    }
+    async function pull(stream,step) {
+      try {
+        do {
+          step ??= asyncMethod ? await it.next() : it.next();
+          let value = step.value;
+          if (!asyncMethod && !step.done && typeof value?.then === "function") value = await value;
+          if (!deliver(stream,step,value)) break;
+          step = undefined;
+        } while (!stream.destroyed);
+      } catch (err) { stream.destroy(err); }
+      finally { pulling = false; }
+    }
+    return new Readable({
+      objectMode:true,highWaterMark:1,...opts,
+      read() {
+        if (pulling) return;
+        pulling = true;
+        if (asyncMethod) { pull(this); return; }
+        // @ref LLP 0019.003#47-node-and-web-streams — synchronous
+        // iterators can fill the current read before it returns.
+        try {
+          while (!this.destroyed) {
+            const step = it.next(), value = step.value;
+            if (!step.done && typeof value?.then === "function") { pull(this,step); return; }
+            if (!deliver(this,step,value)) break;
+          }
+        } catch (err) { this.destroy(err); }
+        pulling = false;
+      },
+      destroy(err,done) {
+        if (exhausted) done(err);
+        else release(err).then(() => done(err),done);
+      }
+    });
+  };
 }

@@ -180,7 +180,7 @@ fn decode_wtf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
 pub struct ModuleBuilder {
     pub(crate) strings: Vec<PoolString>,
     pub(crate) string_map: std::collections::HashMap<PoolString, u32>,
-    consts: Vec<f64>,
+    pub(crate) consts: Vec<f64>,
     pub(crate) obj_tmpls: Vec<Vec<(u32, LiteralConst)>>,
     pub(crate) arr_tmpls: Vec<Vec<LiteralConst>>,
     pub(crate) funcs: Vec<FuncBuild>,
@@ -214,12 +214,16 @@ impl ModuleBuilder {
         } else {
             PoolString::Utf16(s.encode_utf16().collect())
         };
-        if let Some(&id) = self.string_map.get(&key) {
+        self.intern_pooled(&key)
+    }
+
+    pub(crate) fn intern_pooled(&mut self, key: &PoolString) -> u32 {
+        if let Some(&id) = self.string_map.get(key) {
             return id;
         }
         let id = self.strings.len() as u32;
         self.strings.push(key.clone());
-        self.string_map.insert(key, id);
+        self.string_map.insert(key.clone(), id);
         id
     }
 
@@ -247,13 +251,7 @@ impl ModuleBuilder {
             return self.intern_string(s);
         }
         let key = PoolString::Utf16(decode_wtf8_to_utf16(wtf8));
-        if let Some(&id) = self.string_map.get(&key) {
-            return id;
-        }
-        let id = self.strings.len() as u32;
-        self.strings.push(key.clone());
-        self.string_map.insert(key, id);
-        id
+        self.intern_pooled(&key)
     }
 
     pub fn add_const_f64(&mut self, v: f64) -> u16 {

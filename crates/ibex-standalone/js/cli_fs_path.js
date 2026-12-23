@@ -561,8 +561,10 @@ export function init(host, handle) {
   Object.setPrototypeOf(Stats.prototype, StatsBase.prototype);
   class BigIntStats extends StatsBase {}
   function makeStats(raw, big) {
-    if (!big && Object.getPrototypeOf(raw) === Stats.prototype) return raw;
-    const result = Object.create(big ? BigIntStats.prototype : Stats.prototype);
+    const proto = big ? BigIntStats.prototype : Stats.prototype;
+    if (Object.getPrototypeOf(raw) === proto) return raw;
+    if (Object.hasOwn(raw,"blocks")) return Object.setPrototypeOf(raw,proto);
+    const result = Object.create(proto);
     for (const key of statKeys) result[key] = big ? BigInt(raw[key] ?? 0) : raw[key] ?? 0;
     for (const key of timeKeys)
       result[key+"Ms"] = big ? (raw[key+"Ns"] ?? 0n) / 1000000n : raw[key+"Ms"] ?? 0;
@@ -694,7 +696,7 @@ export function init(host, handle) {
       // @ref LLP 0019.003#41-file-io — synchronous metadata needs neither
       // an argument array nor a completion closure. Keep the host's path checks.
       let raw;
-      try { raw = host.fsStat(name,link,big,big ? undefined : Stats.prototype); }
+      try { raw = host.fsStat(name,link,big,big ? BigIntStats.prototype : Stats.prototype); }
       catch (err) { throw fileError(err); }
       return makeStats(raw,big);
     } catch (e) {
@@ -1026,7 +1028,7 @@ export function init(host, handle) {
   method("close", (cb, fd) => run("fsCloseFd",[fdValue(fd)],cb), false);
   method("fstat", (cb, fd, opts) => {
     const big = !!opts?.bigint;
-    const proto = cb || big ? undefined : Stats.prototype;
+    const proto = cb ? undefined : big ? BigIntStats.prototype : Stats.prototype;
     return run("fsFstat",[fdValue(fd),big,undefined,proto],cb, raw => makeStats(raw,big));
   }, false);
   method("fsync", (cb, fd) => run("fsFsync",[fdValue(fd)],cb), false);

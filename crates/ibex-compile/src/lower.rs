@@ -12,7 +12,7 @@ use crate::{
     ir::{Ir, Label},
     pool::{FxHashMap, FxHashSet, Pools},
     resumable::ResumableCtx,
-    scope::{Analysis, ImportTarget, ModuleExport, SynthId, Unit},
+    scope::{Analysis, ImportTarget, SynthId, Unit},
 };
 
 #[derive(Clone)]
@@ -67,7 +67,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     // A fixed value register and the position after its latest successful guard.
     pub(crate) marked_values: FxHashMap<SymbolId, u8>,
     pub bindings: FxHashMap<SymbolId, u8>,
-    pub numbers: FxHashSet<SymbolId>,
+    pub numbers: std::borrow::Cow<'s, FxHashSet<SymbolId>>,
     pub(crate) plain_object_bindings: FxHashMap<SymbolId, crate::facts::PlainDataShape>,
     pub(crate) upvalue_regs: FxHashMap<SymbolId, u8>,
     pub synth_locals: FxHashMap<SynthId, u8>,
@@ -134,7 +134,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             tdz_regs: FxHashMap::default(),
             marked_values: FxHashMap::default(),
             bindings: FxHashMap::default(),
-            numbers: analysis.numeric.clone(),
+            numbers: std::borrow::Cow::Borrowed(&analysis.numeric),
             plain_object_bindings: FxHashMap::default(),
             upvalue_regs: FxHashMap::default(),
             synth_locals: FxHashMap::default(),
@@ -189,12 +189,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     && analysis.owners.get(&sym) == Some(&outer_id)
                     && !analysis.resumable_boxed_lets.contains(&sym)
                     && !analysis.array_boxed_cells.contains(&sym)
-                    && !analysis.module_exports.iter().any(|(e, _)| {
-                        matches!(e, ModuleExport::Local { symbol, .. } if *symbol == sym)
-                    })
-                    && !analysis.upvalues.iter().enumerate().any(|(fid, uvs)| {
-                        fid != outer_id as usize && fid != id as usize && uvs.contains(&sym)
-                    })
+                    && !analysis.exported_local_syms.contains(&sym)
+                    && analysis.capture_counts.get(&sym).copied().unwrap_or(0)
+                        == [outer_id, id]
+                            .iter()
+                            .filter(|&&f| analysis.upvalues[f as usize].contains(&sym))
+                            .count() as u32
                 {
                     result.ir.private_cells.insert(reg);
                 }
