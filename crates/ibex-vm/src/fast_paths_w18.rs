@@ -654,7 +654,16 @@ pub(crate) fn try_cached_instanceof(vm: &Vm, lhs: Value, rhs: Value) -> Option<b
         let next = match chdr.kind() {
             Some(CellKind::Object) => unsafe { (*(craw as *const ibex_heap::ObjectCell)).proto },
             Some(CellKind::Array) => unsafe { (*(craw as *const ibex_heap::ArrayCell)).proto },
-            Some(CellKind::Closure) => unsafe { (*(craw as *const ibex_heap::ClosureCell)).proto },
+            Some(CellKind::Closure) => {
+                let p = unsafe { (*(craw as *const ibex_heap::ClosureCell)).proto };
+                // `prototype_of` substitutes async/generator prototypes for these closures.
+                if p == vm.roots.intrinsics.function_proto
+                    && crate::es2024_ops::closure_async_gen_flags(vm, cur) != (false, false)
+                {
+                    return None;
+                }
+                p
+            }
             Some(CellKind::NativeFn) => unsafe { (*(craw as *const ibex_heap::NativeFnCell)).proto },
             Some(
                 CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet,

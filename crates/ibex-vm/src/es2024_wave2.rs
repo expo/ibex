@@ -395,9 +395,13 @@ pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
 /// ES2024 §7.3.14 `Construct(F, argumentsList)` supporting `Closure`, `NativeFn`, `BoundFn`, and `Proxy`.
 pub fn construct_value(vm: &mut Vm, ctor: Value, args: &[Value]) -> Result<Value, Value> {
     if vm.state.fuel_remaining_u64 == u64::MAX
+        && args.len() <= 7
         && let Some(ptr) = ctor.as_ptr().filter(|_| ctor.is_object())
         && ptr == vm.roots.intrinsics.date_obj
+        && !vm.check_deadline()
+        && !vm.check_interrupt_abort()
     {
+        vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(args.len() as u64);
         return vm.construct_date_hook(args);
     }
     if !crate::es2024_ops::is_constructor(vm, ctor) {
