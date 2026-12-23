@@ -215,3 +215,60 @@ impl layout::Layout {
         }
     }
 }
+
+// @ref LLP 0037.000.000#3 — stop an untrained loop before an unresolved
+// named call unless the emitter can test a matching intrinsic. The name
+// only selects a probe. The live function and arguments must pass it.
+#[cfg(feature = "linked-regions")]
+pub(super) fn loop_native(
+    view: &ModuleView<'_>,
+    flow: &Flow<'_>,
+    index: usize,
+    site: &CallSite,
+) -> Option<u32> {
+    use ibex_vm::builtin_ids::BuiltinId::*;
+    let atom = if let Some((atom, _)) = site.lookup {
+        atom
+    } else if let Some(i) = site.target.and_then(|r| flow.producer(index, r))
+        && let Op::GetById { atom, .. } = flow.body().insts[i].op
+    {
+        atom
+    } else {
+        // An unnamed function can still be a supported native callback.
+        return Some(0);
+    };
+    let id = match crate::closed_world::name(view, atom.into())? {
+        b"getInt8" => DataViewGetInt8,
+        b"getUint8" => DataViewGetUint8,
+        b"getInt16" => DataViewGetInt16,
+        b"getUint16" => DataViewGetUint16,
+        b"getInt32" => DataViewGetInt32,
+        b"getUint32" => DataViewGetUint32,
+        b"getFloat32" => DataViewGetFloat32,
+        b"getFloat64" => DataViewGetFloat64,
+        b"push" => ArrayPush,
+        b"pop" => ArrayPop,
+        b"slice" => StringSlice,
+        b"indexOf" => StringIndexOf,
+        b"startsWith" => StringStartsWith,
+        b"charAt" => StringCharAt,
+        b"charCodeAt" => StringCharCodeAt,
+        b"abs" => MathAbs,
+        b"floor" => MathFloor,
+        b"ceil" => MathCeil,
+        b"round" => MathRound,
+        b"trunc" => MathTrunc,
+        b"min" => MathMin,
+        b"max" => MathMax,
+        b"sqrt" => MathSqrt,
+        b"pow" => MathPow,
+        b"sin" => MathSin,
+        b"cos" => MathCos,
+        b"log" => MathLog,
+        b"exp" => MathExp,
+        b"imul" => MathImul,
+        b"clz32" => MathClz32,
+        _ => return None,
+    };
+    Some(id as u32)
+}

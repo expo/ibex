@@ -215,6 +215,7 @@ pub(crate) struct Plan {
     pub(crate) types: Option<crate::program::kinds::Types>,
     trained: bool,
     pub(crate) static_traversals: bool,
+    pub(crate) static_loops: bool,
     trials: trials::Policy,
     private: Option<trials::Policy>,
     queries: bool,
@@ -248,7 +249,7 @@ impl Plan {
             return Ok(None);
         };
         let ordinary = || {
-            if reach == crate::program::Reach::Traversals {
+            if reach.traversals() {
                 Program::link(view, feedback)
             } else {
                 Program::analyze(view, feedback)
@@ -278,7 +279,7 @@ impl Plan {
         } else {
             None
         };
-        let static_traversals = reach == crate::program::Reach::Traversals && feedback.is_none();
+        let static_traversals = reach.traversals() && feedback.is_none();
         Ok(Some(Self {
             private,
             setters: setters::Setters::collect(&graph),
@@ -289,6 +290,7 @@ impl Plan {
             types,
             trained,
             static_traversals,
+            static_loops: reach == crate::program::Reach::Loops && feedback.is_none(),
             variant,
             entries: feedback.map(PgoFeedback::hot_callees).unwrap_or_default(),
         }))

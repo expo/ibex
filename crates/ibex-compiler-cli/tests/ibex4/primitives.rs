@@ -185,7 +185,7 @@ pub(super) fn selection(dir: &Path) -> &'static str {
     }
 }
 
-pub(super) fn configure(cmd: &mut Command, mode: &str) {
+pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
     if mode == "origins" {
         cmd.env("IBEX_AOT_IBEX4_REACH", "calls");
     } else if mode == "steps" {
@@ -240,6 +240,15 @@ pub(super) fn configure(cmd: &mut Command, mode: &str) {
     } else {
         cmd.env_remove("IBEX_AOT_IBEX4_COMMON")
             .env_remove("IBEX_AOT_IBEX4_STORES");
+    }
+    if matches!(mode, "check-static" | "check-leaves") {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
+            .env("IBEX_AOT_IBEX4_LOOP_VALUES", "check")
+            .env("IBEX_AOT_TRANSACTIONS", "1")
+            .env("IBEX_AOT_IBEX4_BYTES", "utf8");
+        "check-change"
+    } else {
+        mode
     }
 }
 

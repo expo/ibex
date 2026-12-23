@@ -84,6 +84,58 @@ impl Plan {
         self.sites.get(&(caller, pc)).copied()
     }
 
+    /// @ref LLP 0037.000#135 — prepare only the two independent
+    /// read-only leaves. There is no untrained transaction root.
+    pub(crate) fn leaves(
+        view: &ModuleView,
+        fs: &[Option<FuncAnalysis>],
+        compiled: &BTreeSet<u32>,
+    ) -> Self {
+        let mut plan = Self::default();
+        if !enabled() {
+            return plan;
+        }
+        for f in fs.iter().flatten().filter(|f| {
+            compiled.contains(&f.fn_id)
+                && f.start == Start::Entry
+                && f.meta.num_params == 3
+                && f.has_loops
+                && f.insts.len() <= 128
+                && (4..=32).contains(&f.meta.num_regs)
+                && f.meta.flags
+                    & !(ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)
+                    == 0
+                && crate::emit::loop_fast::distinct_sites(f)
+        }) {
+            if let Some(layout) = byte_leaf(view, f) {
+                plan.bytes.insert(f.fn_id, layout);
+            } else if !(0..f.insts.len()).any(|j| crate::ascii_decode::byte_compare(f, j).is_some())
+                || f.insts.iter().any(|i| {
+                    crate::program::CallSite::at(i).is_some()
+                        || matches!(
+                            i.op,
+                            PutById { .. }
+                                | PutByVal { .. }
+                                | PutByIdx { .. }
+                                | PutOwnBySlot { .. }
+                                | StoreCell { .. }
+                        )
+                })
+            {
+                continue;
+            }
+            plan.order.push(f.fn_id);
+            if plan.order.len() == 32 {
+                break;
+            }
+        }
+        plan
+    }
+
+    pub(crate) fn has_code(&self) -> bool {
+        !self.order.is_empty()
+    }
+
     pub(crate) fn new(
         view: &ModuleView,
         fs: &[Option<FuncAnalysis>],
@@ -239,7 +291,7 @@ impl Plan {
     }
 
     pub(crate) fn emit(&self, out: &mut String, m: &PreparedModule<'_>, p: &str) {
-        if self.sites.is_empty() {
+        if !self.has_code() {
             return;
         }
         out.push_str(include_str!("activation.c"));

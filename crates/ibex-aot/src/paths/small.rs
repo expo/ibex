@@ -54,7 +54,7 @@ impl Plan {
         out: &mut String,
         flow: &Flow<'_>,
         entry: usize,
-        profile: &PgoFeedback,
+        profile: Option<&PgoFeedback>,
         params: RegSet,
         carry: bool,
     ) -> Self {
@@ -66,8 +66,7 @@ impl Plan {
                 inputs: RegSet::EMPTY,
                 load: matches!(inst.op, GetById { .. } | LoadCell { .. } | GetUpval { .. })
                     && profile
-                        .values
-                        .get(&(f.fn_id, inst.pc as u32))
+                        .and_then(|p| p.values.get(&(f.fn_id, inst.pc as u32)))
                         .is_some_and(|v| v.result == ValueFeedback::SMI),
             })
             .collect::<Vec<_>>();

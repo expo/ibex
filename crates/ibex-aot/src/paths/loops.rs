@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub(crate) struct Region {
     start: usize,
+    live: RegSet,
     cooldown: bool,
     name: String,
     resumes: BTreeSet<usize>,
@@ -29,7 +30,12 @@ impl Region {
             out.push_str("    if (ib4_skip) --ib4_skip; else ");
         }
         out.push_str("    if (!vm->gc_stress && budget > 1u) {\n");
-        ctx.spill_regs(out, ctx.fa.live_in[i]);
+        let mut local = self.live;
+        for &r in ctx.lazy.keys() {
+            local.remove(r);
+        }
+        ctx.spill_regs(out, local);
+        crate::lazy_captures::publish(out, ctx.fa, ctx.lazy, self.live);
         writeln!(out," uint32_t _next; int32_t _st={name}(vm,fp,&_next); if (_st != DISPATCH_OK) return _st; RELOAD_BUDGET();").unwrap();
         if self.cooldown {
             writeln!(out, "    if (_next=={i}u) ib4_skip=15;").unwrap();
@@ -61,7 +67,7 @@ impl Plan {
         let Variant::Loop { level, verify } = self.variant else {
             return None;
         };
-        if !self.trained
+        if !(self.trained || self.static_loops)
             || !f.has_loops
             || f.insts.len() > 600
             || f.meta.num_regs > 48
@@ -73,7 +79,7 @@ impl Plan {
             || !f.needs_cage
             || !ordinary(f.meta.flags)
             || ctx.frame_backed
-            || !ctx.lazy.is_empty()
+            || (!self.static_loops && !ctx.lazy.is_empty())
             || !ctx.cell_cache.cached_cells.is_empty()
             || f.insts
                 .iter()
@@ -82,7 +88,8 @@ impl Plan {
             return None;
         }
         let summary = &self.graph.functions[f.fn_id as usize];
-        // Use one header. Prefer the interval covering the most observed calls.
+        // @ref LLP 0037.000#247 — prefer a compact loop that crosses
+        // several eligible calls. This score never enters a profile.
         let (weight, _, start, peak_site) = f
             .insts
             .iter()
@@ -93,25 +100,42 @@ impl Plan {
                 if !f.label_pcs.contains(&target) || f.counted_loops.contains_key(&target) {
                     return None;
                 }
-                let hits = summary
+                let mut hits = 0u64;
+                let mut peak = 0;
+                for edge in summary
                     .calls
                     .iter()
-                    .filter(|e| e.index >= start && e.index <= i)
-                    .fold(0u64, |n, e| n.saturating_add(e.hits));
-                let peak = summary
-                    .calls
-                    .iter()
-                    .filter(|e| e.index >= start && e.index <= i)
-                    .map(|e| e.hits)
-                    .max()
-                    .unwrap_or(0);
+                    .filter(|e| (start..=i).contains(&e.index))
+                {
+                    let weight = if self.static_loops {
+                        let Some(target) = edge.prediction else {
+                            continue;
+                        };
+                        let callee = &self.graph.bodies[target.id() as usize];
+                        if callee.fn_id == f.fn_id
+                            || callee.insts.len() > 128
+                            || !ordinary(callee.meta.flags)
+                        {
+                            continue;
+                        }
+                        1
+                    } else {
+                        edge.hits
+                    };
+                    hits = hits.saturating_add(weight);
+                    peak = peak.max(weight);
+                }
                 Some((hits, std::cmp::Reverse(i - start), start, peak))
             })
             .max()?;
         // @ref LLP 0037.000#140 — avoid building a large frame of bindings
         // to cross a single call. Missing entry counts carry no evidence.
         let entries = self.entries.get(&f.fn_id).copied().unwrap_or(0);
-        if weight < 20_000 || (level >= Level::Grouped && peak_site < entries.saturating_mul(8)) {
+        if weight == 0
+            || (self.trained
+                && (weight < 20_000
+                    || (level >= Level::Grouped && peak_site < entries.saturating_mul(8))))
+        {
             return None;
         }
         // @ref LLP 0037.000#242 — let a specialized visitor own the
@@ -135,6 +159,7 @@ impl Plan {
         let mut region = Region {
             cooldown: level >= Level::Guarded,
             start,
+            live: flow.body().live_in[start],
             name: format!("{}_loop_path_{}", ctx.prefix, f.fn_id),
             resumes: BTreeSet::new(),
         };
@@ -245,12 +270,12 @@ impl Builder<'_> {
             blocks.insert(f.insts[b.range.start].pc, b);
         }
         let header = f.insts[start].pc;
-        let mut next = vec![header];
+        let mut next = std::collections::VecDeque::from([header]);
         let mut exits = BTreeSet::new();
         let mut back = false;
         let mut inlined = false;
         let mut peak = Space::default();
-        'blocks: while let Some(pc) = next.pop() {
+        'blocks: while let Some(pc) = next.pop_back() {
             let Some(block) = blocks.remove(&pc) else {
                 continue;
             };
@@ -272,7 +297,9 @@ impl Builder<'_> {
                         checked(flow, i, Phase::Returned)?;
                         inlined = true;
                         Some(call)
-                    } else if (edge.hits >= 500 || (edge.hits == 0 && edge.prediction.is_none()))
+                    } else if (self.ctx.feedback.is_none()
+                        || edge.hits >= 500
+                        || (edge.hits == 0 && edge.prediction.is_none()))
                         && let Some(space) =
                             self.callee(flow, edge, &child, 0, reuse.arguments(i, &site))
                     {
@@ -317,7 +344,13 @@ impl Builder<'_> {
             for e in &block.successors {
                 back |= e.charge && e.target == header;
                 if blocks.contains_key(&e.target) {
-                    next.push(e.target);
+                    // Without counts, spend the finite inlining budget on
+                    // the shortest routes through a branch first.
+                    if self.ctx.feedback.is_none() {
+                        next.push_front(e.target);
+                    } else {
+                        next.push_back(e.target);
+                    }
                 }
             }
             if let Some(fall) = f.insts.get(block.range.end)

@@ -115,9 +115,8 @@ impl Builder<'_> {
             && layout.level >= Level::Derived
             && let Some(v) = self
                 .ctx
-                .feedback?
-                .values
-                .get(&(flow.body().fn_id, inst.pc as u32))
+                .feedback
+                .and_then(|p| p.values.get(&(flow.body().fn_id, inst.pc as u32)))
             && v.first == crate::pgo_feedback::ValueFeedback::PLAIN
             && let Some(role) = layout.predict(self.ctx, flow, i, obj)
         {

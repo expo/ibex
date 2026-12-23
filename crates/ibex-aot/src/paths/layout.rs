@@ -279,11 +279,16 @@ impl Layout {
             Op::PutById { obj, ic, val, atom } => (obj, ic, val, true, atom),
             _ => return None,
         };
+        // @ref LLP 0037.000#137 — a proposed slot still needs a
+        // matching shape and an actual location in this receiver. Without
+        // observations keep every check at use and pin writable aliases.
         if !crate::emit::loop_fast::distinct_sites(f)
-            || !matches!(
-                ctx.feedback?.ic_kind(f.fn_id, ic),
-                Some(Kind::MonoOwnInline | Kind::MonoOwnOverflow)
-            )
+            || !ctx.feedback.map_or(self.level >= Level::Pinned, |p| {
+                matches!(
+                    p.ic_kind(f.fn_id, ic),
+                    Some(Kind::MonoOwnInline | Kind::MonoOwnOverflow)
+                )
+            })
         {
             return None;
         }
@@ -296,22 +301,18 @@ impl Layout {
             if self.slots.len() >= 96 {
                 return None;
             }
+            let values = ctx
+                .feedback
+                .and_then(|p| p.values.get(&(f.fn_id, f.insts[i].pc as u32)));
             let hot = self.level >= Level::Guarded
-                && ctx
-                    .feedback?
-                    .values
-                    .get(&(f.fn_id, f.insts[i].pc as u32))
-                    .is_some_and(|p| self.traffic(p.hits) >= 10_000);
+                && values.is_some_and(|p| self.traffic(p.hits) >= 10_000);
             let field = pinned::Field {
                 role,
                 atom,
                 write,
                 hot,
                 integer: if write {
-                    ctx.feedback?
-                        .values
-                        .get(&(f.fn_id, f.insts[i].pc as u32))
-                        .is_some_and(|v| v.second == crate::pgo_feedback::ValueFeedback::SMI)
+                    values.is_some_and(|v| v.second == crate::pgo_feedback::ValueFeedback::SMI)
                 } else {
                     self.facts.load
                 },
@@ -366,6 +367,14 @@ impl Layout {
         } else {
             String::new()
         };
+        // @ref LLP 0037.000#137 — a derived base may be a view or
+        // have an inherited field. Only rely on the snapshot when both
+        // the live receiver and the own data location match.
+        if !write && ctx.feedback.is_none() {
+            return Some(format!(
+                "{{ Ib4Slot place=layout->slots[{slot}]; if(v{obj}=={base}->owner && place.storage) {{ {check}{operation} }} else {{ if(!ib4_read(vm,v{obj},{atom},ics+{ic},&tmp)) MISS; v{reg}=tmp; }} }}"
+            ));
+        }
         let mut sync = self.sync(shadow, write, typed, reg);
         let mut operation = operation;
         if self.level >= Level::Scalars && self.fields[slot].integer {
@@ -405,21 +414,33 @@ impl Layout {
         let Op::GetById { obj, atom, dst, ic } = inst.op else {
             return None;
         };
-        let feedback = ctx.feedback?;
-        let values = feedback.values.get(&(f.fn_id, inst.pc as u32))?;
-        let kind = feedback.ic_kind(f.fn_id, ic)?;
-        let ambiguous = self.level >= Level::Overflow && kind == Kind::NonObjOrOther;
-        if values.result != V::OBJECT
-            || values.first != V::PLAIN
-            || self.methods.len() >= 32
-            || (!ambiguous && kind != Kind::MonoProtoInline)
-            || !crate::emit::loop_fast::distinct_sites(f)
-        {
+        if self.methods.len() >= 32 || !crate::emit::loop_fast::distinct_sites(f) {
             return None;
         }
+        let (ambiguous, hot) = if let Some(feedback) = ctx.feedback {
+            let values = feedback.values.get(&(f.fn_id, inst.pc as u32))?;
+            let kind = feedback.ic_kind(f.fn_id, ic)?;
+            let ambiguous = self.level >= Level::Overflow && kind == Kind::NonObjOrOther;
+            if values.result != V::OBJECT
+                || values.first != V::PLAIN
+                || (!ambiguous && kind != Kind::MonoProtoInline)
+            {
+                return None;
+            }
+            (ambiguous, !ambiguous && self.traffic(values.hits) >= 10_000)
+        } else {
+            // @ref LLP 0037.000#138 — a read reaching a call target can
+            // try the guarded method cache. Keep the normal read on miss.
+            if !((i + 1)..f.insts.len()).take(8).any(|j| {
+                CallSite::at(&f.insts[j]).is_some_and(|site| {
+                    site.target == Some(dst) && flow.producer(j, dst) == Some(i)
+                })
+            }) {
+                return None;
+            }
+            (true, false)
+        };
         let role = self.predict(ctx, flow, i, obj)?;
-        let hot = !ambiguous && self.traffic(values.hits) >= 10_000;
-
         let k = self.method(Method {
             role,
             function: f.fn_id,

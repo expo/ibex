@@ -45,10 +45,10 @@ impl Builder<'_> {
             return Forward::default();
         };
         let carry = layout.level >= Level::Carry;
-        let small = if layout.level >= Level::Integers
-            && let Some(p) = self.ctx.feedback
-        {
-            small::Plan::build(out, flow, entry, p, params, carry)
+        // @ref LLP 0037.000.000#3 — a static path can carry a literal
+        // or a checked arithmetic result. Loads have no sampled type.
+        let small = if layout.level >= Level::Integers {
+            small::Plan::build(out, flow, entry, self.ctx.feedback, params, carry)
         } else {
             small::Plan::default()
         };

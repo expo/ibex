@@ -86,6 +86,16 @@ pub(crate) fn decode(fa: &FuncAnalysis, lazy: &LazyCaptures, insts: &[Inst]) -> 
     out
 }
 
+/// @ref LLP 0037.000.000#4 — the loop reads its original, untrimmed
+/// live set. Load missing immutable bindings from the current closure.
+pub(crate) fn publish(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures, live: crate::analyze::RegSet) {
+    for (&r, &idx) in lazy {
+        if live.contains(r) {
+            load(out, fa, &format!("fp->regs[{r}]"), idx);
+        }
+    }
+}
+
 /// Store every skipped capture in the frame before the interpreter takes it over.
 pub(crate) fn store_all(out: &mut String, fa: &FuncAnalysis, lazy: &LazyCaptures) {
     for (r, &idx) in lazy {
