@@ -288,6 +288,7 @@ fn fast_paths_match_the_paths_they_replace() {
         "array-callbacks.mjs",
         "array-moves.mjs",
         "array-sorting.mjs",
+        "enumeration-and-text.mjs",
         "iterator-helpers.mjs",
         "iterators-and-copies.mjs",
         "json-indent.mjs",

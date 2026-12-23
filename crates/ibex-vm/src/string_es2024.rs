@@ -309,10 +309,12 @@ pub(crate) fn append_raw_units(out: &mut Vec<u16>, raw: &[u8], wide: bool) {
 }
 
 /// @ref LLP 0003#7 — preserve isolated surrogates between runs of Unicode case mapping.
-pub(crate) fn map_string_case(
+pub(crate) fn map_string_case<I: Iterator<Item = char>>(
     vm: &mut Vm,
     receiver: Value,
     map: fn(&str) -> String,
+    ascii: fn(&u8) -> u8,
+    each: impl Fn(char) -> I,
 ) -> Result<Value, Value> {
     let prim = crate::coerce::to_primitive(vm, receiver, crate::coerce::PrimHint::String)?;
     if prim.is_string() {
@@ -326,6 +328,23 @@ pub(crate) fn map_string_case(
                 .iter()
                 .copied()
                 .map(u16::from_le_bytes);
+            // One unit at a time, unless a mapping needs its neighbours (final sigma), a pair or
+            // more than one result.
+            let simple: Option<Vec<u16>> = units
+                .clone()
+                .map(|unit| match unit {
+                    0..128 => Some(u16::from(ascii(&(unit as u8)))),
+                    0x3A3 => None,
+                    _ => {
+                        let mut mapped = each(char::from_u32(u32::from(unit))?);
+                        let one = u16::try_from(u32::from(mapped.next()?)).ok()?;
+                        mapped.next().is_none().then_some(one)
+                    }
+                })
+                .collect();
+            if let Some(units) = simple {
+                return alloc_utf16_units(vm, &units).map(Value::from_string);
+            }
             let mut run = String::new();
             let mut output = Vec::new();
             for decoded in char::decode_utf16(units) {
