@@ -184,7 +184,7 @@ pub(super) fn selection(dir: &Path) -> &'static str {
 
 pub(super) fn configure(cmd: &mut Command, mode: &str) {
     if mode == "check-steps" {
-        cmd.env("IBEX_AOT_IBEX4_STEP", "methods");
+        cmd.env("IBEX_AOT_IBEX4_STEP", "check-keys");
     } else {
         cmd.env_remove("IBEX_AOT_IBEX4_STEP");
     }

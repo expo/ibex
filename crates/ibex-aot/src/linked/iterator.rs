@@ -25,7 +25,14 @@ pub fn candidates(
     selected: impl Fn(u32) -> bool,
     fb: &PgoFeedback,
 ) -> Result<Vec<Step>, String> {
-    plan(view, id, selected, fb, false)
+    plan(view, id, selected, fb, Reuse::None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reuse {
+    None,
+    Methods,
+    Keys,
 }
 
 // @ref LLP 0037.000#185 — share a prototype check over the pure
@@ -35,7 +42,7 @@ pub(super) fn plan(
     id: u32,
     selected: impl Fn(u32) -> bool,
     fb: &PgoFeedback,
-    reuse: bool,
+    reuse: Reuse,
 ) -> Result<Vec<Step>, String> {
     let Some(m) = view.function_meta(id) else {
         return Ok(vec![]);
@@ -80,6 +87,8 @@ struct Trace {
     doubles: BTreeMap<String, String>,
     maps: usize,
     reuse: bool,
+    cursor: Option<String>,
+    keys: BTreeMap<String, usize>,
     methods: BTreeMap<(&'static str, u16), usize>,
 }
 
@@ -201,11 +210,19 @@ TRY(bid{n}==BID_MAP_GET || bid{n}==BID_MAP_HAS);"
                         self.methods.insert(method, n);
                         n
                     };
-                    self.define(
-                        f,
-                        dst,
-                        format!("TRY(try_resolved_map_lookup(vm,c,{map},{key},bid{bid},&$));"),
-                    );
+                    let lookup = if let Some(it) = self.cursor.as_ref() {
+                        // The frame maps a register to its current SSA value. Reassignment
+                        // therefore starts a different lookup even at the same key register.
+                        let id = *self.keys.entry(key.clone()).or_insert_with(|| {
+                            writeln!(self.text, "Ib4MapKey key{n}=ib4_map_key(vm,c,{key},{it});")
+                                .unwrap();
+                            n
+                        });
+                        format!("TRY(ib4_map_read(vm,c,{map},{key},bid{bid},key{id},&$));")
+                    } else {
+                        format!("TRY(try_resolved_map_lookup(vm,c,{map},{key},bid{bid},&$));")
+                    };
+                    self.define(f, dst, lookup);
                     return Some(());
                 }
                 (
@@ -249,12 +266,28 @@ fn prefix(
     fb: &PgoFeedback,
     fa: &FuncAnalysis,
     start: usize,
-    reuse: bool,
+    reuse: Reuse,
 ) -> Option<Step> {
     let owner = fa.fn_id;
     let pc = fa.insts[start].pc;
+    // @ref LLP 0037.000#239 — reading an iterator slot requires a live
+    // register. The value at entry, before any speculative reassignments,
+    // only supplies a possible position to probe.
+    let cursor = if reuse == Reuse::Keys {
+        let Op::IterNext { iter, dst, .. } = fa.insts[start].op else {
+            return None;
+        };
+        Some(if iter != dst && fa.live_in[start + 1].contains(iter) {
+            format!("r[{iter}]")
+        } else {
+            "ETAG_UNDEFINED".into()
+        })
+    } else {
+        None
+    };
     let mut trace = Trace {
-        reuse,
+        reuse: reuse != Reuse::None,
+        cursor,
         ..Trace::default()
     };
     let mut f: Frame = (0..u8::try_from(fa.meta.num_regs).ok()?)
@@ -325,7 +358,7 @@ fn prefix(
     // Parallel copy, including scratch registers observable by a handler.
     let mut stores = String::new();
     for (reg, value) in f {
-        if reuse && !fa.live_in[pos].contains(reg) {
+        if reuse != Reuse::None && !fa.live_in[pos].contains(reg) {
             continue;
         }
         if value != format!("r[{reg}]") {

@@ -14,7 +14,9 @@ fn link_and_compare(dir: &Path, mode: &str, source: &str, check: impl Fn(&str)) 
     }
     if mode == "check-steps" {
         let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
-        assert!(code.contains("TRY(try_resolved_map_lookup(vm,c,"));
+        assert_eq!(code.matches("Ib4MapKey key").count(), 1);
+        assert_eq!(code.matches("TRY(ib4_map_read(vm,c,").count(), 2);
+        assert!(code.contains("#define IB4_KEY_AUDIT 1"));
         assert!(code.contains("+OFF_COLL_PROTO)==vm->map_proto);"));
     }
     check_entry(dir, mode);
@@ -115,6 +117,18 @@ Map.prototype.get=function(k) {
 }
 try { visit(f,g,{d:2},score,0) } catch(e) { console.log(e,reads) }
 Map.prototype.get=get
+// Match reverse insertion order, collisions and a deleted entry. Force
+// non-integer keys and out-of-range integers through SameValueZero.
+const keys=[3,17,91,5,15,9,6,10,100,268435455,268435456,-2,NaN,-0]
+f=new Map();g=new Map()
+for(let i=0;i<keys.length;i++){
+  f.set(keys[i],i+1)
+  g.set(keys[keys.length-i-1],[i+2])
+}
+g.delete(17);g.set(17,[80])
+console.log("reordered",visit(f,g,{d:2},score,0)[1])
+g.delete(91)
+try { visit(f,g,{d:2},score,0) } catch(e) { console.log("missing",e.name) }
 "#,
     );
     fs::write(dir.join("main.mjs"), &source).unwrap();
@@ -122,5 +136,6 @@ Map.prototype.get=get
     link_and_compare(&dir, "check-steps", &source, |log| {
         assert!(log.contains("\"closed\",17]"), "{log}");
         assert!(log.contains("sparse 2\nreplaced 4"), "{log}");
+        assert!(log.contains("reordered 14\nmissing TypeError"), "{log}");
     });
 }
