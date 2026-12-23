@@ -29,6 +29,9 @@ export function init() {
       this._maxListeners = undefined;
       this[capture] = false;
     }
+    // Create the prototype before any static. Construction only caches one
+    // that is among the first few properties.
+    const proto = EventEmitter.prototype;
     EventEmitter.usingDomains = false;
     EventEmitter.init = init;
     function init(options) {
@@ -125,7 +128,6 @@ export function init() {
           then.call(result,undefined,err => context().proc.nextTick(reject,target,err,type,args));
       } catch (err) { target.emit("error",err); }
     }
-    const proto = EventEmitter.prototype;
     // Enumerable methods also support packages mixing the prototype into
     // another object without invoking the constructor.
     Object.assign(proto,{

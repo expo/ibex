@@ -198,7 +198,7 @@ test('assertions retain mode and count',async t => {
 #[test]
 fn native_value_paths_match_node_and_survive_every_collection() {
     for name in [
-        "native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs",
+        "native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs", "module-constructs.mjs",
         "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));

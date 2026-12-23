@@ -6,6 +6,36 @@
 extern int32_t ibex_slow_begin_construct(VmState *vm, uint64_t callee, const uint64_t *args,
     uint32_t argc, uint8_t dst, uint64_t *out) IBEX_COLD;
 
+/* Copy up to 16 arguments out of a spread array and return their count, or -1. */
+IBEX_ALWAYS_INLINE int unpack_call_array(const uint8_t *cage, uint64_t arr_v, uint64_t arg_buf[16]) {
+    const uint8_t *arr = cage + (uint32_t)arr_v;
+    uint64_t ahdr; memcpy(&ahdr, arr, 8);
+    uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+    if (__builtin_expect((ameta & 0xffu) != CELL_ARRAY || alen > 16u, 0)) return -1;
+    if (alen > 0u) {
+        uint32_t st_off; memcpy(&st_off, arr + 12, 4);
+        if (__builtin_expect(st_off == 0u, 0)) return -1;
+        const uint8_t *st = cage + st_off;
+        uint32_t st_len; memcpy(&st_len, st + 8, 4);
+        if (__builtin_expect(alen > st_len, 0)) return -1;
+        uint32_t ek = ameta >> 16;
+        if (ek == 0u) {
+            for (uint32_t i = 0u; i < alen; i++) {
+                double dv; memcpy(&dv, st + 16 + (size_t)i * 8u, 8);
+                arg_buf[i] = f64_to_u64(dv);
+            }
+        } else if (ek == 1u) {
+            for (uint32_t i = 0u; i < alen; i++) {
+                uint32_t sv; memcpy(&sv, st + 16 + (size_t)i * 4u, 4);
+                arg_buf[i] = unpack_sv(cage, sv);
+            }
+        } else {
+            return -1;
+        }
+    }
+    return (int)alen;
+}
+
 /* Unrolled fill of `icap` (even, 2..=32) inline object slots with `SV_EMPTY`. */
 IBEX_ALWAYS_INLINE void init_empty_obj_slots(uint8_t *inst, uint32_t icap) {
     uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);

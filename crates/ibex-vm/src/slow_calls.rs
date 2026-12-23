@@ -243,6 +243,7 @@ unsafe extern "C" fn ibex_enter_module(
     state: *mut VmState,
     module: u32,
     id: u32,
+    refused: u32,
     caller: *mut ModuleEntry,
 ) -> *const crate::abi::FuncExecMeta {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
@@ -263,7 +264,7 @@ unsafe extern "C" fn ibex_enter_module(
     let Some(f) = m.funcs.get(id as usize) else {
         return core::ptr::null();
     };
-    if f.code.is_null() || f.aot_fn.is_some() || f.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0 {
+    if f.code.is_null() || f.aot_fn.is_some() || u32::from(f.flags) & refused != 0 {
         return core::ptr::null();
     }
     let f = f as *const _;
