@@ -10,7 +10,8 @@
 use crate::array::{array_get, array_len};
 use crate::builtins::BuiltinId;
 use crate::collections::same_value;
-use crate::descriptor::{is_object_extensible, prevent_extensions};
+use crate::descriptor::is_object_extensible;
+use crate::object_es2024::prevent_extensions;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
     get_prop_by_atom, get_prop_result, has_prop_by_atom, prototype_of, put_own_prop_unchecked,
@@ -773,8 +774,7 @@ pub fn proxy_prevent_extensions(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<boo
         if is_proxy(scope.vm_ref(), tv) {
             return proxy_prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
         }
-        prevent_extensions(scope.vm(), tv.as_ptr().unwrap());
-        return Ok(true);
+        return Ok(prevent_extensions(scope.vm(), tv.as_ptr().unwrap()));
     };
     let h_trap = scope.root(trap);
     let tr = scope.get(h_trap);

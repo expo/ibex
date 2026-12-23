@@ -330,6 +330,19 @@ pub(crate) fn set_property_for_dispatch(
                 if !crate::object_es2024::is_array_length_writable(scope.vm_ref(), arr_p) {
                     return rejected(scope.vm(), strict, "Cannot assign to read only property 'length'");
                 }
+                // Only elements in `props`, or of a sealed array, can refuse
+                // deletion. The cached shrink applies without `props`.
+                let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(arr_p) as *const ArrayCell)).props };
+                if !props.is_null() && (new_len as usize) < array_len(scope.vm_ref(), arr_p) {
+                    let root = scope.vm().push_root(Value::from_object(arr_p));
+                    let shrunk = crate::object_es2024::array_shrink(scope.vm(), root, new_len);
+                    scope.vm().pop_roots(root);
+                    return if shrunk? {
+                        Ok(())
+                    } else {
+                        rejected(scope.vm(), strict, "Cannot delete array element")
+                    };
+                }
                 crate::es2024_wave2::record_array_len_put_pic(scope.vm(), arr_p, pic);
                 if array_set_length(scope.vm(), arr_p, new_len).is_err() {
                     scope.vm().state.status = crate::abi::DISPATCH_OOM;

@@ -5,9 +5,9 @@ use crate::array::{array_get, array_has, array_len, array_set_length};
 use crate::coerce::to_number;
 use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use crate::descriptor::{
-    ParsedDesc, builtin_define_property, builtin_get_own_property_descriptor,
+    ParsedDesc, apply_integrity_flags, builtin_define_property, builtin_get_own_property_descriptor,
     collect_own_property_names, freeze_object, is_object_frozen, is_object_sealed,
-    parse_array_index_str, parse_descriptor, prevent_extensions, seal_object,
+    parse_array_index_str, parse_descriptor, seal_object,
 };
 use crate::es2024_ops::{ARGUMENTS_TAG_KEY, to_object, unbox_primitive};
 use crate::es2024_wave2::{is_array_es2024, to_property_key_atom};
@@ -487,7 +487,22 @@ pub(crate) fn array_define_length(
         return Ok(());
     }
 
-    // Shrinking: check for non-configurable elements >= new_len_u32 in ArrayCell.props (or sealed array).
+    let complete = array_shrink(vm, arr_root, new_len_u32)?;
+    if !new_writable {
+        let ap = vm.root_at(arr_root).as_ptr().unwrap();
+        mark_array_length_readonly(vm, ap)?;
+    }
+    if !complete {
+        return Err(vm.make_type_error("Cannot redefine property: length"));
+    }
+    Ok(())
+}
+
+/// Delete elements from the end down to `new_len`. The last non-configurable
+/// element stays, with everything before it, and makes the result false.
+pub(crate) fn array_shrink(vm: &mut Vm, arr_root: usize, new_len: u32) -> Result<bool, Value> {
+    let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
+    let old_len = array_len(vm, arr_ptr);
     let props = unsafe { (*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell)).props };
     let mut blocked_idx: Option<u32> = None;
     let mut to_delete_atoms: Vec<u32> = Vec::new();
@@ -501,7 +516,7 @@ pub(crate) fn array_define_length(
     };
     if is_sealed_arr {
         // Dense elements on a sealed array are non-configurable.
-        for i in (new_len_u32 as usize..old_len_now as usize).rev() {
+        for i in (new_len as usize..old_len).rev() {
             if array_has(vm, arr_ptr, i) {
                 blocked_idx = Some(i as u32);
                 break;
@@ -517,7 +532,7 @@ pub(crate) fn array_define_length(
         let mut idx_props: Vec<(u32, u32, u8)> = Vec::new();
         for (atom, desc) in vm.shapes.own_keys_in_order(ps) {
             if let Some(i) = parse_array_index_str(vm.roots.atoms.get_str(atom))
-                && i >= new_len_u32
+                && i >= new_len
             {
                 idx_props.push((i, atom, desc.attrs));
             }
@@ -536,7 +551,7 @@ pub(crate) fn array_define_length(
 
     let final_len = match blocked_idx {
         Some(bi) => bi + 1,
-        None => new_len_u32,
+        None => new_len,
     };
     // Delete configurable index properties >= final_len from aux props and dense storage.
     let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
@@ -554,14 +569,7 @@ pub(crate) fn array_define_length(
     let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
     array_set_length(vm, arr_ptr, final_len)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
-    if !new_writable {
-        let ap = vm.root_at(arr_root).as_ptr().unwrap();
-        mark_array_length_readonly(vm, ap)?;
-    }
-    if blocked_idx.is_some() {
-        return Err(vm.make_type_error("Cannot redefine property: length"));
-    }
-    Ok(())
+    Ok(blocked_idx.is_none())
 }
 
 /// Collect own property keys (string + Symbol) as a GC-traced JS Array.
@@ -789,13 +797,16 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
         return Ok(scope.get(h_obj));
     }
 
-    if freeze && hdr.kind() == Some(CellKind::TypedArray) {
-        let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-        let len = crate::typed_array::typed_array_effective_len(scope.vm_ref(), ta);
-        if len > 0 {
+    if hdr.kind() == Some(CellKind::TypedArray) {
+        // Extensions are prevented first. Then any elements, which always
+        // stay configurable, reject either level.
+        builtin_prevent_extensions_es2024(scope.vm(), val)?;
+        let live = scope.get_ptr(h_obj);
+        let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(live) as *const TypedArrayCell) };
+        if crate::typed_array::typed_array_effective_len(scope.vm_ref(), ta) > 0 {
             return Err(scope
                 .vm()
-                .make_type_error("Cannot freeze non-empty TypedArray"));
+                .make_type_error("Cannot seal or freeze a non-empty TypedArray"));
         }
     }
 
@@ -892,6 +903,15 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
     Ok(scope.get(h_obj))
 }
 
+/// False if the object refuses. Views over resizable buffers do.
+pub fn prevent_extensions(vm: &mut Vm, ptr: HeapPtr32) -> bool {
+    let fixed = crate::typed_array::has_fixed_length(vm, ptr);
+    if fixed {
+        apply_integrity_flags(vm, ptr, crate::shape::SHAPE_FLAG_NON_EXTENSIBLE, 0);
+    }
+    fixed
+}
+
 /// ES2024 `Object.preventExtensions(O)` supporting all exotic cell kinds.
 pub fn builtin_prevent_extensions_es2024(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     if !val.is_object() {
@@ -904,6 +924,9 @@ pub fn builtin_prevent_extensions_es2024(vm: &mut Vm, val: Value) -> Result<Valu
             return Err(vm.make_type_error("Proxy 'preventExtensions' trap returned falsish"));
         }
         return Ok(val);
+    }
+    if !crate::typed_array::has_fixed_length(vm, ptr) {
+        return Err(vm.make_type_error("Cannot prevent extensions of a view over a resizable buffer"));
     }
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
@@ -996,6 +1019,19 @@ pub fn test_integrity_level(vm: &mut Vm, val: Value, frozen: bool) -> Result<boo
             .extra
     };
     if !vm.shapes.is_non_extensible(ps) {
+        return Ok(false);
+    }
+    // Elements outside `props` are writable. They are configurable too,
+    // unless the array was sealed.
+    let loose = match hdr.kind() {
+        Some(CellKind::Array) => (frozen || !vm.shapes.is_sealed(ps)) && crate::array::has_dense_element(vm, ptr),
+        Some(CellKind::TypedArray) => {
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+            crate::typed_array::typed_array_effective_len(vm, ta) > 0
+        }
+        _ => false,
+    };
+    if loose {
         return Ok(false);
     }
     if frozen {
