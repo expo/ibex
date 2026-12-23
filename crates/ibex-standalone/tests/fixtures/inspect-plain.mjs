@@ -38,6 +38,13 @@ assert.strictEqual(util.inspect({ w: { it: new Date(0) } }, { depth: 0 }), '{ w:
 
 assert.strictEqual(util.inspect({ b: 1, 2: 3, 1: 4 }), "{ '1': 4, '2': 3, b: 1 }");
 
+// util.format reads each argument once and keeps unmatched text.
+for (const [args, expected] of [
+  [['%s:%d %j', 'a', 42, { x: 1 }], 'a:42 {"x":1}'], [['%s', [1, [2]]], '[ 1, [Array] ]'], [['%d %i %f', -0, '42px', '1.5'], '-0 42 1.5'],
+  [['%s %s', 'a'], 'a %s'], [['100%', 'b'], '100% b'], [['%x %% %c|', 1, 'css'], '%x % | css'], [['%s', -0], '-0'],
+  [['%s %d', 12n, 5n], '12n 5n'], [['%d', Symbol('q')], 'NaN'], [['', 'a'], ' a'], [['%s%'], '%s%'], [[1, 'b'], '1 b'],
+]) assert.strictEqual(util.format(...args), expected);
+
 // Descriptors keep their key order, attributes and identity.
 const accessor = { get a() { return 1; }, set a(_) {} };
 const data = Object.getOwnPropertyDescriptor(Object.freeze({ v: 1.5 }), 'v');

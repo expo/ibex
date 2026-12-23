@@ -470,7 +470,7 @@ export function init(host, handle) {
     return pair ? sgr(pair[0]) + text + sgr(pair[1]) : text;
   }
   function numeric(value, separate) {
-    if (Object.is(value,-0)) return "-0";
+    if (value === 0 && 1/value < 0) return "-0";
     if (separate) return host.inspect(value, 0, false, 0, 0, 0, true);
     return typeof value === "bigint" ? String(value) + "n" : String(value);
   }
@@ -486,8 +486,9 @@ export function init(host, handle) {
     }
     return false;
   }
+  const noOptions = Object.freeze({});
   function utilFormat(...args) {
-    return formatWithOptions({}, ...args);
+    return formatArgs(noOptions, args);
   }
   function formatWithOptions(opts, ...args) {
     if (opts === null || typeof opts !== "object" || Array.isArray(opts)) {
@@ -495,6 +496,9 @@ export function init(host, handle) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
+    return formatArgs(opts, args);
+  }
+  function formatArgs(opts, args) {
     const {length} = args;
     if (length === 0) return "";
     let i = 0, text = "";
@@ -505,8 +509,12 @@ export function init(host, handle) {
       let start = 0;
       for (let at = first.indexOf("%"); at >= 0; at = first.indexOf("%",at)) {
         const kind = first[at+1];
-        const part = kind === "%" ? "%" : i < length && kind !== undefined && "sdifjoOc".includes(kind) ?
-          conversion(kind,args[i++],opts,separate) : undefined;
+        let part;
+        if (kind === "%") part = "%";
+        else if (i < length && kind !== undefined && "sdifjoOc".includes(kind)) {
+          const v = args[i++];
+          part = kind === "s" && typeof v === "string" ? v : conversion(kind,v,opts,separate);
+        }
         if (part === undefined) at++;
         else {
           text += first.slice(start,at)+part;
