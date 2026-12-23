@@ -136,6 +136,19 @@ impl Vm {
         // @ref LLP 0004#rest-forwarding — bind only in a free metadata slot.
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
         crate::rest_index::bind(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
+        // @ref LLP 0037.000#219 — the proof is for this compiled entry.
+        // A later host binding clears it before installing the replacement.
+        #[cfg(all(feature = "aot-jobs", not(any(feature = "jit", feature = "aot-census"))))]
+        {
+            let f = &mut m.funcs[idx];
+            crate::promise::classify_native_forward(f, code);
+            if f.pad0 == 0 && f.num_ics == 0 && m.func_metas[idx].exc_count == 0 {
+                await_executor::classify(f, code);
+                if f.pad0 == await_executor::AWAIT_EXECUTOR {
+                    f.pad0 = crate::abi::aot_kind::AOT_AWAIT_EXECUTOR;
+                }
+            }
+        }
         m.funcs[idx].code = code.as_ptr();
         m.funcs[idx].aot_fn = Some(aot_fn);
         m.verified[idx] = true;

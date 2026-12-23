@@ -372,20 +372,18 @@ pub struct FuncExecMeta {
     pub num_upvalues: u16,
     pub num_ics: u16,
     pub flags: u16,
-    /// Verified constructor forwarding (1), field stores (2), direct copies (3),
-    /// nested construction (4), argument fold (5), JIT read probe (6),
-    /// arithmetic updates to a fresh record (7), mixed construction (8),
-    /// superclass initializer prefix (9), append wrapper (10),
-    /// one or two calls forwarding an object to a method (11),
-    /// a parent call (12), return append (13), a unary test (14), a JIT
-    /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16). Without the JIT, ARM64 uses 27..=32
-    /// for read-only methods, 33..=35 for loops, 36..=44 for callbacks
-    /// and tests, 45..=51 for record, array and return plans, 52..=54 for
-    /// rest forwarding, 55 for a captured append and 56..=58 for a pair
-    /// of field-backed key loops with zero to two fused backedges.
-    /// @ref LLP 0037.000#219 — the AOT limit guard uses 67. Checked
-    /// methods and related interpreter plans occupy 72..=84.
+    /// Verified plan for this entry. Tags 1..=5 cover constructor forwarding,
+    /// field stores, direct copies, nested construction and argument folds.
+    /// Tags 6..=10 cover a JIT read, fresh arithmetic, mixed construction,
+    /// a superclass initializer prefix and an append wrapper. Tags 11..=16
+    /// cover forwarding to a method, a parent call, return append, a unary
+    /// test, a primitive-first JIT writer and a tail await executor.
+    /// Without JIT, ARM64 uses 27..=32 for reads, 33..=35 for loops,
+    /// 36..=44 for callbacks and tests, 45..=51 for records, arrays and
+    /// returns, 52..=54 for rest forwarding, 55 for a captured append and
+    /// 56..=58 for paired field key loops with zero to two fused backedges.
+    /// @ref LLP 0037.000#219 — [aot_kind] defines the shared tags for
+    /// the limit guard, checked methods, interpreter plans and await jobs.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
@@ -1496,4 +1494,6 @@ pub mod aot_kind {
     pub const APPEND_LOOP: u8 = 82;
     pub const RELATIVE_GETTER: u8 = 83;
     pub const AOT_REVERSE_PUSH: u8 = 84;
+    pub const AOT_FORWARD_JOB: u8 = 85;
+    pub const AOT_AWAIT_EXECUTOR: u8 = 86;
 }

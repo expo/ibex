@@ -17,19 +17,43 @@ const FORWARD: &[u8] = &[
 
 pub(super) const RETURN_PC: usize = FORWARD.len() - 1;
 
+// A catch handler can follow the return. It is unreachable only if
+// resolution completes without throwing or entering guest code.
 #[inline]
-pub(super) fn target(vm: &Vm, id: u32, callback: Value) -> Option<HeapPtr32> {
-    let m = vm.current_module()?;
-    let meta = m.func_metas.get(id as usize)?;
-    if meta.flags != (FUNC_FLAG_NON_CONSTRUCTOR | FUNC_FLAG_NO_PROTOTYPE)
-        || meta.num_params != 1
-        || meta.num_upvalues != 2
-    {
-        return None;
+fn is_forward(f: &crate::abi::FuncExecMeta, code: &[u8]) -> bool {
+    f.flags == (FUNC_FLAG_NON_CONSTRUCTOR | FUNC_FLAG_NO_PROTOTYPE)
+        && f.num_params == 1
+        && f.num_upvalues == 2
+        && f.num_regs == 5
+        && code.starts_with(FORWARD)
+}
+
+#[cfg(all(
+    feature = "aot-jobs",
+    not(any(feature = "jit", feature = "aot-census"))
+))]
+pub(crate) fn classify_native_forward(f: &mut crate::abi::FuncExecMeta, code: &[u8]) {
+    if f.pad0 == 0 && is_forward(f, code) {
+        f.pad0 = crate::abi::aot_kind::AOT_FORWARD_JOB;
     }
-    // A catch handler can follow the return. It is unreachable only if
-    // resolution completes without throwing or entering guest code.
-    if !m.view().function_code(meta)?.starts_with(FORWARD) {
+}
+
+#[inline]
+pub(super) fn target(vm: &Vm, id: u32, callback: Value, native: bool) -> Option<HeapPtr32> {
+    let m = vm.current_module()?;
+    let i = id as usize;
+    let f = m.funcs.get(i)?;
+    if native {
+        // @ref LLP 0037.000#219 — a host callback can implement arbitrary
+        // behavior. Only the individual preverified entry permits forwarding.
+        if !cfg!(all(
+            feature = "aot-jobs",
+            not(any(feature = "jit", feature = "aot-census"))
+        )) || f.pad0 != crate::abi::aot_kind::AOT_FORWARD_JOB
+        {
+            return None;
+        }
+    } else if !is_forward(f, m.view().function_code(m.func_metas.get(i)?)?) {
         return None;
     }
     let raw = vm.heap.ptr_to_raw(callback.as_ptr()?);

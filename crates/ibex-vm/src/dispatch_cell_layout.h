@@ -29,6 +29,8 @@
 #define IBEX_APPEND_LOOP 82u
 #define IBEX_RELATIVE_GETTER 83u
 #define IBEX_AOT_REVERSE_PUSH 84u
+#define IBEX_AOT_FORWARD_JOB 85u
+#define IBEX_AOT_AWAIT_EXECUTOR 86u
 
 #include <stddef.h>
 #include <stdint.h>

@@ -101,7 +101,10 @@ int ibex_try_construct_promise_fast(
         /* @ref LLP 0032.002#2.4 — no guest entry or collection until the
          * verified executor finishes or we return to ordinary dispatch. */
         enum { AWAIT_EXECUTOR = 16 }; /* modules_rt/await_executor.rs */
-        if (efm->init_kind == AWAIT_EXECUTOR && !efm->aot_fn &&
+        /* @ref LLP 0037.000#219 — host replacements clear the native
+         * proof. An interpreter tag never authorizes skipping an entry. */
+        if ((efm->aot_fn ? efm->init_kind == IBEX_AOT_AWAIT_EXECUTOR
+                         : efm->init_kind == AWAIT_EXECUTOR) &&
 #ifdef IBEX_JIT
             vm->jit_fns && !vm->jit_fns[efid] && vm->jit_hotness &&
             vm->jit_hotness[efid] == UINT16_MAX &&
