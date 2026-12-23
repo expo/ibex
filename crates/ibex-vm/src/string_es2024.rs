@@ -562,13 +562,28 @@ pub fn builtin_string_repeat(vm: &mut Vm, this_val: Value, arg0: Value) -> Resul
     let h_this = scope.root(this_val);
     let h_a0 = scope.root(arg0);
     let tv = scope.get(h_this);
-    let su = value_to_utf16_units(scope.vm(), tv)?;
+    let su = if tv.is_string() { Vec::new() } else { value_to_utf16_units(scope.vm(), tv)? };
     let a0 = scope.get(h_a0);
     let n = to_integer_or_inf(scope.vm(), a0)?;
     if n < 0.0 || n.is_infinite() {
         return Err(scope.vm().make_range_error("Invalid count value"));
     }
     let count = n as usize;
+    let tv = scope.get(h_this);
+    let su = if tv.is_string() {
+        let (raw, two_byte, _, _) = unsafe { crate::string::string_parts(&scope.vm_ref().heap, tv.as_ptr().unwrap()) };
+        if !two_byte && count != 0 && !raw.is_empty() {
+            if raw.len().checked_mul(count).is_none_or(|t| t > 16 * 1024 * 1024) {
+                return Err(scope.vm().make_range_error("Invalid string length"));
+            }
+            let bytes = raw.repeat(count);
+            let ptr = scope.vm().alloc_ascii_owned(bytes).map_err(|_| scope.vm().make_range_error("oom"))?;
+            return Ok(Value::from_string(ptr));
+        }
+        value_to_utf16_units(scope.vm(), tv)?
+    } else {
+        su
+    };
     if count == 0 || su.is_empty() {
         let p = scope
             .vm()

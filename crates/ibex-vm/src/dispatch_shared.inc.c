@@ -804,6 +804,28 @@ L_get_by_id_body: {
                 NEXT_AT(sh_next);
             } else {
                 uint64_t gv;
+#ifdef IBEX_INLINE_LEAF_GETTERS
+                uintptr_t found[4];
+                int read = budget > 1u ? try_export_read(vm, cage, fp, regs, obj, meta, e, found, &gv) : 0;
+                if (read == 1) {
+#ifdef IBEX_DIRECT_DISPATCH
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[1] = found[1];
+                        words[3] = found[3];
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = *ip == OP_GET_BY_ID ? (uintptr_t)&&L_wide_export : (uintptr_t)&&L_read_export;
+                    }
+#endif
+                    --budget;
+                    regs[dst] = gv;
+                    NEXT_AT(sh_next);
+                }
+                if (read == 2) {
+                    slow_callee = gv; slow_this = ov; slow_dst = dst; slow_ret_ip = sh_next;
+                    goto L_call_getter_slow;
+                }
+#endif
                 int gr = ibex_try_getter_entry(vm, cage, obj, e, &gv);
                 const uint8_t *nx = ip + OP_LENGTHS[*ip];
                 if (gr == 1) { regs[dst] = gv; NEXT_AT(nx); }

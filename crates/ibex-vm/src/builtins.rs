@@ -1176,7 +1176,38 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         }
     }
 
-    // General ES2024 spec path: Proxy, Array, TypedArray, Closure, dict/accessor Object, boxed String.
+    if src_ptr != tgt_ptr
+        && src_hdr.kind() == Some(CellKind::Object)
+        && scope.vm_ref().shapes.is_dict(src_hdr.extra)
+        && !scope.vm_ref().shapes.has_accessor(src_hdr.extra)
+        && crate::es2024_ops::boxed_string_indices(scope.vm_ref(), source).is_none()
+    {
+        if crate::object_fast::fast_object_assign_object(scope.vm(), h_tgt.index(), h_src.index())? {
+            return Ok(scope.get(h_tgt));
+        }
+        let vm = scope.vm();
+        let own = vm.shapes.own_keys_in_order(src_hdr.extra);
+        let own = crate::descriptor::order_own_prop_keys(&vm.roots.atoms, own);
+        vm.charge_runtime_fuel((own.len() / 32) as u64).map_err(|_| Value::UNDEFINED)?;
+        // Strings come before symbols. Nothing here runs script, so the source keeps its shape.
+        for symbols in [false, true] {
+            for &(atom, desc) in &own {
+                let atoms = &scope.vm_ref().roots.atoms;
+                if atoms.symbol_for_atom(atom).is_some() != symbols
+                    || atoms.is_internal_atom(atom)
+                    || desc.attrs & crate::shape::PROP_ENUMERABLE == 0
+                {
+                    continue;
+                }
+                let val = crate::object::read_own_slot(scope.vm_ref(), scope.get_ptr(h_src), desc.slot);
+                let target = scope.get(h_tgt);
+                create_data_property_by_atom(scope.vm(), target, None, atom, val)?;
+            }
+        }
+        return Ok(scope.get(h_tgt));
+    }
+
+    // General ES2024 spec path: Proxy, Array, TypedArray, Closure, accessor Object, boxed String.
     let src_live = scope.get(h_src);
     let keys_arr = crate::proxy::builtin_reflect(scope.vm(), 6, &[src_live])?;
     let h_keys = scope.root(keys_arr);

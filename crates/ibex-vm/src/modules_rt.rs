@@ -37,7 +37,7 @@ mod reverse;
 mod unread;
 mod verified;
 
-use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
+use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4, PrivBrandEntry};
 use crate::fast_paths::record_by_val_put_raw;
 use crate::object::{
     alloc_object_with_proto, alloc_typed_array, put_own_prop_unchecked, typed_array_set,
@@ -814,8 +814,11 @@ pub(crate) fn builtin_private_brand_init(vm: &mut Vm, args: &[Value]) -> Result<
     let t_live = scope.get(h_target);
     let r_live = scope.get(h_rec);
     if let Some(t_ptr) = brand_target_use_inline_slot(scope.vm(), t_live) {
+        let before = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(t_ptr) as *const CellHeader)).extra };
         put_own_prop_unchecked(scope.vm(), t_ptr, atom, r_live)
             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let (b_ptr, t_ptr) = (scope.get_ptr(h_brand), scope.get_ptr(h_target));
+        cache_brand_init(scope.vm(), b_ptr, t_ptr, atom, before);
     } else {
         let Some(ch) = scope.vm().subsystems.collections else {
             return Err(scope.vm().make_type_error("Collections subsystem not linked"));
@@ -840,6 +843,51 @@ pub(crate) fn builtin_private_brand_init(vm: &mut Vm, args: &[Value]) -> Result<
     Ok(scope.get(h_rec))
 }
 
+/// Remember where objects of this shape keep the brand's record.
+fn cache_brand_slot(vm: &mut Vm, brand_ptr: HeapPtr32, target: Value, atom: u32) {
+    let Some(t_ptr) = target.as_ptr() else { return };
+    let b_hdr = unsafe { *(vm.heap.ptr_to_raw(brand_ptr) as *const CellHeader) };
+    let t_hdr = unsafe { *(vm.heap.ptr_to_raw(t_ptr) as *const CellHeader) };
+    if t_hdr.kind() == Some(CellKind::Object)
+        && let Some(desc) = vm.shapes.lookup(t_hdr.extra, atom)
+        && desc.slot < t_hdr.aux() as u32
+    {
+        let (brand_shape, target_shape) = (b_hdr.extra, t_hdr.extra);
+        let h = PrivBrandEntry::index(brand_shape, target_shape);
+        vm.caches_dirty |= 8;
+        vm.caches.priv_brand_cache[h] = PrivBrandEntry {
+            brand_shape,
+            target_shape,
+            slot: desc.slot,
+            new_shape: 0,
+        };
+    }
+}
+
+/// Let `ibex_try_private_brand_init` repeat this shape change, unless the change also has effects
+/// outside the target: on a dictionary, or on a prototype.
+fn cache_brand_init(vm: &mut Vm, brand: HeapPtr32, target: HeapPtr32, atom: u32, before: u32) {
+    let header = |ptr| unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let (b_hdr, t_hdr) = (header(brand), header(target));
+    if vm.shapes.has_dictionary_storage(before)
+        || vm.shapes.has_dictionary_storage(t_hdr.extra)
+        || vm.shapes.is_proto(before)
+        || b_hdr.extra >= PrivBrandEntry::INIT
+    {
+        return;
+    }
+    let brand_shape = b_hdr.extra | PrivBrandEntry::INIT;
+    if let Some(desc) = vm.shapes.lookup(t_hdr.extra, atom).filter(|d| d.slot < t_hdr.aux() as u32) {
+        vm.caches_dirty |= 8;
+        vm.caches.priv_brand_cache[PrivBrandEntry::index(brand_shape, before)] = PrivBrandEntry {
+            brand_shape,
+            target_shape: before,
+            slot: desc.slot,
+            new_shape: t_hdr.extra,
+        };
+    }
+}
+
 /// Builtin 402 (`PrivateBrandGet(brand, target)`): fetch `target`'s private record or throw a
 /// genuine internal `TypeError`.
 pub(crate) fn builtin_private_brand_get(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
@@ -854,25 +902,7 @@ pub(crate) fn builtin_private_brand_get(vm: &mut Vm, args: &[Value]) -> Result<V
         ));
     }
     if let Some(val) = read_brand_record(vm, brand_ptr, atom, target) {
-        if let Some(t_ptr) = target.as_ptr() {
-            let b_hdr = unsafe { *(vm.heap.ptr_to_raw(brand_ptr) as *const CellHeader) };
-            let t_hdr = unsafe { *(vm.heap.ptr_to_raw(t_ptr) as *const CellHeader) };
-            if t_hdr.kind() == Some(CellKind::Object)
-                && let Some(desc) = vm.shapes.lookup(t_hdr.extra, atom)
-                && desc.slot < t_hdr.aux() as u32
-            {
-                let bs = b_hdr.extra;
-                let ts = t_hdr.extra;
-                let h = ((bs.wrapping_mul(2654435761)) ^ (ts.wrapping_mul(40503))) & 63;
-                vm.caches_dirty |= 8;
-                vm.caches.priv_brand_cache[h as usize] = crate::abi::PrivBrandEntry {
-                    brand_shape: bs,
-                    target_shape: ts,
-                    slot: desc.slot,
-                    pad: 0,
-                };
-            }
-        }
+        cache_brand_slot(vm, brand_ptr, target, atom);
         Ok(val)
     } else {
         Err(vm.make_type_error(
@@ -892,9 +922,11 @@ pub(crate) fn builtin_private_brand_has(vm: &mut Vm, args: &[Value]) -> Result<V
     if !target.is_object() {
         return Err(vm.make_type_error("Right-hand side of 'in' is not an object"));
     }
-    Ok(Value::from_bool(
-        read_brand_record(vm, brand_ptr, atom, target).is_some(),
-    ))
+    let found = read_brand_record(vm, brand_ptr, atom, target).is_some();
+    if found {
+        cache_brand_slot(vm, brand_ptr, target, atom);
+    }
+    Ok(Value::from_bool(found))
 }
 
 fn call_super_impl(
@@ -1314,6 +1346,7 @@ pub(crate) fn fast_put_by_val_i16(
     hdr: CellHeader,
     key: Value,
     val: Value,
+    strict: bool,
 ) -> Option<i32> {
     let i = extract_exact_i16(key)?;
     let kind = hdr.kind()?;
@@ -1331,7 +1364,7 @@ pub(crate) fn fast_put_by_val_i16(
     if kind == CellKind::Object {
         let sh = hdr.extra;
         let mut tmp = crate::abi::Pic4::default();
-        return Some(match crate::object::put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
+        return Some(match crate::object::set_property(vm, obj, atom, val, Some(&mut tmp), strict) {
             Ok(()) => {
                 if vm.shapes.proto_epoch == epoch_before {
                     if vm.shapes.is_dict(sh) {
@@ -1385,7 +1418,7 @@ pub(crate) fn fast_put_by_val_i16(
     }
     let mut scope = vm.root_scope();
     let h_obj = scope.root(obj);
-    let res = crate::object::put_prop_with_ic(scope.vm(), obj, atom, val, None);
+    let res = crate::object::set_property(scope.vm(), obj, atom, val, None, strict);
     let obj_live = scope.get(h_obj);
     let vm = scope.vm();
     Some(match res {

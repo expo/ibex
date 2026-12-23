@@ -1025,7 +1025,7 @@ pub(super) fn stringify_prop_general(
     let is_arr = crate::es2024_wave2::is_array_es2024(scope.vm(), cur_v)?;
     let r_cur = h_cur.index();
     ctx.visiting_roots.push(r_cur);
-    let stepback = ctx.indent.clone();
+    let stepback = ctx.indent.len();
     if !ctx.gap.is_empty() {
         ctx.indent.push_str(&ctx.gap);
     }
@@ -1047,7 +1047,6 @@ pub(super) fn stringify_prop_general(
                         out.push(b'\n');
                         out.extend_from_slice(ctx.indent.as_bytes());
                     }
-                    let k_str = i.to_string();
                     let cur_live = scope.get_local(h_cur).value();
                     let elem = if cur_live.is_object()
                         && let Some(ptr) = cur_live.as_ptr()
@@ -1063,17 +1062,17 @@ pub(super) fn stringify_prop_general(
                     } else {
                         let a_i = scope
                             .vm()
-                            .try_intern_atom(&k_str)
+                            .try_intern_atom(&i.to_string())
                             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                         crate::object::get_prop_result(scope.vm(), cur_live, a_i, None)?
                     };
-                    if !stringify_prop_general(scope.vm(), r_cur, KeyArg::Str(&k_str), elem, ctx, out)? {
+                    if !stringify_prop_general(scope.vm(), r_cur, KeyArg::Index(i as _), elem, ctx, out)? {
                         out.extend_from_slice(b"null");
                     }
                 }
                 if !ctx.gap.is_empty() {
                     out.push(b'\n');
-                    out.extend_from_slice(stepback.as_bytes());
+                    out.extend_from_slice(&ctx.indent.as_bytes()[..stepback]);
                 }
                 out.push(b']');
                 Ok(true)
@@ -1125,48 +1124,40 @@ pub(super) fn stringify_prop_general(
                     }
                 }
             }
-            let mut partial: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+            out.push(b'{');
+            let first = out.len();
             for &atom in keys.as_slice() {
                 let obj_live = scope.get_local(h_cur).value();
                 let v = crate::object::get_prop_result(scope.vm(), obj_live, atom, None)?;
-                let mut val_buf = Vec::new();
-                if stringify_prop_general(scope.vm(), r_cur, KeyArg::Atom(atom), v, ctx, &mut val_buf)? {
-                    let mut entry = Vec::with_capacity(val_buf.len() + 16);
-                    let mut dummy_ascii = false;
-                    write_escaped_atom(scope.vm_ref(), atom, &mut entry, &mut dummy_ascii);
-                    entry.push(b':');
-                    if !ctx.gap.is_empty() {
-                        entry.push(b' ');
-                    }
-                    entry.extend_from_slice(&val_buf);
-                    partial.push(entry);
-                }
-            }
-            if partial.is_empty() {
-                out.extend_from_slice(b"{}");
-            } else {
-                out.push(b'{');
-                for (i, entry) in partial.iter().enumerate() {
-                    if i > 0 {
-                        out.push(b',');
-                    }
-                    if !ctx.gap.is_empty() {
-                        out.push(b'\n');
-                        out.extend_from_slice(ctx.indent.as_bytes());
-                    }
-                    out.extend_from_slice(entry);
+                // An omitted value takes its separator and key back out.
+                let before = out.len();
+                if before > first {
+                    out.push(b',');
                 }
                 if !ctx.gap.is_empty() {
                     out.push(b'\n');
-                    out.extend_from_slice(stepback.as_bytes());
+                    out.extend_from_slice(ctx.indent.as_bytes());
                 }
-                out.push(b'}');
+                let mut dummy_ascii = false;
+                write_escaped_atom(scope.vm_ref(), atom, out, &mut dummy_ascii);
+                out.push(b':');
+                if !ctx.gap.is_empty() {
+                    out.push(b' ');
+                }
+                if !stringify_prop_general(scope.vm(), r_cur, KeyArg::Atom(atom), v, ctx, out)? {
+                    out.truncate(before);
+                }
             }
+            if out.len() > first && !ctx.gap.is_empty() {
+                out.push(b'\n');
+                out.extend_from_slice(&ctx.indent.as_bytes()[..stepback]);
+            }
+            out.push(b'}');
             Ok(true)
         }
     })();
     keys.release(&mut scope.vm().heap);
-    ctx.indent = stepback;
+    ctx.indent.truncate(stepback);
     ctx.visiting_roots.pop();
     res
 }

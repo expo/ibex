@@ -1,7 +1,7 @@
 /*
  * Wave 25 C fast-path helpers (`dispatch_fast_w25.c`):
  *   1. `ibex_try_array_sort_specialized_fast` — zero-bytecode-dispatch stable C sort for:
- *      - `PackedDouble` arrays with `(a, b) => a - b` or `(a, b) => b - a` (GraphQL `_key`, Hono)
+ *      - `PackedDouble` arrays or `PackedValues` numbers with `(a, b) => a - b` or `(a, b) => b - a` (GraphQL `_key`, Hono)
  *      - `PackedValues` homogeneous-shape `CELL_OBJECT` arrays with `(a, b) => a.p - b.p`,
  *        `(a, b) => b.p - a.p`, or `({p: a}, {p: b}) => b - a` (MiniSearch `byScore`, RBush `compareMinX/Y`)
  *   2. `ibex_try_array_from_fast` — pure-C 1-arg `Array.from(src)` (`BID_ARRAY_FROM = 32`)
@@ -25,6 +25,7 @@ extern int32_t ibex_dispatch_enter(
     Pic4 *ics,
     uint32_t budget
 );
+extern uint32_t ibex_own_data_slot(const VmState *vm, uint32_t shape, uint32_t mod_str_id);
 extern int32_t ibex_slow_flat_map_push_proxy(VmState *vm, uint64_t out_arr, uint64_t proxy_val) IBEX_COLD;
 
 /* ============================================================================
@@ -103,6 +104,13 @@ static void w25_sort_kv_stable(SortKeySv *a, SortKeySv *tmp, uint32_t n, int des
     if (src != a) memcpy(a, src, (size_t)n * sizeof(SortKeySv));
 }
 
+static inline int w25_finite_number(const uint8_t *cage, uint32_t sv, double *out) {
+    if ((sv & STAG_MASK) == STAG_SMI) { *out = (double)((int32_t)sv >> 3); return 1; }
+    if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
+    memcpy(out, cage + (sv & ~7u) + 8, 8);
+    return isfinite(*out);
+}
+
 /*
  * Check whether comparator bytecode `bc` is one of the verified zero-side-effect numeric
  * comparators (`a - b`, `b - a`, `a.p - b.p`, `b.p - a.p`, or `({p:a}, {p:b}) => b - a`).
@@ -142,31 +150,46 @@ int ibex_try_array_sort_specialized_fast(
         }
     }
 
+    /* The same comparators on `PackedValues` holding only finite numbers. */
+    if (ek == 1u && alen <= 1024u && bc[0] == OP_SUB && bc[4] == OP_RET && bc[1] == bc[5]
+        && bc[2] <= 1u && bc[3] <= 1u && bc[2] != bc[3]) {
+        uint32_t *sp = (uint32_t *)(cage + st_off + 16);
+        SortKeySv buf_a[1024], buf_b[1024];
+        for (uint32_t i = 0u; i < alen; i++) {
+            if (!w25_finite_number(cage, sp[i], &buf_a[i].key)) return 0;
+            buf_a[i].sv = sp[i];
+        }
+        w25_sort_kv_stable(buf_a, buf_b, alen, bc[2] == 1u);
+        for (uint32_t i = 0u; i < alen; i++) sp[i] = buf_a[i].sv;
+        *out_res = arr_v;
+        return 1;
+    }
+
     /* Pattern 2: `(a, b) => a.p - b.p`, `(a, b) => b.p - a.p`, or `({p: a}, {p: b}) => b - a`
-     * on homogeneous-shape `PackedValues` (`ek == 1u`) using already-warmed `PIC_OWN_INLINE` IC! */
-    if (ek == 1u && alen <= 1024u && cfm->ics != NULL) {
+     * on homogeneous-shape `PackedValues` (`ek == 1u`). */
+    if (ek == 1u && alen <= 1024u) {
         uint32_t p = 0u;
         if (bc[p] == OP_REQUIRE_OBJECT && bc[p + 1u] == 0u) p += OP_LEN_REQUIRE_OBJECT;
-        uint8_t r_a = 0xffu, ic_a = 0xffu;
+        uint8_t r_a = 0xffu;
         uint16_t atom_a = 0u;
         if (bc[p] == OP_GET_BY_ID8 && bc[p + 2u] == 0u) {
-            r_a = bc[p + 1u]; atom_a = bc[p + 3u]; ic_a = bc[p + 4u]; p += OP_LEN_GET_BY_ID8;
+            r_a = bc[p + 1u]; atom_a = bc[p + 3u]; p += OP_LEN_GET_BY_ID8;
         } else if (bc[p] == OP_GET_BY_ID && bc[p + 2u] == 0u) {
-            r_a = bc[p + 1u]; atom_a = rd_u16(bc + p + 3u); ic_a = bc[p + 5u]; p += OP_LEN_GET_BY_ID;
+            r_a = bc[p + 1u]; atom_a = rd_u16(bc + p + 3u); p += OP_LEN_GET_BY_ID;
         } else {
             return 0;
         }
         if (bc[p] == OP_REQUIRE_OBJECT && bc[p + 1u] == 1u) p += OP_LEN_REQUIRE_OBJECT;
-        uint8_t r_b = 0xffu, ic_b = 0xffu;
+        uint8_t r_b = 0xffu;
         uint16_t atom_b = 0u;
         if (bc[p] == OP_GET_BY_ID8 && bc[p + 2u] == 1u) {
-            r_b = bc[p + 1u]; atom_b = bc[p + 3u]; ic_b = bc[p + 4u]; p += OP_LEN_GET_BY_ID8;
+            r_b = bc[p + 1u]; atom_b = bc[p + 3u]; p += OP_LEN_GET_BY_ID8;
         } else if (bc[p] == OP_GET_BY_ID && bc[p + 2u] == 1u) {
-            r_b = bc[p + 1u]; atom_b = rd_u16(bc + p + 3u); ic_b = bc[p + 5u]; p += OP_LEN_GET_BY_ID;
+            r_b = bc[p + 1u]; atom_b = rd_u16(bc + p + 3u); p += OP_LEN_GET_BY_ID;
         } else {
             return 0;
         }
-        if (atom_a != atom_b || r_a == r_b || ic_a >= cfm->num_ics || ic_b >= cfm->num_ics) return 0;
+        if (atom_a != atom_b || r_a == r_b) return 0;
         if (bc[p] != OP_SUB || bc[p + 4u] != OP_RET || bc[p + 1u] != bc[p + 5u]) return 0;
         uint8_t lhs = bc[p + 2u], rhs = bc[p + 3u];
         int desc = -1;
@@ -174,23 +197,14 @@ int ibex_try_array_sort_specialized_fast(
         else if (lhs == r_b && rhs == r_a) desc = 1;
         else return 0;
 
-        /* Verify `ic_a` has a warmed `PIC_OWN_INLINE` entry for the shape of element 0. */
         const uint32_t *sp = (const uint32_t *)(cage + st_off + 16);
         uint32_t sv0 = sp[0];
         if (__builtin_expect((sv0 & STAG_MASK) != STAG_OBJECT, 0)) return 0;
         uint64_t h0; memcpy(&h0, cage + (sv0 & ~7u), 8);
         if (__builtin_expect(((uint32_t)h0 & 0xffu) != CELL_OBJECT, 0)) return 0;
         uint32_t sh = (uint32_t)(h0 >> 32);
-        const PicEntry *pe = cfm->ics[ic_a].entries;
-        const PicEntry *hit = NULL;
-        for (int k = 0; k < 4; k++) {
-            if (pe[k].shape_id == sh && (pe[k].kind_epoch & 0xffu) == PIC_OWN_INLINE) {
-                hit = &pe[k];
-                break;
-            }
-        }
-        if (hit == NULL) return 0;
-        uint32_t slot = hit->slot;
+        /* @ref LLP 0019.003#34-array-sorting — look the key up once. A comparator reached only through sort may never fill its cache. */
+        uint32_t slot = ibex_own_data_slot(vm, sh, atom_a);
 
         SortKeySv buf_a[1024], buf_b[1024];
         for (uint32_t i = 0u; i < alen; i++) {
@@ -203,16 +217,7 @@ int ibex_try_array_sort_specialized_fast(
                 || (uint32_t)(ohdr >> 32) != sh
                 || slot >= (om >> 16), 0)) return 0;
             uint32_t fsv; memcpy(&fsv, o + 16 + (size_t)slot * 4u, 4);
-            double kd;
-            if ((fsv & STAG_MASK) == STAG_SMI) {
-                kd = (double)((int32_t)fsv >> 3);
-            } else if ((fsv & STAG_MASK) == STAG_BOXED_DOUBLE) {
-                memcpy(&kd, cage + (fsv & ~7u) + 8, 8);
-                if (__builtin_expect(!isfinite(kd), 0)) return 0;
-            } else {
-                return 0;
-            }
-            buf_a[i].key = kd;
+            if (!w25_finite_number(cage, fsv, &buf_a[i].key)) return 0;
             buf_a[i].sv = sv;
         }
         w25_sort_kv_stable(buf_a, buf_b, alen, desc);
@@ -1054,6 +1059,7 @@ int32_t ibex_jit_array_push(VmState *vm, uint64_t arr_v, uint64_t val_v) {
     return ibex_slow_array_push(vm, arr_v, val_v);
 }
 
+extern int ibex_try_private_brand_init(VmState *vm, uint8_t *cage, uint64_t brand_v, uint64_t target_v, uint64_t *out_val);
 uint64_t ibex_jit_call_builtin(VmState *vm, uint32_t bid, const uint64_t *args, uint32_t argc) {
     uint8_t *cage = vm->cage_base;
     uint64_t br = ETAG_UNDEFINED;
@@ -1070,8 +1076,10 @@ uint64_t ibex_jit_call_builtin(VmState *vm, uint32_t bid, const uint64_t *args, 
         if (__builtin_expect(vm->fast_array_valid_epoch == vm->proto_epoch, 1)) return ETAG_TRUE;
     } else if (bid == BID_TO_PROPERTY_KEY && argc >= 1u) {
         if ((args[0] & PTAG_MASK) != PTAG_OBJECT) return args[0];
-    } else if (bid == BID_PRIVATE_BRAND_GET && argc == 2u) {
-        if (ibex_try_private_brand_get(vm, cage, args[0], args[1], &br)) return br;
+    } else if ((bid == BID_PRIVATE_BRAND_GET || bid == BID_PRIVATE_BRAND_HAS) && argc == 2u) {
+        if (ibex_try_private_brand_get(vm, cage, args[0], args[1], &br)) return bid == BID_PRIVATE_BRAND_GET ? br : ETAG_TRUE;
+    } else if (bid == BID_PRIVATE_BRAND_INIT && argc == 2u) {
+        if (ibex_try_private_brand_init(vm, cage, args[0], args[1], &br)) return br;
     } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 7u) {
         if (ibex_try_object_rest_fast(vm, cage, args, argc, &br)) return br;
     } else if (bid == BID_SET_GENERATOR_PROTO && argc == 1u && vm->fp != NULL) {

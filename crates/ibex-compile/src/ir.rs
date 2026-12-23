@@ -328,6 +328,13 @@ impl Ir {
     }
 
     fn forward_moves(&mut self, temp_start: u16) {
+        let is_temporary_move = |i: &Instruction| {
+            matches!(i, Instruction::Bytes(b)
+                if b.first() == Some(&(Opcode::Mov as u8)) && b[1] as u16 >= temp_start)
+        };
+        if !self.instructions.iter().any(is_temporary_move) {
+            return;
+        }
         let live = self.liveness();
         let mut labels = vec![0; self.labels];
         for (index, instruction) in self.instructions.iter().enumerate() {

@@ -12,7 +12,7 @@ use crate::builtins::BuiltinId;
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_get, array_has, array_push,
     array_set, get_prop_by_atom, get_prop_with_ic, js_strict_eq,
-    put_prop_with_ic, value_to_array_index, write_own_slot,
+    value_to_array_index, write_own_slot,
 };
 use crate::string::value_to_bool;
 use crate::vm::{DEFAULT_FUEL_SLICE, Vm};
@@ -676,10 +676,21 @@ pub unsafe extern "C" fn ibex_array_hof_allowed(state: *mut VmState, bid: u32, l
     let vm = unsafe { vm_from_state(state) };
     vm.deadline.is_none()
         && vm.preempt_check.is_none()
-        && vm.interrupt_handle.is_none()
         && vm.profiler.is_none()
         && (bid != BuiltinId::ArrayMap as u32 || len as usize <= crate::array::MAP_PREFIX)
         && (bid != BuiltinId::ArrayFilter as u32 || len as usize <= crate::array::MAX_DENSE_ARRAY_CAP)
+}
+
+/// The slot where objects of `shape` keep a plain own property, or `u32::MAX`.
+/// Its caller holds heap addresses, so never allocate: a name not yet resolved has no slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_own_data_slot(state: *mut VmState, shape: u32, mod_str_id: u32) -> u32 {
+    let vm = unsafe { vm_from_state(state) };
+    let atom = vm.modules[vm.active_module as usize].mod_str_atoms[mod_str_id as usize];
+    if atom == u32::MAX {
+        return u32::MAX;
+    }
+    vm.shapes.lookup(shape, atom).filter(|d| d.attrs & crate::shape::PROP_ACCESSOR == 0).map_or(u32::MAX, |d| d.slot)
 }
 
 #[unsafe(no_mangle)]
@@ -700,10 +711,10 @@ pub unsafe extern "C" fn ibex_slow_array_hof_result(state: *mut VmState, bid: u3
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_array_hof_charge(state: *mut VmState) {
+pub unsafe extern "C" fn ibex_slow_array_hof_charge(state: *mut VmState, units: u32) {
     let mut vm = unsafe { vm_from_state(state) };
-    // charge_runtime_fuel records DISPATCH_BUDGET on failure.
-    let _ = vm.charge_runtime_fuel(1024);
+    // charge_runtime_fuel polls the host, and records DISPATCH_BUDGET on failure.
+    let _ = vm.charge_runtime_fuel(u64::from(units));
 }
 
 #[unsafe(no_mangle)]
@@ -1021,9 +1032,12 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
     };
     vm.slow_stats.record_put_by_id(atom);
     #[cfg(feature = "host-source-text")]
-    if let Some(status) = source_put::by_id(vm, Value(obj_raw), atom, Value(val_raw)) {
-        return status;
-    }
+    let strict = match source_put::by_id(vm, Value(obj_raw), atom, Value(val_raw)) {
+        Ok(strict) => strict,
+        Err(status) => return status,
+    };
+    #[cfg(not(feature = "host-source-text"))]
+    let strict = true;
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
     let saved = vm.push_root(Value(obj_raw));
     // @ref LLP 0037.000#36 — growing the root stack can exhaust the heap.
@@ -1043,7 +1057,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
     });
     let res = crate::object::set_property_for_dispatch(
         vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref },
-        true, unsafe { setter.as_mut() },
+        strict, unsafe { setter.as_mut() },
     );
     let live_obj = vm.root_at(saved).raw();
     vm.pop_roots(saved);
@@ -1206,9 +1220,12 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
     vm.slow_stats.put_by_val += 1;
     let (obj, key, val) = (Value(obj_raw), Value(key_raw), Value(val_raw));
     #[cfg(feature = "host-source-text")]
-    if let Some(status) = source_put::by_value(vm, obj, key, val) {
-        return status;
-    }
+    let strict = match source_put::by_value(vm, obj, key, val) {
+        Ok(strict) => strict,
+        Err(status) => return status,
+    };
+    #[cfg(not(feature = "host-source-text"))]
+    let strict = true;
     if obj.is_null() || obj.is_undefined() {
         let err = vm.make_type_error("Cannot set properties of null or undefined");
         set_throw(vm, err);
@@ -1217,14 +1234,14 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if key.is_number() && let Some(err) = crate::modules_rt::fast_put_by_val_i16(vm, obj, hdr, key, val) { return err; }
+        if key.is_number() && let Some(err) = crate::modules_rt::fast_put_by_val_i16(vm, obj, hdr, key, val, strict) { return err; }
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
                 let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
                 let atom = crate::collections::prop_key_to_atom(vm, key);
                 if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() { vm.state.status = DISPATCH_OOM; return 1; }
                 let mut tmp = Pic4::default();
-                return match put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
+                return match crate::object::set_property(vm, obj, atom, val, Some(&mut tmp), strict) {
                     Ok(()) => {
                         if vm.shapes.proto_epoch == epoch_before {
                             crate::pic_cache::record_by_val_put_from_pic(vm, sh, key_ptr, atom, hdr.aux() as u32, tmp.entries[0]);
@@ -1235,13 +1252,13 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
                 };
             }
             Some(CellKind::Object) if key.is_symbol() => {
-                if let Some(res) = crate::fast_paths::fast_put_by_val_symbol(vm, obj, hdr, key, val) {
+                if let Some(res) = crate::fast_paths::fast_put_by_val_symbol(vm, obj, hdr, key, val, strict) {
                     return match res { Ok(()) => 0, Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 } };
                 }
             }
             Some(CellKind::Object) => {
                 if let Some(idx) = crate::fast_paths::value_as_u32_idx(key)
-                    && let Some(res) = crate::fast_paths::fast_put_by_val_obj_num(vm, obj, hdr, idx, val)
+                    && let Some(res) = crate::fast_paths::fast_put_by_val_obj_num(vm, obj, hdr, idx, val, strict)
                 {
                     return match res { Ok(()) => 0, Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 } };
                 }
@@ -1308,7 +1325,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
     };
     let obj_live = scope.get(h_obj);
     let val_live = scope.get(h_val);
-    match put_prop_with_ic(scope.vm(), obj_live, atom, val_live, None) {
+    match crate::object::set_property(scope.vm(), obj_live, atom, val_live, None, strict) {
         Ok(()) => 0,
         Err(exc) => {
             if scope.vm_ref().state.status != DISPATCH_OOM {

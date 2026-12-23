@@ -460,6 +460,9 @@ pub fn builtin_array_shift(vm: &mut Vm, this_val: Value) -> Result<Value, Value>
 }
 
 pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(len) = crate::array_bulk::unshift(vm, this_val, args)? {
+        return Ok(len);
+    }
     let mut scope = vm.root_scope();
     let h_args = scope.root_slice(args);
     let this_val = require_coercible(scope.vm(), this_val, "unshift")?;
@@ -573,6 +576,11 @@ pub fn builtin_array_splice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Res
     let ins_count = args.len().saturating_sub(2) as u64;
     if (len - del_count).saturating_add(ins_count) > MAX_SAFE_INT {
         return Err(scope.vm().make_type_error("Array length exceeds 2^53 - 1"));
+    }
+    let tv = scope.get(h_this);
+    let items: Vec<Value> = (2..args.len()).map(|i| scope.slice_get(h_args, i)).collect();
+    if let Some(removed) = crate::array_bulk::splice(scope.vm(), tv, start, del_count, &items)? {
+        return Ok(removed);
     }
     let tv = scope.get(h_this);
     let removed = crate::es2024_wave2::array_species_create(scope.vm(), tv, del_count)?;
@@ -1111,6 +1119,9 @@ pub fn builtin_array_reduce(
 }
 
 pub fn builtin_array_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    if crate::array_bulk::reverse(vm, this_val)? {
+        return Ok(this_val);
+    }
     let this_val = require_coercible(vm, this_val, "reverse")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);

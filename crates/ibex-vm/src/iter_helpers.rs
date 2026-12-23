@@ -8,7 +8,7 @@
 //!
 //! @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — ES2025 Iterator & Iterator Helpers
 
-use crate::collections::collections_builtins::iter_close_abrupt;
+use crate::collections::collections_builtins::{is_native_op, iter_close_abrupt};
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_number;
 use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, symbol_to_prop_key};
@@ -74,13 +74,20 @@ const K_HELPER_PROTO: &str = "\0@iter_helper_proto";
 const K_WRAP_PROTO: &str = "\0@iter_wrap_proto";
 // Helper / wrapper instance internal slots:
 const K_IH_STATE: &str = "\0@ih_state"; // 0=suspendedStart, 1=suspendedYield, 2=executing, 3=completed
-const K_IH_KIND: &str = "\0@ih_kind"; // 1=map, 2=filter, 3=take, 4=drop, 5=flatMap
-const K_IH_ITER: &str = "\0@ih_iter";
-const K_IH_NEXT: &str = "\0@ih_next";
-const K_IH_ARG: &str = "\0@ih_arg";
-const K_IH_COUNTER: &str = "\0@ih_counter";
-const K_IH_INNER_ITER: &str = "\0@ih_inner_iter";
-const K_IH_INNER_NEXT: &str = "\0@ih_inner_next";
+// The rest of a helper's state follows it in this order: `alloc_helper_obj` adds them to a new
+// object, and no script can name them, so they keep the first eight slots.
+const HELPER_KEYS: [&str; 8] = [
+    K_IH_STATE, "\0@ih_kind", "\0@ih_iter", "\0@ih_next", "\0@ih_arg", "\0@ih_counter",
+    "\0@ih_inner_iter", "\0@ih_inner_next",
+];
+const IH_STATE: u32 = 0;
+const IH_KIND: u32 = 1; // 1=map, 2=filter, 3=take, 4=drop, 5=flatMap
+const IH_ITER: u32 = 2;
+const IH_NEXT: u32 = 3;
+const IH_ARG: u32 = 4;
+const IH_COUNTER: u32 = 5;
+const IH_INNER_ITER: u32 = 6;
+const IH_INNER_NEXT: u32 = 7;
 const K_WRAP_ITER: &str = "\0@iw_iter";
 const K_WRAP_NEXT: &str = "\0@iw_next";
 
@@ -349,8 +356,32 @@ fn get_iterator_flattenable(
     Ok((it_live, next_fn))
 }
 
-/// `IteratorStep`: call `next` and read `done`. Returns the result object, or `None` when done.
-fn iter_step(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, Value> {
+thread_local! {
+    /// Helpers now running inside one another on this thread's stack.
+    static NESTED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — limit nested helpers
+/// A chain steps and closes its source on the native stack, so bound how long it can get.
+/// Unoptimized frames take over half an 8 MiB stack at 1,000, so 500 is the limit without a host check.
+fn nested<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> Result<T, Value>) -> Result<T, Value> {
+    let depth = NESTED.get();
+    if depth % 16 == 15 && vm.native_stack_low().unwrap_or(depth >= 500) {
+        return Err(vm.make_range_error("Maximum call stack size exceeded"));
+    }
+    NESTED.set(depth + 1);
+    let result = f(vm);
+    NESTED.set(depth);
+    result
+}
+
+/// Whether `next_fn` ends the iteration. Never read the `value` of a script's result (`drop`).
+fn iter_step_done(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<bool, Value> {
+    if is_native_op(vm, next_fn, BuiltinId::IteratorNext, 0)
+        || is_native_op(vm, next_fn, BuiltinId::IteratorHelperOp, IH_OP_HELPER_NEXT)
+    {
+        return Ok(iter_step_value(vm, iter, next_fn)?.is_none());
+    }
     if !is_callable(vm, next_fn) {
         return Err(vm.make_type_error("Iterator next is not callable"));
     }
@@ -358,28 +389,19 @@ fn iter_step(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, 
     if !res.is_object() {
         return Err(vm.make_type_error("Iterator result is not an object"));
     }
-    let r_res = vm.push_root(res);
-    let done_v = get_prop_result(vm, vm.root_at(r_res), vm.wk.done, None)
-        .inspect_err(|_| vm.pop_roots(r_res))?;
-    let res_live = vm.root_at(r_res);
-    vm.pop_roots(r_res);
-    if unsafe { value_to_bool(vm.heap.cage_base(), done_v) } {
-        return Ok(None);
-    }
-    Ok(Some(res_live))
+    let done_v = get_prop_result(vm, res, vm.wk.done, None)?;
+    Ok(unsafe { value_to_bool(vm.heap.cage_base(), done_v) })
 }
 
-/// `IteratorStep` for results whose `value` must not be read (`drop`). Returns `true` when done.
-fn iter_step_done(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<bool, Value> {
-    Ok(iter_step(vm, iter, next_fn)?.is_none())
-}
-
-/// `IteratorStepValue`.
+/// `IteratorStepValue`, reading a helper's next value without a result object for it.
 fn iter_step_value(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, Value> {
-    let Some(res) = iter_step(vm, iter, next_fn)? else {
-        return Ok(None);
-    };
-    Ok(Some(get_prop_result(vm, res, vm.wk.value, None)?))
+    if is_native_op(vm, next_fn, BuiltinId::IteratorHelperOp, IH_OP_HELPER_NEXT) {
+        return step_iterator_helper(vm, iter);
+    }
+    if !is_callable(vm, next_fn) {
+        return Err(vm.make_type_error("Iterator next is not callable"));
+    }
+    crate::collections::collections_builtins::iter_step_value(vm, iter, next_fn)
 }
 
 fn iter_close_normal(vm: &mut Vm, iter: Value) -> Result<(), Value> {
@@ -393,6 +415,11 @@ fn iter_close_normal(vm: &mut Vm, iter: Value) -> Result<(), Value> {
     if !is_callable(vm, ret_fn) {
         vm.pop_roots(r_it);
         return Err(vm.make_type_error("Iterator return is not callable"));
+    }
+    if is_native_op(vm, ret_fn, BuiltinId::IteratorHelperOp, IH_OP_HELPER_RETURN) {
+        let iter = vm.root_at(r_it);
+        vm.pop_roots(r_it);
+        return nested(vm, |vm| return_iterator_helper(vm, iter)).map(drop);
     }
     let res = vm
         .call_value(ret_fn, vm.root_at(r_it), &[])
@@ -421,16 +448,16 @@ fn alloc_helper_obj(
         vm.make_range_error("Out of memory")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    for (key, val) in [
-        (K_IH_STATE, Value::from_f64(STATE_SUSPENDED_START)),
-        (K_IH_KIND, Value::from_f64(kind as f64)),
-        (K_IH_ITER, vm.root_at(saved)),
-        (K_IH_NEXT, vm.root_at(r_nxt)),
-        (K_IH_ARG, vm.root_at(r_arg)),
-        (K_IH_COUNTER, Value::from_f64(counter)),
-        (K_IH_INNER_ITER, Value::UNDEFINED),
-        (K_IH_INNER_NEXT, Value::UNDEFINED),
-    ] {
+    for (i, key) in HELPER_KEYS.into_iter().enumerate() {
+        let val = match i as u32 {
+            IH_STATE => Value::from_f64(STATE_SUSPENDED_START),
+            IH_KIND => Value::from_f64(kind as f64),
+            IH_ITER => vm.root_at(saved),
+            IH_NEXT => vm.root_at(r_nxt),
+            IH_ARG => vm.root_at(r_arg),
+            IH_COUNTER => Value::from_f64(counter),
+            _ => Value::UNDEFINED,
+        };
         let a = vm.roots.atoms.intern_internal(key);
         let op = vm.root_at(r_obj).as_ptr().unwrap();
         put_own_prop_unchecked(vm, op, a, val).map_err(|_| {
@@ -454,6 +481,18 @@ fn set_internal(vm: &mut Vm, obj: Value, key: &str, val: Value) -> Result<(), Va
     let a = vm.roots.atoms.intern_internal(key);
     let p = obj.as_ptr().unwrap();
     put_own_prop_unchecked(vm, p, a, val).map_err(|_| vm.make_range_error("Out of memory"))
+}
+
+/// Read one of [`HELPER_KEYS`] from an object `require_helper_brand` accepted.
+#[inline]
+fn get_slot(vm: &Vm, helper: Value, slot: u32) -> Value {
+    crate::object::read_own_slot(vm, helper.as_ptr().unwrap(), slot)
+}
+
+#[inline]
+fn set_slot(vm: &mut Vm, helper: Value, slot: u32, val: Value) -> Result<(), Value> {
+    crate::object::write_own_slot(vm, helper.as_ptr().unwrap(), slot, val)
+        .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
 fn require_helper_brand(vm: &mut Vm, this: Value) -> Result<(), Value> {
@@ -492,11 +531,15 @@ fn require_wrap_brand(vm: &mut Vm, this: Value) -> Result<(), Value> {
     Ok(())
 }
 
-#[inline(never)]
-fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Option<Value>, Value> {
     require_helper_brand(vm, this)?;
+    nested(vm, |vm| resume_iterator_helper(vm, this))
+}
+
+#[inline(never)]
+fn resume_iterator_helper(vm: &mut Vm, this: Value) -> Result<Option<Value>, Value> {
     let saved = vm.push_root(this);
-    let state = get_internal(vm, vm.root_at(saved), K_IH_STATE)
+    let state = get_slot(vm, vm.root_at(saved), IH_STATE)
         .as_f64()
         .unwrap_or(STATE_COMPLETED);
     if state == STATE_EXECUTING {
@@ -505,37 +548,40 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     }
     if state == STATE_COMPLETED {
         vm.pop_roots(saved);
-        return make_iter_result_obj(vm, Value::UNDEFINED, true);
+        return Ok(None);
     }
-    set_internal(vm, vm.root_at(saved), K_IH_STATE, Value::from_f64(STATE_EXECUTING))
+    set_slot(vm, vm.root_at(saved), IH_STATE, Value::from_f64(STATE_EXECUTING))
         .inspect_err(|_| vm.pop_roots(saved))?;
 
-    let kind = get_internal(vm, vm.root_at(saved), K_IH_KIND)
+    let kind = get_slot(vm, vm.root_at(saved), IH_KIND)
         .as_f64()
         .unwrap_or(0.0) as u32;
 
     let result: Result<Option<Value>, Value> = match kind {
         IH_OP_MAP => {
-            let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-            let next_fn = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
-            let mapper = get_internal(vm, vm.root_at(saved), K_IH_ARG);
-            let cnt = get_internal(vm, vm.root_at(saved), K_IH_COUNTER)
+            let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
+            let next_fn = get_slot(vm, vm.root_at(saved), IH_NEXT);
+            let cnt = get_slot(vm, vm.root_at(saved), IH_COUNTER)
                 .as_f64()
                 .unwrap_or(0.0);
             match iter_step_value(vm, iter, next_fn) {
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),
                 Ok(Some(v)) => {
-                    let _ = set_internal(
+                    let r_val = vm.push_root(v);
+                    let _ = set_slot(
                         vm,
                         vm.root_at(saved),
-                        K_IH_COUNTER,
+                        IH_COUNTER,
                         Value::from_f64(cnt + 1.0),
                     );
+                    // Stepping can move the callback. Read it now, not before.
+                    let mapper = get_slot(vm, vm.root_at(saved), IH_ARG);
+                    let v = vm.root_at(r_val);
                     match vm.call_value(mapper, Value::UNDEFINED, &[v, Value::from_f64(cnt)]) {
                         Ok(mapped) => Ok(Some(mapped)),
                         Err(e) => {
-                            let it_live = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                            let it_live = get_slot(vm, vm.root_at(saved), IH_ITER);
                             Err(iter_close_abrupt(vm, it_live, e))
                         }
                     }
@@ -545,10 +591,9 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
         IH_OP_FILTER => {
             let mut skips = 0u32;
             loop {
-                let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-                let next_fn = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
-                let pred = get_internal(vm, vm.root_at(saved), K_IH_ARG);
-                let cnt = get_internal(vm, vm.root_at(saved), K_IH_COUNTER)
+                let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
+                let next_fn = get_slot(vm, vm.root_at(saved), IH_NEXT);
+                let cnt = get_slot(vm, vm.root_at(saved), IH_COUNTER)
                     .as_f64()
                     .unwrap_or(0.0);
                 let val = match iter_step_value(vm, iter, next_fn) {
@@ -557,12 +602,13 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                     Ok(Some(v)) => v,
                 };
                 let r_val = vm.push_root(val);
-                let _ = set_internal(
+                let _ = set_slot(
                     vm,
                     vm.root_at(saved),
-                    K_IH_COUNTER,
+                    IH_COUNTER,
                     Value::from_f64(cnt + 1.0),
                 );
+                let pred = get_slot(vm, vm.root_at(saved), IH_ARG);
                 let keep = match vm.call_value(
                     pred,
                     Value::UNDEFINED,
@@ -571,7 +617,7 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                     Ok(b) => unsafe { value_to_bool(vm.heap.cage_base(), b) },
                     Err(e) => {
                         vm.pop_roots(r_val);
-                        let it_live = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                        let it_live = get_slot(vm, vm.root_at(saved), IH_ITER);
                         break Err(iter_close_abrupt(vm, it_live, e));
                     }
                 };
@@ -587,30 +633,30 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             }
         }
         IH_OP_TAKE => {
-            let rem = get_internal(vm, vm.root_at(saved), K_IH_COUNTER)
+            let rem = get_slot(vm, vm.root_at(saved), IH_COUNTER)
                 .as_f64()
                 .unwrap_or(0.0);
             if rem == 0.0 {
-                let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
                 match iter_close_normal(vm, iter) {
                     Ok(()) => Ok(None),
                     Err(e) => Err(e),
                 }
             } else {
                 let next_rem = if rem.is_infinite() { rem } else { rem - 1.0 };
-                let _ = set_internal(
+                let _ = set_slot(
                     vm,
                     vm.root_at(saved),
-                    K_IH_COUNTER,
+                    IH_COUNTER,
                     Value::from_f64(next_rem),
                 );
-                let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-                let next_fn = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
+                let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
+                let next_fn = get_slot(vm, vm.root_at(saved), IH_NEXT);
                 iter_step_value(vm, iter, next_fn)
             }
         }
         IH_OP_DROP => {
-            let mut rem = get_internal(vm, vm.root_at(saved), K_IH_COUNTER)
+            let mut rem = get_slot(vm, vm.root_at(saved), IH_COUNTER)
                 .as_f64()
                 .unwrap_or(0.0);
             let mut err_or_done: Option<Result<Option<Value>, Value>> = None;
@@ -619,9 +665,9 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                 if !rem.is_infinite() {
                     rem -= 1.0;
                 }
-                let _ = set_internal(vm, vm.root_at(saved), K_IH_COUNTER, Value::from_f64(rem));
-                let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-                let next_fn = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
+                let _ = set_slot(vm, vm.root_at(saved), IH_COUNTER, Value::from_f64(rem));
+                let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
+                let next_fn = get_slot(vm, vm.root_at(saved), IH_NEXT);
                 match iter_step_done(vm, iter, next_fn) {
                     Ok(false) => {}
                     Ok(true) => {
@@ -642,49 +688,48 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             if let Some(early) = err_or_done {
                 early
             } else {
-                let iter = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-                let next_fn = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
+                let iter = get_slot(vm, vm.root_at(saved), IH_ITER);
+                let next_fn = get_slot(vm, vm.root_at(saved), IH_NEXT);
                 iter_step_value(vm, iter, next_fn)
             }
         }
         IH_OP_FLAT_MAP => {
             let mut spins = 0u32;
             loop {
-                let inner_it = get_internal(vm, vm.root_at(saved), K_IH_INNER_ITER);
+                let inner_it = get_slot(vm, vm.root_at(saved), IH_INNER_ITER);
                 if !inner_it.is_undefined() {
-                    let inner_nxt = get_internal(vm, vm.root_at(saved), K_IH_INNER_NEXT);
+                    let inner_nxt = get_slot(vm, vm.root_at(saved), IH_INNER_NEXT);
                     match iter_step_value(vm, inner_it, inner_nxt) {
                         Ok(Some(v)) => break Ok(Some(v)),
                         Ok(None) => {
-                            let _ = set_internal(
+                            let _ = set_slot(
                                 vm,
                                 vm.root_at(saved),
-                                K_IH_INNER_ITER,
+                                IH_INNER_ITER,
                                 Value::UNDEFINED,
                             );
-                            let _ = set_internal(
+                            let _ = set_slot(
                                 vm,
                                 vm.root_at(saved),
-                                K_IH_INNER_NEXT,
+                                IH_INNER_NEXT,
                                 Value::UNDEFINED,
                             );
                         }
                         Err(e) => {
-                            let _ = set_internal(
+                            let _ = set_slot(
                                 vm,
                                 vm.root_at(saved),
-                                K_IH_INNER_ITER,
+                                IH_INNER_ITER,
                                 Value::UNDEFINED,
                             );
-                            let outer = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                            let outer = get_slot(vm, vm.root_at(saved), IH_ITER);
                             break Err(iter_close_abrupt(vm, outer, e));
                         }
                     }
                 }
-                let outer_it = get_internal(vm, vm.root_at(saved), K_IH_ITER);
-                let outer_nxt = get_internal(vm, vm.root_at(saved), K_IH_NEXT);
-                let mapper = get_internal(vm, vm.root_at(saved), K_IH_ARG);
-                let cnt = get_internal(vm, vm.root_at(saved), K_IH_COUNTER)
+                let outer_it = get_slot(vm, vm.root_at(saved), IH_ITER);
+                let outer_nxt = get_slot(vm, vm.root_at(saved), IH_NEXT);
+                let cnt = get_slot(vm, vm.root_at(saved), IH_COUNTER)
                     .as_f64()
                     .unwrap_or(0.0);
                 let val = match iter_step_value(vm, outer_it, outer_nxt) {
@@ -692,30 +737,34 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                     Err(e) => break Err(e),
                     Ok(Some(v)) => v,
                 };
-                let _ = set_internal(
+                let r_val = vm.push_root(val);
+                let _ = set_slot(
                     vm,
                     vm.root_at(saved),
-                    K_IH_COUNTER,
+                    IH_COUNTER,
                     Value::from_f64(cnt + 1.0),
                 );
+                let mapper = get_slot(vm, vm.root_at(saved), IH_ARG);
+                let val = vm.root_at(r_val);
+                vm.pop_roots(r_val);
                 let mapped = match vm.call_value(mapper, Value::UNDEFINED, &[val, Value::from_f64(cnt)]) {
                     Ok(v) => v,
                     Err(e) => {
-                        let outer = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                        let outer = get_slot(vm, vm.root_at(saved), IH_ITER);
                         break Err(iter_close_abrupt(vm, outer, e));
                     }
                 };
                 let (new_in_it, new_in_nxt) = match get_iterator_flattenable(vm, mapped, false) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        let outer = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+                        let outer = get_slot(vm, vm.root_at(saved), IH_ITER);
                         break Err(iter_close_abrupt(vm, outer, e));
                     }
                 };
                 let r_ii = vm.push_root(new_in_it);
                 let r_in = vm.push_root(new_in_nxt);
-                let _ = set_internal(vm, vm.root_at(saved), K_IH_INNER_ITER, vm.root_at(r_ii));
-                let _ = set_internal(vm, vm.root_at(saved), K_IH_INNER_NEXT, vm.root_at(r_in));
+                let _ = set_slot(vm, vm.root_at(saved), IH_INNER_ITER, vm.root_at(r_ii));
+                let _ = set_slot(vm, vm.root_at(saved), IH_INNER_NEXT, vm.root_at(r_in));
                 vm.pop_roots(r_ii);
                 spins += 1;
                 if (spins & 63) == 0 && vm.charge_runtime_fuel(4).is_err() {
@@ -729,31 +778,31 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     match result {
         Ok(Some(v)) => {
             let r_v = vm.push_root(v);
-            let _ = set_internal(
+            let _ = set_slot(
                 vm,
                 vm.root_at(saved),
-                K_IH_STATE,
+                IH_STATE,
                 Value::from_f64(STATE_SUSPENDED_YIELD),
             );
             let v_live = vm.root_at(r_v);
             vm.pop_roots(saved);
-            make_iter_result_obj(vm, v_live, false)
+            Ok(Some(v_live))
         }
         Ok(None) => {
-            let _ = set_internal(
+            let _ = set_slot(
                 vm,
                 vm.root_at(saved),
-                K_IH_STATE,
+                IH_STATE,
                 Value::from_f64(STATE_COMPLETED),
             );
             vm.pop_roots(saved);
-            make_iter_result_obj(vm, Value::UNDEFINED, true)
+            Ok(None)
         }
         Err(e) => {
-            let _ = set_internal(
+            let _ = set_slot(
                 vm,
                 vm.root_at(saved),
-                K_IH_STATE,
+                IH_STATE,
                 Value::from_f64(STATE_COMPLETED),
             );
             vm.pop_roots(saved);
@@ -766,7 +815,7 @@ fn step_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
 fn return_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     require_helper_brand(vm, this)?;
     let saved = vm.push_root(this);
-    let state = get_internal(vm, vm.root_at(saved), K_IH_STATE)
+    let state = get_slot(vm, vm.root_at(saved), IH_STATE)
         .as_f64()
         .unwrap_or(STATE_COMPLETED);
     if state == STATE_EXECUTING {
@@ -785,21 +834,22 @@ fn return_iterator_helper(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     } else {
         STATE_COMPLETED
     };
-    let _ = set_internal(vm, vm.root_at(saved), K_IH_STATE, Value::from_f64(closing_state));
-    let inner_it = get_internal(vm, vm.root_at(saved), K_IH_INNER_ITER);
-    let _ = set_internal(vm, vm.root_at(saved), K_IH_INNER_ITER, Value::UNDEFINED);
-    let _ = set_internal(vm, vm.root_at(saved), K_IH_INNER_NEXT, Value::UNDEFINED);
-    let outer_it = get_internal(vm, vm.root_at(saved), K_IH_ITER);
+    let _ = set_slot(vm, vm.root_at(saved), IH_STATE, Value::from_f64(closing_state));
+    let inner_it = get_slot(vm, vm.root_at(saved), IH_INNER_ITER);
+    let r_inner = vm.push_root(inner_it);
+    let _ = set_slot(vm, vm.root_at(saved), IH_INNER_ITER, Value::UNDEFINED);
+    let _ = set_slot(vm, vm.root_at(saved), IH_INNER_NEXT, Value::UNDEFINED);
+    let outer_it = get_slot(vm, vm.root_at(saved), IH_ITER);
     let r_outer = vm.push_root(outer_it);
     let res = if !inner_it.is_undefined()
-        && let Err(e) = iter_close_normal(vm, inner_it)
+        && let Err(e) = iter_close_normal(vm, vm.root_at(r_inner))
     {
         Err(iter_close_abrupt(vm, vm.root_at(r_outer), e))
     } else {
         iter_close_normal(vm, vm.root_at(r_outer))
     };
     let r_res = vm.push_root(res.err().unwrap_or(Value::UNDEFINED));
-    let _ = set_internal(vm, vm.root_at(saved), K_IH_STATE, Value::from_f64(STATE_COMPLETED));
+    let _ = set_slot(vm, vm.root_at(saved), IH_STATE, Value::from_f64(STATE_COMPLETED));
     let err = vm.root_at(r_res);
     vm.pop_roots(saved);
     if res.is_err() {
@@ -1110,8 +1160,11 @@ pub fn builtin_iterator_helper_op(
             vm.pop_roots(saved);
             out
         }
-        IH_OP_HELPER_NEXT => step_iterator_helper(vm, this),
-        IH_OP_HELPER_RETURN => return_iterator_helper(vm, this),
+        IH_OP_HELPER_NEXT => match step_iterator_helper(vm, this)? {
+            Some(v) => make_iter_result_obj(vm, v, false),
+            None => make_iter_result_obj(vm, Value::UNDEFINED, true),
+        },
+        IH_OP_HELPER_RETURN => nested(vm, |vm| return_iterator_helper(vm, this)),
         IH_OP_WRAP_NEXT => {
             require_wrap_brand(vm, this)?;
             let it = get_internal(vm, this, K_WRAP_ITER);

@@ -375,7 +375,7 @@ mod tests {
             let before = vm.heap.major_gcs;
             let [obj, rhs] = roots.map(|r| vm.root_at(r));
             let hdr = unsafe { *vm.heap.ptr_to_raw(obj.as_ptr().unwrap()).cast::<CellHeader>() };
-            let result = crate::fast_paths::fast_put_by_val_symbol(&mut vm, obj, hdr, key, rhs).unwrap();
+            let result = crate::fast_paths::fast_put_by_val_symbol(&mut vm, obj, hdr, key, rhs, true).unwrap();
             assert_eq!(vm.heap.major_gcs, before + 1);
             if keep_live {
                 assert!(result.is_err() && vm.memory_exhausted());

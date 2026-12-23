@@ -74,7 +74,10 @@ pub(crate) fn scalar_replace_dead_literals(
     }
 
     let count = ir.instructions.len();
-    if count == 0 {
+    let literal = |i: &Instruction| {
+        matches!(i, Instruction::Bytes(b) if b.first() == Some(&(Opcode::NewObjectWithBuffer as u8)))
+    };
+    if !ir.instructions.iter().any(literal) {
         return;
     }
     let live = ir.liveness();
@@ -734,18 +737,16 @@ pub(crate) fn fuse_upval_runs(ir: &mut Ir) {
 }
 
 pub(crate) fn peephole(ir: &mut Ir, temp_start: u16) {
-    let live = ir.liveness();
+    // Liveness of the current instructions, computed when a pass first needs it.
+    let mut live = None;
+    let mut changed = false;
     for i in 1..ir.instructions.len() {
-        let (before, after) = ir.instructions.split_at_mut(i);
-        let Instruction::Bytes(mov) = &mut after[0] else {
+        let [Instruction::Bytes(producer), Instruction::Bytes(mov)] = &ir.instructions[i - 1..=i] else {
             continue;
         };
         if mov.first() != Some(&(Opcode::Mov as u8)) || (mov[2] as u16) < temp_start {
             continue;
         }
-        let Instruction::Bytes(producer) = &mut before[i - 1] else {
-            continue;
-        };
         if producer.is_empty() || producer[1] != mov[2] {
             continue;
         }
@@ -753,13 +754,18 @@ pub(crate) fn peephole(ir: &mut Ir, temp_start: u16) {
         if write != Some(1) || reads.contains(&1) {
             continue;
         }
-        if live.get(i + 1).is_some_and(|l| l.contains(mov[2])) {
+        let (dst, src) = (mov[1], mov[2]);
+        let live = live.get_or_insert_with(|| ir.liveness());
+        if live.get(i + 1).is_some_and(|l| l.contains(src)) {
             continue;
         }
-        producer[1] = mov[1];
-        mov.clear();
+        if let Instruction::Bytes(producer) = &mut ir.instructions[i - 1] {
+            producer[1] = dst;
+        }
+        ir.instructions[i] = Instruction::Bytes(Vec::new());
+        changed = true;
     }
-    let live = ir.liveness();
+    let live = live.filter(|_| !changed).unwrap_or_else(|| ir.liveness());
     for i in 0..ir.instructions.len() {
         let Instruction::Bytes(b) = &mut ir.instructions[i] else {
             continue;

@@ -7,8 +7,8 @@
 //! - On Unix, holds an `fstat`-validated directory FD (`O_DIRECTORY | O_NOFOLLOW`, owned by
 //!   `geteuid()`, mode `& 0o077 == 0`) and performs all reads, exclusive temp creates
 //!   (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`), `renameat`, and `unlinkat` relative to `dirfd`.
-//! - Once-per-process full cryptographic SHA-256 of `std::env::current_exe()` prevents stale
-//!   cache reuse across local compiler rebuilds.
+//! - The linker's content digest of the running image, or else a once-per-process SHA-256 of
+//!   `std::env::current_exe()`, prevents stale cache reuse across local compiler rebuilds.
 //! - Binary envelope validates magic, key SHA-256, payload length, and payload SHA-256 on every
 //!   load; corrupt or mismatched entries are unlinked and treated as cache misses.
 
@@ -61,11 +61,63 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Once-per-process cryptographic SHA-256 of the running executable (`LLP 0026.003` §2.2).
-/// Returns `None` (disabling cache) if `current_exe()` cannot be read.
+/// The linker's digest of the main executable's contents, read from the mapped image.
+/// It names the code that is running even if the file has since been replaced.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // The suggested mach2 crate would add a dependency for two symbols.
+fn linked_image_id() -> Option<Vec<u8>> {
+    const LC_UUID: u32 = 0x1b;
+    const MH_EXECUTE: u32 = 2;
+    const HEADER_64: usize = 32;
+    // SAFETY: each image header and its load commands stay mapped and unmodified while the
+    // image is loaded, and the main executable is never unloaded. `sizeofcmds` bounds reads.
+    unsafe {
+        // Inserted libraries can precede the main executable in dyld's list.
+        let base = (0..libc::_dyld_image_count())
+            .map(|i| libc::_dyld_get_image_header(i).cast::<u8>())
+            .find(|p| {
+                !p.is_null()
+                    && p.cast::<u32>().read_unaligned() == 0xfeed_facf
+                    && p.add(12).cast::<u32>().read_unaligned() == MH_EXECUTE
+            })?;
+        let word = |at: usize| base.add(at).cast::<u32>().read_unaligned();
+        let end = HEADER_64 + word(20) as usize;
+        let mut at = HEADER_64;
+        for _ in 0..word(16) {
+            if at + 8 > end {
+                return None;
+            }
+            let size = word(at + 4) as usize;
+            if size < 8 || at + size > end {
+                return None;
+            }
+            if word(at) == LC_UUID && size >= 24 {
+                let id = std::slice::from_raw_parts(base.add(at + 8), 16);
+                return id.iter().any(|&b| b != 0).then(|| id.to_vec());
+            }
+            at += size;
+        }
+    }
+    None
+}
+
+/// ELF build IDs are optional and can be a caller-supplied constant. Hash the file there.
+#[cfg(not(target_os = "macos"))]
+fn linked_image_id() -> Option<Vec<u8>> {
+    None
+}
+
+/// Once-per-process cryptographic identity of the running executable (`LLP 0026.003` §2.2).
+/// Returns `None` (disabling cache) if the image has no digest and cannot be read.
 pub fn exe_fingerprint() -> Option<[u8; 32]> {
     static FP: OnceLock<Option<[u8; 32]>> = OnceLock::new();
     *FP.get_or_init(|| {
+        if let Some(id) = linked_image_id() {
+            let mut h = Sha256Hasher::new();
+            h.update_field(b"image-id");
+            h.update_field(&id);
+            return Some(h.finalize());
+        }
         let exe = std::env::current_exe().ok()?;
         let mut f = std::fs::File::open(exe).ok()?;
         let mut h = Sha256Hasher::new();
@@ -111,6 +163,38 @@ pub fn resolve_cache_dir(no_cache: bool) -> Option<PathBuf> {
         }
         Some(PathBuf::from(home).join(".cache/ibex3/leaf-cache/v1"))
     }
+}
+
+/// The launcher's private directory for compiled source graphs (`LLP 0019.004` §5).
+///
+/// macOS assigns each user a private cache outside `$HOME`, so a grant for files in a home
+/// directory never covers it. Elsewhere it is a sibling of the leaf cache.
+pub fn resolve_source_cache_dir() -> Option<PathBuf> {
+    let leaf = resolve_cache_dir(false);
+    if std::env::var_os("IBEX_LEAF_CACHE_DIR").is_some() {
+        return leaf.map(|dir| dir.join("source"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        if std::env::var_os("IBEX_NO_CACHE").is_some_and(|v| v == "1" || v == "true") {
+            return None;
+        }
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: confstr writes at most `buf.len()` bytes, including the terminator.
+        let len = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_CACHE_DIR,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if len > 1 && len <= buf.len() {
+            buf.truncate(len - 1);
+            return Some(PathBuf::from(std::ffi::OsString::from_vec(buf)).join("ibex3/source-cache/v1"));
+        }
+    }
+    leaf?.parent()?.parent().map(|dir| dir.join("source-cache/v1"))
 }
 
 fn is_safe_entry_name(name: &str) -> bool {
@@ -237,12 +321,16 @@ impl TrustedCacheDir {
     }
 
     pub fn write_envelope(&self, entry_name: &str, key: &[u8; 32], payload: &[u8]) -> bool {
-        let env = encode_envelope(key, payload);
-        let written = self.write_raw(entry_name, &env);
+        let written = self.store_envelope(entry_name, key, payload);
         if written {
             self.maybe_evict();
         }
         written
+    }
+
+    /// Write one entry of a batch. The caller evicts once at the end.
+    pub fn store_envelope(&self, entry_name: &str, key: &[u8; 32], payload: &[u8]) -> bool {
+        self.write_raw(entry_name, &encode_envelope(key, payload))
     }
 
     pub fn remove(&self, entry_name: &str) {
@@ -364,7 +452,7 @@ impl TrustedCacheDir {
         }
     }
 
-    fn maybe_evict(&self) {
+    pub fn maybe_evict(&self) {
         let Ok(rd) = std::fs::read_dir(&self.root) else {
             return;
         };

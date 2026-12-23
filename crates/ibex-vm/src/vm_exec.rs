@@ -266,6 +266,7 @@ impl Vm {
             || prev_active + 1 >= self.roots.frames.len()
             // Each host-to-JS entry consumes native stack, unlike JS frame pushes.
             || self.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
+            || self.nested_rust_depth >= Self::SPREAD_STACK_GUARD.1 && self.native_stack_low() == Some(true)
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
             self.roots.pending_exception = err;
@@ -502,6 +503,23 @@ impl Vm {
         status
     }
 
+    /// Describe the stop while the frames of the entry that caused it are still live.
+    pub(crate) fn record_failed_entry(&mut self, status: i32) {
+        if status == DISPATCH_THROW
+            && (self.last_throw_frames.is_empty()
+                || self.roots.last_throw_exc.raw() != self.state.exception.raw())
+        {
+            let exc = self.state.exception;
+            self.capture_throw_frames(exc);
+        } else if status == DISPATCH_BUDGET && self.last_stop_context.is_none() {
+            let reason = self.classify_budget_stop_reason();
+            self.record_stop_context(reason);
+        } else if status == DISPATCH_OOM && self.last_stop_context.is_none() {
+            let src = self.classify_oom_source();
+            self.record_stop_context(crate::diagnostics::StopReason::Oom(src));
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_entry(
@@ -547,19 +565,7 @@ impl Vm {
             return Ok(RunOutcome::OutOfFuel);
         }
 
-        if status == DISPATCH_THROW
-            && (self.last_throw_frames.is_empty()
-                || self.roots.last_throw_exc.raw() != self.state.exception.raw())
-        {
-            let exc = self.state.exception;
-            self.capture_throw_frames(exc);
-        } else if status == DISPATCH_BUDGET && self.last_stop_context.is_none() {
-            let reason = self.classify_budget_stop_reason();
-            self.record_stop_context(reason);
-        } else if status == DISPATCH_OOM && self.last_stop_context.is_none() {
-            let src = self.classify_oom_source();
-            self.record_stop_context(crate::diagnostics::StopReason::Oom(src));
-        }
+        self.record_failed_entry(status);
 
         self.roots.active_frames = prev_active;
         self.state.entry_fp = prev_entry_fp;

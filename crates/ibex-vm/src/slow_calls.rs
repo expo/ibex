@@ -190,6 +190,99 @@ unsafe extern "C" fn ibex_slow_call_native_dispatch(
     unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) }
 }
 
+#[cfg(ibex_direct_dispatch)]
+impl Vm {
+    /// Bind a finished map of the active module, as `dispatch_bias` would on entry.
+    pub(crate) fn bind_dispatch_window(&mut self) {
+        let Some(m) = self.modules.get(self.active_module as usize) else {
+            return;
+        };
+        let size = m.header.code_len as usize;
+        if let crate::dispatch_map::DispatchMap::Live(words) = &m.dispatch_map
+            && words[0] != 0
+            && let Some(code) = m.bytes.get(m.header.code_off as usize..)
+        {
+            let start = code.as_ptr() as usize;
+            let table = words[1..].as_ptr() as usize;
+            self.state.dispatch_window =
+                [start, size, table.wrapping_sub(start.wrapping_mul(size_of::<usize>()))];
+        }
+    }
+}
+
+/// A caller suspended by a call into another module (lockstep with `dispatch_modules.c`).
+#[repr(C)]
+pub struct ModuleEntry {
+    window: [usize; 3],
+    module: u32,
+    pause: u32,
+}
+
+/// Switch to `module` for a nested call, or return null to use the general entry.
+///
+/// # Safety
+/// The interpreter owns `state`, and `caller` is writable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_enter_module(
+    state: *mut VmState,
+    module: u32,
+    id: u32,
+    caller: *mut ModuleEntry,
+) -> *const crate::abi::FuncExecMeta {
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    // Fuel limits, profiling and stress tests need the complete entry protocol.
+    if vm.state.fuel_remaining_u64 != u64::MAX
+        || vm.profiler.is_some()
+        || vm.heap.gc_stress
+        || vm.memory_exhausted()
+        || vm.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
+        || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1 && vm.native_stack_low() == Some(true)
+    {
+        return core::ptr::null();
+    }
+    let Some(f) = vm.modules.get(module as usize).and_then(|m| m.funcs.get(id as usize)) else {
+        return core::ptr::null();
+    };
+    if f.code.is_null() || f.aot_fn.is_some() || f.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0 {
+        return core::ptr::null();
+    }
+    let f = f as *const _;
+    #[cfg(ibex_direct_dispatch)]
+    let window = vm.state.dispatch_window;
+    #[cfg(not(ibex_direct_dispatch))]
+    let window = [0; 3];
+    let pause = vm.allow_pause_active as u32;
+    unsafe { caller.write(ModuleEntry { window, module: vm.active_module, pause }) };
+    vm.nested_rust_depth += 1;
+    vm.allow_pause_active = false;
+    vm.activate_module(module);
+    #[cfg(ibex_direct_dispatch)]
+    vm.bind_dispatch_window();
+    f
+}
+
+/// Undo [`ibex_enter_module`] once the callee's frame has finished with `status`.
+///
+/// # Safety
+/// The interpreter owns `state`, and `caller` came from the matching entry.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_leave_module(state: *mut VmState, caller: *const ModuleEntry, status: i32) {
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    let caller = unsafe { &*caller };
+    if status != DISPATCH_OK {
+        vm.sync_heap_from_state();
+        vm.record_failed_entry(status);
+    }
+    vm.nested_rust_depth -= 1;
+    vm.allow_pause_active = caller.pause != 0;
+    vm.activate_module(caller.module);
+    // The caller's frame is live, so its module and handler map are too.
+    #[cfg(ibex_direct_dispatch)]
+    {
+        vm.state.dispatch_window = caller.window;
+    }
+}
+
 #[inline]
 unsafe fn unused_result(vm: &mut Vm, dispatch: bool, builtin: BuiltinId) -> bool {
     use std::sync::OnceLock;
@@ -1135,15 +1228,23 @@ impl Vm {
 // @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
 // boundaries. The depth includes unrelated Rust callbacks too. Only hosts
 // that can verify native headroom may go beyond the conservative fallback.
+impl Vm {
+    /// Whether this thread's native stack is nearly used up, if the host can tell.
+    /// Otherwise only the fixed limits apply.
+    #[inline]
+    pub(crate) fn native_stack_low(&self) -> Option<bool> {
+        #[cfg(feature = "host-source-text")]
+        return self.spread_stack_available.map(|available| !available());
+        #[cfg(not(feature = "host-source-text"))]
+        None
+    }
+}
+
 fn spread_stack_exhausted(vm: &Vm) -> bool {
     if vm.nested_rust_depth < Vm::SPREAD_STACK_GUARD.1 {
         return false;
     }
-    #[cfg(feature = "host-source-text")]
-    if let Some(available) = vm.spread_stack_available {
-        return !available();
-    }
-    true
+    vm.native_stack_low().unwrap_or(true)
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.

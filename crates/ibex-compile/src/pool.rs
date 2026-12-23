@@ -72,7 +72,7 @@ impl Hasher for FxHasher {
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pools {
     constants: FxHashMap<u64, u16>,
     objects: usize,
@@ -97,6 +97,12 @@ impl Pools {
     }
     pub fn array(&mut self) -> Result<()> {
         Self::increment(&mut self.arrays, "array templates")
+    }
+
+    /// Take back templates that a function added and the module then dropped.
+    pub fn remove_templates(&mut self, objects: usize, arrays: usize) {
+        self.objects -= objects;
+        self.arrays -= arrays;
     }
 
     fn increment(count: &mut usize, label: &str) -> Result<()> {

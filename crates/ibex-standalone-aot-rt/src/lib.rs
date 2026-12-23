@@ -202,6 +202,15 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         }
     };
 
+    // @ref LLP 0019.003#62-webassembly — a packaged dependency such as
+    // Undici can interpret binary Wasm without a JS loader or compiler.
+    #[cfg(feature = "wasm")]
+    if let Err(e) = ibex_standalone::cli_host::install_wasm(&mut vm) {
+        report_error(&vm, &e);
+        restore_tty_on_exit();
+        return 1;
+    }
+
     if env::var("IBEX_SEAM_STRICT").ok().as_deref() == Some("1") {
         let a_strict = vm.roots.atoms.intern("__ibex_seam_strict");
         let g = vm.roots.intrinsics.global_obj;

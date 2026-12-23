@@ -26,7 +26,7 @@ use crate::{
     lower::Lower,
     opt,
     pool::{FxHashMap, FxHashSet},
-    scope::{Analysis, ModuleExport, Unit},
+    scope::{Analysis, Unit},
 };
 
 /// Maximum UTF-8/WTF-8 byte length of a string literal eligible for constant propagation.
@@ -217,13 +217,6 @@ impl<'a> Analysis<'a> {
         &mut self,
         nodes: &AstNodes<'a>,
     ) -> Result<Vec<(SymbolId, SymbolId)>> {
-        // Record locally exported symbols once for fast lookup during lowering & spilling.
-        for (exp, _) in &self.module_exports {
-            if let ModuleExport::Local { symbol, .. } = exp {
-                self.exported_local_syms.insert(*symbol);
-            }
-        }
-
         // Track scopes tainted by `with` or `eval` (direct call or unresolved `eval` ref).
         // If a `with` statement exists anywhere in the file, bail out conservatively.
         let mut tainted_scopes = FxHashSet::<ScopeId>::default();

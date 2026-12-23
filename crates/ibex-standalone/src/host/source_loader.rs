@@ -95,6 +95,10 @@ pub fn install_command_loader(
 
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
     let command = matches!(kind, Entry::Command);
+    // The last payload is often still in a register at the next collection, so it is
+    // promoted and only a major GC frees it. Do not pay for one per large Buffer.
+    // @ref LLP 0026.001#22-lower-only-the-external_gc_bytes-floor-cratesibex-heapsrcgcrs-gc_snapshotrs — packaged apps keep the lower floor
+    vm.heap.set_external_gc_slack(4 * 1024 * 1024);
     // The compiler names command text after the launch directory as spelled.
     let entry = if command || crate::capabilities::restricted() {
         std::path::absolute(entry)
@@ -107,6 +111,11 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         }
         Err(error)
     }).map_err(|e| VmError::Thrown(e.to_string()))?;
+    if let Some(cache) = CompileCache::host() {
+        NativeState::ensure(vm)
+            .map_err(|_| VmError::Internal("cannot create native host state".into()))?
+            .compile_cache = Some(cache);
+    }
     let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
     let loader = alloc_external_native_fn(vm, "loadSourceFile", module, 0)
         .map_err(|_| VmError::OutOfMemory)?;
@@ -219,6 +228,10 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     });
     vm.pop_roots(root);
     let startup = result?;
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        vm.spread_stack_available = Some(spread_stack_available);
+    }
     // Keep native addons, script contexts, Wasm and string compilers out of inline commands.
     if command {
         return Ok(startup);
@@ -227,10 +240,6 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     #[cfg(feature = "wasm")]
     super::wasm::install(vm)?;
     enable_eval(vm);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        vm.spread_stack_available = Some(spread_stack_available);
-    }
     vm.function_compiler = Some(|vm, src| {
         let mut stack = Vec::new();
         vm.capture_raw_stack(&mut stack);
@@ -251,7 +260,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
 
 // @ref LLP 0019.003#35-large-argument-lists — keep room for error
 // construction and unwinding, even on the smaller main thread stack.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[inline(never)]
 fn spread_stack_available() -> bool {
     thread_local! {
@@ -293,6 +302,17 @@ fn native_stack_bounds() -> Option<(usize, usize)> {
         }
     }
     Some((base.addr(), base.addr().checked_add(size)?))
+}
+
+#[cfg(windows)]
+fn native_stack_bounds() -> Option<(usize, usize)> {
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: the call only writes the two bounds of the calling thread's stack.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    Some((low, high))
 }
 
 pub(super) fn enable_eval(vm: &mut Vm) {

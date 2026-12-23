@@ -769,6 +769,16 @@ pub fn alloc_ta_from_arg(
                 return Ok(out);
             }
             _ => {
+                if !is_bigint_typed_array(kind)
+                    && let Some(numbers) = crate::direct_iter::array_numbers(vm, first)
+                {
+                    let ta = alloc_typed_array(vm, kind, numbers.len())
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    for (i, n) in numbers.into_iter().enumerate() {
+                        typed_array_set_f64(vm, ta, i, n);
+                    }
+                    return Ok(Value::from_object(ta));
+                }
                 let saved = vm.push_root(first);
                 let iter_atom = vm.roots.atoms.intern_symbol(crate::collections::SYM_ITERATOR);
                 let iter_fn = get_prop_result(vm, vm.root_at(saved), iter_atom, None)

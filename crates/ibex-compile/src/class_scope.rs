@@ -325,6 +325,20 @@ impl<'a> Analysis<'a> {
                 self.add_synth(SynthId::ClassPrivate(class_id, slot), owner_fn, true);
             }
 
+            for (elem_idx, element) in c.body.body.iter().enumerate() {
+                if let ClassElement::PropertyDefinition(p) = element
+                    && let Some(init) = &p.value
+                    && let Some(field_fn) = if p.r#static {
+                        static_field_fns.get(&elem_idx).copied()
+                    } else {
+                        init_fn
+                    }
+                {
+                    let span = init.span();
+                    let at = self.field_inits.partition_point(|(s, _)| s.start < span.start);
+                    self.field_inits.insert(at, (span, field_fn));
+                }
+            }
             self.classes.push(ClassInfo {
                 class: c,
                 owner_fn,
@@ -464,14 +478,13 @@ impl<'a> Analysis<'a> {
             }
         }
         if !super_spans.is_empty() {
+            super_spans.sort_unstable();
             for node in nodes.iter() {
                 let AstKind::ObjectExpression(obj) = node.kind() else {
                     continue;
                 };
-                if !super_spans
-                    .iter()
-                    .any(|&pos| obj.span.start <= pos && pos < obj.span.end)
-                {
+                let first = super_spans.partition_point(|&pos| pos < obj.span.start);
+                if super_spans.get(first).is_none_or(|&pos| pos >= obj.span.end) {
                     continue;
                 }
                 let mut method_fns = Vec::new();
@@ -642,6 +655,10 @@ impl<'a> Analysis<'a> {
         span: oxc_span::Span,
     ) -> u16 {
         let base_owner = self.owner(scope_id);
+        let before = self.field_inits.partition_point(|(init, _)| init.start <= span.start);
+        if before == 0 {
+            return base_owner;
+        }
         let base_fn_span = match self.functions.get(base_owner as usize) {
             Some(Unit::Function(f)) => Some(f.span),
             Some(Unit::Arrow(f)) => Some(f.span),
@@ -660,36 +677,15 @@ impl<'a> Analysis<'a> {
         };
         // Find the innermost PropertyDefinition whose value contains `span` and does not
         // strictly enclose a deeper user function `base_owner`.
-        let mut best: Option<(u32, u16)> = None;
-        for info in &self.classes {
-            for (elem_idx, element) in info.class.body.body.iter().enumerate() {
-                let ClassElement::PropertyDefinition(p) = element else {
-                    continue;
-                };
-                let Some(init) = &p.value else { continue };
-                let init_span = init.span();
-                if init_span.start <= span.start && span.end <= init_span.end {
-                    if let Some(fs) = base_fn_span
-                        && init_span.start <= fs.start
-                        && fs.end <= init_span.end
-                    {
-                        continue;
-                    }
-                    let field_fn = if p.r#static {
-                        info.static_field_fns.get(&elem_idx).copied()
-                    } else {
-                        info.init_fn
-                    };
-                    if let Some(fn_id) = field_fn {
-                        let len = init_span.end - init_span.start;
-                        if best.is_none_or(|(b_len, _)| len < b_len) {
-                            best = Some((len, fn_id));
-                        }
-                    }
-                }
-            }
-        }
-        best.map_or(base_owner, |(_, fn_id)| fn_id)
+        // Initializers nest or are disjoint, so the last one to start is the innermost.
+        self.field_inits[..before]
+            .iter()
+            .rev()
+            .find(|(init, _)| {
+                span.end <= init.end
+                    && base_fn_span.is_none_or(|fs| fs.start < init.start || init.end < fs.end)
+            })
+            .map_or(base_owner, |&(_, field_fn)| field_fn)
     }
 
     /// Ensure `ClassFieldInit` and `ClassStaticField` capture all user symbols

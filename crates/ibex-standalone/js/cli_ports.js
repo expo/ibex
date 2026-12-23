@@ -311,7 +311,7 @@ export function init(ops, handle, listenerAccess) {
     }
     release(port);
   }
-  const {pack, decode, transferList, untransferable, uncloneable, errors} = handle._ctx.attachPorts({
+  const {pack, decode, transferList, untransferable, markUncloneable, errors} = handle._ctx.attachPorts({
     listenerAccess, MessagePort, owned, move, unwrap, create: id => new Port(id), channel: () => new MessageChannel(),
   });
   delete handle._ctx.attachPorts;
@@ -414,7 +414,7 @@ export function init(ops, handle, listenerAccess) {
   });
   handle._ctx.portBridge = {send, decode, errors, owned, MessageChannel, receiveMessageOnPort};
   Object.assign(api,{MessagePort,MessageChannel,BroadcastChannel,receiveMessageOnPort,
-    markAsUncloneable(x) { if (object(x)) uncloneable.add(x); },
+    markAsUncloneable(x) { if (object(x)) markUncloneable(x); },
     markAsUntransferable(x) { if (object(x)) untransferable.add(x); },
     isMarkedAsUntransferable(x) { return object(x) && untransferable.has(x); },
   });

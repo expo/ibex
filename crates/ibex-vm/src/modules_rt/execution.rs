@@ -54,6 +54,17 @@ impl Vm {
         self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
     }
 
+    /// Run a host module that was verified when this executable was built.
+    ///
+    /// # Safety
+    /// Every function in `ibc_bytes` must have passed `ibex_bc::verify_function`, and the
+    /// bytes must be the ones that were checked.
+    pub unsafe fn run_preverified_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
+        self.run_module_once(|vm| {
+            vm.run_module_stepped_with(ibc_bytes, true, None, |m| m.preverified = true)
+        })
+    }
+
     /// @ref LLP 0019.003#63-script-contexts — the entry argument is
     /// private to this script and its closures. Root it across loading
     /// and verification. The host drains jobs if checkpoint is false.

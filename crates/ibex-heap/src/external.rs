@@ -261,7 +261,10 @@ impl Heap {
         if self.is_poisoned() {
             return Err(OutOfMemory);
         }
-        let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
+        let high_water = self
+            .external_gc_bytes
+            .saturating_add(self.external_gc_slack)
+            .min(self.max_heap_bytes / 2);
         let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
         let over_hw = self.external_bytes > 0
             && self.external_bytes.saturating_add(len) > high_water;
@@ -607,6 +610,17 @@ impl Heap {
         ext.used_len = 0;
         ext.data = ExternalBacking::empty();
         self.ept.clear_gc_entry(id);
+        self.free_external_slot(id);
+    }
+
+    /// Return a released slot for reuse. The next owner registers itself, so a stale entry here
+    /// would make a minor GC visit the slot twice and free it while its new owner is alive.
+    fn free_external_slot(&mut self, id: u32) {
+        if core::mem::take(&mut self.externals[id as usize].young)
+            && let Some(i) = self.young_externals.iter().rposition(|&young| young == id)
+        {
+            self.young_externals.swap_remove(i);
+        }
         self.external_free.push(id);
     }
 
@@ -623,8 +637,9 @@ impl Heap {
         ext.live = false;
         ext.marked = false;
         ext.used_len = 0;
+        let data = core::mem::replace(&mut ext.data, ExternalBacking::empty());
         self.ept.clear_gc_entry(id);
-        self.external_free.push(id);
-        core::mem::replace(&mut ext.data, ExternalBacking::empty()).into_owned_box()
+        self.free_external_slot(id);
+        data.into_owned_box()
     }
 }

@@ -194,6 +194,7 @@ L_call_getter_slow: {
             goto L_call_native_slow;
         }
     }
+    TRY_MODULE_CALL(slow_callee, slow_this, NULL, 0u, 0);
     PREP_SLOW(); vm->fuel_budget_left = budget;
     if (*ip == OP_GET_LENGTH) {
         uint64_t len = ibex_slow_get_length(vm, slow_this);
@@ -334,6 +335,8 @@ L_call_native_slow: {
     if (__builtin_expect((slow_callee & PTAG_MASK) == PTAG_OBJECT, 1)) {
         const uint8_t *nf = cage + (uint32_t)slow_callee;
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
+        if ((uint8_t)nhdr == CELL_CLOSURE)
+            TRY_MODULE_CALL(slow_callee, slow_this, slow_args, slow_argc, 0);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
 #ifdef IBEX_FAST_NUMERIC_STEPS
@@ -376,7 +379,9 @@ L_call_native_slow: {
 #endif
                         NEXT_AT(fcode);
                     } else if (fk == 2) { regs[slow_dst] = fres; NEXT_AT(slow_ret_ip);
-                    } else if (nbid != BID_FUNCTION_CALL) { uint32_t _tb = budget; int ahk = ibex_try_fn_apply_hof_fast(vm, cage, fp, slow_ret_ip, ftgt, fargs, fargc, &_tb, &fres); budget = _tb; cage = vm->cage_base; if (ahk == 1) { regs[slow_dst] = fres; NEXT_AT(slow_ret_ip); } else if (ahk == 2) { if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); return vm->status; } }
+                    }
+                    TRY_MODULE_CALL(ftgt, ETAG_UNDEFINED, fargs, fargc, nbid == BID_FUNCTION_CALL ? 1 : 2);
+                    if (nbid != BID_FUNCTION_CALL) { uint32_t _tb = budget; int ahk = ibex_try_fn_apply_hof_fast(vm, cage, fp, slow_ret_ip, ftgt, fargs, fargc, &_tb, &fres); budget = _tb; cage = vm->cage_base; if (ahk == 1) { regs[slow_dst] = fres; NEXT_AT(slow_ret_ip); } else if (ahk == 2) { if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); return vm->status; } }
                 }
                 break;
             case BID_INVOKE_HOST_CAP: {
@@ -443,9 +448,10 @@ L_call_native_slow: {
                 break;
             }
             case BID_ARRAY_SORT:
+            case BID_ARRAY_TO_SORTED:
                 if (slow_argc <= 1u) {
                     uint64_t sres = ETAG_UNDEFINED;
-                    uint32_t _tb = budget; int sk = ibex_try_array_sort_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_args, slow_argc, &_tb, &sres); budget = _tb;
+                    uint32_t _tb = budget; int sk = ibex_try_array_sort_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &_tb, &sres); budget = _tb;
                     cage = vm->cage_base;
                     if (sk == 1) {
                         regs[slow_dst] = sres;

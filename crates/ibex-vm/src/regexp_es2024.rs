@@ -911,6 +911,13 @@ fn make_iter_res(vm: &mut Vm, value: Value, done: bool) -> Result<Value, Value> 
 
 /// ES2024 §22.2.9.2.1 `%RegExpStringIteratorPrototype%.next()`.
 pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    match step_regexp_string_iter(vm, this_val)? {
+        Some(v) => make_iter_res(vm, v, false),
+        None => make_iter_res(vm, Value::UNDEFINED, true),
+    }
+}
+
+pub(crate) fn step_regexp_string_iter(vm: &mut Vm, this_val: Value) -> Result<Option<Value>, Value> {
     if !this_val.is_object() {
         return Err(vm.make_type_error("RegExpStringIterator.prototype.next requires an object"));
     }
@@ -924,7 +931,7 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
     }
     let done_val = get_prop_by_atom(vm, this_val, a_done);
     if done_val == Value::TRUE {
-        return make_iter_res(vm, Value::UNDEFINED, true);
+        return Ok(None);
     }
 
     let mut scope = vm.root_scope();
@@ -944,20 +951,23 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
     if m.is_null() {
         let tv = scope.get(h_this);
         put_prop_with_ic(scope.vm(), tv, a_done, Value::TRUE, None)?;
-        return make_iter_res(scope.vm(), Value::UNDEFINED, true);
+        return Ok(None);
     }
     let h_m = scope.root(m);
     if !global {
         let tv = scope.get(h_this);
         put_prop_with_ic(scope.vm(), tv, a_done, Value::TRUE, None)?;
         let mv = scope.get(h_m);
-        return make_iter_res(scope.vm(), mv, false);
+        return Ok(Some(mv));
     }
 
     let a0 = scope.vm().roots.atoms.intern("0");
     let m0 = get_prop_result(scope.vm(), m, a0, None)?;
-    let m_u = value_to_utf16_units(scope.vm(), m0)?;
-    if m_u.is_empty() {
+    let empty = match m0.as_ptr().filter(|_| m0.is_string()) {
+        Some(ptr) => unsafe { crate::string::string_parts(&scope.vm_ref().heap, ptr) }.2 == 0,
+        None => value_to_utf16_units(scope.vm(), m0)?.is_empty(),
+    };
+    if empty {
         let a_li = scope.vm().roots.atoms.intern("lastIndex");
         let rx_live = scope.get(h_rx);
         let li_v = get_prop_result(scope.vm(), rx_live, a_li, None)?;
@@ -969,7 +979,7 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
         put_prop_with_ic(scope.vm(), rx_live, a_li, Value::from_f64(next_idx as f64), None)?;
     }
     let mv = scope.get(h_m);
-    make_iter_res(scope.vm(), mv, false)
+    Ok(Some(mv))
 }
 
 /// ES2024 §22.1.3.12 `String.prototype.match(regexp)`.

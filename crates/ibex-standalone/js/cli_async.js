@@ -52,7 +52,7 @@ export function init(host, handle) {
     if (!enabled) {
       activate(current);
       enabled = true;
-      ctx.captureTick = captureTick;
+      ctx.trackTicks({capture:captureTick,run:runTick,begin:beginTicks,end:endTicks});
     }
   }
   function invoke(frame, fn, receiver, args, hostEvent = false) {
@@ -98,7 +98,8 @@ export function init(host, handle) {
     }
     get name() { return this._name; }
     getStore() {
-      return current.stores.has(this._key) ? current.stores.get(this._key) : this._default;
+      const {stores} = current, value = stores.get(this._key);
+      return value !== undefined || stores.has(this._key) ? value : this._default;
     }
     run(value, fn, ...args) {
       validate(fn);
@@ -283,16 +284,48 @@ export function init(host, handle) {
   // @ref LLP 0019.003#43-async-context — ticks already own a validated
   // callback and its argument vector. Enter the frame without spreading
   // the vector through the public variadic AsyncResource API.
-  function captureTask(callback,resource,args) {
+  function captureTask(callback,frame,args) {
     return () => {
-      try { return runInScope(resource._frame,callback,undefined,args); }
-      finally { deferDestroy(resource.asyncId()); }
+      try { return runInScope(frame,callback,undefined,args); }
+      finally { deferDestroy(frame.id); }
     };
   }
   function captureTick(fn,args) {
+    if (ctx.standalone && !hooks.size && !ctx.linkDomain) {
+      const resource = {callback:fn,args:args.length ? args : undefined};
+      return {fn,args,frame:{id:++nextId,trigger:current.id,resource,stores:current.stores,dispatch:undefined}};
+    }
     const owner = {callback:fn,args:args.length ? args : undefined};
     const resource = new AsyncResource("TickObject",undefined,wrap,owner);
-    return {fn:captureTask(ctx.turn(fn,!args.length),resource,args),args:null};
+    return {fn:captureTask(ctx.turn(fn,!args.length),resource._frame,args),args:null};
+  }
+  // Consecutive ticks change straight from one frame to the next. The end of
+  // the drain returns to the frame from before the first. A tick can start
+  // another drain, which must return to the frame of that tick.
+  let outer;
+  function beginTicks() {
+    const saved = outer;
+    outer = undefined;
+    return saved;
+  }
+  function endTicks(saved) {
+    if (outer && current !== outer) activate(outer);
+    outer = saved;
+  }
+  function runTick(tick) {
+    if (hooks.size || ctx.resumeDomain) {
+      endTicks();
+      captureTask(ctx.turn(tick.fn,!tick.args.length),tick.frame,tick.args)();
+      return;
+    }
+    const {fn,args,frame} = tick;
+    outer ??= current;
+    activate(frame);
+    try {
+      if (args.length) Reflect.apply(fn,undefined,args);
+      else fn();
+    } catch (err) { ctx.uncaught(err); }
+    deferDestroy(frame.id);
   }
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
@@ -300,10 +333,12 @@ export function init(host, handle) {
     globalThis.queueMicrotask = Object.freeze({
       queueMicrotask(callback) {
         validate(callback,"callback");
-        const run = enabled ? captureTask(callback,new AsyncResource("Microtask"),[]) : callback;
+        const run = enabled ? captureTask(callback,new AsyncResource("Microtask")._frame,[]) : callback;
         // Drop the VM reaction value. A microtask leaves its async scope
         // before reporting an uncaught exception, unlike a next tick.
-        return enqueue(ctx.turn(() => run()));
+        return enqueue(ctx.standalone ? () => {
+          try { run(); } catch (err) { ctx.uncaught(err); }
+        } : () => { run(); });
       },
     }.queueMicrotask);
   }
