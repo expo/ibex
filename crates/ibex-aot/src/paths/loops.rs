@@ -100,6 +100,9 @@ impl Plan {
                 if !f.label_pcs.contains(&target) || f.counted_loops.contains_key(&target) {
                     return None;
                 }
+                if self.static_loops && crate::fast_leaf::projection::rows::claims(ctx, start) {
+                    return None;
+                }
                 let mut hits = 0u64;
                 let mut peak = 0;
                 for edge in summary
