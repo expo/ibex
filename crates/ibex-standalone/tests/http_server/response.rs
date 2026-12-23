@@ -1027,6 +1027,7 @@ subscribe('http.server.response.finish',({server:s,socket:peer})=>{
 });
 const server = http.createServer((req,res)=>{
   assert.equal(req.headers['x-id'],'a, b');
+  req.rawHeaders.push('X-ID','late');
   assert.deepEqual(req.headersDistinct['x-id'],['a','b']);
   assert.equal(req.complete,false);
   assert.equal(req.url,'/echo');
