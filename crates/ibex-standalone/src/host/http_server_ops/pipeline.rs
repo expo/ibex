@@ -507,6 +507,12 @@ impl Pipeline {
             let mut result = task.await;
             let mut state = shared.lock().unwrap();
             if let Ok(reply) = &mut result {
+                // @ref LLP 0019.003#5-http-server — a queued handler can
+                // finish while an earlier reply is still being written.
+                // Mark the connection only once this reply is on the wire.
+                if reply.extensions_mut().remove::<response::Exhausted>().is_some() {
+                    state.connection.mark_exhausted();
+                }
                 state.writer.enqueue(reply, head_only);
             }
             // Once the service future has returned headers, Hyper can

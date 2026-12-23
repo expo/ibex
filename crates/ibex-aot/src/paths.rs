@@ -211,8 +211,11 @@ pub(crate) fn emit_reads(out: &mut String) {
 
 pub(crate) struct Plan {
     pub(crate) graph: Program,
+    #[cfg(feature = "linked-regions")]
+    pub(crate) types: Option<crate::program::kinds::Types>,
     trained: bool,
     pub(crate) static_traversals: bool,
+    pub(crate) static_loops: bool,
     trials: trials::Policy,
     private: Option<trials::Policy>,
     queries: bool,
@@ -245,10 +248,24 @@ impl Plan {
         let Some(variant) = variant() else {
             return Ok(None);
         };
-        let graph = if reach == crate::program::Reach::Traversals {
-            Program::link(view, feedback)?
+        let ordinary = || {
+            if reach.traversals() {
+                Program::link(view, feedback)
+            } else {
+                Program::analyze(view, feedback)
+            }
+        };
+        #[cfg(not(feature = "linked-regions"))]
+        let graph = ordinary()?;
+        #[cfg(feature = "linked-regions")]
+        let (graph, types) = if matches!(variant, Variant::Loop { level, .. } if level >= Level::Turns)
+            && std::env::var("IBEX_AOT_IBEX4_TURNS").as_deref() == Ok("static")
+        {
+            let mut graph = Program::analyze(view, feedback)?;
+            let types = crate::program::kinds::infer(view, &mut graph);
+            (graph, types)
         } else {
-            Program::analyze(view, feedback)?
+            (ordinary()?, None)
         };
         let trained = feedback.is_some_and(|p| p.module_hash != 0 && p.module_hash == graph.digest);
         let restart = matches!(variant, Variant::Loop { level, .. } if level >= Level::Restart);
@@ -262,15 +279,18 @@ impl Plan {
         } else {
             None
         };
-        let static_traversals = reach == crate::program::Reach::Traversals && feedback.is_none();
+        let static_traversals = reach.traversals() && feedback.is_none();
         Ok(Some(Self {
             private,
             setters: setters::Setters::collect(&graph),
             queries: std::env::var("IBEX_AOT_IBEX4_QUERIES").as_deref() == Ok("proof"),
             trials,
             graph,
+            #[cfg(feature = "linked-regions")]
+            types,
             trained,
             static_traversals,
+            static_loops: reach == crate::program::Reach::Loops && feedback.is_none(),
             variant,
             entries: feedback.map(PgoFeedback::hot_callees).unwrap_or_default(),
         }))

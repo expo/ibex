@@ -455,6 +455,13 @@ impl Builder<'_> {
                 )
             };
             let expected = self.predicted_native(pc);
+            #[cfg(feature = "linked-regions")]
+            let expected = if self.ctx.feedback.is_none() && !self.restart && self.layout.is_some()
+            {
+                values::loop_native(self.ctx.view, flow, i, site)?
+            } else {
+                expected
+            };
             // @ref LLP 0037.000#242 — the actual method is in cv.
             // A successful operation commits once before the next guard.
             let stack = !self.restart

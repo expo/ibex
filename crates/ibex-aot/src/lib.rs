@@ -358,10 +358,13 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let upval_fn_hints = emit::infer_upval_fn_hints(&view, nf, &analyses, &compiled_fns);
     let method_targets = method_targets::MethodTargets::infer(&view, &analyses);
     let regions = fast_leaf::region::Regions::plan(&view, &analyses, active_fb, &dispatch_leaf_set);
-    let virtuals = virtual_frames::Plan::new(&view, &analyses, &compiled_fns, active_fb, regions.min_site_hits);
+    let virtuals = virtual_frames::Plan::new(
+        &view, &analyses, &compiled_fns, active_fb, regions.min_site_hits,
+        paths.as_ref().is_some_and(|p| p.static_loops),
+    );
     #[cfg(feature="linked-regions")]
-    let turns=if opts.emit_main && paths.as_ref().is_some_and(paths::Plan::turns) {
-        Some(linked::turns::Plan::new(&view, &compiled_fns)?)
+    let turns = if let Some(p) = paths.as_ref().filter(|p| opts.emit_main && p.turns()) {
+        Some(linked::turns::Plan::new(&view, &compiled_fns, p)?)
     } else { None };
     Ok(PreparedModule {
         #[cfg(feature="linked-regions")]

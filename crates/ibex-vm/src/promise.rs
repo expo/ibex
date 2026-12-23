@@ -502,6 +502,9 @@ unsafe extern "C" {
 mod batch;
 mod forward;
 
+#[cfg(all(feature = "aot-jobs", not(any(feature = "jit", feature = "aot-census"))))]
+pub(crate) use forward::classify_native_forward;
+
 /// Resumable microtask queue drainer used by `run_module_stepped` / `resume_with_fuel`.
 /// Never drops a queued job on fuel exhaustion; pauses cleanly before dequeueing or
 /// mid-execution inside a JS microtask closure.

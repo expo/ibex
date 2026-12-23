@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["staticlib"]
 
 [features]
+aot-jobs = ["ibex-vm/aot-jobs"]
 aot-census = ["ibex-vm/aot-census"]
 aot-turns = ["ibex-vm/aot-turns"]
 aot-small-dict = ["ibex-vm/aot-small-dict"]

@@ -290,9 +290,20 @@ console.log("last",apply(a,5),apply(b,6),hits,reads)
     let after = fs::read_to_string(dir.join("origins.c")).unwrap();
     assert!(after.matches(&direct).count() > before.matches(&direct).count());
     assert!(after.contains("else if (__builtin_expect(_cfm->aot_fn != NULL"));
-    let steps = compile(&dir, "steps");
-    assert_eq!(reference["ibcSha256"], steps["ibcSha256"]);
-    compare_budgets(&dir, &["ordinary", "origins", "steps"], |log| {
+    let loops = compile(&dir, "check-static");
+    assert_eq!(reference["ibcSha256"], loops["ibcSha256"]);
+    let apply = loops["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["name"] == "apply")
+        .unwrap();
+    let code = fs::read_to_string(dir.join("check-static.c")).unwrap();
+    assert!(
+        code.contains(&format!("ibex_aot_loop_path_{apply}(")),
+        "missing loop with a captured continuation"
+    );
+    compare_budgets(&dir, &["ordinary", "origins", "check-static"], |log| {
         assert_eq!(
             log.trim(),
             "ok 0 16 25 5\nok 1 46 25 10\nok 2 16 25 15\nok 3 46 25 20\n\
@@ -300,4 +311,78 @@ console.log("last",apply(a,5),apply(b,6),hits,reads)
         );
     });
     fs::remove_dir_all(dir).unwrap();
+}
+
+// @ref LLP 0037.000#137 — validate the location and writability
+// independently. A late miss must preserve the completed increment.
+#[test]
+#[ignore = "links a diagnostic runtime and compares every budget"]
+fn static_cursor() {
+    let dir = workspace("static-cursor");
+    let source = r#"
+class Reader {
+  constructor(v) {
+    this.view=v
+    this.stats={n:0}
+    this.other={n:7}
+    this.pos=0
+  }
+  byte() {
+    const x=this.view.getUint8(this.pos)
+    this.pos++
+    return x
+  }
+  take() {
+    const r=this.byte()
+    this.stats.n++
+    return r+this.other.n
+  }
+  scan(n) {
+    let v=0, i=0
+    while(i++<n) v+=this.take()
+    return v
+  }
+}
+const a=new Uint8Array([0,1,255,3,4,5,6,7,8,9,10,11,12,13,14,15])
+const r=new Reader(new DataView(a.buffer))
+for(let j=0;j<3;j++)console.log("ok",r.scan(2),r.pos,r.stats.n)
+r.other=r.stats
+console.log("alias",r.scan(2),r.pos,r.stats.n)
+r.other={get n(){console.log("read",r.pos);if(r.pos===10)throw 51;return 2}}
+try{r.scan(3)}catch(e){console.log("caught",e,r.pos,r.stats.n)}
+r.other={n:7}
+const saved=r.view
+r.view={getUint8(i){console.log("changed",i);return 19}}
+console.log("new",r.scan(1),r.pos)
+r.view=saved
+Object.defineProperty(r.stats,"n",{get(){return 17},set(x){throw x}})
+try {r.scan(2)}catch(e){console.log("set",e,r.pos)}
+r.stats={n:0}
+r.view={get getUint8(){throw 77}}
+try {r.scan(1)}catch(e){console.log("method",e,r.pos)}
+r.view=new DataView(a.buffer)
+Object.freeze(r)
+try {r.scan(1)}catch(e){console.log("frozen",e.name,r.pos)}
+"#;
+    link_and_compare(&dir, "check-static", source, |log| {
+        assert_eq!(
+            log.trim(),
+            "ok 15 2 2\nok 272 4 4\nok 23 6 6\nalias 28 8 8\nread 9\nread 10\n\
+            caught 51 10 10\nchanged 10\nnew 26 11\nset 18 12\nmethod 77 12\nfrozen TypeError 12"
+        );
+    });
+}
+
+// @ref LLP 0037.000#135 — check a short grant before, during and
+// after both the comparison and the fallback string collector.
+#[test]
+#[ignore = "links a diagnostic runtime and compares every budget"]
+fn static_leaves() {
+    let dir = workspace("static-leaves");
+    link_and_compare(&dir, "check-leaves", include_str!("leaves.js"), |log| {
+        assert_eq!(
+            log.trim(),
+            "yes 2\nAC 4\nyes 6\nwatch 7\nwatch 8\ncaught 40 8\nread 97 1 9\nchanged 10"
+        );
+    });
 }

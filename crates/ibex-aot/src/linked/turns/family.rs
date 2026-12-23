@@ -5,7 +5,7 @@ use super::{FuncAnalysis, ModuleView, Op, analyze};
 /// Only the atom of an ordinary read may vary. Each member has a distinct,
 /// verified cache at the same index. There are no captured values, calls,
 /// implicit reads of this, jumps, or operations that can write through an alias.
-fn signature(f: &FuncAnalysis) -> Option<Vec<Op>> {
+pub(crate) fn signature(f: &FuncAnalysis) -> Option<Vec<Op>> {
     use Op::*;
     if f.meta.num_upvalues != 0 || f.meta.num_ics == 0 || f.insts.len() > 32 {
         return None;

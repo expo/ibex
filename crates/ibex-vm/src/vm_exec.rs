@@ -428,25 +428,8 @@ impl Vm {
         #[cfg(not(feature = "jit"))]
         let jit_entry: Option<crate::abi::IbexAotFn> = None;
         let status = if let Some(aot) = aot_fn {
-            if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
-                let err = self.make_range_error("Maximum call stack size exceeded");
-                self.state.exception = err;
-                self.state.status = DISPATCH_THROW;
-                DISPATCH_THROW
-            } else {
-                self.state.aot_depth += 1;
-                let mut ret_raw = Value::UNDEFINED.raw();
-                #[cfg(feature = "aot-census")]
-                self.aot_census.enter(frame_ptr, mod_id, fn_id);
-                let st = unsafe { self.enter_aot_fn(aot, frame_ptr, &mut ret_raw) };
-                #[cfg(feature = "aot-census")]
-                self.aot_census.leave(st);
-                self.state.aot_depth -= 1;
-                if st == DISPATCH_OK {
-                    self.state.return_val = Value(ret_raw);
-                }
-                st
-            }
+            // SAFETY: this verified entry owns the active, rooted frame.
+            unsafe { self.run_aot_frame(aot, frame_ptr, mod_id, fn_id) }
         } else if let Some(jf) = jit_entry {
             #[cfg(feature = "jit")]
             {
@@ -486,6 +469,42 @@ impl Vm {
             }
         }
         Ok(result)
+    }
+
+    /// @ref LLP 0037.000#4 — a queue handoff and a fresh entry must
+    /// publish the same return, native depth and census events.
+    ///
+    /// # Safety
+    /// The active frame must be rooted and match this live native entry.
+    #[inline]
+    pub(crate) unsafe fn run_aot_frame(
+        &mut self,
+        aot: crate::abi::IbexAotFn,
+        frame_ptr: *mut crate::abi::CallFrame,
+        mod_id: u32,
+        fn_id: u32,
+    ) -> i32 {
+        #[cfg(not(feature = "aot-census"))]
+        let _ = (mod_id, fn_id);
+        if self.state.aot_depth >= crate::abi::AOT_MAX_DEPTH {
+            let err = self.make_range_error("Maximum call stack size exceeded");
+            self.state.exception = err;
+            self.state.status = DISPATCH_THROW;
+            DISPATCH_THROW
+        } else {
+            self.state.aot_depth += 1;
+            let mut ret_raw = Value::UNDEFINED.raw();
+            #[cfg(feature = "aot-census")]
+            self.aot_census.enter(frame_ptr, mod_id, fn_id);
+            let st = unsafe { self.enter_aot_fn(aot, frame_ptr, &mut ret_raw) };
+            #[cfg(feature = "aot-census")]
+            self.aot_census.leave(st);
+            self.state.aot_depth -= 1;
+            if st == DISPATCH_OK {
+                self.state.return_val = Value(ret_raw);
+            }
+            st
+        }
     }
 
     /// # Safety

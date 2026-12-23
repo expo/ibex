@@ -25,10 +25,10 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 // @ref LLP 0037.000#219 — a supplied entry need not implement the proved bytecode.
 // Apply the same rule when the entry is restored from a realm template.
 pub(crate) fn bind_host_entry(f: &mut crate::abi::FuncExecMeta, entry: IbexAotFn) {
-    use crate::abi::aot_kind::{AOT_LIMIT, AOT_REVERSE_PUSH, INDEXED};
+    use crate::abi::aot_kind::{AOT_AWAIT_EXECUTOR, AOT_LIMIT, INDEXED};
     #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
     crate::rest_index::clear_child(f);
-    if matches!(f.pad0, AOT_LIMIT | INDEXED..=AOT_REVERSE_PUSH) {
+    if matches!(f.pad0, AOT_LIMIT | INDEXED..=AOT_AWAIT_EXECUTOR) {
         f.pad0 = 0;
         f.pad1 = 0;
     }
