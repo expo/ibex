@@ -105,8 +105,11 @@ pub(crate) fn plan(
     ctx: &EmitCtx<'_>,
     module: Option<&PreparedModule<'_>>,
 ) -> Plan {
-    if ctx.frame_backed {
-        return strings::plan(helpers, ctx);
+    if ctx.has_frame_slots {
+        let strings = strings::plan(helpers, ctx);
+        if ctx.frame_backed || !strings.branches.is_empty() {
+            return strings;
+        }
     }
     let mut plan = Plan::default();
     let f = ctx.fa;
