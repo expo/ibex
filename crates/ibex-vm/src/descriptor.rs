@@ -2,11 +2,11 @@
 //! (`seal`/`freeze`/`preventExtensions`), and `OrdinaryOwnPropertyKeys` enumeration.
 use crate::collections::{prop_key_to_atom, same_value};
 use crate::object::{
-    alloc_object_with_proto, array_get, array_has, array_len, array_set, array_set_length, ensure_aux_props, get_prop_result, put_own_prop_unchecked,
+    alloc_object_with_proto, array_get, array_has, array_len, array_set, array_set_length, ensure_aux_props, get_prop_result,
     read_own_slot, value_to_array_index, write_own_slot,
 };
 use crate::shape::{
-    PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_ENUMERABLE, PROP_WRITABLE, PropDesc,
+    PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_ENUMERABLE, PROP_WRITABLE, PropDesc,
     SHAPE_FLAG_FROZEN, SHAPE_FLAG_HAS_ACCESSOR, SHAPE_FLAG_NON_EXTENSIBLE, SHAPE_FLAG_SEALED,
 };
 use crate::string::{AtomTable, value_to_bool};
@@ -1040,25 +1040,7 @@ fn make_data_desc_obj(
     e: bool,
     c: bool,
 ) -> Result<Value, Value> {
-    let saved = vm.push_root(val);
-    let op = vm.roots.intrinsics.object_proto;
-    let d = alloc_object_with_proto(vm, op, 4).map_err(|_| vm.make_range_error("Out of memory"))?;
-    let dr = vm.push_root(Value::from_object(d));
-    let a_val = vm.roots.atoms.intern("value");
-    let a_w = vm.roots.atoms.intern("writable");
-    let a_e = vm.roots.atoms.intern("enumerable");
-    let a_c = vm.roots.atoms.intern("configurable");
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_val, vm.root_at(saved))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_w, Value::from_bool(w))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_e, Value::from_bool(e))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_c, Value::from_bool(c))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let out = vm.root_at(dr);
-    vm.pop_roots(saved);
-    Ok(out)
+    alloc_descriptor(vm, false, [val, Value::from_bool(w)], e, c)
 }
 
 fn make_accessor_desc_obj(
@@ -1068,26 +1050,42 @@ fn make_accessor_desc_obj(
     e: bool,
     c: bool,
 ) -> Result<Value, Value> {
-    let saved = vm.push_root(getter);
-    vm.push_root(setter);
-    let op = vm.roots.intrinsics.object_proto;
-    let d = alloc_object_with_proto(vm, op, 4).map_err(|_| vm.make_range_error("Out of memory"))?;
-    let dr = vm.push_root(Value::from_object(d));
-    let a_get = vm.roots.atoms.intern("get");
-    let a_set = vm.roots.atoms.intern("set");
-    let a_e = vm.roots.atoms.intern("enumerable");
-    let a_c = vm.roots.atoms.intern("configurable");
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_get, vm.root_at(saved))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_set, vm.root_at(saved + 1))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_e, Value::from_bool(e))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    put_own_prop_unchecked(vm, vm.root_at(dr).as_ptr().unwrap(), a_c, Value::from_bool(c))
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let out = vm.root_at(dr);
-    vm.pop_roots(saved);
-    Ok(out)
+    alloc_descriptor(vm, true, [getter, setter], e, c)
+}
+
+/// Every descriptor of one kind has the same four keys, so lay it out from a
+/// cached shape instead of adding them one at a time.
+fn alloc_descriptor(vm: &mut Vm, accessor: bool, pair: [Value; 2], e: bool, c: bool) -> Result<Value, Value> {
+    let mut shape = vm.descriptor_shapes[usize::from(accessor)];
+    if shape == 0 {
+        let wk = &vm.wk;
+        let [first, second] = if accessor { [wk.get, wk.set] } else { [wk.value, wk.writable] };
+        shape = vm.shapes.root_shape_id();
+        for atom in [first, second, wk.enumerable, wk.configurable] {
+            shape = vm.shapes.transition_add(shape, atom, PROP_DEFAULT).expect("descriptor shape").0;
+        }
+        vm.descriptor_shapes[usize::from(accessor)] = shape;
+    }
+    let mut scope = vm.root_scope();
+    let pair = pair.map(|v| scope.root(v));
+    let oom = |vm: &mut Vm| vm.make_range_error("Out of memory");
+    let ptr = scope.vm().alloc_gc(ibex_heap::object_size(4)).map_err(|_| oom(scope.vm()))?;
+    let flag = |b| if b { SmallValue::TRUE } else { SmallValue::FALSE };
+    // SAFETY: the cell is new and has room for its header and four slots.
+    unsafe {
+        let obj = scope.vm().heap.ptr_to_raw(ptr) as *mut ObjectCell;
+        (*obj).header = CellHeader::new(CellKind::Object, 0, 4, shape);
+        (*obj).overflow = HeapPtr32::NULL;
+        (*obj).proto = scope.vm_ref().roots.intrinsics.object_proto;
+        crate::object::object_inline_slots_mut(scope.vm_ref().heap.cage_base(), ptr)
+            .copy_from_slice(&[SmallValue::EMPTY, SmallValue::EMPTY, flag(e), flag(c)]);
+    }
+    let out = scope.root(Value::from_object(ptr));
+    for (slot, v) in (0..).zip(pair) {
+        let (obj, v) = (scope.get_ptr(out), scope.get(v));
+        write_own_slot(scope.vm(), obj, slot, v).map_err(|_| oom(scope.vm()))?;
+    }
+    Ok(scope.get(out))
 }
 
 pub fn builtin_get_own_property_descriptor(

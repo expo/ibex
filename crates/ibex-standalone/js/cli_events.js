@@ -226,7 +226,7 @@ export function init() {
       captureRejectionSymbol:{enumerable:true,value:rejection},
       errorMonitor:{enumerable:true,value:monitor},
     });
-    return { EventEmitter, iterateEvents };
+    return { EventEmitter, iterateEvents, capture };
   };
 }
 

@@ -138,6 +138,9 @@ export function init(host, handle) {
     return text;
   }
   const customInspect = Symbol.for("nodejs.util.inspect.custom");
+  const simple = /^[ -&(-[\]-~]*$/, identifier = /^[a-zA-Z_$][\w$]*$/, arrayIndex = /^(0|[1-9]\d*)$/;
+  const mapSize = Object.getOwnPropertyDescriptor(Map.prototype,"size").get;
+  const setSize = Object.getOwnPropertyDescriptor(Set.prototype,"size").get;
   const errorFormatter = Object.getOwnPropertyDescriptor(errorProto,customInspect)?.get;
   function inspectHook(value) {
     const hook = host.inspectHook(value,customInspect);
@@ -178,11 +181,21 @@ export function init(host, handle) {
 
   function inspectValue(value,options,level,custom) {
     const object = value !== null && (typeof value === "object" || typeof value === "function");
+    const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
+    const special = options.showHidden || options.getters || options.sorted || options.compact === false || depth < 0;
+    const levels = depth === null ? Infinity : (depth ?? defaults.depth)+1-level;
+    const items = maxArrayLength === null ? Infinity : maxArrayLength;
+    const chars = maxStringLength === null ? Infinity : maxStringLength;
+    // Ordinary data has no hooks, proxies, errors or context references, so
+    // ask for it first. Undefined means that something needs the full checks.
+    if (object && ctx.standalone && !special && !colors) {
+      const text = host.inspect(value,levels,false,items,chars,breakLength,!!numericSeparator,undefined,level,customInspect);
+      if (text !== undefined) return text;
+    }
     if (object && custom && host.inspectHook && !host.isProxy(value)) {
       const hook = inspectHook(value);
       if (typeof hook === "function" && hook !== utilInspect) return hook;
     }
-    const {depth,colors,maxArrayLength,maxStringLength,breakLength,numericSeparator} = options;
     // @ref LLP 0019.003#33-assertions — format each line independently so
     // error comparisons can align the unchanged parts of a multiline value.
     if (typeof value === "string" && value.length <= Math.min(maxStringLength ?? Infinity,32768)) {
@@ -194,17 +207,15 @@ export function init(host, handle) {
       }
       if (value.includes("'")) return bounded(quote(value,colors));
     }
-    const detailed = level > 0 || options.showHidden || options.getters || options.sorted ||
-      options.compact === false || depth < 0;
+    const detailed = level > 0 || special;
     // @ref LLP 0019.003#63-script-contexts — only the owning VM can
     // inspect a collection's slots without invoking the reference traps.
     const ref = object && ctx.contextReference?.(value);
     if (ref && !ref.proxy) return ref.inspect([
-      depth === null ? Infinity : (depth ?? defaults.depth)+1-level, !!colors,
+      levels, !!colors,
       maxArrayLength ?? Infinity, maxStringLength ?? Infinity, breakLength, !!numericSeparator,
     ]);
-    const result = host.inspect(value,depth === null ? Infinity : (depth ?? defaults.depth)+1-level,
-      !!colors, maxArrayLength === null ? Infinity : maxArrayLength, maxStringLength === null ? Infinity : maxStringLength,
+    const result = host.inspect(value,levels,!!colors,items,chars,
       breakLength,!!numericSeparator,ctx.standalone && object ? !!detailed : undefined);
     if (typeof result !== "string") return result;
     const text = object ? errorText(value,result) : result;
@@ -232,8 +243,16 @@ export function init(host, handle) {
     const active = new Set(), references = new Map();
     let nodes = 2048, remaining = 65536;
 
+    const separate = options.numericSeparator, plain = Math.min(64,options.maxStringLength ?? 64);
     function render(val, level, result) {
       if (--nodes < 0 || remaining <= 0) return "...";
+      // Most leaves need no host call. Colors, long strings and strings with
+      // quotes, escapes or other scripts take the general path.
+      if (!colors) {
+        if (typeof val === "number") return numeric(val,separate);
+        if (val == null || typeof val === "boolean") return String(val);
+        if (typeof val === "string" && val.length <= plain && simple.test(val)) return "'"+val+"'";
+      }
       if (active.has(val)) {
         if (!references.has(val)) references.set(val,references.size+1);
         return paint("[Circular *"+references.get(val)+"]","special");
@@ -280,7 +299,7 @@ export function init(host, handle) {
     function property(key, desc) {
       if (key === "__proto__") return "['__proto__']";
       let name = typeof key === "symbol" ? paint(String(key),"symbol") :
-        !desc.enumerable || /^[a-zA-Z_$][\w$]*$/.test(key) ? key :
+        !desc.enumerable || identifier.test(key) ? key :
         paint(host.inspect(key,0,false,0,32768),"string");
       return desc.enumerable ? name : "["+name+"]";
     }
@@ -307,8 +326,7 @@ export function init(host, handle) {
       const proto = Object.getPrototypeOf(val);
       const name = constructorName(proto);
       const cursor = kind > 2;
-      const size = array ? val.length : cursor ? 0 : kind ? Reflect.apply(
-        Object.getOwnPropertyDescriptor(kind === 1 ? Map.prototype : Set.prototype,"size").get,val,[]) : 0;
+      const size = array ? val.length : cursor || !kind ? 0 : Reflect.apply(kind === 1 ? mapSize : setSize,val,[]);
       let tag = "";
       if (fn) {
         const label = Object.getOwnPropertyDescriptor(val,"name")?.value;
@@ -323,7 +341,7 @@ export function init(host, handle) {
       // materialize a key list proportional to the length of a large array.
       let keys;
       if (array) {
-        keys = host.viewNames(val).filter(k => !/^(0|[1-9]\d*)$/.test(k) || +k >= size);
+        keys = host.viewNames(val).filter(k => !arrayIndex.test(k) || +k >= size);
         if (showHidden) keys.unshift("length");
       } else {
         if (fn && showHidden) Object.getOwnPropertyDescriptor(val,"prototype");

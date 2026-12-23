@@ -1,7 +1,7 @@
 // @ref LLP 0019.003#51-duplex-tcp — pipe connections and their event
 // subscriptions have separate lifetimes from the queues they connect.
 export function init(host, handle) {
-  const {Buffer, Stream, Readable, proc} = handle._ctx;
+  const {Buffer, Stream, Readable, proc, readBuffer} = handle._ctx;
 
   // @ref LLP 0019.003#47-node-and-web-streams — legacy Stream subclasses
   // emit their own data and may have neither a Readable queue nor resume().
@@ -45,7 +45,42 @@ export function init(host, handle) {
     dest.emit("pipe",this);
     return dest;
   };
-  class PipeMethods {
+  class ReadableMethods {
+    get _readableState() {
+      const s = this;
+      return this._readView ??= {
+        get objectMode() { return s.readableObjectMode; },
+        get constructed() { return !s._constructing; },
+        get flowing() { return s.readableFlowing; },
+        get encoding() { return s._encoding; },
+        get defaultEncoding() { return s._readEncoding; },
+        get reading() { return !!s._reading; },
+        get sync() { return s._syncRead; },
+        get readingMore() { return !!s._readingMore; },
+        get readableListening() { return !!s._readableListening; },
+        get needReadable() { return !!s._needReadable; },
+        get emittedReadable() { return !!s._emittedReadable; },
+        get resumeScheduled() { return !!s._resumeScheduled; },
+        get pipes() { return s._pipes ??= []; },
+        get pipesCount() { return s._pipes?.length ?? 0; },
+        get awaitDrainWriters() {
+          if (s._pipes?.length > 1) return s._waitingWriters;
+          return s._waitingWriters?.size ? s._pipes[0] : null;
+        },
+        // @ref LLP 0019.003#47-node-and-web-streams — clients may begin
+        // collecting a body after some chunks have already arrived.
+        get buffer() { return s[readBuffer]; },
+        get bufferIndex() { return 0; },
+        get destroyed() { return s.destroyed; },
+        get errored() { return s.errored ?? null; },
+        get closeEmitted() { return !!s._closeEmitted; },
+        get endEmitted() { return s.readableEnded; },
+        get ended() { return !!s._eof; },
+        get errorEmitted() { return !!s._writeErrorEmitted; },
+        get length() { return s.readableLength; },
+        get highWaterMark() { return s.readableHighWaterMark; },
+      };
+    }
     // @ref LLP 0019.003#51-duplex-tcp — connections can repeat, but a
     // destination drains once for all of its outstanding writes.
     pipe(dest, options) {
@@ -128,8 +163,8 @@ export function init(host, handle) {
       return this;
     }
   }
-  for (const name of ["pipe","unpipe"])
-    Object.defineProperty(Readable.prototype,name,Object.getOwnPropertyDescriptor(PipeMethods.prototype,name));
+  for (const name of ["pipe","unpipe","_readableState"])
+    Object.defineProperty(Readable.prototype,name,Object.getOwnPropertyDescriptor(ReadableMethods.prototype,name));
 
   function streamError(Type,code,message) {
     const e = new Type(message);

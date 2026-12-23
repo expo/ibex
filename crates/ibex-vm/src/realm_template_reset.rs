@@ -160,6 +160,7 @@ impl Vm {
         self.iter_obj_shape = tmpl.iter_obj_shape;
         self.iter_result_shape = tmpl.iter_result_shape;
         self.match_props_shape = 0;
+        self.descriptor_shapes = [0; 2];
         self.state.match_props_shape = 0;
         self.fast_array_iter_epoch = 0;
         self.construct_targets.clear();
@@ -569,6 +570,7 @@ impl Vm {
                 iter_obj_shape: _iter_obj_restored,
                 iter_result_shape: _iter_res_restored,
                 match_props_shape: _match_props_reset,
+                descriptor_shapes: _descriptor_shapes_reset,
                 fast_array_iter_epoch: _fast_arr_epoch_reset,
                 for_in_obj_proto_epoch,
                 for_in_obj_proto_clean,

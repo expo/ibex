@@ -161,6 +161,102 @@ pub fn format_inspect_with_layout(
     truncate_utf8_with_marker(rendered, opts.max_bytes)
 }
 
+/// Whether a host's descriptor walk would print every node of `value` just as
+/// this formatter does: ordinary objects, dense arrays, maps and sets that hold
+/// only primitives, dates and each other. Hooks, accessors, classes and symbols
+/// need the walk. So do quotes and newlines, which it lays out differently, and
+/// anything deep, large or cyclic.
+///
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — one formatter for the common case
+///
+/// `hook` is the key of the host's custom inspector, which dates may inherit.
+pub fn is_plain_tree(
+    vm: &mut Vm, value: Value, hook: Option<u32>, depth: usize, items: usize, nodes: &mut usize,
+) -> bool {
+    if *nodes == 0 {
+        return false;
+    }
+    *nodes -= 1;
+    let Some(ptr) = value.as_ptr() else {
+        return value.is_number() || value.is_bool() || value.is_undefined() || value.is_null();
+    };
+    let awkward = |b: &u8| matches!(b, b'\'' | b'\n');
+    if value.is_string() {
+        // SAFETY: the value is a live string, and nothing here allocates.
+        let (bytes, ..) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+        return bytes.len() <= 256 && !bytes.iter().any(awkward);
+    }
+    if !value.is_object() {
+        return false;
+    }
+    // SAFETY: as above, for a live object.
+    let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let kind = header.kind();
+    if kind != Some(CellKind::Object) && !crate::object_es2024::aux_props_of(vm, ptr).is_null() {
+        return false;
+    }
+    let proto = crate::es2024_ops::prototype_of(vm, value);
+    let tag = crate::es2024_ops::object_to_string_special_tag(vm, value);
+    if tag == Some("[object Date]") {
+        // A date prints in full even where the depth limit cuts off objects.
+        let keys = vm.shapes.own_keys_in_order(header.extra);
+        return keys.iter().all(|&(atom, _)| vm.roots.atoms.is_internal_atom(atom))
+            && hook.is_some_and(|key| read_data_prop_inert(vm, value, key).is_none());
+    }
+    if tag.is_some() || depth == 0 {
+        return false;
+    }
+    let known = &vm.roots.intrinsics;
+    let children = match kind {
+        Some(CellKind::Array) if proto == known.array_proto => {
+            let len = array_len(vm, ptr);
+            if len > items.min(*nodes) || !(0..len).all(|i| crate::array::array_has(vm, ptr, i)) {
+                return false;
+            }
+            (0..len).map(|i| array_get(vm, ptr, i)).collect::<Vec<_>>()
+        }
+        Some(CellKind::Map | CellKind::Set) if proto == known.map_proto || proto == known.set_proto => {
+            if header.extra as usize > items.min(*nodes) {
+                return false;
+            }
+            // SAFETY: the kind names a collection, and its entries are live with it.
+            let slots = unsafe {
+                let entries = (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).entries;
+                if entries.is_null() {
+                    return true;
+                }
+                let cell = vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell;
+                core::slice::from_raw_parts(cell.add(1) as *const SmallValue, (*cell).len as usize)
+            };
+            // The live count above bounds the entries, but not deleted ones.
+            if slots.len() > 256 {
+                return false;
+            }
+            let values = slots.iter().map(|&sv| vm.unpack_small_value(sv));
+            values.filter(|v| !v.is_empty()).collect()
+        }
+        Some(CellKind::Object) if proto == known.object_proto && !vm.shapes.is_iterator(header.extra) => {
+            let atoms = &vm.roots.atoms;
+            let keys = vm.shapes.own_keys_in_order(header.extra);
+            let plain = keys.iter().all(|&(atom, desc)| {
+                desc.attrs & (PROP_ENUMERABLE | PROP_ACCESSOR) == PROP_ENUMERABLE
+                    && !atoms.is_hidden_atom(atom)
+                    && atoms.get_str(atom) != "__proto__"
+                    // Index keys sort first, and this formatter keeps insertion order.
+                    && !atoms.get_str(atom).starts_with(|c: char| c.is_ascii_digit())
+                    && !atoms.get_str(atom).as_bytes().iter().any(awkward)
+            });
+            if !plain || keys.len() > *nodes {
+                return false;
+            }
+            keys.iter().map(|&(_, desc)| read_own_slot(vm, ptr, desc.slot)).collect()
+        }
+        _ => return false,
+    };
+    // Nothing above or below allocates on the heap, so the values stay put.
+    children.into_iter().all(|v| is_plain_tree(vm, v, hook, depth - 1, items, nodes))
+}
+
 /// Format multiple `console.*` arguments joined by spaces within `opts.max_bytes`.
 pub fn format_console_args(vm: &Vm, args: &[Value], opts: &InspectFormatOptions) -> String {
     if vm.heap.is_corrupt() {

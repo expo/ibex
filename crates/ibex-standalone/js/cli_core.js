@@ -2,7 +2,8 @@
 export function init(host, standalone, buffers, createEvents, createEnvNames) {
   const { bufferMod, normEnc, toUtf8Bytes } = buffers;
   const { Buffer } = bufferMod;
-  const { EventEmitter, iterateEvents } = createEvents(() => handle._ctx);
+  const { EventEmitter, iterateEvents, capture:captureFlag } = createEvents(() => handle._ctx);
+  const streamEmit = EventEmitter.prototype.emit, apply = Reflect.apply;
 
   let objectWaterMark = 16, byteWaterMark = 65536;
   function getDefaultHighWaterMark(objectMode) { return objectMode ? objectWaterMark : byteWaterMark; }
@@ -145,41 +146,6 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     get readableEncoding() { return this._encoding; }
     get readableDidRead() { return !!this._didRead; }
     get readableAborted() { return !!(this._destroyed || this.errored) && !this._readableEnded; }
-    get _readableState() {
-      const s = this;
-      return this._readView ??= {
-        get objectMode() { return s.readableObjectMode; },
-        get constructed() { return !s._constructing; },
-        get flowing() { return s.readableFlowing; },
-        get encoding() { return s._encoding; },
-        get defaultEncoding() { return s._readEncoding; },
-        get reading() { return !!s._reading; },
-        get sync() { return s._syncRead; },
-        get readingMore() { return !!s._readingMore; },
-        get readableListening() { return !!s._readableListening; },
-        get needReadable() { return !!s._needReadable; },
-        get emittedReadable() { return !!s._emittedReadable; },
-        get resumeScheduled() { return !!s._resumeScheduled; },
-        get pipes() { return s._pipes ??= []; },
-        get pipesCount() { return s._pipes?.length ?? 0; },
-        get awaitDrainWriters() {
-          if (s._pipes?.length > 1) return s._waitingWriters;
-          return s._waitingWriters?.size ? s._pipes[0] : null;
-        },
-        // @ref LLP 0019.003#47-node-and-web-streams — clients may begin
-        // collecting a body after some chunks have already arrived.
-        get buffer() { return s[readBuffer]; },
-        get bufferIndex() { return 0; },
-        get destroyed() { return s.destroyed; },
-        get errored() { return s.errored ?? null; },
-        get closeEmitted() { return !!s._closeEmitted; },
-        get endEmitted() { return s.readableEnded; },
-        get ended() { return !!s._eof; },
-        get errorEmitted() { return !!s._writeErrorEmitted; },
-        get length() { return s.readableLength; },
-        get highWaterMark() { return s.readableHighWaterMark; },
-      };
-    }
     // @ref LLP 0019.003#52-http-client — buffer bytes until consumers attach and propagate read demand.
     setEncoding(enc) {
       if (enc) writeEncoding(enc);
@@ -323,12 +289,13 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       } finally { this._syncRead = false; }
     }
     _addChunk(chunk, front) {
-      if (this.readableFlowing && !this._syncRead && !this.readableLength && this._events?.data) {
+      const length = this.readableLength;
+      if (!length && !this._syncRead && this.readableFlowing && this._events?.data) {
         this._consume(chunk);
       } else {
         if (front) this[readBuffer].unshift(chunk);
         else this[readBuffer].push(chunk);
-        this.readableLength += this._readObjectMode ? 1 : chunk.length;
+        this.readableLength = length + (this._readObjectMode ? 1 : chunk.length);
         if (front) this._afterUnshift();
         else if (this._needReadable) this._notifyReader();
       }
@@ -337,6 +304,22 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
+      if (chunk === null || this._destroyed || this.errored || this._eof) return this._pushLast(chunk);
+      const objects = this._readObjectMode;
+      if (!objects && !(chunk instanceof Buffer)) {
+        if (chunk === undefined) chunk = "";
+        else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
+        else if (typeof chunk !== "string" || (enc || this._readEncoding) !== this._encoding)
+          chunk = streamBytes(chunk, enc || this._readEncoding);
+      }
+      const decoder = this._decoder;
+      if (decoder && (objects ? !enc : typeof chunk !== "string")) chunk = decoder.write(chunk);
+      if (objects || chunk.length) this._addChunk(chunk,false);
+      else this._prefetch();
+      const length = this.readableLength;
+      return !this._eof && (!length || length < this.readableHighWaterMark);
+    }
+    _pushLast(chunk) {
       if (chunk === null && this._destroyed) {
         // An asynchronous EOF in _destroy can still end a flowing reader before close.
         this._eof = true;
@@ -358,19 +341,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         }
         this._eof = true;
         this._notifyReader(!this._syncRead);
-        return false;
       }
-      if (!this._readObjectMode && !(chunk instanceof Buffer)) {
-        if (chunk === undefined) chunk = "";
-        else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
-        else if (typeof chunk !== "string" || (enc || this._readEncoding) !== this._encoding)
-          chunk = streamBytes(chunk, enc || this._readEncoding);
-      }
-      if (this._decoder && (this._readObjectMode ? !enc : typeof chunk !== "string"))
-        chunk = this._decoder.write(chunk);
-      if (this._readObjectMode || chunk.length) this._addChunk(chunk,false);
-      else this._prefetch();
-      return !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
+      return false;
     }
     _invalidChunk(chunk) {
       this._readFailure(handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk));
@@ -409,25 +381,31 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this._didRead = true;
       // A manual read on a paused pipe still delivers the consumed
       // chunk to data listeners, including the connected writers.
-      if (this._events?.data) {
+      const listener = this._events?.data;
+      if (listener) {
         this._waitingWriters?.clear();
-        this.emit("data",data);
+        // @ref LLP 0019.003#47-node-and-web-streams — one listener needs no
+        // snapshot or argument list, so call it here.
+        if (typeof listener === "function" && this.emit === streamEmit && !this[captureFlag]) apply(listener,this,[data]);
+        else this.emit("data",data);
       }
       return data;
     }
     _takeSize(size) {
-      if (size <= 0 || !this.readableLength) return 0;
+      if (!this.readableLength || (size !== undefined && size <= 0)) return 0;
       if (this._readObjectMode) return 1;
       if (size === undefined || Number.isNaN(size))
         return this._decoder && !this.readableFlowing ? this.readableLength : this[readBuffer][0].length;
       return size <= this.readableLength ? size : this._eof ? this.readableLength : 0;
     }
     read(size) {
-      if (size !== undefined && !Number.isInteger(size)) size = parseInt(size, 10);
-      if (size > this.readableHighWaterMark) {
-        if (size > 0x40000000) throw Object.assign(new RangeError(
-          'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
-        this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
+      if (size !== undefined) {
+        if (!Number.isInteger(size)) size = parseInt(size, 10);
+        if (size > this.readableHighWaterMark) {
+          if (size > 0x40000000) throw Object.assign(new RangeError(
+            'The value of "size" is out of range. It must be <= 1GiB. Received ' + size), {code:"ERR_OUT_OF_RANGE"});
+          this.readableHighWaterMark = 2 ** Math.ceil(Math.log2(size));
+        }
       }
       if (size !== 0) this._emittedReadable = false;
       else if (this._needReadable && (this._eof ||
@@ -438,27 +416,30 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       }
       // Pull before removing a chunk. A synchronous producer can add
       // more text to this very read, while binary chunks stay distinct.
-      const ended = this._eof;
-      let n = this._takeSize(size);
-      if (!this._eof && (this._needReadable || !this.readableLength ||
-          this.readableLength - n < this.readableHighWaterMark)) {
+      const ended = this._eof, objects = this._readObjectMode;
+      let length = this.readableLength;
+      let n = size !== undefined || this._decoder ? this._takeSize(size) :
+        !length ? 0 : objects ? 1 : this[readBuffer][0].length;
+      if (!ended && (!length || length - n < this.readableHighWaterMark || this._needReadable)) {
         this._requestRead();
-        if (!this._reading) n = this._takeSize(size);
+        length = this.readableLength;
+        if (!this._reading) n = size !== undefined || this._decoder ? this._takeSize(size) :
+          !length ? 0 : objects ? 1 : this[readBuffer][0].length;
       }
       if (!n) {
         if (this._eof && !this.readableLength && (size !== 0 || ended)) this._scheduleEnd();
         else if (!this._eof && this.readableLength <= this.readableHighWaterMark) this._needReadable = true;
         return null;
       }
-      this.readableLength -= n;
-      if (!this.readableLength) {
+      this.readableLength = length -= n;
+      if (!length) {
         if (!this._eof) this._needReadable = true;
         else if (size !== n) this._scheduleEnd();
       }
-      if (this._readObjectMode) return this._consume(this[readBuffer].shift());
+      if (objects) return this._consume(this[readBuffer].shift());
       const first = this[readBuffer][0];
       let data;
-      if (this._decoder && !this.readableLength) {
+      if (this._decoder && !length) {
         data = this[readBuffer].join("");
         this[readBuffer].length = 0;
       } else if (n === first.length) data = this[readBuffer].shift();
@@ -1238,7 +1219,6 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     else if (standalone && !args.length) ticks.push(fn);
     else ticks.push({fn,args});
   };
-  const applyTick = Reflect.apply;
   const builtinTick = proc.nextTick;
   // @ref LLP 0019.003#4-scheduling — internal stream callbacks have no
   // arguments. Keep every tick in the same FIFO, including when the app
@@ -1266,7 +1246,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
           if (!tick.args) fn();
           else if (!standalone) fn(...tick.args);
           else {
-            try { applyTick(fn,undefined,tick.args); }
+            try { apply(fn,undefined,tick.args); }
             catch (err) { uncaught(err); }
           }
         }
@@ -1486,7 +1466,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     _ctx: {
       trackTicks(value) { tracker = value; },
       followDirectory() { proc.cwd = () => host.cwd(); },
-      Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
+      Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, readBuffer, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath, envNamesEqual,
       bindBuiltin, syncBuiltinESMExports, setupReadable, setupWritable, initTransform, encodeString:buffers.encodeString,
       untransferable: buffers.attach(host, proc, modules, () => handle._ctx.pendingDeprecation),

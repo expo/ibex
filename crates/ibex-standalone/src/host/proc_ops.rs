@@ -452,6 +452,7 @@ fn inspect_container(vm: &mut Vm, value: Value, detailed: bool, limit: usize) ->
                 }
                 if vm.roots.atoms.symbol_for_atom(atom).is_some()
                     || vm.roots.atoms.get_str(atom) == "__proto__"
+                    || vm.roots.atoms.get_str(atom).starts_with(|c: char| c.is_ascii_digit())
                     || desc.attrs & PROP_ACCESSOR == 0
                         && ibex_vm::object::read_own_slot(vm, ptr, desc.slot).is_object()
                 {
@@ -950,6 +951,24 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 ..Default::default()
             };
             let value = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let layout = ibex_vm::inspect_fmt::InspectLayout {
+                break_length: limit(5, 80, opts.max_bytes),
+                numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
+                show_collapsed_array_length: false,
+            };
+            // A plain tree that fits on the line reads the same from either
+            // formatter. The walk keeps nine columns for the enclosing field.
+            if let Some(level) = args.get(8).and_then(|v| v.as_f64()) {
+                let hook = args.get(9).and_then(|v| v.as_symbol()).map(|s| vm.roots.atoms.intern_symbol(s));
+                let (depth, items) = (opts.max_depth.min(16), opts.max_array_items);
+                if ibex_vm::inspect_fmt::is_plain_tree(vm, value, hook, depth, items, &mut 64) {
+                    let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
+                    if !text.contains('\n') && text.len() + level as usize * 2 + 9 <= layout.break_length.min(4096) {
+                        return alloc_str_val(vm, &text);
+                    }
+                }
+                return Ok(Value::UNDEFINED);
+            }
             // The optional result slot requests a standalone descriptor walk.
             // Otherwise return the regular bounded string, including for
             // native objects and opaque proxies.
@@ -958,11 +977,6 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             {
                 return Ok(Value::from_f64(kind as u8 as f64));
             }
-            let layout = ibex_vm::inspect_fmt::InspectLayout {
-                break_length: limit(5, 80, opts.max_bytes),
-                numeric_separator: args.get(6).and_then(|v| v.as_bool()).unwrap_or(false),
-                show_collapsed_array_length: false,
-            };
             let text = ibex_vm::inspect_fmt::format_inspect_with_layout(vm, value, &opts, layout);
             alloc_str_val(vm, &text)
         }
