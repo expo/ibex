@@ -5,7 +5,12 @@ use crate::url_parser::form_decode_cow;
 use ibex_vm::array::{array_get, array_len};
 use ibex_vm::coerce::to_string_val;
 use ibex_vm::collections::make_iter_result_obj;
+use ibex_vm::descriptor::order_own_prop_keys;
 use ibex_vm::object::put_own_prop_with_attrs;
+use ibex_vm::shape::{
+    PROP_ACCESSOR, PROP_ENUMERABLE, SHAPE_FLAG_GENERATOR, SHAPE_FLAG_ITERATOR,
+};
+use ibex_vm::string::AtomKind;
 
 fn type_error(vm: &mut Vm, code: &str, message: &str) -> Value {
     let error = vm.make_type_error(message);
@@ -72,7 +77,53 @@ pub(super) fn name_arg(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     })
 }
 
+/// The pairs of an ordinary object that holds only strings and numbers. None
+/// needs the helper: an iterator, an accessor, a name outside ASCII, or a value
+/// whose conversion can run JS.
+fn plain_pairs(vm: &Vm, init: Value) -> Option<Vec<(String, String)>> {
+    let ptr = init.as_ptr()?;
+    // SAFETY: the caller passes a live object, and nothing here allocates.
+    let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let known = vm.roots.intrinsics.object_proto;
+    if header.kind() != Some(CellKind::Object)
+        || ibex_vm::es2024_ops::prototype_of(vm, init) != known
+        || vm.shapes.get(header.extra).flags & (SHAPE_FLAG_GENERATOR | SHAPE_FLAG_ITERATOR) != 0
+    {
+        return None;
+    }
+    // SAFETY: as above, for the realm's own Object.prototype.
+    let base = unsafe { *(vm.heap.ptr_to_raw(known) as *const CellHeader) };
+    let iterator = vm.roots.atoms.lookup_symbol(SYM_ITERATOR);
+    if iterator.is_some_and(|atom| vm.shapes.lookup(base.extra, atom).is_some()) {
+        return None;
+    }
+    let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(header.extra));
+    keys.into_iter()
+        .map(|(atom, desc)| {
+            let atoms = &vm.roots.atoms;
+            if desc.attrs & (PROP_ENUMERABLE | PROP_ACCESSOR) != PROP_ENUMERABLE
+                || !matches!(atoms.kind(atom), AtomKind::JsString)
+                || !atoms.get_str(atom).is_ascii()
+            {
+                return None;
+            }
+            let value = read_own_slot(vm, ptr, desc.slot);
+            let text = if value.is_string() {
+                // SAFETY: the value is a live string.
+                unsafe { heap_string_to_rust(&vm.heap, value.as_ptr()?) }
+            } else {
+                let n = value.as_f64()?;
+                (n.fract() == 0.0 && n.abs() < 1e15).then(|| (n as i64).to_string())?
+            };
+            Some((atoms.get_str(atom).to_string(), text))
+        })
+        .collect()
+}
+
 pub(super) fn query_pairs(vm: &mut Vm, init: Value) -> Result<Vec<(String, String)>, Value> {
+    if let Some(pairs) = plain_pairs(vm, init) {
+        return Ok(pairs);
+    }
     let mut scope = vm.root_scope();
     let input = scope.root(init);
     let core = scope.vm().web_slot(crate::WEB_SLOT_CORE);

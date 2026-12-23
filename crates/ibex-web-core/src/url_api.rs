@@ -3,7 +3,7 @@
 //! @ref LLP 0006.002#1-ota-safe-modular-linking-only-pay-for-what-you-use — opt-in ibex-web-core URL & URLSearchParams
 
 use crate::url_parser::{
-    CanonicalHrefSlices, ParsedUrl, is_canonical_urlencoded, parse_urlencoded,
+    CanonicalHrefSlices, ParsedUrl, canonical_http_href, canonical_http_join, is_canonical_urlencoded, parse_urlencoded,
     serialize_urlencoded, slice_canonical_href, urlencoded_count, urlencoded_get, urlencoded_has,
     urlencoded_set,
 };
@@ -277,8 +277,7 @@ fn require_url(vm: &mut Vm, this_val: Value) -> Result<ParsedUrl, Value> {
 
 // Form parsers accept a leading delimiter. URL parsing already consumed
 // it, so a second question mark is part of the first key.
-fn params_query(parsed: &ParsedUrl) -> std::borrow::Cow<'_, str> {
-    let raw = parsed.query.as_deref().unwrap_or("");
+fn params_query(raw: &str) -> std::borrow::Cow<'_, str> {
     match raw.strip_prefix('?') {
         Some(rest) => format!("%3F{rest}").into(),
         None => raw.into(),
@@ -290,7 +289,7 @@ fn sync_url_to_params(vm: &mut Vm, r_url: usize, parsed: &ParsedUrl) -> Result<(
     if let Some(params_v) = read_hidden_val(vm, vm.root_at(r_url), URL_PARAMS_KEY)
         && params_v.is_object()
     {
-        let q = &params_query(parsed);
+        let q = &params_query(parsed.query.as_deref().unwrap_or(""));
         let list = params::current_list(vm, params_v);
         if list != params_v && read_hidden_str(vm, list, USP_DATA_KEY).as_deref() == Some(q) {
             return Ok(());
@@ -325,49 +324,118 @@ fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, V
     Ok(out)
 }
 
-fn alloc_url_obj(vm: &mut Vm, parsed: &ParsedUrl) -> Result<Value, Value> {
+fn alloc_url_obj(vm: &mut Vm, href: Value) -> Result<Value, Value> {
+    let r_href = vm.push_root(href);
     let proto = crate::core_prototype(vm, "URL", vm.roots.intrinsics.object_proto);
-    let obj = alloc_object_with_proto(vm, proto, 4)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let r_obj = vm.push_root(Value::from_object(obj));
-    write_hidden_str(vm, r_obj, URL_HREF_KEY, &parsed.href())
-        .inspect_err(|_| vm.pop_roots(r_obj))?;
-    let q = &params_query(parsed);
-    let params = alloc_usp_obj(vm, q, vm.root_at(r_obj)).inspect_err(|_| vm.pop_roots(r_obj))?;
-    let a_params = vm.roots.atoms.intern_internal(URL_PARAMS_KEY);
-    put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_params, params).map_err(
-        |_| {
-            vm.pop_roots(r_obj);
-            vm.make_range_error("Out of memory")
-        },
-    )?;
-    let out = vm.root_at(r_obj);
-    vm.pop_roots(r_obj);
-    Ok(out)
+    let result = alloc_object_with_proto(vm, proto, 4).and_then(|obj| {
+        let r_obj = vm.push_root(Value::from_object(obj));
+        let key = vm.roots.atoms.intern_internal(URL_HREF_KEY);
+        put_own_prop_unchecked(vm, obj, key, vm.root_at(r_href))?;
+        Ok(vm.root_at(r_obj))
+    });
+    vm.pop_roots(r_href);
+    result.map_err(|_| vm.make_range_error("Out of memory"))
+}
+
+// @ref LLP 0019.003#31-paths — few callers read the query object, so the
+// first read makes it. Later changes to the URL keep that object current.
+fn search_params(vm: &mut Vm, url: Value) -> Result<Value, Value> {
+    if let Some(params) = read_hidden_val(vm, url, URL_PARAMS_KEY) {
+        return Ok(params);
+    }
+    let href = read_hidden_str(vm, url, URL_HREF_KEY).ok_or_else(|| url_receiver_error(vm))?;
+    let search = slice_canonical_href(&href).map_or("", |parts| parts.search);
+    let query = params_query(search.strip_prefix('?').unwrap_or(""));
+    let r_url = vm.push_root(url);
+    let result = alloc_usp_obj(vm, &query, url).and_then(|params| {
+        let r_params = vm.push_root(params);
+        let key = vm.roots.atoms.intern_internal(URL_PARAMS_KEY);
+        let ptr = vm.root_at(r_url).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, ptr, key, params)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        Ok(vm.root_at(r_params))
+    });
+    vm.pop_roots(r_url);
+    result
+}
+
+/// The text of a value that is already an ASCII string.
+fn ascii_text(vm: &Vm, value: Value) -> Option<&str> {
+    let ptr = value.as_ptr().filter(|_| value.is_string())?;
+    // SAFETY: the value is a live string, and the borrow ends before any allocation.
+    let (bytes, wide, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+    (!wide && bytes.is_ascii()).then(|| core::str::from_utf8(bytes).ok())?
+}
+
+/// The href for URL's arguments, as a heap string.
+fn parse_href(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let href = match *args {
+        [input] | [input, Value::UNDEFINED] => {
+            match ascii_text(vm, input).and_then(canonical_http_href) {
+                // A slice would keep its whole parent alive.
+                // SAFETY: the value was just read as a live string.
+                Some(std::borrow::Cow::Borrowed(_))
+                    if unsafe { *(vm.heap.ptr_to_raw(input.as_ptr().unwrap()) as *const CellHeader) }
+                        .kind()
+                        == Some(CellKind::StringInline) =>
+                {
+                    return Ok(input);
+                }
+                href => href.map(std::borrow::Cow::into_owned),
+            }
+        }
+        [path, base] => ascii_text(vm, path)
+            .zip(ascii_text(vm, base))
+            .and_then(|(path, base)| canonical_http_join(path, base)),
+        _ => None,
+    };
+    let href = match href {
+        Some(href) => href,
+        None => parse_url_args(vm, args)?.href(),
+    };
+    alloc_str_fast(vm, &href)
+}
+
+/// Node's error for a URL that does not parse. Programs test its code.
+fn invalid_url(vm: &mut Vm, input: &str, base: Option<&str>) -> Value {
+    let error = vm.make_type_error("Invalid URL");
+    let mut scope = vm.root_scope();
+    let error = crate::with_error_code(scope.vm(), error, "ERR_INVALID_URL");
+    let root = scope.root(error);
+    for (name, text) in [("input", Some(input)), ("base", base)] {
+        let Some(text) = text else { continue };
+        let value = match alloc_str_fast(scope.vm(), text) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let key = scope.vm().roots.atoms.intern(name);
+        let ptr = scope.get_ptr(root);
+        if put_own_prop_unchecked(scope.vm(), ptr, key, value).is_err() {
+            return scope.vm().make_range_error("Out of memory");
+        }
+    }
+    scope.get(root)
 }
 
 fn parse_url_args(vm: &mut Vm, args: &[Value]) -> Result<ParsedUrl, Value> {
-    if args.is_empty() {
-        return Err(vm.make_type_error("URL constructor requires at least 1 argument"));
-    }
-    let saved = vm.push_root(args[0]);
-    let r_base = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-    let input_s = ibex_vm::coerce::to_string_val(vm, vm.root_at(saved))
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    let base_arg = vm.root_at(r_base);
-    let parsed_base = if base_arg.is_undefined() {
-        None
-    } else {
-        let base_s = ibex_vm::coerce::to_string_val(vm, base_arg)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let b = ParsedUrl::parse(&base_s, None).map_err(|e| {
-            vm.pop_roots(saved);
-            vm.make_type_error(e)
-        })?;
-        Some(b)
+    let Some(&input) = args.first() else {
+        let error = vm.make_type_error("The \"url\" argument must be specified");
+        return Err(crate::with_error_code(vm, error, "ERR_MISSING_ARGS"));
     };
-    vm.pop_roots(saved);
-    ParsedUrl::parse(&input_s, parsed_base.as_ref()).map_err(|e| vm.make_type_error(e))
+    let mut scope = vm.root_scope();
+    let base = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let input = ibex_vm::coerce::to_string_val(scope.vm(), input)?;
+    let base = scope.get(base);
+    let vm = scope.vm();
+    let base = match base {
+        Value::UNDEFINED => None,
+        base => Some(ibex_vm::coerce::to_string_val(vm, base)?),
+    };
+    let parsed = match &base {
+        Some(base) => ParsedUrl::parse(base, None).and_then(|b| ParsedUrl::parse(&input, Some(&b))),
+        None => ParsedUrl::parse(&input, None),
+    };
+    parsed.map_err(|_| invalid_url(vm, &input, base.as_deref()))
 }
 
 fn read_usp_pairs(vm: &mut Vm, this_val: Value) -> Result<Vec<(String, String)>, Value> {
@@ -440,12 +508,12 @@ pub fn dispatch(
 ) -> Result<Value, Value> {
     match op {
         OP_URL_CTOR => {
-            let parsed = parse_url_args(vm, args)?;
-            alloc_url_obj(vm, &parsed)
+            let href = parse_href(vm, args)?;
+            alloc_url_obj(vm, href)
         }
         OP_URL_CAN_PARSE => Ok(Value::from_bool(parse_url_args(vm, args).is_ok())),
-        OP_URL_PARSE => match parse_url_args(vm, args) {
-            Ok(parsed) => alloc_url_obj(vm, &parsed),
+        OP_URL_PARSE => match parse_href(vm, args) {
+            Ok(href) => alloc_url_obj(vm, href),
             Err(_) => Ok(Value::NULL),
         },
         OP_URL_GET_HREF => read_hidden_str_val(vm, this_val, URL_HREF_KEY)
@@ -458,9 +526,9 @@ pub fn dispatch(
                 args.first().copied().unwrap_or(Value::UNDEFINED),
             )
             .inspect_err(|_| vm.pop_roots(r_this))?;
-            let parsed = ParsedUrl::parse(&s, None).map_err(|e| {
+            let parsed = ParsedUrl::parse(&s, None).map_err(|_| {
                 vm.pop_roots(r_this);
-                vm.make_type_error(e)
+                invalid_url(vm, &s, None)
             })?;
             let res = sync_url_to_params(vm, r_this, &parsed);
             vm.pop_roots(r_this);
@@ -503,8 +571,7 @@ pub fn dispatch(
             if read_hidden_str_val(vm, this_val, URL_HREF_KEY).is_none() {
                 return Err(url_receiver_error(vm));
             }
-            read_hidden_val(vm, this_val, URL_PARAMS_KEY)
-                .ok_or_else(|| vm.make_type_error("URL.searchParams unavailable"))
+            search_params(vm, this_val)
         }
         OP_URL_GET_HASH => get_url_component(vm, op, this_val, |p| p.hash),
 
