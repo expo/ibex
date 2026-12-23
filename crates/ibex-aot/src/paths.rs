@@ -20,6 +20,7 @@ mod loops;
 mod lower;
 pub(crate) mod methods;
 mod numeric;
+mod invariant;
 pub(crate) mod ops;
 mod pinned;
 mod private;

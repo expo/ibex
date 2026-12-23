@@ -10,6 +10,9 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
             .expect("unselected closure");
         let end = start + code[start..].find(" return 1;").expect("successful return");
         &code[start..end]
+    } else if code.contains("34u,0,&tmp))") && code.contains("goto general_fields;") {
+        let start = code.find("34u,0,&tmp))").unwrap();
+        &code[start..=start + code[start..].find(';').unwrap()]
     } else if code.contains("goto general_fields;") {
         let start = code.find("    *out=b").expect("numeric return");
         &code[start..=start + code[start..].find(';').unwrap()]

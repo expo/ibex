@@ -59,6 +59,13 @@ impl Builder<'_> {
             return None;
         }
 
+        if let Some(l) = &mut self.layout {
+            l.stable.observe(f);
+            // The independent leaf emitter has no region effect summary.
+            if leaf {
+                l.stable.writes = true;
+            }
+        }
         if leaf {
             return Some(self.atomic_leaf(&flow, name));
         }
@@ -79,6 +86,7 @@ impl Builder<'_> {
                 layout.checked_this,
                 layout.fixed.len(),
                 layout.numeric,
+                layout.stable.guards.len(),
             );
             layout.owner = edge
                 .site
@@ -105,6 +113,7 @@ impl Builder<'_> {
                 layout.extents.truncate(owner.6);
                 layout.fixed.truncate(owner.9);
                 layout.numeric = owner.10;
+                layout.stable.guards.truncate(owner.11);
             }
         }
         self.chain.pop();
@@ -164,6 +173,17 @@ impl Builder<'_> {
             format!(" || !ib4_closure(vm, fn, {id}u, NULL)")
         } else if method.is_some() {
             String::new()
+        } else if depth == 1
+            && let Some(l) = &mut self.layout
+            && let Some(r) = site.target
+            && l.stable.fixed.contains(r)
+        {
+            l.stable.guards.push((r, id));
+            if l.stable.policy == invariant::Policy::Check {
+                format!(" || (ib4_closure(vm, fn, {id}u, {prefix}_fn_{id})?0:(__builtin_trap(),0))")
+            } else {
+                String::new()
+            }
         } else {
             format!(" || !ib4_closure(vm, fn, {id}u, {prefix}_fn_{id})")
         };
@@ -189,7 +209,7 @@ impl Builder<'_> {
         if parameters.is_empty()
             && let Some(layout) = &mut self.layout
             && let Some(profile) = self.ctx.feedback
-            && let Some(fast) = numeric::lower(flow, profile, argc, &mut layout.numeric)
+            && let Some(fast) = numeric::lower(flow, profile, site, layout, depth == 1)
         {
             out.push_str(&fast);
         }
@@ -435,14 +455,22 @@ impl Builder<'_> {
                 )
             };
             let expected = self.predicted_native(pc);
-            if (expected == 0 || expected == 33)
+            // @ref LLP 0037.000#242 — the actual method is in cv.
+            // A successful operation commits once before the next guard.
+            let stack = !self.restart
+                && self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.stable.policy != invariant::Policy::Off);
+            let pop = stack && (expected, argc) == (34, 0);
+            if (expected == 0 || expected == 33 || pop)
                 && self
                     .layout
                     .as_ref()
                     .is_some_and(|l| l.level >= Level::Dense)
             {
-                // Invalidate across any native arm that can push, including
-                // a generic target resolved at the call itself.
+                // Invalidate across any native arm that can push, or pop,
+                // including a generic target resolved at the call itself.
                 commit.insert_str(0, "*layout->dense=(Ib4Dense){0}; ");
             }
             // These exact native targets are read-only signed or unsigned
@@ -454,6 +482,13 @@ impl Builder<'_> {
             let native = format!("ib4_native(vm,cv,{receiver},{values},{argc},{expected}u,&tmp)");
             if self.restart {
                 self.native_trial(site, expected, &receiver, &values, &native)
+            } else if pop {
+                format!("if(!ib4_array_change(vm,c,cv,{receiver},34u,0,&tmp)) MISS;")
+            } else if stack && (expected, argc) == (33, 1) {
+                let arg = site.args[0];
+                format!(
+                    "if(!ib4_array_change(vm,c,cv,{receiver},33u,v{arg},&tmp) && !{native}) MISS;"
+                )
             } else if argc == 1
                 && (424..=429).contains(&expected)
                 && let Some(obj) = site.receiver
