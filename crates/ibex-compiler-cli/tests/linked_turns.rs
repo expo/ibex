@@ -323,6 +323,7 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
             .args(["main.mjs", "-o", name])
             .env("IBEX_AOT_RT_LIB", &lib)
             .env_remove("IBEX_AOT_IBEX4_REACH")
+            .env_remove("IBEX_AOT_IBEX4_RECORDS")
             .env_remove("IBEX_AOT_IBEX4_TURN_GUARDS")
             .env_remove("IBEX_AOT_TURN_LOG")
             .env_remove("IBEX_AOT_TURN_LIMIT")
@@ -345,6 +346,12 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
                     .env("IBEX_AOT_IBEX4_BRANCHES", branches);
             } else if let Some(policy) = policy {
                 cmd.env("IBEX_AOT_IBEX4_BRANCHES", policy);
+            }
+            if branches {
+                cmd.env("IBEX_AOT_IBEX4_RECORDS", "value");
+                if name == "static" {
+                    cmd.env("IBEX_AOT_IBEX4_TURN_GUARDS", "check");
+                }
             }
             if grouped {
                 cmd.env("IBEX_AOT_IBEX4_TURN_GUARDS", "check");
@@ -418,6 +425,8 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
             assert!(counter(&got, "finishes=") >= 2);
         }
         if branches && mode == "static" {
+            // A swap can leave one comparator argument unchanged.
+            assert!(counter(&got, "reused=") > 0);
             // Both callback bodies must be selected at the live guard.
             assert!(counter(&got, "commits=") >= 130);
             assert!(counter(&got, "finishes=") >= 2);

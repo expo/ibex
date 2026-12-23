@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::root::{Handle, VmScratch};
+use ibex_heap::{Heap, OutOfMemory};
 
 pub fn builtin_array_to_sorted(
     vm: &mut Vm,
@@ -100,6 +101,37 @@ pub fn builtin_array_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resul
     sort(vm, this_val, cmp, false)
 }
 
+// @ref LLP 0019.003#34-array-sorting — at these reservations all values are
+// handles or owned text. Collecting cannot repeat a getter or comparison.
+// VmScratch itself can hold unrooted values and must never implicitly collect.
+fn sort_scratch<T>(
+    vm: &mut Vm,
+    count: usize,
+    reserve: impl FnOnce(&mut Heap, usize) -> Result<VmScratch<T>, OutOfMemory>,
+) -> Result<VmScratch<T>, OutOfMemory> {
+    let bytes = count.saturating_mul(core::mem::size_of::<T>());
+    let limit = vm.heap.max_heap_bytes;
+    if bytes <= limit
+        && bytes > limit.saturating_sub(vm.heap.charged_bytes())
+        && !vm.memory_exhausted()
+    {
+        vm.collect_for_aux()?;
+    }
+    let scratch = reserve(&mut vm.heap, count)?;
+    vm.clamp_nursery_to_heap_limit();
+    Ok(scratch)
+}
+
+// Release any earlier scratch before allocating a catchable exception.
+// A failed collection already stopped dispatch.
+fn scratch_error(vm: &mut Vm) -> Value {
+    if vm.memory_exhausted() {
+        Value::UNDEFINED
+    } else {
+        vm.make_range_error("Out of memory")
+    }
+}
+
 fn sort(vm: &mut Vm, this_val: Value, cmp: Value, to_sorted: bool) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_cmp = scope.root(cmp);
@@ -185,8 +217,8 @@ fn sort(vm: &mut Vm, this_val: Value, cmp: Value, to_sorted: bool) -> Result<Val
     let item_count = elem_handles.len();
     if item_count > 1 {
         if scope.get(h_cmp).is_undefined() {
-            let mut keys = VmScratch::try_with_capacity(&mut scope.vm().heap, item_count)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let mut keys = sort_scratch(scope.vm(), item_count, VmScratch::try_with_capacity)
+                .map_err(|_| scratch_error(scope.vm()))?;
             for &h in &elem_handles {
                 let v = scope.get(h);
                 let key = if v.is_string() {
@@ -217,11 +249,12 @@ fn sort(vm: &mut Vm, this_val: Value, cmp: Value, to_sorted: bool) -> Result<Val
                 }
             }
             // @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Local<'a> + VmScratch 3-file pilot (array_generic)
-            let mut order = match VmScratch::try_with_capacity(&mut scope.vm().heap, item_count) {
+            let mut order = match sort_scratch(scope.vm(), item_count, VmScratch::try_with_capacity)
+            {
                 Ok(o) => o,
                 Err(_) => {
                     keys.release(&mut scope.vm().heap);
-                    return Err(scope.vm().make_range_error("Out of memory"));
+                    return Err(scratch_error(scope.vm()));
                 }
             };
             for i in 0..item_count {
@@ -229,14 +262,14 @@ fn sort(vm: &mut Vm, this_val: Value, cmp: Value, to_sorted: bool) -> Result<Val
             }
             order.sort_by(|&a, &b| sort_key_cmp(&scope, &keys[a], &keys[b]));
             keys.release(&mut scope.vm().heap);
-            let mut reordered = match VmScratch::try_with_capacity(&mut scope.vm().heap, item_count)
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    order.release(&mut scope.vm().heap);
-                    return Err(scope.vm().make_range_error("Out of memory"));
-                }
-            };
+            let mut reordered =
+                match sort_scratch(scope.vm(), item_count, VmScratch::try_with_capacity) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        order.release(&mut scope.vm().heap);
+                        return Err(scratch_error(scope.vm()));
+                    }
+                };
             for idx in order.into_iter_releasing(&mut scope.vm().heap) {
                 let _ = reordered.try_push(&mut scope.vm().heap, elem_handles[idx]);
             }
@@ -244,8 +277,10 @@ fn sort(vm: &mut Vm, this_val: Value, cmp: Value, to_sorted: bool) -> Result<Val
             elem_handles.extend(reordered.into_iter_releasing(&mut scope.vm().heap));
         } else {
             let mut scratch = if item_count > RUN {
-                VmScratch::try_from_elem(&mut scope.vm().heap, elem_handles[0], item_count)
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?
+                sort_scratch(scope.vm(), item_count, |heap, len| {
+                    VmScratch::try_from_elem(heap, elem_handles[0], len)
+                })
+                .map_err(|_| scratch_error(scope.vm()))?
             } else {
                 VmScratch::new()
             };
@@ -348,4 +383,76 @@ fn sort_handles<'a>(
         width *= 2;
     }
     Ok(())
+}
+
+#[test]
+fn sort_scratch_reclaims_dead_cells_and_keeps_live_inputs() {
+    const N: usize = RUN + 2;
+    // Miss on the keys, on their index vector, or on the merge buffer.
+    // Keeping the padding alive must still deny a buffer that will not fit.
+    let key_bytes = N * core::mem::size_of::<SortKey>();
+    for (cmp, room, keep) in [
+        (false, 64, false),
+        (false, key_bytes, false),
+        (true, 64, false),
+        (false, 64, true),
+        (false, key_bytes, true),
+    ] {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        let p = vm.alloc_str("zulu").unwrap();
+        let z = vm.push_root(Value::from_string(p));
+        let p = vm.alloc_str("alpha").unwrap();
+        let a = vm.push_root(Value::from_string(p));
+        let array = alloc_array(&mut vm, N, ElementsKind::PackedValues).unwrap();
+        let receiver = vm.push_root(Value::from_object(array));
+        for i in 0..N {
+            let array = vm.root_at(receiver).as_ptr().unwrap();
+            let value = vm.root_at(if i % 2 == 0 { z } else { a });
+            array_push(&mut vm, array, value).unwrap();
+        }
+        // Reserve handle space separately so that only sort scratch is tight.
+        let saved = vm.roots.handles.len();
+        for _ in 0..N + 32 {
+            vm.push_root(Value::UNDEFINED);
+        }
+        vm.pop_roots(saved);
+        let p = vm.alloc_str(&"x".repeat(8192)).unwrap();
+        let pad = vm.push_root(Value::from_string(p));
+        vm.collect_major().unwrap();
+        if !keep {
+            vm.pop_roots(pad);
+        }
+        let before = vm.heap.major_gcs;
+        let held = vm.heap.max_heap_bytes - vm.heap.charged_bytes() - room;
+        vm.heap.charge_aux(held).unwrap();
+        vm.sync_state_from_heap();
+        let old = vm.root_at(receiver);
+        // Boolean on these strings is always positive, so nothing moves.
+        let callback = if cmp {
+            Value::from_object(vm.roots.intrinsics.boolean_ctor)
+        } else {
+            Value::UNDEFINED
+        };
+        let result = builtin_array_sort(&mut vm, old, &[callback]);
+        vm.heap.release_aux(held);
+        assert!(vm.heap.major_gcs > before);
+        let current = vm.root_at(receiver);
+        if keep {
+            let error = result.unwrap_err();
+            if room == key_bytes {
+                // The key vector must be released before constructing the RangeError.
+                assert!(error.is_object() && !vm.memory_exhausted());
+            }
+        } else {
+            assert_ne!(current, old);
+            assert_eq!(result.unwrap(), current);
+        }
+        for i in 0..N {
+            let first = if cmp || keep { i % 2 != 0 } else { i < N / 2 };
+            assert_eq!(
+                array_get(&vm, current.as_ptr().unwrap(), i),
+                vm.root_at(if first { a } else { z })
+            );
+        }
+    }
 }

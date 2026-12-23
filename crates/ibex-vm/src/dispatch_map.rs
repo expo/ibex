@@ -73,11 +73,11 @@ fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Opti
         return None;
     }
     // The larger suffix can never exceed a quarter of the handler map.
-    // Under either limit, try the compact plan before the bare map.
-    if bytes >= 4 * THREADED_BYTES && available - bytes >= THREADED_BYTES {
+    // JIT builds omit the integer-plan tail because loops compile via OSR.
+    if !cfg!(feature = "jit") && bytes >= 4 * THREADED_BYTES && available - bytes >= THREADED_BYTES {
         return Some(bytes + THREADED_BYTES);
     }
-    if code_len >= INTEGER_BYTES && available - bytes >= INTEGER_BYTES {
+    if !cfg!(feature = "jit") && code_len >= INTEGER_BYTES && available - bytes >= INTEGER_BYTES {
         return Some(bytes + INTEGER_BYTES);
     }
     Some(bytes)
@@ -243,6 +243,7 @@ pub(crate) unsafe extern "C" fn ibex_frozen_method(
 mod tests {
     use super::*;
 
+    #[cfg(not(feature = "jit"))]
     #[test]
     fn integer_plan_shares_the_map_quota() {
         let code = 2 * INTEGER_BYTES;
@@ -257,6 +258,7 @@ mod tests {
         assert_eq!(map_bytes(code, 0, heap, map * 4 - 1), None);
     }
 
+    #[cfg(not(feature = "jit"))]
     #[test]
     fn threaded_integer_plans_fall_back_within_both_budgets() {
         let word = size_of::<usize>();
@@ -267,13 +269,8 @@ mod tests {
         let quota = 4 * full;
         let heap = 16 * quota;
         assert_eq!(map_bytes(code - 1, 0, heap, heap), Some(small - word));
-        for (size, expected) in [
-            (full, full),
-            (full - 1, small),
-            (small, small),
-            (small - 1, map),
-            (map, map),
-        ] {
+        let cases = [(full, full), (full - 1, small), (small, small), (small - 1, map), (map, map)];
+        for (size, expected) in cases {
             assert_eq!(map_bytes(code, quota - size, heap, heap), Some(expected));
             assert_eq!(map_bytes(code, 0, heap, 4 * size), Some(expected));
         }
@@ -540,6 +537,7 @@ mod active_tests {
         assert_same_execution(integer_program(3), 50.0);
     }
 
+    #[cfg(not(feature = "jit"))]
     #[test]
     fn threaded_integer_plans_rebind_after_kind_changes_detachment_and_nested_calls() {
         let bytes = typed_program(3, true);
@@ -571,6 +569,7 @@ mod active_tests {
         }
     }
 
+    #[cfg(not(feature = "jit"))]
     #[test]
     fn integer_plan_belongs_to_the_verified_module() {
         let mut vm = vm_without_gc_stress();

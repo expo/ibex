@@ -7,10 +7,6 @@ enum { COPY_KEYS = 49, FILTER_KEYS = 50, RECORD_EQUAL = 51 };
 
 typedef struct { uint32_t slot, packed; } CopiedKey;
 
-IBEX_ALWAYS_INLINE int plain_native(const uint8_t *cage, uint64_t value, uint32_t id) {
-    return interp_native_id(cage, value) == id && !rd_u32(cage + (uint32_t)value + OFF_NF_BOUND_CAP);
-}
-
 IBEX_ALWAYS_INLINE int own_predicate(
     const VmState *vm, const uint8_t *cage, uint64_t receiver, const Pic4 *ic
 ) {

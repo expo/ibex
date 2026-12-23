@@ -44,11 +44,15 @@ static __attribute__((noinline)) CURSOR_SECTION enum CursorKind select_cursor(
     const uint8_t *get = test + (taken ? (uint32_t)rel : size);
     if (*get != OP_GET_BY_VAL || get[2] != base || get[3] != index) return CURSOR_PLAIN;
     const uint8_t *p = get + OP_LEN_GET_BY_VAL;
+#ifdef IBEX_FAST_NUMERIC_STEPS
     if ((*test == OP_JLESS8 || *test == OP_JLESS_N8) &&
         (fm->init_kind == EDIT_ROW || fm->init_kind == NULLISH_WALK ||
          (rel == ROW_ENTER && test[size] == OP_JMP8 &&
           (test[size + 1] == ROW_EXIT || *p == OP_LOAD_NULL))))
         return CURSOR_PLAIN;
+#else
+    (void)fm;
+#endif
     uint64_t receiver = regs[base];
     if ((receiver & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)receiver] != CELL_ARRAY)
         return CURSOR_PLAIN;

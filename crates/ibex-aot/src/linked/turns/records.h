@@ -49,3 +49,29 @@ INLINE int turn_field(const VmState *vm, uint64_t receiver, uint32_t off, const 
     *out = u64_to_f64(value);
     return 1;
 }
+
+/* @ref LLP 0037.000#280 — records cannot be written in this region.
+ * The only destinations are typed buffers, array elements and the
+ * receiver, which turn_field excludes. No collection or guest effects
+ * can intervene. Keep exactly one checked number per generated read. */
+typedef struct {
+    uint32_t object;
+    double value;
+} TurnRead;
+INLINE int turn_read(const VmState *vm, uint64_t receiver, uint32_t off, const Pic4 *pic, double *out,
+                     TurnRead *r, int check) {
+    if (off && off == r->object) {
+        if (check) {
+            double expected;
+            if (!turn_field(vm, receiver, off, pic, &expected) || memcmp(&expected, &r->value, sizeof(expected)))
+                __builtin_trap();
+        }
+        COUNT(reused);
+        *out = r->value;
+        return 1;
+    }
+    if (!turn_field(vm, receiver, off, pic, out))
+        return 0;
+    *r = (TurnRead){off, *out};
+    return 1;
+}

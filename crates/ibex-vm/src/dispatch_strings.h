@@ -1,7 +1,7 @@
 /* @ref LLP 0001#3.4 — direct string operations. Only the instruction's
  * operand words may change. A failed guard returns to its original opcode.
  * No address or heap offset survives in a trained site. */
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#if defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_DIRECT_DISPATCH)
 #include "dispatch_string_copy.h"
 
 _Static_assert(OP_LEN_ADD == 4 && OP_LEN_LOAD_STR8 >= 3 && OP_LEN_LOAD_STR16 >= 3,

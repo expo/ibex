@@ -98,6 +98,7 @@ pub(super) struct Program<'a> {
     pub uses_receiver: bool,
     pub policy: Policy,
     pub guards: super::reserve::Guard,
+    pub record_reads: Option<usize>,
     pub exits: Option<BTreeSet<usize>>,
 }
 
@@ -249,6 +250,11 @@ pub(super) fn lower_as(
         uses_receiver: !indexes,
         policy,
         guards: super::reserve::Guard::configured(policy),
+        record_reads: matches!(
+            std::env::var("IBEX_AOT_IBEX4_RECORDS").as_deref(),
+            Ok("value")
+        )
+        .then_some(0),
         exits: (policy >= Policy::Finish).then(BTreeSet::new),
     };
     let mut sig = Registers::new();
@@ -328,6 +334,12 @@ impl Program<'_> {
             guards += "PRE(obj(fp->this_val) && (uint32_t)fp->this_val!=vm->global_obj);\n";
             guards += "uint8_t *o=c+(uint32_t)fp->this_val;\n";
             guards += "PRE((word(o)&(255u|FLAG_FROZEN|FLAG_IMMUTABLE_PROTO|FLAG_OBJ_NON_CONFIG|FLAG_NON_EXTENSIBLE))==CELL_OBJECT && word(o+4));\n";
+        }
+        // These fields live for one entry, including all of its completed
+        // iterations. A miss discards them along with the private state.
+        for site in 0..self.record_reads.unwrap_or_default() {
+            fields += &format!("TurnRead read{site};\n");
+            guards += &format!("s->read{site}=(TurnRead){{0}};\n");
         }
         for &id in self.families.keys() {
             fields += &format!("const Pic4 *pic{id};\n");
