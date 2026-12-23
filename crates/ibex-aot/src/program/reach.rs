@@ -10,6 +10,10 @@ use crate::analyze::{DecodedOp as Op, FuncAnalysis, Inst};
 use ibex_bc::ModuleView;
 use std::collections::{HashMap, VecDeque};
 
+#[cfg(feature = "linked-regions")]
+#[path = "kinds.rs"]
+pub(crate) mod kinds;
+
 impl Program {
     /// Fill gaps in the ordinary call graph. Leave counts and conservative
     /// effect summaries untouched, including unknown effects on opaque calls.
@@ -18,26 +22,30 @@ impl Program {
         feedback: Option<&crate::PgoFeedback>,
     ) -> Result<Self, String> {
         let mut program = Self::analyze(view, feedback)?;
-        if let Some(hints) = predict(view, &program) {
-            for Candidate {
-                caller,
-                edge,
-                targets,
-            } in hints
-            {
-                let summary = &mut program.functions[caller];
-                let at = &mut summary.calls[edge];
-                if at.prediction.is_none() {
-                    if let [id] = *targets {
-                        at.prediction = Some(Prediction::Origin(id));
-                    } else {
-                        let pc = program.bodies[caller].insts[at.index].pc;
-                        summary.alternatives.insert(pc, targets);
-                    }
+        if let Some((solver, sites)) = solve_program(view, &program, |_, _| Some(())) {
+            program.apply_origins(&solver, sites);
+        }
+        Ok(program)
+    }
+
+    fn apply_origins(&mut self, solver: &Graph, sites: Sites) {
+        for Candidate {
+            caller,
+            edge,
+            targets,
+        } in candidates(solver, sites)
+        {
+            let summary = &mut self.functions[caller];
+            let at = &mut summary.calls[edge];
+            if at.prediction.is_none() {
+                if let [id] = *targets {
+                    at.prediction = Some(Prediction::Origin(id));
+                } else {
+                    let pc = self.bodies[caller].insts[at.index].pc;
+                    summary.alternatives.insert(pc, targets);
                 }
             }
         }
-        Ok(program)
     }
 }
 
@@ -593,7 +601,13 @@ struct Candidate {
     targets: Box<[u32]>,
 }
 
-fn predict(view: &ModuleView<'_>, program: &Program) -> Option<Vec<Candidate>> {
+type Sites = Vec<(usize, usize, Id)>;
+
+fn solve_program(
+    view: &ModuleView<'_>,
+    program: &Program,
+    mut observe: impl FnMut(&mut Graph, &Flow<'_>) -> Option<()>,
+) -> Option<(Graph, Sites)> {
     let mut solver = Graph::new(view);
     let mut sites = vec![];
     // Bound the temporary SSA live sets before allocating them. Each
@@ -608,32 +622,35 @@ fn predict(view: &ModuleView<'_>, program: &Program) -> Option<Vec<Candidate>> {
         }
         let flow = Flow::new(program, f.fn_id)?;
         solver.scan(view, &flow, &mut sites)?;
+        observe(&mut solver, &flow)?;
     }
     solver.solve()?;
-    Some(
-        sites
-            .into_iter()
-            .filter_map(|(caller, edge, id)| {
-                let sources = &solver.nodes[id].sources;
-                if sources.is_empty() {
+    Some((solver, sites))
+}
+
+fn candidates(solver: &Graph, sites: Sites) -> Vec<Candidate> {
+    sites
+        .into_iter()
+        .filter_map(|(caller, edge, id)| {
+            let sources = &solver.nodes[id].sources;
+            if sources.is_empty() {
+                return None;
+            }
+            let mut targets = Vec::with_capacity(sources.len());
+            for &source in sources {
+                let Source::Closure(f) = source else {
                     return None;
-                }
-                let mut targets = Vec::with_capacity(sources.len());
-                for &source in sources {
-                    let Source::Closure(f) = source else {
-                        return None;
-                    };
-                    targets.push(f);
-                }
-                targets.sort_unstable();
-                Some(Candidate {
-                    caller,
-                    edge,
-                    targets: targets.into_boxed_slice(),
-                })
+                };
+                targets.push(f);
+            }
+            targets.sort_unstable();
+            Some(Candidate {
+                caller,
+                edge,
+                targets: targets.into_boxed_slice(),
             })
-            .collect(),
-    )
+        })
+        .collect()
 }
 
 // @ref LLP 0037.000#3 — estimate array positions during initialization.

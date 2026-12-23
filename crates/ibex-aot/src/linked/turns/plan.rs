@@ -22,10 +22,15 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn new(view: &ModuleView<'_>, compiled: &BTreeSet<u32>) -> Result<Self> {
+    pub(crate) fn new(
+        view: &ModuleView<'_>,
+        compiled: &BTreeSet<u32>,
+        paths: &crate::paths::Plan,
+    ) -> Result<Self> {
+        let graph = &paths.graph;
         let hash = format!("{:x}", Sha256::digest(view.bytes));
         let mode = std::env::var_os("IBEX_AOT_IBEX4_TURNS")
-            .ok_or("turns needs IBEX_AOT_IBEX4_TURNS=train or a profile path")?;
+            .ok_or("turns needs IBEX_AOT_IBEX4_TURNS=train, static or a profile path")?;
         let train = mode == "train";
         // @ref LLP 0037.000.000#3 — a conditional backedge can carry a typed
         // call too. The body verifies the actual condition and every exit.
@@ -85,40 +90,79 @@ impl Plan {
                 }
             }
         } else {
-            const BYTES: u64 = 32 << 20;
-            let mut text = String::new();
-            std::fs::File::open(mode)
-                .and_then(|f| f.take(BYTES + 1).read_to_string(&mut text))
-                .map_err(|e| e.to_string())?;
-            if text.len() > BYTES as usize {
-                return Err("oversized turn profile".into());
-            }
+            let inferred = mode == "static";
             let mut choices = Vec::new();
-            for Candidate {
-                at: (id, pc),
-                hits,
-                hints,
-            } in parse(&text, &hash)?
-            {
-                if id == view.header.entry_func || !compiled.contains(&id) {
-                    continue;
+            if inferred {
+                if policy < Policy::Doubles {
+                    return Err("static turns need double or signed branches".into());
                 }
-                let Ok(f) = analyze(view, id) else { continue };
-                let Some(&start) = f.pc_to_idx.get(&pc) else {
-                    continue;
-                };
-                let Some(end) = f
-                    .insts
-                    .iter()
-                    .rposition(|inst| inst.pc > pc && backedge(inst.op) == Some(pc))
-                else {
-                    continue;
-                };
-                if f.start != Start::Entry || !f.needs_budget {
-                    continue;
+                if let Some(types) = &paths.types {
+                    let mut budget = crate::program::kinds::Budget::default();
+                    for &id in compiled {
+                        if id == view.header.entry_func || !graph.bodies[id as usize].has_loops {
+                            continue;
+                        }
+                        let Ok(f) = analyze(view, id) else { continue };
+                        if f.start != Start::Entry || !f.needs_budget {
+                            continue;
+                        }
+                        let mut ends = BTreeMap::new();
+                        for (end, i) in f.insts.iter().enumerate() {
+                            if let Some(pc) = backedge(i.op).filter(|&t| t < i.pc) {
+                                ends.insert(pc, end);
+                            }
+                        }
+                        for (pc, end) in ends {
+                            let start = f.pc_to_idx[&pc];
+                            if let Some((cost, hints)) =
+                                types.region(graph, &f, start, end, &mut budget)
+                            {
+                                choices.push((std::cmp::Reverse(cost), id, pc, start, end, hints));
+                            }
+                            if choices.len() >= 256 {
+                                break;
+                            }
+                        }
+                        if choices.len() >= 256 {
+                            break;
+                        }
+                    }
                 }
-                let score = u128::from(hits) * (end - start + 1) as u128;
-                choices.push((std::cmp::Reverse(score), id, pc, start, end, hints));
+            } else {
+                const BYTES: u64 = 32 << 20;
+                let mut text = String::new();
+                std::fs::File::open(mode)
+                    .and_then(|f| f.take(BYTES + 1).read_to_string(&mut text))
+                    .map_err(|e| e.to_string())?;
+                if text.len() > BYTES as usize {
+                    return Err("oversized turn profile".into());
+                }
+                for Candidate {
+                    at: (id, pc),
+                    hits,
+                    hints,
+                } in parse(&text, &hash)?
+                {
+                    if id == view.header.entry_func || !compiled.contains(&id) {
+                        continue;
+                    }
+                    let Ok(f) = analyze(view, id) else { continue };
+                    let Some(&start) = f.pc_to_idx.get(&pc) else {
+                        continue;
+                    };
+                    let Some(end) = f
+                        .insts
+                        .iter()
+                        .rposition(|inst| inst.pc > pc && backedge(inst.op) == Some(pc))
+                    else {
+                        continue;
+                    };
+                    if f.start != Start::Entry || !f.needs_budget {
+                        continue;
+                    }
+                    let score = u128::from(hits) * (end - start + 1) as u128;
+                    choices.push((std::cmp::Reverse(score), id, pc, start, end, hints));
+                }
             }
             choices.sort_by_key(|c| (c.0, c.1, c.2));
             for (work, id, pc, start, end, hints) in choices {
@@ -126,7 +170,8 @@ impl Plan {
                 let namespace = format!("ib4_{id}_{pc}");
                 match compile::lower_as(view, &f, start, end, hints, Some(&namespace), policy) {
                     Ok((code, exits)) => {
-                        eprintln!("typed turn {id}:{pc} work={}", work.0);
+                        let key = if inferred { "score" } else { "work" };
+                        eprintln!("typed turn {id}:{pc} {key}={}", work.0);
                         regions.insert(
                             (id, pc),
                             Region {

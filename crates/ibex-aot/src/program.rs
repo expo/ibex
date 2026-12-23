@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod effects;
 mod reach;
+#[cfg(feature = "linked-regions")]
+pub(crate) use reach::kinds;
 pub(crate) use reach::{Predictions, Reach, Targets};
 pub mod flow;
 pub use effects::{Effects, Locations};
