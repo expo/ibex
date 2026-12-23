@@ -420,6 +420,10 @@ pub(crate) fn mark_as_prototype_chain_impl(vm: &mut Vm, mut cur: HeapPtr32) {
                     unsafe {
                         (*(vm.heap.ptr_to_raw(cur) as *mut ObjectCell)).header.extra = new_sh;
                     }
+                    // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers —
+                    // marking a dictionary moves the epoch. While C reads an older one,
+                    // every new prototype cache entry misses and old ones stay valid.
+                    vm.sync_epoch_and_caches();
                 }
                 cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ObjectCell)).proto };
             }

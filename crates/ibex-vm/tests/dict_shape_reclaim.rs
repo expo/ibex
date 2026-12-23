@@ -410,3 +410,29 @@ fn realm_template_rewind_stays_sound_with_dict_deletes() {
         }
     }
 }
+
+// @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers —
+// C compares cache entries with its own copy of the epoch. A stale copy makes
+// every later prototype lookup in the program take the slow path.
+#[test]
+fn marking_a_dictionary_prototype_updates_the_interpreters_epoch() {
+    let mut vm = run_vm(
+        r#"
+        const base = {};
+        for (let i = 0; i < 2000; i++) base['m' + i] = () => i;
+        delete base.m0;
+        const child = Object.create(base);
+        globalThis.child = child;
+        globalThis.hot = () => { let x = 0; for (let i = 0; i < 1000; i++) x += child.m7(); return x; };
+        "#,
+        VmConfig::default(),
+    )
+    .expect("setup");
+    assert_eq!(vm.state.proto_epoch, vm.shapes.proto_epoch);
+    let code = compile_source("globalThis.__out = hot();", &CompileOptions::default()).unwrap();
+    let before = vm.slow_get_by_id_cnt;
+    vm.run_module(code).expect("run");
+    assert_eq!(get_out(&mut vm), "7000");
+    let slow = vm.slow_get_by_id_cnt - before;
+    assert!(slow < 50, "{slow} slow lookups");
+}
