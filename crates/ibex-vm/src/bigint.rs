@@ -77,6 +77,19 @@ impl BigIntVal {
         self.limbs.is_empty()
     }
 
+    /// Magnitude `self * scale + add`, in place.
+    fn scale_add(&mut self, scale: u32, add: u32) {
+        let mut carry = u64::from(add);
+        for limb in &mut self.limbs {
+            let v = u64::from(*limb) * u64::from(scale) + carry;
+            *limb = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
     fn normalize(&mut self) {
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();
@@ -484,17 +497,28 @@ impl BigIntVal {
         const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let mut cur = self.limbs.clone();
         let mut chars = Vec::new();
+        // Each pass divides by the largest power of the radix that fits one word.
+        let (mut scale, mut width) = (radix, 1);
+        while let Some(next) = scale.checked_mul(radix) {
+            (scale, width) = (next, width + 1);
+        }
         while !cur.is_empty() {
             let mut rem = 0u64;
             for w in cur.iter_mut().rev() {
                 let v = (rem << 32) | (*w as u64);
-                *w = (v / radix as u64) as u32;
-                rem = v % radix as u64;
+                *w = (v / scale as u64) as u32;
+                rem = v % scale as u64;
             }
             while cur.last() == Some(&0) {
                 cur.pop();
             }
-            chars.push(DIGITS[rem as usize] as char);
+            for _ in 0..width {
+                if cur.is_empty() && rem == 0 {
+                    break;
+                }
+                chars.push(DIGITS[(rem % radix as u64) as usize] as char);
+                rem /= radix as u64;
+            }
         }
         if self.neg {
             chars.push('-');
@@ -527,7 +551,8 @@ impl BigIntVal {
             return Err(format!("Cannot convert {raw} to a BigInt"));
         }
         let mut acc = Self::zero();
-        let r_big = Self::from_u64(radix as u64);
+        // Digits collect in one word, folded in before the next digit could overflow it.
+        let (mut scale, mut word) = (1u32, 0u32);
         for b in digits.bytes() {
             if b == b'_' {
                 continue;
@@ -541,8 +566,14 @@ impl BigIntVal {
             if d >= radix {
                 return Err(format!("Cannot convert {raw} to a BigInt"));
             }
-            acc = acc.mul(&r_big).add(&Self::from_u64(d as u64));
+            if let Some(next) = scale.checked_mul(radix) {
+                (scale, word) = (next, word * radix + d);
+            } else {
+                acc.scale_add(scale, word);
+                (scale, word) = (radix, d);
+            }
         }
+        acc.scale_add(scale, word);
         acc.neg = neg;
         acc.normalize();
         Ok(acc)

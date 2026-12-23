@@ -1151,8 +1151,8 @@ impl Vm {
         self.symbols.sync_to_heap(&mut self.heap).inspect_err(|_| { self.state.status = DISPATCH_OOM; })
     }
 
-    /// GC-safe allocation synchronized with `VmState`.
-    pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
+    /// The general case of `alloc_gc`, which can collect.
+    pub(crate) fn alloc_gc_synced(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         if self.memory_exhausted() {
             self.state.status = DISPATCH_OOM;
