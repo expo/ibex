@@ -415,7 +415,8 @@ function setup(host,handle,states,asBuffer) {
     engine.end(input instanceof ArrayBuffer ? new Uint8Array(input) : input);
   }
 
-  const zlib = {crc32};
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — ordinary input stays in the calling module.
+  const zlib = {crc32:host.leaf ? host.leaf(crc32,"crc32","crc32") : crc32};
   Object.defineProperties(zlib,{
     constants:{value:constants,enumerable:true},
     codes:{value:Object.freeze(codes),enumerable:true},

@@ -210,6 +210,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   function leaves() {
     for (const [name, op] of [["toString","text"],["equals","equals"],["compare","compare"],["write","write"]])
       Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],op,name)});
+    for (const name of ["indexOf","includes","fill","copy"])
+      Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],name,name)});
     Object.defineProperty(Buffer.prototype,"subarray",{value:host.leaf(Buffer.prototype.subarray,"subarray","subarray",shared)});
     Buffer.prototype.toLocaleString = Buffer.prototype.toString;
     Buffer.byteLength = host.leaf(Buffer.byteLength,"byteLength","byteLength");
@@ -235,6 +237,9 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // @ref LLP 0019.003#32-binary-data — reserve before reading array
   // elements. Their getters may recursively allocate from the same pool.
   let pool, poolBytes, cursor = 0;
+  // Sizes below `small` fit this pool's rules while `Buffer.poolSize` is still
+  // `sized`, so the common calls skip every check that a refill has made.
+  let sized, small = 0, view, put;
   // Encode a short string straight into the slab. Undefined means that it
   // does not fit, or needs the permissive decoders.
   function poolString(value, mode) {
@@ -247,6 +252,16 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     return out;
   }
   function allocate(size, owned) {
+    if (size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === sized) {
+      const start = cursor, end = start + size;
+      if (end <= sized) {
+        const out = view(poolBytes,start,end,shared);
+        if (out) {
+          cursor = end + 7 & -8;
+          return out;
+        }
+      }
+    }
     const n = sizeOf(size);
     const capacity = Buffer.poolSize;
     if (!pooling || !n || !Number.isSafeInteger(capacity) || capacity <= 0 ||
@@ -260,6 +275,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       poolBytes = new Uint8Array(pool);
       marked.add(pool);
       cursor = 0;
+      if (host?.bufferView && host.bufferPut) {
+        ({bufferView:view, bufferPut:put} = host);
+        sized = capacity;
+        small = capacity >>> 1;
+      }
     }
     const out = host?.bufferView?.(poolBytes,cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
     cursor += Math.ceil(n / 8) * 8;
@@ -328,7 +348,17 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // Legacy callers can also construct the factories with new.
   Object.assign(Buffer, {
     from: function from(value, encodingOrOffset, length) {
-      if (typeof value === "string") return encodeString(value,encodingOrOffset,true);
+      if (typeof value === "string") {
+        if (value.length < small && (encodingOrOffset === undefined || encodingOrOffset === "utf8") && Buffer.poolSize === sized) {
+          const end = cursor + small - 1;
+          const out = put(poolBytes,value,0,cursor,end < sized ? end : sized,shared);
+          if (out) {
+            cursor += out.length + 7 & -8;
+            return out;
+          }
+        }
+        return encodeString(value,encodingOrOffset,true);
+      }
       if (ArrayBuffer.isView(value)) return copyArray(value);
       if (rawBuffer(value)) return fromStorage(value, encodingOrOffset, length);
       // @ref LLP 0019.003#32-binary-data — fork IPC sends the JSON
@@ -410,6 +440,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       if (!Array.isArray(list)) invalidType("list", "an instance of Array", list);
       if (!list.length) return new FastBuffer(0);
       if (totalLength !== undefined) fillIndex("length",totalLength,bufferConstants.MAX_LENGTH);
+      // @ref LLP 0019.003#32-binary-data — nothing can run between the two host
+      // calls, so the plain views they read have not changed.
+      const joined = host?.bufferJoin?.(list);
+      if (joined !== undefined) {
+        const out = allocate(totalLength === undefined ? joined : totalLength);
+        const count = host.bufferJoin(list,out);
+        return count < out.length ? out.fill(0,count) : out;
+      }
       // @ref LLP 0019.003#32-binary-data — count the underlying views, not an
       // application-defined length. Read each list entry only once.
       const chunks = [];

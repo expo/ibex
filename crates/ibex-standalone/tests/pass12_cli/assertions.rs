@@ -199,7 +199,7 @@ test('assertions retain mode and count',async t => {
 fn native_value_paths_match_node_and_survive_every_collection() {
     for name in [
         "native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs", "module-constructs.mjs",
-        "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "url-parse.mjs", "dict-methods.mjs", "checkpoint-order.mjs",
+        "inspect-plain.mjs", "stream-delivery.mjs", "error-stacks.mjs", "env-proxy.mjs", "microtask-context.mjs", "url-parse.mjs", "dict-methods.mjs", "checkpoint-order.mjs", "byte-leaves.mjs",
     ] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         for stress in ["0", "1"] {

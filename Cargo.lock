@@ -1265,6 +1265,7 @@ dependencies = [
  "base64-simd",
  "brotlic-sys",
  "cbc",
+ "crc32fast",
  "ctr",
  "data-url",
  "dunce",

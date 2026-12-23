@@ -4,7 +4,7 @@
 
 use super::{alloc_u8_array, extract_bytes, throw_io};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, SimpleHmac};
 use ibex_value::Value;
 use ibex_vm::Vm;
 use ibex_vm::coerce::to_string_val;
@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 
 mod certificate;
 mod cipher;
+mod digest;
 mod keys;
 
 pub const OP_CRYPTO_RANDOM_BYTES: u16 = 60;
@@ -166,12 +167,40 @@ where
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — hash with `D`. Key derivation keeps
+// RustCrypto's `Hmac`, which saves the padded key's state between rounds.
+fn native<D, F, M>() -> Algorithm
+where
+    D: DynDigest + Default + Clone + sha2::Digest + sha2::digest::core_api::BlockSizeUser + 'static,
+    SimpleHmac<D>: DynDigest,
+    F: DynDigest + Default + OutputSizeUser + 'static,
+    M: DynDigest
+        + Mac
+        + hkdf::HmacImpl<F>
+        + KeyInit
+        + Update
+        + FixedOutput
+        + Clone
+        + Sync
+        + 'static,
+{
+    Algorithm {
+        start: |key| {
+            Some(Engine::Fixed(match key {
+                Some(k) => Box::new(<SimpleHmac<D> as Mac>::new_from_slice(k).ok()?),
+                None => Box::<D>::default(),
+            }))
+        },
+        ..fixed::<F, M>()
+    }
+}
+
 fn fixed_algorithm(name: &str) -> Option<Algorithm> {
     Some(match name {
         "md5" => fixed::<Md5, Hmac<Md5>>(),
-        "sha1" => fixed::<Sha1, Hmac<Sha1>>(),
+        "sha1" => native::<digest::Sha1, Sha1, Hmac<Sha1>>(),
         "sha224" => fixed::<Sha224, Hmac<Sha224>>(),
-        "sha256" => fixed::<Sha256, Hmac<Sha256>>(),
+        "sha256" => native::<digest::Sha256, Sha256, Hmac<Sha256>>(),
         "sha384" => fixed::<Sha384, Hmac<Sha384>>(),
         "sha512" => fixed::<Sha512, Hmac<Sha512>>(),
         "sha512-224" => fixed::<Sha512_224, Hmac<Sha512_224>>(),

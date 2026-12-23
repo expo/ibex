@@ -19,6 +19,7 @@ pub(super) fn dispatch_cli_host(
         bytes::NEW => Ok(bytes::new(vm, args).unwrap_or(Value::UNDEFINED)),
         bytes::PUT => bytes::put(vm, args),
         bytes::COPY => bytes::copy(vm, args),
+        bytes::JOIN => bytes::join(vm, args),
         bytes::SWAP => bytes::swap(vm, args),
         bytes::REPEAT => bytes::repeat(vm, args),
         bytes::VALID => bytes::valid(vm, args),

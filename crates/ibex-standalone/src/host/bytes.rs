@@ -23,6 +23,7 @@ pub(super) const VIEW: u16 = 195;
 pub(super) const PUT: u16 = 196;
 pub(super) const COPY: u16 = 197;
 pub(super) const NEW: u16 = 198;
+pub(super) const JOIN: u16 = 200;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferRepeat", REPEAT),
@@ -38,6 +39,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferPut", PUT),
     ("bufferCopy", COPY),
     ("bufferNew", NEW),
+    ("bufferJoin", JOIN),
 ];
 
 struct Span {
@@ -133,6 +135,115 @@ pub(super) fn find(vm: &Vm, args: &[Value]) -> Option<Value> {
         memchr::memmem::find(haystack.get(start..)?, bytes(vm, needle)?).map(|i| start + i)
     };
     Some(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
+}
+
+/// The bytes of a view with no properties of its own, such as another `length`.
+pub(super) fn plain(vm: &Vm, view: Value) -> Option<&[u8]> {
+    let bytes = bytes(vm, view)?;
+    // SAFETY: bytes accepts only a live typed-array cell.
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(view.as_ptr()?) as *const TypedArrayCell) };
+    ta.props.is_null().then_some(bytes)
+}
+
+pub(super) fn ascii(vm: &Vm, value: Value) -> Option<&[u8]> {
+    if !value.is_string() {
+        return None;
+    }
+    // SAFETY: the live string is only read during this borrow of the VM.
+    let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, value.as_ptr()?) };
+    (!wide && raw.is_ascii()).then_some(raw)
+}
+
+/// `indexOf` and `includes` for a byte, ASCII text or another view, searching
+/// from the start or a position inside the Buffer.
+pub(super) fn position(vm: &mut Vm, this: Value, args: &[Value], includes: bool) -> Result<Option<Value>, Value> {
+    let found = (|| {
+        let (needle, from) = match *args {
+            [needle] => (needle, 0),
+            [needle, from] => (needle, index(from)?),
+            _ => return None,
+        };
+        let haystack = plain(vm, this)?;
+        let rest = haystack.get(from..).filter(|rest| !rest.is_empty())?;
+        let at = if let Some(n) = index(needle) {
+            memchr::memchr(n as u8, rest)
+        } else {
+            let needle = ascii(vm, needle).or_else(|| plain(vm, needle)).filter(|n| !n.is_empty())?;
+            memchr::memmem::find(rest, needle)
+        };
+        Some((at.map(|i| from + i), rest.len()))
+    })();
+    let Some((at, len)) = found else {
+        return Ok(None);
+    };
+    charge(vm, len)?;
+    Ok(Some(if includes {
+        Value::from_bool(at.is_some())
+    } else {
+        Value::from_f64(at.map_or(-1.0, |i| i as f64))
+    }))
+}
+
+/// Fill a whole Buffer with one byte or ASCII character.
+pub(super) fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Value>, Value> {
+    let &[value] = args else { return Ok(None) };
+    let byte = index(value).map(|n| n as u8).or_else(|| match ascii(vm, value)? {
+        &[byte] => Some(byte),
+        _ => None,
+    });
+    let (Some(byte), Some(len)) = (byte, plain(vm, this).map(<[u8]>::len)) else {
+        return Ok(None);
+    };
+    let Some(target) = read_target(vm, this, len) else {
+        return Ok(None);
+    };
+    target.fill(byte);
+    charge(vm, len)?;
+    Ok(Some(this))
+}
+
+// @ref LLP 0019.003#32-binary-data — add up the bytes in an array of plain
+// views, or copy them in order to a target and return the count that fit.
+// Undefined leaves any other list, and every error, to the shim.
+pub(super) fn join(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let (&[list] | &[list, _]) = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(list) = list.as_ptr().filter(|_| list.is_object()) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let count = ibex_vm::array::array_len(vm, list);
+    let mut sum = 0usize;
+    if let Some(&target) = args.get(1) {
+        let Some(room) = span(vm, target).map(|s| s.len) else {
+            return Ok(Value::UNDEFINED);
+        };
+        for i in 0..count {
+            let source = bytes(vm, ibex_vm::array::array_get(vm, list, i)).map(|b| (b.as_ptr(), b.len().min(room - sum)));
+            let (Some((from, n)), Some(to)) = (source, read_target(vm, target, room)) else {
+                return Ok(Value::UNDEFINED);
+            };
+            // SAFETY: both ranges were just checked against live buffers, and
+            // nothing has run since. The copy allows them to overlap.
+            unsafe { std::ptr::copy(from, to[sum..].as_mut_ptr(), n) };
+            sum += n;
+            if sum == room {
+                break;
+            }
+        }
+    } else {
+        if count == 0 {
+            return Ok(Value::UNDEFINED);
+        }
+        for i in 0..count {
+            let Some(len) = bytes(vm, ibex_vm::array::array_get(vm, list, i)).map(<[u8]>::len) else {
+                return Ok(Value::UNDEFINED);
+            };
+            sum += len;
+        }
+    }
+    charge(vm, sum.saturating_add(count * 16))?;
+    Ok(Value::from_f64(sum as f64))
 }
 
 // @ref LLP 0019.003#32-binary-data — make a Buffer over fresh zeroed storage
@@ -456,7 +567,7 @@ pub(super) fn swap(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     Ok(Value::TRUE)
 }
 
-fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
+pub(super) fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
     let units = len as u64 / 2048 * 8;
     if units != 0 && vm.charge_runtime_fuel(units).is_err() {
         return Err(Value::UNDEFINED);

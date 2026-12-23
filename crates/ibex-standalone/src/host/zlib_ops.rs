@@ -407,6 +407,29 @@ fn with_input<T>(
     Ok(use_bytes(&super::bytes::copy_input(vm, input)?))
 }
 
+/// Continue a CRC-32 over more bytes, interleaving where the processor allows.
+fn checksum(initial: u32, data: &[u8]) -> u32 {
+    let mut state = crc32fast::Hasher::new_with_initial(initial);
+    state.update(data);
+    state.finalize()
+}
+
+/// `crc32` of a byte view or ASCII text. Undefined arguments and other types run the shim.
+pub(super) fn crc32(vm: &mut Vm, args: &[Value]) -> Result<Option<Value>, Value> {
+    let (data, initial) = match *args {
+        [data] => (data, Some(0)),
+        [data, initial] => (data, super::bytes::index(initial)),
+        _ => return Ok(None),
+    };
+    let input = super::bytes::bytes(vm, data).or_else(|| super::bytes::ascii(vm, data));
+    let (Some(input), Some(initial)) = (input, initial) else {
+        return Ok(None);
+    };
+    let (sum, len) = (checksum(initial as u32, input), input.len());
+    super::bytes::charge(vm, len)?;
+    Ok(Some(Value::from_f64(f64::from(sum))))
+}
+
 pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     let id = num(args, 0) as u64;
     match op {
@@ -485,7 +508,7 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 return Err(INVALID.error(vm));
             };
             with_input(vm, input, |data| {
-                Value::from_f64(zlib_rs::crc32::crc32(id as u32, data) as f64)
+                Value::from_f64(checksum(id as u32, data) as f64)
             })
         }
         _ => Err(INVALID.error(vm)),

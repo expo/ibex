@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0019.003#3-built-in-identity-and-discovery — a leaf answers only
 //! ordinary inputs. Everything else, including every error, runs the shim.
+use super::bytes::ascii;
 use ibex_value::Value;
 use ibex_vm::bigint::{BigIntVal, alloc_bigint, read_bigint};
 use ibex_vm::{Vm, host_leaf};
@@ -26,6 +27,11 @@ const HRTIME: u16 = TEXT + 14;
 const ASYNC_CONTEXT: u16 = TEXT + 15;
 const RELATIVE: u16 = TEXT + 16;
 const SUBARRAY: u16 = TEXT + 17;
+const INDEX_OF: u16 = TEXT + 18;
+const INCLUDES: u16 = TEXT + 19;
+const FILL: u16 = TEXT + 20;
+const COPY: u16 = TEXT + 21;
+const CRC32: u16 = TEXT + 22;
 
 // A 64-bit integer in a byte view: this base, then the bits below.
 const BIGINT: u16 = 64;
@@ -54,19 +60,16 @@ const NAMES: &[(&str, u16)] = &[
     ("asyncContext", ASYNC_CONTEXT),
     ("relative", RELATIVE),
     ("subarray", SUBARRAY),
+    ("indexOf", INDEX_OF),
+    ("includes", INCLUDES),
+    ("fill", FILL),
+    ("copy", COPY),
+    #[cfg(feature = "zlib")]
+    ("crc32", CRC32),
 ];
 
 /// Longer paths run the shim, which charges fuel for its work.
 const MAX_PATH: usize = 2048;
-
-fn ascii(vm: &Vm, value: Value) -> Option<&[u8]> {
-    if !value.is_string() {
-        return None;
-    }
-    // SAFETY: the live string is only read during this borrow of the VM.
-    let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, value.as_ptr()?) };
-    (!wide && raw.is_ascii()).then_some(raw)
-}
 
 fn path(vm: &Vm, value: Value) -> Option<&[u8]> {
     ascii(vm, value).filter(|s| s.len() <= MAX_PATH)
@@ -401,6 +404,18 @@ pub(super) fn answer(
         }
         WRITE => return Ok(write(vm, this, args)),
         SUBARRAY => return Ok(super::bytes::slice(vm, this, args)),
+        INDEX_OF | INCLUDES => return super::bytes::position(vm, this, args, leaf == INCLUDES),
+        FILL => return super::bytes::fill(vm, this, args),
+        COPY => {
+            let whole = super::bytes::plain(vm, this).map(|b| Value::from_f64(b.len() as f64));
+            let (&[target, ref rest @ ..], Some(whole)) = (args, whole) else { return Ok(None) };
+            let at = |i: usize, default| rest.get(i).copied().filter(|v| !v.is_undefined()).unwrap_or(default);
+            let zero = Value::from_f64(0.0);
+            let copied = super::bytes::copy(vm, &[this, target, at(0, zero), at(1, zero), at(2, whole)])?;
+            return Ok(Some(copied).filter(|v| !v.is_undefined()));
+        }
+        #[cfg(feature = "zlib")]
+        CRC32 => return super::zlib_ops::crc32(vm, args),
         ASYNC_CONTEXT => {
             return Ok(ibex_vm::promise::replace_async_context(vm, first).then_some(Value::UNDEFINED));
         }
