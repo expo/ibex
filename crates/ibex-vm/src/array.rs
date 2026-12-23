@@ -82,6 +82,26 @@ fn sparse_lookup(vm: &Vm, props: HeapPtr32, idx: usize) -> Option<crate::shape::
     vm.shapes.lookup(ps, atom)
 }
 
+/// Whether element storage holds a value. Elements with their own
+/// attributes are in `props` instead.
+pub(crate) fn has_dense_element(vm: &Vm, arr_ptr: HeapPtr32) -> bool {
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell) };
+    if arr.storage.is_null() {
+        return false;
+    }
+    let len = array_len(vm, arr_ptr) as u32;
+    let raw = vm.heap.ptr_to_raw(arr.storage);
+    if arr.header.aux() == ElementsKind::PackedDouble as u16 {
+        return len.min(unsafe { (*(raw as *const DoubleArrayCell)).len }) > 0;
+    }
+    let len = len.min(unsafe { (*(raw as *const SmallValueArrayCell)).len }) as usize;
+    let slots = unsafe {
+        let first = raw.add(core::mem::size_of::<SmallValueArrayCell>());
+        core::slice::from_raw_parts(first as *const SmallValue, len)
+    };
+    slots.iter().any(|&v| v != SmallValue::EMPTY)
+}
+
 /// @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — dual nursery bump-alloc for storage + ArrayCell
 pub fn alloc_array(
     vm: &mut Vm,
