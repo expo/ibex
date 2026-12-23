@@ -177,30 +177,29 @@ pub(crate) fn build_regexp_fast_entry(c: &CompiledRegExp) -> RegExpFastEntry {
             }
             Op::Class(cid) => {
                 let cls = &c.classes[cid as usize];
-                if cls.unicode_props.is_empty() {
-                    let mut m = [0u64; 2];
-                    for b in 0..128u8 {
-                        if cls.matches(b as u16, icase) {
-                            set_mask_bit(&mut m, b);
-                        }
+                let mut m = [0u64; 2];
+                for b in 0..128u8 {
+                    if cls.matches(b as u16, icase) {
+                        set_mask_bit(&mut m, b);
                     }
-                    let non_ascii_bail = if cls.negated
-                        || cls.specials != 0
-                        || !cls.ranges.is_empty()
-                        || !cls.astral_ranges.is_empty()
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    return RegExpFastEntry {
-                        mask_lo: m[0],
-                        mask_hi: m[1],
-                        kind: 1,
-                        flat_replace: flat_class(m, non_ascii_bail),
-                        aux: non_ascii_bail, lit_ptr: core::ptr::null(),
-                    };
                 }
+                let non_ascii_bail = if cls.negated
+                    || cls.specials != 0
+                    || !cls.ranges.is_empty()
+                    || !cls.astral_ranges.is_empty()
+                    || !cls.unicode_props.is_empty()
+                {
+                    1
+                } else {
+                    0
+                };
+                return RegExpFastEntry {
+                    mask_lo: m[0],
+                    mask_hi: m[1],
+                    kind: 1,
+                    flat_replace: flat_class(m, non_ascii_bail),
+                    aux: non_ascii_bail, lit_ptr: core::ptr::null(),
+                };
             }
             Op::Digit(neg) | Op::Word(neg) | Op::Space(neg) => {
                 let mut m = [0u64; 2];
@@ -1110,5 +1109,44 @@ mod tests {
         let mut tiny_steps = 4usize;
         let res = bot.fast_matcher.try_exec(RegExpInput::Latin1(&hay), 0, FLAG_I, &mut tiny_steps);
         assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
+    }
+
+    #[test]
+    fn unicode_property_class_builds_kind1_ascii_fast_entry_with_bail() {
+        let bit = |e: &RegExpFastEntry, b: u8| {
+            let word = if b < 64 { e.mask_lo } else { e.mask_hi };
+            ((word >> (b & 63)) & 1) != 0
+        };
+
+        let punct = compile_regexp(r"\p{P}", FLAG_U).unwrap();
+        let pe = build_regexp_fast_entry(&punct);
+        assert_eq!((pe.kind, pe.flat_replace, pe.aux), (1, 1, 1));
+        assert!(bit(&pe, b',') && bit(&pe, b'!') && bit(&pe, b'_') && bit(&pe, b'-'));
+        assert!(!bit(&pe, b'a') && !bit(&pe, b'0') && !bit(&pe, b' ') && !bit(&pe, b'$'));
+
+        let sep = compile_regexp(r"\p{Z}", FLAG_U).unwrap();
+        let se = build_regexp_fast_entry(&sep);
+        assert_eq!((se.kind, se.flat_replace, se.aux), (1, 1, 1));
+        assert!(bit(&se, b' ') && !bit(&se, b'\t') && !bit(&se, b'\n') && !bit(&se, b'a'));
+
+        let non_ascii = compile_regexp(r"\P{ASCII}", FLAG_U).unwrap();
+        let nae = build_regexp_fast_entry(&non_ascii);
+        assert_eq!((nae.kind, nae.flat_replace, nae.aux), (1, 1, 1));
+        assert_eq!((nae.mask_lo, nae.mask_hi), (0, 0));
+
+        let mixed = compile_regexp(r"[\n\r\p{Z}\p{P}]", FLAG_U | crate::regexp::FLAG_G).unwrap();
+        let me = build_regexp_fast_entry(&mixed);
+        assert_eq!((me.kind, me.flat_replace, me.aux), (1, 1, 1));
+        assert!(bit(&me, b'\n') && bit(&me, b'\r') && bit(&me, b' ') && bit(&me, b'.'));
+        assert!(!bit(&me, b'x') && !bit(&me, b'7'));
+
+        let neg = compile_regexp(r"[^\p{L}]", FLAG_U).unwrap();
+        let ne = build_regexp_fast_entry(&neg);
+        assert_eq!((ne.kind, ne.flat_replace, ne.aux), (1, 1, 1));
+        assert!(!bit(&ne, b'A') && !bit(&ne, b'z') && bit(&ne, b'0') && bit(&ne, b' '));
+
+        // `/iu` remains excluded to preserve Unicode case-folding semantics.
+        let iu = compile_regexp(r"\p{L}", FLAG_I | FLAG_U).unwrap();
+        assert_eq!(build_regexp_fast_entry(&iu).kind, 0);
     }
 }

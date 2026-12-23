@@ -108,16 +108,16 @@ fn mask_has(mask: &[u64; 2], b: u8) -> bool {
 
 impl FastMatcher {
     // This covers only non-sticky one-byte scans that cannot decline mid-match.
-    pub(crate) fn fixed_flat_cost(&self) -> bool {
+    pub(crate) fn fixed_flat_cost(&self, bytes: &[u8]) -> bool {
         match self {
             Self::SingleClass {
-                non_ascii_bail: false,
+                non_ascii_bail,
                 ..
             }
             | Self::ClassRun {
-                non_ascii_bail: false,
+                non_ascii_bail,
                 ..
-            } => true,
+            } => !*non_ascii_bail || bytes.is_ascii(),
             Self::Literal {
                 bytes,
                 anchored_start: false,
