@@ -51,7 +51,12 @@ impl Region {
 }
 
 impl Plan {
-    pub(crate) fn loop_region(&self, ctx: &EmitCtx<'_>, helpers: &mut String) -> Option<Region> {
+    pub(crate) fn loop_region(
+        &self,
+        ctx: &EmitCtx<'_>,
+        helpers: &mut String,
+        occupied: Option<usize>,
+    ) -> Option<Region> {
         let f = ctx.fa;
         let Variant::Loop { level, verify } = self.variant else {
             return None;
@@ -109,6 +114,12 @@ impl Plan {
         if weight < 20_000 || (level >= Level::Grouped && peak_site < entries.saturating_mul(8)) {
             return None;
         }
+        // @ref LLP 0037.000#242 — let a specialized visitor own the
+        // header. Its exit already chose to execute a scalar iteration.
+        let policy = invariant::Policy::for_level(level);
+        if policy != invariant::Policy::Off && occupied == Some(f.insts[start].pc) {
+            return None;
+        }
         let flow = Flow::new(&self.graph, f.fn_id).filter(Flow::verify)?;
         let mut build = Builder {
             restart: false,
@@ -127,11 +138,31 @@ impl Plan {
             name: format!("{}_loop_path_{}", ctx.prefix, f.fn_id),
             resumes: BTreeSet::new(),
         };
+        if let Some(layout) = &mut build.layout {
+            layout.stable = invariant::Plan::new(f, start, policy);
+        }
         let code = build.loop_body(&flow, &mut region)?;
+        if let Some(layout) = &build.layout
+            && layout.stable.projected
+        {
+            writeln!(
+                helpers,
+                "enum {{ ib4_hold_{}={} }};",
+                f.fn_id,
+                (!layout.stable.writes) as u8
+            )
+            .unwrap();
+        }
         helpers.push_str(include_str!("../paths.c"));
         if level >= Level::Bound {
+            if policy != invariant::Policy::Off {
+                helpers.push_str(include_str!("change.c"));
+            }
             helpers.push_str(include_str!("values.c"));
             if numeric::mode().is_some() {
+                if policy.holds() {
+                    helpers.push_str("#define IBEX_HOLD_FIELDS 1\n");
+                }
                 helpers.push_str(include_str!("numeric.c"));
             }
             helpers.push_str(include_str!("layout.c"));
@@ -326,6 +357,11 @@ impl Builder<'_> {
             if layout.level >= Level::Pinned {
                 region.resumes.insert(start);
                 layout.pin(&mut pre, start);
+            }
+            for &(r, id) in &layout.stable.guards {
+                region.resumes.insert(start);
+                let prefix = self.ctx.prefix;
+                writeln!(pre,"    if (!ib4_closure(vm, v{r}, {id}u, {prefix}_fn_{id})) {{ *resume={start}u; return DISPATCH_OK; }}").unwrap();
             }
             body.insert_str(insertion, &pre);
         }

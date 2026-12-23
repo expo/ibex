@@ -502,7 +502,7 @@ pub(super) fn emit_function_inner(
         .and_then(|p| p.private(&ctx));
     let mut sites = module.and_then(|m| m.paths.as_ref()).and_then(|p| p.sites(&ctx));
     let region = module.and_then(|m| m.paths.as_ref())
-        .and_then(|p| p.loop_region(&ctx, &mut helpers.code));
+        .and_then(|p| p.loop_region(&ctx, &mut helpers.code, worklist.as_ref().map(|(pc, _)| *pc)));
     if let Some(r)=&region { r.declare(out); }
     #[cfg(feature="linked-regions")]
     let shared = module.and_then(|m| m.paths.as_ref()).filter(|p|p.shared())

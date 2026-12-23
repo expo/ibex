@@ -547,7 +547,7 @@ fn worklist_segmented_classes() {
         std::env::var("IBEX_AOT_IBEX4_TRAVERSAL").as_deref(),
         Ok("decide" | "delay")
     ) {
-        for mode in ["decide", "delay"] {
+        for (mode, values) in [("decide", ""), ("delay", ""), ("delay", "check")] {
             let run = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -555,6 +555,7 @@ fn worklist_segmented_classes() {
                     "--nocapture",
                 ])
                 .env("IBEX_AOT_IBEX4_TRAVERSAL", mode)
+                .env("IBEX_AOT_IBEX4_LOOP_VALUES", values)
                 .env("IBEX_AOT_IBEX4", "restart")
                 .output()
                 .unwrap();
@@ -637,7 +638,7 @@ app();
 fn check_segmented_walk(source: &str, short_captures: bool) {
     let ibc = compile_js(source);
     let (mut emit, root) = traversal_profile(&ibc, "scan", &["kind", "visit"]);
-    // Exercise both overlapping regions on the wide closure.
+    // Make both regions eligible on the wide closure.
     if short_captures {
         let profile = Arc::get_mut(emit.pgo_feedback.as_mut().unwrap()).unwrap();
         for (_, count) in profile.mono_calls.values_mut() {
@@ -650,8 +651,17 @@ fn check_segmented_walk(source: &str, short_captures: bool) {
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
     if short_captures && std::env::var("IBEX_AOT_IBEX4").as_deref() == Ok("restart") {
         let walk = code.find(&format!("wl_run_{root}(vm, fp,")).unwrap();
-        let path = code.find(&format!("_loop_path_{root}(vm,fp,")).unwrap();
-        assert!(walk < path);
+        let path = code.find(&format!("_loop_path_{root}(vm,fp,"));
+        // @ref LLP 0037.000#242 — a visitor already attempted this
+        // header. The stack policy leaves the next iteration to the caller.
+        if matches!(
+            std::env::var("IBEX_AOT_IBEX4_LOOP_VALUES").as_deref(),
+            Ok("stack" | "reuse" | "check")
+        ) {
+            assert_eq!(path, None);
+        } else {
+            assert!(walk < path.unwrap());
+        }
     }
     assert!(code.contains("*used=fuel-remain") || code.contains("*used=saved.spent"));
     assert!(code.contains("WlDecision choices[WL_CLASSES]"));

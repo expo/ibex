@@ -201,6 +201,7 @@ pub(super) fn configure(cmd: &mut Command, mode: &str) {
             .env("IBEX_AOT_IBEX4_TEXT", "all")
             .env("IBEX_AOT_IBEX4_BINDINGS", "siblings")
             .env("IBEX_AOT_IBEX4_FIELDS", "check-numbers")
+            .env("IBEX_AOT_IBEX4_LOOP_VALUES", "check")
             .env("IBEX_AOT_IBEX4_WORDS", "check-classes");
     } else {
         cmd.env_remove("IBEX_AOT_IBEX4_KEYS")
@@ -210,6 +211,7 @@ pub(super) fn configure(cmd: &mut Command, mode: &str) {
             .env_remove("IBEX_AOT_IBEX4_TEXT")
             .env_remove("IBEX_AOT_IBEX4_BINDINGS")
             .env_remove("IBEX_AOT_IBEX4_FIELDS")
+            .env_remove("IBEX_AOT_IBEX4_LOOP_VALUES")
             .env_remove("IBEX_AOT_IBEX4_WORDS");
     }
     if mode == "check-shapes" {
@@ -429,12 +431,23 @@ try{read(row,list,0)}catch(e){console.log("caught",e)}
     fs::remove_dir_all(dir).unwrap();
 }
 
+fn numeric_sites(view: &ibex_bc::ModuleView<'_>, child: u32, data: &mut String) {
+    use ibex_aot::analyze::{DecodedOp, analyze_function};
+    for inst in analyze_function(view, child).unwrap().insts {
+        if let DecodedOp::GetById { ic, .. } = inst.op {
+            data.push_str(&format!(
+                "ic {child} {ic} 1\nvalues {child} {} 8589934624 0 60000\n",
+                inst.pc
+            ));
+        }
+    }
+}
+
 // @ref LLP 0037.000#175 — only locations survive a comparison.
 // An unexpected type, shape or getter keeps source order and short circuiting.
 #[test]
 #[ignore = "links the diagnostic runtime and compares every budget"]
 fn numeric_parameters() {
-    use ibex_aot::analyze::{DecodedOp, analyze_function};
     let dir = workspace("numeric");
     fs::write(
         dir.join("main.mjs"),
@@ -465,14 +478,7 @@ try { total(a,[a,a,c]) } catch(e) { console.log("caught",e) }
     let view = ibex_bc::verify_module_header(&bytes).unwrap();
     let path = dir.join("predicted.pgo");
     let mut data = fs::read_to_string(&path).unwrap();
-    for inst in analyze_function(&view, child).unwrap().insts {
-        if let DecodedOp::GetById { ic, .. } = inst.op {
-            data.push_str(&format!(
-                "ic {child} {ic} 1\nvalues {child} {} 8589934624 0 60000\n",
-                inst.pc
-            ));
-        }
-    }
+    numeric_sites(&view, child, &mut data);
     fs::write(path, data).unwrap();
     let mode = "check-change";
     let reference = compile(&dir, "empty");
@@ -758,6 +764,151 @@ try{read(row,"name",sym,"hi",words,0)}catch(e){console.log("caught",e,n)}
             log.contains("v/9/i/8\n9/v/h/7\nv/9/Ā/two\n-1 -Infinity 0 NaN\na,b 10\n-2 1\nround 81\n1 2 one,two\nthird! 2\n31 9\ncaught 43 1"),
             "{log}"
         );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// @ref LLP 0037.000#242 — a completed pop stays visible if a later
+// callback, getter or push exits to ordinary execution.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn loop_stack() {
+    use ibex_aot::analyze::{DecodedOp, analyze_function};
+    let dir = workspace("stack");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function overlap(a,b) { return a.lo <= b.hi && a.hi >= b.lo }
+function drain(a,stack,out,cmp) {
+    let n=0
+    while (stack.length) {
+        const b=stack.pop()
+        if (cmp(a,b)) { out.push(b); n++ }
+    }
+    return n
+}
+function demo(mode) {
+    const a={lo:-0,hi:4}, b={lo:3,hi:7}, c={lo:8,hi:10}
+    let stack=[a,c,b,a,b,c,b,a], out=[], calls=0, compare=overlap
+    if (mode===1) delete stack[3]
+    if (mode===2) Object.freeze(stack)
+    if (mode===3) Object.defineProperty(stack,4,{get(){calls++; throw 83}})
+    if (mode===4) stack.pop=Array.prototype.shift
+    if (mode===5) stack.pop=Array.prototype.pop.bind(stack)
+    if (mode===6) out.push=function(x){ calls++; a.hi=2; return Array.prototype.push.call(this,x) }
+    if (mode===7) compare=function(x,y){ if(++calls===3) throw 71; return false }
+    if (mode===8) b.hi={valueOf(){ ++calls; a.hi=-1; return 8 }}
+    if (mode===9) {
+        a.lo=11
+        Object.defineProperty(a,"hi",{get(){ calls++; throw 36 }})
+    }
+    let result
+    try { result=drain(a,stack,out,compare) } catch(e) { result=typeof e==="number"?e:e.name }
+    console.log(mode,result,stack.length,out.length,calls)
+}
+for(let i=0;i<10;i++) demo(i)
+"#,
+    )
+    .unwrap();
+    let (root, child) = predict_call(&dir, "drain", "overlap", 60_000, |s| {
+        s.target.is_some() && s.args.len() == 2
+    });
+    let bytes = fs::read(dir.join("guest.ibc")).unwrap();
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let path = dir.join("predicted.pgo");
+    let mut data = fs::read_to_string(&path).unwrap();
+    for inst in analyze_function(&view, root).unwrap().insts {
+        let bid = match inst.op {
+            DecodedOp::CallProp0 { .. } => 34,
+            DecodedOp::CallProp1 { .. } => 33,
+            _ => continue,
+        };
+        data.push_str(&format!(
+            "values {root} {} 0 {bid} 60000\n",
+            inst.pc + inst.len - 1
+        ));
+    }
+    numeric_sites(&view, child, &mut data);
+    fs::write(path, data).unwrap();
+    let mode = "check-change";
+    let reference = compile(&dir, "empty");
+    assert_eq!(reference["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
+    let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+    assert!(code.contains("34u,0,&tmp))"), "missing pop");
+    assert!(
+        code.contains(&format!("ib4_hold_{root}=1")),
+        "missing numeric argument"
+    );
+    assert!(code.contains("ib4_closure(vm, v"), "missing target");
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |log| {
+        assert!(
+            log.contains("0 6 0 6 0\n1 TypeError 3 3 0\n2 TypeError 8 0 0\n3 83 5 2 1"),
+            "{log}"
+        );
+        assert!(
+            log.contains("4 6 0 6 0\n5 6 0 6 0\n6 3 0 3 3\n7 71 5 0 3\n8 1 0 1 3\n9 36 7 0 1"),
+            "{log}"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// @ref LLP 0037.000#242 — the comparison reads the same argument each
+// time, but a later inlined call can write its fields through an alias.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn changed_argument() {
+    let dir = workspace("changed-argument");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function overlap(a,b) { return a.lo <= b.hi && a.hi >= b.lo }
+function set(o, x) { o.hi=x }
+function walk(a,rows,target,cmp,write) {
+    let n=0
+    for(let i=0;i<rows.length;i++) {
+        if(cmp(a,rows[i])) n++
+        write(target,i)
+    }
+    return n
+}
+let a={lo:0,hi:4}, b={lo:3,hi:7}, rows=[b,b,b,b,b,b,b,b], other={lo:1,hi:4}
+console.log("separate",walk(a,rows,other,overlap,set),other.hi)
+console.log("alias",walk(a,rows,a,overlap,set),a.hi)
+a.hi=1
+console.log("again",walk(a,rows,a,overlap,set),a.hi)
+"#,
+    )
+    .unwrap();
+    let (root, child) = predict(&dir, "walk", "overlap", 60_000);
+    let bytes = fs::read(dir.join("guest.ibc")).unwrap();
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let graph = ibex_aot::program::Program::analyze(&view, None).unwrap();
+    let writer = graph
+        .bodies
+        .iter()
+        .find(|f| view.string_to_rust(f.meta.name_str).as_deref() == Some("set"))
+        .unwrap()
+        .fn_id;
+    let site = &graph.functions[root as usize].calls[1];
+    let call = &graph.bodies[root as usize].insts[site.index];
+    let path = dir.join("predicted.pgo");
+    let mut data = fs::read_to_string(&path).unwrap();
+    numeric_sites(&view, child, &mut data);
+    data.push_str(&format!(
+        "fn {writer}\ncall {root} {} {writer} 60000\n",
+        call.pc + call.len - 1
+    ));
+    fs::write(path, data).unwrap();
+    let mode = "check-change";
+    let reference = compile(&dir, "empty");
+    assert_eq!(reference["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
+    let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+    assert!(code.contains(&format!("ib4_hold_{root}=0")));
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |log| {
+        assert!(log.contains("separate 8 7\nalias 5 7\nagain 4 7"), "{log}");
     });
     fs::remove_dir_all(dir).unwrap();
 }
