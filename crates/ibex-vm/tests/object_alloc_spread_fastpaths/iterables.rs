@@ -257,3 +257,68 @@ fn collection_subclasses_add_their_own_entries() {
         assert_eq!(run_vm_stepped(&ibc, grant, true), expected, "{grant}");
     }
 }
+
+// @ref LLP 0031.017#deleted-entries — one charge per complete block.
+// Deletion leaves a hole. No iterator has advanced when the first charge fails.
+#[test]
+fn deleted_entries_charge_before_yield_and_exhaustion() {
+    for n in [63, 64, 65, 127, 128, 129] {
+        let src = format!(
+            r#"
+            const m = new Map(), s = new Set();
+            for (let i = 0; i < {n}; ++i) {{ m.set(i,i); s.add(i); }}
+            m.set('K', 'V');
+            const keys = m.keys(), vals = m.values(), pairs = m.entries();
+            const end = s.values(), again = s.entries();
+            for (let i = 0; i < {n}; ++i) {{ m.delete(i); s.delete(i); }}
+            let k;
+            for (const item of keys) {{ k = item; break; }}
+            const v = vals.next(), p = pairs.next();
+            print(k, v.value, p.value[0], p.value[1], keys.next().done,
+                  end.next().done, again.next().done);
+            "#
+        );
+        let bytes = compile_js(&src);
+        let expected = ("K V K V true true true".to_owned(), 2 * (n - 1) + 20 * (n / 64));
+        assert_eq!(run_vm(&bytes, false, false), expected, "ordinary {n}");
+        assert_eq!(run_vm(&bytes, true, false), expected, "stress {n}");
+        for grant in [1, 2, 3, 4, 7, 64, 127] {
+            assert_eq!(
+                run_vm_stepped(&bytes, grant, false),
+                expected,
+                "deleted {n} grant {grant}"
+            );
+        }
+    }
+}
+
+#[test]
+fn deleted_entries_after_getter_and_hard_stop() {
+    let src = r#"
+        const s = new Set();
+        for (let i = 0; i < 129; ++i) s.add(i);
+        const iter = s.values(), next = iter.next;
+        for (let i = 0; i < 128; ++i) s.delete(i);
+        let reads = 0;
+        Object.defineProperty(iter, "next", {
+            get() { if (++reads > 1) throw 12; return next; }
+        });
+        const value = iter.next().value;
+        print(value, reads, next.call(iter).done);
+    "#;
+    let bytes = compile_js(src);
+    let expected = run_vm(&bytes, false, false);
+    assert_eq!(expected.0, "128 1 true");
+    for grant in [1, 3, 5, 9] {
+        assert_eq!(run_vm_stepped(&bytes, grant, false), expected);
+    }
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        fuel_budget: expected.1 - 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(vm.run_module(bytes), Err(VmError::BudgetExceeded)));
+    assert_eq!(vm.fuel_spent(), expected.1 - 1);
+    assert!(vm.resume_with_fuel(8).is_err());
+}

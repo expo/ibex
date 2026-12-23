@@ -1,5 +1,6 @@
 /*
  * Zero-FFI, zero-{value,done}-allocation C fast path for `OP_ITER_NEXT` / `OP_ITER_NEXT8`.
+ * @ref LLP 0031.017#deleted-entries — let Rust charge each complete block of 64.
  * Returns: 0 = fallback to `ibex_slow_iter_next`, 1 = stepped (*out_val written), 2 = exhausted.
  */
 #ifdef IBEX_INLINE_ITER_NEXT
@@ -95,7 +96,7 @@ int ibex_try_iter_next_raw(
                         return 1;
                     }
                     i += 2u;
-                    if (++skips > 64u) return 0;
+                    if (++skips >= 64u) return 0;
                 }
             }
         }
@@ -147,7 +148,7 @@ int ibex_try_iter_next_raw(
                     isl[1] = ((idx + 1u) << 3) | STAG_SMI;
                     return 1;
                 }
-                if (++skips > 64u) return 0;
+                if (++skips >= 64u) return 0;
             }
         }
         isl[0] = SV_UNDEFINED;

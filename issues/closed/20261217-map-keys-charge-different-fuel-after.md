@@ -1,6 +1,7 @@
 # Map keys charge different fuel after exactly 64 deletions under GC stress
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All iterator paths defer the 64th deletion to the four-tick Rust charge. Saved steps retain short grants and publish paid blocks. Map, Set, exhaustion, getter and linked pause tests pass on Mac and Linux.
 **Systems:** VM, Fuel
 **Author:** Codex
 **Date:** 2026-12-17

@@ -568,3 +568,25 @@ fn mutable_regexp_calls_keep_the_resolved_callee() {
         &[(&["--no-lockdown"], "A first C/a-c/0/1/2")],
     );
 }
+
+// @ref LLP 0031.017#deleted-entries — publish the witness and cursor
+// together, with the cleanup flag armed at an unpaid IterNext.
+#[test]
+fn deleted_entries_keep_the_first_live_key() {
+    let ibc = compile_js(
+        r#"
+        function first(it) {
+            for (let k of it) return k;
+        }
+        function read() {
+            const m = new Map();
+            for (let i=0; i<129; ++i) m.set(i,i+1);
+            const keys = m.keys(), values = m.values();
+            for (let i=0; i<128; ++i) m.delete(i);
+            print(first(keys), values.next().value, keys.next().done, first(values));
+        }
+        read();
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"first", b"read"], &[(&[], "128 129 true undefined")]);
+}
