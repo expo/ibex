@@ -13,16 +13,13 @@ pub(super) struct Group {
 // transition. Observe only paths where no intermediate value escapes.
 pub(super) fn build(
     f: &FuncAnalysis,
-    start: usize,
-    end: usize,
+    chain: &EdgeChain,
     records: Option<&records::Records>,
     blocked: usize,
     segmented: bool,
 ) -> Option<Group> {
     let ops = &f.insts;
-    let JStrictEq { a: key, b: tmp, .. } = ops[start + 1].op else {
-        return None;
-    };
+    let (start, key, tmp) = (chain.first, chain.key, chain.tmp);
     let last = start.checked_sub(1)?;
     let (first, secondary, load, save) = if matches!(ops[last].op,Call1{dst,..} if dst==key) {
         (
@@ -122,11 +119,7 @@ pub(super) fn build(
         *hit=(WlDecision){{.first=saved_fn,.second=saved_visitor,.answer=v{key},.visitor={save},.ticks=initial-*left}};
 "#
     );
-    for (j, pair) in ops[start..end].as_chunks::<2>().0.iter().enumerate() {
-        let JStrictEq { target, .. } = pair[1].op else {
-            return None;
-        };
-        let pc = pair[0].pc;
+    for (j, (pc, target)) in chain.arms.iter().enumerate() {
         let arm = j + 1;
         writeln!(
             before,

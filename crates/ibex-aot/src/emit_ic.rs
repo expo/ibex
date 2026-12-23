@@ -610,6 +610,12 @@ pub(crate) fn emit_get_by_id(
     let fb_kind = ctx.ic_kind(ic);
     let role = ctx.cse.roles[inst_idx];
     let compact = format!("{prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_gv)");
+    if fb_kind == Some(IcFeedbackKind::MonoOwnInline)
+        && !ctx.fa.has_loops && ctx.cse.lookup != ShapeLookup::Check
+        && crate::paths::classes::guarded(out, ctx, inst_idx, obj, ic, dst)
+    {
+        return;
+    }
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
     if fb_kind == Some(IcFeedbackKind::Cold) {
         // One probe, with no inline hit or branch prediction to carry over.

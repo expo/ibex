@@ -86,6 +86,15 @@ What should `ibex-aot` lower aggressively in Phase 1?
   - **Differential parity:** Run ALL **39/39** tests in `tests/conformance.mjs` in AOT mode against Node, plus `IBEX_GC_STRESS=1` and Clang UBSan on generated AOT C code!
   - **Benchmarks on `expo-build-450a` & `arm64`:** Benchmark `ibex3-aot` alongside `ibex3` (bytecode), Hermes, QuickJS-ng, Bun, and Node across all 21 workloads — targeting **Bun/V8-class throughput** on `j1-*`, `j7-u8-16m`, `m-loop`, `m-call*`, and `j4-schema`, while keeping binary size `< 1.2 MiB` and peak RSS at `ibex3`'s 3–10 MiB level!
 
+### Runtime selection in compiled tests
+
+When an integration suite builds a fresh runtime, link the static library
+from Cargo's artifact report for that build. A different target directory
+can leave an older library at `target/debug`, even after a successful build.
+The [shared test helper](../crates/ibex-aot/tests/util/runtime.rs) accepts
+`IBEX_AOT_RT_LIB` only in suites that permit an explicit runtime. The PIC
+and object suites always build their own.
+
 ## Settled Decisions (Post Blind Panel)
 
 All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on the same core architecture and surfaced six P0 invariants that bind the implementation:

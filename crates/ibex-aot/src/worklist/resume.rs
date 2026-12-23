@@ -7,10 +7,15 @@ pub(super) fn header(plan: &Plan<'_>, f: &FuncAnalysis, stack: u8) -> Option<usi
     if plan.records.is_some() {
         return None;
     }
-    let [entry, alloc, init, top, body @ ..] = f.insts.as_slice() else {
-        return None;
+    // @ref LLP 0007.014#2.4 — a wide closure may reload captures at
+    // each use. In that case none of them needs an entry register.
+    let (prefix, rest) = match f.insts.first()?.op {
+        GetUpvals { dst, count, .. } => (dst..dst.checked_add(count)?, &f.insts[1..]),
+        _ if !plan.specialize_cases => return None,
+        GetUpval { dst, .. } => (dst..dst.checked_add(1)?, &f.insts[1..]),
+        _ => (0..0, f.insts.as_slice()),
     };
-    let GetUpvals { dst, count, .. } = entry.op else {
+    let [alloc, init, top, body @ ..] = rest else {
         return None;
     };
     if !matches!(alloc.op, NewArray{dst,..} if dst==stack)
@@ -24,7 +29,7 @@ pub(super) fn header(plan: &Plan<'_>, f: &FuncAnalysis, stack: u8) -> Option<usi
     for r in 0..f.meta.num_params {
         fixed.insert(r.try_into().ok()?);
     }
-    for r in dst..dst.checked_add(count)? {
+    for r in prefix {
         if fixed.contains(r) {
             return None;
         }
