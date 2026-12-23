@@ -2,9 +2,10 @@
 //! Verify a single falsy path across short predicates and live getters.
 //! Only speculation on ordinary data, checked builtins and pure guest calls.
 //! A rejected instruction, branch, binding or budget restarts from the entry.
+use crate::PreparedModule;
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Start};
 use crate::emit::EmitCtx;
-use crate::{PgoFeedback, PreparedModule};
+use crate::program::Predictions;
 use std::{collections::BTreeMap, fmt::Write};
 mod rank;
 mod recursive;
@@ -66,7 +67,7 @@ impl Trace {
     fn call(
         &mut self,
         m: &PreparedModule<'_>,
-        fb: &PgoFeedback,
+        predictions: Predictions<'_>,
         f: &FuncAnalysis,
         level: usize,
         function: Value,
@@ -162,7 +163,7 @@ impl Trace {
                 | Call2 {
                     dst, callee, a0, ..
                 } => {
-                    let id = fb.mono_callee(owner, i.pc, i.len)?;
+                    let id = predictions.single(f, i)?;
                     if !m.compiled_fns.contains(&id) {
                         return None;
                     }
@@ -177,7 +178,7 @@ impl Trace {
                     let target = r[callee as usize];
                     self.put(Op::Guard(target, id));
                     self.calls += 1;
-                    r[dst as usize] = self.call(m, fb, child, level + 1, target, &av)?;
+                    r[dst as usize] = self.call(m, predictions, child, level + 1, target, &av)?;
                 }
                 CallThis1 {
                     dst,
@@ -283,6 +284,19 @@ impl Trace {
     }
 }
 
+// @ref LLP 0037.000#244 — require a unique proposal at each guest
+// call, then verify the live chain before committing any of its work.
+fn targets<'a>(ctx: &'a EmitCtx<'_>, m: &'a PreparedModule<'_>) -> Option<Predictions<'a>> {
+    if let Some(predictions) = ctx.feedback {
+        return (!ctx.large_unselected).then_some(Predictions::Observed(predictions));
+    }
+    let paths = m.paths.as_ref()?;
+    (cfg!(feature = "linked-regions")
+        && paths.static_loops
+        && std::env::var("IBEX_AOT_IBEX4_PREDICATES").as_deref() == Ok("static"))
+    .then_some(Predictions::Static(&paths.graph))
+}
+
 pub(crate) fn emit(
     out: &mut String,
     helpers: &mut String,
@@ -292,7 +306,6 @@ pub(crate) fn emit(
     let f = ctx.fa;
     recursive::emit(out, helpers, ctx, m);
     if ctx.frame_backed
-        || ctx.large_unselected
         || !ordinary(f)
         || f.meta.num_params != 1
         || f.has_loops
@@ -302,10 +315,10 @@ pub(crate) fn emit(
         return None;
     }
     let m = m?;
-    let fb = ctx.feedback?;
+    let predictions = targets(ctx, m)?;
     if f.insts
         .iter()
-        .filter(|i| matches!(i.op, Call1 { .. }) && fb.mono_callee(f.fn_id, i.pc, i.len).is_some())
+        .filter(|i| matches!(i.op, Call1 { .. }) && predictions.single(f, i).is_some())
         .count()
         < 2
     {
@@ -318,14 +331,14 @@ pub(crate) fn emit(
         calls: 0,
         depth: 0,
     };
-    let ret = trace.call(m, fb, f, 0, CLOSURE, &[ARG])?;
+    let ret = trace.call(m, predictions, f, 0, CLOSURE, &[ARG])?;
     if trace.calls < 3 || trace.reused == 0 {
         return None;
     }
     let id = f.fn_id;
     let calls = trace.calls;
     let prefix = ctx.prefix;
-    let rank_name = rank::choose(m, fb).map(|rank| {
+    let rank_name = rank::choose(m, predictions).map(|rank| {
         if !helpers.contains("#define IBEX_SEARCH") {
             helpers.push_str(include_str!("literal/search.c"));
         }

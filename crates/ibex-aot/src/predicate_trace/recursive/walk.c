@@ -61,7 +61,7 @@ static __attribute__((noinline)) int no_effect_$id(VmState *vm,CallFrame *fp) {
     TR(tr_first(cage,tr_up(cage,root,$upACCESS),&labels)&&tr_walk_cl(vm,labels,$fnKEYS));
     TR(tr_first(cage,tr_up(cage,labels,$upARG),&mirror));
     read=tr_up(cage,labels,$upSOURCE);
-    TR(tr_walk_cl(vm,read,$fnTABLE));
+    TR($table_guard);
     TR(tr_cell(cage,tr_up(cage,read,$upDICT),&table)&&tr_kind(cage,table,CELL_OBJECT));
     TR(tr_cell(cage,tr_up(cage,read,$upLABEL),&key)&&(key&PTAG_MASK)==PTAG_STRING);
     TR(vm->mod_strings[$key]&&inline_str_strict_eq(vm,cage,key,PTAG_STRING|vm->mod_strings[$key])&&vm->mod_strings[$exclude]);
