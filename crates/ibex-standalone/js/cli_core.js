@@ -1245,7 +1245,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     const outer = tracker?.begin();
     while (ticks.length !== 0) {
       const batch = ticks;
-      ticks = handle.tickQueue = [];
+      ticks = [];
       for (let i = 0; i < batch.length; i++) {
         const tick = batch[i];
         if (typeof tick === "function") {
@@ -1262,6 +1262,9 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         }
       }
     }
+    // @ref LLP 0019.003#4-scheduling — until here the host still sees the first
+    // batch. It has entries, so a nested checkpoint enters and finds new ticks.
+    handle.tickQueue = ticks;
     tracker?.end(outer);
     return true;
   }
