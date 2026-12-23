@@ -628,6 +628,26 @@ impl ShapeTable {
         id
     }
 
+    /// Allocate a fresh shape ID with identical own properties to `id` so global-read PICs miss
+    /// after a classic script adds a realm lexical (`let`/`const`) binding.
+    pub(crate) fn bump_shape_version(&mut self, id: u32) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        let (flags, prop_count, prop_map) = {
+            let s = &self.shapes[id as usize];
+            (s.flags, s.prop_count, s.prop_map.clone())
+        };
+        if (flags & SHAPE_FLAG_DICT) != 0 {
+            return self.alloc_dict_shape_with_map(flags, prop_count, prop_map.unwrap_or_default());
+        }
+        if let Some(ref map) = prop_map { self.approx_bytes += Self::dict_map_approx_bytes(map); }
+        let new_id = self.shapes.len() as u32;
+        self.shapes.push(Shape {
+            id: new_id, parent: id, key: u32::MAX, slot: 0, prop_count, attrs: 0,
+            flags, transitions: ShapeTransitions::Empty, prop_map, enum_cache: None,
+        });
+        new_id
+    }
+
     /// Allocate a fresh empty root shape (used to segregate non-default prototypes).
     pub fn new_root_shape(&mut self) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);

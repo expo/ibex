@@ -911,15 +911,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
         {
             self.load_synth(dst, SynthId::FnArguments(target_fn))?;
-        } else if self.analysis.realm_bindings && symbol.is_some_and(|s| {
-            let flags = self.analysis.scoping.symbol_flags(s);
-            flags.is_function() || flags.is_function_scoped_declaration()
-        }) {
-            // Script declaration instantiation binds these names on the global object.
-            // Keep the ordinary cached read (including its late lookup on each call).
-            self.get_global(dst, name)?;
         } else if self.analysis.realm_bindings {
-            self.realm_read(dst, name, false)?;
+            // Global reads check realm lexicals on miss and cache own global properties in the PIC.
+            self.get_global(dst, name)?;
         } else if name == "globalThis" && symbol.is_none() {
             self.emit(Opcode::LoadGlobal, &[dst]);
         } else if name == "undefined" && symbol.is_none() {

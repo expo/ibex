@@ -14,6 +14,15 @@ function executeIbc(blob, widths) {
   const globals = Object.create(globalThis);
   globals.globalThis = globals;
   const lexicals = new Map(), uninitialized = Symbol();
+  function readGlobal(name) {
+    const binding = lexicals.get(name);
+    if (binding) {
+      if (binding.value === uninitialized) throw new ReferenceError(name);
+      return binding.value;
+    }
+    if (!(name in globals)) throw new ReferenceError(name);
+    return globals[name];
+  }
   const numStrings = u32(20);
   const strings = [];
   if (numStrings > 0) {
@@ -191,7 +200,7 @@ function executeIbc(blob, widths) {
           case 0x41:r[a]=makeObjTmpl(u16(p+2));break;
           case 0x42:r[a]=r[b][strings[u16(p+3)]];break;
           case 0x43:r[a][strings[u16(p+3)]]=r[b];break;
-          case 0x44:r[a]=globals[strings[u16(p+2)]];break;
+          case 0x44:r[a]=readGlobal(strings[u16(p+2)]);break;
           case 0x45:globals[strings[u16(p+2)]]=r[a];break;
           case 0x46:r[a]=r[b][r[c]];break;case 0x47:r[a][r[b]]=r[c];break;
           case 0x48:r[a]=[];break;
@@ -311,7 +320,7 @@ function executeIbc(blob, widths) {
           case 0x7e:if(r[a]!==blob.readInt8(p+2))next=pc+blob.readInt8(p+3);break;
           case 0x7f:r[a]=r[b][strings[c]];break;
           case 0x80:r[a][strings[c]]=r[b];break;
-          case 0x81:r[a]=globals[strings[b]];break;
+          case 0x81:r[a]=readGlobal(strings[b]);break;
           case 0x82:globals[strings[b]]=r[a];break;
           case 0x83:{const o=r[b];r[a]=Reflect.apply(o[strings[c]],o,[]);break;}
           case 0x84:{const o=r[b];r[a]=Reflect.apply(o[strings[blob[p+4]]],o,[r[c]]);break;}

@@ -48,6 +48,27 @@ fn lexical(vm: &Vm, atom: u32) -> Option<(HeapPtr32, PropDesc)> {
     Some((env, own(vm, env, atom)?))
 }
 
+pub(crate) fn try_read_lexical(vm: &mut Vm, atom: u32) -> Option<Result<Value, Value>> {
+    let (env, desc) = lexical(vm, atom)?;
+    if desc.attrs & PROP_CONFIGURABLE != 0 {
+        let name = vm.roots.atoms.get_str(atom);
+        return Some(Err(
+            vm.make_reference_error(&format!("Cannot access '{name}' before initialization")),
+        ));
+    }
+    Some(Ok(object::read_own_slot(vm, env, desc.slot)))
+}
+
+fn bump_global_shape(vm: &mut Vm) {
+    let g = vm.roots.intrinsics.global_obj;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const CellHeader)).extra };
+    let new_sh = vm.shapes.bump_shape_version(sh);
+    unsafe {
+        (*(vm.heap.ptr_to_raw(g) as *mut ibex_heap::ObjectCell)).header.extra = new_sh;
+    }
+    vm.invalidate_dict_caches_for_shape(sh);
+}
+
 // GlobalDeclarationInstantiation validates the complete declaration list
 // before installing any bindings. No getter or guest code runs here.
 fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
@@ -88,15 +109,22 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
             entries.push((kind, atom));
         }
     }
+    let mut added_lexical = false;
     for (kind, atom) in entries {
         let (target, attrs) = match kind {
             // The configurable bit in this private record denotes the TDZ.
             // Initializing a binding clears it exactly once.
-            b'l' => (
-                ensure_record(vm, LEXICALS)?,
-                PROP_WRITABLE | PROP_CONFIGURABLE,
-            ),
-            b'c' => (ensure_record(vm, LEXICALS)?, PROP_CONFIGURABLE),
+            b'l' => {
+                added_lexical = true;
+                (
+                    ensure_record(vm, LEXICALS)?,
+                    PROP_WRITABLE | PROP_CONFIGURABLE,
+                )
+            }
+            b'c' => {
+                added_lexical = true;
+                (ensure_record(vm, LEXICALS)?, PROP_CONFIGURABLE)
+            }
             _ => (
                 vm.roots.intrinsics.global_obj,
                 PROP_WRITABLE | PROP_ENUMERABLE,
@@ -104,6 +132,9 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
         };
         object::put_own_prop_with_attrs(vm, target, atom, Value::UNDEFINED, attrs)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    if added_lexical {
+        bump_global_shape(vm);
     }
     Ok(Value::UNDEFINED)
 }

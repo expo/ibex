@@ -33,6 +33,8 @@ fn global_declarations_share_live_bindings_but_not_properties() {
     let mut vm = realm();
     let clean = vm.capture_realm_template().unwrap();
     run(&mut vm, "globalThis.n = 99; function early(){return n}").unwrap();
+    // Warm the global-read inline cache on `early` before a later script shadows `n` with `let`.
+    check(&mut vm, "(() => { let s = 0; for (let i = 0; i < 64; i++) s += early(); return s === 64 * 99; })()");
     run(&mut vm, "let n = 1; const k = 2; class C { read(){return n + k} } var v = 1; function inc(){return ++n}").unwrap();
     vm.collect_major().unwrap();
     check(
