@@ -6,6 +6,7 @@
 //! through the optional `.ibc` debug line table.
 
 use crate::object;
+use crate::shape::PROP_NON_ENUM;
 use crate::vm::Vm;
 use ibex_bc::ModuleView;
 use ibex_value::{HeapPtr32, Value};
@@ -225,15 +226,15 @@ pub fn make_error_with_proto(vm: &mut Vm, proto: HeapPtr32, name: &str, msg: &st
     let _ = object::put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Ok(ns) = vm.alloc_str(name) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.name, Value::from_string(ns));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.name, Value::from_string(ns), PROP_NON_ENUM);
     }
     if let Ok(ms) = vm.alloc_str(msg) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.message, Value::from_string(ms));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.message, Value::from_string(ms), PROP_NON_ENUM);
     }
     if let Ok(ss) = vm.alloc_str(&stack_str) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-        let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.stack, Value::from_string(ss));
+        let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.stack, Value::from_string(ss), PROP_NON_ENUM);
     }
     let res = vm.root_at(saved);
     vm.pop_roots(saved);
@@ -265,7 +266,7 @@ pub fn builtin_error_capture_stack_trace(vm: &mut Vm, args: &[Value]) -> Result<
         .alloc_str(&stack_str)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let cur_obj = vm.root_at(saved).as_ptr().unwrap();
-    let _ = object::put_own_prop_unchecked(vm, cur_obj, vm.wk.stack, Value::from_string(ss));
+    let _ = object::put_own_prop_with_attrs(vm, cur_obj, vm.wk.stack, Value::from_string(ss), PROP_NON_ENUM);
     vm.pop_roots(saved);
     Ok(Value::UNDEFINED)
 }
