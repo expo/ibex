@@ -82,6 +82,20 @@ for (const other of [new Bytes([1, 2, 3]), new Uint8Array([1, 2, 3])]) {
 }
 b.subarray(0, 1)[0] = 72;
 assert.strictEqual(b.toString(), 'Hello world');
+// One call site sees a Buffer and a plain Uint8Array. Neither may get the other's methods.
+{
+  const makers = {
+    plain: () => new Uint8Array([104, 105, 106]), from: () => Buffer.from('hij'), view: () => Buffer.from('xhijx').subarray(1, 4),
+    alloc: () => Buffer.alloc(3).fill('hij'), unsafe: () => Buffer.allocUnsafe(3).fill('hij'), slow: () => Buffer.allocUnsafeSlow(3).fill('hij'),
+  };
+  for (const a in makers) for (const b in makers) {
+    const site = new Function('x', 'return [x.toString(), x.slice(1).constructor.name, typeof x.readUInt8, x.constructor.name].join()');
+    const first = makers[a](), second = makers[b]();
+    const expect = kind => kind === 'plain' ? '104,105,106,Uint8Array,undefined,Uint8Array' : 'hij,Buffer,function,Buffer';
+    for (const [value, kind] of [[first, a], [second, b], [first, a], [second, b]])
+      for (let i = 0; i < 20; i++) assert.strictEqual(site(value), expect(kind), a + ' then ' + b);
+  }
+}
 assert.deepStrictEqual(Reflect.ownKeys(Buffer.prototype).filter(k => String(k).includes('@')), []);
 const big = Array.from({ length: 200 }, (_, i) => b.subarray(i % 11));
 assert(big.every((p, i) => Object.getPrototypeOf(p) === Buffer.prototype && p.length === 11 - i % 11));

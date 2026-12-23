@@ -219,10 +219,9 @@ fn with_proto(
     let proto = vm.root_at(root);
     vm.pop_roots(root);
     let (view, proto) = (view.ok()?, proto.as_ptr().filter(|_| proto.is_object())?);
-    // SAFETY: both allocators return a typed-array cell. Nothing refers to it
-    // yet, so the prototype chain cannot already contain it.
-    unsafe { (*(vm.heap.ptr_to_raw(view) as *mut TypedArrayCell)).proto = proto };
-    vm.heap.write_barrier_ptr(view, proto);
+    // SAFETY: both allocators return a new typed-array cell, and the rooted
+    // prototype is an object.
+    unsafe { ibex_vm::object::set_new_typed_array_prototype(vm, view, proto) };
     Some(Value::from_object(view))
 }
 
