@@ -96,12 +96,8 @@ fn emit_get_global(
     dst: u8,
     name: &str,
 ) -> Result<()> {
-    let atom = atom_u16(module, name)?;
-    let ic = *num_ics as u8;
-    *num_ics += 1;
-    let [a, b] = atom.to_le_bytes();
-    ir.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
-    Ok(())
+    ir.emit(Opcode::LoadGlobal, &[dst]);
+    emit_get_id(ir, module, num_ics, dst, dst, name)
 }
 
 fn emit_get_id(

@@ -135,28 +135,23 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
     }
     let mut added_lexical = false;
     let mut shadows_global = false;
-    let global_val = Value::from_object(vm.roots.intrinsics.global_obj);
     for (kind, atom) in entries {
+        if matches!(kind, b'l' | b'c') {
+            added_lexical = true;
+            // Installing a prior binding can trigger GC and relocate `global_obj`.
+            let global = Value::from_object(vm.roots.intrinsics.global_obj);
+            if !shadows_global && object::has_prop_by_atom(vm, global, atom) {
+                shadows_global = true;
+            }
+        }
         let (target, attrs) = match kind {
             // The configurable bit in this private record denotes the TDZ.
             // Initializing a binding clears it exactly once.
-            b'l' => {
-                added_lexical = true;
-                if !shadows_global && object::has_prop_by_atom(vm, global_val, atom) {
-                    shadows_global = true;
-                }
-                (
-                    ensure_record(vm, LEXICALS)?,
-                    PROP_WRITABLE | PROP_CONFIGURABLE,
-                )
-            }
-            b'c' => {
-                added_lexical = true;
-                if !shadows_global && object::has_prop_by_atom(vm, global_val, atom) {
-                    shadows_global = true;
-                }
-                (ensure_record(vm, LEXICALS)?, PROP_CONFIGURABLE)
-            }
+            b'l' => (
+                ensure_record(vm, LEXICALS)?,
+                PROP_WRITABLE | PROP_CONFIGURABLE,
+            ),
+            b'c' => (ensure_record(vm, LEXICALS)?, PROP_CONFIGURABLE),
             _ => (
                 vm.roots.intrinsics.global_obj,
                 PROP_WRITABLE | PROP_ENUMERABLE,

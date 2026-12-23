@@ -262,7 +262,7 @@ impl<'a> Lower<'_, '_, 'a> {
         };
         let mark = self.mark();
         let create = self.alloc()?;
-        self.get_global(create, hook)?;
+        self.get_global_prop(create, hook)?;
         let path = self.alloc()?;
         self.string(path, relative);
         if let Some(module) = record {

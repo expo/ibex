@@ -476,6 +476,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(key)
     }
 
+    /// Read a property directly from `globalThis` (`LoadGlobal` + `GetById`) for compiler-internal
+    /// built-ins (`Promise`, `Reflect`, `Symbol`, `Object`, host hooks) so classic-script realm
+    /// lexicals never shadow them.
+    pub(crate) fn get_global_prop(&mut self, dst: u8, name: &str) -> Result<()> {
+        self.emit(Opcode::LoadGlobal, &[dst]);
+        self.get_id(dst, dst, name)
+    }
+
     pub fn get_global(&mut self, dst: u8, name: &str) -> Result<()> {
         let atom = match self.named_key(name) {
             Ok(atom) => atom,
@@ -1346,7 +1354,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
         if let Some(hook) = self.analysis.source_loader {
             let create = self.alloc()?;
-            self.get_global(create, hook)?;
+            self.get_global_prop(create, hook)?;
             self.get_id(create, create, "importMeta")?;
             let url = self.alloc()?;
             self.string(url, &self.analysis.module_url);
@@ -1355,7 +1363,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(());
         }
         let obj_ctor = self.alloc()?;
-        self.get_global(obj_ctor, "Object")?;
+        self.get_global_prop(obj_ctor, "Object")?;
         let create_fn = self.alloc()?;
         self.get_id(create_fn, obj_ctor, "create")?;
         let null_reg = self.alloc()?;

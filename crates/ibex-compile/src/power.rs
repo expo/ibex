@@ -79,7 +79,7 @@ impl Lower<'_, '_, '_> {
         let mark = self.mark();
         let base = self.alloc_n(3)?;
         let error = self.alloc()?;
-        self.get_global(base, name)?;
+        self.get_global_prop(base, name)?;
         self.emit(Opcode::LoadUndef, &[base + 1]);
         self.string(base + 2, message);
         self.emit(Opcode::Construct, &[error, base, 1]);

@@ -1069,7 +1069,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.number(id_reg, target_mod_id as f64)?;
             if let Some(hook) = self.analysis.source_loader {
                 let defer = self.alloc()?;
-                self.get_global(defer, hook)?;
+                self.get_global_prop(defer, hook)?;
                 self.get_id(defer, defer, "deferImport")?;
                 // @ref LLP 0019.003#6-source-loader — a loader registered after
                 // compilation can still redirect a literal dynamic import.
@@ -1103,7 +1103,7 @@ impl<'a> Lower<'_, '_, 'a> {
             let importer = self.alloc()?;
             self.string(importer, &self.analysis.module_url);
             let loader = self.alloc()?;
-            self.get_global(loader, hook)?;
+            self.get_global_prop(loader, hook)?;
             if self.analysis.source_loader.is_some() {
                 self.get_id(loader, loader, "importFile")?;
             }
@@ -1124,7 +1124,7 @@ impl<'a> Lower<'_, '_, 'a> {
 
         self.ir.bind(catch_lbl);
         let p_ctor = self.alloc()?;
-        self.get_global(p_ctor, "Promise")?;
+        self.get_global_prop(p_ctor, "Promise")?;
         let rej_fn = self.alloc()?;
         self.get_id(rej_fn, p_ctor, "reject")?;
         self.call_registers(dst, rej_fn, Some(p_ctor), &[err_reg])?;
@@ -1166,7 +1166,7 @@ impl<'a> Lower<'_, '_, 'a> {
         // ES2024 §28.3.1 Module Namespace Exotic Object: [Symbol.toStringTag] = "Module"
         // ({ writable: false, enumerable: false, configurable: false }).
         let sym_ctor = self.alloc()?;
-        self.get_global(sym_ctor, "Symbol")?;
+        self.get_global_prop(sym_ctor, "Symbol")?;
         let tag_key = self.alloc()?;
         self.get_id(tag_key, sym_ctor, "toStringTag")?;
         let tag_val = self.alloc()?;

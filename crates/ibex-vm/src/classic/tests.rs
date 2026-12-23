@@ -673,3 +673,101 @@ fn cached_global_reads_respect_dict_megaget_tdz_active_frames_ic_overflow_and_te
         "(()=>{ try { bigMissing({}); return false; } catch (e) { return e instanceof ReferenceError; } })()",
     );
 }
+
+#[test]
+fn classic_lexicals_do_not_break_compiler_builtins_gc_stress_megaget_absent_or_jit() {
+    // 1. Multiple lexicals under gc_stress must re-read global_obj across allocations and bump shape.
+    let mut vm_gc = realm();
+    vm_gc.heap.gc_stress = true;
+    vm_gc.state.gc_stress = 1;
+    run(&mut vm_gc, "globalThis.n = 99; function early() { return n; } early(); early();").unwrap();
+    run(&mut vm_gc, "let a = 1, b = 2, n = 42;").unwrap();
+    check(&mut vm_gc, "early() === 42 && a === 1 && b === 2 && globalThis.n === 99");
+
+    // 2. Top-level lexical Promise / Reflect must not shadow compiler-internal builtin reads.
+    let mut vm_bi = realm();
+    run(
+        &mut vm_bi,
+        r#"
+        globalThis.__asyncOut = [];
+        async function load(x) { return x + 1; }
+        load(10).then(v => __asyncOut.push(v));
+        let Promise = { resolve() { throw new Error("shadowed Promise"); } };
+        load(20).then(v => __asyncOut.push(v));
+        const Reflect = {};
+        class Base { val() { return 7; } }
+        class Sub extends Base { val() { return super.val() + 1; } }
+        globalThis.__superVal = new Sub().val();
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_bi,
+        "__asyncOut.length === 2 && __asyncOut[0] === 11 && __asyncOut[1] === 21 && __superVal === 8 && typeof Promise.resolve === 'function'",
+    );
+
+    // 3. Megamorphic o.missingName on globalThis must not suppress ReferenceError for unqualified missingName.
+    let mut vm_abs = realm();
+    run(
+        &mut vm_abs,
+        r#"
+        function readProp(o) { return o.missingName; }
+        const objs = [{ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, globalThis];
+        for (let r = 0; r < 4; r++) {
+            for (const o of objs) readProp(o);
+        }
+        function readUnqualified() { return missingName; }
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_abs,
+        "(() => { try { readUnqualified(); return false; } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+
+    // 4. Hot loops / JIT global-by-name and string_fold guards must respect lexical shadowing.
+    let mut vm_jit = realm();
+    run(
+        &mut vm_jit,
+        r#"
+        globalThis.hotFn = function(x) { return x + 1; };
+        function callHot(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += hotFn(i);
+            return s;
+        }
+        globalThis.__beforeHot = callHot(2000);
+        "#,
+    )
+    .unwrap();
+    run(&mut vm_jit, "let hotFn = function(x) { return x + 2; };").unwrap();
+    run(
+        &mut vm_jit,
+        r#"
+        function callHotAfter(n) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += hotFn(i);
+            return s;
+        }
+        globalThis.__afterOld = callHot(100);
+        globalThis.__afterNew = callHotAfter(2000);
+
+        const Math = { imul(a, b) { return 7; } };
+        function foldHash(str) {
+            let h = 1;
+            for (let i = 0; i < str.length; i++) {
+                h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0;
+            }
+            return h;
+        }
+        let fh = 0;
+        for (let k = 0; k < 400; k++) fh = foldHash("abcdef");
+        globalThis.__foldOut = fh;
+        "#,
+    )
+    .unwrap();
+    check(
+        &mut vm_jit,
+        "__beforeHot === 2001000 && __afterOld === 5150 && __afterNew === 2003000 && __foldOut === (7 + 'f'.charCodeAt(0))",
+    );
+}
