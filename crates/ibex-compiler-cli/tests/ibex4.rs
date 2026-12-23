@@ -85,11 +85,11 @@ console.log("coerced", call(number, {valueOf() { console.log("coerce"); return 5
 
 fn compile(dir: &Path, mode: &str) -> Value {
     let mut cmd = Command::new(dir.join("ibex3c"));
-    primitives::configure(&mut cmd, mode);
+    let variant = primitives::configure(&mut cmd, mode);
     cmd.current_dir(dir)
         .args(["main.mjs", "--aot-report-json", "-o", mode]);
     let paths = matches!(
-        mode,
+        variant,
         "portable"
             | "check-restart"
             | "check-search"
@@ -186,7 +186,7 @@ fn compile(dir: &Path, mode: &str) -> Value {
             cmd.env("IBEX_AOT_IBEX4", "check-restart")
                 .env("IBEX_AOT_IBEX4_INDEX", "loops");
         } else {
-            cmd.env("IBEX_AOT_IBEX4", mode);
+            cmd.env("IBEX_AOT_IBEX4", variant);
         }
         if dir.join("predicted.pgo").is_file() {
             cmd.args(["--aot-feedback", "predicted.pgo"]);

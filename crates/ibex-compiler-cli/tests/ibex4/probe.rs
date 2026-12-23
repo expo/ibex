@@ -34,6 +34,14 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         "--(*left);"
     } else if mode == "check-restart" {
         "*committed=1;"
+    } else if mode == "check-leaves" {
+        // Success after both the call guard and the empty write log.
+        "&remaining,out,&journal) && !journal.count) {"
+    } else if mode == "check-static" {
+        let start = code
+            .find("if (!aot_store_slot(vm,c,place.storage,place.offset,")
+            .expect("pinned field store");
+        &code[start..=start + code[start..].find(';').unwrap()]
     } else if mode == "check-change" {
         "memcpy(a+OFF_HDR_EXTRA,&n,4);"
     } else if mode == "check-stamp" {
@@ -89,10 +97,12 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     } else {
         ""
     };
-    let probe = code.replace(
-        marker,
-        &format!("{marker} {gate}fputs(\"child entered\\n\",stderr);\n"),
-    );
+    let report = if mode == "check-leaves" {
+        r#"fprintf(stderr, "leaf %s\n", __func__);"#
+    } else {
+        r#"fputs("child entered\n",stderr);"#
+    };
+    let probe = code.replace(marker, &format!("{marker} {gate}{report}\n"));
     assert_ne!(probe.len(), code.len());
     fs::write(dir.join("probe.c"), format!("#include <stdio.h>\n{probe}")).unwrap();
     let mut cc = Command::new("cc");
@@ -128,6 +138,15 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         .output()
         .unwrap();
     assert!(probe.status.success());
+    if mode == "check-leaves" {
+        let log = String::from_utf8_lossy(&probe.stderr);
+        let seen: std::collections::BTreeSet<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("leaf "))
+            .collect();
+        assert_eq!(seen.len(), 2, "{log}");
+        return;
+    }
     assert!(
         String::from_utf8_lossy(&probe.stderr)
             .matches("child entered")

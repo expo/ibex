@@ -40,9 +40,15 @@ impl Plan {
         compiled: &BTreeSet<u32>,
         fb: Option<&PgoFeedback>,
         floor: u64,
+        untrained: bool,
     ) -> Self {
         let mut plan = Self::default();
-        let Some(fb) = fb else { return plan };
+        let Some(fb) = fb else {
+            if untrained {
+                plan.tx = crate::transactions::Plan::leaves(view, fs, compiled);
+            }
+            return plan;
+        };
         let hot = fb.hot_callees();
         let mut scans = BTreeSet::new();
         let mut writers = BTreeSet::new();
@@ -109,7 +115,7 @@ impl Plan {
     }
 
     pub(crate) fn emit(&self, out: &mut String, m: &PreparedModule<'_>, p: &str) {
-        if self.roots.is_empty() {
+        if self.roots.is_empty() && !self.tx.has_code() {
             return;
         }
         out.push_str(include_str!("dense.c"));

@@ -46,10 +46,12 @@ impl Layout {
             Op::LoadThis(_) => self.owner,
             Op::GetById { obj, ic, atom, .. }
                 if crate::emit::loop_fast::distinct_sites(f)
-                    && matches!(
-                        ctx.feedback?.ic_kind(f.fn_id, ic),
-                        Some(Kind::MonoOwnInline | Kind::MonoOwnOverflow)
-                    ) =>
+                    && ctx.feedback.map_or(self.level >= Level::Pinned, |p| {
+                        matches!(
+                            p.ic_kind(f.fn_id, ic),
+                            Some(Kind::MonoOwnInline | Kind::MonoOwnOverflow)
+                        )
+                    }) =>
             {
                 let base = self.follow(ctx, flow, source, obj, depth + 1)?;
                 let role = Source {

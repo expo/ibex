@@ -691,6 +691,7 @@ pub(crate) enum Reach {
     Off,
     Calls,
     Traversals,
+    Loops,
 }
 
 impl Reach {
@@ -698,8 +699,13 @@ impl Reach {
         match std::env::var("IBEX_AOT_IBEX4_REACH").as_deref() {
             Ok("calls") => Self::Calls,
             Ok("traversals") => Self::Traversals,
+            Ok("loops") => Self::Loops,
             _ => Self::Off,
         }
+    }
+
+    pub(crate) fn traversals(self) -> bool {
+        matches!(self, Self::Traversals | Self::Loops)
     }
 
     pub(crate) fn direct_targets(
@@ -711,7 +717,7 @@ impl Reach {
         let owned;
         let graph = match (self, plan) {
             (Self::Off, _) => return Ok(result),
-            (Self::Traversals, Some(graph)) => graph,
+            (Self::Traversals | Self::Loops, Some(graph)) => graph,
             _ => {
                 owned = Program::link(view, None)?;
                 &owned
