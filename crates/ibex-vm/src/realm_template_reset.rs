@@ -917,7 +917,9 @@ impl Vm {
             }
         }
         self.has_nursery_pic_holders.set(false);
-        self.state.nursery_epoch_refs = 0;
+        // @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival
+        // Keep `nursery_epoch_refs`. It guards the hash tables of live maps and
+        // sets, which outlast these caches, until a collection changes their epoch.
     }
 }
 
