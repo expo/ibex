@@ -13,8 +13,9 @@ use crate::typed_array::{
 };
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_ARRAY_HAS_INDEX_PROPS,
-    FLAG_FROZEN, OutOfMemory, SmallValueArrayCell, TypedArrayCell, sv_array_size,
+    ArrayCell, CellHeader, CellKind, CollectionCell, DoubleArrayCell, ElementsKind,
+    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_FROZEN, OutOfMemory, SmallValueArrayCell, TypedArrayCell,
+    double_array_size, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -25,6 +26,7 @@ struct Span {
     kind: IterKind,
     first: usize,
     end: usize,
+    doubles: bool,
 }
 
 impl Span {
@@ -32,7 +34,7 @@ impl Span {
         if matches!(self.kind, IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries) { 2 } else { 1 }
     }
 
-    /// SAFETY: call only before the next allocation, on the span `find` returned.
+    /// SAFETY: call only before the next allocation, on a non-double span `find` returned.
     unsafe fn slots<'a>(self, vm: &Vm) -> &'a [SmallValue] {
         if self.storage.is_null() || self.first >= self.end {
             return &[];
@@ -40,6 +42,17 @@ impl Span {
         unsafe {
             let base = vm.heap.ptr_to_raw(self.storage).add(core::mem::size_of::<SmallValueArrayCell>());
             core::slice::from_raw_parts(base.cast::<SmallValue>().add(self.first), self.end - self.first)
+        }
+    }
+
+    /// SAFETY: call only before the next allocation, on a double span `find` returned.
+    unsafe fn double_slots<'a>(self, vm: &Vm) -> &'a [f64] {
+        if self.storage.is_null() || self.first >= self.end {
+            return &[];
+        }
+        unsafe {
+            let base = vm.heap.ptr_to_raw(self.storage).add(core::mem::size_of::<DoubleArrayCell>());
+            core::slice::from_raw_parts(base.cast::<f64>().add(self.first), self.end - self.first)
         }
     }
 }
@@ -54,6 +67,15 @@ unsafe fn initialized(vm: &Vm, storage: HeapPtr32) -> usize {
         return 0;
     }
     let cell = unsafe { &*vm.heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>() };
+    cell.len.min(cell.header.extra) as usize
+}
+
+/// SAFETY: `storage` is null or a live DoubleArray.
+unsafe fn initialized_doubles(vm: &Vm, storage: HeapPtr32) -> usize {
+    if storage.is_null() {
+        return 0;
+    }
+    let cell = unsafe { &*vm.heap.ptr_to_raw(storage).cast::<DoubleArrayCell>() };
     cell.len.min(cell.header.extra) as usize
 }
 
@@ -126,14 +148,14 @@ fn find(vm: &mut Vm, src: Value) -> Option<Span> {
                 return None;
             }
             let storage = cell.entries;
-            Some(Span { storage, kind, first: 0, end: unsafe { initialized(vm, storage) } })
+            Some(Span { storage, kind, first: 0, end: unsafe { initialized(vm, storage) }, doubles: false })
         }
         _ => {
             let (kind, target, storage, index) = direct_cursor(vm, ptr)?;
             if kind == IterKind::ArrayValues {
                 return array_span(vm, target, index);
             }
-            let mut span = Span { storage, kind, first: 0, end: unsafe { initialized(vm, storage) } };
+            let mut span = Span { storage, kind, first: 0, end: unsafe { initialized(vm, storage) }, doubles: false };
             span.first = index.saturating_mul(span.stride());
             Some(span)
         }
@@ -142,15 +164,24 @@ fn find(vm: &mut Vm, src: Value) -> Option<Span> {
 
 fn array_span(vm: &mut Vm, ptr: HeapPtr32, first: usize) -> Option<Span> {
     let hdr = header(vm, ptr);
+    let aux = hdr.aux();
+    let is_double = aux == ElementsKind::PackedDouble as u16;
     if hdr.kind() != Some(CellKind::Array)
         || hdr.meta & FLAG_ARRAY_HAS_INDEX_PROPS != 0
-        || !matches!(hdr.aux(), k if k == ElementsKind::PackedValues as u16 || k == ElementsKind::HoleyValues as u16)
+        || !(is_double || aux == ElementsKind::PackedValues as u16 || aux == ElementsKind::HoleyValues as u16)
         || builtin_is_fast_array(vm, &[Value::from_object(ptr)]) != Value::TRUE
     {
         return None;
     }
     let storage = unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<ArrayCell>()).storage };
-    let span = Span { storage, kind: IterKind::ArrayValues, first, end: hdr.extra as usize };
+    let end = hdr.extra as usize;
+    if is_double {
+        if end > unsafe { initialized_doubles(vm, storage) } {
+            return None;
+        }
+        return Some(Span { storage, kind: IterKind::ArrayValues, first, end, doubles: true });
+    }
+    let span = Span { storage, kind: IterKind::ArrayValues, first, end, doubles: false };
     // A hole reads through the prototype chain.
     if span.end > unsafe { initialized(vm, storage) } || unsafe { span.slots(vm) }.contains(&SmallValue::EMPTY) {
         return None;
@@ -186,16 +217,24 @@ pub(crate) fn append(vm: &mut Vm, dst: usize, src: usize) -> Option<Result<(), O
     let span = if numbers.is_none() { Some(find(vm, source)?) } else { None };
     let hdr = header(vm, vm.root_at(dst).as_ptr()?);
     let values = hdr.aux() == ElementsKind::PackedValues as u16 || hdr.aux() == ElementsKind::HoleyValues as u16;
+    let dst_double = hdr.aux() == ElementsKind::PackedDouble as u16;
+    let src_double = span.is_some_and(|s| s.doubles);
     if hdr.kind() != Some(CellKind::Array)
         || hdr.meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS) != 0
-        || !(values || hdr.extra == 0 && hdr.aux() == ElementsKind::PackedDouble as u16)
+        || !(values || dst_double && (hdr.extra == 0 || src_double))
     {
         return None;
     }
     let Some(span) = span else {
         return Some(append_numbers(vm, dst, src, numbers?));
     };
-    let result = if span.kind == IterKind::MapEntries { append_pairs(vm, dst, src) } else { copy(vm, dst, src) };
+    let result = if span.doubles {
+        copy_doubles(vm, dst, src)
+    } else if span.kind == IterKind::MapEntries {
+        append_pairs(vm, dst, src)
+    } else {
+        copy(vm, dst, src)
+    };
     if result.is_ok() {
         finish_cursor(vm, vm.root_at(src));
     }
@@ -207,14 +246,100 @@ pub(crate) fn to_array(vm: &mut Vm, src: Value) -> Option<Result<Value, Value>> 
     if let Err(stopped) = charge_source(vm, src)? {
         return Some(Err(stopped));
     }
+    let kind = if find(vm, src).is_some_and(|s| s.doubles) {
+        ElementsKind::PackedDouble
+    } else {
+        ElementsKind::PackedValues
+    };
     let saved = vm.push_root(src);
-    let out = alloc_array(vm, 0, ElementsKind::PackedValues);
+    let out = alloc_array(vm, 0, kind);
     let out = out.and_then(|array| {
         let dst = vm.push_root(Value::from_object(array));
         append(vm, dst, saved).unwrap_or(Err(OutOfMemory)).map(|()| vm.root_at(dst))
     });
     vm.pop_roots(saved);
     Some(out.map_err(|_| vm.make_range_error("Out of memory")))
+}
+
+fn reserve_doubles(vm: &mut Vm, dst: usize, len: usize, total: usize) -> Result<(), OutOfMemory> {
+    let array = vm.root_at(dst).as_ptr().unwrap();
+    let storage = unsafe { (*vm.heap.ptr_to_raw(array).cast::<ArrayCell>()).storage };
+    if !storage.is_null()
+        && header(vm, storage).extra as usize >= total
+        && unsafe { initialized_doubles(vm, storage) } >= len
+    {
+        return Ok(());
+    }
+    let cap = if len == 0 { total } else { total.max(len.saturating_mul(2)) }.clamp(4, u32::MAX as usize) as u32;
+    let fresh = vm.alloc_gc(double_array_size(cap))?;
+    let array = vm.root_at(dst).as_ptr().unwrap();
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(fresh).cast::<DoubleArrayCell>();
+        (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
+        (*cell).len = len as u32;
+        (*cell).pad = 0;
+        let dst_slots = cell.add(1).cast::<f64>();
+        let target = vm.heap.ptr_to_raw(array).cast::<ArrayCell>();
+        let kept = if len == 0 { 0 } else { initialized_doubles(vm, (*target).storage).min(len) };
+        if kept != 0 {
+            let old = vm.heap.ptr_to_raw((*target).storage).cast::<DoubleArrayCell>().add(1);
+            core::ptr::copy_nonoverlapping(old.cast::<f64>(), dst_slots, kept);
+        }
+        (*target).storage = fresh;
+    }
+    vm.heap.write_barrier_ptr(array, fresh);
+    Ok(())
+}
+
+fn copy_doubles(vm: &mut Vm, dst: usize, src: usize) -> Result<(), OutOfMemory> {
+    let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+    let count = span.end.saturating_sub(span.first);
+    if count == 0 {
+        return Ok(());
+    }
+    let dst_ptr = vm.root_at(dst).as_ptr().unwrap();
+    let dst_hdr = header(vm, dst_ptr);
+    let len = dst_hdr.extra as usize;
+    let total = len.checked_add(count).filter(|&n| n < u32::MAX as usize).ok_or(OutOfMemory)?;
+    if dst_hdr.aux() == ElementsKind::PackedDouble as u16 {
+        reserve_doubles(vm, dst, len, total)?;
+        let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+        let array = vm.root_at(dst).as_ptr().unwrap();
+        unsafe {
+            let arr = vm.heap.ptr_to_raw(array).cast::<ArrayCell>();
+            let cell = vm.heap.ptr_to_raw((*arr).storage).cast::<DoubleArrayCell>();
+            let out = cell.add(1).cast::<f64>().add(len);
+            core::ptr::copy_nonoverlapping(span.double_slots(vm).as_ptr(), out, count);
+            (*cell).len = total as u32;
+            (*arr).header.extra = total as u32;
+        }
+        return Ok(());
+    }
+    let all_inline = unsafe { span.double_slots(vm) }
+        .iter()
+        .all(|&d| SmallValue::try_pack_inline(Value::from_f64(d)).is_ok());
+    reserve(vm, dst, len, total)?;
+    if all_inline {
+        let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+        let array = vm.root_at(dst).as_ptr().unwrap();
+        unsafe {
+            let arr = vm.heap.ptr_to_raw(array).cast::<ArrayCell>();
+            let cell = vm.heap.ptr_to_raw((*arr).storage).cast::<SmallValueArrayCell>();
+            let out = cell.add(1).cast::<SmallValue>().add(len);
+            for (i, &d) in span.double_slots(vm).iter().enumerate() {
+                *out.add(i) = SmallValue::try_pack_inline(Value::from_f64(d)).unwrap_unchecked();
+            }
+            (*cell).len = total as u32;
+            (*arr).header.extra = total as u32;
+        }
+        return Ok(());
+    }
+    for offset in 0..count {
+        let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+        let d = unsafe { span.double_slots(vm)[offset] };
+        array_push(vm, vm.root_at(dst).as_ptr().unwrap(), Value::from_f64(d))?;
+    }
+    Ok(())
 }
 
 /// Copy a source's slots. A Map's entries become alternating keys and values.
@@ -420,11 +545,131 @@ pub(crate) fn fill(vm: &mut Vm, target: usize, src: usize, is_map: bool) -> Opti
     if charge(vm, span.end.saturating_sub(span.first) / span.stride()).is_err() {
         return Some(Err(Value::UNDEFINED));
     }
-    let result = fill_from(vm, target, src, is_map, from_map);
+    let result = if !is_map && span.doubles {
+        fill_set_from_doubles(vm, target, src)
+    } else {
+        fill_from(vm, target, src, is_map, from_map)
+    };
     if result.is_ok() {
         finish_cursor(vm, vm.root_at(src));
     }
     Some(result.map_err(|_| vm.make_range_error("Out of memory")))
+}
+
+fn fill_set_from_doubles(vm: &mut Vm, target: usize, src: usize) -> Result<(), OutOfMemory> {
+    let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+    let count = span.end.saturating_sub(span.first);
+    if count == 0 {
+        return Ok(());
+    }
+    let col_ptr = vm.root_at(target).as_ptr().unwrap();
+    let empty_target = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
+        (c.entries.is_null() || initialized(vm, c.entries) == 0)
+            && c.hash_table.is_null()
+            && c.header.extra == 0
+            && c.header.aux() == 0
+    };
+    let all_smi = empty_target
+        && count < (1 << 27)
+        && unsafe { span.double_slots(vm) }.iter().all(|&d| {
+            let norm = if d == 0.0 { 0.0 } else { d };
+            SmallValue::try_pack_inline(Value::from_f64(norm)).is_ok()
+        });
+    if all_smi {
+        let ent_cap = count.max(8) as u32;
+        let entries = vm.alloc_gc(sv_array_size(ent_cap))?;
+        unsafe {
+            let ea = vm.heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
+            (*ea).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, ent_cap);
+            (*ea).len = 0;
+            (*ea).pad = 0;
+            let slots = core::slice::from_raw_parts_mut(ea.add(1).cast::<SmallValue>(), ent_cap as usize);
+            slots.fill(SmallValue::EMPTY);
+        }
+        let h_ent = vm.push_root(Value::from_cell(entries));
+        let ht_cap = if count >= 4 {
+            (count * 2).next_power_of_two().max(16) as u32
+        } else {
+            0
+        };
+        let ht = if ht_cap != 0 {
+            let ptr = vm.alloc_gc(sv_array_size(ht_cap)).inspect_err(|_| vm.pop_roots(h_ent))?;
+            unsafe {
+                let hta = vm.heap.ptr_to_raw(ptr) as *mut SmallValueArrayCell;
+                (*hta).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, ht_cap);
+                (*hta).len = ht_cap;
+                (*hta).pad = 0;
+                let buckets = core::slice::from_raw_parts_mut(hta.add(1).cast::<SmallValue>(), ht_cap as usize);
+                buckets.fill(SmallValue::EMPTY);
+            }
+            ptr
+        } else {
+            HeapPtr32::NULL
+        };
+        let entries = vm.root_at(h_ent).as_ptr().unwrap();
+        vm.pop_roots(h_ent);
+        let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+        let col_live = vm.root_at(target).as_ptr().unwrap();
+        let out_len = unsafe {
+            let ea = vm.heap.ptr_to_raw(entries) as *mut SmallValueArrayCell;
+            let ent_slots = core::slice::from_raw_parts_mut(ea.add(1).cast::<SmallValue>(), ent_cap as usize);
+            let mut n = 0usize;
+            if ht_cap != 0 {
+                let hta = vm.heap.ptr_to_raw(ht) as *mut SmallValueArrayCell;
+                let buckets = core::slice::from_raw_parts_mut(hta.add(1).cast::<SmallValue>(), ht_cap as usize);
+                let mask = (ht_cap as usize) - 1;
+                for &raw_d in span.double_slots(vm) {
+                    let d = if raw_d == 0.0 { 0.0 } else { raw_d };
+                    let sv = SmallValue::try_pack_inline(Value::from_f64(d)).unwrap_unchecked();
+                    let mut pos = (crate::collection_hash::hash_f64_key(d) as usize) & mask;
+                    loop {
+                        let b = buckets[pos];
+                        if b == SmallValue::EMPTY {
+                            ent_slots[n] = sv;
+                            buckets[pos] = SmallValue::from_smi(n as i32).unwrap_unchecked();
+                            n += 1;
+                            break;
+                        }
+                        if ent_slots[(b.0 as i32 >> 3) as usize] == sv {
+                            break;
+                        }
+                        pos = (pos + 1) & mask;
+                    }
+                }
+                (*hta).pad = n as u32;
+            } else {
+                for &raw_d in span.double_slots(vm) {
+                    let d = if raw_d == 0.0 { 0.0 } else { raw_d };
+                    let sv = SmallValue::try_pack_inline(Value::from_f64(d)).unwrap_unchecked();
+                    if !ent_slots[..n].contains(&sv) {
+                        ent_slots[n] = sv;
+                        n += 1;
+                    }
+                }
+            }
+            (*ea).len = n as u32;
+            let c = &mut *(vm.heap.ptr_to_raw(col_live) as *mut CollectionCell);
+            c.entries = entries;
+            c.hash_table = ht;
+            c.header.extra = n as u32;
+            c.pad = 0;
+            n
+        };
+        let _ = out_len;
+        vm.heap.write_barrier_ptr(col_live, entries);
+        if !ht.is_null() {
+            vm.heap.write_barrier_ptr(col_live, ht);
+        }
+        return Ok(());
+    }
+    for offset in 0..count {
+        let span = find(vm, vm.root_at(src)).ok_or(OutOfMemory)?;
+        let d = unsafe { span.double_slots(vm)[offset] };
+        let col = vm.root_at(target).as_ptr().unwrap();
+        crate::collections::set_add(vm, col, Value::from_f64(d), false)?;
+    }
+    Ok(())
 }
 
 fn fill_from(vm: &mut Vm, target: usize, src: usize, is_map: bool, from_map: bool) -> Result<(), OutOfMemory> {
@@ -456,6 +701,9 @@ fn fill_from(vm: &mut Vm, target: usize, src: usize, is_map: bool, from_map: boo
 
 /// Each value is an array holding its own first two elements, so reading them runs no getter.
 fn all_pairs(vm: &Vm, span: Span) -> bool {
+    if span.doubles {
+        return span.first >= span.end;
+    }
     let pick = usize::from(span.kind == IterKind::MapValues);
     unsafe { span.slots(vm) }.chunks_exact(span.stride()).filter(|e| e[0] != SmallValue::EMPTY).all(|entry| {
         let value = vm.unpack_small_value(entry[pick]);
