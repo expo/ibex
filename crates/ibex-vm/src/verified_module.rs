@@ -718,4 +718,62 @@ mod tests {
                 .expect("warm reset");
         }
     }
+
+    #[test]
+    fn run_verified_script_controls_microtask_checkpoint() {
+        let src = r#"
+            globalThis.__ran = 0;
+            Promise.resolve().then(() => { globalThis.__ran = 1; });
+            42;
+        "#;
+        let ibc = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..ibex_compile::CompileOptions::default()
+            },
+        )
+        .expect("compile script");
+        let verified = VerifiedModule::from_bytes(ibc).expect("verify");
+
+        // checkpoint = false returns before draining microtasks.
+        let mut vm_defer = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        let out = vm_defer
+            .run_verified_script(&verified, false)
+            .expect("run script without checkpoint");
+        assert_eq!(out.as_f64(), Some(42.0));
+        let a_ran = vm_defer.roots.atoms.intern("__ran");
+        let g = Value::from_object(vm_defer.roots.intrinsics.global_obj);
+        assert_eq!(
+            crate::object::get_prop_by_atom(&mut vm_defer, g, a_ran).as_f64(),
+            Some(0.0)
+        );
+        vm_defer.drain_microtasks().expect("drain microtasks");
+        let g = Value::from_object(vm_defer.roots.intrinsics.global_obj);
+        assert_eq!(
+            crate::object::get_prop_by_atom(&mut vm_defer, g, a_ran).as_f64(),
+            Some(1.0)
+        );
+
+        // checkpoint = true drains microtasks before returning.
+        let mut vm_drain = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        let out2 = vm_drain
+            .run_verified_script(&verified, true)
+            .expect("run script with checkpoint");
+        assert_eq!(out2.as_f64(), Some(42.0));
+        let a_ran2 = vm_drain.roots.atoms.intern("__ran");
+        let g2 = Value::from_object(vm_drain.roots.intrinsics.global_obj);
+        assert_eq!(
+            crate::object::get_prop_by_atom(&mut vm_drain, g2, a_ran2).as_f64(),
+            Some(1.0)
+        );
+    }
 }

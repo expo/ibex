@@ -152,6 +152,13 @@ impl CapTable {
     }
 
     /// Returns `true` when `CapTable` is at its hard cap or geometric GC sweep threshold.
+    ///
+    /// At the hard cap (`live >= max_caps`), minting always runs a major GC before returning
+    /// `OutOfMemory` so unreachable slots never cause spurious failures (accepting the collection
+    /// cost when a host stays right at its configured cap). When `max_caps > DEFAULT_MAX_CAPS`,
+    /// `gc_threshold` amortizes sweeps geometrically across unrooted temporary capabilities.
+    ///
+    /// @ref LLP 0013#5 -- collect unreachable CapTable slots before failing at max_caps
     #[inline]
     pub(crate) fn needs_gc_before_mint(&self) -> bool {
         let inner = self.inner();
@@ -441,17 +448,29 @@ impl Vm {
         self.mint_host_cap_handler(name, CapHandler::SharedMethod(callback))
     }
 
+    /// Ensure at least one `CapTable` slot is free before minting, collecting at a rooted
+    /// safepoint when at `max_caps` or the geometric sweep threshold.
+    ///
+    /// Uses `collect_for_aux()` rather than `collect_major()` so host callbacks invoked while JS
+    /// frames or microtask drains are active can still reclaim dead capabilities.
+    ///
+    /// @ref LLP 0013#5 -- collect unreachable CapTable slots before failing at max_caps
+    pub(crate) fn reserve_cap_slot(&mut self) -> Result<(), VmError> {
+        if self.roots.cap_table.needs_gc_before_mint() {
+            self.collect_for_aux().map_err(|_| VmError::OutOfMemory)?;
+        }
+        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            return Err(VmError::OutOfMemory);
+        }
+        Ok(())
+    }
+
     fn mint_host_cap_handler(
         &mut self,
         name: &str,
         handler: CapHandler,
     ) -> Result<(Value, CapSlot), VmError> {
-        if self.roots.cap_table.needs_gc_before_mint() {
-            let _ = self.collect_major();
-        }
-        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
-            return Err(VmError::OutOfMemory);
-        }
+        self.reserve_cap_slot()?;
         // Allocate the JS cell first so OOM never leaks a CapTable slot.
         let ptr = alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0)
             .map_err(|_| VmError::OutOfMemory)?;
@@ -482,12 +501,9 @@ impl Vm {
         callback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
         let r_proto = self.push_root(proto);
-        if self.roots.cap_table.needs_gc_before_mint() {
-            let _ = self.collect_major();
-        }
-        if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+        if let Err(e) = self.reserve_cap_slot() {
             self.pop_roots(r_proto);
-            return Err(VmError::OutOfMemory);
+            return Err(e);
         }
         let ptr = match alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0) {
             Ok(p) => p,

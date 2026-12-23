@@ -1030,6 +1030,136 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
 }
 
 #[test]
+fn cap_table_auto_gc_works_in_active_js_promises_ctor_fast_caps_and_geometric_threshold() {
+    // 1. Active JS frames + Promise microtask drain calling host callbacks that mint
+    //    both HostCap functions and attach_host_data wrappers past max_caps.
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    vm.set_max_caps(6);
+
+    let (make_cap, _) = vm
+        .mint_host_cap(
+            "makeCap",
+            Box::new(|vm, _, args| {
+                let n = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let (v, _) = vm
+                    .mint_host_cap("ephemeral", Box::new(move |_, _, _| Ok(Value::from_f64(n))))
+                    .map_err(|_| vm.make_range_error("cap oom"))?;
+                Ok(v)
+            }),
+        )
+        .unwrap();
+    let r_make_cap = vm.push_root(make_cap);
+    let (make_host_obj, _) = vm
+        .mint_host_cap(
+            "makeHostObj",
+            Box::new(|vm, _, args| {
+                let n = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+                let op = vm.roots.intrinsics.object_proto;
+                let obj = ibex_vm::object::alloc_object_with_proto(vm, op, 0)
+                    .map_err(|_| vm.make_range_error("oom"))?;
+                vm.attach_host_data(Value::from_object(obj), n, Value::UNDEFINED)
+                    .map_err(|_| vm.make_range_error("cap oom"))
+            }),
+        )
+        .unwrap();
+    let r_make_host_obj = vm.push_root(make_host_obj);
+    let g = vm.roots.intrinsics.global_obj;
+    let a_mc = vm.roots.atoms.intern("makeCap");
+    let a_mho = vm.roots.atoms.intern("makeHostObj");
+    let v_mc = vm.root_at(r_make_cap);
+    ibex_vm::object::put_own_prop_unchecked(&mut vm, g, a_mc, v_mc).unwrap();
+    let g = vm.roots.intrinsics.global_obj;
+    let v_mho = vm.root_at(r_make_host_obj);
+    ibex_vm::object::put_own_prop_unchecked(&mut vm, g, a_mho, v_mho).unwrap();
+    vm.pop_roots(r_make_cap);
+
+    let ibc = compile_source(
+        r#"
+        let sum = 0;
+        for (let i = 0; i < 30; i++) {
+            const fnCap = makeCap(i);
+            sum += fnCap();
+            makeHostObj(i);
+        }
+        let promiseSum = 0;
+        Promise.resolve().then(() => {
+            for (let i = 0; i < 20; i++) {
+                const fnCap = makeCap(i);
+                promiseSum += fnCap();
+                makeHostObj(i);
+            }
+            globalThis.__promiseSum = promiseSum;
+        });
+        globalThis.__syncSum = sum;
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+    let g = Value::from_object(vm.roots.intrinsics.global_obj);
+    let a_sync = vm.roots.atoms.intern("__syncSum");
+    let a_prom = vm.roots.atoms.intern("__promiseSum");
+    assert_eq!(ibex_vm::object::get_prop_by_atom(&mut vm, g, a_sync).as_f64(), Some(435.0));
+    assert_eq!(ibex_vm::object::get_prop_by_atom(&mut vm, g, a_prom).as_f64(), Some(190.0));
+
+    // 2. mint_host_ctor_cap relocates a nursery proto across auto-GC and sets .prototype.
+    let mut ctor_vm = Vm::new(VmConfig::default()).unwrap();
+    ctor_vm.set_max_caps(3);
+    for _ in 0..3 {
+        ctor_vm
+            .mint_host_cap("dead", Box::new(|_, _, _| Ok(Value::UNDEFINED)))
+            .unwrap();
+    }
+    let op = ctor_vm.roots.intrinsics.object_proto;
+    let proto_ptr = ibex_vm::object::alloc_object_with_proto(&mut ctor_vm, op, 1).unwrap();
+    let r_proto = ctor_vm.push_root(Value::from_object(proto_ptr));
+    let a_tag = ctor_vm.roots.atoms.intern("tag");
+    let p_live = ctor_vm.root_at(r_proto).as_ptr().unwrap();
+    ibex_vm::object::put_own_prop_unchecked(&mut ctor_vm, p_live, a_tag, Value::from_f64(77.0))
+        .unwrap();
+    let proto_val = ctor_vm.root_at(r_proto);
+    let (ctor_val, _) = ctor_vm
+        .mint_host_ctor_cap("RelocatedCtor", proto_val, Box::new(|_, _, _| Ok(Value::UNDEFINED)))
+        .expect("mint_host_ctor_cap should reclaim dead slots and keep proto valid");
+    let a_proto = ctor_vm.wk.prototype;
+    let attached_proto = ibex_vm::object::get_prop_by_atom(&mut ctor_vm, ctor_val, a_proto);
+    assert_eq!(attached_proto, ctor_vm.root_at(r_proto));
+    assert_eq!(
+        ibex_vm::object::get_prop_by_atom(&mut ctor_vm, attached_proto, a_tag).as_f64(),
+        Some(77.0)
+    );
+    ctor_vm.pop_roots(r_proto);
+
+    // 3. mint_fast_host_cap triggers auto-GC past max_caps.
+    for _ in 0..10 {
+        assert!(ctor_vm.mint_fast_host_cap("fastCap", |x: f64| x + 1.0).is_ok());
+    }
+
+    // 4. Geometric gc_threshold sweeps unreachable caps even when max_caps > DEFAULT_MAX_CAPS.
+    let mut geo_vm = Vm::new(VmConfig::default()).unwrap();
+    geo_vm.set_max_caps(10_000);
+    let before_major = geo_vm.heap.major_gcs;
+    for _ in 0..4_200 {
+        geo_vm
+            .mint_host_cap("geo", Box::new(|_, _, _| Ok(Value::UNDEFINED)))
+            .unwrap();
+    }
+    assert!(
+        geo_vm.heap.major_gcs > before_major,
+        "geometric gc_threshold should trigger a major GC above DEFAULT_MAX_CAPS"
+    );
+    assert!(
+        geo_vm.cap_live_count() < 1_000,
+        "dead caps should be reclaimed (live={})",
+        geo_vm.cap_live_count()
+    );
+}
+
+#[test]
 fn security_hardening_disjoint_atoms_dataview_pic_and_reachability_lockdown() {
     fn eval_export(vm: &mut Vm, body: &str) -> String {
         let ibc = compile_source(

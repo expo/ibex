@@ -179,7 +179,7 @@ Four narrow `ibex3` gaps (verified against the codebase and refined by the panel
    - Keep `Symbol.for()` enabled per unanimous 4/4 panel decision so React/Effect/OTel work unmodified.
 
 2. **`CapTable` `max_caps` ceiling & manifest-bound `HostCapResolve`** (`crates/ibex-vm/src/cap_table.rs`, `crates/ibex-vm/src/modules_rt.rs`):
-   - Enforce a configurable `max_caps` ceiling on `CapTable` (default `4096`, setter `Vm::set_max_caps`) so repeated runtime `HostCap` minting (e.g., `NativeModuleHost::js_add_listener` in `crates/ibex-native-abi/src/runtime.rs`) cannot exhaust host memory; returns `VmError::OutOfMemory` cleanly before allocating a slot.
+   - Enforce a configurable `max_caps` ceiling on `CapTable` (default `4096`, setter `Vm::set_max_caps`) so repeated runtime `HostCap` minting (e.g., `NativeModuleHost::js_add_listener` in `crates/ibex-native-abi/src/runtime.rs`) cannot exhaust host memory. When `live_count` reaches `max_caps` or the geometric sweep threshold (`(live_after_sweep * 2).max(DEFAULT_MAX_CAPS)`), minting first runs `collect_for_aux()` at a rooted safepoint to reclaim unreachable slots (including during active JS frames and microtask drains), and returns `VmError::OutOfMemory` cleanly before allocating a slot if `live_count >= max_caps` afterward.
    - Store the verified `CapManifest` `(package_id, cap_spec)` set on `LoadedModule` in `Vm::load_module_id`, and reject any `BuiltinId::HostCapResolve` (`405`) call whose `(pkg_id, cap_spec)` is absent from the calling module's (`vm.state.cur_module_id`) verified manifest.
    - Rely on `Vm::dispatch_native`'s existing pre/post `check_deadline()` checks (`crates/ibex-vm/src/host.rs`) and `CapTable::revoke_all()` / `RevocationEpoch` rather than adding redundant cancellation flags.
 
