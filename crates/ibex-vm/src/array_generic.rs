@@ -1310,29 +1310,26 @@ pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
     Ok(Value::from_f64(-1.0))
 }
 
-/// Bulk-append `vals` onto a dense `ArrayCell`, preserving `PackedDouble` when pushing all numbers
-/// and growing storage at most once for the whole batch.
-pub fn array_push_slice(
-    vm: &mut Vm,
-    mut arr_ptr: HeapPtr32,
-    vals: &[Value],
-) -> Result<usize, ibex_heap::OutOfMemory> {
-    use ibex_heap::{
-        ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, SmallValueArrayCell,
-        double_array_size, sv_array_size,
-    };
+/// Bulk-append `vals` onto a mutable `ArrayCell`, preserving `PackedDouble` when pushing all
+/// numbers and growing storage at most once for the whole batch.
+///
+/// Caller must pass a mutable `CellKind::Array` pointer.
+pub fn array_push_slice(vm: &mut Vm, mut arr_ptr: HeapPtr32, vals: &[Value]) -> Result<usize, ibex_heap::OutOfMemory> {
+    use ibex_heap::{ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, SmallValueArrayCell, double_array_size, sv_array_size};
     use ibex_value::SmallValue;
 
-    if vals.is_empty() {
-        return Ok(crate::array::array_len(vm, arr_ptr));
-    }
     let (kind, cur_len, st_ptr, props_null) = unsafe {
         let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
-        if arr.header.kind() != Some(CellKind::Array) || arr.header.is_frozen_cell() {
-            return Err(ibex_heap::OutOfMemory);
+        let valid = arr.header.kind() == Some(CellKind::Array) && !arr.header.is_frozen_cell();
+        debug_assert!(valid, "array_push_slice requires a mutable ArrayCell");
+        if !valid {
+            return Ok(crate::array::array_len(vm, arr_ptr));
         }
         (arr.header.aux(), arr.header.extra as usize, arr.storage, arr.props.is_null())
     };
+    if vals.is_empty() {
+        return Ok(cur_len);
+    }
     let Some(new_len) = cur_len.checked_add(vals.len()) else {
         return Err(ibex_heap::OutOfMemory);
     };
@@ -1455,14 +1452,17 @@ pub fn array_push_slice(
                         new_st
                     } else {
                         let h_st = scope.root(Value::from_cell(new_st));
+                        if !scope.vm_ref().heap.is_nursery(new_st) { scope.vm().heap.remember_container(new_st); }
                         for i in 0..vals.len() {
                             let val = scope.slice_get(h_vals, i);
                             let sv = scope.vm().pack_small_value(val)?;
+                            let st_now = scope.get_ptr(h_st);
                             unsafe {
-                                let dst_raw = scope.vm_ref().heap.ptr_to_raw(scope.get_ptr(h_st));
+                                let dst_raw = scope.vm_ref().heap.ptr_to_raw(st_now);
                                 *(dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(cur_len + i) = sv;
                                 (*(dst_raw as *mut SmallValueArrayCell)).len = (cur_len + i + 1) as u32;
                             }
+                            scope.vm().heap.write_barrier_sv(st_now, sv);
                         }
                         scope.get_ptr(h_st)
                     };

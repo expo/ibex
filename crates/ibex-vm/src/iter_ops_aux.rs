@@ -389,7 +389,7 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
         return done.map(|()| Value::UNDEFINED).map_err(|_| vm.make_range_error("Out of memory"));
     }
 
-    // An array of numbers, or one with holes.
+    // An array with holes, index properties, or a non-dense target.
     let src = vm.root_at(saved + 1);
     if builtin_is_fast_array(vm, &[src]) == Value::TRUE {
         let len = array_len(vm, src.as_ptr().unwrap());

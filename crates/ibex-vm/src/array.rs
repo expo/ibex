@@ -214,6 +214,9 @@ pub fn alloc_array_filled_undefined(vm: &mut Vm, len: usize) -> Result<HeapPtr32
     if len == 0 {
         return alloc_array(vm, 0, ElementsKind::PackedDouble);
     }
+    if len > MAX_DENSE_ARRAY_CAP {
+        return Err(OutOfMemory);
+    }
     let arr = alloc_array(vm, len, ElementsKind::PackedValues)?;
     unsafe {
         let arr_cell = &mut *(vm.heap.ptr_to_raw(arr) as *mut ArrayCell);
