@@ -25,6 +25,7 @@ pub(super) struct Layout {
     pub slots: Vec<(usize, u32, u8)>,
     pub fields: Vec<pinned::Field>,
     pub methods: Vec<Method>,
+    pub alternate_sites: Vec<(usize, u32, u8)>,
     pub rows: Vec<rows::Field>,
     pub numeric: usize,
     pub stable: invariant::Plan,
@@ -75,6 +76,7 @@ impl Layout {
             verify,
             slots: vec![],
             methods: vec![],
+            alternate_sites: vec![],
             rows: vec![],
             numeric: 0,
             stable: invariant::Plan::default(),
@@ -148,6 +150,18 @@ impl Layout {
                     && other.hot == method.hot
             })
         {
+            // @ref LLP 0037.000#263 — the first occurrence of a shared
+            // method can be on an untaken branch. Retain distinct sites
+            // as alternative evidence for the very same target.
+            let first = &self.methods[index];
+            let site = (index, method.function, method.ic);
+            if method.target.is_some()
+                && (first.function, first.ic) != (method.function, method.ic)
+                && self.alternate_sites.len() < 32
+                && !self.alternate_sites.contains(&site)
+            {
+                self.alternate_sites.push(site);
+            }
             return index;
         }
         self.methods.push(method);
@@ -220,6 +234,11 @@ impl Layout {
                 "    ib4_bind_method(vm,{base},{f}u,{k}u,{callee},targets+{idx});"
             )
             .unwrap();
+            for &(slot, function, ic) in &self.alternate_sites {
+                if slot == idx {
+                    writeln!(out, "    if (!targets[{idx}].closure) ib4_bind_method(vm,{base},{function}u,{ic}u,{callee},targets+{idx});").unwrap();
+                }
+            }
         }
         self.declare_rows(&mut out);
         if !self.extents.is_empty() {
