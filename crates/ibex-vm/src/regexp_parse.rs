@@ -438,6 +438,9 @@ impl Parser {
                     let (prop, neg) = self.parse_unicode_property(c == b'P' as u16)?;
                     let mut cc = CharClass::new(false);
                     cc.unicode_props.push((prop, neg));
+                    if self.icase() && self.flags & crate::regexp::FLAG_V != 0 {
+                        sets::complement_folded_property(&mut cc);
+                    }
                     Ok(Ast::Class(cc))
                 } else {
                     Ok(Ast::Lit(c))

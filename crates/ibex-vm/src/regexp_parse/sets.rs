@@ -36,6 +36,14 @@ impl Set {
         }
     }
 
+    // Case-insensitive matching compares folded ranges, so build them last.
+    fn fold(mut self, icase: bool) -> Self {
+        if let Ast::Class(cc) = &mut self.points {
+            cc.finalize_icase(icase, true);
+        }
+        self
+    }
+
     pub(super) fn into_ast(mut self) -> Ast {
         if self.words.is_empty() {
             return self.points;
@@ -50,6 +58,15 @@ impl Set {
             arms.push(Ast::Empty);
         }
         Ast::Alt(arms)
+    }
+}
+
+// Under /iv, \P{X} complements the folded set. Under /iu it folds the
+// complement, which also matches most letters with a case partner in X.
+pub(super) fn complement_folded_property(cc: &mut CharClass) {
+    if let [(_, negated @ true)] = cc.unicode_props.as_mut_slice() {
+        *negated = false;
+        cc.negated = true;
     }
 }
 
@@ -138,7 +155,7 @@ impl Parser {
                 set.insert(s.chars().map(u32::from).collect(), self.icase());
             }
         }
-        Ok(set)
+        Ok(set.fold(self.icase()))
     }
 
     fn quoted_strings(&mut self) -> Result<Set, String> {
@@ -152,7 +169,7 @@ impl Parser {
                     self.pos += 1;
                     set.insert(std::mem::take(&mut word), self.icase());
                     if ch == 0x7d {
-                        return Ok(set);
+                        return Ok(set.fold(self.icase()));
                     }
                 }
                 _ => {
@@ -228,7 +245,10 @@ impl Parser {
             } else if let Some(cp) = lo {
                 cc.add_cp(cp, self.icase());
             }
-            operands.push(Set::points(cc));
+            if self.icase() {
+                complement_folded_property(&mut cc);
+            }
+            operands.push(Set::points(cc).fold(self.icase()));
         }
         self.pos += 1; // ]
         let assertion = |inner, positive| Ast::Lookaround {

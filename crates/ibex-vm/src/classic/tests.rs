@@ -446,6 +446,25 @@ fn unicode_set_flags_and_code_point_operations() {
 }
 
 #[test]
+fn unicode_sets_ignore_case_beyond_ascii() {
+    let mut vm = realm();
+    check(
+        &mut vm,
+        r#"
+        const hits = re => ["é", "É", "k", "\u212a", "σ", "ς", "𐐀", "𐐨", "5"].map(c => +re.test(c)).join("");
+        const same = (re, want) => { if (hits(re) !== want) throw new Error(re + " " + hits(re)); return true; };
+        same(/[é]/iv, "110000000") && same(/[_\p{Nd}É]/iv, "110000001") &&
+        same(/[^é]/iv, "001111111") && same(/[α-ω𐐀]/iv, "000011110") &&
+        same(/[\q{é|xy}]/iv, "110000000") && same(/[[é5]--[É]]/iv, "000000001") &&
+        same(/[é5]/v, "100000001") &&
+        // v complements the folded set, u folds the complement.
+        same(/\P{Ll}/iv, "000000001") && same(/[\P{Ll}]/iv, "000000001") &&
+        same(/[^\P{Ll}]/iv, "111111110") && same(/\P{Ll}/iu, "111111111")
+    "#,
+    );
+}
+
+#[test]
 fn iterator_helpers_are_lazy_traced_and_close_on_abrupt_completion() {
     let mut vm = realm();
     check(
