@@ -1255,6 +1255,55 @@ impl Vm {
         self.state.paused_regs = core::ptr::null_mut();
         self.state.paused_ics = core::ptr::null_mut();
     }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_dispatch_native_root_imbalance(
+        &mut self,
+        bid: crate::builtins::BuiltinId,
+        before: usize,
+        after: usize,
+    ) {
+        if (cfg!(debug_assertions) || self.heap.gc_stress) && !self.memory_exhausted() {
+            assert_eq!(
+                after, before,
+                "dispatch_native({bid:?}) leaked GC roots (before={before}, after={after})"
+            );
+        }
+        if after > before {
+            self.roots.handles.truncate(before);
+        }
+    }
+
+    /// Shared native-call epilogue enforcing heap/atom OOM, GC root balance, deadlines, and aborts.
+    #[inline]
+    pub(crate) fn finish_native_call(
+        &mut self,
+        bid: crate::builtins::BuiltinId,
+        root_depth_before: usize,
+        res: Result<Value, Value>,
+    ) -> Result<Value, Value> {
+        if self.heap.is_poisoned()
+            || self.roots.atoms.is_oom()
+            || self.sync_atom_aux_bytes().is_err()
+        {
+            self.state.status = DISPATCH_OOM;
+            let root_depth_after = self.roots.handles.len();
+            if root_depth_after > root_depth_before {
+                self.roots.handles.truncate(root_depth_before);
+            }
+            return Err(Value::UNDEFINED);
+        }
+        let root_depth_after = self.roots.handles.len();
+        if root_depth_after != root_depth_before {
+            self.handle_dispatch_native_root_imbalance(bid, root_depth_before, root_depth_after);
+        }
+        if self.check_deadline() || self.check_interrupt_abort() {
+            self.mark_budget_exceeded();
+            return Err(Value::UNDEFINED);
+        }
+        res
+    }
 }
 
 #[cfg(test)]

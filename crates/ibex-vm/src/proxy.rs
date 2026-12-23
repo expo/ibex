@@ -228,6 +228,23 @@ fn invariant_descriptor(
     Ok((target_get_own_desc(vm, target, key)?, DescriptorSource::Stored))
 }
 
+/// Return the installed native proxy hooks when `ptr` is an unrevoked `FLAG_PROXY_HOST` proxy.
+#[inline(always)]
+pub(crate) fn host_proxy_hooks(
+    vm: &Vm,
+    ptr: HeapPtr32,
+) -> Option<crate::host::NativeProxyHooks> {
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Proxy)
+        && (hdr.meta & ibex_heap::FLAG_PROXY_HOST) != 0
+        && hdr.extra == 0
+    {
+        vm.host_ext.native_proxy_hooks
+    } else {
+        None
+    }
+}
+
 /// ES2024 §10.5.8 `[[Get]](P, Receiver)`
 pub fn proxy_get(
     vm: &mut Vm,
@@ -235,14 +252,7 @@ pub fn proxy_get(
     atom: u32,
     receiver: Value,
 ) -> Result<Value, Value> {
-    let (meta, revoked) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
-        (c.header.meta, c.header.extra)
-    };
-    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
-        && revoked == 0
-        && let Some(hooks) = vm.host_ext.native_proxy_hooks
-    {
+    if let Some(hooks) = host_proxy_hooks(vm, proxy_ptr) {
         return (hooks.get)(vm, proxy_ptr, atom, receiver);
     }
     match begin_proxy_get(vm, proxy_ptr, atom, receiver)? {
@@ -353,14 +363,7 @@ pub fn proxy_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
-    let (meta, revoked) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
-        (c.header.meta, c.header.extra)
-    };
-    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
-        && revoked == 0
-        && let Some(hooks) = vm.host_ext.native_proxy_hooks
-    {
+    if let Some(hooks) = host_proxy_hooks(vm, proxy_ptr) {
         return (hooks.set)(vm, proxy_ptr, atom, val, receiver);
     }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
@@ -1020,3 +1023,352 @@ pub use proxy_reflect::{
     proxy_get_own_prop_desc, proxy_keys_values_entries_within, proxy_own_keys,
     proxy_own_keys_within,
 };
+
+#[cfg(test)]
+mod host_proxy_and_external_native_tests {
+    use super::*;
+    use crate::host::{
+        NativeProxyHooks, alloc_external_native_fn, register_external_native,
+    };
+    use crate::{InterruptHandle, VmConfig};
+    use ibex_compile::{CompileOptions, compile_source};
+    use std::cell::RefCell;
+
+    struct ProxyState {
+        last_receiver_was_proxy: bool,
+        reads: usize,
+        writes: usize,
+        reject_write: bool,
+        values: std::collections::HashMap<u32, f64>,
+        abort_on_call: Option<InterruptHandle>,
+        deadline_on_call: bool,
+        native_calls: usize,
+    }
+
+    fn test_hook_get(
+        vm: &mut Vm,
+        proxy_ptr: HeapPtr32,
+        atom: u32,
+        receiver: Value,
+    ) -> Result<Value, Value> {
+        let mut scope = vm.root_scope();
+        let h_proxy = scope.root(Value::from_object(proxy_ptr));
+        let h_recv = scope.root(receiver);
+        let state_ptr = scope.vm_ref().host_ext.fast_ctx as *const RefCell<ProxyState>;
+        let stored = {
+            let mut st = unsafe { (*state_ptr).borrow_mut() };
+            st.reads += 1;
+            st.last_receiver_was_proxy =
+                scope.get(h_recv) == Value::from_object(scope.get_ptr(h_proxy));
+            st.values.get(&atom).copied()
+        };
+        // Allocate a string inside the hook to stress GC rooting across calls.
+        let s = scope
+            .vm()
+            .alloc_str("hook_alloc")
+            .map_err(|_| scope.vm().make_range_error("oom"))?;
+        if atom == scope.vm_ref().roots.atoms.lookup("allocStr").unwrap_or(u32::MAX) {
+            return Ok(Value::from_string(s));
+        }
+        Ok(stored.map_or(Value::UNDEFINED, Value::from_f64))
+    }
+
+    fn test_hook_set(
+        vm: &mut Vm,
+        proxy_ptr: HeapPtr32,
+        atom: u32,
+        val: Value,
+        receiver: Value,
+    ) -> Result<bool, Value> {
+        let mut scope = vm.root_scope();
+        let h_proxy = scope.root(Value::from_object(proxy_ptr));
+        let h_val = scope.root(val);
+        let h_recv = scope.root(receiver);
+        // Allocate inside hook to verify GC safety under gc_stress.
+        let _ = scope.vm().alloc_str("set_alloc");
+        let val_live = scope.get(h_val);
+        let state_ptr = scope.vm_ref().host_ext.fast_ctx as *const RefCell<ProxyState>;
+        let mut st = unsafe { (*state_ptr).borrow_mut() };
+        st.writes += 1;
+        st.last_receiver_was_proxy =
+            scope.get(h_recv) == Value::from_object(scope.get_ptr(h_proxy));
+        if st.reject_write {
+            return Ok(false);
+        }
+        if let Some(n) = val_live.as_f64() {
+            st.values.insert(atom, n);
+        }
+        Ok(true)
+    }
+
+    fn test_external_native(
+        vm: &mut Vm,
+        _this: Value,
+        args: &[Value],
+        op_id: u16,
+    ) -> Result<Value, Value> {
+        let state_ptr = vm.host_ext.fast_ctx as *const RefCell<ProxyState>;
+        let (abort_handle, expire_deadline) = {
+            let mut st = unsafe { (*state_ptr).borrow_mut() };
+            st.native_calls += 1;
+            (st.abort_on_call.clone(), st.deadline_on_call)
+        };
+        if let Some(h) = abort_handle {
+            h.request_abort();
+        }
+        if expire_deadline {
+            vm.set_deadline(Some(
+                std::time::Instant::now() - std::time::Duration::from_secs(1),
+            ));
+        }
+        if op_id == 1 {
+            // Allocate on the heap with both primitive and object/string arguments.
+            let mut scope = vm.root_scope();
+            let h_args = scope.root_slice(args);
+            let s = scope
+                .vm()
+                .alloc_str("ext_ok")
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
+            let n = scope.slice_len(h_args);
+            if n == 0 {
+                return Ok(Value::from_string(s));
+            }
+            let a0 = scope.slice_get(h_args, 0);
+            if a0.is_number() {
+                return Ok(Value::from_f64(a0.as_f64_unchecked() + 10.0));
+            }
+            return Ok(a0);
+        }
+        Ok(Value::from_f64(
+            args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) * 2.0,
+        ))
+    }
+
+    fn new_vm(gc_stress: bool) -> Vm {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .expect("vm");
+        vm.heap.gc_stress = gc_stress;
+        vm.state.gc_stress = u32::from(gc_stress);
+        vm
+    }
+
+    fn install_host_proxy(vm: &mut Vm, name: &str) -> HeapPtr32 {
+        let ibc = compile_source(
+            &format!(
+                "globalThis.{name} = new Proxy({{}}, {{ get() {{ return 999; }}, set() {{ return true; }} }});"
+            ),
+            &CompileOptions::default(),
+        )
+        .expect("compile proxy");
+        vm.run_module(ibc).expect("create proxy");
+        let a = vm.roots.atoms.intern(name);
+        let g = Value::from_object(vm.roots.intrinsics.global_obj);
+        let pv = crate::object::get_prop_by_atom(vm, g, a);
+        let ptr = pv.as_ptr().unwrap();
+        mark_proxy_host(vm, ptr);
+        ptr
+    }
+
+    #[test]
+    fn host_proxy_hooks_handle_named_computed_symbol_length_proto_strict_sloppy_and_gc_stress() {
+        for gc_stress in [false, true] {
+            let mut vm = new_vm(gc_stress);
+            let state = Box::new(RefCell::new(ProxyState {
+                last_receiver_was_proxy: false,
+                reads: 0,
+                writes: 0,
+                reject_write: false,
+                values: std::collections::HashMap::new(),
+                abort_on_call: None,
+                deadline_on_call: false,
+                native_calls: 0,
+            }));
+            vm.host_ext.fast_ctx = (&*state as *const RefCell<ProxyState>) as *mut core::ffi::c_void;
+            vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
+                get: test_hook_get,
+                set: test_hook_set,
+            });
+
+            install_host_proxy(&mut vm, "hp");
+
+            // Named, computed string, symbol, length, allocating hook, and prototype-chain receiver.
+            let ibc = compile_source(
+                r#"
+                const k = "dyn";
+                const sym = Symbol("s");
+                hp.foo = 11;
+                hp[k] = 22;
+                hp[sym] = 33;
+                hp.length = 44;
+                const directOk = hp.foo === 11 && hp[k] === 22 && hp[sym] === 33
+                    && hp.length === 44 && hp.allocStr === "hook_alloc";
+                const child = Object.create(hp);
+                const protoGet = child.foo;
+                globalThis.__out = (directOk && protoGet === 11) ? 1 : 0;
+                "#,
+                &CompileOptions::default(),
+            )
+            .expect("compile");
+            vm.run_module(ibc).expect("run");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            let a_out = vm.roots.atoms.intern("__out");
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_out).as_f64(), Some(1.0));
+            assert!(!state.borrow().last_receiver_was_proxy, "prototype-chain read must pass child receiver");
+
+            // Strict vs sloppy falsish set, with consistent TypeError message.
+            state.borrow_mut().reject_write = true;
+            let strict_ibc = compile_source(
+                r#"
+                let m1 = "", m2 = "";
+                try { hp.x = 1; } catch (e) { m1 = e.message; }
+                try { hp["x"] = 1; } catch (e) { m2 = e.message; }
+                globalThis.__strictOk = (m1 === "'set' on proxy: trap returned falsish" && m1 === m2) ? 1 : 0;
+                "#,
+                &CompileOptions::default(),
+            )
+            .expect("compile strict");
+            vm.run_module(strict_ibc).expect("run strict");
+            let a_strict = vm.roots.atoms.intern("__strictOk");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_strict).as_f64(), Some(1.0));
+
+            let sloppy_ibc = compile_source(
+                "hp.x = 1; hp[\"x\"] = 2; hp[Symbol(\"s\")] = 3; 99;",
+                &CompileOptions {
+                    is_script: true,
+                    shared_script_realm: true,
+                    ..CompileOptions::default()
+                },
+            )
+            .expect("compile sloppy");
+            assert_eq!(vm.run_module(sloppy_ibc).expect("run sloppy").as_f64(), Some(99.0));
+
+            // Flagged proxy with hooks cleared falls back to JS handler traps.
+            vm.host_ext.native_proxy_hooks = None;
+            let fb_ibc = compile_source("globalThis.__fb = hp.foo;", &CompileOptions::default())
+                .expect("compile fb");
+            vm.run_module(fb_ibc).expect("run fb");
+            let a_fb = vm.roots.atoms.intern("__fb");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_fb).as_f64(), Some(999.0));
+
+            // Revoked flagged proxy must throw TypeError even with hooks installed.
+            vm.host_ext.native_proxy_hooks = Some(NativeProxyHooks {
+                get: test_hook_get,
+                set: test_hook_set,
+            });
+            let rev_setup = compile_source(
+                "globalThis.__rev = Proxy.revocable({}, {});",
+                &CompileOptions::default(),
+            )
+            .expect("compile rev");
+            vm.run_module(rev_setup).expect("run rev");
+            let a_rev = vm.roots.atoms.intern("__rev");
+            let a_proxy = vm.roots.atoms.intern("proxy");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            let rev_obj = crate::object::get_prop_by_atom(&mut vm, g, a_rev);
+            let rev_proxy = crate::object::get_prop_by_atom(&mut vm, rev_obj, a_proxy);
+            mark_proxy_host(&mut vm, rev_proxy.as_ptr().unwrap());
+            let reads_before = state.borrow().reads;
+            let rev_test = compile_source(
+                r#"
+                __rev.revoke();
+                let threw = false;
+                try { void __rev.proxy.foo; } catch (e) { threw = e instanceof TypeError; }
+                globalThis.__revOk = threw ? 1 : 0;
+                "#,
+                &CompileOptions::default(),
+            )
+            .expect("compile rev test");
+            vm.run_module(rev_test).expect("run rev test");
+            let a_rev_ok = vm.roots.atoms.intern("__revOk");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_rev_ok).as_f64(), Some(1.0));
+            assert_eq!(state.borrow().reads, reads_before, "revoked proxy must never reach native hook");
+
+            // save_snapshot must reject heaps containing a FLAG_PROXY_HOST proxy.
+            let snap_err = vm.save_snapshot().expect_err("snapshot should reject host proxy");
+            assert!(
+                format!("{snap_err:?}").contains("host-hooked Proxy"),
+                "unexpected snapshot error: {snap_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_native_fast_path_respects_gc_stress_deadline_and_interrupt_abort() {
+        for gc_stress in [false, true] {
+            let mut vm = new_vm(gc_stress);
+            let state = Box::new(RefCell::new(ProxyState {
+                last_receiver_was_proxy: false,
+                reads: 0,
+                writes: 0,
+                reject_write: false,
+                values: std::collections::HashMap::new(),
+                abort_on_call: None,
+                deadline_on_call: false,
+                native_calls: 0,
+            }));
+            vm.host_ext.fast_ctx = (&*state as *const RefCell<ProxyState>) as *mut core::ffi::c_void;
+            let mod_id = register_external_native(&mut vm, test_external_native);
+            let f0 = alloc_external_native_fn(&mut vm, "extMul", mod_id, 0).expect("f0");
+            let r_f0 = vm.push_root(Value::from_object(f0));
+            let f1 = alloc_external_native_fn(&mut vm, "extAlloc", mod_id, 1).expect("f1");
+            let r_f1 = vm.push_root(Value::from_object(f1));
+            let a0 = vm.roots.atoms.intern("extMul");
+            let a1 = vm.roots.atoms.intern("extAlloc");
+            let g = vm.roots.intrinsics.global_obj;
+            let v0 = vm.root_at(r_f0);
+            crate::object::put_own_prop_unchecked(&mut vm, g, a0, v0).unwrap();
+            let g = vm.roots.intrinsics.global_obj;
+            let v1 = vm.root_at(r_f1);
+            crate::object::put_own_prop_unchecked(&mut vm, g, a1, v1).unwrap();
+            vm.pop_roots(r_f0);
+
+            // Primitive and object/string arguments under gc_stress.
+            let ibc = compile_source(
+                r#"
+                const a = extMul(21);
+                const b = extAlloc(5);
+                const obj = { k: 7 };
+                const c = extAlloc(obj);
+                const d = extAlloc();
+                globalThis.__extOk = (a === 42 && b === 15 && c === obj && d === "ext_ok") ? 1 : 0;
+                "#,
+                &CompileOptions::default(),
+            )
+            .expect("compile");
+            vm.run_module(ibc).expect("run");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            let a_ok = vm.roots.atoms.intern("__extOk");
+            assert_eq!(crate::object::get_prop_by_atom(&mut vm, g, a_ok).as_f64(), Some(1.0));
+
+            // Interrupt abort triggered during an external native stops the loop immediately.
+            let handle = InterruptHandle::new();
+            vm.set_interrupt_handle(Some(handle.clone()));
+            state.borrow_mut().abort_on_call = Some(handle.clone());
+            state.borrow_mut().native_calls = 0;
+            let loop_ibc = compile_source(
+                "for (let i = 0; i < 100; i++) extMul(i);",
+                &CompileOptions::default(),
+            )
+            .expect("compile loop");
+            let err = vm.run_module(loop_ibc.clone()).expect_err("abort must stop loop");
+            assert!(matches!(err, crate::VmError::BudgetExceeded), "got {err:?}");
+            assert_eq!(state.borrow().native_calls, 1, "loop must stop right after aborting call");
+
+            // Deadline triggered during an external native stops the loop immediately.
+            handle.clear();
+            vm.set_interrupt_handle(None);
+            state.borrow_mut().abort_on_call = None;
+            state.borrow_mut().deadline_on_call = true;
+            state.borrow_mut().native_calls = 0;
+            let err2 = vm.run_module(loop_ibc).expect_err("deadline must stop loop");
+            assert!(matches!(err2, crate::VmError::BudgetExceeded), "got {err2:?}");
+            assert_eq!(state.borrow().native_calls, 1, "loop must stop right after deadline expiry");
+        }
+    }
+}

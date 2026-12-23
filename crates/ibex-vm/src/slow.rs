@@ -1030,41 +1030,36 @@ pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
         vm.state.status = DISPATCH_OOM;
         return 1;
     };
-    if let Some(proxy_ptr) = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object()) {
-        let (meta, revoked) = unsafe {
-            let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ibex_heap::ProxyCell);
-            (c.header.meta, c.header.extra)
-        };
-        if (meta & 0xff) == (CellKind::Proxy as u32)
-            && (meta & ibex_heap::FLAG_PROXY_HOST) != 0
-            && revoked == 0
-            && let Some(hooks) = vm.host_ext.native_proxy_hooks
-        {
-            return match (hooks.set)(vm, proxy_ptr, atom, Value(val_raw), Value(obj_raw)) {
-                Ok(true) => 0,
-                Ok(false) => {
-                    #[cfg(feature = "host-source-text")]
-                    let strict = !source_put::sloppy(vm);
-                    #[cfg(not(feature = "host-source-text"))]
-                    let strict = true;
-                    if strict {
-                        let exc = vm.make_type_error("Proxy 'set' trap returned falsish");
-                        set_throw(vm, exc);
-                        1
-                    } else {
-                        0
-                    }
-                }
-                Err(exc) => {
-                    if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                        vm.state.status = DISPATCH_BUDGET;
-                    } else if vm.state.status != DISPATCH_OOM {
-                        set_throw(vm, exc);
-                    }
-                    1
-                }
-            };
+    if let Some(proxy_ptr) = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object())
+        && let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr)
+    {
+        let res = (hooks.set)(vm, proxy_ptr, atom, Value(val_raw), Value(obj_raw));
+        if vm.heap.remembered_overflow {
+            vm.state.nursery_end = vm.state.nursery_ptr;
         }
+        return match res {
+            Ok(true) => i32::from(vm.end_turn_if_spent()),
+            Ok(false) => {
+                if vm.end_turn_if_spent() {
+                    return 1;
+                }
+                #[cfg(feature = "host-source-text")]
+                let strict = !source_put::sloppy(vm);
+                #[cfg(not(feature = "host-source-text"))]
+                let strict = true;
+                if strict {
+                    let exc = vm.make_type_error("'set' on proxy: trap returned falsish");
+                    vm.record_throw(exc);
+                    1
+                } else {
+                    0
+                }
+            }
+            Err(exc) => {
+                vm.record_throw(exc);
+                1
+            }
+        };
     }
     vm.slow_stats.record_put_by_id(atom);
     #[cfg(feature = "host-source-text")]

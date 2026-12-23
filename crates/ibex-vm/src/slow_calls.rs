@@ -195,48 +195,47 @@ unsafe extern "C" fn ibex_slow_call_native_dispatch(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_call_external_native(
     state: *mut VmState,
-    bound_cap: u32,
+    callee_raw: u64,
     this_raw: u64,
     args_ptr: *const u64,
     argc: u32,
 ) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    vm.slow_call_cnt += 1;
-    let mod_id = (bound_cap >> 16) as usize;
-    let op_id = (bound_cap & 0x7FFF) as u16;
-    let Some(func) = crate::host::lookup_external_native(vm, mod_id) else {
-        let exc = vm.make_type_error("unregistered external native function");
-        set_throw(vm, exc);
-        return Value::UNDEFINED.raw();
-    };
-    let n = argc as usize;
-    let raw_args: &[Value] = if n == 0 || args_ptr.is_null() {
-        &[]
-    } else {
-        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) }
-    };
-    let this_val = Value(this_raw);
-    let this_needs_root = this_val
-        .as_ptr()
-        .is_some_and(|p| p != vm.roots.intrinsics.global_obj);
-    let any_arg_ptr = raw_args.iter().any(|v| v.as_ptr().is_some());
-    let res = if !this_needs_root && !any_arg_ptr {
-        func(vm, this_val, raw_args, op_id)
-    } else {
-        crate::host::call_external_native_rooted(vm, func, this_val, raw_args, op_id)
-    };
-    match res {
-        Ok(v) => v.raw(),
-        Err(exc) => {
-            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                vm.state.status = DISPATCH_BUDGET;
-            } else if vm.state.status != DISPATCH_OOM {
-                set_throw(vm, exc);
-            }
-            Value::UNDEFINED.raw()
-        }
+    if vm.profiler.is_some() {
+        drop(vm_guard);
+        return unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) };
     }
+    vm.slow_call_cnt += 1;
+    vm.slow_stats.record_native_call(BuiltinId::InvokeExternalNative as u32);
+    let bound_cap = unsafe {
+        (*(vm.heap.ptr_to_raw(Value(callee_raw).as_ptr().unwrap()) as *const NativeFnCell)).bound_cap
+    };
+    let root_depth_before = vm.roots.handles.len();
+    let res = if vm.check_deadline() || vm.check_interrupt_abort() {
+        vm.mark_budget_exceeded();
+        Err(Value::UNDEFINED)
+    } else if let Some(func) = crate::host::lookup_external_native(vm, (bound_cap >> 16) as usize) {
+        let op_id = (bound_cap & 0x7FFF) as u16;
+        let n = argc as usize;
+        let raw_args: &[Value] = if n == 0 || args_ptr.is_null() {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) }
+        };
+        let this_val = Value(this_raw);
+        let this_needs_root = this_val.as_ptr().is_some_and(|p| p != vm.roots.intrinsics.global_obj);
+        let any_arg_ptr = raw_args.iter().any(|v| v.as_ptr().is_some());
+        let out = if !this_needs_root && !any_arg_ptr {
+            func(vm, this_val, raw_args, op_id)
+        } else {
+            crate::host::call_external_native_rooted(vm, func, this_val, raw_args, op_id)
+        };
+        vm.finish_native_call(BuiltinId::InvokeExternalNative, root_depth_before, out)
+    } else {
+        Err(vm.make_type_error("unregistered external native function"))
+    };
+    crate::slow::settle_slow_call(vm, res)
 }
 
 /// Fast direct entry from `dispatch_call.inc.c` for `BuiltinId::SloppySet`.
@@ -249,14 +248,14 @@ pub unsafe extern "C" fn ibex_slow_sloppy_set(
 ) -> i32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
-    match crate::classic::sloppy_set_fast(vm, Value(obj_raw), Value(key_raw), Value(val_raw)) {
-        Ok(()) => 0,
+    let res = crate::classic::sloppy_set_fast(vm, Value(obj_raw), Value(key_raw), Value(val_raw));
+    if vm.heap.remembered_overflow {
+        vm.state.nursery_end = vm.state.nursery_ptr;
+    }
+    match res {
+        Ok(()) => i32::from(vm.end_turn_if_spent()),
         Err(exc) => {
-            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
-                vm.state.status = DISPATCH_BUDGET;
-            } else if vm.state.status != DISPATCH_OOM {
-                set_throw(vm, exc);
-            }
+            vm.record_throw(exc);
             1
         }
     }
@@ -718,14 +717,7 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_get(
         atom
     };
     let proxy_ptr = proxy.as_ptr().unwrap();
-    let (meta, revoked) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ibex_heap::ProxyCell);
-        (c.header.meta, c.header.extra)
-    };
-    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
-        && revoked == 0
-        && let Some(hooks) = vm.host_ext.native_proxy_hooks
-    {
+    if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, proxy_ptr) {
         let result = (hooks.get)(vm, proxy_ptr, atom, proxy);
         unsafe { *out = crate::slow::settle_slow_call(vm, result) };
         return 0;

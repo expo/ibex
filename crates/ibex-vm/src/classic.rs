@@ -56,32 +56,6 @@ pub(crate) fn sloppy_set_fast(
 ) -> Result<(), Value> {
     if receiver.is_object() && key.is_string() {
         let ptr = receiver.as_ptr().unwrap();
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Proxy)
-            && (hdr.meta & ibex_heap::FLAG_PROXY_HOST) != 0
-            && hdr.extra == 0
-            && let Some(hooks) = vm.host_ext.native_proxy_hooks
-        {
-            let atom = unsafe {
-                vm.roots
-                    .atoms
-                    .intern_heap_string(&vm.heap, key.as_ptr().unwrap())
-            };
-            if vm.roots.atoms.is_oom() {
-                return Err(vm.make_range_error("Out of memory"));
-            }
-            if value.as_ptr().is_none() {
-                let _ = (hooks.set)(vm, ptr, atom, value, receiver)?;
-            } else {
-                let mut scope = vm.root_scope();
-                let h_recv = scope.root(receiver);
-                let h_val = scope.root(value);
-                let recv_live = scope.get(h_recv);
-                let val_live = scope.get(h_val);
-                let _ = (hooks.set)(scope.vm(), recv_live.as_ptr().unwrap(), atom, val_live, recv_live)?;
-            }
-            return Ok(());
-        }
         let atom = unsafe {
             vm.roots
                 .atoms
@@ -89,6 +63,10 @@ pub(crate) fn sloppy_set_fast(
         };
         if vm.roots.atoms.is_oom() {
             return Err(vm.make_range_error("Out of memory"));
+        }
+        if let Some(hooks) = crate::proxy::host_proxy_hooks(vm, ptr) {
+            let _ = (hooks.set)(vm, ptr, atom, value, receiver)?;
+            return Ok(());
         }
         object::set_property(vm, receiver, atom, value, None, false)?;
         return Ok(());

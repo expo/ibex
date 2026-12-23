@@ -491,7 +491,7 @@ L_call_native_slow: {
             case BID_INVOKE_EXTERNAL_NATIVE: {
                 PREP_SLOW(); vm->fuel_budget_left = budget;
                 uint64_t res = ibex_slow_call_external_native(
-                    vm, rd_u32(nf + OFF_NF_BOUND_CAP), slow_this, slow_args, slow_argc);
+                    vm, slow_callee, slow_this, slow_args, slow_argc);
                 budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
                 regs[slow_dst] = res; NEXT_AT(slow_ret_ip);
             }
