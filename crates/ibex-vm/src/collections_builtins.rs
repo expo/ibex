@@ -106,12 +106,21 @@ pub fn collect_iterable_with_method(
     let live = vm.root_at(saved);
 
     if live.is_string() && is_intrinsic_native(vm, iter_fn, BuiltinId::StringIterator) {
-        let s = unsafe { heap_string_to_rust(&vm.heap, live.as_ptr().unwrap()) };
+        // Walk code units: text would lose an unpaired surrogate.
+        let units = unsafe { crate::string::heap_string_to_utf16_units(&vm.heap, live.as_ptr().unwrap()) };
         let out_base = vm.roots.handles.len();
         let mut count = 0usize;
-        for ch in s.chars() {
-            let mut buf = [0u8; 4];
-            let p = vm.alloc_str(ch.encode_utf8(&mut buf)).map_err(|_| {
+        let mut rest = units.as_slice();
+        while let Some(&unit) = rest.first() {
+            let paired = matches!(rest, [0xD800..=0xDBFF, 0xDC00..=0xDFFF, ..]);
+            let (point, tail) = rest.split_at(1 + usize::from(paired));
+            rest = tail;
+            let p = match u8::try_from(unit) {
+                Ok(b) if b < 128 => vm.get_ascii_char_str(b),
+                Ok(b) => vm.alloc_ascii_fast(&[b]),
+                Err(_) => vm.alloc_utf16(point),
+            }
+            .map_err(|_| {
                 vm.pop_roots(saved);
                 vm.make_range_error("Out of memory")
             })?;

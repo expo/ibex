@@ -755,6 +755,23 @@ impl JoinText {
     }
 }
 
+fn i32_digits(n: i32, buf: &mut [u8; 11]) -> &[u8] {
+    let (mut rest, mut at) = (n.unsigned_abs(), buf.len());
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    &buf[at..]
+}
+
 fn join_elements(
     vm: &mut Vm,
     r_this: usize,
@@ -768,6 +785,18 @@ fn join_elements(
     for i in 0..len {
         charge_loop_fuel(vm, i)?;
         let v = elem_get(vm, vm.root_at(r_this), i)?;
+        if !locale && let Some(n) = v.as_f64()
+            && n as i32 as f64 == n
+        {
+            let mut buf = [0u8; 11];
+            let digits = i32_digits(n as i32, &mut buf);
+            join_reserve(vm, units, digits.len() + if i > 0 { sep_units } else { 0 })?;
+            if i > 0 {
+                sep.iter().for_each(|&unit| out.push(unit));
+            }
+            out.append(digits, false);
+            continue;
+        }
         let (heap, text) = if v.is_undefined() || v.is_null() {
             (None, String::new())
         } else {
@@ -1254,6 +1283,19 @@ pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
     while k >= 0 {
         charge_loop_fuel(scope.vm(), k as u64)?;
         let tv = scope.get(h_this);
+        if let Some(el) = is_array_cell(scope.vm(), tv)
+            .filter(|&ptr| {
+                let props = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+                only_array_length(scope.vm_ref(), props)
+            })
+            .and_then(|ptr| crate::array::array_get_dense(scope.vm_ref(), ptr, k as usize))
+        {
+            if crate::object::js_strict_eq(scope.vm_ref(), el, scope.get(h_search)) {
+                return Ok(Value::from_f64(k as f64));
+            }
+            k -= 1;
+            continue;
+        }
         if elem_has(scope.vm(), tv, k as u64)? {
             let tv = scope.get(h_this);
             let el = elem_get(scope.vm(), tv, k as u64)?;
