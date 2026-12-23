@@ -54,6 +54,23 @@ fn profile(dir: &Path, only: Option<&str>) {
     fs::write(dir.join("predicted.pgo"), rows).unwrap();
 }
 
+// @ref LLP 0037.000#244 — compile without a call file first. Require
+// an actual cursor commit in each variant before comparing all budgets.
+fn compare_writers(dir: &Path, check: impl Fn(&str)) {
+    let expected = compile(dir, "empty");
+    let modes = ["check-static-cursor", "check-cursor"];
+    for mode in modes {
+        if mode == "check-cursor" {
+            profile(dir, None);
+        } else {
+            assert!(!dir.join("predicted.pgo").exists());
+        }
+        assert_eq!(expected["ibcSha256"], compile(dir, mode)["ibcSha256"]);
+        check_entry(dir, mode);
+    }
+    compare_budgets(dir, &modes, check);
+}
+
 #[test]
 #[ignore = "links the diagnostic runtime and compares every budget"]
 fn staged_writes() {
@@ -103,12 +120,7 @@ try {r.batch([9])} catch(e){console.log("caught",e,r.p)}
 "#,
     )
     .unwrap();
-    profile(&dir, None);
-    let expected = compile(&dir, "empty");
-    let mode = "check-cursor";
-    assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
-    check_entry(&dir, mode);
-    compare_budgets(&dir, &[mode], |s| {
+    compare_writers(&dir, |s| {
         assert!(
             s.contains("bytes 27 -7 67 4.25 6\nread 3\nvalues 9 -30"),
             "{s}"
@@ -191,12 +203,7 @@ console.log("letter",a.i,a.dst[1])
 "#,
     )
     .unwrap();
-    profile(&dir, None);
-    let expected = compile(&dir, "empty");
-    let mode = "check-cursor";
-    assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
-    check_entry(&dir, mode);
-    compare_budgets(&dir, &[mode], |s| {
+    compare_writers(&dir, |s| {
         assert!(
             s.contains("first 21 94 87 88\nother 12 11 97 233 248"),
             "{s}"

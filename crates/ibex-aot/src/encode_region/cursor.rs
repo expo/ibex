@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Build<'a> {
     module: &'a PreparedModule<'a>,
     graph: &'a Program,
-    feedback: &'a PgoFeedback,
+    targets: Predictions<'a>,
     name: String,
     prefix: &'a str,
     output: String,
@@ -111,10 +111,10 @@ impl Build<'_> {
         flow.verify().then_some(())?;
         let name = self.name.clone();
         self.regs += u32::from(fa.meta.num_regs);
-        if let Some(text) = plan(m, fa, self.prefix, self.feedback, Some(&name)) {
+        if let Some(text) = plan(m, fa, self.prefix, self.targets, Some(&name)) {
             return Some(text);
         }
-        let code = if let Some(w) = Path::new(fa, 1).and_then(|p| word(m, self.feedback, p, None)) {
+        let code = if let Some(w) = Path::new(fa, 1).and_then(|p| word(m, self.targets, p, None)) {
             (self.words < 16).then_some(())?;
             self.words += 1;
             self.regs += w.regs;
@@ -165,7 +165,7 @@ static inline int {name}_{id}(VmState *vm, Ib4Cursor *s, uint64_t closure, uint6
         if let Some(site) = CallSite::at(inst) {
             let recv = site.receiver?;
             let dst = site.dst;
-            let id = self.feedback.mono_callee(fa.fn_id, inst.pc, inst.len);
+            let id = self.targets.single(fa, inst);
             if let Some(id) = id.filter(|&k| self.method(k)) {
                 let f = self.module.analyses.get(id as usize)?.as_ref()?;
                 (site.args.len() == usize::from(f.meta.num_params)).then_some(())?;
@@ -257,14 +257,14 @@ static inline int {name}_{id}(VmState *vm, Ib4Cursor *s, uint64_t closure, uint6
 fn region(m: &PreparedModule<'_>, ctx: &EmitCtx<'_>, top: usize) -> Option<(String, String)> {
     let f = ctx.fa;
     let graph = &m.paths.as_ref()?.graph;
-    let feedback = ctx.feedback?;
+    let targets = predictions(m, ctx.feedback)?;
     if f.start != Start::Entry
         || !f.needs_budget
         || f.meta.num_regs > 48
         || !ctx.lazy.is_empty()
         || !ctx.cell_cache.cached_cells.is_empty()
         || !crate::emit::loop_fast::distinct_sites(f)
-        || feedback.module_hash != graph.digest
+        || ctx.feedback.is_some_and(|p| p.module_hash != graph.digest)
     {
         return None;
     }
@@ -314,7 +314,7 @@ fn region(m: &PreparedModule<'_>, ctx: &EmitCtx<'_>, top: usize) -> Option<(Stri
     let mut build = Build {
         module: m,
         graph,
-        feedback,
+        targets,
         name: name.clone(),
         prefix: ctx.prefix,
         output: String::new(),
@@ -405,7 +405,12 @@ pub(crate) fn emit(
     ctx: &EmitCtx<'_>,
     i: usize,
 ) {
-    if std::env::var("IBEX_AOT_IBEX4_CURSOR").as_deref() != Ok("window") {
+    let expect = if ctx.feedback.is_some() {
+        "window"
+    } else {
+        "static"
+    };
+    if std::env::var("IBEX_AOT_IBEX4_CURSOR").as_deref() != Ok(expect) {
         return;
     }
     if let Some((code, call)) = region(m, ctx, i) {

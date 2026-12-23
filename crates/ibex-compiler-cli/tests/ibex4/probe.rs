@@ -23,7 +23,7 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     } else if matches!(mode, "check-index" | "check-producer") {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
-    } else if mode == "check-cursor" {
+    } else if matches!(mode, "check-cursor" | "check-static-cursor") {
         "memcpy(s->pos,&packed,4);"
     } else if mode == "check-collections" {
         let start = code

@@ -243,7 +243,12 @@ pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
     }
     cmd.env_remove("IBEX_AOT_IBEX4_LENGTHS");
     cmd.env_remove("IBEX_AOT_IBEX4_METHOD_GUARDS");
-    if matches!(mode, "check-demand" | "check-demand-fixed") {
+    cmd.env_remove("IBEX_AOT_IBEX4_CURSOR");
+    if mode == "check-static-cursor" {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
+            .env("IBEX_AOT_IBEX4_CURSOR", "static");
+        "check-change"
+    } else if matches!(mode, "check-demand" | "check-demand-fixed") {
         cmd.env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
         if mode == "check-demand-fixed" {
             "check-fixed"
