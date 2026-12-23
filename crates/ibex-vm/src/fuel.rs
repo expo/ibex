@@ -157,7 +157,7 @@ impl Vm {
             return;
         }
         // Whole words: this runs for every small allocation of an unoptimized build.
-        const { assert!(align_of::<VmState>() >= 8 && size_of::<VmState>() % 8 == 0) };
+        const { assert!(align_of::<VmState>() >= 8 && size_of::<VmState>().is_multiple_of(8)) };
         let words = |vm: &Self| -> Vec<u64> {
             let state = (&raw const *vm.state).cast::<u64>();
             // SAFETY: reads the aligned words of one live VmState.
