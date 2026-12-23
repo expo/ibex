@@ -271,6 +271,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_parent.h");
     println!("cargo:rerun-if-changed=src/dispatch_cell_layout.h");
     println!("cargo:rerun-if-changed=src/dispatch_fast_inline.h");
+    println!("cargo:rerun-if-changed=src/dispatch_host_leaf.h");
     println!("cargo:rerun-if-changed=src/dispatch_shared_mem.h");
     println!("cargo:rerun-if-changed=src/laser/dispatch_arith_laser.h");
     println!("cargo:rerun-if-changed=src/laser/laser_rt.h");

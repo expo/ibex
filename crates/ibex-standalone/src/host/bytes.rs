@@ -94,7 +94,7 @@ pub(super) fn read_target(vm: &mut Vm, view: Value, len: usize) -> Option<&mut [
     }
 }
 
-fn index(v: Value) -> Option<usize> {
+pub(super) fn index(v: Value) -> Option<usize> {
     let n = v.as_f64()?;
     (n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0).then_some(n as usize)
 }

@@ -15,6 +15,7 @@ pub(super) fn dispatch_cli_host(
         strings::PATH_COMPONENTS => strings::path_components(vm, args),
         bytes::NUMBER => Ok(bytes::number(vm, args).unwrap_or(Value::UNDEFINED)),
         bytes::VIEW => Ok(bytes::view(vm, args).unwrap_or(Value::UNDEFINED)),
+        leaves::MAKE => leaves::make(vm, args),
         bytes::NEW => Ok(bytes::new(vm, args).unwrap_or(Value::UNDEFINED)),
         bytes::PUT => bytes::put(vm, args),
         bytes::COPY => bytes::copy(vm, args),

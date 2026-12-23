@@ -209,12 +209,16 @@ export function init(host, handle) {
       if (s.startsWith("\\\\") && s[2] !== "?" && s[2] !== ".") return "\\\\?\\UNC\\" + s.slice(2);
       return s;
     }
-    return {
+    const dialect = {
       sep, delimiter:win ? ";" : ":", normalize, join, resolve, relative, dirname, basename,
       isAbsolute: input => rootOf(convert(pathString(input))).absolute,
       extname: input => extension(basename(input)), parse, format, toNamespacedPath,
       _makeLong:toNamespacedPath,
     };
+    // @ref LLP 0019.003#31-paths — the host answers short ASCII POSIX paths.
+    if (!win && host.leaf) for (const name of ["normalize","join","resolve","dirname","basename","isAbsolute","extname"])
+      dialect[name] = host.leaf(dialect[name],name,name);
+    return dialect;
   }
   const posix = pathDialect(false), win32 = pathDialect(true);
   posix.posix = win32.posix = posix;

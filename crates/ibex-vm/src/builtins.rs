@@ -779,6 +779,11 @@ fn call_builtin_inner(
         BuiltinId::ReflectHas => crate::collections::builtin_reflect(vm, 2, args),
         BuiltinId::ReflectDelete => crate::collections::builtin_reflect(vm, 3, args),
         BuiltinId::ReflectApply => crate::collections::builtin_reflect(vm, 4, args),
+        // The interpreter tries the leaf first. Other callers run the original.
+        BuiltinId::HostLeaf => {
+            let fallback = Value::from_object(ibex_value::HeapPtr32::new(bound_cap));
+            vm.call_value(fallback, this_val, args)
+        }
         BuiltinId::ReflectGetProto => crate::collections::builtin_reflect(vm, 5, args),
         BuiltinId::ReflectOwnKeys => crate::collections::builtin_reflect(vm, 6, args),
         BuiltinId::ReflectConstruct => crate::collections::builtin_reflect(vm, 7, args),

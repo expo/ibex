@@ -23,6 +23,7 @@
 #endif
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_host_leaf.h"
 #include "dispatch_string_unit.h"
 #include "dispatch_ctor_inline.h"
 #include "ibex_isa_gen.h"
@@ -137,7 +138,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     } else if (ck == CELL_PROMISE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 20, 4);
         if (props == 0u && proto == vm->promise_proto) synth = SYNTH_SHAPE_PROMISE;
-    } else if (ck == CELL_TYPED_ARRAY && (meta & (FLAG_TA_AUTO_LEN | FLAG_TA_CUSTOM_PROTO)) == 0u) {
+    } else if (ck == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
         uint32_t ab_off, props; memcpy(&ab_off, obj + 8, 4); memcpy(&props, obj + 32, 4);
         if (ab_off != 0u && props == 0u) {
             const uint8_t *ab = cage + ab_off;
@@ -145,7 +146,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
             const uint8_t *_ep; uint32_t _el;
             if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
                 && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
-                synth = SYNTH_SHAPE_TYPED_ARRAY;
+                synth = TYPED_ARRAY_KEY(obj, meta);
             }
         }
     } else if (ck == CELL_ARRAY_BUFFER && (meta & FLAG_AB_SHARED) == 0u) {

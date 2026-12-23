@@ -149,7 +149,8 @@ L_get_global_by_id_body: {
     if (__builtin_expect(spic->entries[3].shape_id != 0u, 0)) {
         uint32_t meta; memcpy(&meta, gobj, 4);
         uint64_t mv;
-        if (__builtin_expect(ibex_try_mega_get(vm, cage, gobj, meta, sh, atom, &mv) == 1, 1)) {
+        int found = ibex_try_mega_get(vm, cage, gobj, meta, sh, atom, &mv);
+        if (__builtin_expect(found == 1 || (found == 2 && host_leaf_captured(cage, mv, &mv)), 1)) {
             regs[dst] = mv;
             NEXT_AT(ip + OP_LENGTHS[*ip]);
         }

@@ -37,15 +37,17 @@ export function init(host, handle) {
   });
   const hooks = new Set();
   let nextId = 1;
-  const root = {id:1, trigger:0, resource:{}, stores:new Map()};
+  const root = {id:1, trigger:0, resource:{}, stores:new Map(), dispatch:undefined};
   let current = root;
   let enabled = false;
 
+  let setContext = dispatch => { host.asyncContext(dispatch); };
+  if (host.leaf) setContext = host.leaf(setContext,"asyncContext","");
   function activate(frame) {
     // A Promise reaction holds this closure from registration until delivery.
     // Recreate the VM's private reference on snapshot restore as well.
     frame.dispatch ||= (fn, ...args) => invoke(frame, fn, undefined, args);
-    host.asyncContext(frame.dispatch);
+    setContext(frame.dispatch);
     current = frame;
   }
   function enable() {
@@ -74,10 +76,10 @@ export function init(host, handle) {
       throw Object.assign(new TypeError('The "' + name + '" argument must be of type function'), {code:"ERR_INVALID_ARG_TYPE"});
   }
   function update(store, value) {
-    const stores = new Map(current.stores);
+    const {id,trigger,resource,stores:outer} = current;
+    const stores = outer.size ? new Map(outer) : new Map();
     stores.set(store._key,value);
-    const {id,trigger,resource} = current;
-    return {id,trigger,resource,stores};
+    return {id,trigger,resource,stores,dispatch:undefined};
   }
   function restore(key, previous, entered) {
     if (current === entered) return activate(previous);

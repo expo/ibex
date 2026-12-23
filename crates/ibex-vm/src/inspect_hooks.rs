@@ -1323,7 +1323,7 @@ impl Vm {
                 if (hdr.flags() & ibex_heap::FLAG_NF_BOUND_PTR) != 0 {
                     emit_cell(
                         HeapEdgeKind::Internal,
-                        HeapEdgeLabel::Name("promise"),
+                        HeapEdgeLabel::Name("bound"),
                         HeapPtr32::new(nf.bound_cap),
                     );
                 }

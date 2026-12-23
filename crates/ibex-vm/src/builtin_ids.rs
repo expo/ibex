@@ -515,6 +515,7 @@ pub enum BuiltinId {
     ScriptSetStrict = 597,
     WithHasBinding = 598,
     RegExpUnicodeSetsGetter = 599,
+    HostLeaf = 600,
 }
 
 impl BuiltinId {
@@ -1008,6 +1009,7 @@ impl BuiltinId {
             597 => Self::ScriptSetStrict,
             598 => Self::WithHasBinding,
             599 => Self::RegExpUnicodeSetsGetter,
+            600 => Self::HostLeaf,
             _ => Self::Noop,
         }
     }

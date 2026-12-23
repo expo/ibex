@@ -392,6 +392,27 @@ L_call_native_slow: {
                 }
                 break;
             }
+            case BID_HOST_LEAF: {
+                uint32_t leaf = (uint32_t)nhdr >> 16;
+                uint64_t lres = ETAG_UNDEFINED;
+                int hit;
+                if (leaf & HOST_LEAF_NUMBER) {
+                    hit = host_leaf_number(vm, cage, leaf, slow_this, slow_args, slow_argc, &lres);
+                } else if (leaf == HOST_LEAF_SAME) {
+                    hit = slow_argc >= 2u && inline_try_object_is(slow_args[0], slow_args[1], &lres) && lres == ETAG_TRUE;
+                    lres = ETAG_UNDEFINED;
+                } else {
+                    PREP_SLOW();
+                    hit = ibex_host_leaf(vm, leaf, slow_this, slow_args, slow_argc, &lres);
+                    CHECK_SLOW_STATUS();
+                }
+                if (__builtin_expect(hit, 1)) {
+                    regs[slow_dst] = lres;
+                    NEXT_AT(slow_ret_ip);
+                }
+                slow_callee = PTAG_OBJECT | rd_u32(nf + OFF_NF_BOUND_CAP);
+                goto L_call_native_slow;
+            }
             case BID_PROMISE_RESOLVE_DIRECT: {
                 uint32_t p_off; memcpy(&p_off, nf + OFF_NF_BOUND_CAP, 4);
                 uint64_t pres = ETAG_UNDEFINED;

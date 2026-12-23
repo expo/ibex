@@ -515,6 +515,26 @@ pub fn ta_get_prop(
     );
     let has_default_proto =
         (ta_hdr.flags() & ibex_heap::FLAG_TA_CUSTOM_PROTO) == 0 && proto == default_proto;
+    // @ref LLP 0007.021#23-op_put_by_val-overflow-fix-mapset-subclass-synthetic-pics--4k-by_val_get-dispatch_objincc-dispatch_abih-dispatchc-objectrs-pic_cachers-abirs-vmrs —
+    // lockstep with `TYPED_ARRAY_KEY` in C. The shared key needs clean
+    // intrinsic prototypes; a subclass key names its own prototype.
+    let custom = (ta_hdr.flags() & ibex_heap::FLAG_TA_CUSTOM_PROTO) != 0;
+    let synth = if !props.is_null()
+        || proto.is_null()
+        || (ta_hdr.flags() & ibex_heap::FLAG_TA_AUTO_LEN) != 0
+    {
+        0
+    } else if custom {
+        if proto.raw() < 0x3fff_ff00 {
+            0xc000_0002 | proto.raw()
+        } else {
+            0
+        }
+    } else if has_default_proto && crate::pic_cache::all_ta_protos_clean_for(vm, atom) {
+        crate::abi::SYNTH_SHAPE_TYPED_ARRAY
+    } else {
+        0
+    };
     let getter_bid = if atom == vm.wk.length {
         Some((crate::builtins::BuiltinId::TypedArrayLengthGetter, 0u32))
     } else if atom == vm.wk.byte_length {
@@ -541,22 +561,21 @@ pub fn ta_get_prop(
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         let detached = is_typed_array_detached(vm, ta);
         if pk != 0
-            && props.is_null()
+            && synth != 0
             && !detached
-            && has_default_proto
-            && (ta_hdr.flags() & ibex_heap::FLAG_TA_AUTO_LEN) == 0
-            && crate::pic_cache::all_ta_protos_clean_for(vm, atom)
             && let Some(p) = pic
         {
-            crate::object::insert_pic(
-                p,
-                crate::abi::PicEntry {
-                    shape_id: crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
-                    aux_u32: 0,
-                    slot: 0,
-                    kind_epoch: crate::abi::PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch),
-                },
-            );
+            if custom {
+                vm.ephemeral_pic_dirty = true;
+            }
+            let entry = crate::abi::PicEntry {
+                shape_id: synth,
+                aux_u32: 0,
+                slot: 0,
+                kind_epoch: crate::abi::PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch),
+            };
+            crate::fast_paths_w18::note_pic_entry(vm, entry);
+            crate::object::insert_pic(p, entry);
         }
         if atom == vm.wk.length {
             return Ok(Value::from_f64(
@@ -577,20 +596,10 @@ pub fn ta_get_prop(
         }
         return Ok(Value::from_object(ta.buffer));
     }
-    if props.is_null() && has_default_proto && !proto.is_null() {
+    if synth != 0 {
         let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-        if !is_typed_array_detached(vm, ta)
-            && (ta_hdr.flags() & ibex_heap::FLAG_TA_AUTO_LEN) == 0
-            && crate::pic_cache::all_ta_protos_clean_for(vm, atom)
-        {
-            return crate::object::lookup_proto_chain(
-                vm,
-                receiver,
-                proto,
-                atom,
-                pic,
-                crate::abi::SYNTH_SHAPE_TYPED_ARRAY,
-            );
+        if !is_typed_array_detached(vm, ta) {
+            return crate::object::lookup_proto_chain(vm, receiver, proto, atom, pic, synth);
         }
     }
     crate::object::lookup_proto_chain(vm, receiver, proto, atom, None, 0)

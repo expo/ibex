@@ -120,6 +120,12 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
 #define SYNTH_SHAPE_WEAKMAP 0xffffff0au
 #define SYNTH_SHAPE_NUMBER  0xffffff0bu
+/* @ref LLP 0007.021#23-op_put_by_val-overflow-fix-mapset-subclass-synthetic-pics--4k-by_val_get-dispatch_objincc-dispatch_abih-dispatchc-objectrs-pic_cachers-abirs-vmrs —
+ * a typed array subclass (every Buffer) gets its own key, tag 2, after Map (0)
+ * and Set (1). `proto - 1` also excludes a null prototype. */
+#define TA_SUBCLASS_KEY(proto) ((proto) - 1u < 0x3ffffeffu ? (0xc0000002u | (proto)) : 0u)
+#define TYPED_ARRAY_KEY(ta, meta) \
+    ((meta) & FLAG_TA_CUSTOM_PROTO ? TA_SUBCLASS_KEY(rd_u32((ta) + OFF_TA_PROTO)) : SYNTH_SHAPE_TYPED_ARRAY)
 #define SYNTH_SHAPE_BOOLEAN 0xffffff0cu
 #define SYNTH_SHAPE_SYMBOL  0xffffff0du
 
@@ -497,6 +503,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_COPY_DATA_PROPERTIES    574u
 #define BID_ITER_REST               575u
 #define BID_PROMISE_RESOLVE_DIRECT  577u
+#define BID_HOST_LEAF               600u
 #define BID_PROMISE_REJECT_DIRECT   578u
 
 /* @ref LLP 0031.004#search — findIndex is outside the original contiguous range. */

@@ -29,6 +29,21 @@ pub fn set_async_context(vm: &mut Vm, dispatch: Value) -> Result<(), OutOfMemory
     Ok(())
 }
 
+/// Replace a dispatcher already in place, without allocating. False leaves
+/// everything to [`set_async_context`].
+#[cfg(feature = "host-async-context")]
+pub fn replace_async_context(vm: &mut Vm, dispatch: Value) -> bool {
+    let (atom, global) = (vm.state.async_context_atom, vm.roots.intrinsics.global_obj);
+    if atom == 0 || !dispatch.is_object() {
+        return false;
+    }
+    // SAFETY: the realm's global is always a live object cell.
+    let shape = unsafe { (*(vm.heap.ptr_to_raw(global) as *const CellHeader)).extra };
+    let Some(slot) = vm.shapes.lookup(shape, atom) else { return false };
+    slot.attrs == crate::shape::PROP_WRITABLE
+        && crate::object::write_own_slot(vm, global, slot.slot, dispatch).is_ok()
+}
+
 #[cfg(feature = "host-async-context")]
 fn bind_context(vm: &mut Vm, callback: Value) -> Result<Value, OutOfMemory> {
     if callback.is_undefined() {

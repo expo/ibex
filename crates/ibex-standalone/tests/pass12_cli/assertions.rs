@@ -197,15 +197,17 @@ test('assertions retain mode and count',async t => {
 // moving heap. Collect at every allocation to expose a pointer held too long.
 #[test]
 fn native_value_paths_match_node_and_survive_every_collection() {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native-values.mjs");
-    for stress in ["0", "1"] {
-        let out = crate::compat::trusted(Command::new(ibex_bin()))
-            .env("IBEX_GC_STRESS", stress)
-            .arg(file)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(out.stdout, b"ok\n");
+    for name in ["native-values.mjs", "host-leaves.mjs", "node-globals.mjs"] {
+        let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        for stress in ["0", "1"] {
+            let out = crate::compat::trusted(Command::new(ibex_bin()))
+                .env("IBEX_GC_STRESS", stress)
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{name}: {out:?}");
+            assert_eq!(out.stdout, b"ok\n", "{name}");
+        }
     }
 }
 
@@ -290,6 +292,7 @@ fn fast_paths_match_the_paths_they_replace() {
         "array-sorting.mjs",
         "enumeration-and-text.mjs",
         "iterator-helpers.mjs",
+        "typed-array-subclasses.mjs",
         "iterators-and-copies.mjs",
         "json-indent.mjs",
         "native-limits.mjs",

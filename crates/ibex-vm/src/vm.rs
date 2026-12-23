@@ -261,6 +261,7 @@ pub struct Vm {
     pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
+    pub(crate) host_leaf: Option<crate::host_leaf::Handler>,
     pub(crate) join: crate::array_generic::JoinState,
     pub(crate) interrupt_handle: Option<crate::interrupt::InterruptHandle>,
     pub(crate) interrupted_abort: bool,
@@ -661,6 +662,7 @@ impl Vm {
             external_natives: cfg.external_natives.into_iter().map(|(name, func)| {
                 crate::host::ExternalNativeEntry { name: Some(name), func }
             }).collect(),
+            host_leaf: None,
             join: crate::array_generic::JoinState::default(),
             interrupt_handle: None,
             interrupted_abort: false,

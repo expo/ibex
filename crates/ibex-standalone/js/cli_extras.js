@@ -1190,12 +1190,15 @@ export function init(host, handle) {
       return this;
     };
 
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — short calls stay in the calling module.
+    const leaf = fn => host.leaf ? host.leaf(fn,fn.name,fn.name) : fn;
     const cryptoMod = {
       diffieHellman, publicEncrypt, privateDecrypt,
       createPrivateKey, createPublicKey, generateKeyPairSync, generateKeyPair,
       sign, verify, createSign, createVerify, Sign, Verify,
       getCiphers, getCipherInfo, createCipheriv, createDecipheriv, Cipheriv, Decipheriv,
-      randomBytes, randomFill, randomFillSync, randomUUID, randomUUIDv7, randomInt, timingSafeEqual,
+      randomBytes, randomFill, randomFillSync, randomUUID:leaf(randomUUID), randomUUIDv7,
+      randomInt, timingSafeEqual:leaf(timingSafeEqual),
       generateKey, generateKeySync,
       hash, createHash, createHmac, Hash, Hmac, KeyObject, createSecretKey, pbkdf2Sync, pbkdf2, hkdfSync, hkdf,
       scrypt, scryptSync,

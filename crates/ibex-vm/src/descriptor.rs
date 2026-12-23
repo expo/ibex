@@ -1324,6 +1324,9 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 return Some(Value::from_string(s_ptr));
             }
             let b = crate::builtin_ids::BuiltinId::from_u32(bid);
+            if b == crate::builtin_ids::BuiltinId::HostLeaf {
+                return fn_implicit_prop(vm, HeapPtr32::new(bcap), CellKind::Closure, atom);
+            }
             let len = if (b == crate::builtin_ids::BuiltinId::BoundCallback
                 && matches!(
                     vm.roots.bound_callbacks.get(bcap as usize),
@@ -1339,14 +1342,8 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
             } else if b == crate::builtin_ids::BuiltinId::ObjectProtoLegacyAccessorOp {
                 if bcap < 2 { 2 } else { 1 }
             } else if b == crate::builtin_ids::BuiltinId::Uint8EncodingOp {
-                if matches!(
-                    bcap,
-                    crate::uint8_encoding::U8_OP_TO_BASE64 | crate::uint8_encoding::U8_OP_TO_HEX
-                ) {
-                    0
-                } else {
-                    1
-                }
+                use crate::uint8_encoding::{U8_OP_TO_BASE64, U8_OP_TO_HEX};
+                if matches!(bcap, U8_OP_TO_BASE64 | U8_OP_TO_HEX) { 0 } else { 1 }
             } else if b == crate::builtin_ids::BuiltinId::IteratorHelperOp {
                 crate::iter_helpers::iter_helper_op_length(bcap)
             } else {

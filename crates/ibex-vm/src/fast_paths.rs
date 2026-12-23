@@ -112,11 +112,14 @@ pub(crate) fn record_dict_get_by_id(
     let Some(desc) = vm.shapes.lookup(sh, atom) else {
         return;
     };
-    if (desc.attrs & PROP_ACCESSOR) != 0 {
-        return;
-    }
     let icap = hdr.aux() as u32;
-    let (kind, slot, aux_u32) = if desc.slot < icap {
+    let (kind, slot, aux_u32) = if (desc.attrs & PROP_ACCESSOR) != 0 {
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — a Node global.
+        if !crate::host_leaf::is_captured_getter(vm, ptr, desc.slot) {
+            return;
+        }
+        (crate::abi::PIC_OWN_GETTER, desc.slot, 0)
+    } else if desc.slot < icap {
         (PIC_OWN_INLINE, desc.slot, 0)
     } else {
         (PIC_OWN_OVERFLOW, desc.slot - icap, icap)

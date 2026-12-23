@@ -30,19 +30,31 @@ pub(super) fn path_components(vm: &mut Vm, args: &[Value]) -> Result<Value, Valu
     }
     let units = raw.len() as u64 / 2048 * 8;
     let mut out = Vec::with_capacity(raw.len().min(4096));
+    reduce(raw, absolute.as_bool() == Some(true), &mut out);
+    if units != 0 && vm.charge_runtime_fuel(units).is_err() {
+        return Err(Value::UNDEFINED);
+    }
+    vm.alloc_ascii_owned(out)
+        .map(Value::from_string)
+        .map_err(|_| super::throw_io(vm, "Out of memory allocating path"))
+}
+
+/// Append the reduced components of `raw` to `out`, which holds the root, if any.
+pub(super) fn reduce(raw: &[u8], absolute: bool, out: &mut Vec<u8>) {
+    let root = out.len();
     // A leading run of unresolved parents cannot be popped by a later "..".
-    let mut parents = 0;
+    let mut parents = root;
     for part in raw.split(|&b| b == b'/') {
         match part {
             b"" | b"." => continue,
             b".." if out.len() > parents => {
-                out.truncate(memchr::memrchr(b'/', &out).unwrap_or(0));
+                out.truncate(memchr::memrchr(b'/', &out[root..]).map_or(root, |i| root + i));
                 continue;
             }
-            b".." if absolute.as_bool() == Some(true) => continue,
+            b".." if absolute => continue,
             _ => {}
         }
-        if !out.is_empty() {
+        if out.len() > root {
             out.push(b'/');
         }
         out.extend_from_slice(part);
@@ -50,12 +62,6 @@ pub(super) fn path_components(vm: &mut Vm, args: &[Value]) -> Result<Value, Valu
             parents = out.len();
         }
     }
-    if units != 0 && vm.charge_runtime_fuel(units).is_err() {
-        return Err(Value::UNDEFINED);
-    }
-    vm.alloc_ascii_owned(out)
-        .map(Value::from_string)
-        .map_err(|_| super::throw_io(vm, "Out of memory allocating path"))
 }
 
 pub(super) fn install(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {

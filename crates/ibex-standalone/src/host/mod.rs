@@ -7,6 +7,7 @@
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
 mod bytes;
+mod leaves;
 mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]
@@ -617,6 +618,7 @@ fn attach_restored_cli_host_inner(
     }
 
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    ibex_vm::host_leaf::set_handler(vm, leaves::answer);
     #[cfg(feature = "net")]
     {
         net_ops::install_net_fetch(vm, mod_id)?;
@@ -929,6 +931,7 @@ fn install_cli_host_inner(
     let _ = enable_crypto;
 
     let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    ibex_vm::host_leaf::set_handler(vm, leaves::answer);
     // Wrap only the default stdio sink before console is frozen.
     if vm.host_env.console.is_none() && vm.print_sink.is_none() {
         proc_ops::install_console(vm, standalone, mod_id)?;
@@ -1053,6 +1056,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.push(("leaf", leaves::MAKE));
     ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(plain::OPS);
     ops.extend_from_slice(fs_ops::OPS);

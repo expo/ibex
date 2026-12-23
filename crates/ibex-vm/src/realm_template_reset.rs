@@ -590,6 +590,7 @@ impl Vm {
                 regexp_trial: _regexp_trial_preserved,
                 regexp_scratch,
                 external_natives: _ext_natives_restored,
+                host_leaf: _,
                 join: _join_cleared,
                 interrupt_handle: _host_preserved_interrupt,
                 interrupted_abort,

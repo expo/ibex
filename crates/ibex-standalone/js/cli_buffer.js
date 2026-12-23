@@ -202,7 +202,26 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     pendingDeprecation = pending;
     proc = process;
     modules = builtins;
+    if (host.leaf) leaves();
     return Object.freeze({add: value => { marked.add(value); }, has: value => marked.has(value)});
+  }
+  // @ref LLP 0019.003#32-binary-data — the VM reads or writes a plain number
+  // itself, and calls the JavaScript method for everything else.
+  function leaves() {
+    for (const [name, op] of [["toString","text"],["equals","equals"],["compare","compare"],["write","write"]])
+      Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],op,name)});
+    Buffer.prototype.toLocaleString = Buffer.prototype.toString;
+    Buffer.byteLength = host.leaf(Buffer.byteLength,"byteLength","byteLength");
+    const number = (name, op) => {
+      const leaf = Buffer.prototype[name] = host.leaf(Buffer.prototype[name],op,name);
+      if (name.includes("UInt")) Buffer.prototype[name.replace("UInt","Uint")] = leaf;
+    };
+    for (let op = 0; op < 8; op++)
+      number((op & 4 ? "write" : "read") + (op & 1 ? "BigInt64" : "BigUInt64") + (op & 2 ? "LE" : "BE"),64 + op);
+    ["Int8","UInt8","Int16","UInt16","Int32","UInt32","Float","Double"].forEach((type, kind) => {
+      for (const end of kind < 2 ? [""] : ["BE","LE"]) for (const write of [0,1])
+        number((write ? "write" : "read") + type + end,kind + (end === "LE" ? 8 : 0) + write * 16);
+    });
   }
   function sizeOf(size) {
     if (typeof size !== "number") invalidType("size","of type number",size);
@@ -808,8 +827,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     throw Object.assign(err, {code:"ERR_OUT_OF_RANGE"});
   }
   function bufferIndex(key, n, low, high) {
-    if (typeof n !== "number")
-      throw Object.assign(new TypeError('The "' + key + '" argument must be of type number'), {code:"ERR_INVALID_ARG_TYPE"});
+    if (typeof n !== "number") invalidType(key,"of type number",n);
     if (!Number.isInteger(n) && (Number.isNaN(n) || Number.isFinite(n))) bufferRange(key, "an integer", n);
     if (high < 0)
       throw Object.assign(new RangeError("Attempt to access memory outside buffer bounds"), {code:"ERR_BUFFER_OUT_OF_BOUNDS"});
@@ -830,8 +848,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     bufferIndex("offset", offset, 0, buf.length - n);
   }
   function checkWrite(buf, value, offset, n, low, high) {
-    bufferIndex("offset", offset, 0, buf.length - n);
+    // Node checks the value first, after the type of a one-byte offset.
+    if (n === 1 && typeof offset !== "number") invalidType("offset","of type number",offset);
     if (value < low || value > high) bufferRange("value", ">= " + low + " and <= " + high, value);
+    bufferIndex("offset", offset, 0, buf.length - n);
   }
   const fixed = {
     UInt8: [function(offset = 0) {

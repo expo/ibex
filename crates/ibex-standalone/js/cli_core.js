@@ -1287,6 +1287,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     return [ds, dn];
   };
   proc.hrtime.bigint = () => BigInt(Math.floor(host.hrTimeNs()));
+  if (host.leaf) proc.hrtime.bigint = host.leaf(proc.hrtime.bigint,"hrtime","");
 
   // Child registry shared with cli_child.js for async spawn events
   const activeChildren = new Map();
@@ -1390,11 +1391,14 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   // global leaves the module and the host's own references alone.
   function installGlobal(name, value, enumerable = false) {
     if (!standalone) { globalThis[name] = value; return; }
-    Object.defineProperty(globalThis, name, {
+    const property = {
       configurable: true, enumerable,
       get() { return value; },
       set(next) { value = next; },
-    });
+    };
+    // The setter keeps `value` in a shared cell, which the VM reads directly.
+    if (host.leaf) property.get = host.leaf(property.get,"captured","get");
+    Object.defineProperty(globalThis, name, property);
   }
   if (typeof globalThis.Buffer === "undefined") installGlobal("Buffer", Buffer);
   if (typeof globalThis.process === "undefined") installGlobal("process", proc);

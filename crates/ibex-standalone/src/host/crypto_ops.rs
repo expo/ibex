@@ -2,7 +2,7 @@
 //!
 //! RustCrypto supplies the same algorithms for both streaming and one-shot calls.
 
-use super::{alloc_str_val, alloc_u8_array, extract_bytes, throw_io};
+use super::{alloc_u8_array, extract_bytes, throw_io};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ibex_value::Value;
@@ -366,6 +366,53 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
     }
 }
 
+pub(super) fn uuid(vm: &mut Vm, v7: bool) -> Result<Value, Value> {
+    let mut b = [0u8; 16];
+    vm.host_crypto_random_bytes(&mut b)
+        .map_err(|e| throw_io(vm, &e))?;
+    let version = if v7 {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| throw_io(vm, "Cannot read UUID timestamp"))?
+            .as_millis() as u64;
+        b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+        0x70
+    } else {
+        0x40
+    };
+    b[6] = (b[6] & 0x0f) | version;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let mut uuid = [b'-'; 36];
+    let mut at = 0;
+    for (i, byte) in b.into_iter().enumerate() {
+        at += usize::from(matches!(i, 4 | 6 | 8 | 10));
+        for digit in [byte >> 4, byte & 15] {
+            uuid[at] = b"0123456789abcdef"[digit as usize];
+            at += 1;
+        }
+    }
+    vm.alloc_ascii_fast(&uuid)
+        .map(Value::from_string)
+        .map_err(|_| throw_io(vm, "Out of memory allocating UUID"))
+}
+
+/// Compare in constant time. Views of different lengths have no answer.
+pub(super) fn equal(a: &[u8], b: &[u8]) -> Option<bool> {
+    if a.len() != b.len() {
+        return None;
+    }
+    // Keep subtle's constant-time comparison and accumulator.
+    // Compare complete words, including at unaligned offsets,
+    // and consume the tail regardless of earlier mismatches.
+    let (a, tail_a) = a.as_chunks::<8>();
+    let (b, tail_b) = b.as_chunks::<8>();
+    let mut equal = tail_a.ct_eq(tail_b);
+    for (&x, &y) in a.iter().zip(b) {
+        equal &= u64::from_ne_bytes(x).ct_eq(&u64::from_ne_bytes(y));
+    }
+    Some(bool::from(equal))
+}
+
 // @ref LLP 0019.003#32-binary-data — keep a whole number of equal-sized
 // ranges from each 48-bit draw, retrying the incomplete final interval.
 const DRAW_COUNT: u64 = 1 << 48;
@@ -419,33 +466,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 .map_err(|_| "Cannot obtain random bytes");
             run_or_submit(vm, args.get(1).copied(), move || result.map(|_| buf))
         }
-        OP_CRYPTO_RANDOM_UUID => {
-            let mut b = [0u8; 16];
-            vm.host_crypto_random_bytes(&mut b)
-                .map_err(|e| throw_io(vm, &e))?;
-            let version = if args.first() == Some(&Value::TRUE) {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| throw_io(vm, "Cannot read UUID timestamp"))?
-                    .as_millis() as u64;
-                b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
-                0x70
-            } else {
-                0x40
-            };
-            b[6] = (b[6] & 0x0f) | version;
-            b[8] = (b[8] & 0x3f) | 0x80;
-            let mut uuid = String::with_capacity(36);
-            for (i, byte) in b.into_iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    uuid.push('-');
-                }
-                for digit in [byte >> 4, byte & 15] {
-                    uuid.push(char::from(b"0123456789abcdef"[digit as usize]));
-                }
-            }
-            alloc_str_val(vm, &uuid)
-        }
+        OP_CRYPTO_RANDOM_UUID => uuid(vm, args.first() == Some(&Value::TRUE)),
         OP_CRYPTO_TIMING_SAFE_EQ => {
             // @ref LLP 0019.003#32-binary-data — borrow both exact views
             // through the constant-time comparison. Shared bytes need a snapshot.
@@ -453,21 +474,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let &[a, b, ref direct @ ..] = args else {
                 return Err(throw_io(vm, "Missing comparison inputs"));
             };
-            let compare = |a: &[u8], b: &[u8]| {
-                if a.len() != b.len() {
-                    return None;
-                }
-                // Keep subtle's constant-time comparison and accumulator.
-                // Compare complete words, including at unaligned offsets,
-                // and consume the tail regardless of earlier mismatches.
-                let (a, tail_a) = a.as_chunks::<8>();
-                let (b, tail_b) = b.as_chunks::<8>();
-                let mut equal = tail_a.ct_eq(tail_b);
-                for (&x, &y) in a.iter().zip(b) {
-                    equal &= u64::from_ne_bytes(x).ct_eq(&u64::from_ne_bytes(y));
-                }
-                Some(Value::from_bool(bool::from(equal)))
-            };
+            let compare = |a: &[u8], b: &[u8]| equal(a, b).map(Value::from_bool);
             let result = match (super::bytes::bytes(vm, a), super::bytes::bytes(vm, b)) {
                 (Some(a), Some(b)) => compare(a, b),
                 _ if !direct.is_empty() => return Ok(Value::UNDEFINED),

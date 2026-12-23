@@ -803,6 +803,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_ITER_REST", BuiltinId::IterRest as u32),
         ("BID_PROMISE_RESOLVE_DIRECT", BuiltinId::PromiseResolveDirect as u32),
         ("BID_PROMISE_REJECT_DIRECT", BuiltinId::PromiseRejectDirect as u32),
+        ("BID_HOST_LEAF", BuiltinId::HostLeaf as u32),
     ];
 
     let mut c_src = String::from("#include \"dispatch_cell_layout.h\"\n");
