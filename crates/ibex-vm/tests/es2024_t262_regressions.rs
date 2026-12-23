@@ -1025,3 +1025,58 @@ fn integrity_levels_account_for_elements() {
         "000 100 100 100 000 110 000 110 TypeError 000 6 TypeError 000 6 00111001 00111001 00111001"
     );
 }
+
+// Freezing makes data properties read-only. An accessor keeps its setter.
+#[test]
+fn assignment_runs_setters_on_frozen_objects() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        const attempt = f => { try { f(); } catch (e) { out.push(e.name); } };
+        class Counter { static total = 0; static set add(v) { state.sum += v; } }
+        const state = { sum: 0 };
+        class Child extends Counter {}
+        Object.freeze(Counter); Object.freeze(Child);
+        attempt(() => { Counter.add = 2; }); attempt(() => { Child.add = 3; });
+        attempt(() => { Counter.total = 1; }); attempt(() => { Counter.name = ""; });
+        out.push(state.sum);
+        const setter = { configurable: true, set(v) { state.sum += v; } };
+        const make = () => {
+            const a = Object.defineProperty([1, 2], 1, setter);
+            return Object.freeze(Object.defineProperty(a, "tag", setter));
+        };
+        const list = make();
+        attempt(() => { list[1] = 10; }); attempt(() => { list.tag = 10; });
+        attempt(() => { list[0] = 10; }); attempt(() => { list[5] = 10; });
+        attempt(() => { list.length = 0; }); attempt(() => { list.copyWithin(1, 0, 1); });
+        out.push(state.sum, list.length);
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(result, "TypeError TypeError 5 TypeError TypeError TypeError 26 2");
+}
+
+#[test]
+fn assignment_finds_setters_on_any_kind_of_prototype() {
+    let result = eval_str(
+        r#"
+        const out = [];
+        for (const proto of [new Map, new Set, /a/, new ArrayBuffer(1), new Uint8Array(1),
+                             Promise.resolve(), [], () => 1, {}]) {
+            let got = 0;
+            Object.defineProperty(proto, "x", { set(v) { got += v; } });
+            Object.defineProperty(proto, "y", { value: 1 });
+            const receivers = [Object.create(proto), Object.setPrototypeOf([], proto),
+                               Object.setPrototypeOf(() => 1, proto)];
+            for (const o of receivers) {
+                o.x = 1;
+                try { o.y = 2; } catch (e) { got += e instanceof TypeError ? 10 : 100; }
+                if (Object.hasOwn(o, "x") || Object.hasOwn(o, "y")) got += 1000;
+            }
+            out.push(got);
+        }
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(result, [33; 9].map(|n| n.to_string()).join(" "));
+}
