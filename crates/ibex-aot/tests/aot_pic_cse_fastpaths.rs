@@ -1467,3 +1467,6 @@ console.log(acc);
 
 #[path = "aot_pic_cse_fastpaths/indexed_loops.rs"]
 mod indexed_loops;
+
+#[path = "aot_pic_cse_fastpaths/compact.rs"]
+mod compact;
