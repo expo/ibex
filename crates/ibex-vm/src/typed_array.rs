@@ -596,6 +596,23 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
     }
 }
 
+/// Fill a fresh array, whose length and buffer cannot change underneath the loop.
+fn store_numbers(vm: &Vm, ta_ptr: HeapPtr32, numbers: &[f64]) {
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+    if matches!(ta.header.aux(), 0 | 1)
+        && typed_array_effective_len(vm, ta) == numbers.len()
+        && let Some(p) = ta_resolve_bytes_rw(vm, ta, 0, numbers.len())
+    {
+        for (i, &n) in numbers.iter().enumerate() {
+            unsafe { *p.add(i) = to_int32(n) as u8 };
+        }
+        return;
+    }
+    for (i, &n) in numbers.iter().enumerate() {
+        typed_array_set_f64(vm, ta_ptr, i, n);
+    }
+}
+
 #[inline]
 pub fn typed_array_set(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, val: Value) {
     let n = value_to_number(vm, val);
@@ -774,9 +791,7 @@ pub fn alloc_ta_from_arg(
                 {
                     let ta = alloc_typed_array(vm, kind, numbers.len())
                         .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    for (i, n) in numbers.into_iter().enumerate() {
-                        typed_array_set_f64(vm, ta, i, n);
-                    }
+                    store_numbers(vm, ta, &numbers);
                     return Ok(Value::from_object(ta));
                 }
                 let saved = vm.push_root(first);
