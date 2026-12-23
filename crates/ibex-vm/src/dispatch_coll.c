@@ -363,8 +363,8 @@ int ibex_try_call_coll_fast(
                                         found = 1u;
                                         break;
                                     }
-                                    /* Bail out to fuel-metered Rust slow path on dense tombstone runs. */
-                                    if (++skips > 64u) return 0;
+                                    /* @ref LLP 0031.017#deleted-entries — defer before the first charge. */
+                                    if (++skips >= 64u) return 0;
                                 }
                             }
                         }

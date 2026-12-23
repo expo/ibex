@@ -929,3 +929,29 @@ fn promise_finally_keeps_job_order_and_visible_helpers() {
         assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "1,r2,t4,p6,7,123f4567,1,1,function,8,true,11");
     }
 }
+
+#[test]
+fn mixed_addition_preserves_original_code_units_and_conversion_order() {
+    let result = eval_str(
+        r#"
+        const hi = String.fromCharCode(0xd803), lo = String.fromCharCode(0xdf02);
+        const small = hi + "ü" + lo, big = small.repeat(6000);
+        const slice = big.slice(3, 45);
+        for (const text of [small, big, slice, "é"]) {
+            for (const value of [0, -0, 31, 1.25, 1e-9, Infinity, NaN, true,
+                                 false, null, undefined, 1234567890123456789n]) {
+                const expected = String(value);
+                if (text + value !== text + expected || value + text !== expected + text)
+                    return "mismatch";
+            }
+        }
+        let calls = "";
+        const x = { [Symbol.toPrimitive](hint) { calls += "x" + hint; return small; } };
+        const y = { valueOf() { calls += "y"; return 7; } };
+        if (x + y !== small + "7" || y + x !== "7" + small) return "lost";
+        try { x + Symbol("err"); } catch (e) { if (e instanceof TypeError) return calls; }
+        return "no throw";
+        "#,
+    );
+    assert_eq!(result, "xdefaultyyxdefaultxdefault");
+}
