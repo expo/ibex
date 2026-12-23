@@ -46,7 +46,7 @@ pub struct PropDesc {
     pub attrs: u8,
 }
 
-/// Cached ordered own enumerable keys + assignability metadata for an immutable non-dict `Shape`.
+/// Cached ordered own enumerable keys + assignability metadata for a `Shape`.
 #[derive(Clone, Debug)]
 pub struct ShapeEnumCache {
     /// Own enumerable non-internal string `(atom, slot)` pairs in ES2024 `OrdinaryOwnPropertyKeys` order.
@@ -177,8 +177,18 @@ pub struct Shape {
     pub transitions: ShapeTransitions,
     /// Lazy materialized `key -> PropDesc` map for O(1) lookup on wider shapes (stolen along linear chains).
     pub prop_map: Option<Box<FxHashMap<u32, PropDesc>>>,
-    /// Lazy enumeration & `Object.assign` metadata cache for immutable non-dict shapes.
+    /// Lazy enumeration & `Object.assign` metadata cache; dictionary shapes drop it on change.
     pub enum_cache: Option<Box<ShapeEnumCache>>,
+}
+
+impl Shape {
+    /// Drop the key cache and return the bytes it had been charged.
+    #[inline]
+    fn drop_enum_cache(&mut self) -> usize {
+        self.enum_cache.take().map_or(0, |c| {
+            core::mem::size_of::<ShapeEnumCache>() + (c.str_keys.len() + c.sym_keys.len()) * 8
+        })
+    }
 }
 
 /// Realm-wide immutable shape table. Shape ID 0 is reserved as invalid/empty PIC sentinel.
@@ -820,32 +830,18 @@ impl ShapeTable {
         Some((new_id, slot))
     }
 
-    /// Lazily build and return the `ShapeEnumCache` for a non-dictionary shape.
+    /// Lazily build and return the `ShapeEnumCache`. Every in-place dictionary change drops it.
     pub fn get_or_build_enum_cache(
         &mut self,
         id: u32,
         atoms: &crate::string::AtomTable,
     ) -> &ShapeEnumCache {
-        debug_assert!(!self.is_dict(id));
         if self.shapes[id as usize].enum_cache.is_none() {
-            let mut raw = Vec::with_capacity(self.shapes[id as usize].prop_count as usize);
-            let mut cur = id;
+            let raw = self.own_keys_in_order(id);
             let mut root = id;
-            while cur != 0 {
-                root = cur;
-                let sh = &self.shapes[cur as usize];
-                if sh.key != u32::MAX {
-                    raw.push((
-                        sh.key,
-                        PropDesc {
-                            slot: sh.slot,
-                            attrs: sh.attrs,
-                        },
-                    ));
-                }
-                cur = sh.parent;
+            while self.shapes[root as usize].parent != 0 {
+                root = self.shapes[root as usize].parent;
             }
-            raw.reverse();
             let sh = &self.shapes[id as usize];
             let mut all_default = root == 1 && sh.flags == 0 && raw.len() == sh.prop_count as usize;
             let mut all_enum_data_no_proto = (sh.flags & (SHAPE_FLAG_DICT | SHAPE_FLAG_HAS_ACCESSOR))
@@ -988,12 +984,7 @@ impl ShapeTable {
         while c != 0 && self.shapes[c as usize].key != u32::MAX {
             let sh = &mut self.shapes[c as usize];
             sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
-            if let Some(old_cache) = sh.enum_cache.take() {
-                let freed = core::mem::size_of::<ShapeEnumCache>()
-                    .saturating_add(old_cache.str_keys.len().saturating_mul(8))
-                    .saturating_add(old_cache.sym_keys.len().saturating_mul(8));
-                self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-            }
+            self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
             if let Some(ref mut map) = sh.prop_map {
                 for desc in map.values_mut() {
                     desc.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
@@ -1036,6 +1027,7 @@ impl ShapeTable {
                 self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             }
             let sh = &mut self.shapes[base_id as usize];
+            self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
             sh.flags = new_flags;
             if clear_attr_mask != 0
                 && let Some(map) = sh.prop_map.as_mut()
@@ -1167,6 +1159,7 @@ impl ShapeTable {
             }
             self.bump_proto_epoch();
             let sh = &mut self.shapes[base_id as usize];
+            self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
             sh.flags |= extra_flags;
             if let Some(map) = sh.prop_map.as_mut()
                 && let Some(d) = map.get_mut(&key)
@@ -1331,6 +1324,7 @@ impl ShapeTable {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let (old_b, new_b) = {
             let sh = &mut self.shapes[dict_id as usize];
+            self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
             sh.prop_count = next_count;
             sh.flags |= extra_flags;
             if let Some(ref mut map) = sh.prop_map {
@@ -1355,6 +1349,7 @@ impl ShapeTable {
         }
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let sh = &mut self.shapes[dict_id as usize];
+        self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
         let map = sh.prop_map.as_mut()?;
         let removed = map.remove(&key)?;
         if removed.slot.saturating_add(1) == sh.prop_count {
@@ -1394,12 +1389,7 @@ impl ShapeTable {
                         .approx_bytes
                         .saturating_sub(Self::dict_map_approx_bytes(&old_map));
                 }
-                if let Some(old_cache) = sh.enum_cache.take() {
-                    let freed = core::mem::size_of::<ShapeEnumCache>()
-                        .saturating_add(old_cache.str_keys.len().saturating_mul(8))
-                        .saturating_add(old_cache.sym_keys.len().saturating_mul(8));
-                    self.approx_bytes = self.approx_bytes.saturating_sub(freed);
-                }
+                self.approx_bytes = self.approx_bytes.saturating_sub(sh.drop_enum_cache());
                 sh.parent = 0;
                 sh.key = u32::MAX;
                 sh.slot = 0;
