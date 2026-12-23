@@ -454,10 +454,12 @@ console.log("changed",box.walk(3,two))
 "#,
     )
     .unwrap();
-    predict_length(&dir, "walk", "step", true);
     let expected = compile(&dir, "empty");
-    let modes = ["check-index", "check-producer"];
+    let modes = ["check-static-length", "check-index", "check-producer"];
     for mode in modes {
+        if mode == "check-index" {
+            predict_length(&dir, "walk", "step", true);
+        }
         assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
         let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert_eq!(
@@ -465,6 +467,7 @@ console.log("changed",box.walk(3,two))
             mode == "check-producer"
         );
     }
+    check_entry(&dir, "check-static-length");
     check_entry(&dir, "check-producer");
     compare_budgets(&dir, &modes, |log| {
         assert_eq!(

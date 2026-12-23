@@ -161,7 +161,8 @@ impl Builder<'_> {
         };
         let sibling = !self.ctx.hints.compiled_fns.contains(&id);
         let method = self.layout.as_mut().filter(|_| !sibling).and_then(|l| {
-            let hot = l.level >= Level::Guarded && calls >= 10_000;
+            let hot = l.level >= Level::Guarded
+                && (calls >= 10_000 || (l.demand && self.ctx.feedback.is_none()));
             l.bind_method(parent, site, id, hot)
         });
         if let Some(layout) = self.layout.as_mut() {
