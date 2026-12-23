@@ -1,6 +1,9 @@
 //! @ref LLP 0037.000#113 — start after the published iterator key and
 //! advance past exactly one logical guest call on success.
-use super::{GUARDS, iterator::plan};
+use super::{
+    GUARDS,
+    iterator::{Reuse, plan},
+};
 use crate::analyze::Start;
 use crate::emit::EmitCtx;
 use std::{collections::BTreeMap, fmt::Write};
@@ -24,7 +27,13 @@ impl Steps {
             return None;
         }
         let selected = |id| ctx.hints.compiled_fns.contains(&id);
-        let reuse = std::env::var("IBEX_AOT_IBEX4_STEP").as_deref() == Ok("methods");
+        let policy = std::env::var("IBEX_AOT_IBEX4_STEP");
+        let (reuse, audit) = match policy.as_deref() {
+            Ok("check-keys") => (Reuse::Keys, true),
+            Ok("keys") => (Reuse::Keys, false),
+            Ok("methods") => (Reuse::Methods, false),
+            _ => (Reuse::None, false),
+        };
         let plans = plan(ctx.view, owner, selected, ctx.feedback?, reuse).ok()?;
         if plans.is_empty() {
             return None;
@@ -33,6 +42,13 @@ impl Steps {
         helpers.push_str("\n#ifndef IBEX_LINKED_STEPS\n#define IBEX_LINKED_STEPS\n");
         helpers.push_str(GUARDS);
         crate::paths::map_methods(helpers);
+        if reuse == Reuse::Keys {
+            if audit {
+                helpers.push_str("#define IB4_KEY_AUDIT 1\n");
+            }
+            helpers.push_str(include_str!("map_key.c"));
+            helpers.push_str("\n#undef IB4_KEY_AUDIT\n");
+        }
         helpers.push_str("\n#endif\n#define TRY(x) do { if (__builtin_expect(!(x),0)) return 0; } while(0)\n#define COUNT(x) ((void)0)\n");
         for step in plans {
             let pc = step.pc;
@@ -73,7 +89,11 @@ static inline uint32_t ib4_next_{owner}_{pc}(VmState *vm, CallFrame *fp, uint64_
         } else {
             // No guest call or safepoint. Only the non-exhausted successor
             // can reach this point. Its live set includes the new key.
-            out.push_str(&crate::lazy_captures::decode(ctx.fa, ctx.lazy, &f.insts[i + 1..join]));
+            out.push_str(&crate::lazy_captures::decode(
+                ctx.fa,
+                ctx.lazy,
+                &f.insts[i + 1..join],
+            ));
             write!(out, "        uint64_t window[{}]={{", f.meta.num_regs).unwrap();
             for reg in f.live_in[i + 1].iter().chain(
                 ctx.lazy
