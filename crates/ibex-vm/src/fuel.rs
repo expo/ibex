@@ -651,9 +651,17 @@ impl Vm {
         &mut self,
         module: &crate::VerifiedModule,
     ) -> Result<RunOutcome, VmError> {
+        self.run_verified_module_stepped_with(module, true)
+    }
+
+    pub(crate) fn run_verified_module_stepped_with(
+        &mut self,
+        module: &crate::VerifiedModule,
+        checkpoint: bool,
+    ) -> Result<RunOutcome, VmError> {
         let (reentrant, prev_mod) = self.prepare_run_module();
         let mod_id = self.load_verified_module_id(module)?;
-        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, true, None)
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, checkpoint, None)
     }
 
     fn prepare_run_module(&mut self) -> (bool, u32) {
