@@ -47,6 +47,9 @@ LN_IN uint32_t ln_ret(VmState *vm, uint64_t v) {
 }
 #define UNP(v) unpack_sv(vm->cage_base, (v))
 #define ENTER() (vm->lean_sp = &top->v)
+/* A root slot that says where a function is, or which frame has entered this unit. `compact_frames` in
+ * `stack_trace.rs` reads them. No value looks like this, and the collector skips it. */
+#define LN_MARK(n, entry) (((n) * 2u + (entry) + 32u) << 3 | STAG_IMMEDIATE)
 
 LN_COLD uint32_t ln_overflow(VmState *vm, LRoot *top) { ENTER(); (void)ibex_slow_stack_overflow(vm); return SV_EMPTY; }
 #define LN_STACK_FULL(S) UNLIKELY(&(S)->v > vm->lean_end || (uintptr_t)__builtin_frame_address(0) < vm->lean_limit)
@@ -1234,23 +1237,25 @@ LN_NI int32_t ln_enter(VmState *vm, CallFrame *fp, uint64_t *out, IbexAotFn old,
         vm->lean_limit = ln_stack_low;
         vm->lean_sp = vm->lean_base + consts;
     }
-    uint32_t *base = vm->lean_sp;
+    uint32_t *sp = vm->lean_sp, *base = sp + 1;
     LRoot *top = (LRoot *)base;
     *out = ETAG_UNDEFINED;
     if (LN_STACK_FULL(top)) return ibex_slow_stack_overflow(vm);
     const LEntry *f = &ln_tab[fn];
     uint32_t n = f->params;
     vm->record_box_floor = 0;
+    *sp = LN_MARK((uint32_t)(fp - vm->frames_base), 1u);
+    vm->lean_sp = base;
     /* Each pack can collect, so finish them before reading any back. */
     for (uint32_t i = 0; i < n + 2u; i++) {
         uint64_t w = 0;
         if (UNLIKELY(f->rest && i + 1u == n) && !ibex_try_new_rest_array_fast(vm, vm->cage_base, fp, f->rest - 1u, &w)) {
             vm->fp = fp;
             w = ibex_slow_new_rest_array(vm, f->rest - 1u);
-            if (vm->status != DISPATCH_OK) { vm->lean_sp = base; return vm->status; }
+            if (vm->status != DISPATCH_OK) { vm->lean_sp = sp; return vm->status; }
         }
         uint32_t v = ln_pack(vm, w != 0 ? w : i < n ? fp->regs[i] : i == n ? fp->closure : fp->this_val);
-        if (UNLIKELY(v == SV_EMPTY)) { vm->lean_sp = base; return vm->status; }
+        if (UNLIKELY(v == SV_EMPTY)) { vm->lean_sp = sp; return vm->status; }
         base[i] = v; vm->lean_sp = base + i + 1u;
     }
     uint32_t a[4], cl = base[n], tv = base[n + 1u];
@@ -1258,7 +1263,7 @@ LN_NI int32_t ln_enter(VmState *vm, CallFrame *fp, uint64_t *out, IbexAotFn old,
     for (uint32_t i = 4u; i < n; i++) base[i - 4u] = base[i];
     vm->fuel_budget_left++;
     uint32_t r = f->fn(vm, top, cl, tv, a[0], a[1], a[2], a[3]);
-    vm->lean_sp = base;
+    vm->lean_sp = sp;
     vm->fp = fp;
     if (UNLIKELY(r == SV_EMPTY)) return vm->status;
     *out = UNP(r);

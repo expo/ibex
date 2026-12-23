@@ -828,6 +828,12 @@ Ordinary code is much faster on loops over numbers, strings and typed arrays, wh
 
 ### 24.4 Results and limits
 
-On an M4 Mac the reconciler takes 11.1 ms per iteration instead of 19.6 ms, and server rendering 8.6 ms instead of 9.3 ms (medians of 13 runs). Among the programs of `bench/real-apps.mjs` the rule also picks `graphql-engine` (18.2 ms instead of 23.1 ms for the whole process), `react-dom-ssr` (13.2 instead of 13.9) and `react-reconciler` (16.5 instead of 25.4). The other applications of both sets keep ordinary code and stay within about 1%. Results and fuel are unchanged. Binaries of these programs grow by 22–26%, because ordinary code stays for the cases above.
+On an M4 Mac the reconciler takes 11.2 ms per iteration instead of 19.5 ms, and server rendering 8.7 ms instead of 9.2 ms (medians of 13 runs). Among the programs of `bench/real-apps.mjs` the rule also picks `graphql-engine` (18.7 ms instead of 23.6 ms for the whole process), `react-dom-ssr` (13.8 instead of 14.3) and `react-reconciler` (17.0 instead of 25.7). The other applications of both sets keep ordinary code and stay within about 1%. Results and fuel are unchanged. Binaries of these programs grow by 24–28%, because ordinary code stays for the cases above.
 
-Two differences remain. `Error.stack` and uncaught errors do not name functions that run without a frame, and the position is that of the outer entry. Recursion goes deeper before the `RangeError`.
+One difference remains: recursion goes deeper before the `RangeError`.
+
+### 24.5 Stack traces
+
+A function writes its position to a root slot above its live values before each operation that can leave the generated code. The position is the offset of the instruction in the code of all functions of the module, which names the function too. `ln_enter` writes the index of its frame the same way. Both are immediates that no value uses, so the collector skips them. This costs about 1% of the two times above. `format_stack_trace` reads the slots from `lean_sp` down and puts the functions it finds in place of the frame that entered them.
+
+The slots do not hold the closure of a function. `Error.captureStackTrace(o, f)` therefore stops skipping at the first function with the code of `f`, even if it is another closure.

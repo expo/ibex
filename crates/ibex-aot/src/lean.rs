@@ -11,6 +11,14 @@ const MAX_ARGS: u8 = 16;
 /// The operator that also joins strings, beside the numeric ones of `ln_binop`.
 const ADD: u32 = 11;
 
+/// Lets evaluated code reach the variables of its caller.
+const EVAL: u16 = 333;
+/// Builtins that read the frame of their caller, with their names in `BuiltinId`.
+const READS_FRAME: [(u16, &str); 12] = [
+    (EVAL, "Eval"), (405, "HostCapResolve"), (412, "CallSuper"), (413, "CallSuperSpread"), (414, "CallArgc"), (415, "CallSuperForward"),
+    (462, "GetNewTarget"), (502, "TagArgumentsObj"), (503, "SetGeneratorProto"), (565, "CacheTemplateObject"), (572, "AwaitPromiseThen"), (592, "SloppyArguments"),
+];
+
 /// Is the whole body of `fa` expressible here?
 fn supported(fa: &FuncAnalysis) -> bool {
     use ibex_bc::{FUNC_FLAG_ASYNC, FUNC_FLAG_DERIVED_CTOR, FUNC_FLAG_GENERATOR, FUNC_FLAG_NEEDS_ARGC};
@@ -19,10 +27,7 @@ fn supported(fa: &FuncAnalysis) -> bool {
         && fa.insts.iter().all(|i| match i.op {
             // Only the first one, whose array the caller makes.
             Op::NewRestArray { .. } => rest(fa).is_some(),
-            // These read the frame of their caller.
-            Op::CallBuiltin { bid, argc, .. } => {
-                argc <= MAX_ARGS && !matches!(bid, 333 | 405 | 412..=415 | 462 | 502 | 503 | 565 | 572 | 592)
-            }
+            Op::CallBuiltin { bid, argc, .. } => argc <= MAX_ARGS && READS_FRAME.iter().all(|&(id, _)| id != bid),
             Op::Call { argc, .. } | Op::Construct { argc, .. } => argc <= MAX_ARGS,
             _ => true,
         })
@@ -246,7 +251,7 @@ impl Targets {
         }
         let fns: Vec<(&FuncAnalysis, Webs)> = prep.analyses.iter().flatten().chain(&skipped).map(|fa| (fa, webs(fa))).collect();
         // Evaluated code reaches the variables of its caller.
-        if fns.iter().any(|(fa, _)| fa.insts.iter().any(|i| matches!(i.op, Op::CallBuiltin { bid: 333, .. }))) { return Self::default(); }
+        if fns.iter().any(|(fa, _)| fa.insts.iter().any(|i| matches!(i.op, Op::CallBuiltin { bid: EVAL, .. }))) { return Self::default(); }
         let mut t = Self { changed: true, ..Self::default() };
         for (fa, _) in &fns {
             let (runs, index) = pushes(fa);
@@ -517,6 +522,8 @@ struct Lean<'a> {
     ctx_slot: [Option<usize>; 2],
     nslots: usize,
     rest_slot: usize,
+    /// Bytes of code in the functions before this one. With an offset in this one that names a position.
+    code: usize,
     sites: Vec<(u16, u8)>,
     out: String,
 }
@@ -541,19 +548,21 @@ impl Lean<'_> {
     }
 
     /// Names in `regs` before instruction `i`, plus the live context, as spill and reload code.
-    fn around_names(&self, names: BTreeSet<usize>, ctx: [bool; 2]) -> Around {
+    /// @ref LLP 0024#245-stack-traces — the position goes on top of them.
+    fn around_names(&self, i: usize, names: BTreeSet<usize>, ctx: [bool; 2]) -> Around {
         let mut locals: Vec<String> = names.into_iter().filter(|&w| self.slot[w].is_none() && self.again[w].is_none()).map(|w| self.name(w)).collect();
         for which in [CL, TV] {
             if ctx[which] && self.ctx_slot[which].is_none() { locals.push(self.context(which)); }
         }
-        let mut a = Around { spill: String::new(), top: format!("S + {}", self.nslots + locals.len()), reload: String::new() };
+        let mut a = Around { spill: String::new(), top: format!("S + {}", self.nslots + locals.len() + 1), reload: String::new() };
         for (k, l) in locals.iter().enumerate() {
             let _ = write!(a.spill, "S[{}].v = {l}; ", self.nslots + k);
             let _ = write!(a.reload, "{l} = S[{}].v; ", self.nslots + k);
         }
+        let _ = write!(a.spill, "S[{}].v = LN_MARK({}u, 0u); ", self.nslots + locals.len(), self.code + self.fa.insts[i].pc);
         a
     }
-    fn across(&self, i: usize) -> Around { self.around_names(across(self.fa, &self.webs, i), self.ctx_after(i)) }
+    fn across(&self, i: usize) -> Around { self.around_names(i, across(self.fa, &self.webs, i), self.ctx_after(i)) }
     fn ctx_after(&self, i: usize) -> [bool; 2] { ctx_after(self.fa, &self.ctx, i) }
 
     /// Leave the function, or go to its handler, with the pending exception.
@@ -588,7 +597,7 @@ impl Lean<'_> {
     }
     fn backedge(&self, pc: usize) -> String {
         let i = self.fa.pc_to_idx[&pc];
-        let a = self.around_names(self.webs.input[i].values().copied().collect(), self.ctx[i]);
+        let a = self.around_names(i, self.webs.input[i].values().copied().collect(), self.ctx[i]);
         // Running out of fuel is not catchable.
         format!("if (UNLIKELY(--vm->fuel_budget_left == 0)) {{ uint32_t v; {}v = ln_refill(vm, {}); {}if (v == SV_EMPTY) return SV_EMPTY; }} ", a.spill, a.top, a.reload)
     }
@@ -1026,7 +1035,7 @@ fn ctx_after(fa: &FuncAnalysis, ctx: &[[bool; 2]], i: usize) -> [bool; 2] {
         .fold([false; 2], |v, s| [v[0] | ctx[s][0], v[1] | ctx[s][1]])
 }
 
-fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &BTreeSet<u32>, targets: &Targets, consts: &mut BTreeMap<u64, usize>) -> String {
+fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &BTreeSet<u32>, targets: &Targets, consts: &mut BTreeMap<u64, usize>, code: usize) -> String {
     let webs = webs(fa);
     let again = again(fa, &webs);
     let ctx = live_context(fa, &webs, &again);
@@ -1056,7 +1065,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
     let runs = runs(fa, &webs);
     let (groups, group) = groups(fa, &webs, &runs);
     let (before, after) = facts(fa, &webs, &group, &runs.values().flat_map(|run| run.puts.iter().copied()).collect());
-    let mut l = Lean { targets, prep, prefix, fa, lean, consts, webs, again, groups, group, runs, before, after, plain: false, ctx, slot, ctx_slot, nslots, rest_slot, sites: Vec::new(), out: String::new() };
+    let mut l = Lean { targets, prep, prefix, fa, lean, consts, webs, again, groups, group, runs, before, after, plain: false, ctx, slot, ctx_slot, nslots, rest_slot, code, sites: Vec::new(), out: String::new() };
     for i in 0..fa.insts.len() {
         let _ = write!(l.out, "F_{i}: ; ");
         l.inst(i);
@@ -1073,7 +1082,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
         let to = fa.pc_to_idx[&(h.handler_pc as usize)];
         let exc = l.webs.exc[k];
         let names = l.webs.input[to].values().copied().filter(|&w| w != exc).collect();
-        let a = l.around_names(names, l.ctx[to]);
+        let a = l.around_names(to, names, l.ctx[to]);
         let code = format!("H_{k}: if (vm->status != DISPATCH_THROW) return SV_EMPTY; {{ uint32_t v; {}v = ln_catch(vm, {}); {}if (v == SV_EMPTY) return SV_EMPTY; {} = v; {} goto F_{}; }}\n", a.spill, a.top, a.reload, l.name(exc), l.backedge(h.handler_pc as usize), to);
         l.out += &code;
     }
@@ -1106,7 +1115,7 @@ fn function(prep: &PreparedModule<'_>, prefix: &str, fa: &FuncAnalysis, lean: &B
     if rest(fa).is_some() && params <= 4 { let _ = write!(init, "S[{rest_slot}].v = a{}; ", params - 1); set.insert(rest_slot); }
     for k in (0..nslots).filter(|k| !set.contains(k)) { let _ = write!(init, "S[{k}].v = 0; "); }
     if calls { init += &format!("\nif (LN_STACK_FULL(S)) return ln_overflow(vm, S + {nslots});"); }
-    let _ = writeln!(c, "\n{init}\n{{ uint32_t v; {}}}", { let a = l.around_names(entry.values().copied().collect(), l.ctx[0]);
+    let _ = writeln!(c, "\n{init}\n{{ uint32_t v; {}}}", { let a = l.around_names(0, entry.values().copied().collect(), l.ctx[0]);
         format!("if (UNLIKELY(--vm->fuel_budget_left == 0)) {{ uint32_t v; {}v = ln_refill(vm, {}); {}if (v == SV_EMPTY) return SV_EMPTY; }} ", a.spill, a.top, a.reload) });
     c += &l.out;
     c += "}\n";
@@ -1143,7 +1152,12 @@ pub(crate) fn emit(prep: &PreparedModule<'_>, prefix: &str, lean: &BTreeSet<u32>
     let targets = Targets::infer(prep);
     let mut code = String::new();
     let fas = || lean.iter().map(|&id| prep.analyses[id as usize].as_ref().expect("a compiled function"));
-    for fa in fas() { code += &function(prep, prefix, fa, lean, &targets, &mut consts); }
+    let (mut before, mut counted) = (0, 0);
+    for fa in fas() {
+        before += (counted..fa.fn_id).filter_map(|id| prep.view.function_meta(id)).map(|m| m.code_len as usize).sum::<usize>();
+        counted = fa.fn_id;
+        code += &function(prep, prefix, fa, lean, &targets, &mut consts, before);
+    }
     let stress = u32::from(std::env::var("IBEX_AOT_LEAN").is_ok_and(|v| v == "stress"));
     let mut out = format!("#define LN_FUNCS {}u\n#define LN_STRESS {stress}\n{}", prep.nf, concat!(include_str!("../../ibex-vm/src/dispatch_append_run.h"), include_str!("append_loop.c"), include_str!("filtered_copy.c"), include_str!("lean.h")));
     for id in lean { let _ = writeln!(out, "static uint32_t {prefix}_lean_{id}(VmState *vm, LRoot *S, uint32_t cl, uint32_t tv, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);"); }
@@ -1155,4 +1169,11 @@ pub(crate) fn emit(prep: &PreparedModule<'_>, prefix: &str, lean: &BTreeSet<u32>
         let _ = writeln!(out, "__attribute__((visibility(\"hidden\"))) int32_t {prefix}_enter_{id}(VmState *vm, CallFrame *fp, uint64_t *out) {{ return ln_enter(vm, fp, out, {prefix}_fn_{id}, {id}u, {}u); }}", consts.len());
     }
     out
+}
+
+#[test]
+fn frame_readers_match_the_vm() {
+    for (id, name) in READS_FRAME {
+        assert_eq!(format!("{:?}", ibex_vm::builtin_ids::BuiltinId::from_u32(id.into())), name);
+    }
 }

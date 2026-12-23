@@ -132,6 +132,29 @@ print(first, bad);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "true 0\nfalse 0\n");
 }
 
+/// @ref LLP 0024#245-stack-traces — every function of a trace has its name and position, also below
+/// callbacks, getters, constructors and ordinary frames.
+#[test]
+fn aot_compact_calls_keep_stack_traces_ubsan() {
+    super::in_op::check_parity("compact_traces", &large(r#"
+function inner(x) { if (x > 1) throw new Error("boom" + x); return x; }
+function middle(x) { const a = x + 1;
+  return inner(a) + a; }
+function leaf(o) { return o.x.y; }
+function five(a, b, c, d, e) { return middle(e); }
+class A { constructor(v) { this.v = v; if (v < 0) this.bad(); } get g() { return middle(5); } bad() { null.f(); } }
+function* gen() { yield middle(1); }
+const list = [() => middle(1), () => leaf({}), () => new A(-1), () => new A(1).g, () => middle.call(null, 7), () => middle(...[4]),
+  () => five(1, 2, 3, 4, 5), () => [1, 2].map(x => middle(x)), () => [3].forEach(x => { middle(x); }), () => "abc".replace(/b/, () => middle(2)),
+  () => middle.bind(null, 9)(), () => missing, () => (1)(), () => ({ valueOf() { return middle(3); } }) + 1, () => [...gen()]];
+for (const f of list) { try { f(); print("no error"); } catch (e) { print(e.stack); } }
+function trace(skip) { const o = {}; Error.captureStackTrace(o, skip); return o.stack; }
+function traced() { return trace(trace) + trace(traced) + trace(middle) + trace(); }
+function deep(n) { return n === 0 ? new Error("deep").stack : deep(n - 1) + ""; }
+print(traced(), deep(3), deep(100));
+"#));
+}
+
 /// @ref LLP 0024#241-values-and-roots — a box made for a `Map` value, a getter between a `typeof` and its
 /// test, and closures pushed by a loop. Spread calls, bound calls, bound getters
 /// and setters of globals cost what they cost the interpreter.
