@@ -15,6 +15,8 @@ zlib = ["ibex-standalone/zlib"]
 crypto = ["ibex-standalone/crypto"]
 net = ["ibex-standalone/net"]
 sqlite = ["ibex-standalone/sqlite"]
+intl = ["ibex-standalone/intl"]
+wasm = ["ibex-standalone/wasm"]
 
 [dependencies]
 ibex-seam = { path = "../ibex-seam" }

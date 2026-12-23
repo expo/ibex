@@ -63,9 +63,11 @@ fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32
 // available. Avoid an outsized charge on small modules.
 const INTEGER_BYTES: usize = 1152;
 const THREADED_BYTES: usize = 10 * 1024;
+/// All maps of a VM together. The Node shims alone fill more than six of these eight.
+const MAX_MAP_BYTES: usize = 8 * 1024 * 1024;
 
 fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Option<usize> {
-    let cap = (max_heap / 16).min(4 * 1024 * 1024);
+    let cap = (max_heap / 16).min(MAX_MAP_BYTES);
     let available = cap.saturating_sub(live).min(free / 4);
     let bytes = code_len.checked_add(2)?.checked_mul(size_of::<usize>())?;
     if code_len == 0 || bytes > available {
@@ -293,7 +295,7 @@ mod tests {
     #[test]
     fn map_admission_checks_the_entire_realm_and_keeps_headroom() {
         let word = size_of::<usize>();
-        let limit = 4 * 1024 * 1024;
+        let limit = MAX_MAP_BYTES;
         let heap = 32 * limit;
         assert_eq!(map_bytes(0, 0, heap, heap), None);
         assert_eq!(map_bytes(usize::MAX, 0, heap, heap), None);

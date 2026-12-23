@@ -31,6 +31,7 @@ mod modules;
 mod modules_bundle;
 mod object_rest;
 mod opt;
+mod parallel;
 pub mod package_policy_core;
 mod pattern;
 mod peephole;
@@ -513,6 +514,9 @@ fn compile_with_report(
         return Err(CompileError::with_diagnostics(msg, diags));
     }
     let mut program = parsed.program;
+    if opts.limits.max_ast_depth >= 256 {
+        limits::fold_string_chains(&allocator, source, &mut program);
+    }
     if origin.is_some() && function.is_none() {
         use oxc_allocator::{ArenaBox, TakeIn};
         use oxc_ast::{ast::{Expression, Statement}, builder::AstBuilder};

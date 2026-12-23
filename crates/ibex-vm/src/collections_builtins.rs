@@ -5,13 +5,19 @@ use crate::vm::IterKind;
 
 #[inline]
 pub(crate) fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
+    is_native_op(vm, val, expected, 0)
+}
+
+/// Whether `val` is the built-in function `expected`, made with operation code `op`.
+#[inline]
+pub(crate) fn is_native_op(vm: &Vm, val: Value, expected: BuiltinId, op: u32) -> bool {
     if let Some(p) = val.as_ptr()
         && val.is_object()
     {
         let nf = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ibex_heap::NativeFnCell) };
         return nf.header.kind() == Some(CellKind::NativeFn)
             && nf.header.extra == expected as u32
-            && nf.bound_cap == 0;
+            && nf.bound_cap == op;
     }
     false
 }
@@ -292,47 +298,51 @@ pub fn collect_iterable_with_method(
         }
     };
     let next_root = vm.push_root(next_fn);
-    let a_done = vm.roots.atoms.intern("done");
-    let a_val = vm.roots.atoms.intern("value");
     let out_base = vm.roots.handles.len();
     let mut count = 0usize;
-    for _ in 0..1_000_000 {
-        let step = match vm.call_value(vm.root_at(next_root), vm.root_at(iter_root), &[]) {
-            Ok(s) => s,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        if !step.is_object() {
+    loop {
+        // The roots are outside the heap's own limit. Bound them by it.
+        if count.saturating_mul(core::mem::size_of::<Value>()) > vm.heap.max_heap_bytes {
+            vm.heap.latch_oom();
+            vm.state.status = crate::abi::DISPATCH_OOM;
             vm.pop_roots(saved);
-            return Err(vm.make_type_error("Iterator result is not an object"));
+            return Err(vm.make_range_error("Out of memory"));
         }
-        let sr = vm.push_root(step);
-        let done_v = match get_prop_result(vm, vm.root_at(sr), a_done, None) {
-            Ok(v) => v,
+        let val = match iter_step_value(vm, vm.root_at(iter_root), vm.root_at(next_root)) {
+            Ok(Some(v)) => v,
+            Ok(None) => break,
             Err(e) => {
                 vm.pop_roots(saved);
                 return Err(e);
             }
         };
-        let is_done = unsafe { value_to_bool(vm.heap.cage_base(), done_v) };
-        if is_done {
-            vm.pop_roots(sr);
-            break;
-        }
-        let val = match get_prop_result(vm, vm.root_at(sr), a_val, None) {
-            Ok(v) => v,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        vm.pop_roots(sr);
         vm.push_root(val);
         count += 1;
     }
     finish_rooted_iterable(vm, saved, out_base, count)
+}
+
+/// `IteratorStepValue`. No script can see the result object of an original built-in `next`, so
+/// those are stepped without one.
+pub(crate) fn iter_step_value(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, Value> {
+    if is_intrinsic_native(vm, next_fn, BuiltinId::IteratorNext) {
+        return crate::iter_ops::step_iterator_raw(vm, iter);
+    }
+    if is_intrinsic_native(vm, next_fn, BuiltinId::RegExpStringIterNext) {
+        return crate::regexp_es2024::step_regexp_string_iter(vm, iter);
+    }
+    let step = vm.call_value(next_fn, iter, &[])?;
+    if !step.is_object() {
+        return Err(vm.make_type_error("Iterator result is not an object"));
+    }
+    let r_step = vm.push_root(step);
+    let done = get_prop_result(vm, step, vm.wk.done, None).inspect_err(|_| vm.pop_roots(r_step))?;
+    let step = vm.root_at(r_step);
+    vm.pop_roots(r_step);
+    if unsafe { value_to_bool(vm.heap.cage_base(), done) } {
+        return Ok(None);
+    }
+    get_prop_result(vm, step, vm.wk.value, None).map(Some)
 }
 
 /// `IteratorClose(iter, throw err)`: call `return` if there is one, ignore how it ends, keep `err`.
@@ -415,24 +425,11 @@ pub(crate) fn for_each_iterated(
     let r_next = vm.push_root(next_fn);
     let mut i = 0usize;
     let res = loop {
-        let step = match vm.call_value(vm.root_at(r_next), vm.root_at(r_it), &[]) {
-            Ok(s) if s.is_object() => s,
-            Ok(_) => break Err(vm.make_type_error("Iterator result is not an object")),
+        let val = match iter_step_value(vm, vm.root_at(r_it), vm.root_at(r_next)) {
+            Ok(Some(v)) => v,
+            Ok(None) => break Ok(()),
             Err(e) => break Err(e),
         };
-        let r_step = vm.push_root(step);
-        let done = match get_prop_result(vm, vm.root_at(r_step), vm.wk.done, None) {
-            Ok(d) => unsafe { value_to_bool(vm.heap.cage_base(), d) },
-            Err(e) => break Err(e),
-        };
-        if done {
-            break Ok(());
-        }
-        let val = match get_prop_result(vm, vm.root_at(r_step), vm.wk.value, None) {
-            Ok(v) => v,
-            Err(e) => break Err(e),
-        };
-        vm.pop_roots(r_step);
         if let Err(e) = f(vm, val, i) {
             let it = vm.root_at(r_it);
             break Err(iter_close_abrupt(vm, it, e));
@@ -475,6 +472,19 @@ fn populate_collection_es2024(
         crate::fast_paths_w18::warm_map_set_slot(scope.vm(), a_adder);
     } else {
         crate::fast_paths_w18::warm_set_add_slot(scope.vm(), a_adder);
+    }
+
+    let original = if is_map { BuiltinId::MapSet } else { BuiltinId::SetAdd };
+    if is_intrinsic_native(scope.vm_ref(), adder, original) {
+        let (coll, init) = (scope.get(h_coll), scope.get(h_init));
+        let vm = scope.vm();
+        let target = vm.push_root(coll);
+        let src = vm.push_root(init);
+        let done = crate::direct_iter::fill(vm, target, src, is_map);
+        vm.pop_roots(target);
+        if let Some(done) = done {
+            return done;
+        }
     }
 
     let a_sym_iter = scope.vm().roots.atoms.intern_symbol(SYM_ITERATOR);

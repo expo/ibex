@@ -13,7 +13,11 @@ pub(super) fn dispatch_cli_host(
     }
     match op {
         strings::PATH_COMPONENTS => strings::path_components(vm, args),
-        bytes::FLOAT => Ok(bytes::float(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::NUMBER => Ok(bytes::number(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::VIEW => Ok(bytes::view(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::NEW => Ok(bytes::new(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::PUT => bytes::put(vm, args),
+        bytes::COPY => bytes::copy(vm, args),
         bytes::SWAP => bytes::swap(vm, args),
         bytes::REPEAT => bytes::repeat(vm, args),
         bytes::VALID => bytes::valid(vm, args),
@@ -25,6 +29,7 @@ pub(super) fn dispatch_cli_host(
             .first()
             .and_then(|&v| bytes::utf8_length(vm, v))
             .unwrap_or(Value::UNDEFINED)),
+        plain::EQUAL | plain::CLONE => plain::dispatch(vm, args, op),
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),

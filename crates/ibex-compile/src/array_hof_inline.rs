@@ -323,7 +323,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 saved_bindings.push((esym, self.bindings.insert(esym, elem_reg)));
             }
             if let Some(isym) = param_syms[2] {
-                self.numbers.insert(isym);
+                self.numbers.to_mut().insert(isym);
                 saved_bindings.push((isym, self.bindings.insert(isym, idx_reg)));
             }
         } else {
@@ -331,7 +331,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 saved_bindings.push((esym, self.bindings.insert(esym, elem_reg)));
             }
             if let Some(isym) = param_syms[1] {
-                self.numbers.insert(isym);
+                self.numbers.to_mut().insert(isym);
                 saved_bindings.push((isym, self.bindings.insert(isym, idx_reg)));
             }
         }

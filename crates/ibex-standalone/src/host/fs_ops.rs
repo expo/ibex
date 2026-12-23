@@ -383,39 +383,45 @@ fn make_stat(
     proto: Option<Value>,
 ) -> Result<Value, Value> {
     use ibex_vm::bigint::{BigIntVal, alloc_bigint};
-    // @ref LLP 0019.003#41-file-io — a synchronous numeric stat can build
-    // the final Stats directly when all fields are available in Node order.
+    // @ref LLP 0019.003#41-file-io — Unix supplies every field, in Node's
+    // order. A synchronous call also names the final prototype. The shim
+    // completes the other results without copying their fields.
     let proto = proto
-        .filter(|v| cfg!(unix) && !big && v.is_object())
+        .filter(|v| cfg!(unix) && v.is_object())
         .and_then(|v| v.as_ptr());
     let obj = alloc_object_with_proto(vm, proto.unwrap_or(vm.roots.intrinsics.object_proto), 16)
         .map_err(|_| throw_io(vm, "OOM"))?;
     let root = vm.push_root(Value::from_object(obj));
     let result = (|| -> Result<(), Value> {
         stat_fields(vm, root, fields, big)?;
-        for ((ms_key, ns_key), ns) in [
+        let times: Vec<i128> = times.into_iter().collect();
+        let names: &[(&str, &str)] = &[
             ("atimeMs", "atimeNs"),
             ("mtimeMs", "mtimeNs"),
             #[cfg(unix)]
             ("ctimeMs", "ctimeNs"),
             ("birthtimeMs", "birthtimeNs"),
-        ]
-        .into_iter()
-        .zip(times)
-        {
-            if big {
-                let seconds = BigIntVal::from_i64((ns / 1_000_000_000) as i64);
-                let exact = seconds
-                    .mul(&BigIntVal::from_u64(1_000_000_000))
-                    .add(&BigIntVal::from_i64((ns % 1_000_000_000) as i64));
-                let value = alloc_bigint(vm, &exact).map_err(|_| throw_io(vm, "OOM"))?;
-                set_prop(vm, root, ns_key, value)?;
+        ];
+        for (&(key, _), &ns) in names.iter().zip(&times) {
+            let millis = ns / 1_000_000;
+            let value = if big {
+                // Dividing a 64-bit count of seconds by nanoseconds leaves room to spare.
+                alloc_bigint(vm, &BigIntVal::from_i64(millis as i64)).map_err(|_| throw_io(vm, "OOM"))?
             } else {
-                let millis = (ns / 1_000_000) as f64 + (ns % 1_000_000) as f64 / 1e6;
-                set_prop(vm, root, ms_key, Value::from_f64(millis))?;
-            }
+                Value::from_f64(millis as f64 + (ns % 1_000_000) as f64 / 1e6)
+            };
+            set_prop(vm, root, key, value)?;
         }
-        if proto.is_some() {
+        for (&(_, key), &ns) in names.iter().zip(&times).filter(|_| big) {
+            let exact = i64::try_from(ns).map(BigIntVal::from_i64).unwrap_or_else(|_| {
+                BigIntVal::from_i64((ns / 1_000_000_000) as i64)
+                    .mul(&BigIntVal::from_u64(1_000_000_000))
+                    .add(&BigIntVal::from_i64((ns % 1_000_000_000) as i64))
+            });
+            let value = alloc_bigint(vm, &exact).map_err(|_| throw_io(vm, "OOM"))?;
+            set_prop(vm, root, key, value)?;
+        }
+        if cfg!(unix) {
             return Ok(());
         }
         for (key, value) in [

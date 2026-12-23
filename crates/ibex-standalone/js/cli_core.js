@@ -28,13 +28,6 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   Object.setPrototypeOf(Stream, EventEmitter);
   Stream.Stream = Stream;
   // Node reserves the hot stream event names before user registrations.
-  function streamEventNames() {
-    const keys = EventEmitter.prototype.eventNames.call(this);
-    const reserved = ["close","error"];
-    if (this instanceof Writable) reserved.push("prefinish","finish","drain");
-    if (this instanceof Readable) reserved.push("data","end","readable");
-    return reserved.filter(k => keys.includes(k)).concat(keys.filter(k => !reserved.includes(k)));
-  }
   function rejectedListener(err) { this.destroy(err); }
   // @ref LLP 0019.003#51-duplex-tcp — expose live queue state to older stream consumers.
   function writableState(s) {
@@ -64,8 +57,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   }
   // @ref LLP 0019.003#47-node-and-web-streams — use the bytes of a view, including its offset.
   function streamBytes(chunk, enc) {
+    if (chunk instanceof Buffer) return chunk;
     if (typeof chunk === "string") return Buffer.from(chunk, enc);
-    if (Buffer.isBuffer(chunk)) return chunk;
     if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     throw handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk);
   }
@@ -94,13 +87,13 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         called = true;
         proc.nextTick(() => {
           s._constructing = false;
-          if (s.destroyed) return closeStream(s,s.errored || err);
+          if (s._destroyed) return closeStream(s,s.errored || err);
           if (err) {
             if (s._writes && !s._autoDestroy) { s.errored = err; cancelWrites(s); }
             return streamFailure(s,err);
           }
           if (s._writes) s._pumpWrites();
-          if (s._readPending && !s.destroyed) {
+          if (s._readPending && !s._destroyed) {
             s._readPending = false;
             s.read(0);
             s._flowReadable();
@@ -116,6 +109,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   const defaults = Object.create(null);
   const readBuffer = Symbol("readableBuffer");
   function setupReadable(s, options) {
+    s._events ??= {__proto__:null,close:undefined,error:undefined,data:undefined,end:undefined,readable:undefined};
     Stream.call(s,options);
     initReadable(s,options ?? defaults);
   }
@@ -123,17 +117,17 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     s._readEncoding = options.defaultEncoding == null ? "utf8" : writeEncoding(options.defaultEncoding);
     s._syncRead = !(s instanceof Transform);
     s._encoding = null;
-    s._ended = s._paused = s.destroyed = s.closed = false;
+    s._ended = s._paused = s._destroyed = s.closed = false;
     s._readAutoDestroy = options.autoDestroy !== false;
     s._emitClose = options.emitClose !== false;
     if (options.destroy) s._destroy = options.destroy;
     s.errored = null;
     s.readable = true;
-    s.readableEnded = false;
+    s._readableEnded = false;
     s.readableFlowing = null;
     s.readableLength = 0;
     s._readObjectMode = !!options.objectMode || (s instanceof Duplex && !!options.readableObjectMode);
-    s.readableHighWaterMark = waterMark(s, options, "readable", s.readableObjectMode);
+    s.readableHighWaterMark = waterMark(s, options, "readable", s._readObjectMode);
     s[readBuffer] = [];
     if (options.read) s._read = options.read;
     if (options.encoding) s.setEncoding(options.encoding);
@@ -150,7 +144,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     get readableObjectMode() { return this._readObjectMode; }
     get readableEncoding() { return this._encoding; }
     get readableDidRead() { return !!this._didRead; }
-    get readableAborted() { return !!(this.destroyed || this.errored) && !this.readableEnded; }
+    get readableAborted() { return !!(this._destroyed || this.errored) && !this._readableEnded; }
     get _readableState() {
       const s = this;
       return this._readView ??= {
@@ -205,7 +199,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     on(name, fn) {
       super.on(name, fn);
       if (name === "data" && this.readableFlowing === null) this.resume();
-      if (name === "readable" && !this.readableEnded && !this._readableListening) {
+      if (name === "readable" && !this._readableEnded && !this._readableListening) {
         this._readableListening = this._needReadable = true;
         this.readableFlowing = this._emittedReadable = false;
         if (this.readableLength) this._notifyReader();
@@ -238,7 +232,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       });
     }
     pause() {
-      if (this.destroyed) return this;
+      if (this._destroyed) return this;
       this._paused = true;
       if (this.readableFlowing !== false) {
         this.readableFlowing = false;
@@ -248,7 +242,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     }
     isPaused() { return this._paused || this.readableFlowing === false; }
     resume() {
-      if (this.destroyed) return this;
+      if (this._destroyed) return this;
       this._paused = false;
       if (this.readableFlowing) return this;
       this.readableFlowing = !this._readableListening;
@@ -275,7 +269,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       else streamTick(() => this._emitReadable());
     }
     _emitReadable() {
-      if (this.destroyed || this.errored) return;
+      if (this._destroyed || this.errored) return;
       if (this.readableLength || this._eof) {
         this.emit("readable");
         this._emittedReadable = false;
@@ -285,25 +279,25 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this._flowReadable();
     }
     _scheduleEnd() {
-      if (this.readableEnded || this._endScheduled) return;
+      if (this._readableEnded || this._endScheduled) return;
       this._endScheduled = true;
       streamTick(() => {
         this._endScheduled = false;
-        if (this.errored || this._closeEmitted || this.readableEnded || this.readableLength) return;
+        if (this.errored || this._closeEmitted || this._readableEnded || this.readableLength) return;
         this.readable = false;
-        this._ended = this.readableEnded = true;
+        this._ended = this._readableEnded = true;
         this._onConsumed?.();
         this.emit("end");
         if (this.allowHalfOpen === false && this.writable)
           proc.nextTick(() => { if (this.writable) this.end(); });
-        if (this._readAutoDestroy && (!this._canWrite || this.writableFinished)) this._close();
+        if (this._readAutoDestroy && (!this._canWrite || this._writableFinished)) this._close();
       });
     }
     _prefetch() {
-      if (this._readingMore || this._reading || this._eof || this.destroyed) return;
+      if (this._readingMore || this._reading || this._eof || this._destroyed) return;
       this._readingMore = true;
       proc.nextTick(() => {
-        while (!this._reading && !this._eof && !this.destroyed && !this.errored &&
+        while (!this._reading && !this._eof && !this._destroyed && !this.errored &&
                (this.readableLength < this.readableHighWaterMark || (this.readableFlowing && !this.readableLength))) {
           const before = this.readableLength;
           this.read(0);
@@ -316,7 +310,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       throw Object.assign(new Error("The _read() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
     }
     _requestRead() {
-      if (this.destroyed || this.errored || this._eof || this._reading) return;
+      if (this._destroyed || this.errored || this._eof || this._reading) return;
       if (this._constructing) { this._readPending = true; return; }
       this._reading = this._syncRead = true;
       if (!this.readableLength) this._needReadable = true;
@@ -329,28 +323,28 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       } finally { this._syncRead = false; }
     }
     _addChunk(chunk, front) {
-      if (this.readableFlowing && !this._syncRead && !this.readableLength && this.listenerCount("data")) {
+      if (this.readableFlowing && !this._syncRead && !this.readableLength && this._events?.data) {
         this._consume(chunk);
       } else {
         if (front) this[readBuffer].unshift(chunk);
         else this[readBuffer].push(chunk);
-        this.readableLength += this.readableObjectMode ? 1 : chunk.length;
+        this.readableLength += this._readObjectMode ? 1 : chunk.length;
         if (front) this._afterUnshift();
         else if (this._needReadable) this._notifyReader();
       }
-      this._prefetch();
+      if (!this._readingMore) this._prefetch();
     }
     push(chunk, enc) {
       this._reading = false;
       this._queuedStream = true;
-      if (chunk === null && this.destroyed) {
+      if (chunk === null && this._destroyed) {
         // An asynchronous EOF in _destroy can still end a flowing reader before close.
         this._eof = true;
         if (!this.closed && !this._syncRead && this.readableFlowing && !this.errored)
           this._scheduleEnd();
         return false;
       }
-      if (this.destroyed || this.errored) return false;
+      if (this._destroyed || this.errored) return false;
       if (this._eof) {
         if (chunk !== null)
           this._readError("ERR_STREAM_PUSH_AFTER_EOF", "stream.push() after EOF");
@@ -360,21 +354,21 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         const tail = this._decoder?.end();
         if (tail) {
           this[readBuffer].push(tail);
-          this.readableLength += this.readableObjectMode ? 1 : tail.length;
+          this.readableLength += this._readObjectMode ? 1 : tail.length;
         }
         this._eof = true;
         this._notifyReader(!this._syncRead);
         return false;
       }
-      if (!this.readableObjectMode) {
+      if (!this._readObjectMode && !(chunk instanceof Buffer)) {
         if (chunk === undefined) chunk = "";
         else if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
         else if (typeof chunk !== "string" || (enc || this._readEncoding) !== this._encoding)
           chunk = streamBytes(chunk, enc || this._readEncoding);
       }
-      if (this._decoder && (this.readableObjectMode ? !enc : typeof chunk !== "string"))
+      if (this._decoder && (this._readObjectMode ? !enc : typeof chunk !== "string"))
         chunk = this._decoder.write(chunk);
-      if (this.readableObjectMode || chunk.length) this._addChunk(chunk,false);
+      if (this._readObjectMode || chunk.length) this._addChunk(chunk,false);
       else this._prefetch();
       return !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
@@ -390,13 +384,13 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       streamFailure(this,err);
     }
     unshift(chunk, enc) {
-      if (this.destroyed) return false;
+      if (this._destroyed) return false;
       if (chunk === null) return this.push(null);
-      if (this.readableEnded) {
+      if (this._readableEnded) {
         this._readError("ERR_STREAM_UNSHIFT_AFTER_END_EVENT", "stream.unshift() after end event");
         return false;
       }
-      if (!this.readableObjectMode) {
+      if (!this._readObjectMode) {
         if (chunk === undefined) return !this._eof && this.readableLength < this.readableHighWaterMark;
         if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) return this._invalidChunk(chunk);
         // A prepended view stays in bytes until consumed, even with a decoder.
@@ -406,7 +400,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
           chunk = Buffer.from(chunk, enc).toString(this._encoding);
         }
       }
-      if (this.readableObjectMode || chunk.length) this._addChunk(chunk,true);
+      if (this._readObjectMode || chunk.length) this._addChunk(chunk,true);
       return !this._eof && (!this.readableLength || this.readableLength < this.readableHighWaterMark);
     }
     _afterUnshift() { if (this._needReadable) this._notifyReader(); }
@@ -415,7 +409,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this._didRead = true;
       // A manual read on a paused pipe still delivers the consumed
       // chunk to data listeners, including the connected writers.
-      if (this.listenerCount("data")) {
+      if (this._events?.data) {
         this._waitingWriters?.clear();
         this.emit("data",data);
       }
@@ -423,7 +417,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     }
     _takeSize(size) {
       if (size <= 0 || !this.readableLength) return 0;
-      if (this.readableObjectMode) return 1;
+      if (this._readObjectMode) return 1;
       if (size === undefined || Number.isNaN(size))
         return this._decoder && !this.readableFlowing ? this.readableLength : this[readBuffer][0].length;
       return size <= this.readableLength ? size : this._eof ? this.readableLength : 0;
@@ -461,7 +455,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         if (!this._eof) this._needReadable = true;
         else if (size !== n) this._scheduleEnd();
       }
-      if (this.readableObjectMode) return this._consume(this[readBuffer].shift());
+      if (this._readObjectMode) return this._consume(this[readBuffer].shift());
       const first = this[readBuffer][0];
       let data;
       if (this._decoder && !this.readableLength) {
@@ -489,18 +483,18 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       const completion = new Promise((resolve,reject) => {
         modules["node:stream"].finished(this,{cleanup:true},err => err && err !== abort ? reject(err) : resolve());
       });
-      const done = (!(this instanceof Readable) || this.readableEnded) &&
-        (!(this instanceof Writable) || this.writableFinished);
-      if (!this.destroyed) this.destroy(done ? undefined : abort);
+      const done = (!(this instanceof Readable) || this._readableEnded) &&
+        (!(this instanceof Writable) || this._writableFinished);
+      if (!this._destroyed) this.destroy(done ? undefined : abort);
       return completion;
     }
     _close(err) {
-      this.destroyed = true;
+      this._destroyed = true;
       this.readable = false;
       closeStream(this,err);
     }
     destroy(err, cb) {
-      if (this.destroyed) {
+      if (this._destroyed) {
         if (cb) cb();
         return this;
       }
@@ -510,15 +504,15 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       return this;
     }
     _undestroy() {
-      this.destroyed = this.closed = this._closingStream = this._closeEmitted = false;
+      this._destroyed = this.closed = this._closingStream = this._closeEmitted = false;
       this._writeErrorEmitted = false;
       this.errored = null;
       if (this instanceof Readable) {
         this.readable = true;
-        this._eof = this._ended = this.readableEnded = false;
+        this._eof = this._ended = this._readableEnded = false;
       }
       if (this instanceof Writable) {
-        this.writableEnded = this.writableFinished = this._prefinished = this._finalCalled = false;
+        this.writableEnded = this._writableFinished = this._prefinished = this._finalCalled = false;
       }
     }
   }
@@ -558,6 +552,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     };
   }
   function setupWritable(s, options) {
+    s._events ??= {__proto__:null,close:undefined,error:undefined,prefinish:undefined,finish:undefined,drain:undefined};
     Stream.call(s,options);
     initWritable(s,options ?? defaults);
   }
@@ -565,10 +560,10 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     s._writes = [];
     s.writableLength = s.writableCorked = 0;
     s._writeObjectMode = !!opts.objectMode || (s instanceof Duplex && !!opts.writableObjectMode);
-    s.writableHighWaterMark = waterMark(s, opts, "writable", s.writableObjectMode);
-    s.writableEnded = s.writableFinished = s.writableNeedDrain = false;
+    s.writableHighWaterMark = waterMark(s, opts, "writable", s._writeObjectMode);
+    s.writableEnded = s._writableFinished = s.writableNeedDrain = false;
     s._writeErrorEmitted = false;
-    s.closed = s.destroyed = false;
+    s.closed = s._destroyed = false;
     s.errored = null;
     s._defaultEncoding = opts.defaultEncoding == null ? "utf8" : writeEncoding(opts.defaultEncoding);
     s._decodeStrings = opts.decodeStrings !== false;
@@ -662,13 +657,13 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
             proc.nextTick(afterWrite,s,s._afterWrite);
           }
         }
-        if (s.destroyed) proc.nextTick(cancelWrites,s);
+        if (s._destroyed) proc.nextTick(cancelWrites,s);
       } else {
         if (s._writes.length) s._pumpWrites(true);
         drain(s);
         const cb = item.cb;
         if (cb) cb(null);
-        if (s.destroyed) {
+        if (s._destroyed) {
           cancelWrites(s);
           closeStream(s,s.errored);
         } else if (s.writableEnded) s._pumpWrites();
@@ -685,15 +680,15 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   function writeFailed(s,{cb},err) {
     if (cb) cb(err);
     cancelWrites(s);
-    if (s.destroyed) closeStream(s,s.errored);
+    if (s._destroyed) closeStream(s,s.errored);
     else streamFailure(s,err);
   }
   function finishWriter(s) {
     // A successful _final commits finish even if a second callback
     // destroys the writer before this tick.
-    if (!s._finalCalled && (s.destroyed || s.errored)) return;
+    if (!s._finalCalled && (s._destroyed || s.errored)) return;
     s.writableNeedDrain = false;
-    s.writableFinished = true;
+    s._writableFinished = true;
     finishCallbacks(s,null);
     s.emit("finish");
     if (s._autoDestroy && !s.readable) s.destroy();
@@ -706,7 +701,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       if (called) return streamFailure(s,multipleCallback());
       called = true;
       s._writing = false;
-      if (s.destroyed) return closeStream(s,s.errored || err);
+      if (s._destroyed) return closeStream(s,s.errored || err);
       if (err) {
         s.errored = err;
         proc.nextTick(() => { cancelWrites(s); streamFailure(s,err); });
@@ -731,8 +726,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     get writableBuffer() { return this._writes.map(writeEntry); }
     get writableFinished() { return !!this._writableFinished; }
     set writableFinished(value) { this._writableFinished = value; }
-    get writable() { return !this.destroyed && !this.writableEnded && !this.errored; }
-    get writableAborted() { return !!(this.destroyed || this.errored) && !this.writableFinished; }
+    get writable() { return !this._destroyed && !this.writableEnded && !this.errored; }
+    get writableAborted() { return !!(this._destroyed || this.errored) && !this._writableFinished; }
     _destroy(err, done) { done(err); }
     pipe() {
       streamFailure(this,Object.assign(new Error("Cannot pipe, not readable"),{code:"ERR_STREAM_CANNOT_PIPE"}));
@@ -745,21 +740,22 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     uncork() { if (this.writableCorked && !--this.writableCorked) this._pumpWrites(); }
     write(chunk, enc, cb) {
       if (typeof enc === "function") { cb = enc; enc = undefined; }
-      if (!this.writable) {
+      // Flags decide here, as in Node, so a subclass getter cannot stop a write.
+      if (this._destroyed || this.writableEnded || this.errored || this._canWrite === false) {
         const err = this.writableEnded
           ? Object.assign(new Error("write after end"), {code:"ERR_STREAM_WRITE_AFTER_END"})
           : destroyedError("write");
         if (cb) proc.nextTick(cb, err);
-        if (!this.destroyed) this.destroy(err);
+        if (!this._destroyed) this.destroy(err);
         return false;
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      const objects = this.writableObjectMode;
+      const objects = this._writeObjectMode;
       if (!objects) enc ||= this._defaultEncoding;
       if (enc && enc !== "utf8" && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
       if (!objects && (this._decodeStrings || typeof chunk !== "string")) {
-        chunk = streamBytes(chunk, enc);
+        if (!(chunk instanceof Buffer)) chunk = streamBytes(chunk, enc);
         enc = "buffer";
       }
       const len = objects ? 1 : chunk.length;
@@ -768,11 +764,11 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       // A synchronous write may already have returned all capacity.
       const ready = !this.writableLength || this.writableLength < this.writableHighWaterMark;
       if (!ready) this.writableNeedDrain = true;
-      return ready && !this.destroyed && !this.errored;
+      return ready && !this._destroyed && !this.errored;
     }
     _pumpWrites(batchOnly = false, item) {
       if (this._writing || this._flushingWrites || this._constructing || this._opening ||
-          this.destroyed || this.errored || this.writableCorked || this.writableFinished) {
+          this._destroyed || this.errored || this.writableCorked || this._writableFinished) {
         if (item) this._writes.push(item);
         return;
       }
@@ -784,25 +780,25 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
           if (this._writing) return;
         }
         // Drain synchronous completions iteratively, including reentrant writes.
-        while (this._writes.length && !this.writableCorked && !this.destroyed && !this.errored) {
+        while (this._writes.length && !this.writableCorked && !this._destroyed && !this.errored) {
           dispatchWrite(this,nextWrite(this));
           if (this._writing) return;
         }
       } finally { this._flushingWrites = false; }
-      if (!batchOnly && this.writableEnded && !this.destroyed && !this.errored &&
+      if (!batchOnly && this.writableEnded && !this._destroyed && !this.errored &&
           !this._writes.length && !this._prefinished && !this._finalCalled) finalizeWriter(this);
     }
     end(chunk, enc, cb) {
       if (typeof chunk === "function") { cb = chunk; chunk = undefined; }
       else if (typeof enc === "function") { cb = enc; enc = undefined; }
-      const wasDestroyed = this.destroyed;
+      const wasDestroyed = this._destroyed;
       if (chunk != null) this.write(chunk, enc);
       if (cb) {
-        if (this.writableFinished) {
+        if (this._writableFinished) {
           proc.nextTick(cb, Object.assign(new Error("Cannot call end after a stream was finished"), {code:"ERR_STREAM_ALREADY_FINISHED"}));
         }
         else if (wasDestroyed) proc.nextTick(cb,destroyedError("end"));
-        else if (this.destroyed) proc.nextTick(cb,this.errored || destroyedError("end"));
+        else if (this._destroyed) proc.nextTick(cb,this.errored || destroyedError("end"));
         else (this._endCallbacks ??= []).push(cb);
       }
       this.writableEnded = true;
@@ -811,11 +807,11 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       return this;
     }
     destroy(err, cb) {
-      if (this.destroyed) {
+      if (this._destroyed) {
         if (cb) cb();
         return this;
       }
-      this.destroyed = true;
+      this._destroyed = true;
       this.errored = err ?? null;
       if (cb) this._onDestroyed = cb;
       // An active write owns its callback. Fail queued writes and end()
@@ -834,7 +830,6 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   Writable.prototype = WritableImpl.prototype;
   for (const proto of [Readable.prototype,Writable.prototype]) {
     proto[EventEmitter.captureRejectionSymbol] = rejectedListener;
-    proto.eventNames = streamEventNames;
   }
   Object.defineProperty(Writable.prototype, "constructor", {value:Writable});
   for (const key of ["destroyed","_undestroy",Symbol.asyncDispose])
@@ -847,16 +842,18 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   });
   // @ref LLP 0019.003#47-node-and-web-streams — initialize each half exactly once.
   function initDuplex(s, opts) {
+    s._events ??= {__proto__:null,close:undefined,error:undefined,prefinish:undefined,finish:undefined,
+      drain:undefined,data:undefined,end:undefined,readable:undefined};
     Stream.call(s,opts);
     opts ??= defaults;
     initReadable(s,opts);
     initWritable(s,opts);
     s.allowHalfOpen = opts.allowHalfOpen !== false;
     s._canWrite = opts.writable !== false;
-    if (!s._canWrite) s.writableEnded = s.writableFinished = true;
+    if (!s._canWrite) s.writableEnded = s._writableFinished = true;
     if (opts.readable === false) {
       s.readable = false;
-      s._eof = s._ended = s.readableEnded = true;
+      s._eof = s._ended = s._readableEnded = true;
     }
     if (opts.signal !== undefined) modules["node:stream"].addAbortSignal(opts.signal,s);
   }
@@ -871,7 +868,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
       this[readBuffer].length = this.readableLength = 0;
       return Writable.prototype.destroy.call(this,err,cb);
     }
-    get writable() { return this._canWrite && !this.destroyed && !this.writableEnded && !this.errored; }
+    get writable() { return this._canWrite && !this._destroyed && !this.writableEnded && !this.errored; }
     set writable(value) { this._canWrite = value; }
     get _writableState() { return writableState(this); }
     get writableBuffer() { return this._writes.map(writeEntry); }
@@ -1193,19 +1190,21 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   proc.openStdin = () => stdinStream.resume();
   proc.stdout = stdoutStream;
   proc.stderr = stderrStream;
-  proc.cwd = () => host.cwd();
+  // Only this thread can change the directory, and only through chdir(). A
+  // worker replaces the function, since its parent may move at any time.
+  let directory;
+  proc.cwd = standalone ? () => directory ??= host.cwd() : () => host.cwd();
   proc.chdir = dir => {
-    if (typeof dir !== "string") {
-      throw Object.assign(new TypeError('The "directory" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
-    }
+    if (typeof dir !== "string") throw Object.assign(
+      new TypeError('The "directory" argument must be of type string'), {code:"ERR_INVALID_ARG_TYPE"});
     try {
       host.chdir(expandDrivePath(dir));
+      directory = undefined;
       if (osInfo.platform === "win32") {
         const cwd = host.cwd();
         if (/^[a-z]:/i.test(cwd)) rememberDrive("=" + cwd.slice(0,2),cwd);
       }
-    }
-    catch (err) {
+    } catch (err) {
       err.path = host.cwd();
       err.dest = dir;
       err.message = err.message.replace(", chdir ", () => ", chdir '" + err.path + "' -> ");
@@ -1226,20 +1225,16 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     host.exit(getExitCode());
   };
   // @ref LLP 0019.003#4-scheduling — drain ticks added by ticks before touching promises.
-  let ticks = [];
+  let ticks = [], tracker;
   proc.nextTick = (fn, ...args) => {
-    if (typeof fn !== "function") {
-      const err = new TypeError('The "callback" argument must be of type function');
-      err.code = "ERR_INVALID_ARG_TYPE";
-      throw err;
-    }
+    if (typeof fn !== "function") throw Object.assign(
+      new TypeError('The "callback" argument must be of type function'), {code:"ERR_INVALID_ARG_TYPE"});
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
     // @ref LLP 0019.003#4-scheduling — untracked ticks share the drain's
     // error boundary. Captured tasks report throws inside their own context.
-    const captured = handle._ctx.captureTick?.(fn,args);
-    if (captured) ticks.push(captured);
+    if (tracker) ticks.push(tracker.capture(fn,args));
     else if (standalone && !args.length) ticks.push(fn);
     else ticks.push({fn,args});
   };
@@ -1251,12 +1246,13 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   function streamTick(fn) {
     const enqueue = proc.nextTick;
     if (enqueue === builtinTick && standalone && !exiting) {
-      ticks.push(handle._ctx.captureTick?.(fn,[]) || fn);
+      ticks.push(tracker ? tracker.capture(fn,[]) : fn);
     } else Reflect.apply(enqueue,proc,[fn]);
   }
   function drainTicks(afterJobs = false) {
     // Destroy hooks can themselves schedule ticks and microtasks.
     if (!ticks.length && !(afterJobs && handle._ctx.flushAsyncDestroy?.())) return false;
+    const outer = tracker?.begin();
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
@@ -1264,7 +1260,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         const tick = batch[i];
         if (typeof tick === "function") {
           try { tick(); } catch (err) { uncaught(err); }
-        } else {
+        } else if (tick.frame) tracker.run(tick);
+        else {
           const fn = tick.fn;
           if (!tick.args) fn();
           else if (!standalone) fn(...tick.args);
@@ -1275,6 +1272,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
         }
       }
     }
+    tracker?.end(outer);
     return true;
   }
   globalThis.__ibex_drain_ticks = drainTicks;
@@ -1332,6 +1330,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     proc.emit("exit", code);
   }
   function refreshRuntime() {
+    directory = undefined;
     handle._ctx.restoreContext?.();
     osInfo = host.osInfo();
     refreshProcess();
@@ -1481,6 +1480,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     onBeforeExit:turn(onBeforeExit), onExit, failureCode:1,
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
+      trackTicks(value) { tracker = value; },
+      followDirectory() { proc.cwd = () => host.cwd(); },
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath, envNamesEqual,
       bindBuiltin, syncBuiltinESMExports, setupReadable, setupWritable, initTransform, encodeString:buffers.encodeString,

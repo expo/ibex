@@ -237,6 +237,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_record_diff.h");
     println!("cargo:rerun-if-changed=src/dispatch_copy.h");
     println!("cargo:rerun-if-changed=src/dispatch_leaf_getter.h");
+    println!("cargo:rerun-if-changed=src/dispatch_export_read.h");
     println!("cargo:rerun-if-changed=src/dispatch_map_lookup.h");
     println!("cargo:rerun-if-changed=src/dispatch_key_filter.h");
     println!("cargo:rerun-if-changed=src/dispatch_relative.h");
@@ -252,6 +253,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_fast_w23.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w25.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w26.c");
+    println!("cargo:rerun-if-changed=src/dispatch_modules.c");
     println!("cargo:rerun-if-changed=src/dispatch_aot_helpers.c");
     println!("cargo:rerun-if-changed=src/dispatch_parent_entry.h");
     println!("cargo:rerun-if-changed=src/dispatch_arith.inc.c");
@@ -505,6 +507,7 @@ fn main() {
         build.file("src/dispatch_fast_w23.c");
         build.file("src/dispatch_fast_w25.c");
         build.file("src/dispatch_fast_w26.c");
+        build.file("src/dispatch_modules.c");
         if !thin {
             build.file("src/dispatch_aot_helpers.c");
         }

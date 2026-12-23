@@ -866,6 +866,20 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
     } while (0)
 
+/* forward: 0 = call, 1 = Function.prototype.call, 2 = apply. */
+#define TRY_MODULE_CALL(target_, this_, args_, argc_, forward_) \
+    do { \
+        uint64_t _mres; uint32_t _mb = budget; \
+        vm->cur_ip = ip; \
+        int _mk = ibex_try_module_call(vm, cage, fp, (target_), (this_), (args_), (argc_), (forward_), &_mb, &_mres); \
+        budget = _mb; cage = vm->cage_base; \
+        if (__builtin_expect(_mk == 1, 1)) { regs[slow_dst] = _mres; NEXT_AT(slow_ret_ip); } \
+        if (_mk == 2) { \
+            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); \
+            return vm->status; \
+        } \
+    } while (0)
+
 #define REFILL_BUDGET_AT(target_ip) \
     do { ip = (target_ip); goto L_refill_budget; } while (0)
 
@@ -987,6 +1001,8 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
     } while (0)
 
 extern int ibex_try_array_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
+extern int ibex_try_private_brand_init(VmState *vm, uint8_t *cage, uint64_t brand_v, uint64_t target_v, uint64_t *out_val);
+extern int ibex_try_module_call(VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t target, uint64_t this_v, const uint64_t *args, uint32_t argc, int forward, uint32_t *io_budget, uint64_t *out);
 extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint64_t next_v, uint32_t *io_budget, uint64_t *out_val);
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
 extern int ibex_try_coll_foreach_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);

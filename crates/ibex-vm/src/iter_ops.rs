@@ -641,6 +641,51 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
     }
 }
 
+/// The kind, target, storage and next index of an unfinished built-in iterator
+/// over an array, or over the keys, values or entries of a Map or Set.
+pub(crate) fn direct_cursor(vm: &mut Vm, iter: HeapPtr32) -> Option<(IterKind, HeapPtr32, HeapPtr32, usize)> {
+    let obj = unsafe { &*(vm.heap.ptr_to_raw(iter) as *const ObjectCell) };
+    if vm.iter_obj_shape == 0 || obj.header.extra != vm.iter_obj_shape {
+        return None;
+    }
+    let proto = obj.proto;
+    let (target, index, kind, cell) = unsafe {
+        let slots = object_inline_slots_mut(vm.heap.cage_base(), iter);
+        (slots[0], slots[1], slots[2], slots[3])
+    };
+    let kind = iter_kind_from_u8(u8::try_from(kind.as_smi()?).ok()?)?;
+    let intrinsics = &vm.roots.intrinsics;
+    let (own, cells) = match kind {
+        IterKind::ArrayValues => (intrinsics.array_iter_proto, CellKind::Array),
+        IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => (intrinsics.map_iter_proto, CellKind::Map),
+        IterKind::SetValues => (intrinsics.set_iter_proto, CellKind::Set),
+        _ => return None,
+    };
+    let target = vm.unpack_small_value(target);
+    let target = target.as_ptr().filter(|_| target.is_object())?;
+    if proto != own || unsafe { (*(vm.heap.ptr_to_raw(target) as *const CellHeader)).kind() } != Some(cells) {
+        return None;
+    }
+    let index = u32::try_from(index.as_smi()?).ok()?;
+    if kind == IterKind::ArrayValues {
+        return Some((kind, target, HeapPtr32::NULL, index as usize));
+    }
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — remap the cursor onto the live entries cell
+    let cell = cell.as_ptr().filter(|_| cell.tag() == ibex_value::STAG_CELL).unwrap_or(HeapPtr32::NULL);
+    let (storage, index) = crate::collections::resolve_entries_cursor(vm, target, cell, index);
+    Some((kind, target, storage, index as usize))
+}
+
+/// Leave an iterator finished, as running it to completion would.
+pub(crate) fn finish_cursor(vm: &mut Vm, src: Value) {
+    let Some(ptr) = src.as_ptr().filter(|_| src.is_object()) else { return };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Object) && hdr.extra == vm.iter_obj_shape {
+        let kind = unsafe { object_inline_slots_mut(vm.heap.cage_base(), ptr)[2] };
+        mark_exhausted(vm, ptr, kind.as_smi().unwrap_or(0));
+    }
+}
+
 #[inline(always)]
 fn mark_exhausted(vm: &mut Vm, iter_ptr: HeapPtr32, kind_raw: i32) {
     unsafe {
@@ -748,6 +793,12 @@ fn lookup_data_prop_pure_protos(vm: &Vm, mut cur: HeapPtr32, atom: u32) -> Optio
     None
 }
 
+/// Whether an object with prototype `proto` and no own properties iterates as a typed array does.
+pub(crate) fn inherits_typed_array_values(vm: &mut Vm, proto: HeapPtr32) -> bool {
+    let atom = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    lookup_data_prop_pure_protos(vm, proto, atom).is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::TypedArrayValues))
+}
+
 /// Validate the complete built-in iterator prototype chain and collection `[Symbol.iterator]`
 /// intrinsics before arming `vm.state.iter_proto_clean_epoch` for zero-FFI `OP_ITER_OPEN` /
 /// `OP_ITER_CLOSE` (`LLP 0024.001` §2.1).
@@ -803,6 +854,8 @@ pub(crate) fn refresh_iter_proto_clean_epoch(vm: &mut Vm) {
         if !p_ok
             || !lookup_data_prop_pure_protos(vm, p, a_sym_iter)
                 .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::ReturnThis))
+            || !lookup_data_prop_pure_protos(vm, p, vm.wk.next)
+                .is_some_and(|v| is_builtin_fn(vm, v, BuiltinId::IteratorNext))
             || lookup_data_prop_pure_protos(vm, p, a_return) != Some(Value::UNDEFINED)
         {
             return;

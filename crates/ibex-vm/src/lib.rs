@@ -28,6 +28,8 @@ pub mod console;
 pub mod dataview;
 pub mod date;
 pub mod descriptor;
+mod array_bulk;
+mod direct_iter;
 pub mod diagnostics;
 #[cfg(ibex_direct_dispatch)]
 mod dispatch_map;

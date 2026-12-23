@@ -214,7 +214,18 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   // @ref LLP 0019.003#32-binary-data — reserve before reading array
   // elements. Their getters may recursively allocate from the same pool.
-  let pool, cursor = 0;
+  let pool, poolBytes, cursor = 0;
+  // Encode a short string straight into the slab. Undefined means that it
+  // does not fit, or needs the permissive decoders.
+  function poolString(value, mode) {
+    const capacity = Buffer.poolSize;
+    if (!poolBytes || !Number.isSafeInteger(capacity) || capacity <= 0 || capacity >= heapLimit) return;
+    const end = Math.min(pool.byteLength,cursor + (capacity >>> 1) - 1);
+    if (value.length > end - cursor) return;
+    const out = host.bufferPut(poolBytes,value,mode,cursor,end,shared);
+    if (out) cursor += Math.ceil(out.length / 8) * 8;
+    return out;
+  }
   function allocate(size, owned) {
     const n = sizeOf(size);
     const capacity = Buffer.poolSize;
@@ -226,10 +237,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     }
     if (!pool || n > pool.byteLength - cursor) {
       pool = new ArrayBuffer(capacity);
+      poolBytes = new Uint8Array(pool);
       marked.add(pool);
       cursor = 0;
     }
-    const out = new FastBuffer(pool,cursor,n);
+    const out = host?.bufferView?.(poolBytes,cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
     cursor += Math.ceil(n / 8) * 8;
     if (owned) out.set(owned);
     return out;
@@ -269,6 +281,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     const enc = typeof encoding === "string" && encoding ? requireEncoding(encoding) : "utf8";
     // Host UTF-8 decoding succeeds only on ASCII, one byte per code unit.
     const ascii = enc === "utf8";
+    if (asBuffer && poolBytes && host.bufferPut) {
+      const out = poolString(value,ascii ? 0 : codecMode(enc));
+      if (out) return out;
+    }
     const decoded = host?.bufferDecode?.(value,ascii ? 0 : codecMode(enc));
     if (decoded) {
       if (!asBuffer) return decoded;
@@ -338,7 +354,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
 
     of(...bytes) { return copyArray(bytes); },
     alloc: function alloc(size, fill, encoding) {
-      const out = new FastBuffer(sizeOf(size));
+      const n = sizeOf(size);
+      const out = host?.bufferNew?.(n,shared) || new FastBuffer(n);
       // @ref LLP 0019.003#32-binary-data — new VM storage is already zeroed.
       if (fill !== undefined && fill !== 0) out.fill(fill, 0, out.length, encoding);
       return out;
@@ -351,9 +368,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       return typeof enc === "string" && !!encodingName(enc);
     },
     byteLength: function byteLength(value, encoding) {
-      if (ArrayBuffer.isView(value) || rawBuffer(value)) return value.byteLength;
-      if (typeof value !== "string")
+      if (typeof value !== "string") {
+        if (ArrayBuffer.isView(value) || rawBuffer(value)) return value.byteLength;
         invalidType("string", "of type string or an instance of Buffer or ArrayBuffer", value);
+      }
       const n = value.length;
       if (!n) return 0;
       // Node estimates encoded length for hex and base64 even on malformed input.
@@ -430,12 +448,18 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       return _td.decode(decoderBytes(slice));
     }
     equals(other) {
+      const order = host?.bufferCompare?.(this,other);
+      if (order !== undefined) return order === 0;
       checkBytes(other,"otherBuffer");
       const len = this.length;
       if (len !== other.length) return false;
       return compareBytes(this,0,len,other,0,len) === 0;
     }
     compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd = this.length) {
+      if (arguments.length === 1) {
+        const order = host?.bufferCompare?.(this,target);
+        if (order !== undefined) return order;
+      }
       checkBytes(target, "target");
       if (targetEnd === undefined) targetEnd = target.length;
       fillIndex("targetStart", targetStart, Number.MAX_SAFE_INTEGER);
@@ -447,6 +471,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     // @ref LLP 0019.003#32-binary-data — copy byte ranges even when the
     // target is a wider typed array or the views overlap in one buffer.
     copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.byteLength) {
+      const copied = host?.bufferCopy?.(this,target,targetStart,sourceStart,sourceEnd);
+      if (copied !== undefined) return copied;
       // Full byte copies need no additional views. The intrinsic handles
       // overlap and does its own bounds check before touching either span.
       if (sourceStart === 0 && Number.isInteger(targetStart) && targetStart >= 0 &&
@@ -523,8 +549,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       }
       const off = offset;
       const enc = requireEncoding(encoding || "utf8");
-      const bytes = encodeString(str,enc);
       const maxLen = length === undefined ? this.length - off : length;
+      const put = host?.bufferPut?.(this,str,codecMode(enc),off,Math.min(off + maxLen,this.length),undefined);
+      if (put !== undefined) return put;
+      const bytes = encodeString(str,enc);
       let n = Math.min(bytes.length, maxLen, this.length - off);
       if (n <= 0) return 0;
       if (enc === "utf16le") {
@@ -546,6 +574,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     subarray(start, end) {
       // @ref LLP 0019.003#32-binary-data — Buffer slices share the same
       // storage without invoking a caller-supplied Symbol.species.
+      const view = host?.bufferView?.(this,start,end,shared);
+      if (view) return view;
       const len = viewLength.call(this);
       const from = start === undefined ? 0 : sliceOffset(start,len);
       const to = end === undefined ? len : sliceOffset(end,len);
@@ -559,8 +589,9 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     swap32() { return swapBytes(this,4); }
     swap64() { return swapBytes(this,8); }
   }
+  const shared = FastBuffer.prototype;
   Object.setPrototypeOf(Buffer, Uint8Array);
-  Buffer.prototype = FastBuffer.prototype;
+  Buffer.prototype = shared;
   Object.defineProperty(Buffer.prototype,"constructor",{value:Buffer});
   Object.defineProperty(Buffer,Symbol.species,{get() { return FastBuffer; }});
   Object.defineProperties(Buffer.prototype,{
@@ -793,49 +824,142 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       Buffer.prototype["write" + alias] = write;
     }
   }
-  function integerMethods(width, signed, le) {
-    const name = (signed ? "Int" : "UInt") + (width ? width * 8 : "") + (width === 1 ? "" : le ? "LE" : "BE");
-    const limit = 2 ** (8 * width - (signed ? 1 : 0));
-    bufferMethods(name, function(offset, size) {
-      const n = width || size;
-      if (width && offset === undefined) offset = 0;
-      if (!width) bufferIndex("byteLength", n, 1, 6);
+  // @ref LLP 0019.003#32-binary-data — a missing first or last byte is the
+  // only bounds test on the hot path. The complete check then reports it.
+  function checkRead(buf, offset, n) {
+    bufferIndex("offset", offset, 0, buf.length - n);
+  }
+  function checkWrite(buf, value, offset, n, low, high) {
+    bufferIndex("offset", offset, 0, buf.length - n);
+    if (value < low || value > high) bufferRange("value", ">= " + low + " and <= " + high, value);
+  }
+  const fixed = {
+    UInt8: [function(offset = 0) {
+      const x = this[offset];
+      if (typeof offset !== "number" || x === undefined) checkRead(this,offset,1);
+      return x;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || value < 0 || value > 255)
+        checkWrite(this,value,offset,1,0,255);
+      this[offset] = value;
+      return offset + 1;
+    }],
+    Int8: [function(offset = 0) {
+      const x = this[offset];
+      if (typeof offset !== "number" || x === undefined) checkRead(this,offset,1);
+      return x << 24 >> 24;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || value < -128 || value > 127)
+        checkWrite(this,value,offset,1,-128,127);
+      this[offset] = value;
+      return offset + 1;
+    }],
+    UInt16LE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+1];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,2);
+      return x | y << 8;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || this[offset+1] === undefined ||
+          value < 0 || value > 65535) checkWrite(this,value,offset,2,0,65535);
+      this[offset] = value;
+      this[offset+1] = value >>> 8;
+      return offset + 2;
+    }],
+    UInt16BE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+1];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,2);
+      return x << 8 | y;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || this[offset+1] === undefined ||
+          value < 0 || value > 65535) checkWrite(this,value,offset,2,0,65535);
+      this[offset] = value >>> 8;
+      this[offset+1] = value;
+      return offset + 2;
+    }],
+    Int16LE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+1];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,2);
+      return (x | y << 8) << 16 >> 16;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || this[offset+1] === undefined ||
+          value < -32768 || value > 32767) checkWrite(this,value,offset,2,-32768,32767);
+      this[offset] = value;
+      this[offset+1] = value >>> 8;
+      return offset + 2;
+    }],
+    Int16BE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+1];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,2);
+      return (x << 8 | y) << 16 >> 16;
+    }, function(value, offset = 0) {
+      value = +value;
+      if (typeof offset !== "number" || this[offset] === undefined || this[offset+1] === undefined ||
+          value < -32768 || value > 32767) checkWrite(this,value,offset,2,-32768,32767);
+      this[offset] = value >>> 8;
+      this[offset+1] = value;
+      return offset + 2;
+    }],
+    UInt32LE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+3];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,4);
+      return (x | this[offset+1] << 8 | this[offset+2] << 16 | y << 24) >>> 0;
+    }, function(value, offset = 0) { return write32LE(this,+value,offset,0,4294967295); }],
+    UInt32BE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+3];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,4);
+      return (x << 24 | this[offset+1] << 16 | this[offset+2] << 8 | y) >>> 0;
+    }, function(value, offset = 0) { return write32BE(this,+value,offset,0,4294967295); }],
+    Int32LE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+3];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,4);
+      return x | this[offset+1] << 8 | this[offset+2] << 16 | y << 24;
+    }, function(value, offset = 0) { return write32LE(this,+value,offset,-2147483648,2147483647); }],
+    Int32BE: [function(offset = 0) {
+      const x = this[offset], y = this[offset+3];
+      if (typeof offset !== "number" || x === undefined || y === undefined) checkRead(this,offset,4);
+      return x << 24 | this[offset+1] << 16 | this[offset+2] << 8 | y;
+    }, function(value, offset = 0) { return write32BE(this,+value,offset,-2147483648,2147483647); }],
+  };
+  function write32LE(buf, value, offset, low, high) {
+    if (typeof offset !== "number" || buf[offset] === undefined || buf[offset+3] === undefined ||
+        value < low || value > high) checkWrite(buf,value,offset,4,low,high);
+    buf[offset] = value;
+    buf[offset+1] = value >>> 8;
+    buf[offset+2] = value >>> 16;
+    buf[offset+3] = value >>> 24;
+    return offset + 4;
+  }
+  function write32BE(buf, value, offset, low, high) {
+    if (typeof offset !== "number" || buf[offset] === undefined || buf[offset+3] === undefined ||
+        value < low || value > high) checkWrite(buf,value,offset,4,low,high);
+    buf[offset] = value >>> 24;
+    buf[offset+1] = value >>> 16;
+    buf[offset+2] = value >>> 8;
+    buf[offset+3] = value;
+    return offset + 4;
+  }
+  function variableMethods(signed, le) {
+    bufferMethods((signed ? "Int" : "UInt") + (le ? "LE" : "BE"), function(offset, n) {
+      bufferIndex("byteLength", n, 1, 6);
       bufferIndex("offset", offset, 0, this.length - n);
-      // Bitwise operations keep the low 32 bits. Wider fields need arithmetic.
-      if (n === 1) return signed ? this[offset] << 24 >> 24 : this[offset];
-      if (n === 2) {
-        const x = le ? this[offset] | this[offset+1] << 8 : this[offset] << 8 | this[offset+1];
-        return signed ? x << 16 >> 16 : x;
-      }
-      if (n === 4) {
-        const x = le ? this[offset] | this[offset+1] << 8 | this[offset+2] << 16 | this[offset+3] << 24
-          : this[offset] << 24 | this[offset+1] << 16 | this[offset+2] << 8 | this[offset+3];
-        return signed ? x : x >>> 0;
-      }
       let x = 0;
       for (let i = 0; i < n; i++) x = x * 256 + this[offset + (le ? n - i - 1 : i)];
       return signed && x >= 2 ** (8 * n - 1) ? x - 2 ** (8 * n) : x;
-    }, function(value, offset, size) {
-      const n = width || size;
-      if (width && offset === undefined) offset = 0;
-      if (!width) bufferIndex("byteLength", n, 1, 6);
+    }, function(value, offset, n) {
+      bufferIndex("byteLength", n, 1, 6);
       bufferIndex("offset", offset, 0, this.length - n);
       const bits = 8 * n - (signed ? 1 : 0);
-      const high = width ? limit : 2 ** bits, low = signed ? -high : 0;
+      const high = 2 ** bits, low = signed ? -high : 0;
       let x = +value;
       if (x < low || x > high - 1) {
         const range = n <= 4 ? ">= " + low + " and <= " + (high - 1)
           : (signed ? ">= -(2 ** " + bits + ")" : ">= 0") + " and < 2 ** " + bits;
         bufferRange("value", range, x);
-      }
-      if (n <= 4) {
-        let pos = le ? offset : offset + n - 1;
-        const step = le ? 1 : -1;
-        this[pos] = x & 255;
-        if (n >= 2) this[pos += step] = x >>> 8 & 255;
-        if (n >= 3) this[pos += step] = x >>> 16 & 255;
-        if (n === 4) this[pos + step] = x >>> 24;
-        return offset + n;
       }
       x = Math.trunc(x);
       for (let i = 0; i < n; i++) {
@@ -851,31 +975,28 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     function view(buf) {
       return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     }
+    const signed = big ? name === "BigInt64" : undefined;
     bufferMethods(name + (le ? "LE" : "BE"), function(offset = 0) {
+      const value = host?.bufferNumber?.(this,offset,n,le,signed);
+      if (value !== undefined) return value;
       bufferIndex("offset", offset, 0, this.length - n);
-      if (!big) {
-        const value = host?.bufferFloat?.(this,offset,n,le);
-        if (value !== undefined) return value;
-      }
       return view(this)[get](offset, le);
     }, function(value, offset = 0) {
       if (big) {
         if (typeof value !== "bigint") throw new TypeError("Expected a BigInt");
-        if (name === "BigInt64" && (value < -9223372036854775808n || value > 9223372036854775807n))
-          bufferRange("value", ">= -(2n ** 63n) and < 2n ** 63n", value);
-        if (name === "BigUInt64" && (value < 0n || value > 18446744073709551615n))
-          bufferRange("value", ">= 0n and < 2n ** 64n", value);
+        if (signed ? value < -9223372036854775808n || value > 9223372036854775807n
+            : value < 0n || value > 18446744073709551615n)
+          bufferRange("value", signed ? ">= -(2n ** 63n) and < 2n ** 63n" : ">= 0n and < 2n ** 64n", value);
       }
+      else value = +value;
       bufferIndex("offset", offset, 0, this.length - n);
-      if (big || !host?.bufferFloat?.(this,offset,n,le,value)) view(this)[set](offset,value,le);
+      if (!host?.bufferNumber?.(this,offset,n,le,value)) view(this)[set](offset,value,le);
       return offset + n;
     });
   }
+  for (const name of Object.keys(fixed)) bufferMethods(name,fixed[name][0],fixed[name][1]);
   for (const le of [false, true]) {
-    for (const signed of [false, true]) {
-      if (!le) integerMethods(1, signed, le);
-      for (const width of [2, 4, 0]) integerMethods(width, signed, le);
-    }
+    for (const signed of [false, true]) variableMethods(signed,le);
     viewMethods("Float", "Float32", 4, le);
     viewMethods("Double", "Float64", 8, le);
     viewMethods("BigInt64", "BigInt64", 8, le);

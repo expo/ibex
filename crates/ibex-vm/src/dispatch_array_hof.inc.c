@@ -9,7 +9,7 @@ extern int32_t ibex_dispatch_enter(
 
 extern _Bool ibex_array_hof_allowed(VmState *vm, uint32_t bid, uint32_t len);
 extern uint64_t ibex_slow_array_hof_result(VmState *vm, uint32_t bid, uint32_t len);
-extern void ibex_slow_array_hof_charge(VmState *vm);
+extern void ibex_slow_array_hof_charge(VmState *vm, uint32_t units);
 
 /*
  * Shared dense-array HOF trampoline for Array.prototype.{map(39), filter(40),
@@ -58,10 +58,10 @@ int ibex_try_array_hof_fast(
     memcpy(&aprops, a0 + 16, 4);
     if (__builtin_expect((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
         || aprops != 0u || aproto != vm->array_proto, 0)) return 0;
-    /* splice can leave a fully populated listener list tagged HoleyValues.
-     * Only admit backed slots. A missing value still goes through Get below. */
+    /* splice or new Array(n) can leave a fully populated array tagged HoleyValues.
+     * Only admit backed slots. A missing value still goes through Has and Get below. */
     if (ek > 1u) {
-        if (nbid != BID_ARRAY_FIND_INDEX || ek != 2u || !ast_off) return 0;
+        if (ek != 2u || !ast_off) return 0;
         uint32_t stored;
         memcpy(&stored, cage + ast_off + OFF_SVA_LEN, 4);
         if (len > stored) return 0;
@@ -202,10 +202,11 @@ int ibex_try_array_hof_fast(
     int rev = (nbid == BID_ARRAY_FIND_LAST);
     for (uint32_t step_i = start_i; step_i < len; step_i++) {
         uint32_t i = rev ? (len - 1u - step_i) : step_i;
-        /* Match Vm::charge_array_callback_step, including the seed and skipped holes. */
-        if (__builtin_expect((step_i & 1023u) == 1023u, 0)) {
+        /* Match Vm::charge_array_callback_step, including the seed and skipped holes.
+         * @ref LLP 0031.002#loop — poll the interrupt handle every 64 steps. */
+        if (__builtin_expect((step_i & 63u) == 63u, 0)) {
             vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
-            ibex_slow_array_hof_charge(vm);
+            ibex_slow_array_hof_charge(vm, (step_i & 1023u) == 1023u ? 1024u : 0u);
             budget = vm->fuel_budget_left;
             if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
         }

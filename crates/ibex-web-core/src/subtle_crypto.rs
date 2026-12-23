@@ -6,7 +6,7 @@
 //! @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — opt-in SubtleCrypto tier
 
 use crate::{WEB_SLOT_CORE, def_method, make_dom_exception, run_aot_init};
-use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use aes::cipher::{Array, BlockCipherEncrypt};
 use aes::{Aes128, Aes192, Aes256};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -190,13 +190,13 @@ impl AesCipher {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
         match key.len() {
             16 => Ok(Self::Aes128(
-                <Aes128 as KeyInit>::new_from_slice(key).unwrap(),
+                <Aes128 as aes::cipher::KeyInit>::new_from_slice(key).unwrap(),
             )),
             24 => Ok(Self::Aes192(
-                <Aes192 as KeyInit>::new_from_slice(key).unwrap(),
+                <Aes192 as aes::cipher::KeyInit>::new_from_slice(key).unwrap(),
             )),
             32 => Ok(Self::Aes256(
-                <Aes256 as KeyInit>::new_from_slice(key).unwrap(),
+                <Aes256 as aes::cipher::KeyInit>::new_from_slice(key).unwrap(),
             )),
             _ => Err(CryptoError::Operation(
                 "AES-GCM key must be 128, 192, or 256 bits".into(),
@@ -205,7 +205,7 @@ impl AesCipher {
     }
 
     fn encrypt_block(&self, block: &mut [u8; 16]) {
-        let ga = GenericArray::from_mut_slice(block);
+        let ga = block.into();
         match self {
             Self::Aes128(c) => c.encrypt_block(ga),
             Self::Aes192(c) => c.encrypt_block(ga),
@@ -214,7 +214,7 @@ impl AesCipher {
     }
 
     fn encrypt_blocks_8(&self, blocks: &mut [[u8; 16]; 8]) {
-        let mut ga = [GenericArray::default(); 8];
+        let mut ga = [Array::default(); 8];
         for (dst, src) in ga.iter_mut().zip(blocks.iter()) {
             dst.copy_from_slice(src);
         }
@@ -820,13 +820,13 @@ fn pbkdf2_chunked<M>(
     charge: &mut dyn FnMut(u64) -> Result<(), ()>,
 ) -> bool
 where
-    M: Mac + KeyInit + Clone,
+    M: Mac + hmac::digest::KeyInit + Clone,
 {
     let pwd_cost = ((password.len() / 64) as u64).saturating_add(1);
     if charge(pwd_cost).is_err() {
         return false;
     }
-    let Ok(base_mac) = <M as KeyInit>::new_from_slice(password) else {
+    let Ok(base_mac) = <M as hmac::digest::KeyInit>::new_from_slice(password) else {
         return false;
     };
     let salt_cost = ((salt.len() / 64) as u64).saturating_add(1);

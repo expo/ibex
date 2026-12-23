@@ -11,9 +11,10 @@
 //!    and exact PC remapping of exception handlers and debug line entries.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use crate::decode::decode_inst;
-use crate::format::{LiteralConst, ModuleBuilder, rd_u16, rd_u32};
+use crate::format::{FuncBuild, LineEntry, LiteralConst, ModuleBuilder, rd_u16, rd_u32};
 use crate::opcode::Opcode;
 use crate::spec::OperandKind;
 
@@ -385,236 +386,249 @@ pub(crate) fn optimize_module_layout(mb: &mut ModuleBuilder) {
     mb.arr_tmpls = new_arr_tmpls;
 
     // Rewrite & narrow every function's bytecode + remap handlers & lines.
-    for fn_idx in 0..mb.funcs.len() {
-        let old_code = &mb.funcs[fn_idx].code;
-        if old_code.is_empty() {
-            continue;
-        }
-        let mut old_pc_to_idx: HashMap<usize, usize> = HashMap::new();
-        let mut raw_insts: Vec<(usize, Opcode, Vec<u8>, Option<usize>)> = Vec::new();
-        let mut pc = 0usize;
-        while pc < old_code.len() {
-            let Ok(dec) = decode_inst(old_code, pc) else {
-                break;
-            };
-            let idx = raw_insts.len();
-            old_pc_to_idx.insert(pc, idx);
-            let target_pc = dec.op.jump_target();
-            raw_insts.push((
-                pc,
-                dec.opcode,
-                old_code[pc..pc + dec.len].to_vec(),
-                target_pc,
-            ));
-            pc += dec.len;
-        }
-        if pc != old_code.len() {
-            continue;
-        }
+    let mut lines = mb.func_lines.iter_mut();
+    let funcs: Vec<_> = mb.funcs.iter_mut().map(|f| Mutex::new((f, lines.next()))).collect();
+    crate::parallel::map(funcs.len(), 512, || (), |(), id| {
+        let (func, lines) = &mut *funcs[id].lock().unwrap();
+        narrow_function(func, lines.as_deref_mut(), &str_remap, &obj_remap, &arr_remap);
+    });
+}
 
-        let mut insts: Vec<ParsedInst> = Vec::with_capacity(raw_insts.len());
-        let mut ok = true;
-        for (old_pc, op, bytes, target_pc) in raw_insts {
-            let target_idx = match target_pc {
-                Some(tpc) => match old_pc_to_idx.get(&tpc) {
-                    Some(&ti) => Some(ti),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                },
-                None => None,
-            };
-            let (new_op, new_raw) =
-                narrow_non_branch(op, &bytes, &str_remap, &obj_remap, &arr_remap);
-            insts.push(ParsedInst {
-                old_pc,
-                op: new_op,
-                raw: new_raw,
-                target_idx,
-            });
-        }
-        if !ok {
-            continue;
-        }
-
-        let mut new_pcs = vec![0usize; insts.len() + 1];
-        loop {
-            let mut off = 0usize;
-            for (i, inst) in insts.iter().enumerate() {
-                new_pcs[i] = off;
-                off += inst.raw.len();
-            }
-            new_pcs[insts.len()] = off;
-
-            let mut changed = false;
-            for (i, inst) in insts.iter_mut().enumerate() {
-                let Some(tidx) = inst.target_idx else {
-                    continue;
-                };
-                let delta = (new_pcs[tidx] as isize) - (new_pcs[i] as isize);
-                match inst.op {
-                    Opcode::Jmp32 => {
-                        if let Ok(d8) = i8::try_from(delta) {
-                            inst.op = Opcode::Jmp8;
-                            inst.raw = vec![Opcode::Jmp8 as u8, d8 as u8];
-                            changed = true;
-                        } else if let Ok(d16) = i16::try_from(delta) {
-                            let [a, b] = d16.to_le_bytes();
-                            inst.op = Opcode::Jmp;
-                            inst.raw = vec![Opcode::Jmp as u8, a, b];
-                            changed = true;
-                        }
-                    }
-                    Opcode::Jmp => {
-                        if let Ok(d8) = i8::try_from(delta) {
-                            inst.op = Opcode::Jmp8;
-                            inst.raw = vec![Opcode::Jmp8 as u8, d8 as u8];
-                            changed = true;
-                        }
-                    }
-                    Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
-                        if let Ok(d8) = i8::try_from(delta) {
-                            let sop = match inst.op {
-                                Opcode::JTrue => Opcode::JTrue8,
-                                Opcode::JFalse => Opcode::JFalse8,
-                                Opcode::JNullish => Opcode::JNullish8,
-                                Opcode::JNotNullish => Opcode::JNotNullish8,
-                                _ => unreachable!(),
-                            };
-                            inst.op = sop;
-                            inst.raw = vec![sop as u8, inst.raw[1], d8 as u8];
-                            changed = true;
-                        }
-                    }
-                    Opcode::JLess
-                    | Opcode::JLessN
-                    | Opcode::JLeN
-                    | Opcode::JStrictEq
-                    | Opcode::JStrictNeq
-                    | Opcode::IncAndJLessN
-                    | Opcode::JStrictEqI8
-                    | Opcode::JStrictNeqI8
-                    | Opcode::JTypeOf => {
-                        if let Ok(d8) = i8::try_from(delta) {
-                            let sop = match inst.op {
-                                Opcode::JLess => Opcode::JLess8,
-                                Opcode::JLessN => Opcode::JLessN8,
-                                Opcode::JLeN => Opcode::JLeN8,
-                                Opcode::JStrictEq => Opcode::JStrictEq8,
-                                Opcode::JStrictNeq => Opcode::JStrictNeq8,
-                                Opcode::IncAndJLessN => Opcode::IncAndJLessN8,
-                                Opcode::JStrictEqI8 => Opcode::JStrictEqI8_8,
-                                Opcode::JStrictNeqI8 => Opcode::JStrictNeqI8_8,
-                                Opcode::JTypeOf => Opcode::JTypeOf8,
-                                _ => unreachable!(),
-                            };
-                            inst.op = sop;
-                            inst.raw = vec![sop as u8, inst.raw[1], inst.raw[2], d8 as u8];
-                            changed = true;
-                        }
-                    }
-                    Opcode::IterNext => {
-                        if let Ok(d8) = i8::try_from(delta) {
-                            inst.op = Opcode::IterNext8;
-                            inst.raw = vec![
-                                Opcode::IterNext8 as u8,
-                                inst.raw[1],
-                                inst.raw[2],
-                                inst.raw[3],
-                                d8 as u8,
-                            ];
-                            changed = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        let mut new_code = Vec::with_capacity(new_pcs[insts.len()]);
-        for (i, inst) in insts.iter_mut().enumerate() {
-            if let Some(tidx) = inst.target_idx {
-                let delta = (new_pcs[tidx] as isize) - (new_pcs[i] as isize);
-                match inst.op {
-                    Opcode::Jmp8 => inst.raw[1] = (delta as i8) as u8,
-                    Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
-                        inst.raw[2] = (delta as i8) as u8;
-                    }
-                    Opcode::JLess8
-                    | Opcode::JLessN8
-                    | Opcode::JLeN8
-                    | Opcode::JStrictEq8
-                    | Opcode::JStrictNeq8
-                    | Opcode::IncAndJLessN8
-                    | Opcode::JStrictEqI8_8
-                    | Opcode::JStrictNeqI8_8
-                    | Opcode::JTypeOf8 => inst.raw[3] = (delta as i8) as u8,
-                    Opcode::IterNext8 => inst.raw[4] = (delta as i8) as u8,
-                    Opcode::Jmp => {
-                        inst.raw[1..3].copy_from_slice(&(delta as i16).to_le_bytes());
-                    }
-                    Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
-                        inst.raw[2..4].copy_from_slice(&(delta as i16).to_le_bytes());
-                    }
-                    Opcode::JLess
-                    | Opcode::JLessN
-                    | Opcode::JLeN
-                    | Opcode::JStrictEq
-                    | Opcode::JStrictNeq
-                    | Opcode::IncAndJLessN
-                    | Opcode::JStrictEqI8
-                    | Opcode::JStrictNeqI8
-                    | Opcode::JTypeOf => {
-                        inst.raw[3..5].copy_from_slice(&(delta as i16).to_le_bytes());
-                    }
-                    Opcode::IterNext => {
-                        inst.raw[4..6].copy_from_slice(&(delta as i16).to_le_bytes());
-                    }
-                    Opcode::Jmp32 => {
-                        inst.raw[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
-                    }
-                    _ => {}
-                }
-            }
-            new_code.extend_from_slice(&inst.raw);
-        }
-
-        let old_len = mb.funcs[fn_idx].code.len();
-        let new_len = new_code.len();
-        let map_pc = |old_p: u32| -> u32 {
-            let op = old_p as usize;
-            if op == old_len {
-                return new_len as u32;
-            }
-            if let Some(&idx) = old_pc_to_idx.get(&op) {
-                return new_pcs[idx] as u32;
-            }
-            let pos = insts.partition_point(|ins| ins.old_pc <= op);
-            if pos == 0 {
-                0
-            } else {
-                new_pcs[(pos - 1).min(insts.len() - 1)] as u32
-            }
-        };
-
-        for h in &mut mb.funcs[fn_idx].handlers {
-            h.try_start = map_pc(h.try_start);
-            h.try_end = map_pc(h.try_end);
-            h.handler_pc = map_pc(h.handler_pc);
-        }
-        if let Some(lines) = mb.func_lines.get_mut(fn_idx) {
-            for e in lines.iter_mut() {
-                e.pc = map_pc(e.pc);
-            }
-            lines.sort_by_key(|e| e.pc);
-            lines.dedup_by(|b, a| a.pc == b.pc && a.line == b.line && a.col == b.col);
-        }
-        mb.funcs[fn_idx].code = new_code;
+fn narrow_function(
+    func: &mut FuncBuild,
+    lines: Option<&mut Vec<LineEntry>>,
+    str_remap: &[u32],
+    obj_remap: &[u16],
+    arr_remap: &[u16],
+) {
+    let old_code = &func.code;
+    if old_code.is_empty() {
+        return;
     }
+    let mut old_pc_to_idx = vec![usize::MAX; old_code.len()];
+    let mut raw_insts: Vec<(usize, Opcode, Vec<u8>, Option<usize>)> = Vec::new();
+    let mut pc = 0usize;
+    while pc < old_code.len() {
+        let Ok(dec) = decode_inst(old_code, pc) else {
+            break;
+        };
+        let idx = raw_insts.len();
+        old_pc_to_idx[pc] = idx;
+        let target_pc = dec.op.jump_target();
+        raw_insts.push((
+            pc,
+            dec.opcode,
+            old_code[pc..pc + dec.len].to_vec(),
+            target_pc,
+        ));
+        pc += dec.len;
+    }
+    if pc != old_code.len() {
+        return;
+    }
+
+    let mut insts: Vec<ParsedInst> = Vec::with_capacity(raw_insts.len());
+    let mut ok = true;
+    for (old_pc, op, bytes, target_pc) in raw_insts {
+        let target_idx = match target_pc {
+            Some(tpc) => match old_pc_to_idx.get(tpc) {
+                Some(&ti) if ti != usize::MAX => Some(ti),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            },
+            None => None,
+        };
+        let (new_op, new_raw) =
+            narrow_non_branch(op, &bytes, str_remap, obj_remap, arr_remap);
+        insts.push(ParsedInst {
+            old_pc,
+            op: new_op,
+            raw: new_raw,
+            target_idx,
+        });
+    }
+    if !ok {
+        return;
+    }
+
+    let mut new_pcs = vec![0usize; insts.len() + 1];
+    loop {
+        let mut off = 0usize;
+        for (i, inst) in insts.iter().enumerate() {
+            new_pcs[i] = off;
+            off += inst.raw.len();
+        }
+        new_pcs[insts.len()] = off;
+
+        let mut changed = false;
+        for (i, inst) in insts.iter_mut().enumerate() {
+            let Some(tidx) = inst.target_idx else {
+                continue;
+            };
+            let delta = (new_pcs[tidx] as isize) - (new_pcs[i] as isize);
+            match inst.op {
+                Opcode::Jmp32 => {
+                    if let Ok(d8) = i8::try_from(delta) {
+                        inst.op = Opcode::Jmp8;
+                        inst.raw = vec![Opcode::Jmp8 as u8, d8 as u8];
+                        changed = true;
+                    } else if let Ok(d16) = i16::try_from(delta) {
+                        let [a, b] = d16.to_le_bytes();
+                        inst.op = Opcode::Jmp;
+                        inst.raw = vec![Opcode::Jmp as u8, a, b];
+                        changed = true;
+                    }
+                }
+                Opcode::Jmp => {
+                    if let Ok(d8) = i8::try_from(delta) {
+                        inst.op = Opcode::Jmp8;
+                        inst.raw = vec![Opcode::Jmp8 as u8, d8 as u8];
+                        changed = true;
+                    }
+                }
+                Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
+                    if let Ok(d8) = i8::try_from(delta) {
+                        let sop = match inst.op {
+                            Opcode::JTrue => Opcode::JTrue8,
+                            Opcode::JFalse => Opcode::JFalse8,
+                            Opcode::JNullish => Opcode::JNullish8,
+                            Opcode::JNotNullish => Opcode::JNotNullish8,
+                            _ => unreachable!(),
+                        };
+                        inst.op = sop;
+                        inst.raw = vec![sop as u8, inst.raw[1], d8 as u8];
+                        changed = true;
+                    }
+                }
+                Opcode::JLess
+                | Opcode::JLessN
+                | Opcode::JLeN
+                | Opcode::JStrictEq
+                | Opcode::JStrictNeq
+                | Opcode::IncAndJLessN
+                | Opcode::JStrictEqI8
+                | Opcode::JStrictNeqI8
+                | Opcode::JTypeOf => {
+                    if let Ok(d8) = i8::try_from(delta) {
+                        let sop = match inst.op {
+                            Opcode::JLess => Opcode::JLess8,
+                            Opcode::JLessN => Opcode::JLessN8,
+                            Opcode::JLeN => Opcode::JLeN8,
+                            Opcode::JStrictEq => Opcode::JStrictEq8,
+                            Opcode::JStrictNeq => Opcode::JStrictNeq8,
+                            Opcode::IncAndJLessN => Opcode::IncAndJLessN8,
+                            Opcode::JStrictEqI8 => Opcode::JStrictEqI8_8,
+                            Opcode::JStrictNeqI8 => Opcode::JStrictNeqI8_8,
+                            Opcode::JTypeOf => Opcode::JTypeOf8,
+                            _ => unreachable!(),
+                        };
+                        inst.op = sop;
+                        inst.raw = vec![sop as u8, inst.raw[1], inst.raw[2], d8 as u8];
+                        changed = true;
+                    }
+                }
+                Opcode::IterNext => {
+                    if let Ok(d8) = i8::try_from(delta) {
+                        inst.op = Opcode::IterNext8;
+                        inst.raw = vec![
+                            Opcode::IterNext8 as u8,
+                            inst.raw[1],
+                            inst.raw[2],
+                            inst.raw[3],
+                            d8 as u8,
+                        ];
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut new_code = Vec::with_capacity(new_pcs[insts.len()]);
+    for (i, inst) in insts.iter_mut().enumerate() {
+        if let Some(tidx) = inst.target_idx {
+            let delta = (new_pcs[tidx] as isize) - (new_pcs[i] as isize);
+            match inst.op {
+                Opcode::Jmp8 => inst.raw[1] = (delta as i8) as u8,
+                Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
+                    inst.raw[2] = (delta as i8) as u8;
+                }
+                Opcode::JLess8
+                | Opcode::JLessN8
+                | Opcode::JLeN8
+                | Opcode::JStrictEq8
+                | Opcode::JStrictNeq8
+                | Opcode::IncAndJLessN8
+                | Opcode::JStrictEqI8_8
+                | Opcode::JStrictNeqI8_8
+                | Opcode::JTypeOf8 => inst.raw[3] = (delta as i8) as u8,
+                Opcode::IterNext8 => inst.raw[4] = (delta as i8) as u8,
+                Opcode::Jmp => {
+                    inst.raw[1..3].copy_from_slice(&(delta as i16).to_le_bytes());
+                }
+                Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
+                    inst.raw[2..4].copy_from_slice(&(delta as i16).to_le_bytes());
+                }
+                Opcode::JLess
+                | Opcode::JLessN
+                | Opcode::JLeN
+                | Opcode::JStrictEq
+                | Opcode::JStrictNeq
+                | Opcode::IncAndJLessN
+                | Opcode::JStrictEqI8
+                | Opcode::JStrictNeqI8
+                | Opcode::JTypeOf => {
+                    inst.raw[3..5].copy_from_slice(&(delta as i16).to_le_bytes());
+                }
+                Opcode::IterNext => {
+                    inst.raw[4..6].copy_from_slice(&(delta as i16).to_le_bytes());
+                }
+                Opcode::Jmp32 => {
+                    inst.raw[1..5].copy_from_slice(&(delta as i32).to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+        new_code.extend_from_slice(&inst.raw);
+    }
+
+    let old_len = func.code.len();
+    let new_len = new_code.len();
+    let map_pc = |old_p: u32| -> u32 {
+        let op = old_p as usize;
+        if op == old_len {
+            return new_len as u32;
+        }
+        if let Some(&idx) = old_pc_to_idx.get(op).filter(|&&i| i != usize::MAX) {
+            return new_pcs[idx] as u32;
+        }
+        let pos = insts.partition_point(|ins| ins.old_pc <= op);
+        if pos == 0 {
+            0
+        } else {
+            new_pcs[(pos - 1).min(insts.len() - 1)] as u32
+        }
+    };
+
+    for h in &mut func.handlers {
+        h.try_start = map_pc(h.try_start);
+        h.try_end = map_pc(h.try_end);
+        h.handler_pc = map_pc(h.handler_pc);
+    }
+    if let Some(lines) = lines {
+        for e in lines.iter_mut() {
+            e.pc = map_pc(e.pc);
+        }
+        lines.sort_by_key(|e| e.pc);
+        lines.dedup_by(|b, a| a.pc == b.pc && a.line == b.line && a.col == b.col);
+    }
+    func.code = new_code;
 }
 
 fn narrow_non_branch(

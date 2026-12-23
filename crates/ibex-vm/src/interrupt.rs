@@ -155,6 +155,13 @@ impl crate::vm::Vm {
         }
     }
 
+    /// A host that can interrupt has asked for it. Code that defers to an ordinary
+    /// boundary tests this, not whether a handle exists: the CLI always installs one.
+    #[inline]
+    pub(crate) fn interrupt_requested(&self) -> bool {
+        self.interrupted_abort || self.poll_interrupt() != InterruptKind::None
+    }
+
     /// Check whether an uncatchable abort interrupt has been requested and latch `interrupted_abort`.
     #[inline(always)]
     pub(crate) fn check_interrupt_abort(&mut self) -> bool {

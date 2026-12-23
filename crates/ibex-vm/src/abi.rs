@@ -630,13 +630,23 @@ pub const DISPATCH_VERIFY_ERR: i32 = 4;
 
 /// Hot VM execution state passed by pointer into `dispatch.c`.
 /// 16-byte direct-mapped cache entry for `PrivateBrandGet(brand, target)` -> inline slot.
+/// `PrivateBrandInit` tags `brand_shape` with [`PrivBrandEntry::INIT`] and also needs `new_shape`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct PrivBrandEntry {
     pub brand_shape: u32,
     pub target_shape: u32,
     pub slot: u32,
-    pub pad: u32,
+    pub new_shape: u32,
+}
+
+impl PrivBrandEntry {
+    /// Shape IDs stay far below this bit, so a read never matches a tagged entry.
+    pub const INIT: u32 = 1 << 31;
+
+    pub fn index(brand_shape: u32, target_shape: u32) -> usize {
+        ((brand_shape.wrapping_mul(2654435761) ^ target_shape.wrapping_mul(40503)) & 63) as usize
+    }
 }
 
 /// 40-byte flat mirror of `BoundCallback::BoundFn` (0..=2 preset args) for C dispatch.

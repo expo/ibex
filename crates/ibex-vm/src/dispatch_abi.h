@@ -141,7 +141,7 @@ struct CallFrame {
 };
 
 typedef struct {
-    uint32_t brand_shape, target_shape, slot, pad;
+    uint32_t brand_shape, target_shape, slot, new_shape;
 } PrivBrandEntry;
 
 typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;

@@ -1099,6 +1099,8 @@ globalThis.__out = out.join("|");
     assert_all_modes(src, expected);
 }
 
+#[path = "perf_b1_regression/private_brands.rs"]
+mod private_brands;
 #[path = "perf_b1_regression/typed_views.rs"]
 mod typed_views;
 

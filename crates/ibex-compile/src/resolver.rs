@@ -34,7 +34,6 @@ use crate::{
         ModMeta, analyze_node_meta, build_node_plan, compute_live_modules, resolved_star_exports,
         validate_esm_graph,
     },
-    scope::Analysis,
 };
 /// Kind of import edge passed to [`ModuleResolver::resolve`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -701,7 +700,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             ));
         }
         let program = self.allocator.alloc(parsed.program);
-        if resolver.source_loader().is_some() && self.opts.limits.max_ast_depth >= 256 {
+        if self.opts.limits.max_ast_depth >= 256 {
             crate::limits::fold_string_chains(self.allocator, source, program);
         }
         let program: &'a Program<'a> = program;
@@ -1090,8 +1089,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let num_mods = live_nodes.len();
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
-        // Collect names while the semantic trees are still available.
-        // No second parse and no metadata in closed graphs.
+        // Collect names from the semantic trees, only for graphs with a loader.
         let resolutions = registration.map(|_| crate::modules_bundle::import_resolutions(&live_nodes));
         let hints = if registration.is_some() && has_cjs {
             live_nodes.iter().map(crate::cjs::export_hints).collect()
@@ -1112,12 +1110,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         // 4. Build Analysis for every ESM/CJS module (synthetic modules get 1 init function each).
-        let mut analyses: Vec<Option<Analysis<'a>>> = Vec::with_capacity(num_mods);
+        let mut inputs = Vec::with_capacity(num_mods);
+        let mut plan_error = None;
         let formats: Vec<ModuleFormat> = live_nodes.iter().map(|n| n.format).collect();
         for id in 0..num_mods {
             if matches!(formats[id], ModuleFormat::Esm | ModuleFormat::Cjs) {
                 let star_bindings = resolved_star_exports(&live_meta, id, &formats);
-                let mut plan = build_node_plan(
+                let plan = build_node_plan(
                     &live_nodes[id],
                     id,
                     num_mods,
@@ -1126,7 +1125,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &star_bindings,
                     &is_async,
                     &live_exports,
-                )?;
+                );
+                let mut plan = match plan {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        plan_error = Some(error);
+                        break;
+                    }
+                };
                 plan.source_loader = registration;
                 plan.retain_text = retain_text;
                 plan.cjs_wrapper = plan.is_cjs && registration.is_some()
@@ -1141,14 +1147,20 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
-                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new(), shared)?;
-                analysis.dynamic_import_hook = self.opts.dynamic_import_hook;
-                if formats[new_entry] == ModuleFormat::Cjs {
-                    analysis.cjs_main = Some(new_entry);
-                }
-                analyses.push(Some(analysis));
+                inputs.push(Some((prog, sem, plan)));
             } else {
-                analyses.push(None);
+                inputs.push(None);
+            }
+        }
+        // An error in an earlier module comes before a later module's plan error.
+        let mut analyses = crate::parallel::analyze(inputs, shared)?;
+        if let Some(error) = plan_error {
+            return Err(error);
+        }
+        for analysis in analyses.iter_mut().flatten() {
+            analysis.dynamic_import_hook = self.opts.dynamic_import_hook;
+            if formats[new_entry] == ModuleFormat::Cjs {
+                analysis.cjs_main = Some(new_entry);
             }
         }
         let bundle_max_ctor_arity = analyses
@@ -1282,6 +1294,30 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         // 8. Emit every surviving module and collect capability manifest entries.
         let mut cap_entries: Vec<(String, String)> = Vec::new();
         let mut merged_boundary = crate::BoundaryReport::default();
+        let lines: Vec<Option<LineIndex<'_>>> = live_nodes
+            .iter()
+            .enumerate()
+            .map(|(id, node)| {
+                if !matches!(node.format, ModuleFormat::Esm | ModuleFormat::Cjs) {
+                    return None;
+                }
+                let is_entry = id == new_entry;
+                let line_offset = if is_entry { self.opts.line_offset } else { 0 };
+                let given = self.opts.source_map.as_deref().filter(|_| is_entry);
+                let map = given.and_then(crate::sourcemap::SourceMapV3::parse).or_else(|| {
+                    // @ref LLP 0019.003#6-source-loader — runtime source maps
+                    // need generated positions even when a map is inline.
+                    (registration.is_none() && line_offset == 0)
+                        .then(|| crate::sourcemap::SourceMapV3::from_source_inline(node.source))
+                        .flatten()
+                });
+                let text = node.original.as_ref().map_or(node.source, |s| s.text);
+                let mut index = LineIndex::with_source_map_and_offset(text, map, line_offset);
+                index.original = node.original.as_ref();
+                Some(index)
+            })
+            .collect();
+        let mut lowered = crate::parallel::lower(&module, &pools, &analyses, &lines, &fn_bases, self.opts);
         for mod_idx in 0..num_mods {
             let node = &live_nodes[mod_idx];
             let file_str_id = (!self.opts.strip_debug_info).then(|| module.intern_string(&node.id));
@@ -1291,68 +1327,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             match node.format {
                 ModuleFormat::Unambiguous => unreachable!("syntax determined during load"),
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
-                    let sm = (mod_idx == new_entry)
-                        .then_some(self.opts.source_map.as_deref())
-                        .flatten()
-                        .and_then(crate::sourcemap::SourceMapV3::parse)
-                        .or_else(|| {
-                            // @ref LLP 0019.003#6-source-loader — runtime source maps
-                            // need generated positions even when a map is inline.
-                            if registration.is_some()
-                                || (mod_idx == new_entry && self.opts.line_offset != 0)
-                            {
-                                None
-                            } else {
-                                crate::sourcemap::SourceMapV3::from_source_inline(node.source)
-                            }
-                        });
-                    let line_offset = if mod_idx == new_entry {
-                        self.opts.line_offset
-                    } else {
-                        0
-                    };
-                    let text = node.original.as_ref().map_or(node.source, |s| s.text);
-                    let mut line_index = LineIndex::with_source_map_and_offset(text, sm, line_offset);
-                    line_index.original = node.original.as_ref();
+                    let line_index = lines[mod_idx].as_ref().unwrap();
                     let analysis = analyses[mod_idx].as_ref().unwrap();
                     if retain_text && let Some(host) = resolver.as_deref_mut() {
-                        let mut ranges = crate::debug_info::function_ranges(analysis, node.source);
-                        // Only actual comments can direct the loader to a map.
-                        // Keep a byte range into the already retained source.
-                        let comments = &node.program.unwrap().comments;
-                        let mut directive = comments.iter().rev().find_map(|comment| {
-                            let span = comment.span;
-                            let text = node.source.get(span.start as usize..span.end as usize)?;
-                            if !matches!(text.as_bytes().get(2), Some(b'#' | b'@')) {
-                                return None;
-                            }
-                            let url = crate::sourcemap::SourceMapV3::external_url(text)?;
-                            let start = span.start + text.find(url)? as u32;
-                            Some(start..start + url.len() as u32)
-                        });
-                        if let Some(original) = &node.original {
-                            for range in ranges.iter_mut().chain(&mut directive) {
-                                original.restore(range);
-                            }
-                        }
-                        let sloppy = if analysis.is_cjs && !analysis.strict_function(0) {
-                            (0..ranges.len())
-                                .map(|id| !analysis.strict_function(id as u16))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        if !sloppy.is_empty()
-                            || directive.is_some()
-                            || ranges.iter().any(|r| !r.is_empty())
-                        {
-                            host.record_function_sources(
-                                fn_base,
-                                text,
-                                ranges,
-                                directive,
-                                sloppy,
-                            );
+                        if let Some((ranges, directive, sloppy)) = crate::debug_info::function_sources(
+                            analysis,
+                            node.source,
+                            &node.program.unwrap().comments,
+                            node.original.as_ref(),
+                        ) {
+                            host.record_function_sources(fn_base, line_index.source, ranges, directive, sloppy);
                         }
                     }
                     let boundary_ctx = if self.opts.check_boundaries {
@@ -1360,7 +1344,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             crate::boundary_check::BoundaryCtx::from_program(
                                 prog,
                                 &node.id,
-                                &line_index,
+                                line_index,
                                 self.opts.boundary_cast_scope,
                             )
                         })
@@ -1369,15 +1353,23 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     };
                     for (local_id, unit) in analysis.functions.iter().enumerate() {
                         self.opts.check_cancelled(CancelPoint::Lower)?;
-                        let mut lower = Lower::new_with_base(
-                            &mut module,
-                            &mut pools,
-                            analysis,
-                            local_id as u16,
-                            fn_base,
-                        )?;
-                        lower.boundary = boundary_ctx.as_ref();
-                        let (function, lines) = lower.compile(*unit, &line_index)?;
+                        let ready = match &mut lowered {
+                            Some(lowered) => lowered.next(&mut module, &mut pools)?,
+                            None => None,
+                        };
+                        let (function, lines) = if let Some(ready) = ready {
+                            ready
+                        } else {
+                            let mut lower = Lower::new_with_base(
+                                &mut module,
+                                &mut pools,
+                                analysis,
+                                local_id as u16,
+                                fn_base,
+                            )?;
+                            lower.boundary = boundary_ctx.as_ref();
+                            lower.compile(*unit, line_index)?
+                        };
                         let actual_id = module.add_function(function);
                         debug_assert_eq!(actual_id, fn_base + local_id as u16);
                         if let Some(f_id) = file_str_id {
@@ -1479,10 +1471,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         module.optimize_layout();
         let bytes = module.finish();
         let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
-        for id in 0..view.header.num_functions {
+        let (verified, _) = ibex_bc::parallel::map(view.header.num_functions as usize, 512, || (), |(), id| {
             self.opts.check_cancelled(CancelPoint::Verify)?;
-            verify_function(&view, id).map_err(|e| CompileError::new(e.to_string()))?;
-        }
+            verify_function(&view, id as u32).map_err(|e| CompileError::new(e.to_string()))
+        });
+        verified.into_iter().try_for_each(|(_, result)| result)?;
         Ok((bytes, merged_boundary))
     }
 }

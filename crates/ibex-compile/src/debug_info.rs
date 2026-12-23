@@ -69,7 +69,7 @@ impl ScriptOffsets {
 ///
 /// @ref LLP 0016.000#22-entry-only-compileoptionsline_offset-cratesibex-compilesrclibrsdebug_inforslimitsrsresolverrs — entry-only line_offset
 pub(crate) struct LineIndex<'a> {
-    source: &'a str,
+    pub(crate) source: &'a str,
     pub(crate) original: Option<&'a crate::eval::Original<'a>>,
     line_starts: Vec<u32>,
     // (byte offset, one-based UTF-16 column) within long lines only.
@@ -185,6 +185,42 @@ impl<'a> LineIndex<'a> {
         let start = unit_span_start(unit, analysis)?;
         self.source_file_at(start)
     }
+}
+
+/// Function ranges, a source map directive and the sloppy functions of one module,
+/// or None when there is nothing for the loader to record.
+#[allow(clippy::type_complexity)]
+pub(crate) fn function_sources(
+    analysis: &Analysis<'_>,
+    source: &str,
+    comments: &[oxc_ast::Comment],
+    original: Option<&crate::eval::Original<'_>>,
+) -> Option<(Vec<std::ops::Range<u32>>, Option<std::ops::Range<u32>>, Vec<bool>)> {
+    let mut ranges = function_ranges(analysis, source);
+    // Only actual comments can direct the loader to a map.
+    // Keep a byte range into the already retained source.
+    let mut directive = comments.iter().rev().find_map(|comment| {
+        let span = comment.span;
+        let text = source.get(span.start as usize..span.end as usize)?;
+        if !matches!(text.as_bytes().get(2), Some(b'#' | b'@')) {
+            return None;
+        }
+        let url = SourceMapV3::external_url(text)?;
+        let start = span.start + text.find(url)? as u32;
+        Some(start..start + url.len() as u32)
+    });
+    if let Some(original) = original {
+        for range in ranges.iter_mut().chain(&mut directive) {
+            original.restore(range);
+        }
+    }
+    let sloppy = if analysis.is_cjs && !analysis.strict_function(0) {
+        (0..ranges.len()).map(|id| !analysis.strict_function(id as u16)).collect()
+    } else {
+        Vec::new()
+    };
+    (!sloppy.is_empty() || directive.is_some() || ranges.iter().any(|r| !r.is_empty()))
+        .then_some((ranges, directive, sloppy))
 }
 
 // @ref LLP 0019.003#6-source-loader — preserve original spelling, including comments.

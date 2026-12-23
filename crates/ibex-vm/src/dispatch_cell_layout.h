@@ -356,6 +356,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_ARRAY_FILL              48u
 #define BID_ARRAY_SHIFT             49u
 #define BID_ARRAY_SORT              50u
+#define BID_ARRAY_TO_SORTED         281u
 #define BID_STRING_CTOR             60u
 #define BID_STRING_FROM_CHAR_CODE   61u
 #define BID_STRING_SLICE            62u
@@ -451,7 +452,11 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_DECODE_URI_COMPONENT    323u
 #define BID_ARRAY_BUFFER_IS_VIEW    331u
 #define BID_STRING_LOCALE_COMPARE   382u
+#define BID_PRIVATE_BRAND_INIT      401u
 #define BID_PRIVATE_BRAND_GET       402u
+#define BID_PRIVATE_BRAND_HAS       403u
+/* Tags the brand shape of a cached initialization (lockstep with abi.rs). */
+#define PRIV_BRAND_INIT             0x80000000u
 #define BID_OBJECT_REST             407u
 #define BID_IS_FAST_ARRAY           408u
 #define BID_ITERATOR_NEXT           409u

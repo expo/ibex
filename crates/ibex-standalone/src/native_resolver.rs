@@ -1118,6 +1118,8 @@ pub(crate) fn compile_graph(
     let opts = CompileOptions {
         filename: entry_id,
         return_module_namespace,
+        dynamic_import_hook: matches!(resolver.mode, GraphMode::Closed { .. })
+            .then_some(crate::bundler::IMPORT_BUILTIN),
         limits,
         ..CompileOptions::default()
     };

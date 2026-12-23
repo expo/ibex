@@ -92,7 +92,8 @@ pub(crate) fn resolvers_with_conditions(
         extensions.retain(|ext| !matches!(ext.as_str(), ".mjs" | ".cjs" | ".mts"));
     }
     extensions.push(".node".into());
-    let cjs = Resolver::new(ResolveOptions {
+    // Both views of one operation see the same files. Share their metadata.
+    let cjs = esm.clone_with_options(ResolveOptions {
         // The live loader supplies the current search roots, even after
         // Module._initPaths(). Only the builder needs the startup list.
         node_path: !source && !crate::capabilities::restricted(),

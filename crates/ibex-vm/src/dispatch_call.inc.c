@@ -719,9 +719,15 @@
                 regs[dst] = ETAG_TRUE;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == BID_PRIVATE_BRAND_GET && argc == 2u) {
+        } else if ((bid == BID_PRIVATE_BRAND_GET || bid == BID_PRIVATE_BRAND_HAS) && argc == 2u) {
             uint64_t pbr;
             if (__builtin_expect(ibex_try_private_brand_get(vm, cage, regs[base], regs[base + 1], &pbr), 1)) {
+                regs[dst] = bid == BID_PRIVATE_BRAND_GET ? pbr : ETAG_TRUE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_PRIVATE_BRAND_INIT && argc == 2u) {
+            uint64_t pbr;
+            if (ibex_try_private_brand_init(vm, cage, regs[base], regs[base + 1], &pbr)) {
                 regs[dst] = pbr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }

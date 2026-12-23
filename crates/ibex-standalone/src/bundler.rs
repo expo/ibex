@@ -1,6 +1,7 @@
 //! Reusable TypeScript/JS bundler & profile auto-detector for `ibex` and embedders
 //! such as `exact tui build` (`LLP 0019`, `LLP 0019.001`).
 
+use crate::native_resolver::compile_cache::CompileCache;
 use crate::native_resolver::{
     CompiledIbxLeaf, GraphMode, IbxLinkMode, NativeCompileError, NativeCompileResult, compile_graph,
 };
@@ -171,13 +172,16 @@ fn compile_with_mode(
 ) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
+        let mut cache = matches!(graph_mode, GraphMode::Source { .. })
+            .then(CompileCache::host)
+            .flatten();
         match compile_graph(
             entry,
             return_module_namespace,
             ibx_mode,
             no_cache,
             graph_mode,
-            None,
+            cache.as_mut(),
         )? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -220,6 +224,7 @@ fn compile_with_mode(
         // Bun emits ESM even for a .cjs entry. Parse the output in module mode.
         filename: entry.with_extension("mjs").to_string_lossy().into_owned(),
         return_module_namespace,
+        dynamic_import_hook: Some(IMPORT_BUILTIN),
         limits: CompileLimits {
             max_source_bytes: 16 * 1024 * 1024,
             max_functions: 65_536,
@@ -248,6 +253,10 @@ fn compile_with_mode(
         ibx_leaves: Vec::new(),
     })
 }
+
+/// @ref LLP 0019.003#6-source-loader — the host function behind a computed
+/// `import()` in a closed program. It serves built-ins and rejects the rest.
+pub(crate) const IMPORT_BUILTIN: &str = "__ibex_import_builtin";
 
 /// Bundler selection mode for `ibex-build` and `exact-tui-build`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -420,7 +429,8 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:https", &["Agent","request","get","globalAgent","Server","createServer"]),
     ("node:module", &["Module","createRequire","builtinModules","isBuiltin","syncBuiltinESMExports","SourceMap","_nodeModulePaths",
         "_resolveFilename","_resolveLookupPaths","_findPath","_load","_initPaths","_extensions","_cache","globalPaths",
-        "findPackageJSON","findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules"]),
+        "findPackageJSON","findSourceMap","getSourceMapsSupport","setSourceMapsSupport","runMain","_preloadModules",
+        "constants","enableCompileCache","getCompileCacheDir","flushCompileCache"]),
     ("node:net", &["Server","Socket","Stream","SocketAddress","BlockList","createServer","createConnection","connect","isIP","isIPv4","isIPv6","getDefaultAutoSelectFamily","setDefaultAutoSelectFamily","getDefaultAutoSelectFamilyAttemptTimeout","setDefaultAutoSelectFamilyAttemptTimeout"]),
     ("node:os", &["constants","EOL","devNull","platform","arch","endianness","availableParallelism","homedir","tmpdir","hostname","type","cpus","machine","release","version","totalmem","freemem","uptime","loadavg","networkInterfaces","userInfo","getPriority","setPriority"]),
     ("node:path", PATH_EXPORTS),
@@ -517,8 +527,7 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> St
                 }
             }
             "node:module" => {
-                exports.extend(["registerHooks", "stripTypeScriptTypes", "constants", "enableCompileCache",
-                    "getCompileCacheDir", "flushCompileCache"]);
+                exports.extend(["registerHooks", "stripTypeScriptTypes"]);
                 if cfg!(feature = "workers") {
                     exports.push("register");
                 }

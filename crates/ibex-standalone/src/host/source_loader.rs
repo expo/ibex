@@ -95,6 +95,10 @@ pub fn install_command_loader(
 
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
     let command = matches!(kind, Entry::Command);
+    // The last payload is often still in a register at the next collection, so it is
+    // promoted and only a major GC frees it. Do not pay for one per large Buffer.
+    // @ref LLP 0026.001#22-lower-only-the-external_gc_bytes-floor-cratesibex-heapsrcgcrs-gc_snapshotrs — packaged apps keep the lower floor
+    vm.heap.set_external_gc_slack(4 * 1024 * 1024);
     let entry = if crate::capabilities::restricted() {
         std::path::absolute(entry)
     } else {
@@ -106,6 +110,11 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         }
         Err(error)
     }).map_err(|e| VmError::Thrown(e.to_string()))?;
+    if let Some(cache) = CompileCache::host() {
+        NativeState::ensure(vm)
+            .map_err(|_| VmError::Internal("cannot create native host state".into()))?
+            .compile_cache = Some(cache);
+    }
     let module = register_named_external_native(vm, "ibex-standalone/source", dispatch);
     let loader = alloc_external_native_fn(vm, "loadSourceFile", module, 0)
         .map_err(|_| VmError::OutOfMemory)?;

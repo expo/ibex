@@ -3,6 +3,7 @@
 export function init() {
   return function createEvents(context) {
     const apply = Reflect.apply;
+    const shape = Symbol("shapeMode");
     const capture = Symbol("kCapture");
     const rejection = Symbol.for("nodejs.rejection");
     const monitor = Symbol("events.errorMonitor");
@@ -19,7 +20,10 @@ export function init() {
     function EventEmitter(options) { EventEmitter.init.call(this,options); }
     EventEmitter.usingDomains = false;
     EventEmitter.init = function init(options) {
-      if (!Object.hasOwn(this,"_events") || !this._events) initEmitter(this);
+      // Streams preset their common names. Keep those keys, since deleting one
+      // costs every later lookup. A plain emitter drops names it no longer uses.
+      this[shape] = !!this._events && Object.hasOwn(this,"_events");
+      if (!this[shape]) initEmitter(this);
       // @ref LLP 0019.003#3-built-in-identity-and-discovery — only explicit
       // initialization resets zero. The first .on() may follow setMaxListeners(0).
       this._maxListeners = this._maxListeners || undefined;
@@ -129,8 +133,10 @@ export function init() {
         if (typeof list === "function") {
           if (list !== fn && list.listener !== fn) return this;
           removed = list.listener || list;
-          delete events[type];
           this._eventsCount--;
+          if (this[shape]) events[type] = undefined;
+          else if (!this._eventsCount) this._events = Object.create(null);
+          else delete events[type];
         } else {
           let i = list.length - 1;
           while (i >= 0 && list[i] !== fn && list[i].listener !== fn) i--;
@@ -149,14 +155,14 @@ export function init() {
               if (key !== "removeListener") this.removeAllListeners(key);
             this.removeAllListeners("removeListener");
           }
-          this._events = Object.create(null);
-          this._eventsCount = 0;
+          initEmitter(this);
+          this[shape] = false;
         } else if (this._events.removeListener) {
           const list = snapshot(this,type);
           for (let i = list.length - 1; i >= 0; i--) this.removeListener(type,list[i]);
         } else if (this._events[type]) {
-          delete this._events[type];
-          this._eventsCount--;
+          if (this._eventsCount === 1) { initEmitter(this); this[shape] = false; }
+          else { delete this._events[type]; this._eventsCount--; }
         }
         return this;
       },
@@ -170,7 +176,7 @@ export function init() {
         if (any) return list.length;
         return list.filter(fn => fn === listener || fn.listener === listener).length;
       },
-      eventNames() { return this._events ? Reflect.ownKeys(this._events) : []; },
+      eventNames() { return this._events ? Reflect.ownKeys(this._events).filter(name => this._events[name]) : []; },
       emit(type,...args) {
         if (type === "error" && this._events?.[monitor]) this.emit(monitor,...args);
         const list = this._events?.[type];

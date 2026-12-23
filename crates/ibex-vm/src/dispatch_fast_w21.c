@@ -11,7 +11,7 @@
 #include <math.h>
 #include <string.h>
 
-extern void ibex_slow_array_hof_charge(VmState *vm);
+extern void ibex_slow_array_hof_charge(VmState *vm, uint32_t units);
 
 extern int32_t ibex_dispatch_enter(
     VmState *vm,
@@ -442,14 +442,21 @@ static inline int sort_ascii_str_gt(const VmState *vm, const uint8_t *cage, uint
     return (c != 0) ? (c > 0) : (la > lb);
 }
 
+/* The first eight bytes, big-endian and zero-padded, order most pairs without reading a string. */
+typedef struct { uint64_t head; uint32_t sv; } SortStr;
+
+static inline int sort_str_gt(const VmState *vm, const uint8_t *cage, const SortStr *a, const SortStr *b) {
+    return a->head != b->head ? a->head > b->head : sort_ascii_str_gt(vm, cage, a->sv, b->sv);
+}
+
 /*
- * Pure-C default lexicographical sort for dense ASCII string arrays (`arr.sort()` with argc == 0).
+ * Pure-C default lexicographical sort for dense one-byte string arrays (`arr.sort()` with argc == 0).
  * Zero Rust FFI, zero callbacks, stable insertion + merge sort directly in the backing array.
  */
 static int try_array_sort_ascii_default(VmState *vm, uint8_t *cage, uint64_t arr_v, uint32_t alen, uint32_t st_off, uint64_t *out_res) {
-    if (alen > 512u) return 0;
-    const uint32_t *sp = (const uint32_t *)(cage + st_off + 16);
-    uint32_t buf_a[512], buf_b[512];
+    if (alen >= 1024u) return 0;
+    uint32_t *sp = (uint32_t *)(cage + st_off + 16);
+    SortStr buf_a[1024], buf_b[1024];
     for (uint32_t i = 0u; i < alen; i++) {
         uint32_t sv = sp[i];
         if ((sv & STAG_MASK) != STAG_STRING) return 0;
@@ -457,43 +464,46 @@ static int try_array_sort_ascii_default(VmState *vm, uint8_t *cage, uint64_t arr
         uint32_t sm; memcpy(&sm, s, 4);
         const uint8_t *sd; uint32_t sl, sb;
         if ((sm & FLAG_TWO_BYTE) != 0u || !str_raw_view(vm, cage, s, sm, &sd, &sl, &sb)) return 0;
-        buf_a[i] = sv;
+        uint64_t head = 0u;
+        if (sl >= 8u) memcpy(&head, sd, 8); else if (sl != 0u) memcpy(&head, sd, sl);
+        buf_a[i].head = __builtin_bswap64(head);
+        buf_a[i].sv = sv;
     }
     const uint32_t RUN = 16u;
     for (uint32_t start = 0u; start < alen; start += RUN) {
         uint32_t end = start + RUN;
         if (end > alen) end = alen;
         for (uint32_t i = start + 1u; i < end; i++) {
-            uint32_t key = buf_a[i];
+            SortStr key = buf_a[i];
             uint32_t j = i;
-            while (j > start && sort_ascii_str_gt(vm, cage, buf_a[j - 1u], key)) {
+            while (j > start && sort_str_gt(vm, cage, &buf_a[j - 1u], &key)) {
                 buf_a[j] = buf_a[j - 1u];
                 j--;
             }
             buf_a[j] = key;
         }
     }
-    uint32_t *src = buf_a, *dst = buf_b;
+    SortStr *src = buf_a, *dst = buf_b;
     for (uint32_t width = RUN; width < alen; width <<= 1) {
         for (uint32_t left = 0u; left < alen; left += (width << 1)) {
             uint32_t mid = left + width; if (mid > alen) mid = alen;
             uint32_t right = left + (width << 1); if (right > alen) right = alen;
             uint32_t i = left, j = mid, k = left;
             while (i < mid && j < right) {
-                dst[k++] = sort_ascii_str_gt(vm, cage, src[i], src[j]) ? src[j++] : src[i++];
+                dst[k++] = sort_str_gt(vm, cage, &src[i], &src[j]) ? src[j++] : src[i++];
             }
             while (i < mid) dst[k++] = src[i++];
             while (j < right) dst[k++] = src[j++];
         }
-        uint32_t *t = src; src = dst; dst = t;
+        SortStr *t = src; src = dst; dst = t;
     }
-    memcpy(cage + st_off + 16, src, (size_t)alen * 4u);
+    for (uint32_t i = 0u; i < alen; i++) sp[i] = src[i].sv;
     *out_res = arr_v;
     return 1;
 }
 
 /*
- * Pure-C stable insertion + bottom-up merge sort trampoline for `Array.prototype.sort(50)`.
+ * Pure-C stable insertion + bottom-up merge sort trampoline for `sort` and `toSorted`.
  * Eliminates Rust<->C FFI per comparison on dense `PackedDouble`/`PackedSmi` arrays (`len <= 4096`).
  * Returns: 0 = bail before running comparator, 1 = completed, 2 = threw/OOM/budget.
  */
@@ -502,6 +512,7 @@ int ibex_try_array_sort_fast(
     uint8_t *cage,
     CallFrame *fp,
     const uint8_t *ret_ip,
+    uint32_t nbid,
     uint64_t arr_v,
     const uint64_t *args,
     uint32_t argc,
@@ -511,8 +522,7 @@ int ibex_try_array_sort_fast(
     if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX || vm->gc_stress || argc > 1u, 0)) return 0;
     if (__builtin_expect((arr_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
 
-    uint32_t arr_off = (uint32_t)arr_v;
-    const uint8_t *ao = cage + arr_off;
+    const uint8_t *ao = cage + (uint32_t)arr_v;
     uint64_t ahdr; memcpy(&ahdr, ao, 8);
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
     uint32_t ek = ameta >> 16;
@@ -520,6 +530,19 @@ int ibex_try_array_sort_fast(
         || ek > 1u || alen > 4096u, 0)) return 0;
     uint32_t aprops; memcpy(&aprops, ao + 16, 4);
     if (__builtin_expect(aprops != 0u, 0)) return 0;
+
+    /* @ref LLP 0019.003#34-array-sorting — `toSorted` sorts a copy. Leave a bail's copy for the collector. */
+    if (nbid == BID_ARRAY_TO_SORTED) {
+        uint32_t from; memcpy(&from, ao + 12, 4);
+        if (alen <= 1u || from == 0u) return 0;
+        uint32_t from_len; memcpy(&from_len, cage + from + 8, 4);
+        if (alen > from_len) return 0;
+        uint32_t st, copy = ek == 0u ? alloc_nursery_dbl_arr(vm, cage, alen, &st) : alloc_nursery_sv_arr(vm, cage, alen, &st);
+        if (copy == 0u) return 0;
+        memcpy(cage + st + 16, cage + from + 16, (size_t)alen * (ek == 0u ? 8u : 4u));
+        arr_v = PTAG_OBJECT | (uint64_t)copy;
+        ao = cage + copy;
+    }
 
     if (argc == 0u || args[0] == ETAG_UNDEFINED) {
         if (alen <= 1u) { *out_res = arr_v; return 1; }
@@ -632,7 +655,7 @@ int ibex_try_array_sort_fast(
         vm->fp = hfp;
         vm->cur_ip = ret_ip;
         vm->fuel_budget_left = budget;
-        ibex_slow_array_hof_charge(vm);
+        ibex_slow_array_hof_charge(vm, 1024u);
         budget = vm->fuel_budget_left;
         if (vm->status != DISPATCH_OK) goto L_sort_err;
     }
@@ -903,11 +926,11 @@ uint64_t ibex_aot_call_native_or_hof(
                     return fres;
                 }
             }
-            if (ibex_is_array_hof(nbid) || nbid == BID_ARRAY_FIND_LAST || nbid == BID_ARRAY_FLAT_MAP || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || (nbid == BID_ARRAY_SORT && argc <= 1u)) {
+            if (ibex_is_array_hof(nbid) || nbid == BID_ARRAY_FIND_LAST || nbid == BID_ARRAY_FLAT_MAP || nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH || ((nbid == BID_ARRAY_SORT || nbid == BID_ARRAY_TO_SORTED) && argc <= 1u)) {
                 uint32_t budget = vm->fuel_budget_left;
                 uint64_t out_res = ETAG_UNDEFINED;
-                int k = (nbid == BID_ARRAY_SORT)
-                    ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, this_val, args, argc, &budget, &out_res)
+                int k = (nbid == BID_ARRAY_SORT || nbid == BID_ARRAY_TO_SORTED)
+                    ? ibex_try_array_sort_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)
                     : ((nbid == BID_SET_FOR_EACH || nbid == BID_MAP_FOR_EACH)
                         ? ibex_try_coll_foreach_fast(vm, cage, vm->fp, vm->cur_ip, nbid, this_val, args, argc, &budget, &out_res)
                         : ((nbid == BID_ARRAY_FLAT_MAP)

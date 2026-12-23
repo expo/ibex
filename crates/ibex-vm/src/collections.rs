@@ -535,7 +535,7 @@ pub(super) fn check_collection_kind(vm: &Vm, val: Value, expected: CellKind) -> 
 /// Live entry slots of a `Map` (key, value, key, value, …) or `Set` (key, key, …), in
 /// insertion order. Allocates nothing on the GC heap, so the values stay valid until the
 /// caller's next allocation.
-pub(crate) fn collection_entry_values(vm: &Vm, col_ptr: HeapPtr32, stride: usize) -> Vec<Value> {
+pub fn collection_entry_values(vm: &Vm, col_ptr: HeapPtr32, stride: usize) -> Vec<Value> {
     let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
     if entries.is_null() {
         return Vec::new();

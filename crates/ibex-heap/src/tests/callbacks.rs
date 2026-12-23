@@ -59,3 +59,29 @@ use super::*;
             assert_eq!((*heap.ptr_to_raw(roots.capture).cast::<BoxedDoubleCell>()).value, 42.5);
         }
     }
+
+#[test]
+fn a_reused_external_slot_belongs_only_to_its_new_owner() {
+    let mut heap = Heap::new(16 * 1024 * 1024).unwrap();
+    let mut roots = VecRoots(Vec::new());
+    for take in [false, true] {
+        let (id, _) = heap
+            .alloc_external(vec![1u8; 8].into_boxed_slice(), EPT_KIND_BUFFER)
+            .unwrap();
+        heap.register_young_external(id);
+        // Transferring a young buffer releases its slot before any collection.
+        if take {
+            assert_eq!(heap.take_external(id).as_deref(), Some(&[1u8; 8][..]));
+        } else {
+            heap.release_external(id);
+        }
+        // An old-generation owner is not visited by a minor collection.
+        let (reused, _) = heap
+            .alloc_external(vec![2u8; 8].into_boxed_slice(), EPT_KIND_BUFFER)
+            .unwrap();
+        assert_eq!(reused, id);
+        heap.collect_minor(&mut roots).unwrap();
+        assert_eq!(heap.external_slice(id), Some(&[2u8; 8][..]));
+        heap.release_external(id);
+    }
+}

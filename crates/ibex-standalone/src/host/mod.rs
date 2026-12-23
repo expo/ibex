@@ -49,6 +49,7 @@ pub mod proc_ops;
 #[cfg(windows)]
 mod windows_console;
 mod time_zone;
+mod plain;
 mod strings;
 mod values;
 pub(crate) use values::{alloc_str_array, alloc_str_val, alloc_u8_array, extract_bytes, set_prop, throw_errno, throw_io};
@@ -680,7 +681,9 @@ fn run_shim_init(vm: &mut Vm, ibc: &[u8], args: &[Value]) -> Result<Value, VmErr
         }
     };
 
-    let ns = match vm.run_module(decoded) {
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — build.rs verified
+    // this shim. SAFETY: `ibc` is that payload, embedded in the executable.
+    let ns = match unsafe { vm.run_preverified_module(decoded) } {
         Ok(v) => v,
         Err(e) => {
             if let Some(b) = base {
@@ -1050,6 +1053,7 @@ fn install_cli_host_inner(
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
     ops.extend_from_slice(bytes::OPS);
+    ops.extend_from_slice(plain::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));

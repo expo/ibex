@@ -285,7 +285,13 @@ export function init(host, handle) {
       return desc.enumerable ? name : "["+name+"]";
     }
 
+    const names = new Map();
     function constructorName(proto) {
+      let name = names.get(proto);
+      if (name === undefined && !names.has(proto)) names.set(proto,name = findName(proto));
+      return name;
+    }
+    function findName(proto) {
       for (let p = proto, n = 0; p && n < 32; p = Object.getPrototypeOf(p), n++) {
         if (host.isProxy(p)) break;
         const ctor = Object.getOwnPropertyDescriptor(p,"constructor")?.value;
@@ -471,45 +477,54 @@ export function init(host, handle) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
-    if (args.length === 0) return "";
-    let i = 0;
-    const separate = opts.numericSeparator ?? defaults.numericSeparator;
-    const parts = [];
+    const {length} = args;
+    if (length === 0) return "";
+    let i = 0, text = "";
     if (typeof args[0] === "string") {
       const first = args[i++];
-      if (args.length === 1) return first;
-      parts.push(first.replace(/%[sdifjoOc%]/g, token => {
-        if (token === "%%") return "%";
-        if (i >= args.length) return token;
-        const v = args[i++];
-        if (token === "%c") return "";
-        if (token === "%j") {
-          try { return String(JSON.stringify(v)); }
-          catch (err) {
-            if (err instanceof TypeError && /circular|cyclic/i.test(err.message)) return "[Circular]";
-            throw err;
-          }
+      if (length === 1) return first;
+      const separate = opts.numericSeparator ?? defaults.numericSeparator;
+      let start = 0;
+      for (let at = first.indexOf("%"); at >= 0; at = first.indexOf("%",at)) {
+        const kind = first[at+1];
+        const part = kind === "%" ? "%" : i < length && kind !== undefined && "sdifjoOc".includes(kind) ?
+          conversion(kind,args[i++],opts,separate) : undefined;
+        if (part === undefined) at++;
+        else {
+          text += first.slice(start,at)+part;
+          start = at += 2;
         }
-        if (token === "%o") return utilInspect(v, { ...opts, showHidden:true, showProxy:true, depth:4 });
-        if (token === "%O") return utilInspect(v, opts);
-        if (token === "%s") {
-          if (v !== null && typeof v === "object") {
-            if (hasConversion(v, Symbol.toPrimitive) || hasConversion(v, "toString")) return String(v);
-            return utilInspect(v, { ...opts, colors: false, depth: 0 });
-          }
-          if (typeof v === "number" || typeof v === "bigint") return numeric(v,separate);
-          return String(v);
-        }
-        if (typeof v === "symbol") return "NaN";
-        if (typeof v === "bigint" && token !== "%f") return numeric(v,separate);
-        const n = token === "%d" ? Number(v) : token === "%i" ? parseInt(v) : parseFloat(v);
-        return numeric(n,separate);
-      }));
+      }
+      text += start ? first.slice(start) : first;
     }
-    for (; i < args.length; i++) {
-      parts.push(typeof args[i] === "string" ? args[i] : utilInspect(args[i], opts));
+    for (; i < length; i++) {
+      if (i) text += " ";
+      text += typeof args[i] === "string" ? args[i] : utilInspect(args[i], opts);
     }
-    return parts.join(" ");
+    return text;
+  }
+  function conversion(kind, v, opts, separate) {
+    if (kind === "c") return "";
+    if (kind === "j") {
+      try { return String(JSON.stringify(v)); }
+      catch (err) {
+        if (err instanceof TypeError && /circular|cyclic/i.test(err.message)) return "[Circular]";
+        throw err;
+      }
+    }
+    if (kind === "o") return utilInspect(v, { ...opts, showHidden:true, showProxy:true, depth:4 });
+    if (kind === "O") return utilInspect(v, opts);
+    if (kind === "s") {
+      if (v !== null && typeof v === "object") {
+        if (hasConversion(v, Symbol.toPrimitive) || hasConversion(v, "toString")) return String(v);
+        return utilInspect(v, { ...opts, colors: false, depth: 0 });
+      }
+      if (typeof v === "number" || typeof v === "bigint") return numeric(v,separate);
+      return String(v);
+    }
+    if (typeof v === "symbol") return "NaN";
+    if (typeof v === "bigint" && kind !== "f") return numeric(v,separate);
+    return numeric(kind === "d" ? Number(v) : kind === "i" ? parseInt(v) : parseFloat(v),separate);
   }
   ctx.formatters = {utilInspect, utilFormat, formatWithOptions, stripVTControlCharacters, styleText};
 

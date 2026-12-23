@@ -9,7 +9,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     Object.getOwnPropertyDescriptor(CryptoKey.prototype,"type").get;
   const { isDeepStrictEqual, collectionKind } = comparisons;
   const { viewType } = handle._ctx;
-  const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
+  const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync, streamError } = handle._ctx;
 
   const eventTypeError = what => Object.assign(new TypeError("Invalid " + what), {code:"ERR_INVALID_ARG_TYPE"});
   if (listenerAccess) {
@@ -687,6 +687,18 @@ export function init(host, handle, listenerAccess, comparisons) {
           if (stream.readableFlowing === null) stream.readableFlowing = false;
           stream.on("readable",wake);
         }
+        // A ready chunk needs no queued request, and settles in the same turn.
+        if (!pulling && !done && !waiting.length && !stream.destroyed) {
+          const value = stream.read();
+          if (value !== null) {
+            pulling = true;
+            return Promise.resolve(value).then(item => {
+              pulling = false;
+              if (waiting.length) wake();
+              return {value:item,done:false};
+            },err => { pulling = false; close(); throw err; });
+          }
+        }
         return new Promise((resolve,reject) => {
           waiting.push({resolve,reject});
           wake();
@@ -700,55 +712,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   Object.defineProperty(Readable.prototype,Symbol.asyncIterator,{
     value() { return iterator.call(this); }, writable:true,configurable:true,
   });
-  Readable.from = function (iterable, opts) {
-    if (typeof iterable === "string" || Buffer.isBuffer(iterable))
-      return new Readable({objectMode:true,...opts,read() { this.push(iterable); this.push(null); }});
-    const asyncMethod = iterable?.[Symbol.asyncIterator];
-    const method = asyncMethod ?? iterable?.[Symbol.iterator];
-    if (typeof method !== "function") throw argumentTypeError("iterable","Iterable",iterable);
-    const it = method.call(iterable);
-    let exhausted = false, pulling = false;
-    async function release(err) {
-      if (err && typeof it.throw === "function") {
-        const result = await it.throw(err);
-        await result.value;
-        if (result.done) return;
-      }
-      if (typeof it.return === "function") await (await it.return()).value;
-    }
-    return new Readable({
-      objectMode:true,highWaterMark:1,...opts,
-      async read() {
-        if (pulling) return;
-        pulling = true;
-        try {
-          // @ref LLP 0019.003#47-node-and-web-streams — synchronous
-          // iterators can fill the current read before it returns.
-          while (!this.destroyed) {
-            const step = asyncMethod ? await it.next() : it.next();
-            if (step.done) { exhausted = true; this.push(null); break; }
-            let value = step.value;
-            if (!asyncMethod && typeof value?.then === "function") value = await value;
-            if (value === null) throw streamError(TypeError,"ERR_STREAM_NULL_VALUES","May not write null values to stream");
-            if (this.destroyed || !this.push(value)) break;
-          }
-        } catch (err) { this.destroy(err); }
-        finally { pulling = false; }
-      },
-      destroy(err,done) {
-        if (exhausted) done(err);
-        else release(err).then(() => done(err),done);
-      }
-    });
-  };
-
   // --- node:stream/promises & node:stream/web ---
-  function streamError(Type,code,message) {
-    const e = new Type(message);
-    e.code = code;
-    Object.defineProperty(e,"toString",{value() { return this.name + " [" + this.code + "]: " + this.message; }});
-    return e;
-  }
   function prematureClose() {
     return streamError(Error,"ERR_STREAM_PREMATURE_CLOSE","Premature close");
   }
@@ -1365,6 +1329,23 @@ export function init(host, handle, listenerAccess, comparisons) {
     return handle._ctx.modules[id.startsWith("node:") ? id : "node:" + id];
   }
   proc.getBuiltinModule = getBuiltinModule;
+  // @ref LLP 0019.003#6-source-loader — a closed program can compute the name of
+  // a built-in, but nothing else. Reject other names without touching files.
+  const builtinNamespaces = {__proto__:null};
+  Object.defineProperty(globalThis,"__ibex_import_builtin",{value:async (_importer,specifier) => {
+    const spec = String(specifier);
+    if (!isBuiltin(spec))
+      throw new TypeError("dynamic runtime module loading is disabled in capability-safe mode");
+    const id = spec.startsWith("node:") ? spec : "node:" + spec;
+    return builtinNamespaces[id] ??= builtinNamespace(getBuiltinModule(id));
+  }});
+  function builtinNamespace(value) {
+    const ns = Object.create(null,{[Symbol.toStringTag]:{value:"Module"}});
+    const names = Object.keys(value).filter(name => name !== "default");
+    for (const name of [...names,"default"].sort())
+      Object.defineProperty(ns,name,{enumerable:true,get:name === "default" ? () => value : () => value[name]});
+    return Object.preventExtensions(ns);
+  }
 
   function createRequire(baseUrl) {
     const basePath = baseUrl
@@ -1482,6 +1463,15 @@ export function init(host, handle, listenerAccess, comparisons) {
     return nodeModulePaths(pathResolve(dir));
   };
   Object.assign(Module, { Module, createRequire, isBuiltin, syncBuiltinESMExports:handle._ctx.syncBuiltinESMExports });
+  // @ref LLP 0019.003#6-source-loader — a closed program has no source left to
+  // compile. The source loader replaces these functions.
+  const compileCacheStatus = Object.freeze({__proto__:null,FAILED:0,ENABLED:1,ALREADY_ENABLED:2,DISABLED:3});
+  Object.assign(Module, {
+    constants:Object.freeze({__proto__:null,compileCacheStatus}),
+    enableCompileCache() { return {status:compileCacheStatus.DISABLED,message:"The program is already compiled"}; },
+    getCompileCacheDir() {},
+    flushCompileCache() {},
+  });
   if (handle._ctx.standalone) Module.findPackageJSON = handle._ctx.findPackageJSON;
   modules["node:module"] = Module;
   // Optional shims have already registered. Freeze the name table, keeping exports mutable.

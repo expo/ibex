@@ -68,6 +68,16 @@
         else words[2] += UINT64_C(1) << 32;
         goto L_general_wide;
     }
+    /* @ref LLP 0001#8 — charge the getter's entry tick. */
+    L_wide_export: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        if (budget > 1u && known_export_read(vm, cage, fp, regs, ip, ics[ip[5]].entries, words)) {
+            --budget;
+            NEXT_AT(ip + OP_LEN_GET_BY_ID);
+        }
+        words[0] = (uintptr_t)&&L_general_wide;
+        goto L_general_wide;
+    }
     L_general_wide: {
         FIELD_HEADER(OP_LEN_GET_BY_ID);
         goto L_get_by_id_body;
@@ -143,6 +153,12 @@
     READ_WAY(PIC_PROTO_INLINE)
     READ_WAY(PIC_PROTO_OVERFLOW)
 #undef READ_WAY
+    L_read_export: {
+        if (budget <= 1u || !known_export_read(vm, cage, fp, regs, ip, ics[ip[4]].entries, dispatch_words(jt, ip)))
+            goto L_training_read;
+        --budget;
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+    }
     L_promoted_read: {
         Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }

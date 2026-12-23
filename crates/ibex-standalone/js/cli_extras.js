@@ -123,6 +123,8 @@ export function init(host, handle) {
         : new Uint8Array(data);
     }
     function timingSafeEqual(a, b) {
+      const equal = host.cryptoTimingSafeEqual(a,b,true);
+      if (equal !== undefined) return equal;
       if (!bufferSource(a) || !bufferSource(b)) {
         const name = !bufferSource(a) ? "buf1" : "buf2";
         throw Object.assign(new TypeError('The "' + name +
@@ -573,6 +575,11 @@ export function init(host, handle) {
         throw valueError("The argument 'encoding' is invalid for data of length " + data.length + ". Received 'hex'");
       return handle._ctx.encodeString(data,enc && Buffer.isEncoding(enc) ? enc : undefined);
     }
+    // The host encodes a short UTF-8 string itself.
+    function digestInput(data, enc) {
+      return typeof data === "string" && (enc === undefined || enc === "utf8") && data.length <= 65536 ?
+        data : inputBytes(data,enc);
+    }
     function asBuffer(raw) { return Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength); }
     // @ref LLP 0019.003#32-binary-data — each digest result owns a fresh
     // exact view. Keep asBuffer for state that may still be referenced.
@@ -588,7 +595,7 @@ export function init(host, handle) {
       if (typeof enc !== "string") throw invalid("outputEncoding", "string", enc);
       if (enc && enc !== "hex" && enc !== "buffer" && !Buffer.isEncoding(enc))
         throw valueError("The argument 'outputEncoding' is invalid. Received '" + enc + "'");
-      const result = digestResult(host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true), enc === "hex"));
+      const result = digestResult(host.cryptoHash(alg, digestInput(data), digestLength(alg,options,true), enc === "hex"));
       return typeof result === "string" || enc === "buffer" ? result : result.toString(enc || "utf8");
     }
 
@@ -600,7 +607,23 @@ export function init(host, handle) {
     function finalized() {
       return Object.assign(new Error("Digest already called"), {code:"ERR_CRYPTO_HASH_FINALIZED"});
     }
+    // Most digests have one short input. Hold it until something needs the
+    // incremental state, so that digest() can make a single host call.
+    function advance(stream, state) {
+      const {first} = state;
+      state.fresh = false;
+      state.id = state.hmac ? host.cryptoHashOpen(state.alg,state.key) : host.cryptoHashOpen(state.alg);
+      cleanup?.register(stream,state.id,stream);
+      state.first = state.key = undefined;
+      if (first !== undefined) host.cryptoHashUpdate(state.id,first);
+    }
     function close(stream, state, len, hex = false) {
+      if (state.fresh) {
+        const {first, key} = state;
+        state.fresh = false;
+        state.first = state.key = undefined;
+        return len === undefined ? undefined : digestResult(host.cryptoHash(state.alg,first ?? "",len,hex,key));
+      }
       const id = state.id;
       state.id = undefined;
       cleanup?.unregister(stream);
@@ -609,20 +632,60 @@ export function init(host, handle) {
         return digestResult(host.cryptoHashFinish(id,len,hex));
       }
     }
+    // @ref LLP 0019.003#47-node-and-web-streams — like Node, build the
+    // stream half of a hash or cipher when something first uses it.
+    function streamOnDemand(proto, states) {
+      let ready = false;
+      return (stream, state, options) => {
+        if (!ready) {
+          ready = true;
+          for (const name of Reflect.ownKeys(new Transform()))
+            Object.defineProperty(proto,name,{
+              configurable:true,
+              get() {
+                const own = states.get(this);
+                if (!own?.idle) return undefined;
+                own.idle = false;
+                return handle._ctx.initTransform(this)[name];
+              },
+              set(value) {
+                const own = states.get(this);
+                if (own?.idle) {
+                  own.idle = false;
+                  handle._ctx.initTransform(this);
+                }
+                Object.defineProperty(this,name,{value,writable:true,enumerable:true,configurable:true});
+              },
+            });
+        }
+        states.set(stream,state);
+        stream._options = options;
+        if (options && typeof options === "object") handle._ctx.initTransform(stream,options);
+        else state.idle = true;
+      };
+    }
     class DigestStream extends Transform {
       update(data, encoding) {
         const state = states.get(this);
         if (state.done) throw finalized();
-        if (state.id === undefined)
+        if (!state.fresh && state.id === undefined)
           throw Object.assign(new Error("Hash update failed"), {code:"ERR_CRYPTO_HASH_UPDATE_FAILED"});
-        host.cryptoHashUpdate(state.id, inputBytes(data, encoding));
+        const input = digestInput(data,encoding);
+        if (state.fresh) {
+          if (state.first === undefined && input.length <= 4096) {
+            state.first = typeof data === "string" ? input : new Uint8Array(input);
+            return this;
+          }
+          advance(this,state);
+        }
+        host.cryptoHashUpdate(state.id,input);
         return this;
       }
       digest(encoding) {
         const state = states.get(this);
         if (state.done && !state.hmac) throw finalized();
         const enc = encoding && String(encoding);
-        const result = state.id !== undefined ? close(this,state,state.length,enc === "hex") : state.result ?? Buffer.alloc(0);
+        const result = state.fresh || state.id !== undefined ? close(this,state,state.length,enc === "hex") : state.result ?? Buffer.alloc(0);
         state.done = true;
         state.result = undefined;
         if (typeof result === "string") return result;
@@ -635,7 +698,7 @@ export function init(host, handle) {
       }
       _flush(done) {
         const state = states.get(this);
-        if (state.id === undefined) return done(finalized());
+        if (!state.fresh && state.id === undefined) return done(finalized());
         let result;
         try {
           result = close(this,state,state.length);
@@ -646,20 +709,23 @@ export function init(host, handle) {
       }
       _destroy(err, done) {
         const state = states.get(this);
-        if (state?.id !== undefined) close(this,state);
+        if (state?.fresh || state?.id !== undefined) close(this,state);
         done(err);
       }
     }
 
+    const digestStream = streamOnDemand(DigestStream.prototype,states);
     function open(proto, alg, options, key, original) {
       const hmac = key !== undefined;
       const length = hmac ? sizes[alg] : digestLength(alg, options, false);
       const stream = Object.create(proto);
-      handle._ctx.initTransform(stream,options && typeof options === "object" ? options : undefined);
-      const id = original ? host.cryptoHashCopy(original.id) :
-        hmac ? host.cryptoHashOpen(alg,key) : host.cryptoHashOpen(alg);
-      states.set(stream, {alg, id, hmac, length, done:false});
-      cleanup?.register(stream,id,stream);
+      const state = {alg, id:undefined, hmac, length, done:false, idle:false, fresh:true, first:original?.first, key};
+      digestStream(stream,state,options);
+      if (original && !original.fresh) {
+        state.fresh = false;
+        state.id = host.cryptoHashCopy(original.id);
+        cleanup?.register(stream,state.id,stream);
+      }
       return stream;
     }
     function createHash(name, options) {
@@ -684,7 +750,7 @@ export function init(host, handle) {
     }
     Hash.prototype.copy = function copy(options) {
       const state = states.get(this);
-      if (state.id === undefined) throw finalized();
+      if (!state.fresh && state.id === undefined) throw finalized();
       return open(Hash.prototype,state.alg,options,undefined,state);
     };
 
@@ -1005,9 +1071,9 @@ export function init(host, handle) {
       const length = cipherLength("authTagLength",options?.authTagLength ?? 16);
       if (gcm && ![4,8,12,13,14,15,16].includes(length)) throw invalidTag(length);
       const stream = Object.create(proto);
-      handle._ctx.initTransform(stream,options && typeof options === "object" ? options : undefined);
-      const id = host.cryptoCipherOpen(info.mode,raw,vector,decrypt,length);
-      cipherStates.set(stream,{id,gcm,decrypt,length,padding:true,started:false});
+      const state = {id:undefined,gcm,decrypt,length,padding:true,started:false,idle:false};
+      cipherStream(stream,state,options);
+      const id = state.id = host.cryptoCipherOpen(info.mode,raw,vector,decrypt,length);
       releaseCipher?.register(stream,id,stream);
       return stream;
     }
@@ -1093,6 +1159,7 @@ export function init(host, handle) {
         done(err);
       }
     }
+    const cipherStream = streamOnDemand(CipherStream.prototype,cipherStates);
     function Cipheriv(name,key,iv,options) {
       return openCipher(new.target?.prototype ?? Cipheriv.prototype,false,name,key,iv,options);
     }

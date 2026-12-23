@@ -336,6 +336,7 @@ export function init(host, handle) {
     environment = initial.environment;
     Object.assign(api,{threadId,isMainThread:false,parentPort:initial.parentPort,
       workerData:initial.workerData,threadName:initial.name});
+    handle._ctx.followDirectory();
     if (initial.io) stdio(initial.io,proc,true,initial.stdin);
     if (initial.internal) {
       handle._ctx.loaderPort = initial.parentPort;

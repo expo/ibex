@@ -53,8 +53,7 @@ pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fa
 const GROWTH_FLOOR: u32 = 640 * 1024 * 1024;
 pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
 /// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
-/// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
-/// stop-the-world major GC sweeps on transient 64 KiB HTTP chunks during live JSON/Markdown work.
+/// `2 MiB` keeps streaming tabs under budget without a major GC per few 64 KiB HTTP chunks.
 pub const MIN_EXTERNAL_GC_BYTES: usize = 2 * 1024 * 1024;
 const POISON_BYTE: u8 = 0xDE;
 
@@ -120,6 +119,7 @@ pub struct Heap {
     pub(crate) young_externals: Vec<u32>,
     pub(crate) external_gc_threshold: usize,
     pub(crate) external_gc_bytes: usize,
+    pub(crate) external_gc_slack: usize,
     pub(crate) external_bytes: usize,
     /// Monotonic count of owned external payload bytes allocated over the heap's lifetime (`LLP 0026.001` §2.3).
     pub(crate) cumulative_external_alloc_bytes: u64,
@@ -259,6 +259,7 @@ impl Heap {
             young_externals: Vec::new(),
             external_gc_threshold: 4096,
             external_gc_bytes: (layout.max_heap_bytes / 2).min(MIN_EXTERNAL_GC_BYTES),
+            external_gc_slack: 0,
             external_bytes: 0,
             cumulative_external_alloc_bytes: 0,
             shared_external_bytes: 0,

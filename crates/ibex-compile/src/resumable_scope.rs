@@ -10,6 +10,7 @@ use oxc_semantic::SymbolId;
 
 use crate::{
     Result,
+    pool::{FxHashMap, FxHashSet},
     scope::{
         Analysis, AsyncGenHelpers, AsyncHelpers, GenHelpers, ResumableInfo, ResumableKind, SynthId,
         Unit,
@@ -156,6 +157,7 @@ impl<'a> Analysis<'a> {
         let mut has_gen = false;
         let mut has_async = false;
         let mut has_async_gen = false;
+        let owned = self.symbols_by_owner();
         for (outer_id, kind, defer_params) in found {
             // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — no user code resumes after completion or a terminal await.
             if kind == ResumableKind::Async
@@ -195,14 +197,7 @@ impl<'a> Analysis<'a> {
             );
             // Every local symbol owned by a resumable function must be cell-backed so
             // it persists across suspensions and is shared with the driver closure.
-            let owned_syms: Vec<SymbolId> = self
-                .owners
-                .iter()
-                .filter_map(|(&sym, &owner)| (owner == outer_id).then_some(sym))
-                .collect();
-            for sym in owned_syms {
-                self.captured.insert(sym);
-            }
+            self.captured.extend(&owned[outer_id as usize]);
             self.add_synth(SynthId::ResumableState(outer_id), outer_id, true);
             if needs_spill {
                 self.add_synth(SynthId::ResumableSpill(outer_id), outer_id, false);
@@ -288,25 +283,41 @@ impl<'a> Analysis<'a> {
         Ok(())
     }
 
+    /// Symbols of each function in ID order.
+    fn symbols_by_owner(&self) -> Vec<Vec<SymbolId>> {
+        let mut owned = vec![Vec::new(); self.functions.len()];
+        for symbol in self.scoping.symbol_ids() {
+            if let Some(&owner) = self.owners.get(&symbol) {
+                owned[owner as usize].push(symbol);
+            }
+        }
+        owned
+    }
+
     pub(crate) fn finalize_resumables(&mut self) {
         let mut pairs: Vec<(u16, ResumableInfo)> =
             self.resumable.iter().map(|(&k, &v)| (k, v)).collect();
         pairs.sort_by_key(|(k, _)| *k);
+        if pairs.is_empty() {
+            return;
+        }
+        let owned = self.symbols_by_owner();
+        let mut captors = FxHashMap::<SymbolId, Vec<u16>>::default();
+        for (id, symbols) in self.upvalues.iter().enumerate() {
+            for &symbol in symbols {
+                captors.entry(symbol).or_default().push(id as u16);
+            }
+        }
         for (outer_id, info) in pairs {
             let driver_id = info.driver_id;
             // Forward outer's symbol upvalues + all symbols owned by outer.
             let mut driver_uvs = self.upvalues[outer_id as usize].clone();
-            let mut owned_syms: Vec<SymbolId> = self
-                .owners
-                .iter()
-                .filter_map(|(&sym, &owner)| (owner == outer_id).then_some(sym))
-                .collect();
-            owned_syms.sort_unstable();
-            for &sym in &owned_syms {
+            let inherited: FxHashSet<SymbolId> = driver_uvs.iter().copied().collect();
+            for &sym in &owned[outer_id as usize] {
                 if self.is_elided_const(sym) {
                     continue;
                 }
-                if !driver_uvs.contains(&sym) {
+                if !inherited.contains(&sym) {
                     driver_uvs.push(sym);
                 }
                 // Each block, loop or catch binding owned by a resumable function that is
@@ -316,14 +327,15 @@ impl<'a> Analysis<'a> {
                 // Preserve that representation across suspension and nested captures.
                 if !self.self_bindings.contains(&sym)
                     && self.fresh_on_scope_entry(sym)
-                    && self.upvalues.iter().enumerate().any(|(fid, uvs)| {
-                        fid != outer_id as usize
-                            && fid != driver_id as usize
-                            && uvs.contains(&sym)
-                    })
+                    && captors
+                        .get(&sym)
+                        .is_some_and(|ids| ids.iter().any(|&id| id != outer_id && id != driver_id))
                 {
                     self.resumable_boxed_lets.insert(sym);
                 }
+            }
+            for &symbol in &driver_uvs {
+                captors.entry(symbol).or_default().push(driver_id);
             }
             self.upvalues[driver_id as usize] = driver_uvs;
 

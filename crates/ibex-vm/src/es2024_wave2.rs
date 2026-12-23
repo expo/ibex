@@ -594,6 +594,16 @@ pub(crate) fn builtin_array_concat(
                     .vm()
                     .make_type_error("Array length exceeds 2^53 - 1"));
             }
+            let (target, source) = (scope.get(h_out), scope.get(h_e));
+            let vm = scope.vm();
+            let dst = vm.push_root(target);
+            let src = vm.push_root(source);
+            let copied = crate::array_bulk::concat(vm, dst, src, n);
+            vm.pop_roots(dst);
+            if copied? {
+                n += len;
+                continue;
+            }
             for k in 0..len {
                 if (k & 1023) == 1023 {
                     scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
@@ -785,13 +795,11 @@ pub(crate) fn builtin_array_from_es2024(
     if has_map && !crate::proxy::is_callable(vm, map_fn) {
         return Err(vm.make_type_error("Array.from mapFn is not a function"));
     }
-    if !has_map {
-        if vm.state.iter_proto_clean_epoch != vm.state.proto_epoch {
-            crate::iter_ops::refresh_iter_proto_clean_epoch(vm);
-        }
-        if let Some(res) = crate::array::try_array_from_collection_iter(vm, this_val, items) {
-            return res;
-        }
+    if !has_map
+        && this_val == Value::from_object(vm.roots.intrinsics.array_ctor)
+        && let Some(out) = crate::direct_iter::to_array(vm, items)
+    {
+        return out.map_err(|_| vm.make_range_error("Out of memory"));
     }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(this_val);

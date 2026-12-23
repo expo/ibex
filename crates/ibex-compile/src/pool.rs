@@ -72,7 +72,7 @@ impl Hasher for FxHasher {
 pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pools {
     constants: FxHashMap<u64, u16>,
     objects: usize,

@@ -1098,3 +1098,108 @@ assert.ok(!fs.existsSync(path));
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot pin"));
 }
+
+// Each entry by name, with the inode that a rewrite would replace.
+fn cached(cache: &TempDir) -> std::collections::BTreeMap<String, u64> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = fs::read_dir(cache.path().join("source")) else {
+        return Default::default();
+    };
+    dir.map(|entry| {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        (name, entry.metadata().unwrap().ino())
+    })
+    .collect()
+}
+
+// @ref LLP 0019.004#5-where-to-enforce — a cached graph replays every load
+// through the policy of this launch, whichever launch wrote it.
+#[test]
+fn cached_code_never_widens_a_grant() {
+    let (d, cache) = (tempdir().unwrap(), tempdir().unwrap());
+    let run = |args: &[&str]| {
+        launch(&d)
+            .env("IBEX_LEAF_CACHE_DIR", cache.path())
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
+            .env_remove("NODE_COMPILE_CACHE")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let entry = |body: &str| format!("{body}\n// {}", "x".repeat(20_000));
+    write(&d, "lib.mjs", "export default 'secret'");
+    write(&d, "app.mjs", &entry("import v from './lib.mjs'; console.log(v)"));
+
+    assert_eq!(ok(run(&["--allow-all", "app.mjs"])), "secret\n");
+    let trusted = cached(&cache);
+    assert_eq!(trusted.len(), 1);
+    assert_eq!(ok(run(&["--allow-all", "app.mjs"])), "secret\n");
+    assert_eq!(cached(&cache), trusted, "a hit writes nothing");
+
+    denied(run(&["app.mjs"]));
+    let grant = ["--allow-import=./", "app.mjs"];
+    assert_eq!(ok(run(&grant)), "secret\n");
+    let both = cached(&cache);
+    assert_eq!(both.len(), 2);
+    assert_eq!(ok(run(&grant)), "secret\n");
+    assert_eq!(cached(&cache), both);
+    // The restricted entry for this very graph exists, but the import right does not.
+    denied(run(&["app.mjs"]));
+
+    write(&d, "lib.mjs", "export default 'edited'");
+    assert_eq!(ok(run(&grant)), "edited\n");
+    assert_eq!(ok(run(&["--allow-all", "app.mjs"])), "edited\n");
+
+    // A damaged entry is a miss, and so is one filed under another key.
+    let names: Vec<_> = both.keys().collect();
+    let path = |i: usize| cache.path().join("source").join(names[i]);
+    fs::copy(path(0), path(1)).unwrap();
+    fs::write(path(0), "damaged").unwrap();
+    assert_eq!(ok(run(&grant)), "edited\n");
+    assert_eq!(ok(run(&["--allow-all", "app.mjs"])), "edited\n");
+}
+
+// @ref LLP 0019.004#5-where-to-enforce — the launcher owns this cache. A
+// guest cannot see it, move it or turn it on for itself.
+#[test]
+fn a_guest_cannot_observe_or_choose_the_launcher_cache() {
+    let (d, cache) = (tempdir().unwrap(), tempdir().unwrap());
+    let dir = cache.path().canonicalize().unwrap();
+    write(
+        &d,
+        "app.cjs",
+        &format!(
+            r#"const assert = require('node:assert/strict'), fs = require('node:fs'), m = require('node:module');
+const dir = process.argv[2];
+assert.equal(m.getCompileCacheDir(), undefined);
+for (const f of [() => fs.readdirSync(dir), () => fs.statSync(dir + '/source'), () => fs.writeFileSync(dir + '/x', '')])
+  assert.throws(f, {{code:'ERR_ACCESS_DENIED'}});
+assert.notEqual(m.enableCompileCache('./mine').status, m.constants.compileCacheStatus.ENABLED);
+assert.equal(process.env.IBEX_LEAF_CACHE_DIR, undefined);
+console.log('ok');
+// {}"#,
+            "x".repeat(20_000)
+        ),
+    );
+    let run = |disable: bool| {
+        let mut cmd = launch(&d);
+        cmd.env("IBEX_LEAF_CACHE_DIR", &dir)
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
+            .env("NODE_COMPILE_CACHE", d.path().join("ambient"))
+            .arg("app.cjs")
+            .arg(&dir);
+        if disable {
+            cmd.env("NODE_DISABLE_COMPILE_CACHE", "1");
+        }
+        ok(cmd.output().unwrap())
+    };
+    assert_eq!(run(true), "ok\n");
+    assert!(cached(&cache).is_empty());
+    assert_eq!(run(false), "ok\n");
+    let first = cached(&cache);
+    assert_eq!(first.len(), 1);
+    assert_eq!(run(false), "ok\n");
+    assert_eq!(cached(&cache), first);
+    assert!(!d.path().join("ambient").exists() && !d.path().join("mine").exists());
+}

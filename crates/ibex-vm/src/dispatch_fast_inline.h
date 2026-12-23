@@ -1237,7 +1237,7 @@ extern int ibex_try_proxy_set_fast(
     uint64_t proxy_v, uint64_t key_v, uint64_t val_v, uint32_t *io_budget
 ) IBEX_COLD;
 extern int ibex_try_array_sort_fast(
-    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
+    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid,
     uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res
 ) IBEX_COLD;
 extern int ibex_is_cached_non_thenable_obj(const VmState *vm, const uint8_t *cage, uint32_t v_off);

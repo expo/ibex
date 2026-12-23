@@ -192,3 +192,112 @@ test('assertions retain mode and count',async t => {
     let result = run_node_fixture(&dir, "plan.cjs", &[]);
     assert!(result.contains("ℹ pass 1") && result.contains("ℹ fail 0"), "{result}");
 }
+
+// @ref LLP 0019.003#32-binary-data — the native value paths allocate on a
+// moving heap. Collect at every allocation to expose a pointer held too long.
+#[test]
+fn native_value_paths_match_node_and_survive_every_collection() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/native-values.mjs");
+    for stress in ["0", "1"] {
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .env("IBEX_GC_STRESS", stress)
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+// @ref LLP 0001#8 — import reads bypass the export getter's frame. Live and
+// uninitialized bindings, and other receivers at the same site, must not notice.
+#[test]
+fn import_reads_match_node_and_survive_every_collection() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/import-reads/main.mjs");
+    for stress in ["0", "1"] {
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .env("IBEX_GC_STRESS", stress)
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+// @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch —
+// spread and the collection constructors read storage only when the iterators are the originals.
+#[test]
+fn direct_iteration_matches_the_protocol_and_survives_every_collection() {
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/direct-iteration.mjs");
+    for (stress, size) in [("0", "long"), ("1", "short")] {
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
+            .env("IBEX_GC_STRESS", stress)
+            .args([file, size])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+// @ref LLP 0019.003#6-source-loader — a package can compute the name of a built-in.
+// It has nothing to compile, and still cannot load a file.
+#[test]
+fn a_package_computes_builtin_imports_and_reports_no_compile_cache() {
+    let tmp = TempDir::new("computed_import");
+    let app = tmp.path().join("app.mjs");
+    fs::write(tmp.path().join("file.mjs"), "export const loaded = true;\n").unwrap();
+    std::fs::write(
+        &app,
+        r#"import { constants, enableCompileCache, getCompileCacheDir } from "node:module";
+const load = name => import(name);
+const path = await load("node:path");
+if (path !== await load("path") || path.join("a", "b") !== path.default.join("a", "b")) throw Error("path");
+for (const name of ["./file.mjs", new URL("file.mjs", import.meta.url).href, "missing", "test"]) {
+  const error = await load(name).then(() => { throw Error("loaded " + name); }, e => e);
+  if (!(error instanceof TypeError)) throw error;
+}
+if (enableCompileCache("cache").status !== constants.compileCacheStatus.DISABLED) throw Error("cache");
+if (getCompileCacheDir() !== undefined) throw Error("directory");
+console.log("ok");
+"#,
+    )
+    .unwrap();
+    let packed = tmp.path().join("app");
+    for bundler in ["native", "bun"] {
+        if bundler == "bun" && Command::new("bun").arg("--version").output().is_err() {
+            continue;
+        }
+        let build = crate::compat::trusted(Command::new(ibex_bin()))
+            .args(["build", "--bundler", bundler, "--stub", env!("CARGO_BIN_EXE_ibex-stub"), "-o"])
+            .args([&packed, &app])
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        let out = Command::new(&packed).current_dir(tmp.path()).output().unwrap();
+        assert!(out.status.success(), "{bundler}: {out:?}");
+        assert_eq!(out.stdout, b"ok\n");
+    }
+}
+
+/// Fixtures that check a fast path against the slow path it replaces, or a strict twin.
+#[test]
+fn fast_paths_match_the_paths_they_replace() {
+    for name in [
+        "array-callbacks.mjs",
+        "array-moves.mjs",
+        "array-sorting.mjs",
+        "iterator-helpers.mjs",
+        "iterators-and-copies.mjs",
+        "json-indent.mjs",
+        "object-spread.mjs",
+        "sloppy-stores.cjs",
+        "typed-array-copies.mjs",
+    ] {
+        let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let out = crate::compat::trusted(Command::new(ibex_bin())).arg(file).output().unwrap();
+        assert!(out.status.success(), "{name}: {out:?}");
+        assert_eq!(out.stdout, b"ok\n", "{name}");
+    }
+}

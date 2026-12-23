@@ -4,7 +4,8 @@
 //!
 //! @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — Set.prototype ES2025 methods
 
-use crate::collections::collections_builtins::iter_close_abrupt;
+use crate::collections::collections_builtins::{is_intrinsic_native, iter_close_abrupt, iter_step_value};
+use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_number;
 use crate::collections::{
     ActiveCollCursor, alloc_collection, collection_size, set_add, set_delete, set_has,
@@ -102,26 +103,6 @@ fn get_keys_iterator(vm: &mut Vm, other: Value, keys_fn: Value) -> Result<(Value
     Ok((it_live, next_fn))
 }
 
-/// Step `(iter, next_fn)` -> `Ok(Some(val))` or `Ok(None)` when done.
-#[inline(never)]
-fn iter_step_value(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, Value> {
-    let res = vm.call_value(next_fn, iter, &[])?;
-    if !res.is_object() {
-        return Err(vm.make_type_error("Iterator result is not an object"));
-    }
-    let r_res = vm.push_root(res);
-    let done_v = get_prop_result(vm, vm.root_at(r_res), vm.wk.done, None)
-        .inspect_err(|_| vm.pop_roots(r_res))?;
-    if unsafe { value_to_bool(vm.heap.cage_base(), done_v) } {
-        vm.pop_roots(r_res);
-        return Ok(None);
-    }
-    let val = get_prop_result(vm, vm.root_at(r_res), vm.wk.value, None)
-        .inspect_err(|_| vm.pop_roots(r_res))?;
-    vm.pop_roots(r_res);
-    Ok(Some(val))
-}
-
 /// Close an iterator on normal early return (propagates close error if `return()` throws).
 #[inline(never)]
 fn iter_close_normal(vm: &mut Vm, iter: Value) -> Result<(), Value> {
@@ -152,40 +133,22 @@ fn clone_set(vm: &mut Vm, src_set_root: usize) -> Result<HeapPtr32, Value> {
     let dst = alloc_collection(vm, CellKind::Set, proto)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let r_dst = vm.push_root(Value::from_object(dst));
-    let mut i = 0usize;
-    loop {
-        let src_ptr = vm.root_at(src_set_root).as_ptr().unwrap();
-        let entries = unsafe {
-            (*(vm.heap.ptr_to_raw(src_ptr) as *const ibex_heap::CollectionCell)).entries
-        };
-        if entries.is_null() {
-            break;
-        }
-        let raw = vm.heap.ptr_to_raw(entries);
-        let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-        if i >= len {
-            break;
-        }
-        let sv = unsafe {
-            *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i)
-        };
-        i += 1;
-        if sv != SmallValue::EMPTY {
-            let v = vm.unpack_small_value(sv);
-            let dst_live = vm.root_at(r_dst).as_ptr().unwrap();
-            set_add(vm, dst_live, v, false).map_err(|_| {
-                vm.pop_roots(r_dst);
-                vm.make_range_error("Out of memory")
-            })?;
-        }
-        if (i & 127) == 0 && vm.charge_runtime_fuel(4).is_err() {
-            vm.pop_roots(r_dst);
-            return Err(Value::UNDEFINED);
-        }
-    }
+    let result = crate::direct_iter::copy_collection(vm, r_dst, src_set_root);
     let out = vm.root_at(r_dst).as_ptr().unwrap();
     vm.pop_roots(r_dst);
-    Ok(out)
+    result.map(|()| out)
+}
+
+/// Ask the other set, whose `has` was read into the root `r_has`, about `elem`.
+fn other_has(vm: &mut Vm, r_has: usize, r_other: usize, elem: Value) -> Result<bool, Value> {
+    let (has, other) = (vm.root_at(r_has), vm.root_at(r_other));
+    if is_intrinsic_native(vm, has, BuiltinId::SetHas)
+        && let Ok(set) = require_set_ptr(vm, other)
+    {
+        return Ok(set_has(vm, set, elem));
+    }
+    let found = vm.call_value(has, other, &[elem])?;
+    Ok(unsafe { value_to_bool(vm.heap.cage_base(), found) })
 }
 
 /// Next live element under a GC-visible native cursor, matching `Set.prototype.forEach`: user
@@ -304,12 +267,8 @@ pub fn builtin_set_es2025(
                         Err(e) => break Err(e),
                     };
                     let r_el = vm.push_root(elem);
-                    let in_other = match vm.call_value(
-                        vm.root_at(r_has),
-                        vm.root_at(r_other),
-                        &[vm.root_at(r_el)],
-                    ) {
-                        Ok(v) => unsafe { value_to_bool(vm.heap.cage_base(), v) },
+                    let in_other = match other_has(vm, r_has, r_other, vm.root_at(r_el)) {
+                            Ok(found) => found,
                         Err(e) => {
                             vm.pop_roots(r_el);
                             break Err(e);
@@ -385,12 +344,8 @@ pub fn builtin_set_es2025(
                         Err(e) => break Err(e),
                     };
                     let r_el = vm.push_root(elem);
-                    let in_other = match vm.call_value(
-                        vm.root_at(r_has),
-                        vm.root_at(r_other),
-                        &[vm.root_at(r_el)],
-                    ) {
-                        Ok(v) => unsafe { value_to_bool(vm.heap.cage_base(), v) },
+                    let in_other = match other_has(vm, r_has, r_other, vm.root_at(r_el)) {
+                            Ok(found) => found,
                         Err(e) => {
                             vm.pop_roots(r_el);
                             break Err(e);
@@ -499,8 +454,8 @@ pub fn builtin_set_es2025(
                         Err(e) => break Err(e),
                     };
                     let in_other =
-                        match vm.call_value(vm.root_at(r_has), vm.root_at(r_other), &[elem]) {
-                            Ok(v) => unsafe { value_to_bool(vm.heap.cage_base(), v) },
+                        match other_has(vm, r_has, r_other, elem) {
+                            Ok(found) => found,
                             Err(e) => break Err(e),
                         };
                     if !in_other {
@@ -566,8 +521,8 @@ pub fn builtin_set_es2025(
                         Err(e) => break Err(e),
                     };
                     let in_other =
-                        match vm.call_value(vm.root_at(r_has), vm.root_at(r_other), &[elem]) {
-                            Ok(v) => unsafe { value_to_bool(vm.heap.cage_base(), v) },
+                        match other_has(vm, r_has, r_other, elem) {
+                            Ok(found) => found,
                             Err(e) => break Err(e),
                         };
                     if in_other {
