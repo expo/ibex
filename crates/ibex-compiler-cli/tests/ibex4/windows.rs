@@ -386,3 +386,91 @@ fn static_leaves() {
         );
     });
 }
+
+// @ref LLP 0037.000#134 — isolate the feedback source for a derived receiver.
+// Both tests use the same call, caches and numeric field predictions.
+pub(super) fn predict_length(dir: &Path, caller_name: &str, method: &str, producer: bool) {
+    use ibex_aot::analyze::{DecodedOp, analyze_function};
+    let (caller, child) = predict(dir, caller_name, method, 20_000);
+    let path = dir.join("predicted.pgo");
+    let mut data = fs::read_to_string(&path).unwrap();
+    let bytes = fs::read(dir.join("guest.ibc")).unwrap();
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    for id in [caller, child] {
+        for i in 0..view.function_meta(id).unwrap().num_ics {
+            data.push_str(&format!("ic {id} {i} 1\n"));
+        }
+        for inst in analyze_function(&view, id).unwrap().insts {
+            let mask = match inst.op {
+                DecodedOp::GetLength { .. } if !producer => 32u64 | (1u64 << 32),
+                DecodedOp::GetById { .. } if id == child => 32u64 | (1u64 << 32),
+                DecodedOp::GetById { .. } if producer => 32u64 | (16u64 << 32),
+                DecodedOp::PutById { .. } if id == child => 32u64 | (1u64 << 16),
+                _ => continue,
+            };
+            data.push_str(&format!("values {id} {} {mask} 0 10000\n", inst.pc));
+        }
+    }
+    fs::write(path, data).unwrap();
+}
+
+// @ref LLP 0037.000#134 — the field has samples, the length read does not.
+// A changed receiver or getter must still take the ordinary path.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn length_from_producer() {
+    let dir = workspace("producer-length");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+class Stack {
+  constructor(x) { this.pos=x }
+  get length() { return this.pos+1 }
+  step() { this.pos+=1; return this.pos }
+}
+function walk(n,other) {
+  let total=0
+  for(let i=0;i<n;i++) {
+    const s=this.stack
+    total+=s.step()
+    total+=s.length
+    if (i===1) this.stack=other
+  }
+  return total
+}
+const one=new Stack(0), box={stack:one,walk}, two=new Stack(7)
+console.log("warm",box.walk(3,one),box.walk(4,one))
+console.log("switch",box.walk(5,two),one.pos,two.pos)
+two.pos=268435454
+console.log("wide",box.walk(2,two))
+two.pos=1.25
+console.log("fraction",box.walk(2,two))
+two.pos=-1
+Object.defineProperty(two,"length",{configurable:true,get(){console.log("trap",this.pos);throw "E"}})
+try{box.walk(2,two)}catch(e){console.log(e,two.pos)}
+delete two.length
+Object.defineProperty(Stack.prototype,"length",{get(){return 10}})
+console.log("changed",box.walk(3,two))
+"#,
+    )
+    .unwrap();
+    predict_length(&dir, "walk", "step", true);
+    let expected = compile(&dir, "empty");
+    let modes = ["check-index", "check-producer"];
+    for mode in modes {
+        assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
+        let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+        assert_eq!(
+            c.contains("ib4_same(data[1].index, offsets["),
+            mode == "check-producer"
+        );
+    }
+    check_entry(&dir, "check-producer");
+    compare_budgets(&dir, &modes, |log| {
+        assert_eq!(
+            log.trim(),
+            "warm 15 48\nswitch 93 9 10\nwide 1073741824\nfraction 13\ntrap 0\nE 0\nchanged 36"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}

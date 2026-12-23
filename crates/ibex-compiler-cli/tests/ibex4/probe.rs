@@ -18,7 +18,7 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         &code[start..=start + code[start..].find(';').unwrap()]
     } else if mode == "scan" {
         "if (_n) {"
-    } else if mode == "check-index" {
+    } else if matches!(mode, "check-index" | "check-producer") {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
     } else if mode == "check-cursor" {

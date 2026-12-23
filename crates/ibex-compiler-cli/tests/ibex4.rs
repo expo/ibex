@@ -954,7 +954,6 @@ console.log("string",read(["a","b"],"1"))
 #[test]
 #[ignore = "links the diagnostic runtime and compares every budget"]
 fn derived_locations() {
-    use ibex_aot::analyze::{DecodedOp, analyze_function};
     let dir = workspace("derived");
     fs::write(
         dir.join("main.mjs"),
@@ -988,26 +987,7 @@ console.log("limit",o.total(1,z),z.index)
 "#,
     )
     .unwrap();
-    let (caller, child) = predict(&dir, "total", "advance", 20_000);
-    let path = dir.join("predicted.pgo");
-    let mut data = fs::read_to_string(&path).unwrap();
-    let bytes = fs::read(dir.join("guest.ibc")).unwrap();
-    let view = ibex_bc::verify_module_header(&bytes).unwrap();
-    for id in [caller, child] {
-        for i in 0..view.function_meta(id).unwrap().num_ics {
-            data.push_str(&format!("ic {id} {i} 1\n"));
-        }
-        for inst in analyze_function(&view, id).unwrap().insts {
-            let mask = match inst.op {
-                DecodedOp::GetLength { .. } => 32u64 | (1u64 << 32),
-                DecodedOp::GetById { .. } if id == child => 32u64 | (1u64 << 32),
-                DecodedOp::PutById { .. } if id == child => 32u64 | (1u64 << 16),
-                _ => continue,
-            };
-            data.push_str(&format!("values {id} {} {mask} 0 10000\n", inst.pc));
-        }
-    }
-    fs::write(path, data).unwrap();
+    windows::predict_length(&dir, "total", "advance", false);
     let expected = compile(&dir, "empty");
     let modes = [
         "derived",
