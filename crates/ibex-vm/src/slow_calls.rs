@@ -917,8 +917,9 @@ unsafe fn construct(
 ) -> u64 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
+    let callee = crate::host_leaf::original(vm, Value(callee_raw));
     let mut scope = vm.root_scope();
-    let h_callee = scope.root(Value(callee_raw));
+    let h_callee = scope.root(callee);
     let n = argc as usize;
     let h_args = if n > 0 && !args_ptr.is_null() {
         let slice = unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) };

@@ -552,7 +552,8 @@ export function init(host, handle) {
     if (typeof v === "bigint" && kind !== "f") return numeric(v,separate);
     return numeric(kind === "d" ? Number(v) : kind === "i" ? parseInt(v) : parseFloat(v),separate);
   }
-  ctx.formatters = {utilInspect, utilFormat, formatWithOptions, stripVTControlCharacters, styleText};
+  ctx.formatters = {utilInspect, utilFormat, formatWithOptions, styleText, stripVTControlCharacters:host.leaf ?
+    host.leaf(stripVTControlCharacters,"strip","stripVTControlCharacters") : stripVTControlCharacters};
 
   // @ref LLP 0019.003#44-child-processes — libuv uses platform error numbers
   // and stable messages. Keep synthetic DNS and stream codes out of node:os.

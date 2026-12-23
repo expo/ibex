@@ -23,7 +23,7 @@ pub(super) const VIEW: u16 = 195;
 pub(super) const PUT: u16 = 196;
 pub(super) const COPY: u16 = 197;
 pub(super) const NEW: u16 = 198;
-pub(super) const JOIN: u16 = 200;
+pub(super) const CONCAT: u16 = 200;
 
 pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferRepeat", REPEAT),
@@ -39,7 +39,7 @@ pub(super) const OPS: &[(&str, u16)] = &[
     ("bufferPut", PUT),
     ("bufferCopy", COPY),
     ("bufferNew", NEW),
-    ("bufferJoin", JOIN),
+    ("bufferConcat", CONCAT),
 ];
 
 struct Span {
@@ -202,50 +202,6 @@ pub(super) fn fill(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Va
     Ok(Some(this))
 }
 
-// @ref LLP 0019.003#32-binary-data — add up the bytes in an array of plain
-// views, or copy them in order to a target and return the count that fit.
-// Undefined leaves any other list, and every error, to the shim.
-pub(super) fn join(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let (&[list] | &[list, _]) = args else {
-        return Ok(Value::UNDEFINED);
-    };
-    let Some(list) = list.as_ptr().filter(|_| list.is_object()) else {
-        return Ok(Value::UNDEFINED);
-    };
-    let count = ibex_vm::array::array_len(vm, list);
-    let mut sum = 0usize;
-    if let Some(&target) = args.get(1) {
-        let Some(room) = span(vm, target).map(|s| s.len) else {
-            return Ok(Value::UNDEFINED);
-        };
-        for i in 0..count {
-            let source = bytes(vm, ibex_vm::array::array_get(vm, list, i)).map(|b| (b.as_ptr(), b.len().min(room - sum)));
-            let (Some((from, n)), Some(to)) = (source, read_target(vm, target, room)) else {
-                return Ok(Value::UNDEFINED);
-            };
-            // SAFETY: both ranges were just checked against live buffers, and
-            // nothing has run since. The copy allows them to overlap.
-            unsafe { std::ptr::copy(from, to[sum..].as_mut_ptr(), n) };
-            sum += n;
-            if sum == room {
-                break;
-            }
-        }
-    } else {
-        if count == 0 {
-            return Ok(Value::UNDEFINED);
-        }
-        for i in 0..count {
-            let Some(len) = bytes(vm, ibex_vm::array::array_get(vm, list, i)).map(<[u8]>::len) else {
-                return Ok(Value::UNDEFINED);
-            };
-            sum += len;
-        }
-    }
-    charge(vm, sum.saturating_add(count * 16))?;
-    Ok(Value::from_f64(sum as f64))
-}
-
 // @ref LLP 0019.003#32-binary-data — make a Buffer over fresh zeroed storage
 // in one step. The shim passes the prototype, and allocates large ones itself.
 pub(super) fn new(vm: &mut Vm, args: &[Value]) -> Option<Value> {
@@ -281,20 +237,25 @@ pub(super) fn view(vm: &mut Vm, args: &[Value]) -> Option<Value> {
 
 const BUFFER_PROTOTYPE: &str = "\0@bufferPrototype";
 
-/// Let [`slice`] recognize `Buffer.prototype`, whatever else shares its methods.
-pub(super) fn mark_prototype(vm: &mut Vm, proto: Value) -> Result<(), ibex_heap::gc::OutOfMemory> {
-    let Some(proto) = proto.as_ptr().filter(|_| proto.is_object()) else {
+/// Let [`slice`] recognize `Buffer.prototype`, whatever else shares its
+/// methods, or give `Buffer` the state of its pool.
+pub(super) fn mark(vm: &mut Vm, owner: Value, state: Option<Value>) -> Result<(), ibex_heap::gc::OutOfMemory> {
+    let Some(owner) = owner.as_ptr().filter(|_| owner.is_object()) else {
         return Ok(());
     };
-    let atom = vm.roots.atoms.intern_internal(BUFFER_PROTOTYPE);
-    ibex_vm::object::put_own_prop_with_attrs(vm, proto, atom, Value::TRUE, 0)
+    let (name, value) = match state {
+        Some(state) => (super::pool::STATE, state),
+        None => (BUFFER_PROTOTYPE, Value::TRUE),
+    };
+    let atom = vm.roots.atoms.intern_internal(name);
+    ibex_vm::object::put_own_prop_with_attrs(vm, owner, atom, value, 0)
 }
 
-/// `subarray` on a plain Buffer. A subclass or other view runs the shim.
-pub(super) fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Option<Value> {
-    span(vm, this)?;
+/// The prototype of a view that inherits directly from `Buffer.prototype`.
+fn buffer_prototype(vm: &Vm, view: Value) -> Option<HeapPtr32> {
+    span(vm, view)?;
     // SAFETY: span accepts only a live typed-array cell.
-    let proto = unsafe { (*(vm.heap.ptr_to_raw(this.as_ptr()?) as *const TypedArrayCell)).proto };
+    let proto = unsafe { (*(vm.heap.ptr_to_raw(view.as_ptr()?) as *const TypedArrayCell)).proto };
     let atom = vm.roots.atoms.lookup_internal(BUFFER_PROTOTYPE)?;
     // SAFETY: a typed array's prototype is null or a live cell.
     let header = unsafe { *(vm.heap.ptr_to_raw((!proto.is_null()).then_some(proto)?) as *const CellHeader) };
@@ -302,12 +263,26 @@ pub(super) fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Option<Value> {
         return None;
     }
     vm.shapes.lookup(header.extra, atom)?;
+    Some(proto)
+}
+
+/// True for a plain Buffer, false for a primitive, and otherwise for the shim.
+pub(super) fn is_buffer(vm: &Vm, value: Value) -> Option<Value> {
+    if !value.is_object() {
+        return Some(Value::FALSE);
+    }
+    buffer_prototype(vm, value).map(|_| Value::TRUE)
+}
+
+/// `subarray` on a plain Buffer. A subclass or other view runs the shim.
+pub(super) fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Option<Value> {
+    let proto = buffer_prototype(vm, this)?;
     let at = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     view(vm, &[this, at(0), at(1), Value::from_object(proto)])
 }
 
 // The caller has checked that the range lies inside a live Uint8Array.
-fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
+pub(super) fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
     // SAFETY: span accepts only a typed-array cell, and nothing has allocated since.
     let ta = unsafe { &*(vm.heap.ptr_to_raw(source.as_ptr()?) as *const TypedArrayCell) };
     let (buffer, offset) = (ta.buffer, ta.byte_offset as usize + start);
@@ -320,7 +295,7 @@ fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -
 }
 
 // Allocating the view can move the prototype, so read it back from a root.
-fn with_proto(
+pub(super) fn with_proto(
     vm: &mut Vm,
     proto: Value,
     alloc: impl FnOnce(&mut Vm) -> Result<HeapPtr32, ibex_heap::gc::OutOfMemory>,

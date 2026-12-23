@@ -8,6 +8,7 @@
 
 mod bytes;
 mod leaves;
+mod pool;
 mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]

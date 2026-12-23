@@ -213,7 +213,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     for (const name of ["indexOf","includes","fill","copy"])
       Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],name,name)});
     Object.defineProperty(Buffer.prototype,"subarray",{value:host.leaf(Buffer.prototype.subarray,"subarray","subarray",shared)});
+    slab[1] = shared;
+    if (pooling) for (const name of ["from","alloc","allocUnsafe","concat"])
+      Buffer[name] = name === "from" ? host.leaf(Buffer.from,name,name,Buffer,slab) : host.leaf(Buffer[name],name,name);
     Buffer.prototype.toLocaleString = Buffer.prototype.toString;
+    Buffer.isBuffer = host.leaf(Buffer.isBuffer,"isBuffer","isBuffer");
     Buffer.byteLength = host.leaf(Buffer.byteLength,"byteLength","byteLength");
     const number = (name, op) => {
       const leaf = Buffer.prototype[name] = host.leaf(Buffer.prototype[name],op,name);
@@ -236,28 +240,44 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   // @ref LLP 0019.003#32-binary-data — reserve before reading array
   // elements. Their getters may recursively allocate from the same pool.
-  let pool, poolBytes, cursor = 0;
-  // Sizes below `small` fit this pool's rules while `Buffer.poolSize` is still
-  // `sized`, so the common calls skip every check that a refill has made.
-  let sized, small = 0, view, put;
+  let pool;
+  // The pool's bytes, Buffer.prototype, the next offset and the size. Sizes
+  // below half of that follow this pool's rules while `Buffer.poolSize` still
+  // equals it, so common calls skip every check that a refill has made.
+  // The last entry is set when `concat` found only the slab too full.
+  // Keep in sync with host/pool.rs, which reserves from the same array.
+  const slab = [undefined,undefined,0,0,0];
+  let small = 0, view;
+  function refill(capacity) {
+    pool = new ArrayBuffer(capacity);
+    slab[0] = new Uint8Array(pool);
+    marked.add(pool);
+    slab[2] = 0;
+    if (host?.bufferView) {
+      view = host.bufferView;
+      slab[3] = capacity;
+      small = capacity >>> 1;
+    }
+  }
   // Encode a short string straight into the slab. Undefined means that it
   // does not fit, or needs the permissive decoders.
   function poolString(value, mode) {
     const capacity = Buffer.poolSize;
+    const poolBytes = slab[0], cursor = slab[2];
     if (!poolBytes || !Number.isSafeInteger(capacity) || capacity <= 0 || capacity >= heapLimit) return;
     const end = Math.min(pool.byteLength,cursor + (capacity >>> 1) - 1);
     if (value.length > end - cursor) return;
     const out = host.bufferPut(poolBytes,value,mode,cursor,end,shared);
-    if (out) cursor += Math.ceil(out.length / 8) * 8;
+    if (out) slab[2] = cursor + Math.ceil(out.length / 8) * 8;
     return out;
   }
   function allocate(size, owned) {
-    if (size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === sized) {
-      const start = cursor, end = start + size;
-      if (end <= sized) {
-        const out = view(poolBytes,start,end,shared);
+    if (size < small && size > 0 && size >>> 0 === size && owned === undefined && Buffer.poolSize === slab[3]) {
+      const start = slab[2], end = start + size;
+      if (end <= slab[3]) {
+        const out = view(slab[0],start,end,shared);
         if (out) {
-          cursor = end + 7 & -8;
+          slab[2] = end + 7 & -8;
           return out;
         }
       }
@@ -270,19 +290,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       // supplies fresh, exact storage. A caller's view always gets copied.
       return owned ? setPrototypeOf(owned,FastBuffer.prototype) : new FastBuffer(n);
     }
-    if (!pool || n > pool.byteLength - cursor) {
-      pool = new ArrayBuffer(capacity);
-      poolBytes = new Uint8Array(pool);
-      marked.add(pool);
-      cursor = 0;
-      if (host?.bufferView && host.bufferPut) {
-        ({bufferView:view, bufferPut:put} = host);
-        sized = capacity;
-        small = capacity >>> 1;
-      }
-    }
-    const out = host?.bufferView?.(poolBytes,cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
-    cursor += Math.ceil(n / 8) * 8;
+    if (!pool || n > pool.byteLength - slab[2]) refill(capacity);
+    const cursor = slab[2];
+    const out = host?.bufferView?.(slab[0],cursor,cursor + n,shared) || new FastBuffer(pool,cursor,n);
+    slab[2] = cursor + Math.ceil(n / 8) * 8;
     if (owned) out.set(owned);
     return out;
   }
@@ -321,7 +332,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     const enc = typeof encoding === "string" && encoding ? requireEncoding(encoding) : "utf8";
     // Host UTF-8 decoding succeeds only on ASCII, one byte per code unit.
     const ascii = enc === "utf8";
-    if (asBuffer && poolBytes && host.bufferPut) {
+    if (asBuffer && slab[0] && host.bufferPut) {
       const out = poolString(value,ascii ? 0 : codecMode(enc));
       if (out) return out;
     }
@@ -348,17 +359,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // Legacy callers can also construct the factories with new.
   Object.assign(Buffer, {
     from: function from(value, encodingOrOffset, length) {
-      if (typeof value === "string") {
-        if (value.length < small && (encodingOrOffset === undefined || encodingOrOffset === "utf8") && Buffer.poolSize === sized) {
-          const end = cursor + small - 1;
-          const out = put(poolBytes,value,0,cursor,end < sized ? end : sized,shared);
-          if (out) {
-            cursor += out.length + 7 & -8;
-            return out;
-          }
-        }
-        return encodeString(value,encodingOrOffset,true);
-      }
+      if (typeof value === "string") return encodeString(value,encodingOrOffset,true);
       if (ArrayBuffer.isView(value)) return copyArray(value);
       if (rawBuffer(value)) return fromStorage(value, encodingOrOffset, length);
       // @ref LLP 0019.003#32-binary-data — fork IPC sends the JSON
@@ -439,15 +440,15 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     concat: function concat(list, totalLength) {
       if (!Array.isArray(list)) invalidType("list", "an instance of Array", list);
       if (!list.length) return new FastBuffer(0);
-      if (totalLength !== undefined) fillIndex("length",totalLength,bufferConstants.MAX_LENGTH);
-      // @ref LLP 0019.003#32-binary-data — nothing can run between the two host
-      // calls, so the plain views they read have not changed.
-      const joined = host?.bufferJoin?.(list);
-      if (joined !== undefined) {
-        const out = allocate(totalLength === undefined ? joined : totalLength);
-        const count = host.bufferJoin(list,out);
-        return count < out.length ? out.fill(0,count) : out;
+      if (slab[4]) {
+        slab[4] = 0;
+        if (Buffer.poolSize === slab[3]) {
+          refill(slab[3]);
+          const out = host.bufferConcat(Buffer,list);
+          if (out) return out;
+        }
       }
+      if (totalLength !== undefined) fillIndex("length",totalLength,bufferConstants.MAX_LENGTH);
       // @ref LLP 0019.003#32-binary-data — count the underlying views, not an
       // application-defined length. Read each list entry only once.
       const chunks = [];

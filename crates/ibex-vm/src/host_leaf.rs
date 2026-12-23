@@ -91,6 +91,26 @@ pub fn is_closure(vm: &Vm, value: Value) -> bool {
         })
 }
 
+/// The original behind a leaf, or the value itself. Only a call can use the
+/// native answer: construction and constructor checks need the original.
+pub(crate) fn original(vm: &Vm, value: Value) -> Value {
+    let Some(ptr) = value.as_ptr().filter(|_| value.is_object()) else {
+        return value;
+    };
+    // SAFETY: an object value refers to a live cell, and a leaf's `bound_cap`
+    // always holds its fallback.
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(ptr);
+        let header = *(raw as *const CellHeader);
+        if header.kind() == Some(CellKind::NativeFn)
+            && header.extra == crate::builtins::BuiltinId::HostLeaf as u32
+        {
+            return Value::from_object(ibex_value::HeapPtr32::new((*(raw as *const NativeFnCell)).bound_cap));
+        }
+    }
+    value
+}
+
 /// Whether the accessor in `slot` reads as a [`CAPTURED`] leaf.
 pub(crate) fn is_captured_getter(vm: &Vm, object: ibex_value::HeapPtr32, slot: u32) -> bool {
     let pair = crate::object::read_own_slot(vm, object, slot);

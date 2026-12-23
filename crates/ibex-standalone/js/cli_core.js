@@ -1270,9 +1270,8 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   }
   globalThis.__ibex_drain_ticks = drainTicks;
   proc.hrtime = function hrtime(prev) {
-    const ns = BigInt(Math.floor(host.hrTimeNs()));
-    const sec = Number(ns / 1000000000n);
-    const rem = Number(ns % 1000000000n);
+    // Whole nanoseconds below 2**53, about 104 days of uptime, divide exactly.
+    const ns = Math.floor(host.hrTimeNs()), rem = ns % 1e9, sec = (ns - rem) / 1e9;
     if (!prev) return [sec, rem];
     let ds = sec - prev[0];
     let dn = rem - prev[1];

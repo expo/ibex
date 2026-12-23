@@ -32,6 +32,12 @@ const INCLUDES: u16 = TEXT + 19;
 const FILL: u16 = TEXT + 20;
 const COPY: u16 = TEXT + 21;
 const CRC32: u16 = TEXT + 22;
+const ALLOC: u16 = TEXT + 23;
+const ALLOC_UNSAFE: u16 = TEXT + 24;
+const FROM: u16 = TEXT + 25;
+const CONCAT: u16 = TEXT + 26;
+const IS_BUFFER: u16 = TEXT + 27;
+const STRIP: u16 = TEXT + 28;
 
 // A 64-bit integer in a byte view: this base, then the bits below.
 const BIGINT: u16 = 64;
@@ -64,6 +70,12 @@ const NAMES: &[(&str, u16)] = &[
     ("includes", INCLUDES),
     ("fill", FILL),
     ("copy", COPY),
+    ("alloc", ALLOC),
+    ("allocUnsafe", ALLOC_UNSAFE),
+    ("from", FROM),
+    ("concat", CONCAT),
+    ("isBuffer", IS_BUFFER),
+    ("strip", STRIP),
     #[cfg(feature = "zlib")]
     ("crc32", CRC32),
 ];
@@ -75,10 +87,11 @@ fn path(vm: &Vm, value: Value) -> Option<&[u8]> {
     ascii(vm, value).filter(|s| s.len() <= MAX_PATH)
 }
 
-/// `host.leaf(fallback, operation, name, prototype)`. Return the fallback
-/// itself when this build has no such leaf. `subarray` alone needs a prototype.
+/// `host.leaf(fallback, operation, name, owner, state)`. Return the fallback
+/// itself when this build has no such leaf. Only `subarray`, which marks a
+/// prototype, and the first pool operation, which marks `Buffer`, need an owner.
 pub(super) fn make(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let (&[fallback, op, name] | &[fallback, op, name, _]) = args else {
+    let &[fallback, op, name, ref owner @ ..] = args else {
         return Err(super::throw_io(vm, "Missing leaf arguments"));
     };
     let leaf = match op.as_f64() {
@@ -95,9 +108,9 @@ pub(super) fn make(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     };
     let mut scope = vm.root_scope();
     let fallback = scope.root(fallback);
-    let marked = match args.get(3) {
-        Some(&prototype) => super::bytes::mark_prototype(scope.vm(), prototype),
-        None => Ok(()),
+    let marked = match *owner {
+        [owner, ref state @ ..] => super::bytes::mark(scope.vm(), owner, state.first().copied()),
+        [] => Ok(()),
     };
     let fallback = scope.get(fallback);
     marked
@@ -406,6 +419,13 @@ pub(super) fn answer(
         SUBARRAY => return Ok(super::bytes::slice(vm, this, args)),
         INDEX_OF | INCLUDES => return super::bytes::position(vm, this, args, leaf == INCLUDES),
         FILL => return super::bytes::fill(vm, this, args),
+        IS_BUFFER => return Ok(super::bytes::is_buffer(vm, first)),
+        // Every control sequence starts with one of two characters.
+        STRIP => return Ok(ascii(vm, first).filter(|s| !s.contains(&0x1b)).map(|_| first)),
+        ALLOC => return super::pool::alloc(vm, this, args),
+        ALLOC_UNSAFE => return super::pool::alloc_unsafe(vm, this, args),
+        FROM => return super::pool::from(vm, this, args),
+        CONCAT => return super::pool::concat(vm, this, args),
         COPY => {
             let whole = super::bytes::plain(vm, this).map(|b| Value::from_f64(b.len() as f64));
             let (&[target, ref rest @ ..], Some(whole)) = (args, whole) else { return Ok(None) };

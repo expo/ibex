@@ -2,6 +2,7 @@
 // @ref LLP 0019.003#32-binary-data — anything unusual still runs the JavaScript version
 import assert from 'node:assert';
 import crypto from 'node:crypto';
+import util from 'node:util';
 import zlib from 'node:zlib';
 
 const outcome = f => { try { return f(); } catch (e) { return e.name + ':' + e.code; } };
@@ -94,6 +95,61 @@ assert.strictEqual(Buffer.allocUnsafe(16).byteOffset % 8, 0);
 assert.deepStrictEqual([-1, NaN, '5', 2 ** 53].map(n => outcome(() => Buffer.allocUnsafe(n))),
   ['RangeError:ERR_OUT_OF_RANGE', 'RangeError:ERR_OUT_OF_RANGE', 'TypeError:ERR_INVALID_ARG_TYPE', 'RangeError:ERR_OUT_OF_RANGE']);
 assert.deepStrictEqual([Buffer.allocUnsafe(2.5).length, Buffer.from('').length, Buffer.from('é').length, Buffer.from('\ud800').toString('hex')], [2, 0, 2, 'efbfbd']);
+
+// The factories also work detached, constructed, copied to another object and inherited.
+const { from, alloc, allocUnsafe, concat } = Buffer;
+const copied = Object.assign({}, Buffer);
+class Sub extends Buffer {}
+const makers = [Buffer, copied, Sub, { from, alloc, allocUnsafe, concat }];
+for (let i = 0; i < 20; i++) for (const m of makers) {
+  assert.ok(Buffer.isBuffer(m.from('abc')) && Buffer.isBuffer(m.alloc(3)) && Buffer.isBuffer(m.allocUnsafe(3)) && Buffer.isBuffer(m.concat([abc])));
+  assert.strictEqual(m.from('abc').toString(), 'abc');
+  assert.deepStrictEqual([...m.alloc(3)], [0, 0, 0]);
+}
+assert.strictEqual(from('abc').toString() + alloc(1).length + allocUnsafe(2).length + concat([abc, abc]).length, 'abc1212');
+assert.strictEqual(new Buffer.from('ab').toString(), 'ab');
+assert.strictEqual(new Buffer.alloc(3).length, 3);
+assert.strictEqual(new Buffer.allocUnsafe(3).length, 3);
+assert.strictEqual(new Buffer.concat([abc]).toString(), 'abcabc');
+assert.strictEqual(Reflect.construct(Buffer.from, ['ab']).toString(), 'ab');
+assert.throws(() => new abc.toString(), TypeError);
+assert.deepStrictEqual([Buffer.from.name, Buffer.alloc.name, Buffer.allocUnsafe.name, Buffer.concat.name], ['from', 'alloc', 'allocUnsafe', 'concat']);
+assert.ok(['from', 'alloc', 'allocUnsafe', 'concat'].every(k => Object.keys(Buffer).includes(k)));
+assert.ok(Reflect.ownKeys(Buffer).every(k => typeof k === 'symbol' || /^\w+$/.test(k)));
+for (const e of ['utf8', 'utf-8', 'UTF8', 'latin1', 'binary', 'ascii', undefined, null, '']) assert.strictEqual(Buffer.from('az', e).toString(), 'az');
+assert.deepStrictEqual([Buffer.from('é', 'latin1'), Buffer.from('ab', 'hex'), Buffer.from('ab', 'utf16le'), Buffer.from(abc, 'hex')].map(b => b.toString('hex')), ['e9', 'ab', '61006200', '616263616263']);
+assert.strictEqual(outcome(() => Buffer.from('ab', 'nope')), 'TypeError:ERR_UNKNOWN_ENCODING');
+const shared = Buffer.from(abc);
+shared[0] = 0;
+assert.strictEqual(abc[0], 97);
+assert.strictEqual(outcome(() => structuredClone(1, { transfer: [Buffer.from('ab').buffer] })), 'DataCloneError:25');
+
+// Base64 text against Buffer's codec, with WHATWG whitespace, padding and errors.
+for (let i = 0; i < 300; i++) {
+  const text = String.fromCharCode(...Array.from({ length: next(20) }, () => next(256)));
+  const encoded = Buffer.from(text, 'latin1').toString('base64');
+  assert.strictEqual(btoa(text), encoded);
+  assert.strictEqual(atob(encoded), text);
+  assert.strictEqual(atob(encoded.replace(/=+$/, '')), text);
+  const at = next(encoded.length + 1);
+  assert.strictEqual(atob(' ' + encoded.slice(0, at) + '\t\n\f\r' + encoded.slice(at)), text);
+}
+assert.deepStrictEqual([btoa(''), atob(''), atob('YQ'), btoa(12), btoa(null), atob(null), btoa('日本'.slice(2) + 'a')], ['', '', 'a', 'MTI=', 'bnVsbA==', '\x9eée', 'YQ==']);
+for (const bad of ['a', 'abcde', 'YQ=', '=', '====', 'YQ==YQ==', 'YW=J', 'a-b_', 'é', '日本', 'ab\v=', 'YWJ\0'])
+  assert.throws(() => atob(bad), { name: 'InvalidCharacterError' }, bad);
+assert.throws(() => btoa('日'), { name: 'InvalidCharacterError' });
+
+class Kid extends Uint8Array {}
+for (let i = 0; i < 20; i++) assert.deepStrictEqual([abc, new Uint8Array(1), new Kid(1), 'abc', null, undefined, 1, {}, Object.create(abc), Object.create(Buffer.prototype), new Proxy(abc, {})].map(v => Buffer.isBuffer(v)),
+  [true, false, false, false, false, false, false, false, true, true, true]);
+for (const [text, plain] of [['', ''], ['plain', 'plain'], ['日本', '日本'], ['\x1b[31mred\x1b[0m', 'red'], ['a\x9b1mb', 'ab'], ['\x1b]8;;http://a\x07x\x1b]8;;\x07', 'x']])
+  assert.strictEqual(util.stripVTControlCharacters(text), plain);
+assert.strictEqual(outcome(() => util.stripVTControlCharacters(1)), 'TypeError:ERR_INVALID_ARG_TYPE');
+for (let i = 0; i < 200; i++) {
+  const before = process.hrtime.bigint(), [s, ns] = process.hrtime(), after = process.hrtime.bigint(), d = process.hrtime([s, ns]);
+  const at = BigInt(s) * 1000000000n + BigInt(ns);
+  assert.ok(Number.isInteger(s) && Number.isInteger(ns) && ns >= 0 && ns < 1e9 && before <= at && at <= after && d[0] === 0 && d[1] >= 0);
+}
 
 const table = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ n >>> 1 : n >>> 1; return n >>> 0; });
 const crc = (b, value = 0) => { let c = ~value; for (const x of b) c = table[(c ^ x) & 255] ^ c >>> 8; return ~c >>> 0; };
