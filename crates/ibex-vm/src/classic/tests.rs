@@ -675,7 +675,7 @@ fn cached_global_reads_respect_dict_megaget_tdz_active_frames_ic_overflow_and_te
 }
 
 #[test]
-fn classic_lexicals_do_not_break_compiler_builtins_gc_stress_megaget_absent_or_jit() {
+fn classic_lexicals_do_not_break_compiler_builtins_gc_stress_or_megaget() {
     // 1. Multiple lexicals under gc_stress must re-read global_obj across allocations and bump shape.
     let mut vm_gc = realm();
     vm_gc.heap.gc_stress = true;
@@ -725,7 +725,7 @@ fn classic_lexicals_do_not_break_compiler_builtins_gc_stress_megaget_absent_or_j
         "(() => { try { readUnqualified(); return false; } catch (e) { return e instanceof ReferenceError; } })()",
     );
 
-    // 4. Hot loops / JIT global-by-name and string_fold guards must respect lexical shadowing.
+    // 4. Hot loops in the interpreter respect lexical shadowing (JIT coverage lives in ibex-ssa).
     let mut vm_jit = realm();
     run(
         &mut vm_jit,

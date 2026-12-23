@@ -557,4 +557,89 @@ pub(super) mod tests {
             assert_eq!((result, pauses), (expected, expected_pauses));
         }
     }
+
+    #[test]
+    fn classic_lexical_shadowing_respected_under_runtime_jit() {
+        let run_scripts = |jit: bool| -> String {
+            let mut vm = Vm::new(VmConfig {
+                lockdown: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let output = Arc::new(Mutex::new(String::new()));
+            let log = output.clone();
+            vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
+            if jit {
+                install_runtime_jit(
+                    &mut vm,
+                    CompileConfig {
+                        verify_always: true,
+                        clobber_dead: true,
+                        ..Default::default()
+                    },
+                    4,
+                );
+            }
+            let opts = ibex_compile::CompileOptions {
+                is_script: true,
+                shared_script_realm: true,
+                ..Default::default()
+            };
+            let scripts = [
+                r#"
+                function readProp(o) { return o.missingName; }
+                const objs = [{ a: 1 }, { b: 2 }, { c: 3 }, { d: 4 }, { e: 5 }, globalThis];
+                for (let r = 0; r < 8; r++) {
+                    for (const o of objs) readProp(o);
+                }
+                function readUnqualified() { return missingName; }
+                let missingRef = 0;
+                for (let i = 0; i < 8; i++) {
+                    try { readUnqualified(); } catch (e) { if (e instanceof ReferenceError) missingRef++; }
+                }
+
+                globalThis.hotFn = function(x) { return x + 1; };
+                function callHot(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += hotFn(i);
+                    return s;
+                }
+                const beforeHot = callHot(200);
+                print(missingRef + ":" + beforeHot + ":");
+                "#,
+                "let hotFn = function(x) { return x + 2; };",
+                r#"
+                function callHotAfter(n) {
+                    let s = 0;
+                    for (let i = 0; i < n; i++) s += hotFn(i);
+                    return s;
+                }
+                const afterOld = callHot(40);
+                const afterNew = callHotAfter(200);
+
+                const Math = { imul(a, b) { return 7; } };
+                function foldHash(str) {
+                    let h = 1;
+                    for (let i = 0; i < str.length; i++) {
+                        h = (Math.imul(h, 31) + str.charCodeAt(i)) | 0;
+                    }
+                    return h;
+                }
+                let fh = 0;
+                for (let k = 0; k < 20; k++) fh = foldHash("abcdef");
+                print(afterOld + ":" + afterNew + ":" + fh);
+                "#,
+            ];
+            for src in scripts {
+                let code = ibex_compile::compile_source(src, &opts).unwrap();
+                vm.run_module(code).unwrap();
+            }
+            output.lock().unwrap().clone()
+        };
+
+        let interp = run_scripts(false);
+        let jitted = run_scripts(true);
+        assert_eq!(interp, "8:20100:860:20300:109");
+        assert_eq!(jitted, interp);
+    }
 }

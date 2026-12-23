@@ -186,8 +186,14 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
         };
         let mut has_global_or_this = false;
         let mut has_dynamic_lookup = false;
-        for inst in insts {
+        let mut insts = insts.iter().peekable();
+        while let Some(inst) = insts.next() {
             match inst.op {
+                // `LoadGlobal r; GetById r, r, name` is a named read, like `GetGlobalById`.
+                DecodedOp::LoadGlobal(r)
+                    if insts.peek().is_some_and(|next| {
+                        matches!(next.op, DecodedOp::GetById { dst, obj, .. } if dst == r && obj == r)
+                    }) => {}
                 DecodedOp::LoadGlobal(_) | DecodedOp::LoadThis(_) => {
                     has_global_or_this = true;
                 }
@@ -295,5 +301,57 @@ mod tests {
         let b_ih = single_fn_module(&["values", "reduce"], 0);
         let r_ih = analyze_required_subsystems(&verify_module_header(&b_ih).unwrap());
         assert!(r_ih.iterator_helpers && !r_ih.json && !r_ih.promise);
+    }
+
+    #[test]
+    fn two_module_bundle_trims_unused_subsystems() {
+        use ibex_compile::{
+            CompileOptions, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest,
+            ResolvedModule, compile_with_resolver,
+        };
+        use std::collections::HashMap;
+
+        struct MemResolver(HashMap<String, String>);
+        impl ModuleResolver for MemResolver {
+            fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+                let key = req.specifier.trim_start_matches("./").to_string();
+                let source = self
+                    .0
+                    .get(&key)
+                    .ok_or_else(|| ResolveError::new(format!("missing: {key}")))?
+                    .clone();
+                Ok(ResolvedModule {
+                    id: key,
+                    source,
+                    format: ModuleFormat::Esm,
+                    package_id: "app".into(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                })
+            }
+        }
+
+        let mut files = HashMap::new();
+        files.insert("dep.mjs".to_string(), "export function add(a, b) { return a + b; }".to_string());
+        files.insert(
+            "entry.mjs".to_string(),
+            "import { add } from './dep.mjs'; export const out = add(2, 3);".to_string(),
+        );
+        let mut resolver = MemResolver(files);
+        let bytes = compile_with_resolver(
+            "entry.mjs",
+            &mut resolver,
+            &CompileOptions {
+                filename: "entry.mjs".into(),
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile two-module bundle");
+        let view = verify_module_header(&bytes).expect("verify bundle");
+        let req = analyze_required_subsystems(&view);
+        assert!(
+            !req.regexp && !req.date && !req.json && !req.typed_array && !req.collections,
+            "two-module bundle should still trim unused subsystems: {req:?}"
+        );
     }
 }
