@@ -513,11 +513,13 @@ pub(super) fn emit_function_inner(
     let mut run_end = 0;
     let mut literal_end = None;
     let mut record_resumes = BTreeSet::new();
+    let mut text_joins = BTreeSet::new();
     let typed = crate::typed_suffix::plan(fa);
     let mut pair_end = None;
     let mut dispatch = literal_dispatch::Dispatch::default();
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        if text_joins.remove(&inst_idx) { let _ = writeln!(out, "text_stop_{inst_idx}: ;"); }
         activation.resume(out, inst_idx);
         crate::transactions::resume(out, &ctx, inst_idx);
         crate::fast_leaf::projection::resume(out, fa, inst_idx);
@@ -594,6 +596,7 @@ pub(super) fn emit_function_inner(
             crate::ascii_decode::compare_bytes(out, &ctx, inst_idx);
             crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::loop_opt_str::span::emit(out, &mut helpers.code, &ctx, inst_idx, &mut text_joins);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {

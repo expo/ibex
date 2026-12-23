@@ -4,6 +4,7 @@
 use crate::analyze::{CountedLoop, DecodedOp, Inst, RegSet, StringByteKind};
 use crate::loop_opt::emit_live_spill_line;
 use std::fmt::Write;
+pub(crate) mod span;
 
 /// Match the 4-instruction `str.charCodeAt(idx)` call sequence:
 /// `Mov recv, str_reg; GetById fn_reg, recv, atom, ic; Mov arg, ra; Call dst, base=fn_reg, argc=1`

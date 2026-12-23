@@ -35,7 +35,10 @@ console.log("last",read(o),read(peer),Object.keys(o).join(),calls)
     let reference = run(&dir, "empty", false, None);
     assert!(reference.result.events.iter().any(|e| e == "fuel_spent=5"));
     compare_budgets(&dir, &["ordinary", "check-change"], |log| {
-        assert_eq!(log.trim(), "first 2 undefined 4\ncaught 37 1\nlast 11 4 z,x 1");
+        assert_eq!(
+            log.trim(),
+            "first 2 undefined 4\ncaught 37 1\nlast 11 4 z,x 1"
+        );
     });
     fs::remove_dir_all(dir).unwrap();
 }
@@ -183,6 +186,11 @@ pub(super) fn selection(dir: &Path) -> &'static str {
 }
 
 pub(super) fn configure(cmd: &mut Command, mode: &str) {
+    if mode == "scan" {
+        cmd.env("IBEX_AOT_IBEX4_TEXT_SPANS", "scan");
+    } else {
+        cmd.env_remove("IBEX_AOT_IBEX4_TEXT_SPANS");
+    }
     if mode == "check-steps" {
         cmd.env("IBEX_AOT_IBEX4_STEP", "check-keys");
     } else {
