@@ -145,7 +145,7 @@ fn compile(dir: &Path, mode: &str) -> Value {
         "resolve" | "check-primitives" | "check-change" => Some("check-resolve"),
         _ => None,
     };
-    if paths || read.is_some() || matches!(mode, "ordinary" | "methods") {
+    if paths || read.is_some() || matches!(mode, "ordinary" | "methods" | "scan") {
         cmd.arg("--aot")
             .arg("--emit-c")
             .arg(format!("{mode}.c"))
@@ -167,7 +167,7 @@ fn compile(dir: &Path, mode: &str) -> Value {
     } else if mode == "methods" {
         cmd.env_remove("IBEX_AOT_IBEX4")
             .args(["--aot-feedback", "predicted.pgo"]);
-    } else if mode == "ordinary" {
+    } else if matches!(mode, "ordinary" | "scan") {
         cmd.env_remove("IBEX_AOT_IBEX4");
     } else {
         if mode == "check-cursor" {

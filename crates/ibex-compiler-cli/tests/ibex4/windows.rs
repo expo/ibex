@@ -12,6 +12,16 @@ fn link_and_compare(dir: &Path, mode: &str, source: &str, check: impl Fn(&str)) 
         assert!(code.contains("#define IBEX_BAND_COLUMNS ib4_columns"));
         assert!(code.contains("#define IBEX_INLINE_ITER_NEXT 1"));
     }
+    if mode == "scan" {
+        let code = fs::read_to_string(dir.join("scan.c")).unwrap();
+        assert_eq!(code.matches("ib4_span(vm,").count(), 1);
+        assert_eq!(code.matches("if (_n) {").count(), 1);
+        assert_eq!(
+            code.matches("if (_span&IB4_TEXT_STOP) goto text_stop_")
+                .count(),
+            1
+        );
+    }
     if mode == "check-steps" {
         let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert_eq!(code.matches("Ib4MapKey key").count(), 1);
@@ -138,4 +148,78 @@ try { visit(f,g,{d:2},score,0) } catch(e) { console.log("missing",e.name) }
         assert!(log.contains("sparse 2\nreplaced 4"), "{log}");
         assert!(log.contains("reordered 14\nmissing TypeError"), "{log}");
     });
+}
+
+// @ref LLP 0037.000#243 — stop at every delimiter, including
+// adjacent ones. Coercion and indexed traps retain their original count.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn text_spans() {
+    let dir = workspace("text-spans");
+    link_and_compare(
+        &dir,
+        "scan",
+        r#"
+function split(text,start,end,init,raw) {
+    let result=init, sep=0
+    for(let i=start;i<end;i++) {
+        if(text[i]===":") { sep++;result+="|" }
+        else result+=text[i]
+    }
+    if(raw)return result
+    return result+" "+sep
+}
+function exercise(text,i,n,prefix) {
+    try { console.log(split(text,i,n,prefix)) }
+    catch(e) { console.log("caught",String(e)) }
+}
+let input="alpha:bêta::01234567891:z";
+exercise(input,0,input.length,"")
+exercise(input,2,input.length-2,"xyz")
+exercise(input,8,8,"p")
+exercise(input,0,input.length+1,"q")
+exercise(input,-1,17,"")
+exercise(input,0,5.5,"p")
+exercise(input,0.5,3,"")
+exercise("🐏🦊:東京é",0,8,"wx")
+exercise("ab:cdef:ghi",0,11,{valueOf(){ console.log("value");return 7 }})
+exercise("abcd",0,4,30)
+exercise("abcd",0,4,{valueOf(){throw 37}})
+let count=0
+let object=new Proxy({0:"a",1:"b",2:":",3:"c",4:"d"},{get(t,k){count++;return t[k]}})
+exercise(object,0,5,"")
+Object.defineProperty(object,3,{get(){throw 41}})
+exercise(object,0,5,"")
+console.log("calls",count)
+
+exercise("éß|漢字:🐏é::Y",0,12,"")
+exercise("éàbc:çde:xyz",1,12,"東京")
+exercise("漢字Ééü:xx:𝄞",2,8,"")
+let src="aa:"+String.fromCharCode(0xd803)+":bbb"+String.fromCharCode(0xdf02)+":c"
+let z=split(src,0,src.length,"",true)
+console.log(z.length,z.charCodeAt(3),z.charCodeAt(8))
+
+let mid="start"+String.fromCharCode(0xd803)+"middle"+String.fromCharCode(0xdf02)+"end"
+let p=split(mid,0,mid.length,"",true)
+console.log("mid",p.length,p.charCodeAt(5),p.charCodeAt(12))
+"#,
+        |log| {
+            assert!(log.contains("mid 16 55299 57090"), "{log}");
+            assert!(log.contains("11 55299 57090"), "{log}");
+            assert!(
+                log.contains("alpha|bêta||01234567891|z 4\nxyzpha|bêta||01234567891 3\np 0"),
+                "{log}"
+            );
+            assert!(
+                log.contains("palpha| 1\nundefinedundefinedundefined 0\nwx🐏🦊|東京é 1"),
+                "{log}"
+            );
+            assert!(
+                log.contains(
+                    "value\n7ab|cdef|ghi 2\n30abcd 0\ncaught 37\nab|cd 1\ncaught 41\ncalls 15"
+                ),
+                "{log}"
+            );
+        },
+    );
 }

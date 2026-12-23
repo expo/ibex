@@ -16,6 +16,8 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     } else if code.contains("goto general_fields;") {
         let start = code.find("    *out=b").expect("numeric return");
         &code[start..=start + code[start..].find(';').unwrap()]
+    } else if mode == "scan" {
+        "if (_n) {"
     } else if mode == "check-index" {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
