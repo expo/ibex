@@ -81,6 +81,7 @@ pub(super) struct Body {
     pub regs: usize,
     pub frames: usize,
     pub cost: usize,
+    pub reservation: Option<super::reserve::Cost>,
 }
 #[derive(Clone)]
 pub(super) struct Program<'a> {
@@ -96,6 +97,7 @@ pub(super) struct Program<'a> {
     pub inst_count: usize,
     pub uses_receiver: bool,
     pub policy: Policy,
+    pub guards: super::reserve::Guard,
     pub exits: Option<BTreeSet<usize>>,
 }
 
@@ -246,6 +248,7 @@ pub(super) fn lower_as(
         inst_count: 0,
         uses_receiver: !indexes,
         policy,
+        guards: super::reserve::Guard::configured(policy),
         exits: (policy >= Policy::Finish).then(BTreeSet::new),
     };
     let mut sig = Registers::new();
@@ -301,6 +304,7 @@ impl Program<'_> {
     fn finish(&self) -> Result<String> {
         let root = self.root;
         let body = &self.bodies[&root];
+        let store_check = self.guards.check("s->count<LOG_CAP");
         if body.cost > 4096 {
             return Err("excessive inlined turn cost".into());
         }
@@ -489,7 +493,7 @@ typedef struct {{
  Undo stack[LOG_CAP ? LOG_CAP : 1];
 }} State;
 INLINE int store(State*s,uint8_t *p,uint32_t v){{
- TRY(s->count<LOG_CAP);
+ {store_check}
  s->stack[s->count++]=(Undo){{p,word(p)}};
  memcpy(p,&v,4);
  return 1;
