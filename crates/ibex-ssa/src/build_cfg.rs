@@ -660,6 +660,9 @@ pub(crate) fn compute_bc_block_liveness(
     let mut live_out = vec![RegSet::EMPTY; nb];
     let mut defs = vec![RegSet::EMPTY; nb];
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    // A throw leaves in the middle of a block. Only writes before the
+    // first covered instruction hide a register from the handler.
+    let mut throws = Vec::new();
 
     // @ref LLP 0032.001#2.1 — an empty entry falls through to the real PC-zero block.
     if nb > 1 && bb_insts[0].is_empty() {
@@ -667,25 +670,18 @@ pub(crate) fn compute_bc_block_liveness(
     }
     for bi in 0..nb {
         for di in &bb_insts[bi] {
-            let (reads, writes) = op_use_def(di.op, nregs as u16);
-            live_in[bi].union_with(reads.difference(defs[bi]));
-            defs[bi].union_with(writes);
-        }
-        if !handlers.is_empty()
-            && let (Some(first), Some(last)) = (bb_insts[bi].first(), bb_insts[bi].last())
-        {
-            let b_start = first.pc as u32;
-            let b_end = (last.pc + last.len) as u32;
             for h in handlers {
-                if b_start < h.try_end && b_end > h.try_start
-                    && let Some(&hbb) = pc_to_bb.get(&(h.handler_pc as usize))
-                {
+                if covers(h, di) && let Some(&hbb) = pc_to_bb.get(&(h.handler_pc as usize)) {
                     let hi = hbb.0 as usize;
                     if !succs[bi].contains(&hi) {
                         succs[bi].push(hi);
+                        throws.push((bi, hi, defs[bi]));
                     }
                 }
             }
+            let (reads, writes) = op_use_def(di.op, nregs as u16);
+            live_in[bi].union_with(reads.difference(defs[bi]));
+            defs[bi].union_with(writes);
         }
         if let Some(last) = bb_insts[bi].last() {
             let next_pc = last.pc + last.len;
@@ -718,6 +714,12 @@ pub(crate) fn compute_bc_block_liveness(
             }
             let before = live_in[bi];
             live_in[bi].union_with(live_out[bi].difference(defs[bi]));
+            changed |= live_in[bi] != before;
+        }
+        for &(bi, handler, hidden) in &throws {
+            let before = live_in[bi];
+            let needed = live_in[handler].difference(hidden);
+            live_in[bi].union_with(needed);
             changed |= live_in[bi] != before;
         }
     }
@@ -808,16 +810,27 @@ pub(crate) fn enter_block(
     }
 }
 
-/// At a guard or budget exit, materialize just the registers needed to retry the opcode.
+fn covers(h: &ibex_bc::format::ExceptionHandler, di: &DecodedInst) -> bool {
+    (h.try_start..h.try_end).contains(&(di.pc as u32))
+}
+
+/// At a guard or budget exit, materialize just the registers needed to retry the opcode
+/// or to enter a handler that covers it. `handlers` holds the live registers at each entry.
 pub(crate) fn compute_block_inst_live_before(
     insts: &[DecodedInst],
     mut live: RegSet,
     nregs: usize,
+    handlers: &[(ibex_bc::format::ExceptionHandler, RegSet)],
 ) -> Vec<RegSet> {
     let mut out = vec![RegSet::EMPTY; insts.len()];
     for (di, before) in insts.iter().zip(&mut out).rev() {
         let (reads, writes) = op_use_def(di.op, nregs as u16);
         live = live.difference(writes).union(reads);
+        for (h, needed) in handlers {
+            if covers(h, di) {
+                live.union_with(*needed);
+            }
+        }
         *before = live;
     }
     out

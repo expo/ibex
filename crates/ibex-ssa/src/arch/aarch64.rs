@@ -1083,10 +1083,11 @@ impl<'a> Arm64Emitter<'a> {
                     a.mov_x(0, X_VM);
                 }
                 self.emit_call_helper(JitHelperId::SlowGetLength);
+                let failed = self.buf.new_label();
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     a.ldr_w(X_SCR1, X_VM, VM_OFF_STATUS as u32);
-                    a.cbnz_w(X_SCR1, dlbl);
+                    a.cbnz_w(X_SCR1, failed);
                     // @ref LLP 0032.003#2.1 — retry a deferred getter before entry.
                     a.mov_imm64(X_SCR1, VAL_ETAG_EMPTY);
                     a.cmp_x(0, X_SCR1);
@@ -1094,6 +1095,8 @@ impl<'a> Arm64Emitter<'a> {
                     a.mov_x(X_SCR0, 0);
                     a.b(lbl_done);
                 }
+                self.buf.bind(failed);
+                self.return_failure(*deopt);
                 self.buf.set_section(Section::Hot);
                 self.buf.bind(lbl_done);
                 self.store_gp(dst, X_SCR0);

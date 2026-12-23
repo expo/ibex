@@ -450,6 +450,38 @@ impl Arm64Emitter<'_> {
         self.buf.bind(lbl_cont);
     }
 
+    // @ref LLP 0032.002#2.1 — the operation already ran. A handler can
+    // read the old destination, including after a collection in a child.
+    // Leaves the status of the handler in w0.
+    pub(super) fn throw_to_handler(&mut self, map: &[(u8, ValId)], pc: u32) {
+        self.restore_registers(map, None);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if self.lir.num_root_slots > 0 {
+            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+        }
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_FP);
+        a.mov_imm64(2, u64::from(pc));
+        a.mov_x(3, X_OUT);
+        self.emit_call_helper(JitHelperId::ThrowToInterp);
+    }
+
+    // A helper that failed may have run guest code. Return its status
+    // in X_SCR1 or enter the handler, but never repeat the operation.
+    pub(super) fn return_failure(&mut self, deopt: u32) {
+        Arm64Asm::new(&mut self.buf).mov_w(0, X_SCR1);
+        if self.hir.has_exc_handlers {
+            let point = &self.hir.deopts[deopt as usize];
+            let mut a = Arm64Asm::new(&mut self.buf);
+            let other = a.buf.new_label();
+            a.cmp_w_imm(0, STATUS_THROW as u32);
+            a.b_cond(ArmCond::Ne, other);
+            self.throw_to_handler(&point.reg_map, point.bc_pc);
+            self.buf.bind(other);
+        }
+        self.emit_epilogue_return_w0();
+    }
+
     // @ref LLP 0032.001#2.2 — no safepoints or calls until the full recovery map
     // is in the VM frame. Materialization uses x9, x10 and d0, leaving x14 live.
     pub(super) fn restore_registers(&mut self, map: &[(u8, ValId)], child_dst: Option<u8>) {
