@@ -744,11 +744,42 @@ fn static_visitors() {
 // @ref LLP 0037.000#112 — a repeated getter must also repeat its charge.
 #[test]
 fn nested_falsy_path_rechecks_accessors_and_search() {
+    check_falsy(true);
+}
+
+#[cfg(feature = "linked-regions")]
+#[test]
+fn untrained_predicates() {
+    let policy = [
+        ("IBEX_AOT_IBEX4", "change"),
+        ("IBEX_AOT_IBEX4_REACH", "loops"),
+        ("IBEX_AOT_IBEX4_PREDICATES", "static"),
+        ("IBEX_AOT_DESCENT", "1"),
+    ];
+    if policy
+        .iter()
+        .any(|&(key, value)| std::env::var(key).as_deref() != Ok(value))
+    {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "records::untrained_predicates", "--nocapture"])
+            .envs(policy)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    check_falsy(false);
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    check_descent(false);
+}
+
+fn check_falsy(trained: bool) {
     let ibc = compile_js(
         r#"
 class Path {
   constructor(x){ this.node=x; this.stack=[{kind:"bar"},[],x]; }
   get parent(){ return this.getNode(1); }
+  get grandparent(){ return this.getNode(2); }
   getNode(i=0) { const j=this.#find(i); return j===-1 ? null : this.stack[j]; }
   #find(i){
     const {stack}=this;
@@ -780,7 +811,7 @@ hot.delete("other");
 x.tags=["maybe"];
 print(test(path));
 delete x.tags;
-first[0]=x=>{events+="m";return true};
+first[0]=[x=>{events+="m";return true}].pop();
 print(test(path),events);
 first[0]=hasOverride;
 const old=Array.isArray;
@@ -835,7 +866,7 @@ try{test(path)}catch(e){print(e,events)}
         }
     }
     let emit = ibex_aot::EmitOptions {
-        pgo_feedback: Some(Arc::new(profile)),
+        pgo_feedback: trained.then(|| Arc::new(profile)),
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
@@ -895,6 +926,11 @@ fn nested_descents() {
         assert!(status.success());
         return;
     }
+    check_descent(true);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn check_descent(trained: bool) {
     let ibc = compile_js(
         r#"
 function demo() {
@@ -908,6 +944,7 @@ function demo() {
     constructor(start){this.path=[start]}
     get here(){return relative(0,this.path,-1)}
     get parent(){return this.lookup(1)}
+    get ancestor(){return this.lookup(2)}
     lookup(n=0){const index=this.#locate(n);return index===-1?null:this.path[index]}
     #locate(n){const {path}=this;for(let i=path.length-1;i>=0;i-=2)if(!Array.isArray(path[i])&&--n<0)return i;return -1;}
     descend(cb,...names){
@@ -924,9 +961,11 @@ function demo() {
  }
  const labels={pair:["a","b"],leaf:[],bag:["rows"],special:[]};
  let field="label",members=labels;
+ function alternative(item){let t=item[field],out=members[t];if(!Array.isArray(out))throw 83;return out}
  function attributes(item){let t=item[field],out=members[t];if(!Array.isArray(out))throw 84;return out}
+ const classifyNode=[alternative,attributes].pop();
  const info=[null];
- function keys(x){return attributes(x,info[0])}
+ function keys(x){return classifyNode(x,info[0])}
  const denied=new Set(["stop"]);
  function flagged(x){return denied.has(x?.label)}
  const testFlag=[flagged];
@@ -945,7 +984,7 @@ function demo() {
  const policy={observe:false};
  const handler={apply(t,recv,args){if(policy.observe)log+="o";return Reflect.apply(t,recv,args);}};
  const task=[new Proxy(target,handler)];
- const calls=[skip],fields=[keys];
+ const calls=[[skip].pop()],fields=[[keys].pop()];
  const leaves=[{label:"leaf"},{label:"leaf"},{label:"leaf"}];
  const root={label:"pair",a:{label:"bag",rows:leaves},b:{label:"leaf"}};
  const path=new Cursor(root);
@@ -960,6 +999,13 @@ function demo() {
  }
  recur[0]=visit;
  for(let k=0;k<42;++k)visit();
+ calls[0]=[()=>{log+="p";throw 42}].pop();
+ try{visit()}catch(e){log+=e}
+ calls[0]=[skip].pop();
+ fields[0]=[()=>{log+="q";throw 43}].pop();
+ try{visit()}catch(e){log+=e}
+ fields[0]=[keys].pop();
+ visit();
  // Array.prototype has array semantics even when stored as an object.
  // It can masquerade as an ordinary leaf, both directly and inside a group.
  Array.prototype.label="leaf";
@@ -989,12 +1035,12 @@ function demo() {
  for(let j=0;j<19;++j)deep={label:"pair",a:right,b:deep};
  root.b=deep;visit();root.b=right;
  const original=Cursor.prototype.descend;
- Cursor.prototype.descend=function(){log+="d";throw 64};
+ Cursor.prototype.descend=[function(){log+="d";throw 64}].pop();
  try{visit()}catch(e){log+=e}
  Cursor.prototype.descend=original;
  // A prototype method can be rebound without changing the path shape.
  const oldGroup=Cursor.prototype.group;
- Cursor.prototype.group=function(){log+="c";throw 61;};
+ Cursor.prototype.group=[function(){log+="c";throw 61;}].pop();
  try{visit()}catch(e){log+=e}
  Cursor.prototype.group=oldGroup;
  // Replacing the array leaves its owner's shape intact.
@@ -1067,16 +1113,19 @@ demo();
         }
     }
     let emit = ibex_aot::EmitOptions {
-        pgo_feedback: Some(Arc::new(profile)),
+        pgo_feedback: trained.then(|| Arc::new(profile)),
         ..Default::default()
     };
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
 
     assert!(code.contains(&format!("if(no_effect_{}(vm,fp))", id("visit"))));
+    if !trained {
+        assert!(code.contains("||tr_walk_cl(vm,read,"));
+    }
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(
         expected.0,
-        "oooooos13x51truetruetruetruetruetruer52a57s13d64c61wTypeErrork39g82 1"
+        "p42q43oooooos13x51truetruetruetruetruetruer52a57s13d64c61wTypeErrork39g82 1"
     );
     let dir = TempDir::new("predicate");
     check_traversal(&ibc, &emit, &expected, dir.path());

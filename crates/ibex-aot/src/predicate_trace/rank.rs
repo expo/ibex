@@ -14,17 +14,29 @@ pub(super) struct Rank {
     pub(super) search: Search,
 }
 
-pub(super) fn choose(m: &PreparedModule<'_>, fb: &PgoFeedback) -> Option<Rank> {
+pub(super) fn choose(m: &PreparedModule<'_>, predictions: Predictions<'_>) -> Option<Rank> {
     m.analyses
         .iter()
         .flatten()
         .filter(|f| f.insts.len() == 4)
-        .filter_map(|f| probe(m, fb, f))
-        .max_by_key(|(hits, _)| *hits)
+        .filter_map(|f| probe(m, predictions, f))
+        // Without traffic, prefer the shortest traversal. A different
+        // getter must still fall back before the search spends a tick.
+        .max_by_key(|(hits, rank)| {
+            (
+                *hits,
+                hits.is_none()
+                    .then(|| std::cmp::Reverse(rank.n.unsigned_abs())),
+            )
+        })
         .map(|(_, r)| r)
 }
 
-fn probe(m: &PreparedModule<'_>, fb: &PgoFeedback, g: &FuncAnalysis) -> Option<(u64, Rank)> {
+fn probe(
+    m: &PreparedModule<'_>,
+    predictions: Predictions<'_>,
+    g: &FuncAnalysis,
+) -> Option<(Option<u64>, Rank)> {
     if g.meta.num_params != 0 || !ordinary(g) || !m.compiled_fns.contains(&g.fn_id) {
         return None;
     }
@@ -48,9 +60,15 @@ fn probe(m: &PreparedModule<'_>, fb: &PgoFeedback, g: &FuncAnalysis) -> Option<(
     if obj != path || rank == path || a0 != rank || g.insts[3].op != Ret(dst) {
         return None;
     }
-    let (select, hits) = *fb
-        .mono_calls
-        .get(&(g.fn_id, (call.pc + call.len - 1) as u32))?;
+    let select = predictions.single(g, call)?;
+    let hits = match predictions {
+        Predictions::Observed(p) => Some(
+            p.mono_calls
+                .get(&(g.fn_id, (call.pc + call.len - 1) as u32))?
+                .1,
+        ),
+        Predictions::Static(_) => None,
+    };
     let f = m.analyses.get(select as usize)?.as_ref()?;
     if f.meta.num_params != 1
         || !ordinary(f)
@@ -132,7 +150,7 @@ fn probe(m: &PreparedModule<'_>, fb: &PgoFeedback, g: &FuncAnalysis) -> Option<(
     {
         return None;
     }
-    let find = fb.mono_callee(select, pc(9), f.insts[9].len)?;
+    let find = predictions.single(f, &f.insts[9])?;
     if !m.compiled_fns.contains(&find) {
         return None;
     }

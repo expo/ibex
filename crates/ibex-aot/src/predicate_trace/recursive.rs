@@ -122,9 +122,9 @@ impl<'f> Flow<'f> {
         self.at = *self.f.pc_to_idx.get(&to)?;
         Some(())
     }
-    fn edge(&self, fb: &PgoFeedback) -> Option<u32> {
+    fn edge(&self, predictions: Predictions<'_>) -> Option<u32> {
         let i = self.f.insts.get(self.at.checked_sub(1)?)?;
-        fb.mono_callee(self.f.fn_id, i.pc, i.len)
+        predictions.single(self.f, i)
     }
     fn step(&mut self) -> Option<Event> {
         loop {
@@ -376,14 +376,19 @@ impl Flow<'_> {
     fn together(&self, head: &Self, to: usize) -> bool {
         to == head.last && self.loop_matches(head, Iter, NextIndex)
     }
-    fn next_vis(&mut self, path: u8, fb: &PgoFeedback, head: &Self) -> Option<(Site, u8, u32)> {
+    fn next_vis(
+        &mut self,
+        path: u8,
+        predictions: Predictions<'_>,
+        head: &Self,
+    ) -> Option<(Site, u8, u32)> {
         see!(Get(Up(z), site), self.step()?);
         self.bind(Handler)?;
         see!(
             CallAt(Handler, Up(x), [FirstOf(y), Name, _], 2),
             self.step()?
         );
-        let callee = self.edge(fb)?;
+        let callee = self.edge(predictions)?;
         see!(Truth(Iterating, true, to), self.step()?);
         if z != path || x != path || !self.together(head, to) {
             return None;
@@ -395,9 +400,9 @@ struct Visit {
     path: u8,
     node: Site,
     skip: u8,
-    check: u32,
+    check: Option<u32>,
     keys: u8,
-    labels: u32,
+    labels: Option<u32>,
     array: Site,
     predicate: Site,
     multi: Site,
@@ -407,7 +412,7 @@ struct Visit {
     again: u8,
     after: u8,
 }
-fn visit(f: &FuncAnalysis, fb: &PgoFeedback) -> Option<Visit> {
+fn visit(f: &FuncAnalysis, predictions: Predictions<'_>) -> Option<Visit> {
     if f.meta.num_params != 0
         || !f.has_loops
         || !f.needs_budget
@@ -423,7 +428,7 @@ fn visit(f: &FuncAnalysis, fb: &PgoFeedback) -> Option<Visit> {
     see!(TypeObject(Current, e), s.step()?);
     see!(Nil(FirstOf(skip)), s.step()?);
     see!(CallAt(FirstOf(sk), Undef, [Up(q), _, _], 1), s.step()?);
-    let check = s.edge(fb)?;
+    let check = s.edge(predictions);
     s.bind(Skip)?;
     see!(Truth(Skip, false, go), s.step()?);
     let mut leaf = s.clone();
@@ -440,7 +445,7 @@ fn visit(f: &FuncAnalysis, fb: &PgoFeedback) -> Option<Visit> {
     }
     s.jump(go)?;
     see!(CallAt(FirstOf(keys), Undef, [Current, _, _], 1), s.step()?);
-    let labels = s.edge(fb)?;
+    let labels = s.edge(predictions);
     s.bind(Keys)?;
     let (head, exit) = s.read_loop(Keys)?;
     see!(GlobalAt(array), s.step()?);
@@ -453,9 +458,9 @@ fn visit(f: &FuncAnalysis, fb: &PgoFeedback) -> Option<Visit> {
     s.bind(Test)?;
     see!(Truth(Test, false, single_pc), s.step()?);
     let mut b = s.clone();
-    let (multi, again, each) = b.next_vis(path, fb, &head)?;
+    let (multi, again, each) = b.next_vis(path, predictions, &head)?;
     s.jump(single_pc)?;
-    let (single, x, call) = s.next_vis(path, fb, &head)?;
+    let (single, x, call) = s.next_vis(path, predictions, &head)?;
     if x != again
         || b.indirect != [FirstOf(skip), FirstOf(keys), FirstOf(again)]
         || s.indirect != b.indirect
@@ -596,44 +601,91 @@ fn adapter(f: &FuncAnalysis, m: &PreparedModule<'_>, each: bool) -> Option<Adapt
     })
 }
 
+// @ref LLP 0037.000#116 — all three indirect targets are rechecked
+// by identity at entry. When a captured callback has no predicted
+// origin, consider only fully checked bodies. Two table readers may
+// share one lowering if they use the same capture layout.
+fn candidates<T>(
+    m: &PreparedModule<'_>,
+    predictions: Predictions<'_>,
+    known: Option<u32>,
+    probe: impl Fn(&FuncAnalysis) -> Option<T>,
+) -> Option<impl Iterator<Item = (u32, T)>> {
+    let bodies = match known {
+        Some(id) => m.analyses.get(id as usize..=id as usize)?,
+        None if matches!(predictions, Predictions::Static(_)) && m.analyses.len() <= 4096 => {
+            &m.analyses[..]
+        }
+        None => return None,
+    };
+    Some(
+        bodies
+            .iter()
+            .flatten()
+            .filter(|f| m.compiled_fns.contains(&f.fn_id))
+            .filter_map(move |f| Some((f.fn_id, probe(f)?))),
+    )
+}
+
+fn unique<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
+    let item = it.next()?;
+    it.next().is_none().then_some(item)
+}
+
 struct Table {
+    labels: u32,
     id: u32,
+    other: Option<u32>,
     keys: u8,
     source: u8,
     dict: u8,
     label: u8,
 }
-fn classify(m: &PreparedModule<'_>, v: &Visit, fb: &PgoFeedback) -> Option<Table> {
-    let mut a = Flow::entry(m.analyses.get(v.labels as usize)?.as_ref()?)?;
-    see!(
-        CallAt(Up(source), Undef, [Param(0), FirstOf(keys), _], 2),
-        a.step()?
-    );
-    let id = a.edge(fb)?;
-    a.bind(Result)?;
-    see!(Return(Result), a.step()?);
-    if a.indirect != [FirstOf(keys)] {
-        return None;
-    }
-    let mut b = Flow::entry(m.analyses.get(id as usize)?.as_ref()?)?;
-    see!(Lookup(Param(0), Load(label)), b.step()?);
-    b.bind(Tag)?;
-    see!(Lookup(Load(dict), Tag), b.step()?);
-    b.bind(List)?;
-    see!(GlobalAt(global), b.step()?);
-    b.bind(Owner)?;
-    see!(Send(Owner, site, [List, _], 1), b.step()?);
-    b.bind(Test)?;
-    see!(Truth(Test, true, to), b.step()?);
-    b.jump(to)?;
-    see!(Return(List), b.step()?);
-    if global.atom != v.array.atom
-        || site.atom != v.predicate.atom
-        || b.indirect != [Load(label), Load(dict)]
-    {
-        return None;
-    }
+fn classify(m: &PreparedModule<'_>, v: &Visit, predictions: Predictions<'_>) -> Option<Table> {
+    let (labels, (keys, source, target)) = unique(candidates(m, predictions, v.labels, |f| {
+        let mut a = Flow::entry(f)?;
+        see!(
+            CallAt(Up(source), Undef, [Param(0), FirstOf(keys), _], 2),
+            a.step()?
+        );
+        let target = a.edge(predictions);
+        a.bind(Result)?;
+        see!(Return(Result), a.step()?);
+        if a.indirect != [FirstOf(keys)] {
+            return None;
+        }
+        Some((keys, source, target))
+    })?)?;
+    let mut readers = candidates(m, predictions, target, |f| {
+        let mut b = Flow::entry(f)?;
+        see!(Lookup(Param(0), Load(label)), b.step()?);
+        b.bind(Tag)?;
+        see!(Lookup(Load(dict), Tag), b.step()?);
+        b.bind(List)?;
+        see!(GlobalAt(global), b.step()?);
+        b.bind(Owner)?;
+        see!(Send(Owner, site, [List, _], 1), b.step()?);
+        b.bind(Test)?;
+        see!(Truth(Test, true, to), b.step()?);
+        b.jump(to)?;
+        see!(Return(List), b.step()?);
+        if global.atom != v.array.atom
+            || site.atom != v.predicate.atom
+            || b.indirect != [Load(label), Load(dict)]
+        {
+            return None;
+        }
+        Some((dict, label))
+    })?;
+    let (id, (dict, label)) = readers.next()?;
+    let other = match readers.next() {
+        Some((id, layout)) if layout == (dict, label) && readers.next().is_none() => Some(id),
+        Some(_) => return None,
+        None => None,
+    };
     Some(Table {
+        other,
+        labels,
         id,
         keys,
         source,
@@ -727,12 +779,12 @@ struct Invariants {
 }
 fn split(
     m: &PreparedModule<'_>,
-    fb: &PgoFeedback,
+    predictions: Predictions<'_>,
     v: &Visit,
+    f: &FuncAnalysis,
     prefix: &str,
     rank: &rank::Rank,
 ) -> Option<Invariants> {
-    let f = m.analyses.get(v.check as usize)?.as_ref()?;
     let mut t = Trace {
         ops: vec![Op::Input; 5],
         fields: BTreeMap::new(),
@@ -740,7 +792,7 @@ fn split(
         calls: 0,
         depth: 0,
     };
-    if t.call(m, fb, f, 0, CLOSURE, &[ARG])? != FALSE || t.calls < 2 {
+    if t.call(m, predictions, f, 0, CLOSURE, &[ARG])? != FALSE || t.calls < 2 {
         return None;
     }
     let mut setup = String::new();
@@ -816,16 +868,15 @@ pub(super) fn emit(
     m: Option<&PreparedModule<'_>>,
 ) -> Option<()> {
     let m = m?;
-    let fb = ctx.feedback?;
+    let predictions = targets(ctx, m)?;
     if !ctx.fa.has_loops
         || !m.compiled_fns.contains(&ctx.fa.fn_id)
         || ctx.frame_backed
-        || ctx.large_unselected
         || std::env::var("IBEX_AOT_DESCENT").as_deref() != Ok("1")
     {
         return None;
     }
-    let v = visit(ctx.fa, fb)?;
+    let v = visit(ctx.fa, predictions)?;
     let a = adapter(m.analyses.get(v.call as usize)?.as_ref()?, m, false)?;
     let b = adapter(m.analyses.get(v.each as usize)?.as_ref()?, m, true)?;
     if a.stack.atom != b.stack.atom || a.push.atom != b.push.atom {
@@ -836,8 +887,8 @@ pub(super) fn emit(
         .iter()
         .flatten()
         .filter(|f| m.compiled_fns.contains(&f.fn_id));
-    let t = classify(m, &v, fb)?;
-    if ![v.call, v.each, v.labels, v.check, t.id]
+    let t = classify(m, &v, predictions)?;
+    if ![v.call, v.each]
         .into_iter()
         .all(|id| m.compiled_fns.contains(&id))
     {
@@ -846,7 +897,7 @@ pub(super) fn emit(
     let fw = src.clone().find_map(forward)?;
     let (end, neq) = src.clone().find_map(|f| terminal(f, &v))?;
     let (top, index) = src.clone().find_map(|f| read_top(f, a.stack.atom))?;
-    let rank = rank::choose(m, fb)?;
+    let rank = rank::choose(m, predictions)?;
     if rank.search.field != a.stack.atom {
         return None;
     }
@@ -866,9 +917,11 @@ pub(super) fn emit(
             return None;
         }
     }
-    let parts = split(m, fb, &v, ctx.prefix, &rank)?;
+    let (check, parts) = unique(candidates(m, predictions, v.check, |f| {
+        split(m, predictions, &v, f, ctx.prefix, &rank)
+    })?)?;
     emit_visitor(
-        out, helpers, ctx, &v, &t, &fw, &a, &b, top, index, end, neq, &rank, parts,
+        out, helpers, ctx, &v, &t, &fw, &a, &b, top, index, end, neq, &rank, check, parts,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -886,6 +939,7 @@ fn emit_visitor(
     end: Site,
     neq: u32,
     rank: &rank::Rank,
+    check: u32,
     parts: Invariants,
 ) -> Option<()> {
     let id = v.node.owner;
@@ -898,12 +952,18 @@ fn emit_visitor(
     }
     helpers.push_str(&rank.emit(prefix, id));
     let mut s = include_str!("recursive/walk.c").to_owned();
+    let guard = |n| format!("tr_walk_cl(vm,read,{n},{prefix}_fn_{n})");
+    let mut table = guard(t.id);
+    if let Some(n) = t.other {
+        write!(table, "||{}", guard(n)).ok()?;
+        table = format!("({table})");
+    }
+    s = s.replace("$table_guard", &table);
     for (k, n) in [
         ("ROOT", id),
         ("CURRENT", top.owner),
-        ("CHECK", v.check),
-        ("KEYS", v.labels),
-        ("TABLE", t.id),
+        ("CHECK", check),
+        ("KEYS", t.labels),
         ("MANY", v.each),
         ("ONE", v.call),
         ("TAIL", end.owner),
