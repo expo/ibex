@@ -411,6 +411,8 @@ pub fn mark_array_length_readonly(vm: &mut Vm, arr_ptr: HeapPtr32) -> Result<(),
                 .extra = new_sh;
         }
     }
+    // A dictionary shape moved the epoch above.
+    scope.vm().sync_epoch_and_caches();
     let arr_live = scope.get_ptr(h_arr);
     unsafe {
         (*(scope.vm_ref().heap.ptr_to_raw(arr_live) as *mut ArrayCell))
@@ -714,6 +716,7 @@ fn materialize_fn_implicits(vm: &mut Vm, fn_ptr: HeapPtr32, clear_w: bool) -> Re
                     .vm()
                     .shapes
                     .derive_with_updated_attr(ps2, atom, attrs, 0);
+                scope.vm().sync_epoch_and_caches();
                 unsafe {
                     (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
                         .header
