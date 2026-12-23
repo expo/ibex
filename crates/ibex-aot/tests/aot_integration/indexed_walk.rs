@@ -58,6 +58,36 @@ fn mixed_unsigned_double_chunks_preserve_order_conversions_overlap_and_fuel() {
     assert_selected_fuel_parity(&ibc, &[b"copy", b"sum"], &[(&[], expected)]);
 }
 
+// @ref LLP 0037.000#67 — only prefer the scan when its entire
+// no-effect path survives recognition and liveness checks.
+#[cfg(feature = "linked-regions")]
+#[test]
+fn prefer_proved_scan_to_the_typed_loop() {
+    if std::env::var("IBEX_AOT_IBEX4_PRIORITY").as_deref() != Ok("scan") {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "indexed_walk::prefer_proved_scan_to_the_typed_loop"])
+            .env("IBEX_AOT_IBEX4_PRIORITY", "scan")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{run:?}"
+        );
+        return;
+    }
+    let src = include_str!("../fixtures/nullish_walk.js");
+    let ibc = compile_js(src);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches(" = ibex_nullish_slots(cage,").count(), 1);
+    assert!(!code.contains("unsigned _tries_f"));
+    let changed = src.replace("states[i] === null", "states[i] === undefined");
+    let code = ibex_aot::emit_c_module(&compile_js(&changed)).unwrap();
+    assert!(!code.contains(" = ibex_nullish_slots(cage,"));
+    assert!(code.contains("unsigned _tries_f"));
+    nullish_slots_preserve_callbacks_holes_and_backedge_fuel();
+    nullish_slots_preserve_identity_and_second_read();
+}
+
 #[test]
 fn nullish_slots_preserve_callbacks_holes_and_backedge_fuel() {
     let source = include_str!("../fixtures/nullish_walk.js");

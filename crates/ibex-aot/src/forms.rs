@@ -129,6 +129,10 @@ pub(crate) fn plan(ctx: &EmitCtx<'_>) -> Vec<Nest> {
             ends.insert(fa.pc_to_idx[&target], i);
         }
     }
+    // @ref LLP 0037.000#67 — the typed copy can take the backedge
+    // before a proven scan at the same header gets a chance to run.
+    let prefer_scan = cfg!(feature = "linked-regions")
+        && std::env::var("IBEX_AOT_IBEX4_PRIORITY").as_deref() == Ok("scan");
     let affine = crate::loop_opt::affine::plan_affine_loops(fa);
     let demand = demand::analyze(fa);
     let mut done = 0;
@@ -142,6 +146,9 @@ pub(crate) fn plan(ctx: &EmitCtx<'_>) -> Vec<Nest> {
         if !grid.is_empty()
             || fa.insts[top..=end].iter().any(|inst| fa.counted_loops.contains_key(&inst.pc))
             || affine.range(top..=end).next().is_some()
+            || (prefer_scan
+                && fa.cfg_label_pcs.contains(&fa.insts[top].pc)
+                && crate::nullish_walk::plan(fa, top).is_some())
         {
             continue;
         }

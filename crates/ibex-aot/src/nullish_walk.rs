@@ -1,16 +1,21 @@
 //! @ref LLP 0004#indexed-array-loops — batch only a dead-scratch nullish path.
+use crate::analyze::FuncAnalysis;
 use crate::emit::EmitCtx;
-use ibex_bc::nullish_walk::recognize;
+use ibex_bc::nullish_walk::{Walk, recognize};
 use std::fmt::Write;
 
+pub(crate) fn plan(fa: &FuncAnalysis, top: usize) -> Option<Walk> {
+    let walk = recognize(&fa.insts, top, |i| (i.pc, i.op))?;
+    if walk.temps().any(|r| fa.live_in[top].contains(r)) {
+        return None;
+    }
+    Some(walk)
+}
+
 pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, top: usize) {
-    let fa = ctx.fa;
-    let Some(walk) = recognize(&fa.insts, top, |i| (i.pc, i.op)) else {
+    let Some(walk) = plan(ctx.fa, top) else {
         return;
     };
-    if walk.temps().any(|r| fa.live_in[top].contains(r)) {
-        return;
-    }
     let bound = walk.bound;
     let index = walk.index;
     let entries = walk.entries;
@@ -37,7 +42,7 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, to
 fn occupied_skip(
     ctx: &EmitCtx<'_>,
     top: usize,
-    walk: &ibex_bc::nullish_walk::Walk,
+    walk: &Walk,
     states: u8,
 ) -> Option<String> {
     use crate::analyze::DecodedOp::*;
