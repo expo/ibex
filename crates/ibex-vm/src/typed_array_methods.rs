@@ -3,6 +3,7 @@
 //! `sort`, `forEach`, `map`, `filter`, `every`, `some`, `find`, `findIndex`, `findLast`,
 //! `findLastIndex`, `reduce`, and `reduceRight`.
 
+use crate::array::{call_iter_cb, resolve_fast_closure};
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::{to_number, to_string_val};
 use crate::string::value_to_bool;
@@ -605,6 +606,7 @@ fn require_callback(vm: &mut Vm, args: &[Value], method: &str) -> Result<(Value,
 fn ta_for_each(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, _, len) = require_typed_array(vm, this_val, "forEach")?;
     let (cb, this_arg) = require_callback(vm, args, "forEach")?;
+    let fast = resolve_fast_closure(vm, cb);
     let saved = vm.push_root(this_val);
     let r_cb = vm.push_root(cb);
     let r_this = vm.push_root(this_arg);
@@ -615,7 +617,7 @@ fn ta_for_each(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
         let th_live = vm.root_at(r_this);
-        vm.call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+        call_iter_cb(vm, fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
             .inspect_err(|_| vm.pop_roots(saved))?;
     }
     vm.pop_roots(saved);
@@ -625,6 +627,7 @@ fn ta_for_each(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
 fn ta_map(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, kind, len) = require_typed_array(vm, this_val, "map")?;
     let (cb, this_arg) = require_callback(vm, args, "map")?;
+    let fast = resolve_fast_closure(vm, cb);
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_cb = scope.root(cb);
@@ -644,9 +647,7 @@ fn ta_map(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> 
         let ta_val = scope.get(h_this);
         let cb_live = scope.get(h_cb);
         let th_live = scope.get(h_ta);
-        let mapped = scope
-            .vm()
-            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])?;
+        let mapped = call_iter_cb(scope.vm(), fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])?;
         let out_ptr = scope.get_ptr(h_out);
         typed_array_set_val(scope.vm(), out_ptr, i, mapped)?;
     }
@@ -656,6 +657,7 @@ fn ta_map(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> 
 fn ta_filter(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, kind, len) = require_typed_array(vm, this_val, "filter")?;
     let (cb, this_arg) = require_callback(vm, args, "filter")?;
+    let fast = resolve_fast_closure(vm, cb);
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_cb = scope.root(cb);
@@ -668,9 +670,7 @@ fn ta_filter(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Valu
         let ta_val = scope.get(h_this);
         let cb_live = scope.get(h_cb);
         let th_live = scope.get(h_ta);
-        let keep = scope
-            .vm()
-            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])?;
+        let keep = call_iter_cb(scope.vm(), fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])?;
         if is_truthy(scope.vm_ref(), keep) {
             kept.push(h_el);
         }
@@ -695,6 +695,7 @@ fn ta_filter(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Valu
 fn ta_every(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, _, len) = require_typed_array(vm, this_val, "every")?;
     let (cb, this_arg) = require_callback(vm, args, "every")?;
+    let fast = resolve_fast_closure(vm, cb);
     let saved = vm.push_root(this_val);
     let r_cb = vm.push_root(cb);
     let r_this = vm.push_root(this_arg);
@@ -705,8 +706,7 @@ fn ta_every(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
         let th_live = vm.root_at(r_this);
-        let ok = vm
-            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+        let ok = call_iter_cb(vm, fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
             .inspect_err(|_| vm.pop_roots(saved))?;
         if !is_truthy(vm, ok) {
             vm.pop_roots(saved);
@@ -720,6 +720,7 @@ fn ta_every(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value
 fn ta_some(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, _, len) = require_typed_array(vm, this_val, "some")?;
     let (cb, this_arg) = require_callback(vm, args, "some")?;
+    let fast = resolve_fast_closure(vm, cb);
     let saved = vm.push_root(this_val);
     let r_cb = vm.push_root(cb);
     let r_this = vm.push_root(this_arg);
@@ -730,8 +731,7 @@ fn ta_some(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
         let th_live = vm.root_at(r_this);
-        let ok = vm
-            .call_value(cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
+        let ok = call_iter_cb(vm, fast, cb_live, th_live, &[elem, Value::from_f64(i as f64), ta_val])
             .inspect_err(|_| vm.pop_roots(saved))?;
         if is_truthy(vm, ok) {
             vm.pop_roots(saved);
@@ -757,6 +757,7 @@ fn ta_find(
     };
     let (_, _, len) = require_typed_array(vm, this_val, name)?;
     let (cb, this_arg) = require_callback(vm, args, name)?;
+    let fast = resolve_fast_closure(vm, cb);
     let saved = vm.push_root(this_val);
     let r_cb = vm.push_root(cb);
     let r_this = vm.push_root(this_arg);
@@ -769,8 +770,7 @@ fn ta_find(
         let ta_val = vm.root_at(saved);
         let cb_live = vm.root_at(r_cb);
         let th_live = vm.root_at(r_this);
-        let ok = vm
-            .call_value(cb_live, th_live, &[vm.root_at(r_elem), Value::from_f64(i as f64), ta_val])
+        let ok = call_iter_cb(vm, fast, cb_live, th_live, &[vm.root_at(r_elem), Value::from_f64(i as f64), ta_val])
             .inspect_err(|_| vm.pop_roots(saved))?;
         let found_val = vm.root_at(r_elem);
         vm.pop_roots(r_elem);
@@ -805,6 +805,7 @@ fn ta_reduce(
             "TypedArray.prototype.{name} callback is not a function"
         )));
     }
+    let fast = resolve_fast_closure(vm, cb);
     let has_init = args.len() >= 2;
     if !has_init && len == 0 {
         return Err(vm.make_type_error("Reduce of empty typed array with no initial value"));
@@ -828,8 +829,9 @@ fn ta_reduce(
         let ta_val = vm.root_at(saved);
         let acc = vm.root_at(r_acc);
         let cb_live = vm.root_at(r_cb);
-        let next = vm
-            .call_value(
+        let next = call_iter_cb(
+                vm,
+                fast,
                 cb_live,
                 Value::UNDEFINED,
                 &[acc, elem, Value::from_f64(i as f64), ta_val],

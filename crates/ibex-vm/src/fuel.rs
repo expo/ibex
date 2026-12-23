@@ -7,7 +7,7 @@ use crate::abi::{
 };
 use crate::promise::DrainStepOutcome;
 use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError};
-use ibex_heap::{CellHeader, CellKind, ClosureCell};
+use ibex_heap::{CellHeader, CellKind, ClosureCell, OutOfMemory};
 use ibex_value::{HeapPtr32, Value};
 
 /// @ref LLP 0031.017#review-and-revision — resumable traversals cannot replay prior observations.
@@ -101,6 +101,76 @@ impl Vm {
     #[inline]
     pub fn memory_exhausted(&self) -> bool {
         self.heap.is_poisoned() || self.roots.atoms.is_oom() || self.state.status == DISPATCH_OOM
+    }
+
+    /// GC-safe allocation synchronized with `VmState`.
+    ///
+    /// A cell that fits in the nursery needs no exchange of state with the heap,
+    /// as long as nothing waits to be charged, collected or published to C.
+    ///
+    /// @ref LLP 0007.011#24-nursery-bump-alloc-for-nativefncell-arraycell--promise-reactions-pic_cachers-arrayrs-promisers — which checks replace the exchange
+    #[inline]
+    pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
+        let (start, end) = (self.state.nursery_ptr, self.state.nursery_end);
+        if size <= 1024
+            && self.can_nursery_bump()
+            && self.state.proto_epoch == self.shapes.proto_epoch
+            && self.tables_published()
+            && self.roots.atoms.pending_bytes() | self.shapes.pending_bytes() | self.symbols.pending_bytes() == 0
+            && end.saturating_sub(start) as usize >= size.next_multiple_of(8)
+        {
+            self.heap.nursery_ptr = start;
+            // C allocates up to nursery_end unchecked, so that too must stay within the limit.
+            let room = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
+            if (end - start) as usize <= room
+                && let Some(cell) = self.heap.try_alloc_nursery(size)
+            {
+                self.state.nursery_ptr = self.heap.nursery_ptr;
+                #[cfg(debug_assertions)]
+                self.assert_state_synced();
+                return Ok(cell);
+            }
+        }
+        self.alloc_gc_synced(size)
+    }
+
+    /// Whether C holds the current address and length of every table that Rust can move.
+    #[inline]
+    fn tables_published(&self) -> bool {
+        let state = &self.state;
+        let regexps = &self.regexps.fast_table;
+        self.bound_fn_fast.entries.len() == self.roots.bound_callbacks.len()
+            && (state.bound_fn_fast, state.num_bound_fn_fast as usize)
+                == (self.bound_fn_fast.entries.as_ptr(), self.bound_fn_fast.entries.len())
+            && (state.ept_entries, state.ept_len) == self.heap.ept.gc_raw_parts()
+            && (state.arena_ept_entries, state.arena_ept_len) == self.heap.ept.arena_raw_parts()
+            && (state.cap_fast_entries, state.num_cap_fast) == self.roots.cap_table.fast_raw_parts()
+            && (state.regexp_fast, state.num_regexp_fast as usize) == (regexps.as_ptr(), regexps.len())
+    }
+
+    /// Check that a full exchange would have told C nothing new.
+    #[cfg(debug_assertions)]
+    fn assert_state_synced(&mut self) {
+        use crate::abi::VmState;
+        // Setting up a realm ends with an exchange, before any code can run.
+        if self.modules.is_empty() {
+            return;
+        }
+        let bytes = |vm: &Self| -> Vec<u8> {
+            let state = (&raw const *vm.state).cast::<u8>();
+            // SAFETY: reads the bytes of one live VmState.
+            (0..size_of::<VmState>()).map(|i| unsafe { state.add(i).read_volatile() }).collect()
+        };
+        self.state.invalidate_weak_offsets();
+        let end = self.state.nursery_end;
+        let before = bytes(self);
+        self.sync_state_from_heap();
+        // C may go on using a smaller figure than the heap allows.
+        assert!(end <= self.state.nursery_end, "nursery_end {end} > {}", self.state.nursery_end);
+        self.state.nursery_end = end;
+        let after = bytes(self);
+        let stale: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
+        assert!(stale.is_empty(), "allocation skipped a needed sync of VmState bytes {stale:?}");
     }
 
     /// Record `exc` as the pending throw of the dispatch loop, unless the turn has ended (see

@@ -288,16 +288,35 @@ fn is_id_start(cp: u32) -> bool {
     c <= 4 || c == 6 || in_ranges(IDS_ADD_RANGES, cp)
 }
 
-#[inline]
-fn gc_cat(cp: u32) -> u8 {
-    let key = (cp << 4) | 0xF;
-    let idx = GC_RUNS.partition_point(|&entry| entry <= key).saturating_sub(1);
-    let tag = (GC_RUNS[idx] & 0xF) as u8;
-    match tag {
+/// Categories of the scripts most text uses, read without a search.
+static LOW_CATS: [u8; 0x600] = {
+    let (mut out, mut cp, mut run) = ([0u8; 0x600], 0u32, 0);
+    while cp < 0x600 {
+        while run + 1 < GC_RUNS.len() && (GC_RUNS[run + 1] >> 4) <= cp {
+            run += 1;
+        }
+        out[cp as usize] = run_cat(GC_RUNS[run], cp);
+        cp += 1;
+    }
+    out
+};
+
+const fn run_cat(run: u32, cp: u32) -> u8 {
+    match (run & 0xF) as u8 {
         13 => (cp & 1) as u8,       // even=Lu(0), odd=Ll(1)
         14 => ((cp & 1) ^ 1) as u8, // even=Ll(1), odd=Lu(0)
         other => other,
     }
+}
+
+#[inline]
+fn gc_cat(cp: u32) -> u8 {
+    if let Some(&cat) = LOW_CATS.get(cp as usize) {
+        return cat;
+    }
+    let key = (cp << 4) | 0xF;
+    let idx = GC_RUNS.partition_point(|&entry| entry <= key).saturating_sub(1);
+    run_cat(GC_RUNS[idx], cp)
 }
 
 #[inline]

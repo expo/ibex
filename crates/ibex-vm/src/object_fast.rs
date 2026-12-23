@@ -453,7 +453,7 @@ pub(crate) fn ensure_enum_cache_charged(vm: &mut Vm, shape_id: u32) -> Result<()
 }
 
 /// Fast `ShapeEnumCache`-backed `Object.keys` (`0`) / `Object.values` (`1`) / `Object.entries` (`2`)
-/// for plain non-dictionary `ObjectCell`s without accessors or boxed primitives.
+/// for plain `ObjectCell`s without accessors or boxed primitives.
 pub(crate) fn fast_object_keys_values_entries(
     vm: &mut Vm,
     obj_root: usize,
@@ -461,7 +461,7 @@ pub(crate) fn fast_object_keys_values_entries(
 ) -> Result<Option<Value>, Value> {
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
     let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
-    if vm.shapes.is_dict(cur_sh) || (mode != 0 && vm.shapes.has_accessor(cur_sh)) {
+    if mode != 0 && vm.shapes.has_accessor(cur_sh) {
         return Ok(None);
     }
     ensure_enum_cache_charged(vm, cur_sh)?;
