@@ -744,6 +744,14 @@ pub(crate) enum Predictions<'a> {
 }
 
 impl Predictions<'_> {
+    /// Only one proposal is useful where there is room for one checked arm.
+    pub(crate) fn single(self, f: &FuncAnalysis, inst: &Inst) -> Option<u32> {
+        match self.targets(f, inst).as_slice() {
+            [id] => Some(*id),
+            _ => None,
+        }
+    }
+
     pub(crate) fn targets(self, f: &FuncAnalysis, inst: &Inst) -> Vec<u32> {
         match self {
             Self::Observed(p) => p
