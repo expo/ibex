@@ -13,7 +13,7 @@ extern int ibex_try_fn_call_fast(
     CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res);
 
 /* The caller's module state (lockstep with `slow_calls::ModuleEntry`). */
-typedef struct { uintptr_t window[3]; uint32_t module, pause; } ModuleEntry;
+typedef struct { uintptr_t window[3]; void *tables[5]; uint32_t counts[4], module, pause; } ModuleEntry;
 extern const FuncExecMeta *ibex_enter_module(VmState *, uint32_t module, uint32_t id, ModuleEntry *);
 extern void ibex_leave_module(VmState *, const ModuleEntry *, int32_t status);
 

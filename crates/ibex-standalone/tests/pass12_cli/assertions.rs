@@ -197,7 +197,7 @@ test('assertions retain mode and count',async t => {
 // moving heap. Collect at every allocation to expose a pointer held too long.
 #[test]
 fn native_value_paths_match_node_and_survive_every_collection() {
-    for name in ["native-values.mjs", "host-leaves.mjs", "node-globals.mjs"] {
+    for name in ["native-values.mjs", "host-leaves.mjs", "node-globals.mjs", "module-calls.mjs"] {
         let file = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
         for stress in ["0", "1"] {
             let out = crate::compat::trusted(Command::new(ibex_bin()))

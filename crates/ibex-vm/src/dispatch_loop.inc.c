@@ -12,12 +12,17 @@
     const uint8_t *frame_code;
 #endif
 #if defined(__aarch64__) && !defined(IBEX_JIT)
-    NumericMemo numeric = {0};
-    DistancePlan distance_plan = {0};
-    PrefixPlan prefix_plan = {0};
+    /* Calls between modules enter here, so clear only the field each plan
+     * checks before it reads any other. */
+    NumericMemo numeric;
+    DistancePlan distance_plan;
+    PrefixPlan prefix_plan;
+    numeric.code = NULL;
+    distance_plan.head = prefix_plan.head = NULL;
 #endif
 #if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
-    KeyFilterPlan filter_plan = {0};
+    KeyFilterPlan filter_plan;
+    filter_plan.head = NULL;
 #endif
     uint32_t slow_fn_id = 0u, slow_argc = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
