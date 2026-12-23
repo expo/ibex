@@ -168,6 +168,33 @@ pub(super) fn view(vm: &mut Vm, args: &[Value]) -> Option<Value> {
     subview(vm, source, start, end.saturating_sub(start), proto)
 }
 
+const BUFFER_PROTOTYPE: &str = "\0@bufferPrototype";
+
+/// Let [`slice`] recognize `Buffer.prototype`, whatever else shares its methods.
+pub(super) fn mark_prototype(vm: &mut Vm, proto: Value) -> Result<(), ibex_heap::gc::OutOfMemory> {
+    let Some(proto) = proto.as_ptr().filter(|_| proto.is_object()) else {
+        return Ok(());
+    };
+    let atom = vm.roots.atoms.intern_internal(BUFFER_PROTOTYPE);
+    ibex_vm::object::put_own_prop_with_attrs(vm, proto, atom, Value::TRUE, 0)
+}
+
+/// `subarray` on a plain Buffer. A subclass or other view runs the shim.
+pub(super) fn slice(vm: &mut Vm, this: Value, args: &[Value]) -> Option<Value> {
+    span(vm, this)?;
+    // SAFETY: span accepts only a live typed-array cell.
+    let proto = unsafe { (*(vm.heap.ptr_to_raw(this.as_ptr()?) as *const TypedArrayCell)).proto };
+    let atom = vm.roots.atoms.lookup_internal(BUFFER_PROTOTYPE)?;
+    // SAFETY: a typed array's prototype is null or a live cell.
+    let header = unsafe { *(vm.heap.ptr_to_raw((!proto.is_null()).then_some(proto)?) as *const CellHeader) };
+    if header.kind() != Some(CellKind::Object) {
+        return None;
+    }
+    vm.shapes.lookup(header.extra, atom)?;
+    let at = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
+    view(vm, &[this, at(0), at(1), Value::from_object(proto)])
+}
+
 // The caller has checked that the range lies inside a live Uint8Array.
 fn subview(vm: &mut Vm, source: Value, start: usize, len: usize, proto: Value) -> Option<Value> {
     // SAFETY: span accepts only a typed-array cell, and nothing has allocated since.
@@ -192,7 +219,10 @@ fn with_proto(
     let proto = vm.root_at(root);
     vm.pop_roots(root);
     let (view, proto) = (view.ok()?, proto.as_ptr().filter(|_| proto.is_object())?);
-    ibex_vm::object::set_prototype_of(vm, view, proto).ok()?;
+    // SAFETY: both allocators return a typed-array cell. Nothing refers to it
+    // yet, so the prototype chain cannot already contain it.
+    unsafe { (*(vm.heap.ptr_to_raw(view) as *mut TypedArrayCell)).proto = proto };
+    vm.heap.write_barrier_ptr(view, proto);
     Some(Value::from_object(view))
 }
 

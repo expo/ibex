@@ -24,6 +24,8 @@ const RANDOM_UUID: u16 = TEXT + 12;
 const WRITE: u16 = TEXT + 13;
 const HRTIME: u16 = TEXT + 14;
 const ASYNC_CONTEXT: u16 = TEXT + 15;
+const RELATIVE: u16 = TEXT + 16;
+const SUBARRAY: u16 = TEXT + 17;
 
 // A 64-bit integer in a byte view: this base, then the bits below.
 const BIGINT: u16 = 64;
@@ -50,6 +52,8 @@ const NAMES: &[(&str, u16)] = &[
     ("write", WRITE),
     ("hrtime", HRTIME),
     ("asyncContext", ASYNC_CONTEXT),
+    ("relative", RELATIVE),
+    ("subarray", SUBARRAY),
 ];
 
 /// Longer paths run the shim, which charges fuel for its work.
@@ -68,10 +72,10 @@ fn path(vm: &Vm, value: Value) -> Option<&[u8]> {
     ascii(vm, value).filter(|s| s.len() <= MAX_PATH)
 }
 
-/// `host.leaf(fallback, operation, name)`. Return the fallback itself when
-/// this build has no such leaf.
+/// `host.leaf(fallback, operation, name, prototype)`. Return the fallback
+/// itself when this build has no such leaf. `subarray` alone needs a prototype.
 pub(super) fn make(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let &[fallback, op, name] = args else {
+    let (&[fallback, op, name] | &[fallback, op, name, _]) = args else {
         return Err(super::throw_io(vm, "Missing leaf arguments"));
     };
     let leaf = match op.as_f64() {
@@ -86,8 +90,16 @@ pub(super) fn make(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let (Some(leaf), Some(name), true) = (leaf, name, host_leaf::is_closure(vm, fallback)) else {
         return Ok(fallback);
     };
-    host_leaf::alloc(vm, fallback, leaf, &name)
-        .map_err(|_| super::throw_io(vm, "Out of memory allocating function"))
+    let mut scope = vm.root_scope();
+    let fallback = scope.root(fallback);
+    let marked = match args.get(3) {
+        Some(&prototype) => super::bytes::mark_prototype(scope.vm(), prototype),
+        None => Ok(()),
+    };
+    let fallback = scope.get(fallback);
+    marked
+        .and_then(|()| host_leaf::alloc(scope.vm(), fallback, leaf, &name))
+        .map_err(|_| super::throw_io(scope.vm(), "Out of memory allocating function"))
 }
 
 fn encoding(vm: &Vm, value: Option<&Value>) -> Option<f64> {
@@ -314,6 +326,35 @@ fn resolve(vm: &Vm, args: &[Value]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The way from one absolute path to another.
+fn relative(vm: &Vm, args: &[Value]) -> Option<Vec<u8>> {
+    let &[from, to] = args else { return None };
+    let from = resolve(vm, &[from])?;
+    let to = resolve(vm, &[to])?;
+    let names = |s: &[u8]| s.split(|&b| b == b'/').filter(|name| !name.is_empty()).count();
+    let mut shared = 0;
+    for (i, (a, b)) in from.iter().chain(b"/").zip(to.iter().chain(b"/")).enumerate() {
+        if a != b {
+            break;
+        }
+        if *a == b'/' {
+            shared = i;
+        }
+    }
+    let up = names(from.get(shared..)?);
+    let down = to.get(shared..)?;
+    let down = down.strip_prefix(b"/").unwrap_or(down);
+    let mut out = Vec::with_capacity(up * 3 + down.len());
+    for _ in 0..up {
+        out.extend_from_slice(b"../");
+    }
+    out.extend_from_slice(down);
+    if out.ends_with(b"/") {
+        out.pop();
+    }
+    Some(out)
+}
+
 /// Return part of a path. A short part is copied without a heap allocation.
 fn part(
     vm: &mut Vm,
@@ -359,6 +400,7 @@ pub(super) fn answer(
             }));
         }
         WRITE => return Ok(write(vm, this, args)),
+        SUBARRAY => return Ok(super::bytes::slice(vm, this, args)),
         ASYNC_CONTEXT => {
             return Ok(ibex_vm::promise::replace_async_context(vm, first).then_some(Value::UNDEFINED));
         }
@@ -399,6 +441,7 @@ pub(super) fn answer(
         },
         JOIN => join(vm, args),
         RESOLVE => resolve(vm, args),
+        RELATIVE => relative(vm, args),
         DIRNAME => return part(vm, first, dirname),
         EXTNAME => return part(vm, first, extname),
         BASENAME => match args.get(1) {

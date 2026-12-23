@@ -210,6 +210,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   function leaves() {
     for (const [name, op] of [["toString","text"],["equals","equals"],["compare","compare"],["write","write"]])
       Object.defineProperty(Buffer.prototype,name,{value:host.leaf(Buffer.prototype[name],op,name)});
+    Object.defineProperty(Buffer.prototype,"subarray",{value:host.leaf(Buffer.prototype.subarray,"subarray","subarray",shared)});
     Buffer.prototype.toLocaleString = Buffer.prototype.toString;
     Buffer.byteLength = host.leaf(Buffer.byteLength,"byteLength","byteLength");
     const number = (name, op) => {

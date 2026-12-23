@@ -525,6 +525,13 @@ export function init(host, handle, files) {
   // Special case for a simple path URL
   const simplePathPattern = /^(\/\/?(?!\/)[^?\s]*)(\?[^\s]*)?$/;
 
+  // Characters that need the loops in Url.prototype.parse.
+  const untrimmed = /[^!-[\]-~]/;
+  const hostEnding = /^[^/?#]*/;
+  const nonHostChars = /[\t\n\r "%';<>\\^`{|}]/;
+  const hostnameEnding = /[/\\#?:]/;
+  const autoEscaped = /[\t\n\r "'<>\\^`{|}]/;
+
   const hostnameMaxLen = 255;
 
   const CHAR_SPACE = 32;
@@ -557,11 +564,6 @@ export function init(host, handle, files) {
   const unsafeProtocol = hostlessProtocol;
   const ObjectAssign = Object.assign;
   const ObjectKeys = Object.keys;
-  const StringPrototypeAt = Function.call.bind(String.prototype.at);
-  const StringPrototypeCharCodeAt = Function.call.bind(String.prototype.charCodeAt);
-  const StringPrototypeSlice = Function.call.bind(String.prototype.slice);
-  const StringPrototypeIndexOf = Function.call.bind(String.prototype.indexOf);
-  const StringPrototypeReplaceAll = Function.call.bind(String.prototype.replaceAll);
   const ArrayPrototypeJoin = Function.call.bind(Array.prototype.join);
 
   // A package call does not consume the application's one warning.
@@ -590,8 +592,8 @@ export function init(host, handle, files) {
 
   function isIpv6Hostname(hostname) {
     return (
-      StringPrototypeCharCodeAt(hostname, 0) === CHAR_LEFT_SQUARE_BRACKET &&
-      StringPrototypeCharCodeAt(hostname, hostname.length - 1) ===
+      hostname.charCodeAt(0) === CHAR_LEFT_SQUARE_BRACKET &&
+      hostname.charCodeAt(hostname.length - 1) ===
       CHAR_RIGHT_SQUARE_BRACKET
     );
   }
@@ -624,7 +626,17 @@ export function init(host, handle, files) {
     let end = -1;
     let rest = '';
     let lastPos = 0;
-    for (let i = 0, inWs = false, split = false; i < url.length; ++i) {
+    // The searches in this function replace loops over single characters,
+    // which stay as the general path where they do more than find one.
+    const clean = !untrimmed.test(url);
+    if (clean && url) {
+      start = 0;
+      const query = url.indexOf('?'), at = url.indexOf('@');
+      const fragment = url.indexOf('#');
+      hasHash = fragment !== -1;
+      hasAt = at !== -1 && (query === -1 || at < query) && (!hasHash || at < fragment);
+    }
+    for (let i = 0, inWs = false, split = false; !clean && i < url.length; ++i) {
       const code = url.charCodeAt(i);
 
       // Find first and last non-whitespace characters for trimming
@@ -670,7 +682,8 @@ export function init(host, handle, files) {
     }
 
     // Check if string was non-empty (including strings with only whitespace)
-    if (start !== -1) {
+    if (clean) rest = url;
+    else if (start !== -1) {
       if (lastPos === start) {
         // We didn't convert any backslashes
 
@@ -754,7 +767,11 @@ export function init(host, handle, files) {
       let hostEnd = -1;
       let atSign = -1;
       let nonHost = -1;
-      for (let i = 0; i < rest.length; ++i) {
+      const authority = hostEnding.exec(rest)[0];
+      if (!nonHostChars.test(authority)) {
+        atSign = authority.lastIndexOf('@');
+        if (authority.length < rest.length) nonHost = hostEnd = authority.length;
+      } else for (let i = 0; i < rest.length; ++i) {
         switch (rest.charCodeAt(i)) {
           case CHAR_TAB:
           case CHAR_LINE_FEED:
@@ -887,18 +904,10 @@ export function init(host, handle, files) {
       rest = autoEscapeStr(rest);
     }
 
-    let questionIdx = -1;
-    let hashIdx = -1;
-    for (let i = 0; i < rest.length; ++i) {
-      const code = rest.charCodeAt(i);
-      if (code === CHAR_HASH) {
-        this.hash = rest.slice(i);
-        hashIdx = i;
-        break;
-      } else if (code === CHAR_QUESTION_MARK && questionIdx === -1) {
-        questionIdx = i;
-      }
-    }
+    const hashIdx = rest.indexOf('#');
+    if (hashIdx !== -1) this.hash = rest.slice(hashIdx);
+    let questionIdx = rest.indexOf('?');
+    if (hashIdx !== -1 && questionIdx > hashIdx) questionIdx = -1;
 
     if (questionIdx !== -1) {
       if (hashIdx === -1) {
@@ -944,6 +953,7 @@ export function init(host, handle, files) {
   };
 
   function getHostname(self, rest, hostname, url) {
+    if (!hostnameEnding.test(hostname)) return rest;
     for (let i = 0; i < hostname.length; ++i) {
       const code = hostname.charCodeAt(i);
       const isValid = (code !== CHAR_FORWARD_SLASH &&
@@ -984,6 +994,7 @@ export function init(host, handle, files) {
   // Also escape single quotes in case of an XSS attack.
   // Return the escaped string.
   function autoEscapeStr(rest) {
+    if (!autoEscaped.test(rest)) return rest;
     let escaped = '';
     let lastEscapedPos = 0;
     for (let i = 0; i < rest.length; ++i) {
@@ -1015,7 +1026,7 @@ export function init(host, handle, files) {
     }
 
     let protocol = this.protocol || '';
-    if (protocol && StringPrototypeCharCodeAt(protocol, protocol.length - 1) !== 58 /* : */) {
+    if (protocol && protocol.charCodeAt(protocol.length - 1) !== 58 /* : */) {
       protocol += ':';
     }
 
@@ -1028,7 +1039,7 @@ export function init(host, handle, files) {
       host = auth + this.host;
     } else if (this.hostname) {
       host = auth + (
-        StringPrototypeIndexOf(this.hostname, ':') !== -1 && !isIpv6Hostname(this.hostname) ?
+        this.hostname.indexOf(':') !== -1 && !isIpv6Hostname(this.hostname) ?
           '[' + this.hostname + ']' :
           this.hostname
       );
@@ -1042,22 +1053,22 @@ export function init(host, handle, files) {
     }
     let search = this.search || (query && ('?' + query)) || '';
 
-    if (StringPrototypeIndexOf(pathname, '#') !== -1 || StringPrototypeIndexOf(pathname, '?') !== -1) {
+    if (pathname.indexOf('#') !== -1 || pathname.indexOf('?') !== -1) {
       let newPathname = '';
       let lastPos = 0;
       const len = pathname.length;
       for (let i = 0; i < len; i++) {
-        const code = StringPrototypeCharCodeAt(pathname, i);
+        const code = pathname.charCodeAt(i);
         if (code === CHAR_HASH || code === CHAR_QUESTION_MARK) {
           if (i > lastPos) {
-            newPathname += StringPrototypeSlice(pathname, lastPos, i);
+            newPathname += pathname.slice(lastPos, i);
           }
           newPathname += (code === CHAR_HASH ? '%23' : '%3F');
           lastPos = i + 1;
         }
       }
       if (lastPos < len) {
-        newPathname += StringPrototypeSlice(pathname, lastPos);
+        newPathname += pathname.slice(lastPos);
       }
       pathname = newPathname;
     }
@@ -1066,27 +1077,27 @@ export function init(host, handle, files) {
     // unless they had them to begin with.
     if (this.slashes || slashedProtocol.has(protocol)) {
       if (this.slashes || host) {
-        if (pathname && StringPrototypeCharCodeAt(pathname, 0) !== CHAR_FORWARD_SLASH)
+        if (pathname && pathname.charCodeAt(0) !== CHAR_FORWARD_SLASH)
           pathname = '/' + pathname;
         host = '//' + host;
       } else if (protocol.length >= 4 &&
-                 StringPrototypeCharCodeAt(protocol, 0) === 102/* f */ &&
-                 StringPrototypeCharCodeAt(protocol, 1) === 105/* i */ &&
-                 StringPrototypeCharCodeAt(protocol, 2) === 108/* l */ &&
-                 StringPrototypeCharCodeAt(protocol, 3) === 101/* e */) {
+                 protocol.charCodeAt(0) === 102/* f */ &&
+                 protocol.charCodeAt(1) === 105/* i */ &&
+                 protocol.charCodeAt(2) === 108/* l */ &&
+                 protocol.charCodeAt(3) === 101/* e */) {
         host = '//';
       }
     }
 
     // Escape '#' in search.
-    if (StringPrototypeIndexOf(search, '#') !== -1) {
-      search = StringPrototypeReplaceAll(search, '#', '%23');
+    if (search.indexOf('#') !== -1) {
+      search = search.replaceAll('#', '%23');
     }
 
-    if (hash && StringPrototypeCharCodeAt(hash, 0) !== CHAR_HASH) {
+    if (hash && hash.charCodeAt(0) !== CHAR_HASH) {
       hash = '#' + hash;
     }
-    if (search && StringPrototypeCharCodeAt(search, 0) !== CHAR_QUESTION_MARK) {
+    if (search && search.charCodeAt(0) !== CHAR_QUESTION_MARK) {
       search = '?' + search;
     }
 
@@ -1330,7 +1341,7 @@ export function init(host, handle, files) {
       srcPath.unshift('');
     }
 
-    if (hasTrailingSlash && StringPrototypeAt(ArrayPrototypeJoin(srcPath, '/'), -1) !== '/') {
+    if (hasTrailingSlash && ArrayPrototypeJoin(srcPath, '/').at(-1) !== '/') {
       srcPath.push('');
     }
 

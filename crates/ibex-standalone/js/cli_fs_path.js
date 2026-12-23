@@ -216,7 +216,7 @@ export function init(host, handle) {
       _makeLong:toNamespacedPath,
     };
     // @ref LLP 0019.003#31-paths — the host answers short ASCII POSIX paths.
-    if (!win && host.leaf) for (const name of ["normalize","join","resolve","dirname","basename","isAbsolute","extname"])
+    if (!win && host.leaf) for (const name of ["normalize","join","resolve","relative","dirname","basename","isAbsolute","extname"])
       dialect[name] = host.leaf(dialect[name],name,name);
     return dialect;
   }

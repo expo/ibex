@@ -22,7 +22,11 @@ for (let i = 0; i < 400; i++) {
   same(p => posix.join(p, '..', s), 'join');
   same(p => posix.resolve('/q', p, s.replace(/^\/+/, '')), 'resolve');
   same(p => posix.basename(p + '.js', '.js'), 'suffix');
+  same(p => posix.relative(p, p.slice(0, 3) + 'a/b.c'), 'relative');
+  same(p => posix.relative(p.slice(0, 3) + 'a/../b.c/', p), 'relative');
 }
+assert.deepEqual([['/', '/'], ['/', '/a'], ['/a', '/'], ['/a', '/ab'], ['/ab', '/a'], ['/a/b', '/a/b/c'], ['/a/', '/a'], ['a', 'a/b']]
+  .map(([from, to]) => posix.relative(from, to)), ['', 'a', '..', '../ab', '../a', 'c', '', 'b']);
 assert.equal(posix.join(), '.');
 assert.equal(posix.join('', ''), '.');
 assert.equal(posix.join('a', '../../b/'), '../b/');
@@ -33,7 +37,7 @@ assert.equal(posix.resolve('a'), posix.join(process.cwd(), 'a'));
 assert.equal(posix.resolve('x'.repeat(5000), '/b'), '/b');
 assert.equal(posix.dirname('/' + 'x'.repeat(5000) + '/b').length, 5001);
 for (const bad of [undefined, null, 1, {}, Symbol('s')])
-  for (const name of ['normalize', 'join', 'resolve', 'dirname', 'basename', 'extname', 'isAbsolute'])
+  for (const name of ['normalize', 'join', 'resolve', 'dirname', 'basename', 'extname', 'isAbsolute', 'relative'])
     assert.equal(outcome(() => posix[name](bad)), 'TypeError:ERR_INVALID_ARG_TYPE', name);
 
 // Other callers reach the original function.
