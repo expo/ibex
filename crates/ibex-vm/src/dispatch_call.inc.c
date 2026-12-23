@@ -16,6 +16,7 @@
         Arm64Entry call = arm64_call_template(OP_##name_, vm, ip, regs, fp, cage, \
                                                ics, budget, jt, method, receiver); \
         if (call.ready) { \
+            IBEX_JIT_MAYBE_CALL(call.frame->fn_id, call.frame, call.ip) \
             ip = call.ip; fp = call.frame; \
             regs = call.regs; ics = call.ics; \
             --budget; \
@@ -582,6 +583,7 @@
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
+            IBEX_JIT_MAYBE_CALL(entry.frame->fn_id, entry.frame, entry.ip)
             ip = entry.ip;
             fp = entry.frame;
             regs = entry.regs;
@@ -878,6 +880,7 @@ L_enter_construct: ;
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL0, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
+            IBEX_JIT_MAYBE_CALL(entry.frame->fn_id, entry.frame, entry.ip)
             ip = entry.ip;
             fp = entry.frame;
             regs = entry.regs;
@@ -914,10 +917,13 @@ L_enter_construct: ;
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL1, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready && !entry.target) {
+#ifdef IBEX_FAST_NUMERIC_STEPS
             uint8_t dst = ip[1];
             const FuncExecMeta *_fm = entry.plan;
             TRY_PROJECTION(1u, regs[ip[3]], ETAG_UNDEFINED, ip + OP_LEN_CALL1);
+#endif
         } else if (entry.ready) {
+            IBEX_JIT_MAYBE_CALL(entry.frame->fn_id, entry.frame, entry.ip)
             ip = entry.ip;
             fp = entry.frame;
             regs = entry.regs;
@@ -934,7 +940,7 @@ L_enter_construct: ;
             new_regs[0] = regs[ip[3]];
         });
         uint64_t arg = regs[ip[3]];
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#if defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_WANT_DIRECT_DISPATCH)
         /* @ref LLP 0007.019#2.5 — a proxy needs the ordinary native path. */
         if (plain_native(cage, callee_v, BID_ARRAY_IS_ARRAY) &&
             inline_try_array_is_array(vm, cage, arg, regs + dst))
@@ -973,10 +979,13 @@ L_enter_construct: ;
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL2, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready && !entry.target) {
+#ifdef IBEX_FAST_NUMERIC_STEPS
             uint8_t dst = ip[1];
             const FuncExecMeta *_fm = entry.plan;
             TRY_PROJECTION(2u, regs[ip[3]], regs[ip[4]], ip + OP_LEN_CALL2);
+#endif
         } else if (entry.ready) {
+            IBEX_JIT_MAYBE_CALL(entry.frame->fn_id, entry.frame, entry.ip)
             ip = entry.ip;
             fp = entry.frame;
             regs = entry.regs;
@@ -1013,6 +1022,7 @@ L_enter_construct: ;
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Entry entry = arm64_call(OP_CALL3, vm, ip, regs, fp, cage, ics, budget, jt);
         if (entry.ready) {
+            IBEX_JIT_MAYBE_CALL(entry.frame->fn_id, entry.frame, entry.ip)
             ip = entry.ip;
             fp = entry.frame;
             regs = entry.regs;

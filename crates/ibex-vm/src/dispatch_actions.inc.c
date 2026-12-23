@@ -140,7 +140,6 @@
         *dispatch_words(jt, ip) = (uintptr_t)targets[*ip];
         goto *targets[*ip];
 
-#ifdef IBEX_FAST_NUMERIC_STEPS
     /* @ref LLP 0001#3.4 — test live values again on every visit. */
     L_string_tests: {
         const uint8_t *resume = run_string_tests(
@@ -148,9 +147,7 @@
         if (resume) NEXT_AT(resume);
         goto *targets[*ip];
     }
-#endif
     L_observe:
-#ifdef IBEX_FAST_NUMERIC_STEPS
         if (*ip == OP_LOAD_STR8 || *ip == OP_LOAD_STR16) {
             const uint8_t *p = ip + OP_LENGTHS[*ip];
             uintptr_t *words = dispatch_words(jt, ip);
@@ -170,7 +167,6 @@
                 goto *targets[*ip];
             }
         }
-#endif
         if (*ip == OP_LOAD_STR8) {
             /* A literal used by a following string test keeps the existing
              * fused comparison and switch-case handling. */
@@ -199,7 +195,6 @@
             *words = (uintptr_t)action;
             goto *action;
         }
-#ifdef IBEX_FAST_NUMERIC_STEPS
         if (*ip == OP_ADD) {
             uintptr_t *words = dispatch_words(jt, ip);
             void *action = targets[OP_ADD];
@@ -216,11 +211,9 @@
             *words = (uintptr_t)action;
             goto *action;
         }
-#endif
         observe_call(vm, ip, regs, cage, ics, jt, targets, records, native_actions);
         goto *targets[*ip];
 
-#ifdef IBEX_FAST_NUMERIC_STEPS
     L_add_string_run: {
         uintptr_t *words = dispatch_words(jt, ip);
         const uint8_t *resume = add_string_run(vm, cage, regs, ip, ics, words, fp->closure);
@@ -238,4 +231,3 @@
         if (++words[3] >= 12) words[0] = (uintptr_t)&&L_add;
         goto L_add;
     }
-#endif
