@@ -296,23 +296,7 @@ try{run([195,169])}catch(e){print("threw",e,r.hits)}
         "*left=vm->fuel_budget_left;",
         "if(ok)fprintf(stderr,\"accepted %.0f\\n\",u64_to_f64(a2)); *left=vm->fuel_budget_left;",
     );
-    ibex_aot::link_c_with_runtime(
-        &format!("#include <stdio.h>\n{trace}"),
-        ibex_aot::fnv1a64(&ibc),
-        &bin,
-        &ensure_aot_rt_lib(),
-        &CompileAotOptions {
-            ubsan: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let output = Command::new(&bin).arg("--no-lockdown").output().unwrap();
-    let events = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && !events.contains("runtime error"),
-        "{events}"
-    );
+    let events = unit_events(&ibc, &trace, &bin);
     for n in [2, 3, 4, 10] {
         assert!(events.contains(&format!("accepted {n}\n")), "{events}");
     }
@@ -329,5 +313,98 @@ try{run([195,169])}catch(e){print("threw",e,r.hits)}
             run_aot_bin(&bin, false, Some(slice), false),
             run_step_fuel_interp(&ibc, slice, false)
         );
+    }
+}
+
+fn unit_events(ibc: &[u8], trace: &str, bin: &Path) -> String {
+    ibex_aot::link_c_with_runtime(
+        &format!("#include <stdio.h>\n{trace}"),
+        ibex_aot::fnv1a64(ibc),
+        bin,
+        &ensure_aot_rt_lib(),
+        &CompileAotOptions {
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let output = Command::new(bin).arg("--no-lockdown").output().unwrap();
+    let events = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !events.contains("runtime error"),
+        "{events}"
+    );
+    events.into_owned()
+}
+
+// @ref LLP 0037.000.000#4 — a zero count can bypass the spread only
+// when the false edge returns the exact initial literal. Neither an
+// observable coercion nor an altered empty edge can take this path.
+#[test]
+fn empty_units() {
+    if std::env::var("IBEX_AOT_IBEX4_BYTES").as_deref() != Ok("utf8-empty")
+        || std::env::var("IBEX_AOT_TRANSACTIONS").as_deref() != Ok("1")
+    {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "transactions::empty_units", "--nocapture"])
+            .env("IBEX_AOT_TRANSACTIONS", "1")
+            .env("IBEX_AOT_IBEX4_BYTES", "utf8-empty")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let source = SOURCE.split_once("function drive").unwrap().0.replace(
+        "return units(input,offset,count);",
+        "return units(input,this.start,this.size);",
+    ) + r#"
+function drive(r, x) { let s; for(let i=0;i<3;i++)s=r.outer(x,1); return s; }
+const r=new Reader(), x=new Uint8Array([90]);
+r.start=0; r.size=1;
+print("warm",drive(r,x),drive(r,x));
+r.size=0;
+for(let i=0;i<5;i++) print("zero",drive(r,x).length,r.hits);
+r.size=-0;
+String.fromCharCode=function(){throw "converted"};
+print("minus",drive(r,x).length,r.hits);
+r.start={valueOf(){print("coerce");throw "start"}};
+try{drive(r,x)}catch(e){print(e,r.hits)}
+r.start=0;
+r.size={valueOf(){throw "size"}};
+try{drive(r,x)}catch(e){print(e,r.hits)}
+r.size=1;
+try{drive(r,x)}catch(e){print(e,r.hits)}
+"#;
+    let emit = |src: &str| {
+        let ibc = compile_js(src);
+        let text = ibex_aot::emit_c_module_with_options(&ibc, &trained(&ibc).0).unwrap();
+        (ibc, text)
+    };
+    let marker = "*result=PTAG_STRING|literal;";
+    let (ibc, text) = emit(&source);
+    assert!(text.contains(marker));
+    let other = source.replace("return text;", r#"else throw "empty"; return text;"#);
+    assert_ne!(other, source);
+    assert!(!emit(&other).1.contains(marker));
+    let dir = TempDir::new("empty_units");
+    let bin = dir.path().join("empty").with_extension(EXE_EXTENSION);
+    let trace = text.replace(marker, &format!(r#"{marker} fputs("empty hit\n",stderr);"#));
+    let events = unit_events(&ibc, &trace, &bin);
+    assert!(events.matches("empty hit").count() >= 2, "{events}");
+    let expected = run_interpreted(&ibc, false, false);
+    assert!(
+        expected
+            .0
+            .ends_with("minus 0 24\ncoerce\nstart 24\nsize 24\nconverted 24"),
+        "{expected:?}"
+    );
+    for stress in [false, true] {
+        assert_eq!(run_aot_bin(&bin, stress, None, false), expected);
+        for step in [17, 31, 65] {
+            assert_eq!(
+                run_aot_bin(&bin, stress, Some(step), false),
+                run_step_fuel_interp(&ibc, step, false)
+            );
+        }
     }
 }

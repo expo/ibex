@@ -19,7 +19,7 @@ type Key = (u32, usize);
 #[derive(Default)]
 pub(crate) struct Plan {
     sites: BTreeMap<Key, u32>,
-    bytes: BTreeMap<u32, (u64, u64)>,
+    bytes: BTreeMap<u32, ByteLeaf>,
     edges: BTreeMap<Key, u32>,
     order: Vec<u32>,
     slices: BTreeMap<u32, slices::Slices>,
@@ -27,7 +27,13 @@ pub(crate) struct Plan {
     hops: BTreeMap<Key, usize>,
 }
 
-fn byte_leaf(view: &ModuleView, f: &FuncAnalysis) -> Option<(u64, u64)> {
+struct ByteLeaf {
+    layout: u64,
+    names: u64,
+    empty: Option<(u8, u8, u32)>,
+}
+
+fn byte_leaf(view: &ModuleView, f: &FuncAnalysis) -> Option<ByteLeaf> {
     if f.meta.flags != 0
         || f.meta.num_params != 3
         || !f.handlers.is_empty()
@@ -35,8 +41,9 @@ fn byte_leaf(view: &ModuleView, f: &FuncAnalysis) -> Option<(u64, u64)> {
     {
         return None;
     }
-    let wide = std::env::var("IBEX_AOT_IBEX4_BYTES").as_deref() == Ok("utf8");
-    let (c, verified) = collector::select_with_units(view, &f.meta, &f.insts, wide)?;
+    let mode = std::env::var("IBEX_AOT_IBEX4_BYTES").ok();
+    let wide = matches!(mode.as_deref(), Some("utf8" | "utf8-empty"));
+    let (c, verified, empty) = collector::select_with_units(view, &f.meta, &f.insts, wide)?;
     if c.apply.is_some()
         || [c.push, c.method, c.global]
             .iter()
@@ -48,8 +55,8 @@ fn byte_leaf(view: &ModuleView, f: &FuncAnalysis) -> Option<(u64, u64)> {
         None => (0, 0),
         Some((idx, cell)) => (idx, 1 + u8::from(cell)),
     };
-    Some((
-        u64::from_le_bytes([
+    Some(ByteLeaf {
+        layout: u64::from_le_bytes([
             c.source,
             c.start,
             c.count,
@@ -59,8 +66,13 @@ fn byte_leaf(view: &ModuleView, f: &FuncAnalysis) -> Option<(u64, u64)> {
             0,
             0,
         ]),
-        u64::from(c.push.atom) | u64::from(c.global.atom) << 16 | u64::from(c.method.atom) << 32,
-    ))
+        names: u64::from(c.push.atom)
+            | u64::from(c.global.atom) << 16
+            | u64::from(c.method.atom) << 32,
+        empty: empty
+            .filter(|_| mode.as_deref() == Some("utf8-empty"))
+            .map(|sid| (c.start, c.count, sid)),
+    })
 }
 
 impl Plan {
@@ -373,7 +385,27 @@ static inline __attribute__((unused)) uint32_t {p}_tx_{id}(VmState *vm, CallFram
                 probe.emit(out, p, id);
                 continue;
             }
-            if let Some((layout, names)) = self.bytes.get(&id) {
+            if let Some(&ByteLeaf {
+                layout,
+                names,
+                empty,
+            }) = self.bytes.get(&id)
+            {
+                // @ref LLP 0037.000.000#4 — the call tick is paid. With
+                // numeric start and either zero, no addition can coerce,
+                // no backedge executes and the spread is unreachable.
+                // Keep the private allocation. The verified empty literal
+                // has the same four-double backing as alloc_array. The
+                // fast allocator declines before collection or failure.
+                if let Some((start, count, sid)) = empty {
+                    writeln!(out, r#"    if ((a{count}<<1)==0 && a{start}<FIRST_TAG_BITS && {sid}u<vm->num_mod_strings) {{
+        uint32_t literal=vm->mod_strings[{sid}u];
+        uint64_t array;
+        if (literal && ibex_aot_try_new_array(vm,cage,4u,&array)) {{
+            *result=PTAG_STRING|literal; return 1;
+        }}
+    }}"#).unwrap();
+                }
                 writeln!(out,r#"    return tx_collect(vm,closure,a0,a1,a2,{layout}ULL,{names}ULL,left,result);
 }}"#).unwrap();
                 continue;
