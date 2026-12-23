@@ -1085,6 +1085,7 @@ pub static COLLECTIONS_HOOKS: CollectionsHooks = CollectionsHooks {
     map_get: crate::collections::map_get,
     map_set: crate::collections::map_set,
     alloc_weakmap: alloc_weakmap_subsys,
+    add_entries: crate::collections::collections_builtins::add_entries,
 };
 
 // ---------------------------------------------------------------------------

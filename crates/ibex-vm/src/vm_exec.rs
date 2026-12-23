@@ -165,7 +165,10 @@ impl Vm {
                     Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
                     let live_this = self.root_at(saved + 1);
-                    if matches!(invocation, Invocation::Apply)
+                    // @ref LLP 0031.017#execution-mode — a traversal cannot restart to
+                    // retry one of its calls, such as a matcher under a short grant.
+                    if self.runtime_charge == crate::fuel::RuntimeCharge::Traversal
+                        || matches!(invocation, Invocation::Apply)
                         || matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply)
                     {
                         self.continue_after_effects(|vm| {

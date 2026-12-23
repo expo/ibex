@@ -918,12 +918,14 @@ fn call_super_impl(
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
     });
     let mut external = false;
+    let mut entries = None;
     if is_native_base {
         let extra = unsafe {
             (*(vm.heap.ptr_to_raw(base.as_ptr().unwrap()) as *const ibex_heap::CellHeader)).extra
         };
         let bid = crate::builtin_ids::BuiltinId::from_u32(extra);
         external = bid == crate::builtin_ids::BuiltinId::InvokeExternalNative;
+        entries = crate::collections::collections_builtins::entries_kind(bid);
         if matches!(
             bid,
             crate::builtin_ids::BuiltinId::BigIntCtor | crate::builtin_ids::BuiltinId::SymbolCtor
@@ -932,6 +934,8 @@ fn call_super_impl(
         }
     }
     let r_this = vm.push_root(this_val);
+    let r_init = vm.push_root(call_args.first().copied().unwrap_or(Value::UNDEFINED));
+    let call_args = if entries.is_some() { &[] } else { call_args };
     let caller_nt = {
         let nt = crate::es2024_ops::resolve_new_target(vm);
         (!nt.is_undefined()).then_some(nt)
@@ -952,20 +956,25 @@ fn call_super_impl(
         vm.pop_roots(r_this);
     })?;
     let this_live = vm.root_at(r_this);
+    let init = vm.root_at(r_init);
     vm.pop_roots(r_this);
+    let r_ret = vm.push_root(ret);
+    vm.push_root(init);
     // When subclassing a built-in (`class Sub extends Array/Error/Map/Set/RegExp/Date/TypedArray`),
     // apply `newTarget.prototype` (carried on pre-allocated `this_val`) to the returned exotic object.
     if is_native_base && !handled && ret.is_object() && this_live.is_object() && ret != this_live {
         let sub_proto = crate::object::prototype_of(vm, this_live);
         if !sub_proto.is_null() {
-            let r_ret = vm.push_root(ret);
             let _ = crate::object::set_prototype_of(vm, r_ret_ptr(vm, r_ret), sub_proto);
-            let out = vm.root_at(r_ret);
-            vm.pop_roots(r_ret);
-            return Ok(out);
         }
     }
-    Ok(ret)
+    if let (Some(is_map), Some(h)) = (entries, vm.subsystems.collections) {
+        let (coll, init) = (vm.root_at(r_ret), vm.root_at(r_ret + 1));
+        (h.add_entries)(vm, coll, init, is_map).inspect_err(|_| vm.pop_roots(r_ret))?;
+    }
+    let out = vm.root_at(r_ret);
+    vm.pop_roots(r_ret);
+    Ok(out)
 }
 
 #[inline]

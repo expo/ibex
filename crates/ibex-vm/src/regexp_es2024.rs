@@ -169,6 +169,11 @@ pub fn builtin_regexp_symbol_match(vm: &mut Vm, rx: Value, arg: Value) -> Result
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.match] requires an object"));
     }
+    // Reading flags, resetting lastIndex and each exec are observable.
+    vm.continue_after_effects(|vm| match_with_exec(vm, rx, arg))
+}
+
+fn match_with_exec(vm: &mut Vm, rx: Value, arg: Value) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);
     let h_arg = scope.root(arg);

@@ -31,10 +31,7 @@ pub fn call_builtin(
 ) -> Result<Value, Value> {
     // @ref LLP 0031.016#one-shot-correction — include dense attempts and property lookups.
     // @ref LLP 0031.017#review-and-revision — scope borrowing to a synchronous traversal.
-    use crate::fuel::RuntimeCharge;
-    if vm.state.fuel_remaining_u64 != u64::MAX
-        && vm.allow_pause_active
-        && vm.runtime_charge == RuntimeCharge::Ordinary
+    if vm.may_scope_traversal()
         && matches!(
             id,
             BuiltinId::ObjectKeys
@@ -49,6 +46,17 @@ pub fn call_builtin(
                 | BuiltinId::ObjectAssign
                 | BuiltinId::CopyDataProperties
                 | BuiltinId::ArrayFrom
+                // An iterator that has already advanced cannot be read again.
+                | BuiltinId::ArrayAppendIterable
+                | BuiltinId::IterRest
+                | BuiltinId::TypedArrayFrom
+                | BuiltinId::IteratorHelperOp
+                | BuiltinId::PromiseAll
+                | BuiltinId::PromiseAllSettled
+                | BuiltinId::PromiseAny
+                | BuiltinId::PromiseRace
+                | BuiltinId::SetEs2025Op
+                | BuiltinId::ArrayFlatMap
                 | BuiltinId::ArrayJoin
                 | BuiltinId::ArrayToLocaleString
                 | BuiltinId::ArrayShift
@@ -63,10 +71,7 @@ pub fn call_builtin(
                 | BuiltinId::ArrayToReversed
         )
     {
-        vm.runtime_charge = RuntimeCharge::Traversal;
-        let result = call_builtin_inner(vm, id, this_val, args, bound_cap);
-        vm.runtime_charge = RuntimeCharge::Ordinary;
-        return result;
+        return vm.in_traversal(|vm| call_builtin_inner(vm, id, this_val, args, bound_cap));
     }
     call_builtin_inner(vm, id, this_val, args, bound_cap)
 }

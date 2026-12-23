@@ -296,7 +296,13 @@ pub fn collect_iterable_with_method(
     let a_val = vm.roots.atoms.intern("value");
     let out_base = vm.roots.handles.len();
     let mut count = 0usize;
-    for _ in 0..1_000_000 {
+    loop {
+        // The roots live outside the heap. Once they alone exceed its limit the
+        // copy cannot fit, so stop an unbounded iterator with an error.
+        if count & 1023 == 1023 && count * core::mem::size_of::<Value>() > vm.heap.max_heap_bytes {
+            vm.pop_roots(saved);
+            return try_alloc_iterable_vec(vm, count);
+        }
         let step = match vm.call_value(vm.root_at(next_root), vm.root_at(iter_root), &[]) {
             Ok(s) => s,
             Err(e) => {
@@ -574,6 +580,24 @@ fn populate_collection_es2024(
         }
     }
     Ok(())
+}
+
+/// `Some(is_map)` when the constructor fills itself from an iterable.
+pub(crate) fn entries_kind(id: BuiltinId) -> Option<bool> {
+    match id {
+        BuiltinId::MapCtor | BuiltinId::WeakMapCtor => Some(true),
+        BuiltinId::SetCtor | BuiltinId::WeakSetCtor => Some(false),
+        _ => None,
+    }
+}
+
+/// A subclass may override `set` or `add`, so its constructor builds an empty
+/// collection, applies `newTarget.prototype` and only then adds the entries.
+pub(crate) fn add_entries(vm: &mut Vm, coll: Value, init: Value, is_map: bool) -> Result<(), Value> {
+    if init.is_undefined() || init.is_null() {
+        return Ok(());
+    }
+    vm.in_traversal(|vm| populate_collection_es2024(vm, coll, init, is_map))
 }
 
 pub fn builtin_map_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {

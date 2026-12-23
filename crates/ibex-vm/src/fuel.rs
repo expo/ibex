@@ -326,6 +326,24 @@ impl Vm {
         Err(VmError::BudgetExceeded)
     }
 
+    #[inline]
+    pub(crate) fn may_scope_traversal(&self) -> bool {
+        self.state.fuel_remaining_u64 != u64::MAX
+            && self.allow_pause_active
+            && self.runtime_charge == RuntimeCharge::Ordinary
+    }
+
+    /// @ref LLP 0031.017#execution-mode — finish one traversal and repay its charge afterwards.
+    pub(crate) fn in_traversal<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        if !self.may_scope_traversal() {
+            return f(self);
+        }
+        self.runtime_charge = RuntimeCharge::Traversal;
+        let result = f(self);
+        self.runtime_charge = RuntimeCharge::Ordinary;
+        result
+    }
+
     /// @ref LLP 0005.001#tier-3--persistent-hostroot-hostpromise-bounded-overdraw-fuel-and-idle-drain-cratesibex-vmsrchostrs — complete a native call that cannot safely replay guest effects
     pub(crate) fn continue_after_effects<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
         // @ref LLP 0031.017#review-and-revision — a one-shot run cannot

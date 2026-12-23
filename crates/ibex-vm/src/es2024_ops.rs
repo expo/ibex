@@ -924,6 +924,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let mut deferred_proto_apply = false;
     let mut is_dataview_ctor = false;
     let mut pre_proto_root: Option<usize> = None;
+    let mut entries = None;
     let res = match hdr.kind() {
         Some(CellKind::NativeFn) => {
             let (extra, bound_cap) = unsafe {
@@ -1005,7 +1006,8 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     let nf = &*(vm.heap.ptr_to_raw(target) as *const ibex_heap::NativeFnCell);
                     (nf.header.aux(), nf.name_str)
                 };
-                let call_args = live_args(vm);
+                entries = crate::collections::collections_builtins::entries_kind(bid);
+                let call_args = if entries.is_some() { Vec::new() } else { live_args(vm) };
                 let r = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
                     && vm.root_at(r_nt) != vm.root_at(saved)
                 {
@@ -1105,6 +1107,10 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 v_live.as_ptr().unwrap(),
                 p_val.as_ptr().unwrap(),
             );
+        }
+        if len != 0 && let (Some(is_map), Some(h)) = (entries, vm.subsystems.collections) {
+            let (coll, init) = (vm.root_at(r_v), vm.root_at(arg_base));
+            (h.add_entries)(vm, coll, init, is_map).inspect_err(|_| vm.pop_roots(saved))?;
         }
         let result = vm.root_at(r_v);
         vm.pop_roots(saved);
