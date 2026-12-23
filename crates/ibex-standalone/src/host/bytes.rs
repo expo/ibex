@@ -596,6 +596,7 @@ pub(super) fn hex_digest(vm: &mut Vm, data: &[u8]) -> Result<Value, Value> {
 }
 
 /// Pass on the bytes of a view, or the UTF-8 encoding of a short string.
+#[cfg(feature = "crypto")]
 pub(super) fn with_input<R>(
     vm: &mut Vm,
     value: Value,
