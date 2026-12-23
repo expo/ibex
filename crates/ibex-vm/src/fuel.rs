@@ -163,11 +163,19 @@ impl Vm {
         };
         self.state.invalidate_weak_offsets();
         let end = self.state.nursery_end;
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        let generation = self.state.forward_proof_generation;
         let before = bytes(self);
         self.sync_state_from_heap();
         // C may go on using a smaller figure than the heap allows.
         assert!(end <= self.state.nursery_end, "nursery_end {end} > {}", self.state.nursery_end);
         self.state.nursery_end = end;
+        // Each exchange starts a new generation of proofs. An allocation that moves no
+        // cell leaves the old ones true, so the counter itself is not stale.
+        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        {
+            self.state.forward_proof_generation = generation;
+        }
         let after = bytes(self);
         let stale: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
         assert!(stale.is_empty(), "allocation skipped a needed sync of VmState bytes {stale:?}");
