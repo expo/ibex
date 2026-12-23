@@ -1069,3 +1069,100 @@ fn mutable_fused_replace_obeys_the_overdraw_cap() {
     assert!(vm.get_global("answer").is_undefined());
     assert!(vm.resume_with_fuel(128).is_err());
 }
+
+#[test]
+fn unicode_property_single_class_fast_paths_match_fuel_and_non_ascii_fallback() {
+    use crate::{RunOutcome, Vm, VmConfig};
+    let source = r#"
+        const out = [];
+        const p = /\p{P}/u;
+        const pg = /\p{P}/gu;
+        const z = /\p{Z}/u;
+        const na = /\P{ASCII}/u;
+        const mix = /[\n\r\p{Z}\p{P}]/u;
+        const neg = /[^\p{L}]/u;
+
+        // Pure ASCII hits and misses across test, exec, search, match, replace, and RegExpLitTest.
+        out.push(
+            p.test("plainASCII123"),
+            p.test("hello,world"),
+            /\p{P}/u.test("noPunctHere"),
+            /\p{P}/u.test("yes-punct"),
+            p.exec("plainASCII123") === null,
+            p.exec("ab!cd")[0],
+            "plainASCII123".search(p),
+            "ab:cd".search(p),
+            "plainASCII123".match(p) === null,
+            "plainASCII123".replace(p, "_"),
+            "plainASCII123".replace(pg, "_"),
+            "a,b.c".replace(pg, "_"),
+            z.test("nospace\t\n"),
+            z.test("one space"),
+            na.test("pureASCII0123"),
+            mix.test("cleanToken42"),
+            mix.test("two\nlines"),
+            neg.test("onlyLetters"),
+            neg.test("letter1"),
+        );
+
+        // Global lastIndex progression on ASCII input.
+        const g = /\p{P}/gu;
+        const idxs = [];
+        while (g.test("a,b.c")) idxs.push(g.lastIndex);
+        out.push(idxs.join("-"), g.lastIndex);
+
+        // Latin-1 non-ASCII bytes (>= 0x80) must bail out of the ASCII mask to the Unicode matcher.
+        out.push(
+            p.test("caf\u00e9"),
+            p.test("hola\u00a1"),
+            "caf\u00e9".replace(p, "_"),
+            "hola\u00a1".replace(p, "_"),
+            z.test("a\u00a0b"),
+            na.test("caf\u00e9"),
+            neg.test("caf\u00e9"),
+            neg.test("caf\u00e9!"),
+        );
+
+        // UTF-16 strings must also match identically.
+        out.push(
+            p.test("hello\u2014world"),
+            p.test("\u65e5\u672c\u8a9e"),
+            na.test("\u65e5\u672c\u8a9e"),
+        );
+
+        globalThis.answer = out.join("|");
+    "#;
+    let expected = "false|true|false|true|true|!|-1|2|true|plainASCII123|plainASCII123|a_b_c|false|true|false|false|true|false|true|2-4|0|false|true|caf\u{00e9}|hola_|true|true|false|true|true|false|true";
+    let bytes =
+        ibex_compile::compile_source(source, &ibex_compile::CompileOptions::default()).unwrap();
+    let create = |fuel_budget, gc_stress| {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = gc_stress;
+        vm.state.gc_stress = u32::from(gc_stress);
+        vm
+    };
+    let mut reference = create(u64::MAX, false);
+    reference.run_module(bytes.clone()).unwrap();
+    let cost = reference.fuel_spent();
+    let val = reference.get_global("answer");
+    assert_eq!(reference.format_value(val), expected);
+
+    // Finite-fuel and GC-stress runs must match both output and exact fuel_spent.
+    for stress in [false, true] {
+        for grant in [cost, 97, 17, u64::MAX] {
+            let mut vm = create(grant, stress);
+            let mut status = vm.run_module_stepped(bytes.clone()).unwrap();
+            while matches!(status, RunOutcome::OutOfFuel) {
+                status = vm.resume_with_fuel(grant).unwrap();
+            }
+            assert!(matches!(status, RunOutcome::Completed(_)));
+            let out = vm.get_global("answer");
+            assert_eq!(vm.format_value(out), expected, "stress={stress} grant={grant}");
+            assert_eq!(vm.fuel_spent(), cost, "stress={stress} grant={grant}");
+        }
+    }
+}

@@ -232,7 +232,8 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
             (a.header, a.props)
         };
         if hdr.is_frozen_cell() {
-            return Err(vm.make_type_error("Cannot mutate frozen array"));
+            let atom = vm.roots.atoms.intern(&idx.to_string());
+            return put_prop_with_ic(vm, obj, atom, val, None);
         }
         let i = idx as usize;
         if !props.is_null() {

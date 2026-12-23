@@ -213,24 +213,18 @@ pub(crate) fn inherited_put(
                 return Ok(false);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
-        } else if matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array)) {
-            let (props, next) = unsafe {
-                let raw = vm.heap.ptr_to_raw(cur);
-                match hdr.kind() {
-                    Some(CellKind::Closure) => {
-                        let c = &*(raw as *const ibex_heap::ClosureCell);
-                        (c.props, c.proto)
-                    }
-                    Some(CellKind::NativeFn) => {
-                        let c = &*(raw as *const ibex_heap::NativeFnCell);
-                        (c.props, c.proto)
-                    }
-                    _ => {
-                        let c = &*(raw as *const ibex_heap::ArrayCell);
-                        (c.props, c.proto)
-                    }
-                }
-            };
+        } else if hdr.kind() == Some(CellKind::Proxy) {
+            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? && strict {
+                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+            }
+            return Ok(true);
+        } else {
+            if hdr.kind() == Some(CellKind::TypedArray)
+                && let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom))
+            {
+                return Ok(vm.ta_valid_index(cur, n).is_none());
+            }
+            let props = crate::object_es2024::aux_props_of(vm, cur);
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
@@ -248,19 +242,7 @@ pub(crate) fn inherited_put(
                     return Ok(false);
                 }
             }
-            cur = next;
-        } else if hdr.kind() == Some(CellKind::TypedArray) {
-            if let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-                return Ok(vm.ta_valid_index(cur, n).is_none());
-            }
-            cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::TypedArrayCell)).proto };
-        } else if hdr.kind() == Some(CellKind::Proxy) {
-            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? && strict {
-                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
-            }
-            return Ok(true);
-        } else {
-            break;
+            cur = crate::object::prototype_of(vm, Value::from_object(cur));
         }
     }
     Ok(false)
