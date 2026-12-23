@@ -1,4 +1,4 @@
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#if defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_WANT_DIRECT_DISPATCH)
 /* @ref LLP 0030.002#4 — a shape cannot prove absence. The caller has
  * checked the live epoch. Publish each value and leave backedges alone. */
 IBEX_ALWAYS_INLINE const uint8_t *finish_missing_field(const uint8_t *ip, uint64_t *regs) {
@@ -25,8 +25,9 @@ IBEX_ALWAYS_INLINE const uint8_t *finish_missing_field(const uint8_t *ip, uint64
  * Normal dispatch resumes through jt. A miss retains all C inputs.
  * Consume asm-goto outputs only on fallthrough. No helper calls, GC,
  * charging, or writes to interpreter state on a miss. */
-#if defined(__clang__) && defined(__aarch64__) && defined(IBEX_FAST_NUMERIC_STEPS) && \
-    !defined(IBEX_JIT) && !defined(IBEX_PORTABLE_SWITCH) && !defined(__AARCH64EB__)
+#if defined(__clang__) && defined(__aarch64__) && \
+    (defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_WANT_DIRECT_DISPATCH)) && \
+    !defined(IBEX_PORTABLE_SWITCH) && !defined(__AARCH64EB__)
 # if __has_extension(gnu_asm_goto_with_outputs_full)
 #  define IBEX_ARM64_DISPATCH 1
 # endif

@@ -208,7 +208,7 @@
                         }
                     }
                 }
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#if defined(IBEX_FAST_NUMERIC_STEPS) || defined(IBEX_WANT_DIRECT_DISPATCH)
                 /* @ref LLP 0030.002#4 — a shape alone cannot prove absence.
                  * Publish the copy before following a forward default. */
                 else if ((uint8_t)e->kind_epoch == PIC_ABSENT &&
