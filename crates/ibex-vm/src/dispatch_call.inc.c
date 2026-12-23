@@ -758,6 +758,10 @@ L_enter_construct: ;
                         NEXT_AT(ret_ip);
                     }
                     if (forwarded == 1) snxt->call_len = OP_LEN_CALL_BUILTIN;
+                    if (!forwarded) {
+                        slow_ret_ip = ret_ip; slow_dst = dst;
+                        TRY_MODULE_CALL(regs[base], ETAG_UNDEFINED, regs + base + 1, 2u, 2);
+                    }
                 }
             } else if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT) {
                 forwarded = ibex_try_call_super_fast(vm, cage, fp, regs, ics, ip, budget, ret_ip,

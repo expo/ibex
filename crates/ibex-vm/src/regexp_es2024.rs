@@ -1177,7 +1177,8 @@ pub fn builtin_string_split(
         };
         (su, limit, separator)
     };
-    let out = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
+    let fields = if separator.as_ref().is_some_and(Vec::is_empty) { su.len().min(limit) } else { 4 };
+    let out = alloc_array(scope.vm(), fields, ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_out = scope.root(Value::from_object(out));
     if limit == 0 {
@@ -1192,7 +1193,11 @@ pub fn builtin_string_split(
     };
     if sep_u.is_empty() {
         for &u in su.iter().take(limit) {
-            let sp = alloc_utf16_units(scope.vm(), &[u])?;
+            let sp = if u < 128 {
+                scope.vm().get_ascii_char_str(u as u8).map_err(|_| scope.vm().make_range_error("Out of memory"))?
+            } else {
+                alloc_utf16_units(scope.vm(), &[u])?
+            };
             let o = scope.get_ptr(h_out);
             array_push(scope.vm(), o, Value::from_string(sp))
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;

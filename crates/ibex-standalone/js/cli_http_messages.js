@@ -82,6 +82,12 @@ export function init(host, handle) {
     "last-modified", "location", "max-forwards", "proxy-authorization", "referer",
     "retry-after", "server", "user-agent"]);
 
+  // Stop at the end of what arrived. A handler can edit the raw list.
+  function distinctFields(raw, end = 0) {
+    const fields = Object.create(null);
+    for (let i = 0; i < Math.min(end,raw.length); i += 2) (fields[raw[i].toLowerCase()] ||= []).push(raw[i+1]);
+    return fields;
+  }
   class IncomingImpl extends Readable {
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
@@ -115,15 +121,25 @@ export function init(host, handle) {
       this.removeAllListeners("data");
       this.resume();
     }
+    // Few handlers read these, so build each on its first read, as Node does.
+    get headersDistinct() { return this._distinct ??= distinctFields(this.rawHeaders,this._rawEnd); }
+    set headersDistinct(value) { this._distinct = value; }
+    get trailers() { return this._trailers ??= {}; }
+    set trailers(value) { this._trailers = value; }
+    get trailersDistinct() { return this._distinctTrailers ??= distinctFields(this.rawTrailers,this._rawTrailersEnd); }
+    set trailersDistinct(value) { this._distinctTrailers = value; }
     _addHeaderLines(lines, trailers = false, count = 0) {
       const headers = trailers ? this.trailers : this.headers;
-      const distinct = trailers ? this.trailersDistinct : this.headersDistinct;
       const raw = trailers ? this.rawTrailers : this.rawHeaders;
+      const distinct = trailers ? this._distinctTrailers : this._distinct;
+      // The raw list keeps fields past the limit, which the views leave out.
+      const end = raw.length + (count > 0 ? Math.min(lines.length, 2 * count) : lines.length);
+      if (trailers) this._rawTrailersEnd = end; else this._rawEnd = end;
       for (let i = 0; i < lines.length; i += 2) {
         const name = lines[i], value = lines[i+1], key = name.toLowerCase();
         raw.push(name, value);
         if (count > 0 && i >= 2 * count) continue;
-        (distinct[key] ||= []).push(value);
+        if (distinct) (distinct[key] ||= []).push(value);
         // @ref LLP 0019.003#5-http-server — this field survives in raw
         // and distinct views only. Never call a prototype setter.
         if (key === "__proto__") continue;
@@ -185,9 +201,6 @@ export function init(host, handle) {
     this.method = this.statusCode = this.statusMessage = null;
     this.url = "";
     this.headers = {};
-    this.headersDistinct = Object.create(null);
-    this.trailers = {};
-    this.trailersDistinct = Object.create(null);
     this.rawHeaders = [];
     this.rawTrailers = [];
     this._consuming = this._dumped = this.complete = this.aborted = false;
@@ -365,10 +378,9 @@ export function init(host, handle) {
 
   const bodyLength = Symbol("bodyLength");
   const sentComplete = Symbol("sentComplete");
-  const writable = {value:true, writable:true, configurable:true, enumerable:true};
   function initOutgoing(msg, options) {
     ctx.setupWritable(msg,options);
-    Object.defineProperty(msg,"writable",writable);
+    msg.writable = true;
     // Writable already initialized the completion and backpressure flags.
     msg.headersSent = false;
     msg._header = null;
@@ -450,7 +462,14 @@ export function init(host, handle) {
     _headerPairs(unique) {
       const keys = this.getHeaderNames();
       if (!keys.length) return keys;
-      return headerPairs(keys.map(key => [this._names[key],this._headers[key]]),unique);
+      const pairs = [];
+      for (const key of keys) {
+        const name = this._names[key], value = this._headers[key];
+        // setHeader has checked a string, which cannot have changed since.
+        if (typeof value === "string") pairs.push([name,value]);
+        else pairs.push(...headerPairs([[name,value]],unique));
+      }
+      return pairs;
     }
     getHeaderNames() { return Object.keys(this._headers); }
     getRawHeaderNames() { return Object.values(this._names); }
@@ -813,6 +832,8 @@ export function init(host, handle) {
     }
   }
 
+  // Hide the stream's accessor, so that each message stores its own flag.
+  Object.defineProperty(OutgoingImpl.prototype,"writable",{value:true, writable:true, configurable:true});
   function OutgoingMessage(options) {
     if (!new.target && !(this instanceof OutgoingMessage)) return new OutgoingMessage(options);
     initOutgoing(this,options);
@@ -939,17 +960,19 @@ export function init(host, handle) {
       // counts as a field. Preserve subclass lookups.
       const empty = !pairs.length && this.hasHeader === defaultHasHeader &&
         !Object.getOwnPropertyNames(this._headers).length;
-      if ((empty || !this.hasHeader("date")) && this.sendDate !== false) pairs.push(["Date", httpDate()]);
+      const fields = this.hasHeader === defaultHasHeader ? this._headers : null;
+      const has = key => fields ? fields[key] !== undefined : this.hasHeader(key);
+      if ((empty || !has("date")) && this.sendDate !== false) pairs.push(["Date", httpDate()]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
-      const length = !empty && this.hasHeader("content-length");
-      const transfer = !empty && this.hasHeader("transfer-encoding");
-      const trailer = !empty && this.hasHeader("trailer");
+      const length = !empty && has("content-length");
+      const transfer = !empty && has("transfer-encoding");
+      const trailer = !empty && has("trailer");
       const implicit = this._hasBody && !length && !transfer;
       const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !trailer;
       this._closeDelimited = implicit && !knownLength && this._removedTransfer && this.req.httpVersionMinor === 1;
       // @ref LLP 0019.003#5-http-server — advertise the per-socket
       // request limit and omit keep-alive hints on the final reply.
-      if (this._server && !this._removedConnection && (empty || !this.hasHeader("connection"))) {
+      if (this._server && !this._removedConnection && (empty || !has("connection"))) {
         const {keepAliveTimeout:idle, maxRequestsPerSocket:max} = this._server;
         const requested = this.req.headers.connection;
         const close = this._closeDelimited || this._expectContinue && !this._sent100 ||
@@ -958,7 +981,7 @@ export function init(host, handle) {
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
         pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
-        if (!close && !this._lastAllowed && idle > 0 && (empty || !this.hasHeader("keep-alive"))) {
+        if (!close && !this._lastAllowed && idle > 0 && (empty || !has("keep-alive"))) {
           const limit = max > 0 ? ", max=" + max : "";
           pairs.push(["Keep-Alive", "timeout=" + Math.floor(idle / 1000) + limit]);
         }
@@ -976,7 +999,7 @@ export function init(host, handle) {
       if (this._id === undefined) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
-        if (!this._server && (empty || !this.hasHeader("connection"))) pairs.push(["Connection", "close"]);
+        if (!this._server && (empty || !has("connection"))) pairs.push(["Connection", "close"]);
         // The last allowed reply advertises close. Keep the writable
         // side for 503 replies to requests already in the pipeline.
         this._closeAfterReply = this._closeDelimited || !this._lastAllowed &&

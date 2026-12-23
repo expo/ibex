@@ -1020,7 +1020,7 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    crate::string_es2024::map_string_case(vm, this_val, str::to_lowercase)
+    crate::string_es2024::map_string_case(vm, this_val, str::to_lowercase, u8::to_ascii_lowercase, char::to_lowercase)
 }
 
 /// Fast `String.prototype.toUpperCase()` with zero-alloc unchanged return and direct nursery write.
@@ -1074,7 +1074,7 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
             }
         }
     }
-    crate::string_es2024::map_string_case(vm, this_val, str::to_uppercase)
+    crate::string_es2024::map_string_case(vm, this_val, str::to_uppercase, u8::to_ascii_uppercase, char::to_uppercase)
 }
 
 #[inline(always)]

@@ -691,7 +691,51 @@ pub fn array_set(
     Ok(())
 }
 
+/// Append into spare capacity. Nothing here allocates, so nothing needs a root.
+#[inline]
+fn push_in_place(vm: &mut Vm, arr_ptr: HeapPtr32, val: Value) -> Option<usize> {
+    let arr = unsafe { &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell) };
+    if arr.header.kind() != Some(CellKind::Array) || arr.storage.is_null() {
+        return None;
+    }
+    let kind = arr.header.aux();
+    if kind == ElementsKind::PackedDouble as u16 {
+        let idx = arr.header.extra;
+        let raw = vm.heap.ptr_to_raw(arr.storage);
+        let cell = unsafe { &mut *(raw as *mut DoubleArrayCell) };
+        if !val.is_number() || cell.len != idx || idx >= cell.header.extra {
+            return None;
+        }
+        unsafe {
+            *(raw.add(core::mem::size_of::<DoubleArrayCell>()) as *mut f64).add(idx as usize) = val.as_f64_unchecked();
+        }
+        cell.len = idx + 1;
+        arr.header.extra = idx + 1;
+        return Some(idx as usize + 1);
+    }
+    if kind != ElementsKind::PackedValues as u16 && kind != ElementsKind::HoleyValues as u16 {
+        return None;
+    }
+    let sv = SmallValue::try_pack_inline(val).ok()?;
+    let (storage, idx) = (arr.storage, arr.header.extra);
+    let raw = vm.heap.ptr_to_raw(storage);
+    let cell = unsafe { &mut *(raw as *mut SmallValueArrayCell) };
+    if cell.len != idx || idx >= cell.header.extra {
+        return None;
+    }
+    unsafe {
+        *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue).add(idx as usize) = sv;
+    }
+    cell.len = idx + 1;
+    arr.header.extra = idx + 1;
+    vm.heap.write_barrier_sv(storage, sv);
+    Some(idx as usize + 1)
+}
+
 pub fn array_push(vm: &mut Vm, arr_ptr: HeapPtr32, val: Value) -> Result<usize, OutOfMemory> {
+    if let Some(len) = push_in_place(vm, arr_ptr, val) {
+        return Ok(len);
+    }
     let idx = array_len(vm, arr_ptr);
     array_set(vm, arr_ptr, idx, val)?;
     Ok(idx + 1)

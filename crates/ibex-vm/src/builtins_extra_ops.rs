@@ -358,6 +358,7 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
     if !crate::proxy::is_callable(vm, cb) {
         return Err(vm.make_type_error("Object.groupBy callback is not a function"));
     }
+    let fast = crate::array::resolve_fast_closure(vm, cb);
     let saved = vm.push_root(cb);
     let r_items = vm.push_root(items_arg);
     let out_obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| {
@@ -368,7 +369,7 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
     let items = vm.root_at(r_items);
     let res = crate::collections::collections_builtins::for_each_iterated(vm, items, &mut |vm, item, i| {
         let r_item = vm.push_root(item);
-        let res = object_group_one(vm, saved, r_out, r_item, i);
+        let res = object_group_one(vm, fast, saved, r_out, r_item, i);
         vm.pop_roots(r_item);
         res
     });
@@ -380,19 +381,15 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
 /// One `GroupBy` step: key the rooted item with the callback and append it to its group.
 fn object_group_one(
     vm: &mut Vm,
+    fast: Option<(u32, u32, *const u8)>,
     r_cb: usize,
     r_out: usize,
     r_item: usize,
     i: usize,
 ) -> Result<(), Value> {
     let (cb, item) = (vm.root_at(r_cb), vm.root_at(r_item));
-    let key_val = vm.call_value(cb, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])?;
-    let atom = if key_val.is_symbol() {
-        prop_key_to_atom(vm, key_val)
-    } else {
-        let ks = crate::coerce::to_string_val(vm, key_val)?;
-        vm.roots.atoms.intern(&ks)
-    };
+    let key_val = crate::array::call_iter_cb(vm, fast, cb, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])?;
+    let atom = crate::es2024_wave2::to_property_key_atom(vm, key_val)?;
     let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
     let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
