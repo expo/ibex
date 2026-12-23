@@ -79,7 +79,10 @@ impl Loop {
                 libc::free(raw.cast());
                 return None;
             }
-            let keep = libc::calloc(1, size_of::<sys::uv_async_t>()).cast::<sys::uv_async_t>();
+            // Ask libuv, as for the loop. The generated binding can have the
+            // wrong size when a newer Clang is installed at build time.
+            let size = sys::uv_handle_size(sys::uv_handle_type_UV_ASYNC);
+            let keep = libc::calloc(1, size).cast::<sys::uv_async_t>();
             if keep.is_null() || sys::uv_async_init(raw, keep, None) != 0 {
                 sys::uv_loop_close(raw);
                 libc::free(raw.cast());
