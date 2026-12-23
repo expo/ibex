@@ -87,6 +87,7 @@ impl Builder<'_> {
                 layout.fixed.len(),
                 layout.numeric,
                 layout.stable.guards.len(),
+                layout.alternate_sites.len(),
             );
             layout.owner = edge
                 .site
@@ -107,6 +108,7 @@ impl Builder<'_> {
                 layout.slots.truncate(owner.1);
                 layout.fields.truncate(owner.1);
                 layout.methods.truncate(owner.2);
+                layout.alternate_sites.truncate(owner.12);
                 layout.roles.truncate(owner.3);
                 layout.lengths.truncate(owner.4);
                 layout.rows.truncate(owner.5);

@@ -328,3 +328,46 @@ console.log(x.walk(3,2),x.count,x.seen)
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+// @ref LLP 0037.000#263 — only the second site ever executes the
+// original target. A successful checked entry needs its live cache.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn shared_method_sites() {
+    let dir = workspace("shared-method-sites");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function touch(i){ this.count+=1; return i+1 }
+function walk(n,trigger){
+    let sum=0
+    for(let i=0;i<n;i++){
+        if(i===trigger) sum+=this.touch(i)
+        sum+=this.touch(i)
+    }
+    return sum
+}
+const x={touch,walk,count:0}
+console.log("first",x.walk(4,-1),x.walk(5,-1),x.count)
+x.touch=[function(i){ this.count+=2; return 7 }].pop()
+console.log("other",x.walk(2,1),x.count)
+Object.defineProperty(x,"touch",{get(){console.log("getter",this.count);throw "halt"}})
+try{x.walk(2,0)}catch(e){console.log(e,x.count)}
+"#,
+    )
+    .unwrap();
+    let control = compile(&dir, "empty");
+    let mode = "check-static-sites";
+    assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
+    let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+    assert_eq!(c.matches("ib4_bind_method(vm,layout,").count(), 2);
+    assert!(c.contains("if (!targets[0].closure) ib4_bind_method("));
+    check_entry(&dir, mode);
+    compare_budgets(&dir, &[mode], |log| {
+        assert_eq!(
+            log.trim(),
+            "first 10 15 9\nother 21 15\ngetter 15\nhalt 15"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
