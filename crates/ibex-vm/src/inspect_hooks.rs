@@ -287,14 +287,22 @@ impl Vm {
     /// Capture the active JS call stack (outermost -> innermost) into `out` without allocating strings.
     pub fn capture_raw_stack(&self, out: &mut Vec<RawFrame>) {
         out.clear();
+        const MAX_FRAMES: usize = 256;
+        self.walk_raw_stack(|frame| {
+            out.push(frame);
+            out.len() < MAX_FRAMES
+        });
+        out.reverse();
+    }
+
+    /// Visit the active frames from the innermost out, until `visit` returns false.
+    pub fn walk_raw_stack(&self, mut visit: impl FnMut(RawFrame) -> bool) {
         if self.live_stack_depth() == 0 {
             return;
         }
         let mut cur_fp = self.state.fp;
         let mut frame_ip = self.state.cur_ip;
         let mut is_innermost = true;
-        let mut count = 0usize;
-        const MAX_FRAMES: usize = 256;
 
         loop {
             let frame = unsafe { &*cur_fp };
@@ -308,13 +316,7 @@ impl Vm {
 
             if let Some(module) = self.modules.get(mod_id as usize) {
                 let pc = resolve_frame_pc(module, frame.fn_id, frame_ip, is_innermost).unwrap_or(0);
-                out.push(RawFrame {
-                    mod_id,
-                    fn_id: frame.fn_id,
-                    pc,
-                });
-                count += 1;
-                if count >= MAX_FRAMES {
+                if !visit(RawFrame { mod_id, fn_id: frame.fn_id, pc }) {
                     break;
                 }
             }
@@ -326,8 +328,6 @@ impl Vm {
             frame_ip = caller_saved_ip;
             is_innermost = false;
         }
-
-        out.reverse();
     }
 
     /// Export offline PGO shape-cardinality feedback for module 0 from warmed runtime `Pic4` arrays.

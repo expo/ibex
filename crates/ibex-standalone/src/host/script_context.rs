@@ -1,7 +1,7 @@
 //! @ref LLP 0019.003#63-script-contexts — an independent heap and globals
 //! per context. Only owned messages cross between the two VMs.
 use super::{alloc_u8_array, extract_bytes, run_shim_init, native_state::NativeState, throw_io};
-use super::proc_ops::{ExpressionFinder, Site, capture};
+use super::call_sites::{ExpressionFinder, Site, capture};
 use std::ops::Range;
 use ibex_value::Value;
 use ibex_vm::{
@@ -98,6 +98,15 @@ impl Contexts {
             id == values || (id == bridge &&
                 !matches!(function, "runInContext" | "runInNewContext" | "compileFunction"))
         })
+    }
+
+    pub(super) fn is_shim(&self, id: u32) -> bool {
+        self.shims.is_some_and(|(values, bridge)| id == values || id == bridge)
+    }
+
+    /// Whether a stack can hold frames of another context.
+    pub(super) fn interleaves(&self) -> bool {
+        self.link.is_some() || !self.callbacks.is_empty()
     }
 
     pub(super) fn append_callback(&self, depth: usize, sites: &mut Vec<Site>, count: usize) {

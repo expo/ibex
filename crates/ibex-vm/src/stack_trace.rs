@@ -9,7 +9,6 @@ use crate::object;
 use crate::vm::Vm;
 use ibex_bc::ModuleView;
 use ibex_value::{HeapPtr32, Value};
-use std::fmt::Write;
 
 const MAX_STACK_FRAMES: usize = 64;
 
@@ -117,14 +116,14 @@ pub fn format_stack_trace(
                 &cached_views.last().unwrap().1
             };
             let fn_id = frame.fn_id;
-            let source_file = view.debug_func_source_file(fn_id);
+            let source_file = view.debug_func_source_text(fn_id);
             let raw_name = module
                 .func_metas
                 .get(fn_id as usize)
-                .and_then(|meta| view.string_to_rust(meta.name_str))
+                .and_then(|meta| view.string_text(meta.name_str))
                 .unwrap_or_default();
             if matches!(
-                raw_name.as_str(),
+                raw_name.as_ref(),
                 "<ibex-module-graph>" | "<mod_run_dep>" | "<mod_import_lazy>" | "<mod_resolve_ns>"
             ) && !is_innermost
             {
@@ -136,7 +135,7 @@ pub fn format_stack_trace(
                 is_innermost = false;
                 continue;
             }
-            let fn_name = match raw_name.as_str() {
+            let fn_name = match raw_name.as_ref() {
                 "<script>" => "<module>",
                 "<arrow>" | "" => {
                     if fn_id == module.entry_func && raw_name.is_empty() {
@@ -151,19 +150,16 @@ pub fn format_stack_trace(
             let pc = resolve_frame_pc(module, fn_id, frame_ip, is_innermost);
             let loc = pc.and_then(|p| view.lookup_line(fn_id, p));
 
-            match (source_file.as_deref(), loc) {
-                (Some(file), Some((line, col))) => {
-                    let _ = write!(out, "\n    at {fn_name} ({file}:{line}:{col})");
+            out.push_str("\n    at ");
+            out.push_str(fn_name);
+            if source_file.is_some() || loc.is_some() {
+                out.push_str(" (");
+                out.push_str(source_file.as_deref().unwrap_or("<anonymous>"));
+                if let Some((line, col)) = loc {
+                    push_position(&mut out, line);
+                    push_position(&mut out, col);
                 }
-                (Some(file), None) => {
-                    let _ = write!(out, "\n    at {fn_name} ({file})");
-                }
-                (None, Some((line, col))) => {
-                    let _ = write!(out, "\n    at {fn_name} (<anonymous>:{line}:{col})");
-                }
-                (None, None) => {
-                    let _ = write!(out, "\n    at {fn_name}");
-                }
+                out.push(')');
             }
 
             emitted += 1;
@@ -181,6 +177,22 @@ pub fn format_stack_trace(
     }
 
     out
+}
+
+/// Append `:n`. A stack has two per frame, enough for `write!` to show in profiles.
+fn push_position(out: &mut String, mut n: u32) {
+    let mut digits = [0u8; 10];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push(':');
+    out.extend(digits[at..].iter().map(|&d| char::from(d)));
 }
 
 fn resolve_frame_pc(

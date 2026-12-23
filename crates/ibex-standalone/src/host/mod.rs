@@ -47,6 +47,7 @@ pub mod http_server_ops;
 pub mod net_ops;
 #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
 mod node_api;
+mod call_sites;
 pub mod proc_ops;
 #[cfg(windows)]
 mod windows_console;

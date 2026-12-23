@@ -757,9 +757,18 @@ impl<'a> ModuleView<'a> {
 
     /// Decode a module string entry (ASCII or UTF-16LE) into a Rust `String`.
     pub fn string_to_rust(&self, id: u32) -> Option<String> {
+        self.string_text(id).map(std::borrow::Cow::into_owned)
+    }
+
+    /// The text of string `id`, borrowed from the module when it is valid UTF-8.
+    pub fn string_text(&self, id: u32) -> Option<std::borrow::Cow<'a, str>> {
         let entry = self.string_entry(id)?;
         if !entry.is_two_byte {
-            return Some(String::from_utf8_lossy(entry.raw).into_owned());
+            // Checking whole strings is several times faster than the lossy decoder.
+            return Some(match std::str::from_utf8(entry.raw) {
+                Ok(text) => text.into(),
+                Err(_) => String::from_utf8_lossy(entry.raw),
+            });
         }
         let units: Vec<u16> = entry
             .raw
@@ -768,7 +777,7 @@ impl<'a> ModuleView<'a> {
             .iter()
             .map(|&c| u16::from_le_bytes(c))
             .collect();
-        Some(String::from_utf16_lossy(&units))
+        Some(String::from_utf16_lossy(&units).into())
     }
 
     /// Byte offset of the optional trailing debug section, if `IBC_FLAG_HAS_DEBUG` is set.
@@ -795,6 +804,11 @@ impl<'a> ModuleView<'a> {
     ///
     /// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function file lookup
     pub fn debug_func_source_file(&self, func_id: u32) -> Option<String> {
+        self.debug_func_source_text(func_id).map(std::borrow::Cow::into_owned)
+    }
+
+    /// [`Self::debug_func_source_file`] without a copy.
+    pub fn debug_func_source_text(&self, func_id: u32) -> Option<std::borrow::Cow<'a, str>> {
         crate::pack_meta::decode_debug_func_source_file(self, func_id)
     }
 

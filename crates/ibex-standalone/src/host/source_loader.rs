@@ -471,7 +471,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         return Ok(directory);
     }
     if op == 5 {
-        return super::proc_ops::call_sites(
+        return super::call_sites::call_sites(
             vm, 3, args.first().copied(), false,
             Some(ibex_compile::limits::call_expression_at),
         );

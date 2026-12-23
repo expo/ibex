@@ -71,6 +71,8 @@ export function init(callSites, webcrypto, ...constructors) {
       configurable:true, enumerable:false,
       get() {
         if (!frames) return cached;
+        // The host saved positions. Look up their names and lines now.
+        if (typeof frames[0] === "number") frames = callSites(frames);
         const sites = frames.map(record => new CallSite(record));
         const wasFormatting = formatting;
         formatting = true;

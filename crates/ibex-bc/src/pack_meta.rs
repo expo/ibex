@@ -657,10 +657,10 @@ pub(crate) fn debug_section_end(view: &ModuleView<'_>) -> Option<usize> {
     Some(debug_end)
 }
 
-pub(crate) fn decode_debug_func_source_file(
-    view: &ModuleView<'_>,
+pub(crate) fn decode_debug_func_source_file<'a>(
+    view: &ModuleView<'a>,
     func_id: u32,
-) -> Option<String> {
+) -> Option<std::borrow::Cow<'a, str>> {
     if func_id >= view.header.num_functions {
         return None;
     }
@@ -670,13 +670,13 @@ pub(crate) fn decode_debug_func_source_file(
     if let Some(ff_off) = func_files_off {
         let raw_src = rd_u32(view.bytes, ff_off + (func_id as usize) * 4);
         if raw_src != 0 {
-            return view.string_to_rust(raw_src - 1);
+            return view.string_text(raw_src - 1);
         }
     }
     if src_id == u32::MAX {
         None
     } else {
-        view.string_to_rust(src_id)
+        view.string_text(src_id)
     }
 }
 

@@ -314,7 +314,13 @@ export function init(host, handle, files) {
     if (!((drive | 32) >= 97 && (drive | 32) <= 122 && colon === 58)) throw invalidPath(url,"must be absolute");
     return decoded.slice(1);
   }
-  function fileURLToPath(input,options) { return fromFileURL(input,options,false); }
+  // A URL whose segments start with a letter, digit or underscore and need no
+  // decoding is already normal: no dots to resolve, drive, host, query or hash.
+  const plainFileURL = /^file:\/\/(?:\/\w[\w.@+~-]*)+$/;
+  function fileURLToPath(input,options) {
+    if (typeof input === "string" && input.length < 4096 && plainFileURL.test(input) && !windows(options)) return input.slice(7);
+    return fromFileURL(input,options,false);
+  }
   function fileURLToPathBuffer(input,options) { return fromFileURL(input,options,true); }
 
   function encodePath(path) {
