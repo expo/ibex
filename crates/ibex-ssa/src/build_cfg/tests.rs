@@ -336,7 +336,7 @@ fn iterator_done_edge_preserves_the_previous_destination() {
     let leaders = BTreeMap::from([(0, BlockId(0)), (5, BlockId(1)), (7, BlockId(2))]);
     let (ins, outs, forward, _) = compute_bc_block_liveness(&blocks, &leaders, 256, &[]);
     assert_eq!(forward, [None, Some(BlockId(0)), Some(BlockId(0))]);
-    let before = compute_block_inst_live_before(&blocks[0], outs[0], 256);
+    let before = compute_block_inst_live_before(&blocks[0], outs[0], 256, &[]);
     assert_eq!(ins[0].iter().collect::<Vec<_>>(), [0, 64, 128, 255]);
     assert_eq!(before[0], ins[0]);
     assert_eq!(outs[0].iter().collect::<Vec<_>>(), [64, 255]);

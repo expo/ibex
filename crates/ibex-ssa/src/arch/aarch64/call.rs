@@ -808,21 +808,10 @@ impl Arm64Emitter<'_> {
         let other = a.buf.new_label();
         let map = &self.hir.deopts[deopt as usize].reg_map;
         if self.hir.has_exc_handlers {
-            // @ref LLP 0032.002#2.1 — the call already ran. A handler can
-            // read the old destination, including after a collection in the child.
             let check_pause = a.buf.new_label();
             a.cmp_w_imm(0, STATUS_THROW as u32);
             a.b_cond(ArmCond::Ne, check_pause);
-            self.restore_registers(map, None);
-            let mut a = Arm64Asm::new(&mut self.buf);
-            if self.lir.num_root_slots > 0 {
-                a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
-            }
-            a.mov_x(0, X_VM);
-            a.mov_x(1, X_FP);
-            a.mov_imm64(2, u64::from(bc_pc));
-            a.mov_x(3, X_OUT);
-            self.emit_call_helper(JitHelperId::ThrowToInterp);
+            self.throw_to_handler(map, bc_pc);
             let mut a = Arm64Asm::new(&mut self.buf);
             a.b(other);
             a.buf.bind(check_pause);
