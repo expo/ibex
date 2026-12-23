@@ -186,12 +186,19 @@ pub(super) fn selection(dir: &Path) -> &'static str {
 }
 
 pub(super) fn configure(cmd: &mut Command, mode: &str) {
+    if mode == "origins" {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "calls");
+    } else if mode == "steps" {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "traversals");
+    } else {
+        cmd.env_remove("IBEX_AOT_IBEX4_REACH");
+    }
     if mode == "scan" {
         cmd.env("IBEX_AOT_IBEX4_TEXT_SPANS", "scan");
     } else {
         cmd.env_remove("IBEX_AOT_IBEX4_TEXT_SPANS");
     }
-    if mode == "check-steps" {
+    if matches!(mode, "steps" | "check-steps") {
         cmd.env("IBEX_AOT_IBEX4_STEP", "check-keys");
     } else {
         cmd.env_remove("IBEX_AOT_IBEX4_STEP");

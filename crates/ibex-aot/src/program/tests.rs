@@ -163,3 +163,174 @@ fn captured_method_prediction_reaches_a_loop_with_no_training() {
         "visit"
     );
 }
+
+fn named(view: &ModuleView<'_>, graph: &Program, name: &str) -> u32 {
+    graph
+        .bodies
+        .iter()
+        .find(|b| view.string_to_rust(b.meta.name_str).as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("missing function {name}"))
+        .fn_id
+}
+
+#[test]
+fn origins_through_returns_captures_and_arguments_do_not_suppress_effects() {
+    let bytes = script(
+        r#"
+      function produce(offset) {
+        function plus(x) {return x+offset}
+        return plus;
+      }
+      function receive(cb,x) {return cb(x)}
+      function route(n) {
+        let x=produce(n);
+        return function inner(a){return receive(x,a)};
+      }
+      route(3)(1);route(7)(2);
+    "#,
+    );
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let base = Program::analyze(&view, None).unwrap();
+    let graph = Program::link(&view, None).unwrap();
+    let caller = named(&view, &graph, "receive");
+    let target = named(&view, &graph, "plus");
+    let summary = &graph.functions[caller as usize];
+    assert_eq!(
+        summary.calls[0].prediction,
+        Some(Prediction::Origin(target))
+    );
+    assert_eq!(summary.calls[0].hits, 0);
+    assert_eq!(summary.effects, Effects::UNKNOWN);
+    for (a, b) in graph.functions.iter().zip(base.functions) {
+        assert_eq!(a.effects, b.effects);
+        assert_eq!(a.guarded, b.guarded);
+    }
+
+    let inst = &graph.bodies[caller as usize].insts[summary.calls[0].index];
+    let key = (caller, (inst.pc + inst.len - 1) as u32);
+    let other = named(&view, &graph, "route");
+    let mut feedback = PgoFeedback {
+        module_hash: graph.digest,
+        ..Default::default()
+    };
+    feedback.mono_calls.insert(key, (other, 17));
+    let entry = |p: &PgoFeedback| {
+        let g = Program::link(&view, Some(p)).unwrap();
+        let edge = &g.functions[caller as usize].calls[0];
+        (edge.prediction, edge.hits)
+    };
+    assert_eq!(entry(&feedback), (Some(Prediction::Profile(other)), 17));
+    feedback.module_hash ^= 1;
+    assert_eq!(entry(&feedback), (Some(Prediction::Origin(target)), 0));
+}
+
+#[test]
+fn origins_keep_array_indices_and_recursive_joins_distinct() {
+    let bytes = script(
+        r#"
+        function left(x) {return x+3}
+        function right(x) {return x+4}
+        function run(cb,n,x) {
+            if (n) return run(cb,n-1,x);
+            return cb(x)
+        }
+        function pick(items,flag) {
+            let k=items[0];
+            if (flag) k=items[0];
+            return run(k,2,1)
+        }
+        pick([left,right],true);
+    "#,
+    );
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let graph = Program::link(&view, None).unwrap();
+    let site = &graph.functions[named(&view, &graph, "run") as usize].calls[1];
+    assert_eq!(
+        site.prediction,
+        Some(Prediction::Origin(named(&view, &graph, "left")))
+    );
+}
+
+#[test]
+fn origins_can_follow_methods_on_new_instances() {
+    let bytes = script(
+        r#"
+        class C {
+            m(x){return this.factor(x)}
+            factor(x){return x*2}
+        }
+        function run(instance){return instance.m(3)}
+        run(new C());
+    "#,
+    );
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let graph = Program::link(&view, None).unwrap();
+    for (from, to) in [("run", "m"), ("m", "factor")] {
+        let edge = &graph.functions[named(&view, &graph, from) as usize].calls[0];
+        assert_eq!(
+            edge.prediction,
+            Some(Prediction::Origin(named(&view, &graph, to)))
+        );
+    }
+}
+
+#[test]
+fn origins_reject_disagreement_and_widened_values() {
+    for calls in ["run(a);run(b);", "run(a);run(b);run(c);run(d);run(e);"] {
+        let bytes = script(&format!(
+            r#"
+            function run(cb){{return cb()}}
+            function a(){{}} function b(){{}} function c(){{}} function d(){{}} function e(){{}}
+            {calls}
+        "#
+        ));
+        let view = ibex_bc::verify_module_header(&bytes).unwrap();
+        let graph = Program::link(&view, None).unwrap();
+        let edge = &graph.functions[named(&view, &graph, "run") as usize].calls[0];
+        assert_eq!(edge.prediction, None);
+        assert_eq!(edge.hits, 0);
+        let choices = &graph.functions[named(&view, &graph, "run") as usize].alternatives;
+        if calls.contains("run(e)") {
+            assert!(choices.is_empty());
+        } else {
+            let targets = [named(&view, &graph, "a"), named(&view, &graph, "b")];
+            assert_eq!(choices.values().next().unwrap().as_ref(), targets);
+        }
+    }
+}
+
+#[test]
+fn origins_separate_the_boxed_cells_in_a_spilled_frame() {
+    // Force the compiler to build fresh one-element boxes in a counted
+    // loop. A different callback must reach each of the 212 call sites.
+    let mut src = String::from("function setup(){");
+    for k in 0..212 {
+        src.push_str(&format!("var v{k}=function c{k}(){{return {k}}};"));
+    }
+    src.push_str("function use(){");
+    for k in 0..212 {
+        src.push_str(&format!("v{k}();"));
+    }
+    src.push_str("} use();");
+    for k in 0..212 {
+        src.push_str(&format!("v{k}=null;"));
+    }
+    src.push_str("} setup()");
+    let bytes = script(&src);
+    let view = ibex_bc::verify_module_header(&bytes).unwrap();
+    let graph = Program::link(&view, None).unwrap();
+    let setup = &graph.bodies[named(&view, &graph, "setup") as usize];
+    assert!(
+        setup
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, IncAndJLessN { .. }))
+    );
+    let caller = named(&view, &graph, "use");
+    let calls = &graph.functions[caller as usize].calls;
+    assert_eq!(calls.len(), 212);
+    for (k, edge) in calls.iter().enumerate() {
+        let target = named(&view, &graph, &format!("c{k}"));
+        assert_eq!(edge.prediction.map(Prediction::id), Some(target));
+    }
+}

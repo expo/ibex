@@ -63,13 +63,14 @@ pub(super) fn header(plan: &Plan<'_>, f: &FuncAnalysis, stack: u8) -> Option<usi
         // callback's own data is an observation point that often prevents it.
         if let Call1 { callee, .. } = inst.op
             && u16::from(callee) < f.meta.num_params
-            && let Some(id) = plan.fb.mono_callee(f.fn_id, inst.pc, inst.len)
-            && let Some(Some(g)) = plan.functions.get(id as usize)
         {
-            callback |= g
-                .insts
-                .iter()
-                .any(|i| matches!(i.op, CallProp0 { .. } | CallProp1 { .. } | CallProp2 { .. }));
+            for id in plan.fb.targets(f, inst) {
+                if let Some(Some(g)) = plan.functions.get(id as usize) {
+                    callback |= g.insts.iter().any(|i| {
+                        matches!(i.op, CallProp0 { .. } | CallProp1 { .. } | CallProp2 { .. })
+                    });
+                }
+            }
         }
     }
     (callback && latch).then_some(top.pc)

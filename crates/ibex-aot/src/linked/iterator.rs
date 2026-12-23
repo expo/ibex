@@ -5,6 +5,7 @@ use super::analyze;
 use crate::{
     PgoFeedback,
     analyze::{DecodedOp as Op, FuncAnalysis, analyze_function},
+    program::Predictions,
 };
 use ibex_bc::ModuleView;
 use std::{collections::BTreeMap, fmt::Write};
@@ -25,7 +26,7 @@ pub fn candidates(
     selected: impl Fn(u32) -> bool,
     fb: &PgoFeedback,
 ) -> Result<Vec<Step>, String> {
-    plan(view, id, selected, fb, Reuse::None)
+    plan(view, id, selected, Predictions::Observed(fb), Reuse::None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,7 @@ pub(super) fn plan(
     view: &ModuleView<'_>,
     id: u32,
     selected: impl Fn(u32) -> bool,
-    fb: &PgoFeedback,
+    fb: Predictions<'_>,
     reuse: Reuse,
 ) -> Result<Vec<Step>, String> {
     let Some(m) = view.function_meta(id) else {
@@ -50,11 +51,14 @@ pub(super) fn plan(
     if m.flags & (ibex_bc::FUNC_FLAG_GENERATOR | ibex_bc::FUNC_FLAG_ASYNC) != 0
         || m.num_regs > 128
         || m.code_len > 8192
-        || fb
-            .mono_calls
-            .range((id, 0)..=(id, u32::MAX))
-            .next()
-            .is_none()
+        || match fb {
+            Predictions::Observed(p) => p
+                .mono_calls
+                .range((id, 0)..=(id, u32::MAX))
+                .next()
+                .is_none(),
+            Predictions::Static(g) => g.functions[id as usize].calls.is_empty(),
+        }
     {
         return Ok(vec![]);
     }
@@ -263,7 +267,7 @@ TRY(bid{n}==BID_MAP_GET || bid{n}==BID_MAP_HAS);"
 fn prefix(
     view: &ModuleView<'_>,
     selected: impl Fn(u32) -> bool,
-    fb: &PgoFeedback,
+    fb: Predictions<'_>,
     fa: &FuncAnalysis,
     start: usize,
     reuse: Reuse,
@@ -319,9 +323,28 @@ fn prefix(
                 continue;
             }
             Op::Call { dst, base, argc } if call.is_none() => {
-                let last = (inst.pc + inst.len - 1) as u32;
-                let &(id, hits) = fb.mono_calls.get(&(owner, last))?;
-                if !selected(id) || hits == 0 {
+                // @ref LLP 0037.000#113 — one guarded child. The live
+                // target test below runs even for a unique static origin.
+                let (id, hits) = match fb {
+                    Predictions::Observed(p) => {
+                        let last = (inst.pc + inst.len - 1) as u32;
+                        let &(id, hits) = p.mono_calls.get(&(owner, last))?;
+                        if hits == 0 {
+                            return None;
+                        }
+                        (id, hits)
+                    }
+                    Predictions::Static(_) => {
+                        let target = fb.targets(fa, inst).into_iter().find(|&id| {
+                            selected(id)
+                                && view
+                                    .function_meta(id)
+                                    .is_some_and(|m| m.num_params == u16::from(argc))
+                        })?;
+                        (target, 0)
+                    }
+                };
+                if !selected(id) {
                     return None;
                 }
                 let leaf = analyze(view, id).ok()?;

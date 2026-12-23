@@ -212,6 +212,7 @@ pub(crate) fn emit_reads(out: &mut String) {
 pub(crate) struct Plan {
     pub(crate) graph: Program,
     trained: bool,
+    pub(crate) static_traversals: bool,
     trials: trials::Policy,
     private: Option<trials::Policy>,
     queries: bool,
@@ -228,7 +229,7 @@ impl Plan {
 
     #[cfg(feature = "linked-regions")]
     pub(crate) fn steps(&self) -> bool {
-        self.trained && matches!(self.variant,Variant::Loop{level,..} if level>=Level::Steps)
+        (self.trained || self.static_traversals) && matches!(self.variant,Variant::Loop{level,..} if level>=Level::Steps)
     }
 
     #[cfg(feature = "linked-regions")]
@@ -239,11 +240,16 @@ impl Plan {
     pub fn prepare(
         view: &ModuleView<'_>,
         feedback: Option<&PgoFeedback>,
+        reach: crate::program::Reach,
     ) -> Result<Option<Self>, String> {
         let Some(variant) = variant() else {
             return Ok(None);
         };
-        let graph = Program::analyze(view, feedback)?;
+        let graph = if reach == crate::program::Reach::Traversals {
+            Program::link(view, feedback)?
+        } else {
+            Program::analyze(view, feedback)?
+        };
         let trained = feedback.is_some_and(|p| p.module_hash != 0 && p.module_hash == graph.digest);
         let restart = matches!(variant, Variant::Loop { level, .. } if level >= Level::Restart);
         let trials = if restart {
@@ -256,6 +262,7 @@ impl Plan {
         } else {
             None
         };
+        let static_traversals = reach == crate::program::Reach::Traversals && feedback.is_none();
         Ok(Some(Self {
             private,
             setters: setters::Setters::collect(&graph),
@@ -263,6 +270,7 @@ impl Plan {
             trials,
             graph,
             trained,
+            static_traversals,
             variant,
             entries: feedback.map(PgoFeedback::hot_callees).unwrap_or_default(),
         }))
@@ -271,7 +279,10 @@ impl Plan {
     pub fn caller(&self, ctx: &EmitCtx<'_>) -> Option<Caller<'_>> {
         let f = ctx.fa;
         let restart = matches!(self.variant,Variant::Loop{level,..} if level>=Level::Restart);
-        if !(restart || matches!(self.variant, Variant::Portable))
+        // A traversal candidate can be checked once at the header or
+        // iterator step. Do not also clone it at every lexical call.
+        if self.static_traversals
+            || !(restart || matches!(self.variant, Variant::Portable))
             || f.fn_id == ctx.view.header.entry_func
             || f.start != Start::Entry
             || !f.handlers.is_empty()

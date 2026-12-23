@@ -567,59 +567,7 @@ fn worklist_segmented_classes() {
         }
         return;
     }
-    let source = r#"
-function app(){
-    const keys=["branch","leaf","b","c","d","e","f","g","h"];
-    const events=[];
-    function kind(x){
-        if(typeof x==="string")return "leaf";
-        if(Array.isArray(x))return "branch";
-        return x.kind;
-    }
-    function visit(x){
-        if(x.mark){events.push("change");keys[1]="reset";return false;}
-    }
-    function scan(head,enter){
-        const stack=[head];
-        for(;stack.length>0;){
-            const x=stack.pop();
-            const type=kind(x);
-            if(!type)throw new Error("empty");
-            if(enter?.(x)!==false){
-                switch(type){
-                case keys[0]:
-                    for(let j=x.length-1;j>=0;--j)stack.push(x[j]);
-                    break;
-                case keys[1]:break;
-                case keys[2]:case keys[3]:case keys[4]:case keys[5]:
-                case keys[6]:case keys[7]:stack.push(x.child);break;
-                case keys[8]: {
-                    const prior=stack.pop();
-                    stack.push(x.left,x.right);
-                    if(prior.fail)throw 42;
-                    break;
-                }
-                default:throw "changed";
-                }
-            }
-        }
-    }
-    const tree=[["x","y"],["a","b"],["c","d"]];
-    for(let i=0;i<32;i++)scan(tree,visit);
-    const pair={kind:"h",left:"left",right:"right",mark:false};
-    for(let i=0;i<10;i++)scan([tree,[pair,{fail:false}]],visit);
-    const stop={get fail(){events.push("undo");return true;}};
-    try{scan([tree,[pair,stop]],visit);}catch(e){events.push(e);}
-    try{scan([tree,{kind:"b",mark:"change"},"after"],visit);}catch(e){events.push(e);}
-    keys[1]="leaf";
-    const bad=["tail",,"ok"];
-    Object.defineProperty(bad,1,{get(){events.push("get");throw 41;}});
-    try{scan([tree,bad],visit);}catch(e){events.push(e);}
-    scan(tree,visit);
-    print(events.join(","));
-}
-app();
-"#;
+    let source = SEGMENTED;
     check_segmented_walk(source, false);
     // Keep the same visits, but make enough distinct captures for LLP
     // 0007.014 to place them beside their uses in the loop.
@@ -672,6 +620,123 @@ fn check_segmented_walk(source: &str, short_captures: bool) {
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(expected.0, "undo,42,change,changed,get,41");
     let dir = TempDir::new("segments");
+    check_traversal(&ibc, &emit, &expected, dir.path());
+    assert_traversal_hits(&ibc, &code, dir.path());
+}
+
+const SEGMENTED: &str = r#"
+function app(){
+    const keys=["branch","leaf","b","c","d","e","f","g","h"];
+    const events=[];
+    function kind(x){
+        if(typeof x==="string")return "leaf";
+        if(Array.isArray(x))return "branch";
+        return x.kind;
+    }
+    function visit(x){
+        if(x.mark){events.push("change");keys[1]="reset";return false;}
+    }
+    function scan(head,enter){
+        const stack=[head];
+        for(;stack.length>0;){
+            const x=stack.pop();
+            const type=kind(x);
+            if(!type)throw new Error("empty");
+            if(enter?.(x)!==false){
+                switch(type){
+                case keys[0]:
+                    for(let j=x.length-1;j>=0;--j)stack.push(x[j]);
+                    break;
+                case keys[1]:break;
+                case keys[2]:case keys[3]:case keys[4]:case keys[5]:
+                case keys[6]:case keys[7]:stack.push(x.child);break;
+                case keys[8]: {
+                    const prior=stack.pop();
+                    stack.push(x.left,x.right);
+                    if(prior.fail)throw 42;
+                    break;
+                }
+                default:throw "changed";
+                }
+            }
+        }
+    }
+    const tree=[["x","y"],["a","b"],["c","d"]];
+    for(let i=0;i<32;i++)scan(tree,visit);
+    const pair={kind:"h",left:"left",right:"right",mark:false};
+    for(let i=0;i<10;i++)scan([tree,[pair,{fail:false}]],visit);
+    const stop={get fail(){events.push("undo");return true;}};
+    try{scan([tree,[pair,stop]],visit);}catch(e){events.push(e);}
+    try{scan([tree,{kind:"b",mark:"change"},"after"],visit);}catch(e){events.push(e);}
+    keys[1]="leaf";
+    const bad=["tail",,"ok"];
+    Object.defineProperty(bad,1,{get(){events.push("get");throw 41;}});
+    try{scan([tree,bad],visit);}catch(e){events.push(e);}
+    scan(tree,visit);
+    print(events.join(","));
+}
+app();
+"#;
+
+// @ref LLP 0037.000#232 — choose several bodies offline. Call a new
+// closure absent from that list after the first stack has run.
+#[test]
+fn static_visitors() {
+    if std::env::var("IBEX_AOT_IBEX4_REACH").as_deref() != Ok("traversals") {
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "records::static_visitors", "--nocapture"])
+            .env("IBEX_AOT_IBEX4_TRAVERSAL", "delay")
+            .env("IBEX_AOT_IBEX4_LOOP_VALUES", "check")
+            .env("IBEX_AOT_IBEX4_REACH", "traversals")
+            .env("IBEX_AOT_IBEX4", "change")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{:?}",
+            run
+        );
+        return;
+    }
+    let source = SEGMENTED.replace(
+        "print(events.join",
+        r#"
+        function other(x) { return x.skip }
+        for(let j=0;j<3;j++)scan(tree,other);
+        const alt={get skip(){events.push("changed");throw 98},kind:"leaf"};
+        try{scan([tree,alt],other)}catch(e){events.push(e)}
+        const hidden={};
+        Object.defineProperty(hidden,"callback",{value:function(x){events.push("new");throw 19}});
+        try{scan(tree,hidden.callback)}catch(e){events.push(e)}
+        print(events.join"#,
+    );
+    let ibc = compile_js(&source);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let id = |name: &str| {
+        (0..view.header.num_functions)
+            .find(|&i| {
+                view.string_to_rust(view.function_meta(i).unwrap().name_str)
+                    .as_deref()
+                    == Some(name)
+            })
+            .unwrap()
+    };
+    let emit = ibex_aot::EmitOptions::default();
+    let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
+    assert!(code.contains(&format!("wl_run_{}(vm, fp,", id("scan"))));
+    for name in ["visit", "other"] {
+        assert!(
+            code.lines().any(|line| line.contains("wl_closure(vm,")
+                && line.contains(&format!(", {}u, ibex_aot_fn_{}", id(name), id(name)))),
+            "{name}"
+        );
+    }
+    let expected = run_interpreted(&ibc, false, false);
+    assert_eq!(
+        expected.0,
+        "undo,42,change,changed,get,41,changed,98,new,19"
+    );
+    let dir = TempDir::new("static-visitors");
     check_traversal(&ibc, &emit, &expected, dir.path());
     assert_traversal_hits(&ibc, &code, dir.path());
 }

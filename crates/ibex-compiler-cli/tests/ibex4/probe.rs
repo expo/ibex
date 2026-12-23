@@ -51,7 +51,7 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         "int32_t result=b[0];"
     } else if mode == "check-borrows" {
         "tmp=PTAG_OBJECT|layout->methods[1].closure;"
-    } else if mode == "check-steps" {
+    } else if matches!(mode, "steps" | "check-steps") {
         "COUNT(turns);"
     } else if mode == "shared" {
         "budget-=spent-1u;"

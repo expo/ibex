@@ -1,6 +1,6 @@
 //! @ref LLP 0037.000#48 — speculative worklist regions with entry recovery.
 use crate::analyze::{DecodedOp::*, FuncAnalysis, Inst, op_use_def};
-use crate::pgo_feedback::PgoFeedback;
+use crate::program::Predictions;
 use std::fmt::Write;
 mod batch;
 mod records;
@@ -84,14 +84,19 @@ fn local_worklist(f: &FuncAnalysis) -> Option<u8> {
 
 // A callback's own call may be polymorphic. Collect bounded candidates
 // for read-only predicates. Presence in this list never proves the target.
-fn predicate(f: &FuncAnalysis, feedback: &PgoFeedback) -> bool {
+fn predicate(f: &FuncAnalysis, feedback: Predictions<'_>) -> bool {
     if !ordinary(f) || f.has_loops || f.meta.num_params != 1 || f.insts.len() > 40 {
         return false;
     }
     let mut saw_read = false;
     for i in &f.insts {
         match i.op {
-            GetById { ic, .. } => saw_read |= feedback.ic_kinds.contains_key(&(f.fn_id, ic)),
+            GetById { ic, .. } => {
+                saw_read |= match feedback {
+                    Predictions::Observed(p) => p.ic_kinds.contains_key(&(f.fn_id, ic)),
+                    Predictions::Static(_) => true,
+                }
+            }
             GetUpval { .. }
             | GetUpvals { .. }
             | GetByIdx { .. }
@@ -117,7 +122,7 @@ struct Plan<'a> {
     header: Option<usize>,
     functions: &'a [Option<FuncAnalysis>],
     records: Option<records::Records>,
-    fb: &'a PgoFeedback,
+    fb: Predictions<'a>,
     view: &'a ibex_bc::ModuleView<'a>,
     tracing: Option<usize>,
     decisions: bool,
@@ -139,7 +144,13 @@ pub(crate) fn emit(
     if ctx.fa.start != crate::analyze::Start::Entry || !ctx.fa.has_loops {
         return None;
     }
-    let (module, fb) = (module?, ctx.feedback?);
+    let module = module?;
+    let fb = if let Some(feedback) = ctx.feedback {
+        Predictions::Observed(feedback)
+    } else {
+        let plan = module.paths.as_ref().filter(|p| p.static_traversals)?;
+        Predictions::Static(&plan.graph)
+    };
     let f = module.analyses[ctx.fa.fn_id as usize].as_ref()?;
     let (code, hook, header) = generate(&module.analyses, f, fb, ctx.prefix, ctx.view)?;
     helpers.push_str(&code);
@@ -154,7 +165,7 @@ pub(crate) fn emit(
 fn generate(
     functions: &[Option<FuncAnalysis>],
     f: &FuncAnalysis,
-    feedback: &PgoFeedback,
+    feedback: Predictions<'_>,
     prefix: &str,
     view: &ibex_bc::ModuleView<'_>,
 ) -> Option<(String, String, Option<usize>)> {
@@ -169,9 +180,11 @@ fn generate(
     } else {
         None
     };
-    if !f.insts.iter().any(|i| {
-        matches!(i.op, Call1 { .. }) && feedback.mono_callee(f.fn_id, i.pc, i.len).is_some()
-    }) {
+    if !f
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, Call1 { .. }) && !feedback.targets(f, i).is_empty())
+    {
         return None;
     }
     let mut candidates: Vec<_> = functions
@@ -284,11 +297,13 @@ impl Plan<'_> {
         let Call1 { dst, callee, a0 } = i.op else {
             unreachable!()
         };
-        let targets = match self.fb.mono_callee(f.fn_id, i.pc, i.len) {
-            Some(id) if level < 2 => vec![id],
-            None if level == 1 => self.candidates.clone(),
-            _ => return "return 0;".into(),
-        };
+        if level >= 2 {
+            return "return 0;".into();
+        }
+        let mut targets = self.fb.targets(f, i);
+        if targets.is_empty() && level == 1 {
+            targets.clone_from(&self.candidates);
+        }
         let mut s = String::new();
         for id in targets {
             let Some(Some(g)) = self.functions.get(id as usize) else {

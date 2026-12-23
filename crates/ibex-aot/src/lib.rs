@@ -167,6 +167,7 @@ struct PreparedModule<'a> {
     compiled: Vec<bool>,
     analyses: Vec<Option<analyze::FuncAnalysis>>,
     paths: Option<paths::Plan>,
+    origins: program::Targets,
     #[cfg(feature="linked-regions")]
     turns: Option<linked::turns::Plan>,
     method_targets: method_targets::MethodTargets,
@@ -206,7 +207,8 @@ impl PreparedModule<'_> {
 
 fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<PreparedModule<'a>, String> {
     let view = verify_module_header(ibc_bytes).map_err(|e| e.to_string())?;
-    let paths = paths::Plan::prepare(&view, opts.pgo_feedback.as_deref())?;
+    let reach = program::Reach::selected();
+    let paths = paths::Plan::prepare(&view, opts.pgo_feedback.as_deref(), reach)?;
     let nf = view.header.num_functions;
     let mut verify_cache = VerifyCache::new(nf as usize);
     let mut upval_demands = Vec::with_capacity(nf as usize);
@@ -364,6 +366,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     Ok(PreparedModule {
         #[cfg(feature="linked-regions")]
         turns,
+        origins: reach.direct_targets(&view, paths.as_ref().map(|p| &p.graph))?,
         paths,
         regions,
         virtuals,
