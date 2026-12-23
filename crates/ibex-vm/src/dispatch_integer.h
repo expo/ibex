@@ -531,7 +531,12 @@ static __attribute__((noinline)) ShortLoop run_short_loop(
     int rel = (int8_t)ip[1];
     const uint8_t *next = ip + rel;
     if (rel >= -32) {
-        budget -= copy_byte_run(vm, cage, regs, next, ip, budget);
+        /* Most short loops copy nothing. Tell from their first operation. */
+        int8_t body = (int8_t)next[3];
+        uint8_t op = body > 0 && ip - next >= body ? next[body] : OP_RET;
+        if (op == OP_LOAD_CELL || op == OP_GET_BY_VAL || op == OP_ADD || op == OP_ADD_N ||
+            op == OP_SUB || op == OP_SUB_N)
+            budget -= copy_byte_run(vm, cage, regs, next, ip, budget);
     } else {
         unsigned slot = ((uintptr_t)ip >> 2) & 7;
         uint8_t *retry = &cache->retry_count[slot];

@@ -413,6 +413,22 @@ impl Transport {
             Self::Unix(_) => Ok(None),
         }
     }
+    // Write what the kernel takes now. The driver retries the rest and reports any error.
+    fn write_now(&self, bytes: &mut Vec<u8>) {
+        let mut sent = 0;
+        while sent < bytes.len() {
+            let result = match self {
+                Self::Tcp(s) => s.try_write(&bytes[sent..]),
+                #[cfg(unix)]
+                Self::Unix(s) => s.try_write(&bytes[sent..]),
+            };
+            match result {
+                Ok(n) if n > 0 => sent += n,
+                _ => break,
+            }
+        }
+        bytes.drain(..sent);
+    }
     async fn open(options: Connect, path: Option<String>) -> io::Result<Self> {
         if let Some(name) = path {
             if name.is_empty() || name.contains('\0') {
@@ -1233,7 +1249,7 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             Ok(Value::from_f64(connect(options, tls, path) as f64))
         }
         READ | WRITE => {
-            let cmd = if op == READ {
+            let mut cmd = if op == READ {
                 Request::Read((number(1) as usize).clamp(1, CHUNK))
             } else if arg(1).is_null() {
                 Request::Finish
@@ -1252,6 +1268,19 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 };
                 if *active || h.cancel.is_none() {
                     return false;
+                }
+                // @ref LLP 0019.003#51-duplex-tcp — a plain socket with no write
+                // outstanding needs no driver turn. Completion stays asynchronous.
+                if let Request::Write(bytes) = &mut cmd
+                    && h.movable
+                    && !bytes.is_empty()
+                    && let Some(stream) = &h.stream
+                {
+                    stream.write_now(bytes);
+                    if bytes.is_empty() {
+                        *active = h.mailbox.send(Notice::Written).is_ok();
+                        return *active;
+                    }
                 }
                 *active = h
                     .requests

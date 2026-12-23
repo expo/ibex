@@ -136,7 +136,7 @@ impl SymbolTable {
         SymbolId(id)
     }
 
-    fn pending_bytes(&self) -> usize {
+    pub(crate) fn pending_bytes(&self) -> usize {
         self.tracked_bytes.saturating_sub(self.charged_bytes)
     }
 
