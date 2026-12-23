@@ -867,7 +867,13 @@ fn get_prop_result_with_getter(
                     return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
                 }
             }
-            let synth = if props.is_null() && hdr.kind() == Some(CellKind::WeakMap) && proto == vm.roots.intrinsics.weakmap_proto { crate::abi::SYNTH_SHAPE_WEAKMAP } else { 0 };
+            // In lockstep with C, where WEAKSET_KEY names the prototype.
+            let synth = match hdr.kind() {
+                _ if !props.is_null() || proto.is_null() => 0,
+                Some(CellKind::WeakMap) if proto == vm.roots.intrinsics.weakmap_proto => crate::abi::SYNTH_SHAPE_WEAKMAP,
+                Some(CellKind::WeakSet) if proto.raw() < 0x3fff_ff00 => 0xc000_0003 | proto.raw(),
+                _ => 0,
+            };
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakRef) => {

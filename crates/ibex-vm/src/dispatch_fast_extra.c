@@ -44,9 +44,11 @@ int ibex_try_call_coll_obj_fast(
     uint32_t kptr = (uint32_t)slow_args[0];
     uint32_t ksv = kptr; /* SmallValue for PTAG_OBJECT is ptr.raw() (low 3 bits == 0) */
 
-    if (bid == BID_MAP_GET || bid == BID_MAP_HAS || bid == BID_SET_HAS || bid == BID_WEAKMAP_GET || bid == BID_WEAKMAP_HAS) {
-        /* Map.get(211)/has(213), Set.has(222), WeakMap.get(231)/has(233) */
-        uint32_t exp_kind = (bid == BID_SET_HAS) ? CELL_SET : ((bid >= BID_WEAKMAP_GET) ? CELL_WEAKMAP : CELL_MAP);
+    if (bid == BID_MAP_GET || bid == BID_MAP_HAS || bid == BID_SET_HAS || bid == BID_WEAKMAP_GET || bid == BID_WEAKMAP_HAS
+        || bid == BID_WEAKSET_HAS) {
+        /* Map.get(211)/has(213), Set.has(222), WeakMap.get(231)/has(233), WeakSet.has(237) */
+        uint32_t exp_kind = (bid == BID_SET_HAS) ? CELL_SET : (bid == BID_WEAKSET_HAS) ? CELL_WEAKSET
+            : ((bid >= BID_WEAKMAP_GET) ? CELL_WEAKMAP : CELL_MAP);
         if (__builtin_expect(ck != exp_kind || (cmeta >> 16) != 0u, 0)) return 0;
         int is_get = (bid == BID_MAP_GET || bid == BID_WEAKMAP_GET);
         if (clive == 0u) {
@@ -63,7 +65,7 @@ int ibex_try_call_coll_obj_fast(
         uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
         if (__builtin_expect(elen > ecap, 0)) return 0;
         const uint32_t *eslots = (const uint32_t *)(ent + 16);
-        uint32_t stride = (bid == BID_SET_HAS) ? 1u : 2u;
+        uint32_t stride = (bid == BID_SET_HAS || bid == BID_WEAKSET_HAS) ? 1u : 2u;
         if (ht_off != 0u) {
             uint32_t kh = mix32_coll(kptr >> 3);
             const uint8_t *ht = cage + ht_off;
@@ -1145,7 +1147,7 @@ int ibex_try_call_extra_fast(
         }
         return 0;
     }
-    if (bid >= BID_WEAKMAP_GET && bid <= BID_WEAKMAP_HAS) {
+    if ((bid >= BID_WEAKMAP_GET && bid <= BID_WEAKMAP_HAS) || bid == BID_WEAKSET_HAS) {
         return ibex_try_call_coll_obj_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     return 0;

@@ -155,6 +155,8 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     } else if (ck == CELL_WEAKMAP) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
+    } else if (ck == CELL_WEAKSET) {
+        if (rd_u32(obj + 16) == 0u) synth = WEAKSET_KEY(rd_u32(obj + 8));
     } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props != 0u) {
@@ -851,13 +853,17 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 /* A zero this allocates the instance. */
 #define TRY_MODULE_CONSTRUCT(target_, this_, args_, argc_, spread_) \
     TRY_MODULE(ibex_try_module_construct(vm, cage, fp, (target_), (this_), (args_), (argc_), (spread_), &_mb, &_mres))
-#define TRY_MODULE(enter_) \
+/* An assignment keeps its own value, not the setter's result. */
+#define TRY_MODULE_SETTER(target_, this_, value_) \
+    TRY_MODULE_THEN(ibex_try_module_call(vm, cage, fp, (target_), (this_), (value_), 1u, 0, &_mb, &_mres), (void)_mres)
+#define TRY_MODULE(enter_) TRY_MODULE_THEN(enter_, regs[slow_dst] = _mres)
+#define TRY_MODULE_THEN(enter_, store_) \
     do { \
         uint64_t _mres; uint32_t _mb = budget; \
         vm->cur_ip = ip; \
         int _mk = (enter_); \
         budget = _mb; cage = vm->cage_base; \
-        if (__builtin_expect(_mk == 1, 1)) { regs[slow_dst] = _mres; NEXT_AT(slow_ret_ip); } \
+        if (__builtin_expect(_mk == 1, 1)) { store_; NEXT_AT(slow_ret_ip); } \
         if (_mk == 2) { \
             if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception); \
             return vm->status; \

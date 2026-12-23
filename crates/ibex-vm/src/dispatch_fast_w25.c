@@ -1289,6 +1289,8 @@ int ibex_pic_get_obj_non_obj_ool(
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
+    } else if (kind == CELL_WEAKSET) {
+        if (rd_u32(obj + 16) == 0u) synth = WEAKSET_KEY(rd_u32(obj + 8));
     } else if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
         uint32_t ab_off, props;
         memcpy(&ab_off, obj + 8, 4);

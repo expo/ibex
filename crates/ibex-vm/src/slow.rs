@@ -960,6 +960,14 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
     res.raw()
 }
 
+// @ref LLP 0007.017#23-dict-shape-getbyidputbyid-numeric-objnum-by_val--symbol-op_put_by_val-shapers-slowrs-pic_cachers-dispatch_objincc-dispatchc-emit_icrs —
+// a call reads its method from the same table as an ordinary property read.
+fn record_dict_method(vm: &mut Vm, obj: u64, mod_str_id: u32, atom: u32, pic: *mut Pic4) {
+    if vm.state.status == DISPATCH_OK {
+        crate::fast_paths::record_dict_get_by_id(vm, obj, mod_str_id, atom, pic);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     state: *mut VmState,
@@ -990,15 +998,23 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
         return Value::UNDEFINED.raw();
     };
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
-    if pic_ref.as_ref().is_some_and(|p| p.entries[3].shape_id != 0) {
+    if pic_ref.as_ref().is_some_and(|p| {
+        p.entries[3].shape_id != 0
+            && (p.entries[3].shape_id != crate::fast_paths::PIC_DICT_SENTINEL_SHAPE
+                || p.entries[2].shape_id != 0)
+    }) {
         let mut tmp_pic = Pic4::default();
         let res = get_prop_with_ic(scope.vm(), obj, atom, Some(&mut tmp_pic));
         crate::pic_cache::refresh_full_pic_and_mega_get(scope.vm(), pic_ref, mod_str_id, tmp_pic.entries[0]);
-        unsafe { *obj_io = scope.get(h_obj).raw(); }
+        let live = scope.get(h_obj).raw();
+        unsafe { *obj_io = live; }
+        record_dict_method(scope.vm(), live, mod_str_id, atom, pic);
         return res.raw();
     }
     let res = get_prop_with_ic(scope.vm(), obj, atom, pic_ref);
-    unsafe { *obj_io = scope.get(h_obj).raw(); }
+    let live = scope.get(h_obj).raw();
+    unsafe { *obj_io = live; }
+    record_dict_method(scope.vm(), live, mod_str_id, atom, pic);
     res.raw()
 }
 

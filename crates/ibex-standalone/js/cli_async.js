@@ -219,7 +219,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#61-native-addons — a native context retains its resource
   // and creation-time stores. An unscoped callback starts with empty stores.
-  const destroyed = [];
+  const destroyed = handle.destroyQueue = [];
   const unscoped = resource => ({id:0, trigger:0, resource, stores:new Map()});
   ctx.nativeAsync = {
     init(name,resource) {

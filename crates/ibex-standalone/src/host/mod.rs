@@ -473,10 +473,12 @@ impl CliHostHandle {
     /// @ref LLP 0019.003#4-scheduling — each host callback ends a turn. A promise
     /// reaction can enqueue ticks, and those ticks can in turn schedule more jobs.
     pub fn drain_jobs(&self, vm: &mut Vm) -> Result<(), VmError> {
-        self.call_hook(vm, "drainTicks", &[])?;
+        self.drain_ticks(vm)?;
         loop {
             vm.drain_microtasks()?;
-            if self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true) {
+            if (self.has_queued(vm, "tickQueue") || self.has_queued(vm, "destroyQueue"))
+                && self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true)
+            {
                 continue;
             }
             // A tick can still attach a catch. After each batch of reports
@@ -491,8 +493,25 @@ impl CliHostHandle {
                 vm.finish_gc_job();
                 return Ok(());
             }
+            self.drain_ticks(vm)?;
+        }
+    }
+
+    fn drain_ticks(&self, vm: &mut Vm) -> Result<(), VmError> {
+        if self.has_queued(vm, "tickQueue") {
             self.call_hook(vm, "drainTicks", &[])?;
         }
+        Ok(())
+    }
+
+    /// Whether the shim's array under this name has an entry.
+    // @ref LLP 0019.003#4-scheduling — most checkpoints find both queues empty.
+    // Entering the interpreter only to learn that costs more than the check.
+    fn has_queued(&self, vm: &mut Vm, name: &str) -> bool {
+        let handle = vm.root_at(self.root_idx);
+        let atom = vm.roots.atoms.intern(name);
+        let queue = get_prop_by_atom(vm, handle, atom);
+        queue.as_ptr().is_some_and(|ptr| queue.is_object() && ibex_vm::array::array_len(vm, ptr) != 0)
     }
 
     /// Inline entries lack the source loader that normally installs execArgv.

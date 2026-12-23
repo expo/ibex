@@ -119,6 +119,8 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define SYNTH_SHAPE_TYPED_ARRAY 0xffffff08u
 #define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
 #define SYNTH_SHAPE_WEAKMAP 0xffffff0au
+/* A weak set always names its prototype, as a Map or Set subclass does. Tag 3. */
+#define WEAKSET_KEY(proto) ((proto) != 0u && (proto) < 0x3fffff00u ? (0xc0000003u | (proto)) : 0u)
 #define SYNTH_SHAPE_NUMBER  0xffffff0bu
 /* @ref LLP 0007.021#23-op_put_by_val-overflow-fix-mapset-subclass-synthetic-pics--4k-by_val_get-dispatch_objincc-dispatch_abih-dispatchc-objectrs-pic_cachers-abirs-vmrs —
  * a typed array subclass (every Buffer) gets its own key, tag 2, after Map (0)
@@ -181,6 +183,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define CELL_MAP            16u
 #define CELL_SET            17u
 #define CELL_WEAKMAP        18u
+#define CELL_WEAKSET        19u
 #define CELL_REGEXP         20u
 #define CELL_PROXY          21u
 #define CELL_STRING_SLICE   23u
@@ -441,6 +444,7 @@ _Static_assert(sizeof(IbexRelativeProof) == 24 * sizeof(uint32_t), "VmState rela
 #define BID_WEAKMAP_GET             231u
 #define BID_WEAKMAP_SET             232u
 #define BID_WEAKMAP_HAS             233u
+#define BID_WEAKSET_HAS             237u
 #define BID_SYMBOL_FOR              241u
 #define BID_REFLECT_GET             250u
 #define BID_REFLECT_APPLY           254u

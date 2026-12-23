@@ -229,6 +229,7 @@ L_call_setter_slow: {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
         NEXT_AT(scode);
     }
+    TRY_MODULE_SETTER(slow_callee, slow_this, slow_abuf);
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint16_t satom = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
     uint8_t sic = (*ip == OP_PUT_BY_ID8) ? ip[4] : ip[5];

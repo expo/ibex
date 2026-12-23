@@ -1245,7 +1245,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     const outer = tracker?.begin();
     while (ticks.length !== 0) {
       const batch = ticks;
-      ticks = [];
+      ticks = handle.tickQueue = [];
       for (let i = 0; i < batch.length; i++) {
         const tick = batch[i];
         if (typeof tick === "function") {
@@ -1472,7 +1472,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     onStdinChunk:turn(onStdinChunk), onStdinEof:turn(onStdinEof),
     onChildEvent:turn(onChildEvent), onSignal:turn(onSignal),
     onBeforeExit:turn(onBeforeExit), onExit, failureCode:1,
-    refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
+    refreshRuntime, getExitCode, drainTicks, tickQueue:ticks, onEntryException, watchEntry,
     _ctx: {
       trackTicks(value) { tracker = value; },
       followDirectory() { proc.cwd = () => host.cwd(); },

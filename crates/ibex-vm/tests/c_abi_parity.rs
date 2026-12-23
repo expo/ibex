@@ -744,6 +744,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_WEAKMAP_GET", BuiltinId::WeakMapGet as u32),
         ("BID_WEAKMAP_SET", BuiltinId::WeakMapSet as u32),
         ("BID_WEAKMAP_HAS", BuiltinId::WeakMapHas as u32),
+        ("BID_WEAKSET_HAS", BuiltinId::WeakSetHas as u32),
         ("BID_SYMBOL_FOR", BuiltinId::SymbolFor as u32),
         ("BID_REFLECT_GET", BuiltinId::ReflectGet as u32),
         ("BID_REFLECT_APPLY", BuiltinId::ReflectApply as u32),
