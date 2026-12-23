@@ -813,12 +813,12 @@ async fn handle_hyper_request(
     match response {
         Ok(out_resp) => {
             cancel_guard.armed = false;
-            if out_resp.exhausted
-                && let Some(c) = connection
-            {
-                c.mark_exhausted();
+            let exhausted = out_resp.exhausted;
+            let mut reply = build_hyper_response(out_resp, cfg.node_http);
+            if exhausted {
+                reply.extensions_mut().insert(response::Exhausted);
             }
-            Ok(build_hyper_response(out_resp, cfg.node_http))
+            Ok(reply)
         }
         Err(_) => {
             cancel_guard.armed = false;
