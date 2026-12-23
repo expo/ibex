@@ -237,7 +237,9 @@ function walk(n,trigger){
 }
 const x={touch,cold,walk,count:0}
 console.log("first",x.walk(4,-1),x.walk(5,-1),x.count)
-x.cold=function(i){ console.log("other",i,this.count); return 7 }
+// Keep the replacement outside the static set of closure origins.
+// The loop must check the previously predicted target when first used.
+x.cold=[function(i){ console.log("other",i,this.count); return 7 }].pop()
 console.log("mid",x.walk(4,2),x.count)
 Object.defineProperty(x,"cold",{get(){console.log("getter",this.count);throw "halt"}})
 try{x.walk(4,1)}catch(e){console.log(e,x.count)}
@@ -246,10 +248,12 @@ try{x.walk(4,1)}catch(e){console.log(e,x.count)}
     .unwrap();
     // Leave the outer calls unsampled. The two loop sites should
     // look hot relative to the number of entries into walk.
-    profile(&dir, Some("walk"));
     let control = compile(&dir, "empty");
-    let modes = ["check-index", "check-demand"];
+    let modes = ["check-static-demand", "check-index", "check-demand"];
     for mode in modes {
+        if mode == "check-index" {
+            profile(&dir, Some("walk"));
+        }
         assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
         let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert_eq!(c.matches("ib4_bind_method(vm,layout,").count(), 2);
@@ -258,6 +262,7 @@ try{x.walk(4,1)}catch(e){console.log(e,x.count)}
             if mode == "check-index" { 2 } else { 0 }
         );
     }
+    check_entry(&dir, "check-static-demand");
     check_entry(&dir, "check-demand");
     compare_budgets(&dir, &modes, |log| {
         assert_eq!(

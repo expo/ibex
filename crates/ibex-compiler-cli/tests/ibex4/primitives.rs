@@ -244,7 +244,15 @@ pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
     cmd.env_remove("IBEX_AOT_IBEX4_LENGTHS");
     cmd.env_remove("IBEX_AOT_IBEX4_METHOD_GUARDS");
     cmd.env_remove("IBEX_AOT_IBEX4_CURSOR");
-    if mode == "check-static-cursor" {
+    if matches!(mode, "check-static-demand" | "check-static-length") {
+        cmd.env("IBEX_AOT_IBEX4_REACH", "loops");
+        if mode == "check-static-length" {
+            cmd.env("IBEX_AOT_IBEX4_LENGTHS", "static");
+        } else {
+            cmd.env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
+        }
+        "check-index"
+    } else if mode == "check-static-cursor" {
         cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
             .env("IBEX_AOT_IBEX4_CURSOR", "static");
         "check-change"

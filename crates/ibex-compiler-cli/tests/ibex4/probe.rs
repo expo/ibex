@@ -18,7 +18,10 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         &code[start..=start + code[start..].find(';').unwrap()]
     } else if mode == "scan" {
         "if (_n) {"
-    } else if mode == "check-demand" {
+    } else if mode == "check-static-length" {
+        let pos = code.find("if(ib4_bound_length(").expect("bound getter");
+        &code[pos..=pos + code[pos..].find('{').unwrap()]
+    } else if matches!(mode, "check-demand" | "check-static-demand") {
         "cv=PTAG_OBJECT|layout->methods[0].closure;"
     } else if matches!(mode, "check-index" | "check-producer") {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
