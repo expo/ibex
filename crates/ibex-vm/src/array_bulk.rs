@@ -4,7 +4,7 @@
 //! below its length, so no script can observe the order of the moves.
 //! @ref LLP 0024.001#21-full-chain-validated-epoch-guard-in-vmstate-iter_proto_clean_epoch — the same storage checks as direct iteration
 
-use crate::array::{array_len, array_push};
+use crate::array::{MAX_DENSE_ARRAY_CAP, array_len, array_push};
 use crate::pic_cache::{refresh_array_push_clean_epoch, try_fast_array_slice};
 use crate::vm::Vm;
 use ibex_heap::{
@@ -103,7 +103,7 @@ fn insert(vm: &mut Vm, this: Value, start: usize, args: &[Value]) -> Result<(), 
 pub(crate) fn unshift(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Option<Value>, Value> {
     let Some((ptr, _)) = plain(vm, this) else { return Ok(None) };
     let len = array_len(vm, ptr);
-    if len + args.len() >= u32::MAX as usize {
+    if len + args.len() > MAX_DENSE_ARRAY_CAP {
         return Ok(None);
     }
     charge(vm, len)?;
@@ -122,7 +122,7 @@ pub(crate) fn splice(
     let Some((ptr, _)) = plain(vm, this) else { return Ok(None) };
     let (len, start, count) = (array_len(vm, ptr), start as usize, count as usize);
     // Converting the arguments can run script that shortens the array.
-    if start + count > len || len + items.len() >= u32::MAX as usize {
+    if start + count > len || len + items.len() > MAX_DENSE_ARRAY_CAP {
         return Ok(None);
     }
     charge(vm, len - start)?;

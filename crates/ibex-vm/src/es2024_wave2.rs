@@ -799,7 +799,7 @@ pub(crate) fn builtin_array_from_es2024(
         && this_val == Value::from_object(vm.roots.intrinsics.array_ctor)
         && let Some(out) = crate::direct_iter::to_array(vm, items)
     {
-        return out.map_err(|_| vm.make_range_error("Out of memory"));
+        return out;
     }
     let mut scope = vm.root_scope();
     let h_ctor = scope.root(this_val);

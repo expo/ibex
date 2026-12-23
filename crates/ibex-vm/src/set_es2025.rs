@@ -145,7 +145,8 @@ fn other_has(vm: &mut Vm, r_has: usize, r_other: usize, elem: Value) -> Result<b
     if is_intrinsic_native(vm, has, BuiltinId::SetHas)
         && let Ok(set) = require_set_ptr(vm, other)
     {
-        return Ok(set_has(vm, set, elem));
+        // A collection can move object keys, which leaves their hash table stale.
+        return Ok(crate::collection_hash::set_has_refresh(vm, set, elem));
     }
     let found = vm.call_value(has, other, &[elem])?;
     Ok(unsafe { value_to_bool(vm.heap.cage_base(), found) })
@@ -173,6 +174,9 @@ fn next_set_cursor_elem(vm: &mut Vm, cursor: &ActiveCollCursor) -> Result<Option
             *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i)
         };
         cursor.set_idx(vm, entry_idx + 1);
+        if i & 1023 == 1023 && vm.charge_runtime_fuel(1024).is_err() {
+            return Err(Value::UNDEFINED);
+        }
         if sv != SmallValue::EMPTY {
             return Ok(Some(vm.unpack_small_value(sv)));
         }

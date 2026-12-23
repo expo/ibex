@@ -81,8 +81,10 @@ impl ForkMerge {
 
     /// Move the pools of the function ending at `end` into `module` and renumber its code.
     /// Returns false when an id crossed the 16-bit limit that instruction selection
-    /// depends on. The caller must then emit that function again into `module`.
+    /// depends on. The caller must then emit that function again into `module`, which
+    /// keeps none of its templates.
     pub fn merge(&mut self, module: &mut ModuleBuilder, function: &mut FuncBuild, end: ForkMark) -> bool {
+        let templates = (module.obj_tmpls.len(), module.arr_tmpls.len());
         let mut same = end.strings <= NARROW;
         for string in &self.fork.strings[self.at.strings..end.strings] {
             self.strings.push(module.intern_pooled(string));
@@ -109,7 +111,12 @@ impl ForkMerge {
         }
         self.at = end;
         function.name_str = strings[function.name_str as usize];
-        same && self.renumber(&mut function.code)
+        let merged = same && self.renumber(&mut function.code);
+        if !merged {
+            module.obj_tmpls.truncate(templates.0);
+            module.arr_tmpls.truncate(templates.1);
+        }
+        merged
     }
 
     fn renumber(&self, code: &mut [u8]) -> bool {

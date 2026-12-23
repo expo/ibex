@@ -158,6 +158,26 @@ fn array_span(vm: &mut Vm, ptr: HeapPtr32, first: usize) -> Option<Span> {
     Some(span)
 }
 
+/// Charge whole blocks, as the protocol does: a short grant must not repeat a small call forever.
+fn charge(vm: &mut Vm, units: usize) -> Result<(), Value> {
+    if units >= 1024 {
+        vm.charge_runtime_fuel(units as u64 & !1023).map_err(|_| Value::UNDEFINED)?;
+    }
+    Ok(())
+}
+
+/// Charge for reading `src` directly, or return `None` if it needs the protocol.
+pub(crate) fn charge_source(vm: &mut Vm, src: Value) -> Option<Result<(), Value>> {
+    let units = match numbers(vm, src) {
+        Some(len) => len,
+        None => {
+            let span = find(vm, src)?;
+            span.end.saturating_sub(span.first) / span.stride()
+        }
+    };
+    Some(charge(vm, units))
+}
+
 /// Append what iterating the root `src` yields to the array at the root `dst`.
 /// Return `None`, with both unchanged, when the caller must run the protocol.
 pub(crate) fn append(vm: &mut Vm, dst: usize, src: usize) -> Option<Result<(), OutOfMemory>> {
@@ -183,9 +203,9 @@ pub(crate) fn append(vm: &mut Vm, dst: usize, src: usize) -> Option<Result<(), O
 }
 
 /// `Array.from(src)` for a source that needs no protocol.
-pub(crate) fn to_array(vm: &mut Vm, src: Value) -> Option<Result<Value, OutOfMemory>> {
-    if numbers(vm, src).is_none() {
-        find(vm, src)?;
+pub(crate) fn to_array(vm: &mut Vm, src: Value) -> Option<Result<Value, Value>> {
+    if let Err(stopped) = charge_source(vm, src)? {
+        return Some(Err(stopped));
     }
     let saved = vm.push_root(src);
     let out = alloc_array(vm, 0, ElementsKind::PackedValues);
@@ -194,7 +214,7 @@ pub(crate) fn to_array(vm: &mut Vm, src: Value) -> Option<Result<Value, OutOfMem
         append(vm, dst, saved).unwrap_or(Err(OutOfMemory)).map(|()| vm.root_at(dst))
     });
     vm.pop_roots(saved);
-    Some(out)
+    Some(out.map_err(|_| vm.make_range_error("Out of memory")))
 }
 
 /// Copy a source's slots. A Map's entries become alternating keys and values.
@@ -313,7 +333,8 @@ fn append_pairs(vm: &mut Vm, dst: usize, src: usize) -> Result<(), OutOfMemory> 
 }
 
 /// Copy one of a collection's storage cells, sized to what it holds.
-fn copy_cell(vm: &mut Vm, src: usize, pick: fn(&CollectionCell) -> HeapPtr32) -> Result<HeapPtr32, OutOfMemory> {
+/// `pad` is the cell's own: a hash table counts its used buckets there.
+fn copy_cell(vm: &mut Vm, src: usize, pick: fn(&CollectionCell) -> HeapPtr32, table: bool) -> Result<HeapPtr32, OutOfMemory> {
     // SAFETY: src roots a collection whose picked cell is a live SmallValueArray.
     let find = |vm: &Vm| unsafe {
         let from = pick(&*vm.heap.ptr_to_raw(vm.root_at(src).as_ptr().unwrap()).cast::<CollectionCell>());
@@ -328,7 +349,7 @@ fn copy_cell(vm: &mut Vm, src: usize, pick: fn(&CollectionCell) -> HeapPtr32) ->
         let cell = vm.heap.ptr_to_raw(fresh).cast::<SmallValueArrayCell>();
         (*cell).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
         (*cell).len = len;
-        (*cell).pad = 0;
+        (*cell).pad = if table { (*from).pad } else { 0 };
         let slots = core::slice::from_raw_parts_mut(cell.add(1).cast::<SmallValue>(), cap as usize);
         slots.fill(SmallValue::EMPTY);
         core::ptr::copy_nonoverlapping(from.add(1).cast::<SmallValue>(), slots.as_mut_ptr(), len as usize);
@@ -347,18 +368,15 @@ pub(crate) fn copy_collection(vm: &mut Vm, dst: usize, src: usize) -> Result<(),
         (cell.header, cell.entries, cell.hash_table, cell.pad)
     };
     let (_, entries, table, _) = read(vm, src);
-    let units = unsafe { initialized(vm, entries) } as u64;
-    if units >= 1024 && vm.charge_runtime_fuel(units & !1023).is_err() {
-        return Err(Value::UNDEFINED);
-    }
+    charge(vm, unsafe { initialized(vm, entries) })?;
     if entries.is_null() {
         return Ok(());
     }
     let saved = vm.roots.handles.len();
     let result = (|| {
-        let cell = copy_cell(vm, src, |c| c.entries)?;
+        let cell = copy_cell(vm, src, |c| c.entries, false)?;
         let entries = vm.push_root(Value::from_cell(cell));
-        let table = if table.is_null() { HeapPtr32::NULL } else { copy_cell(vm, src, |c| c.hash_table)? };
+        let table = if table.is_null() { HeapPtr32::NULL } else { copy_cell(vm, src, |c| c.hash_table, true)? };
         let entries = vm.root_at(entries).as_ptr().unwrap();
         // Object keys hash by address. A collection since `pad` was stamped leaves both tables stale.
         let (header, _, _, pad) = read(vm, src);
@@ -384,6 +402,11 @@ pub(crate) fn copy_collection(vm: &mut Vm, dst: usize, src: usize) -> Result<(),
 /// has checked that `set` or `add` is the original.
 pub(crate) fn fill(vm: &mut Vm, target: usize, src: usize, is_map: bool) -> Option<Result<(), Value>> {
     let source = vm.root_at(src);
+    let same = Some(if is_map { CellKind::Map } else { CellKind::Set });
+    // A script can give a weak collection the strong one's adder, which must reject it.
+    if header(vm, vm.root_at(target).as_ptr()?).kind() != same {
+        return None;
+    }
     let span = find(vm, source)?;
     let from_map = span.kind == IterKind::MapEntries;
     if is_map && !from_map && !all_pairs(vm, span) || !is_map && from_map {
@@ -391,13 +414,10 @@ pub(crate) fn fill(vm: &mut Vm, target: usize, src: usize, is_map: bool) -> Opti
     }
     // A mostly deleted source is smaller entry by entry.
     let hdr = header(vm, source.as_ptr()?);
-    let same = Some(if is_map { CellKind::Map } else { CellKind::Set });
     if hdr.kind() == same && hdr.extra as usize * span.stride() * 2 >= span.end {
         return Some(copy_collection(vm, target, src));
     }
-    let units = (span.end.saturating_sub(span.first) / span.stride()) as u64;
-    // Charge whole blocks, as the protocol does: a short grant must not repeat a small call forever.
-    if units >= 1024 && vm.charge_runtime_fuel(units & !1023).is_err() {
+    if charge(vm, span.end.saturating_sub(span.first) / span.stride()).is_err() {
         return Some(Err(Value::UNDEFINED));
     }
     let result = fill_from(vm, target, src, is_map, from_map);

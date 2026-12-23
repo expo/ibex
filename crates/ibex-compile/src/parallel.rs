@@ -132,7 +132,12 @@ impl Lowered {
         for _ in 0..added.arrays {
             pools.array()?;
         }
-        Ok(merge.merge(module, &mut function, end).then_some((function, lines)))
+        if merge.merge(module, &mut function, end) {
+            return Ok(Some((function, lines)));
+        }
+        // Emitting the function again adds its templates again.
+        pools.remove_templates(added.objects, added.arrays);
+        Ok(None)
     }
 }
 
@@ -191,6 +196,20 @@ mod tests {
     #[test]
     fn merged_functions_match_serial_lowering() {
         same(&source(3)).unwrap();
+    }
+
+    #[test]
+    fn a_function_lowered_again_counts_its_templates_once() {
+        // Every worker starts past the 16-bit string limit, so every function is redone.
+        let mut out = String::from("const names = [");
+        (0..70_000).for_each(|i| write!(out, "'v{i}',").unwrap());
+        out.push_str("];\n");
+        for i in 0..2000 {
+            write!(out, "export function f{i}() {{ return [").unwrap();
+            (0..20).for_each(|j| write!(out, "{{ a: {j} }},").unwrap());
+            out.push_str("]; }\n");
+        }
+        same(&out).unwrap();
     }
 
     #[test]

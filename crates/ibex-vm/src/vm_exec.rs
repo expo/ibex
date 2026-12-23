@@ -266,6 +266,7 @@ impl Vm {
             || prev_active + 1 >= self.roots.frames.len()
             // Each host-to-JS entry consumes native stack, unlike JS frame pushes.
             || self.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
+            || self.nested_rust_depth >= Self::SPREAD_STACK_GUARD.1 && self.native_stack_low() == Some(true)
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
             self.roots.pending_exception = err;

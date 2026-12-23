@@ -249,6 +249,36 @@ impl StandaloneResolver {
     }
 }
 
+/// Which build runs, for entries that stay on this machine. Every launch needs it, and
+/// hashing the whole executable costs more than starting a small program.
+#[cfg(target_os = "macos")]
+fn host_identity() -> Option<Digest> {
+    // The linker's image ID needs no file read.
+    leaf_cache::exe_fingerprint()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_identity() -> Option<Digest> {
+    let exe = std::env::current_exe().ok()?;
+    let file = std::fs::metadata(&exe).ok()?;
+    let mut h = Sha256Hasher::new();
+    h.update_field(b"file-id");
+    h.update_field(env!("CARGO_PKG_VERSION").as_bytes());
+    h.update_field(exe.to_str()?.as_bytes());
+    h.update(&file.len().to_le_bytes());
+    let modified = file.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    h.update(&modified.as_nanos().to_le_bytes());
+    #[cfg(unix)]
+    {
+        // Replacing the file changes one of these even when its other times are kept.
+        use std::os::unix::fs::MetadataExt;
+        for part in [file.dev() as i64, file.ino() as i64, file.ctime(), file.ctime_nsec()] {
+            h.update(&part.to_le_bytes());
+        }
+    }
+    Some(h.finalize())
+}
+
 struct Pending {
     path: String,
     payload: Vec<u8>,
@@ -323,7 +353,7 @@ impl CompileCache {
         }
         let mut h = Sha256Hasher::new();
         h.update_field(b"ibex/node/compile-cache");
-        h.update(&leaf_cache::exe_fingerprint()?);
+        h.update(&if self.host { host_identity() } else { leaf_cache::exe_fingerprint() }?);
         // Match a move only if entry and cache keep their relative layout.
         // Hooks own their module identifiers and may use arbitrary URLs.
         let root = if self.portable && matches!(resolver.mode, super::GraphMode::Runtime { .. }) {
@@ -366,6 +396,11 @@ impl CompileCache {
         StandaloneResolver,
         Result<Vec<u8>, ibex_compile::CompileError>,
     ) {
+        // A restricted guest's hooks make up module text, which it may not have the right to store.
+        let invented = matches!(resolver.mode, super::GraphMode::Hooks(_));
+        if self.host && invented && crate::capabilities::restricted() {
+            return resolver.compile(opts);
+        }
         let Some((key, root)) = self.key(&resolver, opts) else {
             return resolver.compile(opts);
         };

@@ -291,6 +291,7 @@ fn fast_paths_match_the_paths_they_replace() {
         "iterator-helpers.mjs",
         "iterators-and-copies.mjs",
         "json-indent.mjs",
+        "native-limits.mjs",
         "object-spread.mjs",
         "sloppy-stores.cjs",
         "typed-array-copies.mjs",

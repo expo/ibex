@@ -1160,6 +1160,36 @@ fn cached_code_never_widens_a_grant() {
     assert_eq!(ok(run(&["--allow-all", "app.mjs"])), "edited\n");
 }
 
+// @ref LLP 0019.004#5-where-to-enforce — hooks and data URLs let a guest make up
+// module text. Without a write grant, none of it may reach the disk.
+#[test]
+fn a_guest_cannot_store_its_own_text_in_the_launcher_cache() {
+    let (d, cache) = (tempdir().unwrap(), tempdir().unwrap());
+    write(
+        &d,
+        "app.mjs",
+        r#"import { registerHooks } from 'node:module';
+const text = i => `export default ${i};\n// MARKER ${'x'.repeat(20_000)}`;
+registerHooks({
+  resolve: (s, c, next) => s.startsWith('made:') ? { url: s, format: 'module', shortCircuit: true } : next(s, c),
+  load: (u, c, next) => u.startsWith('made:') ? { format: 'module', source: text(u.slice(5)), shortCircuit: true } : next(u, c),
+});
+let sum = 0;
+for (let i = 1; i < 4; i++) sum += (await import('made:' + i)).default;
+sum += (await import('data:text/javascript,' + encodeURIComponent(text(4)))).default;
+console.log(sum);"#,
+    );
+    let run = |args: &[&str]| {
+        let mut cmd = launch(&d);
+        cmd.env("IBEX_LEAF_CACHE_DIR", cache.path())
+            .env_remove("NODE_DISABLE_COMPILE_CACHE")
+            .env_remove("NODE_COMPILE_CACHE");
+        ok(cmd.args(args).arg("app.mjs").output().unwrap())
+    };
+    assert_eq!(run(&["--allow-import=./"]), "10\n");
+    assert!(cached(&cache).is_empty());
+}
+
 // @ref LLP 0019.004#5-where-to-enforce — the launcher owns this cache. A
 // guest cannot see it, move it or turn it on for itself.
 #[test]

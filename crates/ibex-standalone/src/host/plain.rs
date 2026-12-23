@@ -34,7 +34,11 @@ struct Walk {
     /// A root holding the runtime's own Date.prototype, which the shim passes to a copy.
     date_proto: usize,
     steps: u64,
+    stopped: bool,
 }
+
+/// How many steps to compare before polling for a stop.
+const POLL: u64 = 1 << 16;
 
 fn header(vm: &Vm, ptr: HeapPtr32) -> CellHeader {
     // SAFETY: the callers hold a live object and copy its header before any allocation.
@@ -123,8 +127,17 @@ impl Walk {
         false
     }
 
-    fn equal(&mut self, vm: &Vm, a: Value, b: Value, path: &mut Vec<Value>) -> Option<bool> {
+    /// Shared references are compared once per path to them, so this can take
+    /// exponential time. It allocates nothing in the VM's heap.
+    fn equal(&mut self, vm: &mut Vm, a: Value, b: Value, path: &mut Vec<Value>) -> Option<bool> {
         self.steps += 1;
+        if self.steps >= POLL {
+            self.stopped = vm.charge_runtime_fuel(self.steps / 16).is_err();
+            self.steps = 0;
+            if self.stopped {
+                return None;
+            }
+        }
         if !a.is_object() || !b.is_object() {
             return Some(same_value(vm, a, b));
         }
@@ -152,7 +165,8 @@ impl Walk {
                     return Some(false);
                 }
                 for i in 0..len {
-                    if !self.equal(vm, array_get(vm, pa, i), array_get(vm, pb, i), path)? {
+                    let (x, y) = (array_get(vm, pa, i), array_get(vm, pb, i));
+                    if !self.equal(vm, x, y, path)? {
                         return Some(false);
                     }
                 }
@@ -349,8 +363,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
     let mut walk = Walk::default();
     let result = if op == EQUAL {
         let second = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        walk.equal(vm, first, second, &mut Vec::new())
-            .map_or(Value::UNDEFINED, Value::from_bool)
+        let equal = walk.equal(vm, first, second, &mut Vec::new());
+        if walk.stopped {
+            return Err(Value::UNDEFINED);
+        }
+        equal.map_or(Value::UNDEFINED, Value::from_bool)
     } else if walk.is_tree(vm, first, &mut Default::default(), 0) {
         let roots = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
         walk.date_proto = roots;

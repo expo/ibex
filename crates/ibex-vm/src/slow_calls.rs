@@ -236,6 +236,7 @@ unsafe extern "C" fn ibex_enter_module(
         || vm.heap.gc_stress
         || vm.memory_exhausted()
         || vm.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
+        || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1 && vm.native_stack_low() == Some(true)
     {
         return core::ptr::null();
     }
@@ -1227,15 +1228,23 @@ impl Vm {
 // @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
 // boundaries. The depth includes unrelated Rust callbacks too. Only hosts
 // that can verify native headroom may go beyond the conservative fallback.
+impl Vm {
+    /// Whether this thread's native stack is nearly used up, if the host can tell.
+    /// Otherwise only the fixed limits apply.
+    #[inline]
+    pub(crate) fn native_stack_low(&self) -> Option<bool> {
+        #[cfg(feature = "host-source-text")]
+        return self.spread_stack_available.map(|available| !available());
+        #[cfg(not(feature = "host-source-text"))]
+        None
+    }
+}
+
 fn spread_stack_exhausted(vm: &Vm) -> bool {
     if vm.nested_rust_depth < Vm::SPREAD_STACK_GUARD.1 {
         return false;
     }
-    #[cfg(feature = "host-source-text")]
-    if let Some(available) = vm.spread_stack_available {
-        return !available();
-    }
-    true
+    vm.native_stack_low().unwrap_or(true)
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.

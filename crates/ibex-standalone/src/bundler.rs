@@ -172,7 +172,7 @@ fn compile_with_mode(
 ) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
-        let mut cache = matches!(graph_mode, GraphMode::Source { .. })
+        let mut cache = (!no_cache && matches!(graph_mode, GraphMode::Source { .. }))
             .then(CompileCache::host)
             .flatten();
         match compile_graph(

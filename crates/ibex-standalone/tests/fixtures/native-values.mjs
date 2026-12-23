@@ -6,9 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { EventEmitter, once } from 'node:events';
+import { EventEmitter } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
-import { Worker } from 'node:worker_threads';
 
 // Buffer views share storage, clamp ranges and keep their prototype.
 const buf = Buffer.from('hello world');
@@ -119,14 +118,8 @@ emitter.emit('down', 100);
 assert.equal(depth, 101);
 emitter.on('throw', () => { throw new TypeError('mine'); });
 for (let i = 0; i < 50; i++) assert.throws(() => emitter.emit('throw'), { name: 'TypeError', message: 'mine' });
-// Without end it reaches the limit on nested entries. Unoptimized frames need the larger stack of a
-// worker for that, and under stress, which takes the general entry, not even that is enough.
-if (process.env.IBEX_GC_STRESS !== '1') {
-  const worker = new Worker(`const emitter = new (require('node:events'))();
-    emitter.on('forever', () => emitter.emit('forever'));
-    require('node:assert').throws(() => emitter.emit('forever'), RangeError);`, { eval: true });
-  assert.deepEqual(await once(worker, 'exit'), [0]);
-}
+emitter.on('forever', () => emitter.emit('forever'));
+assert.throws(() => emitter.emit('forever'), RangeError);
 emitter.emit('down', 1);
 assert.equal(depth, 103);
 const order = [];

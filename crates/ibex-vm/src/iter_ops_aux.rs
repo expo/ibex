@@ -380,6 +380,10 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
     let saved = vm.push_root(dst);
     vm.push_root(src);
 
+    if let Some(Err(e)) = crate::direct_iter::charge_source(vm, src) {
+        vm.pop_roots(saved);
+        return Err(e);
+    }
     if let Some(done) = crate::direct_iter::append(vm, saved, saved + 1) {
         vm.pop_roots(saved);
         return done.map(|()| Value::UNDEFINED).map_err(|_| vm.make_range_error("Out of memory"));

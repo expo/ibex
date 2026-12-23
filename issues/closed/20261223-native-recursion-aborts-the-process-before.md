@@ -1,6 +1,7 @@
 # Native recursion aborts the process before the re-entry limit
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Every entry from native code to script now checks the remaining native stack and throws a RangeError while 2 MiB are left, on macOS, Linux and Windows.
 **Systems:** VM
 **Author:** Claude
 **Date:** 2026-12-23
