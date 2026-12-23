@@ -1,6 +1,7 @@
 # Restore the Linux libuv inheritance and shutdown test
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** The loop's wake handle was allocated with size_of on the generated uv_async_t binding. Linux CI builds that binding with bindgen 0.68.1 and a much newer Clang, which can give the wrong size. Forcing a one-byte allocation on Ubuntu 24.04 reproduces the crash, with one of the same malloc messages CI reported. The size now comes from uv_handle_size, as it already did for the loop.
 **Systems:** Standalone, Node-API, libuv
 **Author:** Codex
 **Date:** 2026-12-19
