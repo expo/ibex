@@ -527,10 +527,15 @@ impl Builder<'_> {
                     } else {
                         format!("int32_t pos; if(!ib4_narrow(v{off},&pos)) MISS;")
                     };
+                    let present = if layout.demand {
+                        format!("!layout->methods[{k}].closure || ")
+                    } else {
+                        String::new()
+                    };
                     let extra = u32::from(expected > 425);
                     commit = format!("n{dst}=result; v{dst}=tmp;");
                     format!(
-                        "const Ib4Layout *view=layout+{role}; {index} if ({receiver}!=view->owner || cv!=(PTAG_OBJECT|layout->methods[{k}].closure) || pos<0 || (uint32_t)pos+{extra}u>=view->extent) MISS; const uint8_t *b=view->bytes+pos; int32_t result={value}; tmp=ib4_box_i(result); {audit}"
+                        "const Ib4Layout *view=layout+{role}; {index} if ({present}{receiver}!=view->owner || cv!=(PTAG_OBJECT|layout->methods[{k}].closure) || pos<0 || (uint32_t)pos+{extra}u>=view->extent) MISS; const uint8_t *b=view->bytes+pos; int32_t result={value}; tmp=ib4_box_i(result); {audit}"
                     )
                 } else {
                     format!(

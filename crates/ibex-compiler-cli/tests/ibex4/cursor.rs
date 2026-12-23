@@ -3,7 +3,7 @@
 use super::*;
 use std::fmt::Write;
 
-fn profile(dir: &Path) {
+fn profile(dir: &Path, only: Option<&str>) {
     assert!(
         Command::new(dir.join("ibex3c"))
             .current_dir(dir)
@@ -20,6 +20,9 @@ fn profile(dir: &Path) {
         let id = f.fn_id;
         writeln!(rows, "fn {id}").unwrap();
         let caller = view.string_to_rust(f.meta.name_str).unwrap_or_default();
+        if only.is_some_and(|name| caller != name) {
+            continue;
+        }
         for (which, edge) in graph.functions[id as usize].calls.iter().enumerate() {
             let name = match (caller.as_str(), which, edge.site.lookup) {
                 ("label", 0, _) => "measure".into(),
@@ -100,7 +103,7 @@ try {r.batch([9])} catch(e){console.log("caught",e,r.p)}
 "#,
     )
     .unwrap();
-    profile(&dir);
+    profile(&dir, None);
     let expected = compile(&dir, "empty");
     let mode = "check-cursor";
     assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
@@ -188,7 +191,7 @@ console.log("letter",a.i,a.dst[1])
 "#,
     )
     .unwrap();
-    profile(&dir);
+    profile(&dir, None);
     let expected = compile(&dir, "empty");
     let mode = "check-cursor";
     assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
@@ -201,6 +204,58 @@ console.log("letter",a.i,a.dst[1])
         assert!(
             s.contains("short 37 33 121\nchar 0\nchar 0\nletter 2 81"),
             "{s}"
+        );
+    });
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// @ref LLP 0037.000.000#4 — an untaken method never fills its cache.
+// Recover at the actual call after the earlier write, including faults.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn conditional_method() {
+    let dir = workspace("conditional-method");
+    fs::write(
+        dir.join("main.mjs"),
+        r#"
+function touch(i){ this.count+=1; return i+1 }
+function cold(i){ return i*31 }
+function walk(n,trigger){
+    let sum=0
+    for(let i=0;i<n;i++){
+        sum+=this.touch(i)
+        if(i===trigger) sum+=this.cold(i)
+    }
+    return sum
+}
+const x={touch,cold,walk,count:0}
+console.log("first",x.walk(4,-1),x.walk(5,-1),x.count)
+x.cold=function(i){ console.log("other",i,this.count); return 7 }
+console.log("mid",x.walk(4,2),x.count)
+Object.defineProperty(x,"cold",{get(){console.log("getter",this.count);throw "halt"}})
+try{x.walk(4,1)}catch(e){console.log(e,x.count)}
+"#,
+    )
+    .unwrap();
+    // Leave the outer calls unsampled. The two loop sites should
+    // look hot relative to the number of entries into walk.
+    profile(&dir, Some("walk"));
+    let control = compile(&dir, "empty");
+    let modes = ["check-index", "check-demand"];
+    for mode in modes {
+        assert_eq!(compile(&dir, mode)["ibcSha256"], control["ibcSha256"]);
+        let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
+        assert_eq!(c.matches("ib4_bind_method(vm,layout,").count(), 2);
+        assert_eq!(
+            c.matches("if(!targets[").count(),
+            if mode == "check-index" { 2 } else { 0 }
+        );
+    }
+    check_entry(&dir, "check-demand");
+    compare_budgets(&dir, &modes, |log| {
+        assert_eq!(
+            log.trim(),
+            "first 10 15 9\nother 2 12\nmid 17 13\ngetter 15\nhalt 15"
         );
     });
     fs::remove_dir_all(dir).unwrap();

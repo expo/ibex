@@ -2,6 +2,30 @@
 //! collection or reentry. A failed probe leaves the bytecode effect pending.
 use super::*;
 
+// @ref LLP 0037.000.000#3 — a profiled field can suggest the receiver
+// at an unobserved length operation. Never treat the unique producer
+// as a proof that the receiver is unchanged across the backedge.
+fn length_hits(ctx: &EmitCtx<'_>, flow: &Flow<'_>, i: usize, obj: u8) -> Option<u64> {
+    use crate::pgo_feedback::ValueFeedback as V;
+    let f = flow.body();
+    let values = &ctx.feedback?.values;
+    if let Some(v) = values.get(&(f.fn_id, f.insts[i].pc as u32)) {
+        return (v.first == V::PLAIN).then_some(v.hits);
+    }
+    if !cfg!(feature = "linked-regions")
+        || std::env::var("IBEX_AOT_IBEX4_LENGTHS").as_deref() != Ok("producer")
+    {
+        return None;
+    }
+    let load = &f.insts[flow.producer(i, obj)?];
+    if !matches!(load.op, Op::GetById { .. }) {
+        return None;
+    }
+    let v = values.get(&(f.fn_id, load.pc as u32))?;
+    (v.first == V::PLAIN && matches!(v.result, V::PLAIN | V::OBJECT) && v.hits >= 10_000)
+        .then_some(v.hits)
+}
+
 impl Builder<'_> {
     pub(super) fn operation(&mut self, flow: &Flow<'_>, i: usize, offset: usize) -> Option<String> {
         let inst = &flow.body().insts[i];
@@ -113,14 +137,10 @@ impl Builder<'_> {
         let frames = self.chain.len();
         if let Some(layout) = self.layout.as_mut()
             && layout.level >= Level::Derived
-            && let Some(v) = self
-                .ctx
-                .feedback
-                .and_then(|p| p.values.get(&(flow.body().fn_id, inst.pc as u32)))
-            && v.first == crate::pgo_feedback::ValueFeedback::PLAIN
+            && let Some(hits) = length_hits(self.ctx, flow, i, obj)
             && let Some(role) = layout.predict(self.ctx, flow, i, obj)
         {
-            let hot = layout.level >= Level::Getters && layout.traffic(v.hits) >= 10_000;
+            let hot = layout.level >= Level::Getters && layout.traffic(hits) >= 10_000;
             layout.lengths.push((role, frames, offset, hot));
             let p = layout::member(role);
             let audit = if layout.verify {
