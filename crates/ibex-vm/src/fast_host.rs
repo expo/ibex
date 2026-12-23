@@ -114,6 +114,9 @@ impl Vm {
         kind_arity: u32,
         fallback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.needs_gc_before_mint() {
+            let _ = self.collect_major();
+        }
         if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
             return Err(VmError::OutOfMemory);
         }

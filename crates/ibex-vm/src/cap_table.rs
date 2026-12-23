@@ -53,6 +53,7 @@ struct CapTableInner {
     core: CapTableCore,
     callbacks: Vec<Option<CapHandler>>,
     fast_entries: Vec<CapFastEntry>,
+    gc_threshold: usize,
 }
 
 /// Shared handle to a [`CapTable`]'s inner storage so turn-scoped guards (`Vm::with_fast_host_ctx`)
@@ -113,6 +114,7 @@ impl CapTable {
                     core: CapTableCore::new(),
                     callbacks: Vec::new(),
                     fast_entries: Vec::new(),
+                    gc_threshold: DEFAULT_MAX_CAPS,
                 },
             ))),
         }
@@ -147,6 +149,14 @@ impl CapTable {
     #[inline]
     pub fn set_max_caps(&mut self, max_caps: usize) {
         self.inner_mut().core.set_max_caps(max_caps);
+    }
+
+    /// Returns `true` when `CapTable` is at its hard cap or geometric GC sweep threshold.
+    #[inline]
+    pub(crate) fn needs_gc_before_mint(&self) -> bool {
+        let inner = self.inner();
+        let live = inner.core.live_count();
+        live >= inner.core.max_caps() || live >= inner.gc_threshold
     }
 
     /// Map a 32-bit generation to a non-zero 16-bit tag (`1..=65535`) stored in `NativeFnCell.header.aux`.
@@ -322,10 +332,16 @@ impl CapTable {
         let inner = self.inner_mut();
         let callbacks = &mut inner.callbacks;
         let fast_entries = &mut inner.fast_entries;
-        inner.core.sweep_unmarked_with(|idx| {
+        let reclaimed = inner.core.sweep_unmarked_with(|idx| {
             callbacks[idx] = None;
             fast_entries[idx] = CapFastEntry::EMPTY;
-        })
+        });
+        inner.gc_threshold = inner
+            .core
+            .live_count()
+            .saturating_mul(2)
+            .max(DEFAULT_MAX_CAPS);
+        reclaimed
     }
 
     /// Clear all active entries on `RealmTemplate` reset while monotonically bumping `epoch`
@@ -338,6 +354,7 @@ impl CapTable {
             *cb = None;
         }
         inner.fast_entries.fill(CapFastEntry::EMPTY);
+        inner.gc_threshold = DEFAULT_MAX_CAPS;
     }
 
     /// Rebind a known prelude `CapSlot` at its exact `(slot, generation)` after a
@@ -429,6 +446,9 @@ impl Vm {
         name: &str,
         handler: CapHandler,
     ) -> Result<(Value, CapSlot), VmError> {
+        if self.roots.cap_table.needs_gc_before_mint() {
+            let _ = self.collect_major();
+        }
         if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
             return Err(VmError::OutOfMemory);
         }
@@ -461,10 +481,14 @@ impl Vm {
         proto: Value,
         callback: CapCallback,
     ) -> Result<(Value, CapSlot), VmError> {
+        let r_proto = self.push_root(proto);
+        if self.roots.cap_table.needs_gc_before_mint() {
+            let _ = self.collect_major();
+        }
         if self.roots.cap_table.live_count() >= self.roots.cap_table.max_caps() {
+            self.pop_roots(r_proto);
             return Err(VmError::OutOfMemory);
         }
-        let r_proto = self.push_root(proto);
         let ptr = match alloc_native_fn(self, BuiltinId::InvokeHostCap as u32, name, 0) {
             Ok(p) => p,
             Err(_) => {

@@ -1011,6 +1011,18 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
             .is_ok()
     );
 
+    // Unrooted caps past max_caps trigger major GC automatically and reclaim dead slots!
+    for i in 0..20 {
+        assert!(
+            vm.mint_host_cap(
+                "ephemeralCap",
+                Box::new(move |_, _, _| Ok(Value::from_f64(i as f64)))
+            )
+            .is_ok(),
+            "ephemeral cap #{i} should reclaim dead slots via automatic major GC"
+        );
+    }
+
     // Resetting from RealmTemplate preserves max_caps ceiling!
     vm.reset_from_template(&tmpl).unwrap();
     assert_eq!(vm.max_caps(), 3);
