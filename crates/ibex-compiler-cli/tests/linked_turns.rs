@@ -186,11 +186,16 @@ console.log(b[0],c[0],b[1],c[1])
 let touched=0
 try {fill({get 0(){++touched;throw 97}},b,c,2)}
 catch(e){console.log("caught",e,touched,b[0],c[0])}
+// The same argument can change width or signedness after a throw.
+fill(new Uint32Array([4294967295,2147483648]),b,c,2)
+console.log(b[1],c[0],c[1])
+fill(new Float64Array([0.75,-0]),b,c,2)
+console.log(b[1],c[0],c[1])
 "#,
         Some("signed"),
     );
     assert!(
-        text.contains("2 1073741823\n3 2147483647 3 -3\ncaught 97 1 4 2147483647"),
+        text.contains("2 1073741823\n3 2147483647 3 -3\ncaught 97 1 4 2147483647\n4 -3 -1\n5 0 -1"),
         "{text}"
     );
 }
@@ -301,6 +306,9 @@ fn check(source: &str, policy: Option<&str>) -> String {
 }
 fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
     let branches = policy == Some("finish");
+    // The two checked_backedges runs share a source. Exercise static
+    // inference with the stronger signed policy on the second run.
+    let inferred = policy.is_some();
     let dir = std::env::temp_dir().join(format!("ibex-turns-{}", getrandom::u64().unwrap()));
     fs::create_dir(&dir).unwrap();
     let cc = dir.join("ibex3c");
@@ -314,6 +322,7 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
         cmd.current_dir(&dir)
             .args(["main.mjs", "-o", name])
             .env("IBEX_AOT_RT_LIB", &lib)
+            .env_remove("IBEX_AOT_IBEX4_REACH")
             .env_remove("IBEX_AOT_IBEX4_TURN_GUARDS")
             .env_remove("IBEX_AOT_TURN_LOG")
             .env_remove("IBEX_AOT_TURN_LIMIT")
@@ -326,7 +335,15 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
                 .env("IBEX_AOT_IBEX4", "turns")
                 .env("IBEX_AOT_IBEX4_TURNS", sample)
                 .env("IBEX_AOT_TURN_TRACE", "1");
-            if let Some(policy) = policy {
+            if sample == "static" {
+                let branches = if policy == Some("signed") {
+                    "signed"
+                } else {
+                    "doubles"
+                };
+                cmd.env("IBEX_AOT_IBEX4_REACH", "traversals")
+                    .env("IBEX_AOT_IBEX4_BRANCHES", branches);
+            } else if let Some(policy) = policy {
                 cmd.env("IBEX_AOT_IBEX4_BRANCHES", policy);
             }
             if grouped {
@@ -335,7 +352,7 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
                     cmd.args(["--emit-c", "guards.c"]);
                 }
             }
-            if name == "undo" {
+            if name.ends_with("undo") {
                 cmd.env("IBEX_AOT_TURN_LOG", "1");
             }
         }
@@ -352,6 +369,19 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
             .unwrap()
     };
     passed(compile("empty", ""));
+    // @ref LLP 0037.000#3 — compile the proposal before any guest runs.
+    // A changed view, alias or throwing getter must still reach bytecode
+    // at the correct effect boundary, even with only one undo slot.
+    if inferred {
+        for mode in ["static", "static-undo"] {
+            let out = passed(compile(mode, "static"));
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                log.contains("typed turn ") && log.contains(" score="),
+                "{log}"
+            );
+        }
+    }
     passed(compile("observe", "train"));
     let sample = passed(run("observe", false, &[]));
     let reference = passed(run("empty", false, &[]));
@@ -372,14 +402,26 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
         assert!(code.contains("s->count+4u<=LOG_CAP"));
         assert!(code.contains("s->count+1u<=LOG_CAP"));
     }
-    for mode in ["checked", "undo"] {
-        let out = passed(compile(mode, "profile"));
-        let log = String::from_utf8_lossy(&out.stderr);
-        assert!(log.contains("typed turn "), "{log}");
+    for mode in ["checked", "undo", "static", "static-undo"] {
+        if mode.starts_with("static") {
+            if !inferred {
+                continue;
+            }
+        } else {
+            let out = passed(compile(mode, "profile"));
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(log.contains("typed turn "), "{log}");
+        }
         let got = passed(run(mode, false, &[]));
         assert_eq!(observed(&got), observed(&reference));
         if matches!(policy, Some("counted" | "buffers")) && mode == "checked" {
             assert!(counter(&got, "finishes=") >= 2);
+        }
+        if branches && mode == "static" {
+            // Both callback bodies must be selected at the live guard.
+            assert!(counter(&got, "commits=") >= 130);
+            assert!(counter(&got, "finishes=") >= 2);
+            assert!(counter(&got, "rollbacks=") > 0);
         }
         if branches && mode == "checked" {
             // The second comparator is only admitted by the family proof.
@@ -390,7 +432,7 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
         assert!(
             counter(
                 &got,
-                if mode == "undo" {
+                if mode.ends_with("undo") {
                     "rollbacks="
                 } else {
                     "commits="
@@ -431,8 +473,14 @@ fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
             let arg = n.to_string();
             let args = [flag, &arg];
             let expected = run("empty", false, &args);
-            let out = run("checked", false, &args);
-            assert_eq!(observed(&out), observed(&expected), "{flag} {n}");
+            for name in if inferred {
+                &["checked", "static"][..]
+            } else {
+                &["checked"][..]
+            } {
+                let out = run(name, false, &args);
+                assert_eq!(observed(&out), observed(&expected), "{name} {flag} {n}");
+            }
         }
     }
     fs::remove_dir_all(&dir).unwrap();

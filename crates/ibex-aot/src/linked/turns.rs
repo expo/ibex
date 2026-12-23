@@ -5,6 +5,7 @@ use ibex_bc::ModuleView;
 use std::collections::BTreeMap;
 mod compile;
 mod family;
+pub(crate) use family::signature;
 mod machine;
 mod ranges;
 mod reserve;
@@ -66,7 +67,7 @@ impl Policy {
 
 pub type Samples = BTreeMap<(u32, u8, u16), Hint>;
 pub const REG: u8 = b'r';
-const IC: u8 = b'i';
+pub(crate) const IC: u8 = b'i';
 pub const UV: u8 = b'u';
 
 pub fn site(s: &str) -> Result<(u32, usize)> {
