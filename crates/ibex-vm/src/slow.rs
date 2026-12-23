@@ -1265,11 +1265,6 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
             }
             Some(CellKind::Array) => {
                 crate::pic_cache::refresh_array_push_clean_epoch(vm);
-                if hdr.is_frozen_cell() {
-                    let err = vm.make_type_error("Cannot mutate frozen array");
-                    set_throw(vm, err);
-                    return 1;
-                }
                 let props =
                     unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
                 let has_own_prop = if !props.is_null() && !key.is_object() {
@@ -1284,6 +1279,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
                     false
                 };
                 if !has_own_prop
+                    && !hdr.is_frozen_cell()
                     && !key.is_object()
                     && let Some(idx) = value_to_array_index(vm, key)
                     && array_has(vm, ptr, idx)
