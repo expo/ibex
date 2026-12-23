@@ -74,6 +74,28 @@ fn stepped_outer(vm: &Vm) -> bool {
         && vm.interrupt_handle().is_none()
 }
 
+// @ref LLP 0003#2 — a fused mutable property call has already
+// observed the method. A getter may have replaced itself. Keep the
+// call inside the same bounded scope as a generic symbol replacement.
+#[inline]
+pub(super) fn after_lookup<T>(vm: &mut Vm, call: impl FnOnce(&mut Vm) -> T) -> T {
+    if !vm.locked_down
+        && stepped_outer(vm)
+        && matches!(
+            crate::fast_paths::saved_call(vm),
+            Some((
+                DecodedOp::CallProp1 { .. } | DecodedOp::CallProp2 { .. },
+                _,
+                _
+            ))
+        )
+    {
+        vm.continue_after_effects(call)
+    } else {
+        call(vm)
+    }
+}
+
 fn direct(vm: &Vm, receiver: Value, args: &[Value], builtin: BuiltinId) -> bool {
     let Some((op, regs, module)) = crate::fast_paths::saved_call(vm) else {
         return false;
@@ -83,6 +105,11 @@ fn direct(vm: &Vm, receiver: Value, args: &[Value], builtin: BuiltinId) -> bool 
     // A fused call also redoes property lookup. Its receiver is either
     // a primitive string or a plain RegExp without any own override.
     let fixed = |atom: u16| {
+        // A getter could have replaced itself with this exact data
+        // property. A mutable realm must already have saved the callee.
+        if !vm.locked_down {
+            return false;
+        }
         let (proto, name) = match builtin {
             BuiltinId::StringReplace => (vm.roots.intrinsics.string_proto, "replace"),
             BuiltinId::StringReplaceAll => (vm.roots.intrinsics.string_proto, "replaceAll"),
@@ -208,7 +235,7 @@ pub(super) fn replace(
     regex: Value,
     replacement: Value,
 ) -> bool {
-    if !stepped(vm)
+    if !stepped_outer(vm)
         || re.flags & FLAG_Y != 0
         || !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, regex)
     {
@@ -298,14 +325,20 @@ pub(super) fn flat(
     replacement: Option<Value>,
     steps: usize,
 ) -> bool {
-    if !short(vm, steps) || !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, rx) {
+    // @ref LLP 0003#2 — in a mutable realm only retry a resolved
+    // call on primitive text. The plain RegExp checks precede every
+    // observable lookup in the direct replace and match paths.
+    if !(1..TRIAL_STEPS).contains(&steps)
+        || !stepped_outer(vm)
+        || !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, rx)
+    {
         return false;
     }
     let text = Value::from_string(subject);
     let same = match replacement {
         Some(value) => {
             direct(vm, text, &[rx, value], BuiltinId::StringReplace)
-                || direct(vm, text, &[rx, value], BuiltinId::StringReplaceAll)
+                || (vm.locked_down && direct(vm, text, &[rx, value], BuiltinId::StringReplaceAll))
         }
         None => direct(vm, text, &[rx], BuiltinId::StringMatch),
     };

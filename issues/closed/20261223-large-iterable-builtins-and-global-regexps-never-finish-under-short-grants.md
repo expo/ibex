@@ -1,6 +1,7 @@
 # Large iterable builtins and global RegExps never finish under short grants
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Preserve iterable effects in a bounded traversal and distinguish resolved RegExp retries from observable method lookups.
 **Systems:** VM, AOT, Fuel
 **Author:** Claude Code
 **Date:** 2026-12-23
@@ -27,10 +28,14 @@ replacement do the same.
 "aab,abc ,x1 22-33 bcd".replace(/^a|c$/gm, "z");
 ```
 
+The RegExp example requires a mutable realm. With default lockdown
+the original example already completed at grants of one tick in #136.
+Use `--no-lockdown` on the compiled program to reproduce the stall.
+
 Compile with `ibex3c file.js --script --aot -o out`, then run
 `./out --print-fuel --step-fuel 7`.
 
-[LLP 0031.017](../llp/0031.017-stepped-array-traversals.rfc.md) fixed
+[LLP 0031.017](../../llp/0031.017-stepped-array-traversals.rfc.md) fixed
 the same problem for `Array.from` by keeping the call inside the scoped
 traversal charge. Check whether that suits `Object.fromEntries`. The
 collection constructors take a different path. For each, test that

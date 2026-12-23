@@ -953,3 +953,119 @@ fn regexp_literal_cache_and_match_misses_preserve_scan_costs() {
         }
     }
 }
+
+// @ref LLP 0003#2 — distinguish a saved callee from a fused lookup that
+// can already have called a getter before entering the native method.
+#[test]
+fn stepped_mutable_regexp_calls_keep_the_original_method() {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
+    for (source, expected, opcode) in [
+        (
+            r#"
+            let reads = 0, calls = 0;
+            const native = String.prototype.replace;
+            Object.defineProperty(String.prototype, "replace", {
+                get() { ++reads; return native; }, configurable: true
+            });
+            const text = "aab,abc ,x1 22-33 bcd";
+            const changed = text.replace(/^a|c$/gm, x => { calls++; return "z"; });
+            const hits = text.match(/^a|c$/gm);
+            globalThis.answer = [changed, hits[0], reads, calls].join("/");
+            "#,
+            "zab,abc ,x1 22-33 bcd/a/1/1",
+            "CallThis2",
+        ),
+        (
+            r#"
+            let reads = 0, calls = 0;
+            const native = String.prototype.replace;
+            Object.defineProperty(String.prototype, "replace", {
+                get() {
+                    ++reads;
+                    Object.defineProperty(String.prototype, "replace", {value: native});
+                    return native;
+                }, configurable: true
+            });
+            const text = "a first c";
+            const re = /^a|c$/gm;
+            const callback = x => { ++calls; return x.toUpperCase(); };
+            const changed = text.replace(re, callback);
+            const hits = text.match(re);
+            globalThis.answer = [changed, hits.join("-"), re.lastIndex, reads, calls].join("/");
+            "#,
+            "A first C/a-c/0/1/2",
+            "CallProp2",
+        ),
+    ] {
+        let bytes =
+            ibex_compile::compile_source(source, &ibex_compile::CompileOptions::default()).unwrap();
+        let disassembly =
+            ibex_bc::disassemble_module(&ibex_bc::verify_module_header(&bytes).unwrap());
+        assert!(disassembly.contains(opcode), "{disassembly}");
+        let create = |fuel_budget| {
+            Vm::new(VmConfig {
+                lockdown: false,
+                fuel_budget,
+                ..VmConfig::default()
+            })
+            .unwrap()
+        };
+        let mut reference = create(u64::MAX);
+        reference.run_module(bytes.clone()).unwrap();
+        let cost = reference.fuel_spent();
+        let answer = |vm: &mut Vm| {
+            let value = vm.get_global("answer");
+            vm.format_value(value)
+        };
+        assert_eq!(answer(&mut reference), expected);
+        let mut hard = create(1);
+        assert!(matches!(
+            hard.run_module(bytes.clone()),
+            Err(VmError::BudgetExceeded)
+        ));
+        assert!(hard.get_global("answer").is_undefined());
+        for grant in [1, 3, 7, 25, cost - 1, cost, cost + 1] {
+            let mut vm = create(grant);
+            let mut status = vm.run_module_stepped(bytes.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(status, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= cost / grant + 1, "grant={grant}");
+                status = vm.resume_with_fuel(grant).unwrap();
+            }
+            assert!(matches!(status, RunOutcome::Completed(_)));
+            assert_eq!(answer(&mut vm), expected);
+            assert_eq!(vm.fuel_spent(), cost);
+            assert_eq!(pauses, cost / grant);
+        }
+    }
+}
+
+// @ref LLP 0003#2 — a possibly observable lookup does not lift the
+// host's ceiling on synchronous work.
+#[test]
+fn mutable_fused_replace_obeys_the_overdraw_cap() {
+    use crate::{Vm, VmConfig, VmError};
+    let bytes = ibex_compile::compile_source(
+        r#"const s = "aab,abc ,x1 22-33 bcd", r = /^a|c$/gm, z = "z";
+           globalThis.answer = s.replace(r, z);"#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let disassembly = ibex_bc::disassemble_module(&ibex_bc::verify_module_header(&bytes).unwrap());
+    assert!(disassembly.contains("CallProp2"), "{disassembly}");
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        fuel_budget: 3,
+        nested_overdraw_cap: 2,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let status = vm.run_module_stepped(bytes);
+    assert!(
+        matches!(status, Err(VmError::BudgetExceeded)),
+        "{status:?} {disassembly}"
+    );
+    assert!(vm.get_global("answer").is_undefined());
+    assert!(vm.resume_with_fuel(128).is_err());
+}

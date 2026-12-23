@@ -40,6 +40,12 @@ pub fn call_builtin(
             BuiltinId::ObjectKeys
                 | BuiltinId::ObjectValues
                 | BuiltinId::ObjectEntries
+                // @ref LLP 0031.017#execution-mode — the block charge follows observable iterator steps.
+                | BuiltinId::ObjectFromEntries
+                | BuiltinId::MapCtor
+                | BuiltinId::SetCtor
+                | BuiltinId::WeakMapCtor
+                | BuiltinId::WeakSetCtor
                 | BuiltinId::ObjectAssign
                 | BuiltinId::CopyDataProperties
                 | BuiltinId::ArrayFrom

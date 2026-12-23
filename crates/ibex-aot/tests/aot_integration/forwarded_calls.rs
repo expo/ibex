@@ -492,3 +492,79 @@ fn replacement_scan_preserves_the_next_callback() {
     );
     assert_selected_fuel_parity(&ibc, &[b"format"], &[(&[], "122 0.4 αβγ 7? 7")]);
 }
+
+// @ref LLP 0031.017#execution-mode — the 1,024th step can follow
+// both a constructor entered from compiled code and a guest getter.
+#[test]
+fn iterable_blocks_preserve_the_inserted_prefix() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, opens = 0, closes = 0;
+        const item = {0: 'x', get 1() {
+            if (++reads === 2048) throw 'stop';
+            return reads;
+        }};
+        function source() {
+            let n = 0;
+            return {
+                [Symbol.iterator]() {
+                    if (n) throw 'replayed';
+                    ++opens;
+                    return this;
+                },
+                next() { return {done: ++n > 1024, value: item}; },
+                return() { ++closes; return {}; }
+            };
+        }
+        function collect() {
+            const a = Object.fromEntries(source());
+            const set = new Set(source());
+            try { new Map(source()); }
+            catch (error) { print(a.x, set.size, error, reads, opens, closes); }
+        }
+        collect();
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"source", b"collect"],
+        &[(&[], "1024 1 stop 2048 3 1")],
+    );
+}
+
+// @ref LLP 0003#2 — the fused call has already resolved the original
+// method. Replaying a lookup after the getter changes the prototype
+// would apply the replacement to the wrong callee.
+#[test]
+fn mutable_regexp_calls_keep_the_resolved_callee() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0;
+        const native = String.prototype.replace;
+        Object.defineProperty(String.prototype, "replace", {
+            get() {
+                if (++reads > 1) throw "repeated lookup";
+                Object.defineProperty(String.prototype, "replace", {value: () => { throw "wrong method"; }});
+                return native;
+            },
+            configurable: true
+        });
+        function upper(x) {
+            if (++calls > 2) throw "repeated callback";
+            return x.toUpperCase();
+        }
+        function format(text, re, callback) {
+            re.lastIndex = 11;
+            const result = text.replace(re, callback);
+            const matches = text.match(re);
+            return [result, matches.join("-"), re.lastIndex, reads, calls].join("/");
+        }
+        print(format("a first c", /^a|c$/gm, upper));
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"format", b"upper"],
+        &[(&["--no-lockdown"], "A first C/a-c/0/1/2")],
+    );
+}
