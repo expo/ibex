@@ -904,7 +904,7 @@ pub fn canonical_http_href(input: &str) -> Option<std::borrow::Cow<'_, str>> {
         return None;
     }
     let mut end = path;
-    for mark in [b'?', b'#'] {
+    for mark in *b"?#" {
         if bytes.get(end) == Some(&mark) {
             end = run(end + 1, |b| PLAIN[b as usize]);
         }
