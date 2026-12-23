@@ -156,16 +156,18 @@ impl Vm {
         if self.modules.is_empty() {
             return;
         }
-        let bytes = |vm: &Self| -> Vec<u8> {
-            let state = (&raw const *vm.state).cast::<u8>();
-            // SAFETY: reads the bytes of one live VmState.
-            (0..size_of::<VmState>()).map(|i| unsafe { state.add(i).read_volatile() }).collect()
+        // Whole words: this runs for every small allocation of an unoptimized build.
+        const { assert!(align_of::<VmState>() >= 8 && size_of::<VmState>() % 8 == 0) };
+        let words = |vm: &Self| -> Vec<u64> {
+            let state = (&raw const *vm.state).cast::<u64>();
+            // SAFETY: reads the aligned words of one live VmState.
+            (0..size_of::<VmState>() / 8).map(|i| unsafe { state.add(i).read_volatile() }).collect()
         };
         self.state.invalidate_weak_offsets();
         let end = self.state.nursery_end;
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         let generation = self.state.forward_proof_generation;
-        let before = bytes(self);
+        let before = words(self);
         self.sync_state_from_heap();
         // C may go on using a smaller figure than the heap allows.
         assert!(end <= self.state.nursery_end, "nursery_end {end} > {}", self.state.nursery_end);
@@ -176,9 +178,11 @@ impl Vm {
         {
             self.state.forward_proof_generation = generation;
         }
-        let after = bytes(self);
-        let stale: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
-        assert!(stale.is_empty(), "allocation skipped a needed sync of VmState bytes {stale:?}");
+        let after = words(self);
+        if before != after {
+            let stale: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).map(|i| i * 8).collect();
+            panic!("allocation skipped a needed sync of VmState words at bytes {stale:?}");
+        }
     }
 
     /// Record `exc` as the pending throw of the dispatch loop, unless the turn has ended (see
