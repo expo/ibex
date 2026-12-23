@@ -370,6 +370,8 @@ pub struct CollectionsHooks {
     pub map_get: fn(&Vm, HeapPtr32, Value) -> Option<Value>,
     pub map_set: fn(&mut Vm, HeapPtr32, Value, Value, bool) -> Result<(), OutOfMemory>,
     pub alloc_weakmap: fn(&mut Vm) -> Result<Value, Value>,
+    /// Add the constructor's entries once the collection has its final prototype.
+    pub add_entries: fn(&mut Vm, Value, Value, bool) -> Result<(), Value>,
 }
 
 #[repr(C)]
