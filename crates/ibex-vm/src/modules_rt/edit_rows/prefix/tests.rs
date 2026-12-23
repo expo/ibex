@@ -88,6 +88,13 @@ fn virtual_keys_preserve_rebinding_cleanup_and_pauses() {
             if(walk("prefixab","",root)!==bottom) throw "chain";
             if(walk("prefixax","",root)!==null) throw "late miss";
         }
+        const deleted=new Map();
+        for (let i=0;i<64;++i) deleted.set("no"+i,leaf);
+        deleted.set("a",middle);
+        for (let i=0;i<64;++i) deleted.delete("no"+i);
+        for (let i=0;i<4;++i) {
+            if (walk("ab","",deleted)!==bottom) throw "deleted prefix";
+        }
         let events=0;
         Object.defineProperty(middle, "keys", {get(){
             ++events; throw "observe";

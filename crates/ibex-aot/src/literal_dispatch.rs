@@ -244,24 +244,7 @@ impl Dispatch {
         );
         for (j, (idx, cell, target)) in cases.iter().enumerate() {
             self.covered.insert(index + j * 3);
-            let _ = writeln!(out, "        cap = rd_u32(captures + 4u * {idx}u);");
-            if *cell {
-                out.push_str(
-                    "        cap &= ~STAG_MASK;
-        sv = rd_u32(cage + cap + OFF_UPVAL_VALUE);\n",
-                );
-            } else {
-                out.push_str(
-                    "        if ((cap & STAG_MASK) != STAG_OBJECT) break;
-        { const uint8_t *o = cage + cap;
-          uint32_t m = rd_u32(o);
-          if ((m & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
-              (m >> 16) != 1u || !rd_u32(o + OFF_HDR_EXTRA)) break;
-          uint32_t s = rd_u32(o + OFF_ARR_STORAGE);
-          if (!s || !rd_u32(cage + s + OFF_SVA_LEN)) break;
-          sv = rd_u32(cage + s + OFF_SVA_SLOTS); }\n",
-                );
-            }
+            load_label(out, *idx, *cell);
             let tag = if *cell { "PTAG_CELL" } else { "PTAG_OBJECT" };
             // All string layouts store UTF-16 length in the header. Keep the
             // exact loaded string even when equality was by contents.
@@ -292,4 +275,136 @@ impl Dispatch {
             format!("literal_next_{pc}")
         }
     }
+}
+
+// Both callers prove cell captures at verification and break to ordinary code on a failed array guard.
+fn load_label(out: &mut String, idx: u8, cell: bool) {
+    let _ = writeln!(out, "        cap = rd_u32(captures + 4u * {idx}u);");
+    if cell {
+        out.push_str(
+            "        cap &= ~STAG_MASK;
+        sv = rd_u32(cage + cap + OFF_UPVAL_VALUE);\n",
+        );
+    } else {
+        out.push_str(
+            "        if ((cap & STAG_MASK) != STAG_OBJECT) break;
+        { const uint8_t *o = cage + cap;
+          uint32_t m = rd_u32(o);
+          if ((m & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+              (m >> 16) != 1u || !rd_u32(o + OFF_HDR_EXTRA)) break;
+          uint32_t s = rd_u32(o + OFF_ARR_STORAGE);
+          if (!s || !rd_u32(cage + s + OFF_SVA_LEN)) break;
+          sv = rd_u32(cage + s + OFF_SVA_SLOTS); }\n",
+        );
+    }
+}
+
+// @ref LLP 0004#absent-discriminants — trace only the forward, unequal path from entry.
+struct AbsentReturn {
+    ic: u8,
+    labels: Vec<(u8, bool)>,
+}
+
+fn absent_return(ctx: &EmitCtx<'_>) -> Option<AbsentReturn> {
+    use DecodedOp::*;
+    let f = ctx.fa;
+    if f.meta.num_params != 1
+        || !f.handlers.is_empty()
+        || f.meta.flags & !(ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)
+            != 0
+    {
+        return None;
+    }
+    let (base, start, count) = match f.insts.first()?.op {
+        GetUpval { dst, idx } => (dst, idx, 1),
+        GetUpvals { dst, start, count } => (dst, start, count),
+        _ => return None,
+    };
+    if base == 0 {
+        return None;
+    }
+    let captures = base..base.checked_add(count)?;
+    let GetById { atom, ic, .. } = f.insts.get(1)?.op else {
+        return None;
+    };
+    // A synthetic shape tells us nothing about an own index or length.
+    let name = ctx.view.string_entry(atom.into())?;
+    if name.is_two_byte || name.raw == b"length" || !name.raw.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    let mut i = 1;
+    while labels.len() < 4 {
+        let GetById {
+            obj: 0,
+            dst: key,
+            atom: field,
+            ..
+        } = f.insts.get(i)?.op
+        else {
+            return None;
+        };
+        if field != atom || key == 0 || captures.contains(&key) {
+            return None;
+        }
+        let (value, cap, cell) = match f.insts.get(i + 1)?.op {
+            LoadCell { dst, cell } => (dst, cell, true),
+            GetByIdx { dst, obj, idx: 0 } => (dst, obj, false),
+            _ => return None,
+        };
+        if !captures.contains(&cap) || value == 0 || value == key || captures.contains(&value) {
+            return None;
+        }
+        let idx = start.checked_add(cap - base)?;
+        if cell && !f.upval_demands.cell.contains(idx) {
+            return None;
+        }
+        let jump = f.insts.get(i + 2)?;
+        let JStrictNeq { a, b, target } = jump.op else {
+            return None;
+        };
+        if a != key || b != value || target <= jump.pc {
+            return None;
+        }
+        labels.push((idx, cell));
+        i = *f.pc_to_idx.get(&target)?;
+        if matches!(f.insts.get(i)?.op, RetUndef) {
+            return Some(AbsentReturn { ic, labels });
+        }
+    }
+    None
+}
+
+// The register entry has already checked and charged this call. No side effect,
+// safepoint or backedge is possible before a successful return.
+pub(crate) fn emit_absent_return(out: &mut String, ctx: &EmitCtx<'_>) {
+    let Some(plan) = absent_return(ctx) else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "    do {{ /* absent discriminant */
+        const uint8_t *cage = vm->cage_base;
+        uint32_t shape;
+        if ((a0 & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
+        else if ((a0 & PTAG_MASK) == PTAG_OBJECT) {{
+            const uint8_t *p = cage + (uint32_t)a0;
+            if ((rd_u32(p) & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+                rd_u32(p + OFF_ARR_PROPS) || rd_u32(p + OFF_ARR_PROTO) != vm->array_proto ||
+                ibex_may_defer_fill_lookup(vm, a0)) break;
+            shape = SYNTH_SHAPE_ARRAY;
+        }} else break;
+        const PicEntry *e = vm->funcs[{}u].ics[{}u].entries;
+        unsigned k = 0;
+        while (k < 4 && e[k].shape_id != shape) ++k;
+        if (k == 4 || e[k].kind_epoch != ((vm->proto_epoch << 8) | PIC_ABSENT)) break;
+        const uint8_t *captures = cage + (uint32_t)cv + OFF_CL_UPVALS;
+        uint32_t cap, sv;",
+        ctx.fa.fn_id, plan.ic
+    );
+    for (idx, cell) in plan.labels {
+        load_label(out, idx, cell);
+        out.push_str("        if ((sv & STAG_MASK) != STAG_STRING) break;\n");
+    }
+    out.push_str("        return (AotRes){ ETAG_UNDEFINED, DISPATCH_OK };\n    } while (0);\n");
 }

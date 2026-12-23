@@ -86,6 +86,15 @@ What should `ibex-aot` lower aggressively in Phase 1?
   - **Differential parity:** Run ALL **39/39** tests in `tests/conformance.mjs` in AOT mode against Node, plus `IBEX_GC_STRESS=1` and Clang UBSan on generated AOT C code!
   - **Benchmarks on `expo-build-450a` & `arm64`:** Benchmark `ibex3-aot` alongside `ibex3` (bytecode), Hermes, QuickJS-ng, Bun, and Node across all 21 workloads — targeting **Bun/V8-class throughput** on `j1-*`, `j7-u8-16m`, `m-loop`, `m-call*`, and `j4-schema`, while keeping binary size `< 1.2 MiB` and peak RSS at `ibex3`'s 3–10 MiB level!
 
+### Runtime selection in compiled tests
+
+When an integration suite builds a fresh runtime, link the static library
+from Cargo's artifact report for that build. A different target directory
+can leave an older library at `target/debug`, even after a successful build.
+The [shared test helper](../crates/ibex-aot/tests/util/runtime.rs) accepts
+`IBEX_AOT_RT_LIB` only in suites that permit an explicit runtime. The PIC
+and object suites always build their own.
+
 ## Settled Decisions (Post Blind Panel)
 
 All three blind reviewers (Claude, Gemini, Codex `gpt-6.2-astra`) converged on the same core architecture and surfaced six P0 invariants that bind the implementation:
@@ -126,6 +135,14 @@ despite strict floating-point flags. A cancellation can then change the
 result with the fuel grant. Leave ordered vectorization to the compiler.
 Independent transforms and separately proved exact integer reductions
 retain their hints.
+
+Mixed chunks accept `Uint32Array` with `Float64Array` or packed doubles
+in either operand order. Use one list of kind pairs for the entry guard
+and the switch so an unhandled pair cannot advance the induction variable
+or consume fuel. Widen unsigned words directly to double, which represents
+every 32-bit word exactly. On a word store, take the low 32 bits with
+the scalar loop's JavaScript integer conversion. Keep the byte-range
+disjointness check for writes and leave the final iteration to scalar code.
 
 Apply the same ordering to [callback reductions](0037.000-true-bun-style-aot.rfc.md#226-dispatch-on-an-invariant-callback-before-a-typed-reduction).
 Dispatching once fixes the function for a slice. Each addition still
@@ -208,6 +225,14 @@ For four or more forward strict comparisons against short nonempty ASCII literal
 The unequal edge may reload the key from the same private data slot before the next comparison. Require the initial load to fall through into the dispatch with no other incoming edge. Each repeated load must use the same object register, atom, slot and destination. The literal register must be distinct from the object and key. This keeps getters and arbitrary property reads on the ordinary path.
 
 A switch inside a loop can also compare a string with live captured bindings. Follow four to twenty-four consecutive forward strict comparisons with distinct key, capture and value registers and no incoming edge inside the chain. Read each capture at the point of use, in source order. Accept a verified cell load or a present string at index zero of a packed value array without indexed properties. Compare identity first, then UTF-16 length and full string equality. Restore the exact capture and loaded string on the selected edge, including a final miss. Any failed guard can restart the original chain because the successful prefix ran no guest code. This leaves accessors, holes and nonstring cases to the ordinary instructions and observes mutations from earlier callbacks.
+
+### Absent discriminants
+
+A register entry may return `undefined` before filling the callee frame when every strict comparison on the forward path must fail. Follow one to four reads of the same named field of the sole parameter, each followed by a captured label and a forward unequal branch, ending at `RetUndef`. Keep the argument and capture registers intact and both temporary registers distinct. Exclude handlers, index names and `length`.
+
+The first read must have a live negative cache entry for the current prototype epoch and the receiver's synthetic shape. Accept primitive strings and arrays with the standard prototype, no property table, no indexed properties and no deferred lookup. Read each live string label in order from a verified cell or a present slot zero of a packed array as in literal dispatch. No intervening operation can call guest code, throw, allocate or pause. A failed guard restarts the original body before any effects.
+
+Keep the ordinary closure and module check, stack and depth limits, entry charge and caller cleanup. A short fuel slice takes the existing slow entry. All exits that can pause or throw retain the ordinary frame.
 
 ### String code units
 
@@ -333,6 +358,10 @@ The [caller](../crates/ibex-aot/src/indexed_walk/caller.rs) can keep these views
 
 Treat a successful child return as the next recovery point. Compute the caller suffix, taken counted backedge and next prefix in private numeric registers, with at most 32 operations around the call. Allow arithmetic, copies and checked reads of the same views. Keep the callee and array registers unchanged. If any check fails, or the branch falls through, continue after the completed call. Otherwise publish the caller changes and charge one tick for its backedge. Stop after 256 calls or before a refill.
 
+The [integer caller proof](../crates/ibex-aot/src/indexed_walk/caller/exact.rs) keeps the counted induction variable and one child subscript in integers. Check nonnegative Int32 seeds, including the actual subscript at the first call. Require an invariant bound and prove the next prefix exact as above. A bitwise AND with a nonnegative Int32 mask needs only the low bits of an exact integer. Require the final subscript to be nonnegative Int32 and unchanged in the suffix. If the child starts by indexing a word view and has one Float64 companion, guard equal lengths so the C compiler can merge redundant checks. Any failed entry guard keeps the original numeric continuation.
+
+When every child return gives the current index and no code before the store tail redefines it, a single direct addition may carry an integer total. Check an integral seed within ±2⁵² by bitwise round trip. At most 256 additions of a signed or unsigned word remain exact. Otherwise an unaliased final addition may carry a private double, preserving the original order. Materialize the pre-suffix total for both partial child exits and completed calls. Staged walks can load checked Float64 elements into private doubles directly. Canonicalize NaNs before publishing tagged values or committing Float64 stores.
+
 A selected repeated walk takes precedence over the single-call register entry. Each child entry also costs one tick. On a partial child exit, pass the saved header arguments to ordinary frame setup, preserving the caller's registers at that call. Refund just the entry tick that frame setup will charge again. The child resumes at PC zero with its prior writes and backedge charges intact. No cached pointer crosses a pause, callback or ordinary call.
 
 ### Indexed array loops
@@ -383,6 +412,24 @@ combined upper bound of 128 bytes. Format negative zero as zero. Check
 space before writing any bytes beyond the nursery cursor and advance
 it only after the final guard. No calls into JavaScript, allocations or
 safepoints intervene. On a miss, retry with the untouched entry arguments.
+
+When exactly one operand is a string after both primitive conversions,
+[format only the other operand](../crates/ibex-vm/src/coerce.rs). The
+shared addition helper formerly converted both operands to Rust text
+on a mixed slow path. Adding a number could change an isolated UTF-16
+surrogate into U+FFFD. Preserve the original string's code units and
+width in either position. Reacquire it from its root after conversion
+and release the borrowed view before allocating. Keep the existing
+integer and narrow string path. A symbol still throws after the two
+primitive conversions in source order.
+
+The [VM tests](../crates/ibex-vm/tests/es2024_t262_regressions.rs)
+cover slices, external strings, both operand orders and coercion.
+The [linked test](../crates/ibex-aot/tests/aot_integration/text_loops.rs)
+checks code units after a loop and under short grants. A diagnostic
+on Mac arm64 and Linux x86-64 also compared all hard and stepped
+limits from 1 to 356, with and without collection stress, against
+the empty native table. All 1,424 comparisons passed per host.
 
 ### Map value filters
 
@@ -476,6 +523,16 @@ On ARM64 without the JIT, an ordinary C11 function entry may use the [interprete
 
 Keep the original rest allocation. Both children must fit in the spare frame and register space. With more than two ticks, charge both entries and return the element. A miss leaves registers, nursery and fuel unchanged for the ordinary compiled body. Resuming mid-function skips this entry check.
 
+### Ordinary constructor calls
+
+On a finite grant the [compact constructor helper](../crates/ibex-vm/src/dispatch_compact.inc.c)
+can receive a prepared frame from the allocation path. Require a real
+`Construct` with the same continuation, destination and argument count.
+Use the normal entry charge, depth checks and constructor return rules.
+The helper must read every argument from the rooted copy if an allocation
+could move it. Keep other entry points synchronous on misses, including
+synthetic continuations. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md#8).
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
@@ -487,6 +544,17 @@ When a C11 named property store misses its fast paths, publish the live input re
 ### Proxy reads
 
 When a named, length, indexed or computed read misses on a Proxy, C11 code publishes its live inputs, instruction pointer, remaining fuel and lazy captures. The compact miss path saves the live inputs once, including when a read overwrites its receiver. A graph exit without an inline property probe uses the compact probe directly. Finish the caller in the interpreter from the property instruction, before converting the key or looking up the trap. The interpreter owns the entry charge, pauses, exceptions and the post-trap descriptor check. It runs this trap invocation even if the callee also has a compiled entry. See [LLP 0001 §8](0001-ibex3-vm-architecture.rfc.md).
+
+### Array callback returns
+
+A [compact C11 call](../crates/ibex-vm/src/dispatch_compact.inc.c) can enter
+an interpreter frame for a verified, finite-fuel `forEach` callback.
+Preserve the destination and exact call continuation. Enter at the
+first instruction with the existing budget. A callback return reads
+the next element or returns `undefined` to the compiled caller.
+On a pause, preserve the innermost guest frame for interpreter
+resumption. See [LLP 0031.002](0031.002-larger-array-callbacks.rfc.md#resumption)
+for the traversal charge.
 
 ## Android standalone arguments
 

@@ -70,4 +70,17 @@ many.set("z", 1);
 const rest = many.keys();
 scan("abcd", matrix, 0, rest, 1, 5, "", visit);
 seen.push(rest.next().done);
+// The rejected key commits. Leave the following charged step to Rust.
+const sparse = new Map();
+sparse.set("zz", 1);
+for (let i=0;i<128;++i) sparse.set("no"+i,1);
+sparse.set("a", 1);
+const remaining = sparse.keys();
+for (let i=0;i<128;++i) sparse.delete("no"+i);
+let count = 0;
+scan("abcd", matrix, 0, remaining, 1, 5, "", k => {
+    if (k !== "a") throw "unexpected key";
+    ++count;
+});
+if (!remaining.next().done || count !== 1) throw "consumed key";
 globalThis.answer = seen.join(",");

@@ -907,9 +907,14 @@ export function init(host, handle) {
     return run("fsRmdir",[path],cb);
   });
   method("unlink", (cb, path) => run("fsUnlink",[toPathStr(path)],cb));
-  method("realpath", (cb, path, opts) => run("fsRealpath",[toPathStr(path)],cb,pathEncoding(opts)));
-  fsMod.realpathSync.native = fsMod.realpathSync;
-  fsMod.realpath.native = fsMod.realpath;
+  // Node's promise and .native forms ask the OS for the final name. The
+  // others only resolve links, which on Windows keeps short (8.3) names.
+  const realpath = native => (cb, path, opts) => run("fsRealpath",[toPathStr(path),native],cb,pathEncoding(opts));
+  method("realpath", realpath(true));
+  const {realpath:native, realpathSync:nativeSync} = fsMod;
+  method("realpath", realpath(false), false);
+  fsMod.realpath.native = native;
+  fsMod.realpathSync.native = nativeSync;
   method("rename", (cb, from, to) => run("fsRename",[toPathStr(from,"oldPath"),toPathStr(to,"newPath")],cb));
   method("copyFile", (cb, from, to, flags) =>
     run("fsCopyFile",[toPathStr(from,"src"),toPathStr(to,"dest"),checkInt(flags??0,"mode",7)],cb));

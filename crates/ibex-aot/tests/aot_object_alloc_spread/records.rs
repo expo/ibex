@@ -42,6 +42,13 @@ const head={mode:'skip',payload:lines};
 let good=0;
 for (let k=0;k<40;k++) if (fits(head,11,false,branch)) good++;
 print(good,fits(head,10,false,branch),fits(head,99,true,branch));
+// The first miss costs six ticks. The second traversal must abandon
+// its private prefix when the later match runs update().
+const long="z".repeat(200);
+const sample={mode:'skip',payload:[long,"a"]};
+for(let i=0;i<10;i++) if(!fits(sample,201,false,branch)) throw 2;
+sample.payload[1]="♥";
+print(fits(sample,201,false,branch),fits(sample,200,false,branch));
 head.mode='two';
 print(fits(head,99,false,branch));
 head.mode='skip';
@@ -68,7 +75,7 @@ print(events);
     let expected = run_interpreted(&ibc, false, false);
     assert_eq!(
         expected.0,
-        "40 false onetwothree\nfalse\ntrue\ntrue\ntrue\nbbbbbmpr33s37"
+        "40 false onetwothree\ntrue false\nfalse\ntrue\ntrue\ntrue\nbbbbbmpr33s37"
     );
     let dir = TempDir::new("records");
     check_traversal(&ibc, &emit, &expected, dir.path());
@@ -540,7 +547,7 @@ fn worklist_segmented_classes() {
         std::env::var("IBEX_AOT_IBEX4_TRAVERSAL").as_deref(),
         Ok("decide" | "delay")
     ) {
-        for mode in ["decide", "delay"] {
+        for (mode, values) in [("decide", ""), ("delay", ""), ("delay", "check")] {
             let run = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -548,6 +555,8 @@ fn worklist_segmented_classes() {
                     "--nocapture",
                 ])
                 .env("IBEX_AOT_IBEX4_TRAVERSAL", mode)
+                .env("IBEX_AOT_IBEX4_LOOP_VALUES", values)
+                .env("IBEX_AOT_IBEX4", "restart")
                 .output()
                 .unwrap();
             assert!(
@@ -558,8 +567,7 @@ fn worklist_segmented_classes() {
         }
         return;
     }
-    let ibc = compile_js(
-        r#"
+    let source = r#"
 function app(){
     const keys=["branch","leaf","b","c","d","e","f","g","h"];
     const events=[];
@@ -611,10 +619,50 @@ function app(){
     print(events.join(","));
 }
 app();
-"#,
-    );
-    let (emit, _) = traversal_profile(&ibc, "scan", &["kind", "visit"]);
+"#;
+    check_segmented_walk(source, false);
+    // Keep the same visits, but make enough distinct captures for LLP
+    // 0007.014 to place them beside their uses in the loop.
+    let mut keys = String::new();
+    let mut cases = String::new();
+    for i in 0..24 {
+        keys.push_str(&format!("const k{i}=['case{i}'];"));
+        cases.push_str(&format!("case k{i}[0]:"));
+    }
+    let wide = source
+        .replace("const events=[];", &format!("const events=[];{keys}"))
+        .replace("case keys[7]:", &format!("case keys[7]:{cases}"));
+    check_segmented_walk(&wide, true);
+}
+
+fn check_segmented_walk(source: &str, short_captures: bool) {
+    let ibc = compile_js(source);
+    let (mut emit, root) = traversal_profile(&ibc, "scan", &["kind", "visit"]);
+    // Make both regions eligible on the wide closure.
+    if short_captures {
+        let profile = Arc::get_mut(emit.pgo_feedback.as_mut().unwrap()).unwrap();
+        for (_, count) in profile.mono_calls.values_mut() {
+            *count = 25_000;
+        }
+    }
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let f = analyze_function(&view, root).unwrap();
+    assert_eq!(matches!(f.insts[0].op, NewArray { .. }), short_captures);
     let code = ibex_aot::emit_c_module_with_options(&ibc, &emit).unwrap();
+    if short_captures && std::env::var("IBEX_AOT_IBEX4").as_deref() == Ok("restart") {
+        let walk = code.find(&format!("wl_run_{root}(vm, fp,")).unwrap();
+        let path = code.find(&format!("_loop_path_{root}(vm,fp,"));
+        // @ref LLP 0037.000#242 — a visitor already attempted this
+        // header. The stack policy leaves the next iteration to the caller.
+        if matches!(
+            std::env::var("IBEX_AOT_IBEX4_LOOP_VALUES").as_deref(),
+            Ok("stack" | "reuse" | "check")
+        ) {
+            assert_eq!(path, None);
+        } else {
+            assert!(walk < path.unwrap());
+        }
+    }
     assert!(code.contains("*used=fuel-remain") || code.contains("*used=saved.spent"));
     assert!(code.contains("WlDecision choices[WL_CLASSES]"));
     assert!(code.contains("WL_REQUIRE(size<*left"));

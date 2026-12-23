@@ -301,12 +301,11 @@ pub fn collect_iterable_with_method(
     let out_base = vm.roots.handles.len();
     let mut count = 0usize;
     loop {
-        // The roots are outside the heap's own limit. Bound them by it.
-        if count.saturating_mul(core::mem::size_of::<Value>()) > vm.heap.max_heap_bytes {
-            vm.heap.latch_oom();
-            vm.state.status = crate::abi::DISPATCH_OOM;
+        // The roots live outside the heap. Once they alone exceed its limit the
+        // copy cannot fit, so stop an unbounded iterator with an error.
+        if count & 1023 == 1023 && count * core::mem::size_of::<Value>() > vm.heap.max_heap_bytes {
             vm.pop_roots(saved);
-            return Err(vm.make_range_error("Out of memory"));
+            return try_alloc_iterable_vec(vm, count);
         }
         let val = match iter_step_value(vm, vm.root_at(iter_root), vm.root_at(next_root)) {
             Ok(Some(v)) => v,
@@ -325,11 +324,20 @@ pub fn collect_iterable_with_method(
 /// `IteratorStepValue`. No script can see the result object of an original built-in `next`, so
 /// those are stepped without one.
 pub(crate) fn iter_step_value(vm: &mut Vm, iter: Value, next_fn: Value) -> Result<Option<Value>, Value> {
-    if is_intrinsic_native(vm, next_fn, BuiltinId::IteratorNext) {
-        return crate::iter_ops::step_iterator_raw(vm, iter);
-    }
-    if is_intrinsic_native(vm, next_fn, BuiltinId::RegExpStringIterNext) {
-        return crate::regexp_es2024::step_regexp_string_iter(vm, iter);
+    let native = if is_intrinsic_native(vm, next_fn, BuiltinId::IteratorNext) {
+        Some(crate::iter_ops::step_iterator_raw as fn(&mut Vm, Value) -> Result<Option<Value>, Value>)
+    } else if is_intrinsic_native(vm, next_fn, BuiltinId::RegExpStringIterNext) {
+        Some(crate::regexp_es2024::step_regexp_string_iter as _)
+    } else {
+        None
+    };
+    if let Some(step) = native {
+        // @ref LLP 0031.017#execution-mode — as `call_value` does, finish a step the traversal cannot retry.
+        return if vm.runtime_charge == crate::fuel::RuntimeCharge::Traversal {
+            vm.continue_after_effects(|vm| step(vm, iter))
+        } else {
+            step(vm, iter)
+        };
     }
     let step = vm.call_value(next_fn, iter, &[])?;
     if !step.is_object() {
@@ -519,6 +527,9 @@ fn populate_collection_es2024(
                 .map_err(|_| Value::UNDEFINED)?;
         }
         steps += 1;
+        // @ref LLP 0031.017#execution-mode — keep the iterator and adder
+        // across steps, but drop this step's roots after insertion or close.
+        let mut scope = scope.sub_scope();
         let nf = scope.get(h_next);
         let it = scope.get(h_iter);
         let step = scope.vm().call_value(nf, it, &[])?;
@@ -581,6 +592,24 @@ fn populate_collection_es2024(
         }
     }
     Ok(())
+}
+
+/// `Some(is_map)` when the constructor fills itself from an iterable.
+pub(crate) fn entries_kind(id: BuiltinId) -> Option<bool> {
+    match id {
+        BuiltinId::MapCtor | BuiltinId::WeakMapCtor => Some(true),
+        BuiltinId::SetCtor | BuiltinId::WeakSetCtor => Some(false),
+        _ => None,
+    }
+}
+
+/// A subclass may override `set` or `add`, so its constructor builds an empty
+/// collection, applies `newTarget.prototype` and only then adds the entries.
+pub(crate) fn add_entries(vm: &mut Vm, coll: Value, init: Value, is_map: bool) -> Result<(), Value> {
+    if init.is_undefined() || init.is_null() {
+        return Ok(());
+    }
+    vm.in_traversal(|vm| populate_collection_es2024(vm, coll, init, is_map))
 }
 
 pub fn builtin_map_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {

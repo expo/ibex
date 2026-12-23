@@ -12,9 +12,21 @@ fn link_and_compare(dir: &Path, mode: &str, source: &str, check: impl Fn(&str)) 
         assert!(code.contains("#define IBEX_BAND_COLUMNS ib4_columns"));
         assert!(code.contains("#define IBEX_INLINE_ITER_NEXT 1"));
     }
+    if mode == "scan" {
+        let code = fs::read_to_string(dir.join("scan.c")).unwrap();
+        assert_eq!(code.matches("ib4_span(vm,").count(), 1);
+        assert_eq!(code.matches("if (_n) {").count(), 1);
+        assert_eq!(
+            code.matches("if (_span&IB4_TEXT_STOP) goto text_stop_")
+                .count(),
+            1
+        );
+    }
     if mode == "check-steps" {
         let code = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
-        assert!(code.contains("TRY(try_resolved_map_lookup(vm,c,"));
+        assert_eq!(code.matches("Ib4MapKey key").count(), 1);
+        assert_eq!(code.matches("TRY(ib4_map_read(vm,c,").count(), 2);
+        assert!(code.contains("#define IB4_KEY_AUDIT 1"));
         assert!(code.contains("+OFF_COLL_PROTO)==vm->map_proto);"));
     }
     check_entry(dir, mode);
@@ -115,6 +127,18 @@ Map.prototype.get=function(k) {
 }
 try { visit(f,g,{d:2},score,0) } catch(e) { console.log(e,reads) }
 Map.prototype.get=get
+// Match reverse insertion order, collisions and a deleted entry. Force
+// non-integer keys and out-of-range integers through SameValueZero.
+const keys=[3,17,91,5,15,9,6,10,100,268435455,268435456,-2,NaN,-0]
+f=new Map();g=new Map()
+for(let i=0;i<keys.length;i++){
+  f.set(keys[i],i+1)
+  g.set(keys[keys.length-i-1],[i+2])
+}
+g.delete(17);g.set(17,[80])
+console.log("reordered",visit(f,g,{d:2},score,0)[1])
+g.delete(91)
+try { visit(f,g,{d:2},score,0) } catch(e) { console.log("missing",e.name) }
 "#,
     );
     fs::write(dir.join("main.mjs"), &source).unwrap();
@@ -122,5 +146,80 @@ Map.prototype.get=get
     link_and_compare(&dir, "check-steps", &source, |log| {
         assert!(log.contains("\"closed\",17]"), "{log}");
         assert!(log.contains("sparse 2\nreplaced 4"), "{log}");
+        assert!(log.contains("reordered 14\nmissing TypeError"), "{log}");
     });
+}
+
+// @ref LLP 0037.000#243 — stop at every delimiter, including
+// adjacent ones. Coercion and indexed traps retain their original count.
+#[test]
+#[ignore = "links the diagnostic runtime and compares every budget"]
+fn text_spans() {
+    let dir = workspace("text-spans");
+    link_and_compare(
+        &dir,
+        "scan",
+        r#"
+function split(text,start,end,init,raw) {
+    let result=init, sep=0
+    for(let i=start;i<end;i++) {
+        if(text[i]===":") { sep++;result+="|" }
+        else result+=text[i]
+    }
+    if(raw)return result
+    return result+" "+sep
+}
+function exercise(text,i,n,prefix) {
+    try { console.log(split(text,i,n,prefix)) }
+    catch(e) { console.log("caught",String(e)) }
+}
+let input="alpha:bêta::01234567891:z";
+exercise(input,0,input.length,"")
+exercise(input,2,input.length-2,"xyz")
+exercise(input,8,8,"p")
+exercise(input,0,input.length+1,"q")
+exercise(input,-1,17,"")
+exercise(input,0,5.5,"p")
+exercise(input,0.5,3,"")
+exercise("🐏🦊:東京é",0,8,"wx")
+exercise("ab:cdef:ghi",0,11,{valueOf(){ console.log("value");return 7 }})
+exercise("abcd",0,4,30)
+exercise("abcd",0,4,{valueOf(){throw 37}})
+let count=0
+let object=new Proxy({0:"a",1:"b",2:":",3:"c",4:"d"},{get(t,k){count++;return t[k]}})
+exercise(object,0,5,"")
+Object.defineProperty(object,3,{get(){throw 41}})
+exercise(object,0,5,"")
+console.log("calls",count)
+
+exercise("éß|漢字:🐏é::Y",0,12,"")
+exercise("éàbc:çde:xyz",1,12,"東京")
+exercise("漢字Ééü:xx:𝄞",2,8,"")
+let src="aa:"+String.fromCharCode(0xd803)+":bbb"+String.fromCharCode(0xdf02)+":c"
+let z=split(src,0,src.length,"",true)
+console.log(z.length,z.charCodeAt(3),z.charCodeAt(8))
+
+let mid="start"+String.fromCharCode(0xd803)+"middle"+String.fromCharCode(0xdf02)+"end"
+let p=split(mid,0,mid.length,"",true)
+console.log("mid",p.length,p.charCodeAt(5),p.charCodeAt(12))
+"#,
+        |log| {
+            assert!(log.contains("mid 16 55299 57090"), "{log}");
+            assert!(log.contains("11 55299 57090"), "{log}");
+            assert!(
+                log.contains("alpha|bêta||01234567891|z 4\nxyzpha|bêta||01234567891 3\np 0"),
+                "{log}"
+            );
+            assert!(
+                log.contains("palpha| 1\nundefinedundefinedundefined 0\nwx🐏🦊|東京é 1"),
+                "{log}"
+            );
+            assert!(
+                log.contains(
+                    "value\n7ab|cdef|ghi 2\n30abcd 0\ncaught 37\nab|cd 1\ncaught 41\ncalls 15"
+                ),
+                "{log}"
+            );
+        },
+    );
 }

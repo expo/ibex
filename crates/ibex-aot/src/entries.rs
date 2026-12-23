@@ -2,13 +2,14 @@
 //!
 //! @ref LLP 0024#121-register-entries — who writes which half of the frame
 
-use crate::analyze::FuncAnalysis;
-use crate::lazy_captures::{LazyCaptures, store_all};
+use crate::emit::{EmitCtx, literal_dispatch};
+use crate::lazy_captures::store_all;
 use std::fmt::Write;
 
 /// The three ways into a compiled function: `_run` runs the body in a ready frame, `_reg` is called
 /// by compiled code and finishes the frame itself, the plain name is called by the runtime.
-pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &LazyCaptures, cold: &str) {
+pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, cold: &str) {
+    let (prefix, fa, lazy) = (ctx.prefix, ctx.fa, ctx.lazy);
     const ARGS: &str = "uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3";
     let name = format!("{prefix}_fn_{}", fa.fn_id);
     let nregs = fa.meta.num_regs as usize;
@@ -44,7 +45,9 @@ pub(crate) fn emit(out: &mut String, prefix: &str, fa: &FuncAnalysis, lazy: &Laz
     let _ = writeln!(out, "__attribute__((visibility(\"hidden\"))) AotRes {name}_reg(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, {ARGS}) {{");
     out.push_str("    CallFrame *next = fp + 1; uint64_t *nr = fp->regs + fp->num_regs; uint32_t budget = vm->fuel_budget_left;\n");
     let _ = writeln!(out, "    if (__builtin_expect(next >= vm->frames_end || (size_t)(vm->reg_stack_end - nr) < {slots}u || budget <= 1u || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || vm->funcs[{}u].code == NULL, 0)) return ibex_aot_reg_slow(vm, fp, cv, tv, a0, a1, a2, a3);", fa.fn_id);
-    out.push_str("    vm->fuel_budget_left = budget - 1u; vm->aot_depth++;\n    nr[0] = a0; nr[1] = a1; nr[2] = a2; nr[3] = a3;\n");
+    out.push_str("    vm->fuel_budget_left = budget - 1u; vm->aot_depth++;\n");
+    literal_dispatch::emit_absent_return(out, ctx);
+    out.push_str("    nr[0] = a0; nr[1] = a1; nr[2] = a2; nr[3] = a3;\n");
     if slots > 4 {
         let _ = writeln!(out, "    {prefix}_fill_undef(nr, 4u, {slots}u);");
     }

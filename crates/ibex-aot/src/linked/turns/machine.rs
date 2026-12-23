@@ -1,6 +1,7 @@
 //! @ref LLP 0037.000#103 — lower reachable typed blocks. Every noncommitting
 //! return unwinds to the same root header. A successful backedge is the only
 //! instruction that publishes a new set of root live registers.
+use super::reserve::Guard;
 use super::{FuncAnalysis, Op, compile::*};
 use Kind::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -11,6 +12,8 @@ struct Block<'a> {
     receiver: Kind,
     text: String,
     children: BTreeSet<u32>,
+    bound: Guard,
+    stores: u32,
     defs: &'a mut BTreeSet<(String, &'static str)>,
 }
 impl Block<'_> {
@@ -87,10 +90,7 @@ impl Block<'_> {
                 if t.scalar() {
                     actual.push(format!("&{}", t.name(dst)));
                 }
-                self.text += &format!(
-                    "TRY(s->left>1);--s->left;TRY(run{child}({}));",
-                    actual.join(",")
-                );
+                self.text += &format!("{}TRY(run{child}({}));", p.guards.tick(), actual.join(","));
             }
             _ => return Err(Stop::Miss),
         }
@@ -102,7 +102,7 @@ impl Block<'_> {
         };
         require(self.read(key)? == I)?;
         let k = I.name(key);
-        self.text += &format!("TRY((uint32_t){k}<s->a{n}.n);");
+        self.text += &self.bound.check(&format!("(uint32_t){k}<s->a{n}.n"));
         Ok((n, t, k))
     }
     fn op(&mut self, p: &mut Program<'_>, op: Op) -> Step<()> {
@@ -204,6 +204,7 @@ impl Block<'_> {
                 }
             }
             PutByVal { obj, key, val } => {
+                self.stores = 1;
                 if let Array(n) = self.read(obj)? {
                     require(self.read(key)? == I && self.read(val)? == Record)?;
                     self.text += &format!(
@@ -213,6 +214,7 @@ impl Block<'_> {
                 }
                 let (n, t, k) = self.index(obj, key)?;
                 if t == 8 && p.policy >= super::Policy::Buffers {
+                    self.stores = 2;
                     // Log both words in native order. A miss on the
                     // second store unwinds the first with the same log.
                     let x = self.numeric(val)?;
@@ -286,13 +288,13 @@ uint8_t*dest=s->a{n}.p+8u*{k};TRY(store(s,dest,words[0]));TRY(store(s,dest+4,wor
             }
             | AddI8N { dst, src, imm } => {
                 let t = self.read(src)?;
-                if t == I && p.policy >= super::Policy::Signed {
+                if t == I && p.policy >= super::Policy::Signed && self.bound == Guard::Local {
                     self.checked(dst, "add", &I.name(src), &imm.to_string());
                     return Ok(());
                 }
                 self.set(dst, t, format!("{}+({imm})", self.numeric(src)?));
                 if t == I {
-                    self.text += &format!("TRY(SMALL(i{dst}));");
+                    self.text += &self.bound.check(&format!("SMALL(i{dst})"));
                 }
             }
             Add { dst, a, b }
@@ -334,6 +336,12 @@ uint8_t*dest=s->a{n}.p+8u*{k};TRY(store(s,dest,words[0]));TRY(store(s,dest+4,wor
                         }
                         self.text += &format!("TRY({left}>=0&&{right}>0);");
                         self.set(dst, I, format!("(int32_t){expr}"));
+                    }
+                    "*" if this == I && that == I && self.bound != Guard::Local => {
+                        self.text += &self.bound.check(&format!(
+                            "{left}>=0&&{right}>=0&&(int64_t){expr}<0x10000000"
+                        ));
+                        self.set(dst, I, expr);
                     }
                     _ if this == I && that == I && p.policy >= super::Policy::Signed => {
                         let builtin = match symbol {
@@ -499,6 +507,8 @@ fn build(
         active.insert(r);
     }
     let passive = fa.live_in[start].difference(active);
+    let mut segment = super::reserve::Segment::default();
+    let mut bounds = super::ranges::Ranges::new(p.guards);
     let mut queue = VecDeque::from([(start, initial.clone())]);
     let mut seen = BTreeMap::new();
     let mut blocks = BTreeMap::new();
@@ -526,14 +536,20 @@ fn build(
         }
         let inst = &fa.insts[index];
         let op = inst.op;
+        let mut text = String::new();
+        let bound = bounds.begin(fa, index, &incoming, &mut text);
         let mut block = Block {
             regs: incoming,
             function: f,
             receiver: this,
-            text: String::new(),
+            text,
+            bound,
+            stores: 0,
             defs: &mut defs,
             children: BTreeSet::new(),
         };
+        let guards = p.guards;
+        let tick = guards.tick();
         let mut edge = |b: &mut Block<'_>, target: usize| -> Step<()> {
             let &next = fa
                 .pc_to_idx
@@ -553,7 +569,10 @@ fn build(
                 return Ok(());
             }
             if target <= pc {
-                b.text += "TRY(s->left>1);--s->left;";
+                if guards != Guard::Local {
+                    segment.backedge(target);
+                }
+                b.text += tick;
             }
             if outer && next == start {
                 for (&r, &t) in &initial {
@@ -614,8 +633,12 @@ fn build(
                 e => return Err(e),
             }
         }
+        segment.write(block.stores);
         for child in block.children {
             let b = &p.bodies[&child];
+            if p.guards != Guard::Local {
+                segment.call(pc + inst.len, b.reservation)?;
+            }
             cost += b.cost;
             regs = regs.max(b.regs);
             frames = frames.max(b.frames);
@@ -651,8 +674,14 @@ fn build(
     }
     code += &init;
     cost += blocks.len();
+    let (reservation, guard) = segment.plan(p.guards, fa.insts[start].pc, outer);
     for (pc, body) in blocks {
-        code += &format!("L{pc}: {body}\n");
+        let pre = if segment.header(pc) {
+            guard.as_str()
+        } else {
+            ""
+        };
+        code += &format!("L{pc}: {pre}{body}\n");
     }
     code += "}\n";
     Ok(Body {
@@ -663,5 +692,6 @@ fn build(
         regs: regs + fa.meta.num_regs as usize,
         frames: frames + 1,
         cost,
+        reservation,
     })
 }

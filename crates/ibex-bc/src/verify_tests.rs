@@ -2,6 +2,32 @@ use super::*;
 use crate::format::{Emitter, FuncBuild, ModuleBuilder};
 
 #[test]
+fn verify_specs_preserve_wire_checks() {
+    use OperandKind::{I8, I16, I32, U8, U16};
+
+    for byte in 0..=u8::MAX {
+        let Some(spec) = crate::spec::spec_for_byte(byte) else {
+            assert!(verify_spec(byte).is_none(), "{byte:#04x}");
+            continue;
+        };
+        let plan = verify_spec(byte).unwrap();
+        assert_eq!((plan.op, plan.byte_len), (spec.op, spec.byte_len));
+        let (prefix, rest) = spec.operands.split_at(plan.registers as usize);
+        for (i, operand) in prefix.iter().enumerate() {
+            assert!(operand.kind.is_single_reg());
+            assert_eq!(operand.byte_offset as usize, i + 1);
+        }
+        let mut checks = plan.checks[..plan.count as usize].iter();
+        for operand in rest {
+            if !matches!(operand.kind, U8 | U16 | I8 | I16 | I32) {
+                assert_eq!(checks.next(), Some(&(operand.kind, operand.byte_offset)));
+            }
+        }
+        assert_eq!(checks.next(), None);
+    }
+}
+
+#[test]
 fn boundary_indices_count_starts_across_blocks() {
     let mut boundaries = InstructionBoundaries::new(134);
     let starts = [0, 1, 58, 63, 66, 69, 127, 129, 133];
@@ -28,6 +54,73 @@ fn build_single_fn(num_regs: u16, num_upvalues: u16, code: Vec<u8>) -> Vec<u8> {
     });
     mb.set_entry(fid as u32);
     mb.finish()
+}
+
+#[test]
+fn reports_first_operand_error_in_wire_order() {
+    // NewClosure1_8 puts the function id between its two register operands.
+    let op = Opcode::NewClosure1_8 as u8;
+    let check = |code, kind, detail| {
+        let bytes = build_single_fn(2, 0, code);
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(
+            verify_function(&view, 0).unwrap_err(),
+            VerifyError::new(kind, detail)
+        );
+    };
+    check(
+        vec![op, 2],
+        "inst.truncated",
+        "fn 0 pc 0: NewClosure1_8 truncated",
+    );
+    check(
+        vec![op, 2, 1, 3],
+        "inst.reg",
+        "fn 0 pc 0: reg r2 >= num_regs 2",
+    );
+    check(
+        vec![op, 0, 1, 3],
+        "inst.fn",
+        "closure function id out of bounds",
+    );
+    check(
+        vec![op, 0, 0, 3],
+        "inst.reg",
+        "fn 0 pc 0: reg r3 >= num_regs 2",
+    );
+}
+
+#[test]
+fn repeated_any_writes_preserve_aliased_cell_checks_across_branches() {
+    for clear_before_branch in [true, false] {
+        let mut e = Emitter::new();
+        e.emit_u8_u8(Opcode::NewCell, 0, 0);
+        if clear_before_branch {
+            e.emit_u8_u8(Opcode::LoadCell, 0, 0);
+        }
+        let jump = e.emit_jcond1(Opcode::JTrue, 1);
+        e.emit_u8(Opcode::LoadZero, 0);
+        e.emit_u8(Opcode::LoadUndef, 0);
+        let pc = e.pos();
+        e.patch_i16(jump.0, jump.1, pc);
+        e.emit_u8_u8(Opcode::Neg, 0, 0);
+        e.emit_u8(Opcode::Ret, 0);
+
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        let result = verify_function(&view, 0);
+        if clear_before_branch {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                VerifyError::new(
+                    "inst.cell_escape",
+                    format!("fn 0 pc {pc}: UpvalCell cannot be used as a JS value")
+                )
+            );
+        }
+    }
 }
 
 #[test]

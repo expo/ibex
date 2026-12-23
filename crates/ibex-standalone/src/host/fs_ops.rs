@@ -721,7 +721,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request<'static>, Val
         UNLINK => ("unlink", Operation::Unlink),
         RMDIR => ("rmdir", Operation::Rmdir),
         OP_FS_RENAME => ("rename", Operation::Rename),
-        OP_FS_REALPATH => ("realpath", Operation::Realpath),
+        OP_FS_REALPATH => ("realpath", Operation::Realpath(flag(1))),
         OP_FS_COPY_FILE => ("copyfile", Operation::Copy(int(2, 0) as u8)),
         OP_FS_CHMOD => ("chmod", Operation::Chmod(mode(1, 0o644))),
         OP_FS_READLINK => ("readlink", Operation::Readlink),

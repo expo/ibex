@@ -513,11 +513,6 @@ extern int ibex_try_add_str_fast(
     uint64_t b, uint64_t *out_val
 );
 
-extern int ibex_try_regexp_lit_test_fast(
-    const VmState *vm, const uint8_t *cage, uint64_t pat_v,
-    uint64_t flg_v, uint64_t inp_v, uint64_t *out_val
-);
-
 extern int ibex_try_new_rest_array_fast(
     VmState *vm, uint8_t *cage, const CallFrame *fp,
     uint32_t start, uint64_t *out_val

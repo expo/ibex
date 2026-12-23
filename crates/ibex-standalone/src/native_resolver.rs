@@ -902,7 +902,7 @@ throw err;"#
         };
 
         let resolved_path = if resolver.options().symlinks {
-            dunce::canonicalize(resolution.path()).unwrap_or_else(|_| resolution.path().to_path_buf())
+            crate::paths::realpath(resolution.path()).unwrap_or_else(|_| resolution.path().to_path_buf())
         } else {
             resolution.path().to_path_buf()
         };
@@ -1102,7 +1102,7 @@ pub(crate) fn compile_graph(
     let entry_canon = if matches!(mode, GraphMode::Hooks(_) | GraphMode::Runtime { .. }) {
         entry.to_path_buf()
     } else {
-        dunce::canonicalize(entry)
+        crate::paths::realpath(entry)
             .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?
     };
     let entry_id = entry_canon.to_string_lossy().into_owned();

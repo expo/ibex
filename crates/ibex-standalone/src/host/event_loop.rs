@@ -13,7 +13,9 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read};
 pub use super::child_ops::ChildControl;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -43,7 +45,7 @@ pub enum HostEvent {
     ChildRead(u64, usize, Vec<u8>),
     ChildWritten(u64, u8, Option<io::ErrorKind>),
     ChildExit(u64, i32),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Ipc(u64, super::ipc::Event),
     Signal(&'static str),
     #[cfg(feature = "net")]
@@ -111,7 +113,7 @@ pub struct EventLoop {
     stdin_eof: bool,
     next_child_id: u64,
     pub children: HashMap<u64, ChildControl>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(super) channels: HashMap<u64, super::ipc::Channel>,
     pub(super) ports: HashMap<u64, super::ports::Port>,
     pub(super) broadcasts: super::ports::Broadcasts,
@@ -193,7 +195,7 @@ impl EventLoop {
             stdin_eof: false,
             next_child_id: 1,
             children: HashMap::new(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             channels: HashMap::new(),
             ports: HashMap::new(),
             broadcasts: Default::default(),
@@ -436,7 +438,7 @@ impl EventLoop {
             || self.in_flight_http_requests > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.channels.values().any(super::ipc::Channel::active) {
             return true;
         }
@@ -549,6 +551,7 @@ impl Default for EventLoop {
 }
 
 static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 static SIGNAL_WATCH_MASK: AtomicUsize = AtomicUsize::new(0);
 static SIGNAL_TX: Mutex<Option<(Sender<HostEvent>, ibex_vm::InterruptHandle)>> = Mutex::new(None);

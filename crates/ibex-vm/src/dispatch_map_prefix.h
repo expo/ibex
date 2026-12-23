@@ -43,11 +43,16 @@ IBEX_ALWAYS_INLINE uint32_t prefix_step(
 
     /* Each rejected live key takes one backedge. A full match of m bytes
      * takes m - 1 character backedges. Keep the last refill tick in the VM. */
-    uint32_t rejects = 0;
+    uint32_t rejects = 0, holes = 0;
     for (uint32_t j = 0; j < n; j += 2u) {
         const uint8_t *slot = cell + OFF_SVA_SLOTS + 4u * j;
         uint32_t elem = rd_u32(slot);
-        if (elem == SV_EMPTY) continue;
+        /* @ref LLP 0031.017#deleted-entries — leave a metered step to the VM. */
+        if (elem == SV_EMPTY) {
+            if (++holes >= 64u) return 0;
+            continue;
+        }
+        holes = 0;
         if ((elem & STAG_MASK) != STAG_STRING) return 0;
         const uint8_t *str = cage + (elem & ~STAG_MASK);
         if ((rd_u32(str) & (FLAG_TWO_BYTE | 255u)) != CELL_STRING_INLINE) return 0;

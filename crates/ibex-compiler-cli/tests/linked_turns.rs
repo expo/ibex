@@ -228,7 +228,78 @@ catch(e){console.log("caught",e,touched,b[0],c[0])}
     );
 }
 
+// @ref LLP 0037.000#240 — outer stores bracket a child with a loop.
+// Test the reservation on each side, including aliased reads, a
+// partial last row and recovery after a store before an exception.
+#[test]
+#[ignore = "requires IBEX_AOT_RT_LIB built with aot-census,aot-turns"]
+fn grouped_guards() {
+    let text = compare(
+        r#"
+class Meter {
+  constructor(size) {
+    this.data = new Float64Array(size * 2);
+    this.before = new Int32Array(size);
+    this.after = new Int32Array(size);
+    this.sums = new Float64Array(size);
+    for (let k = 0; k < size * 2; k++) this.data[k] = k + 0.5;
+  }
+  pair(id) {
+    let a = this.data;
+    return a[id * 2] + a[id * 2 + 1];
+  }
+  sum(id, limit) {
+    let total = 0.25;
+    let j = 0;
+    while (true) {
+      this.after[id] = this.after[id] + 1;
+      total += this.pair(id);
+      if (++j === limit) break;
+    }
+    return total;
+  }
+  run(ids, n) {
+    let result = 0.5;
+    for (let i = 0; i < ids.length; i++) {
+      this.before[i] += 1;
+      let value = this.sum(ids[i], n);
+      this.sums[i] = value;
+      result += value;
+      this.after[i] += 3;
+    }
+    return result;
+  }
+}
+let rows=new Uint32Array(66);
+for(let i=0;i<rows.length;++i)rows[i]=i;
+let c=new Meter(66);
+console.log(c.run(rows,2),c.run(rows,1),c.before[65],c.after[65],c.sums[65]);
+let ids=new Uint32Array([1,0,2]);
+c.sums=c.data;
+console.log(c.run(ids,2),c.data[0],c.data[2],c.before[0],c.after[0]);
+c.data=c.data.subarray(0,5);
+console.log(c.run(ids,1),c.before[2],c.after[2]);
+ids[2]=268435455;
+console.log(c.run(ids,1),c.before[2],c.after[2]);
+let touched=0;
+Object.defineProperty(c,"data",{get(){ ++touched;throw 97; }});
+try { c.run(ids,2); } catch(e) { console.log("caught",e,touched,c.before[0],c.after[0]); }
+"#,
+        Some("doubles"),
+        true,
+    );
+    assert!(
+        text.contains(
+            "17441 8729 2 9 262.25\n60.75 12.25 20.25 3 14\nNaN 4 18\nNaN 5 21\ncaught 97 1 6 22"
+        ),
+        "{text}"
+    );
+}
+
 fn check(source: &str, policy: Option<&str>) -> String {
+    compare(source, policy, false)
+}
+fn compare(source: &str, policy: Option<&str>, grouped: bool) -> String {
     let branches = policy == Some("finish");
     let dir = std::env::temp_dir().join(format!("ibex-turns-{}", getrandom::u64().unwrap()));
     fs::create_dir(&dir).unwrap();
@@ -243,6 +314,7 @@ fn check(source: &str, policy: Option<&str>) -> String {
         cmd.current_dir(&dir)
             .args(["main.mjs", "-o", name])
             .env("IBEX_AOT_RT_LIB", &lib)
+            .env_remove("IBEX_AOT_IBEX4_TURN_GUARDS")
             .env_remove("IBEX_AOT_TURN_LOG")
             .env_remove("IBEX_AOT_TURN_LIMIT")
             .env_remove("IBEX_AOT_IBEX4_BRANCHES")
@@ -256,6 +328,12 @@ fn check(source: &str, policy: Option<&str>) -> String {
                 .env("IBEX_AOT_TURN_TRACE", "1");
             if let Some(policy) = policy {
                 cmd.env("IBEX_AOT_IBEX4_BRANCHES", policy);
+            }
+            if grouped {
+                cmd.env("IBEX_AOT_IBEX4_TURN_GUARDS", "check");
+                if name == "inspect" {
+                    cmd.args(["--emit-c", "guards.c"]);
+                }
             }
             if name == "undo" {
                 cmd.env("IBEX_AOT_TURN_LOG", "1");
@@ -286,6 +364,14 @@ fn check(source: &str, policy: Option<&str>) -> String {
     .unwrap();
     assert!(!compile("bad", "stale").status.success());
     fs::write(dir.join("profile"), log).unwrap();
+    if grouped {
+        passed(compile("inspect", "profile"));
+        let code = fs::read_to_string(dir.join("guards.c")).unwrap();
+        assert!(code.contains("0x10000000u?"));
+        assert!(code.contains("__builtin_trap();--s->left;"));
+        assert!(code.contains("s->count+4u<=LOG_CAP"));
+        assert!(code.contains("s->count+1u<=LOG_CAP"));
+    }
     for mode in ["checked", "undo"] {
         let out = passed(compile(mode, "profile"));
         let log = String::from_utf8_lossy(&out.stderr);

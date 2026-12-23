@@ -15,9 +15,8 @@
 //!   whenever `bail_non_ascii` is true.
 //! - Charges deterministic fuel via `steps_left` identical across interpreter and AOT.
 
-use crate::regexp::{
-    CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, Op, RegExpError, is_digit, is_space, is_word,
-};
+use crate::regexp::{CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, Op, RegExpError};
+use crate::regexp_canon::{DIGITS, SPACES, WORDS};
 use std::collections::HashMap;
 
 const MAX_NFA_NODES: usize = 64;
@@ -280,15 +279,8 @@ fn ascii_mask_for_dot(dot_all: bool) -> [u64; 2] {
 }
 
 #[inline]
-fn ascii_mask_for_pred<F: Fn(u16) -> bool>(f: F, neg: bool) -> [u64; 2] {
-    let mut m = [0u64; 2];
-    for b in 0..128u8 {
-        let hit = f(b as u16);
-        if if neg { !hit } else { hit } {
-            set_bit(&mut m, b);
-        }
-    }
-    m
+fn ascii_mask_for_pred([lo, hi, _, _]: [u64; 4], neg: bool) -> [u64; 2] {
+    if neg { [!lo, !hi] } else { [lo, hi] }
 }
 
 /// Build a bounded pre-compiled 64-state ASCII DFA for `c`, or `None` if unsupported or > 64 states.
@@ -425,19 +417,19 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                     bail_non_ascii = true;
                 }
                 op_to_node[pc] = nodes.len();
-                nodes.push(NfaNode::Mask(ascii_mask_for_pred(is_digit, *neg), usize::MAX));
+                nodes.push(NfaNode::Mask(ascii_mask_for_pred(DIGITS, *neg), usize::MAX));
             }
             Op::Word(neg) => {
                 if *neg {
                     bail_non_ascii = true;
                 }
                 op_to_node[pc] = nodes.len();
-                nodes.push(NfaNode::Mask(ascii_mask_for_pred(is_word, *neg), usize::MAX));
+                nodes.push(NfaNode::Mask(ascii_mask_for_pred(WORDS, *neg), usize::MAX));
             }
             Op::Space(neg) => {
                 bail_non_ascii = true;
                 op_to_node[pc] = nodes.len();
-                nodes.push(NfaNode::Mask(ascii_mask_for_pred(is_space, *neg), usize::MAX));
+                nodes.push(NfaNode::Mask(ascii_mask_for_pred(SPACES, *neg), usize::MAX));
             }
             Op::Class(cid) => {
                 let cls = &c.classes[*cid as usize];
@@ -449,12 +441,7 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                 {
                     bail_non_ascii = true;
                 }
-                let mut m = [0u64; 2];
-                for b in 0..128u8 {
-                    if cls.matches(b as u16, icase) {
-                        set_bit(&mut m, b);
-                    }
-                }
+                let m = cls.compiled_ascii();
                 op_to_node[pc] = nodes.len();
                 nodes.push(NfaNode::Mask(m, usize::MAX));
             }
@@ -472,12 +459,7 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                 {
                     bail_non_ascii = true;
                 }
-                let mut m = [0u64; 2];
-                for b in 0..128u8 {
-                    if cls.matches(b as u16, icase) {
-                        set_bit(&mut m, b);
-                    }
-                }
+                let m = cls.compiled_ascii();
                 op_to_node[pc] = push_greedy_mask(&mut nodes, m, *min);
             }
             Op::GreedyDot(min) | Op::PossessiveDot(min) => {
@@ -494,7 +476,8 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                 if *neg {
                     bail_non_ascii = true;
                 }
-                op_to_node[pc] = push_greedy_mask(&mut nodes, ascii_mask_for_pred(is_digit, *neg), *min);
+                op_to_node[pc] =
+                    push_greedy_mask(&mut nodes, ascii_mask_for_pred(DIGITS, *neg), *min);
             }
             Op::GreedyWord(neg, min) => {
                 if *min > 4 || nodes.len() + min + 2 > MAX_NFA_NODES {
@@ -503,14 +486,16 @@ pub(crate) fn build_ascii_dfa(c: &CompiledRegExp) -> Option<AsciiDfa> {
                 if *neg {
                     bail_non_ascii = true;
                 }
-                op_to_node[pc] = push_greedy_mask(&mut nodes, ascii_mask_for_pred(is_word, *neg), *min);
+                op_to_node[pc] =
+                    push_greedy_mask(&mut nodes, ascii_mask_for_pred(WORDS, *neg), *min);
             }
             Op::GreedySpace(neg, min) => {
                 if *min > 4 || nodes.len() + min + 2 > MAX_NFA_NODES {
                     return None;
                 }
                 bail_non_ascii = true;
-                op_to_node[pc] = push_greedy_mask(&mut nodes, ascii_mask_for_pred(is_space, *neg), *min);
+                op_to_node[pc] =
+                    push_greedy_mask(&mut nodes, ascii_mask_for_pred(SPACES, *neg), *min);
             }
             _ => return None,
         }
@@ -996,6 +981,15 @@ pub(crate) fn split_into_offsets(
     count.filter(|&n| n <= capacity).unwrap_or(0) as u32
 }
 
+fn pay_short_split(vm: &mut crate::vm::Vm, charge: u64) -> Result<(), ibex_value::Value> {
+    let paid = if vm.runtime_charge == crate::fuel::RuntimeCharge::OneShot {
+        vm.charge_runtime_fuel(charge)
+    } else {
+        vm.charge_synchronous_fuel(charge)
+    };
+    paid.map_err(|_| ibex_value::Value::UNDEFINED)
+}
+
 /// One-pass Latin-1 `String.prototype.split(regexp, limit)` / `RegExp.prototype[Symbol.split]`
 /// using `FastMatcher` or `AsciiDfa` without per-token NFA dispatch or `RegExpMatch` allocations.
 pub(crate) fn try_fast_split_latin1(
@@ -1025,24 +1019,24 @@ pub(crate) fn try_fast_split_latin1(
     };
     let charge = (raw.len() >> 3).max(1) as u64;
     let available = vm.available_fuel();
+    // @ref LLP 0037.000#227 — on short inputs a failed trial leaves only
+    // private offsets. Price a successful split once, even when the DFA
+    // needs more internal steps than the guest owes for the whole scan.
+    let trial = class.is_none() && available > 0 && raw.len() <= crate::regexp_es2024::TRIAL_STEPS;
     let budget = if class.is_some() {
         raw.len()
     } else {
-        available.min(crate::regexp::MAX_BACKTRACK_STEPS as u64) as usize
+        let limit = available.min(crate::regexp::MAX_BACKTRACK_STEPS as u64) as usize;
+        if trial { limit.max(crate::regexp_es2024::TRIAL_STEPS) } else { limit }
     };
-    let prepaid = available < charge;
+    let prepaid = available < charge && !trial;
     if prepaid {
         // Pay early only if no fallback is possible. A synchronous
         // split can follow a getter, so never replay it for a short grant.
         if !class.is_some_and(|bail| !bail || raw.is_ascii()) {
             return Ok(false);
         }
-        let paid = if vm.runtime_charge == crate::fuel::RuntimeCharge::OneShot {
-            vm.charge_runtime_fuel(charge)
-        } else {
-            vm.charge_synchronous_fuel(charge)
-        };
-        paid.map_err(|_| ibex_value::Value::UNDEFINED)?;
+        pay_short_split(vm, charge)?;
     }
     let s_ptr = vm.root_at(s_root).as_ptr().unwrap();
     // SAFETY: reacquire after charging and finish scanning before allocating in the VM.
@@ -1052,7 +1046,9 @@ pub(crate) fn try_fast_split_latin1(
         debug_assert!(!prepaid);
         return Ok(false);
     }
-    if !prepaid && vm.charge_runtime_fuel(charge).is_err() {
+    if trial && available < charge {
+        pay_short_split(vm, charge)?;
+    } else if !prepaid && vm.charge_runtime_fuel(charge).is_err() {
         if vm.nested_rust_depth > 0 {
             vm.overdraw_exceeded = true;
         }

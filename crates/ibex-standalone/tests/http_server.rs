@@ -1407,6 +1407,12 @@ fn https_server_validates_before_dispatch_and_streams_a_reply() {
         result => result.unwrap(),
     };
     assert!(output.status.success(), "{output:?}");
+    // OpenSSL writes CRLF on Windows, and the scripts compare PEM text.
+    for name in ["dev.cert", "dev.key"] {
+        let path = dir.path().join(name);
+        let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+        std::fs::write(path, text).unwrap();
+    }
     client::verify_client_contexts(dir.path());
     connections::verify_raw_tls(dir.path());
     connections::verify_tunnel(dir.path());

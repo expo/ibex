@@ -74,6 +74,8 @@ pub(super) enum Descriptor {
 
 pub(super) type Entry = (String, String, bool, bool, bool);
 
+// Some operations are only implemented on Unix.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum Output {
     Done,
     Count(usize),
@@ -90,6 +92,7 @@ pub(super) enum Output {
     Entries(Vec<Entry>, bool),
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum FileOp<'a> {
     Read(usize, Option<u64>),
     ReadInto(&'a mut [u8], Option<u64>),
@@ -126,6 +129,29 @@ fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
             },
         }
     })
+}
+
+// Two names can be hard links to one file, so comparing paths is not enough.
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the handle is open and the buffer has the size we report.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 // Windows seek_read/seek_write also move the shared file pointer. The
@@ -309,6 +335,7 @@ fn windows_chmod(path: &str, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum Operation<'a> {
     Descriptor(Option<Arc<Descriptor>>, FileOp<'a>),
     Open(i32, u32),
@@ -324,7 +351,8 @@ pub(super) enum Operation<'a> {
     Remove(bool, bool),
     Unlink,
     Rmdir,
-    Realpath,
+    // True asks the OS for the final name, as realpath.native does.
+    Realpath(bool),
     Rename,
     Copy(u8),
     Link,
@@ -511,7 +539,7 @@ impl Operation<'_> {
                 self.execute(path, "", vfs, syscall)
             }
             Access(0 | 4) if vfs.exists(path) => Ok(Output::Done),
-            Realpath if let Some(key) = vfs.realpath(path) => Ok(Output::Path(key)),
+            Realpath(_) if let Some(key) = vfs.realpath(path) => Ok(Output::Path(key)),
             _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
@@ -559,7 +587,7 @@ impl Operation<'_> {
             // through the same pinned descriptors as a write. No create or truncate.
             Access(2) => p.open(path, libc::O_WRONLY, 0).map(|_| Output::Done),
             Access(6) => p.open(path, libc::O_RDWR, 0).map(|_| Output::Done),
-            Realpath => {
+            Realpath(_) => {
                 read()?;
                 Ok(Output::Path(
                     crate::capabilities::absolute(Path::new(path))?
@@ -746,13 +774,17 @@ impl Operation<'_> {
                 fs::remove_file(path)?;
             }
             Self::Rmdir => fs::remove_dir(path)?,
-            Self::Realpath => {
+            Self::Realpath(native) => {
                 if let Some(key) = vfs.realpath(path) {
                     return Ok(Output::Path(key));
                 }
-                return Ok(Output::Path(
-                    dunce::canonicalize(path)?.to_string_lossy().into_owned(),
-                ));
+                let path = Path::new(path);
+                let real = if native {
+                    dunce::canonicalize(path)?
+                } else {
+                    crate::paths::realpath(path)?
+                };
+                return Ok(Output::Path(real.to_string_lossy().into_owned()));
             }
             Self::Rename => fs::rename(path, dest)?,
             Self::Copy(flags) => {
@@ -779,8 +811,8 @@ impl Operation<'_> {
                         dst.set_len(0)?;
                     }
                 }
-                #[cfg(not(unix))]
-                if fs::canonicalize(path)? == fs::canonicalize(dest)? {
+                #[cfg(windows)]
+                if file_id(&src)? == file_id(&dst)? {
                     return Ok(Output::Done);
                 } else {
                     dst.set_len(0)?;

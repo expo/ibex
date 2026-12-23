@@ -230,75 +230,8 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     crate::object_fast::record_regexp_ctor_cache(vm, p_ptr, f_ptr, p_ptr, compiled_id, re_flags);
     let str_ptr = live[2].as_ptr().unwrap();
     let avail = vm.available_fuel();
-    if avail == u64::MAX
-        && (re_flags & (crate::regexp::FLAG_G | crate::regexp::FLAG_Y)) == 0
-        && let Some(&fe) = vm.regexps.fast_table.get(compiled_id as usize)
-        && fe.kind != 0
-    {
-        let (r, tb, _, _) = unsafe { string_parts(&vm.heap, str_ptr) };
-        if !tb {
-            if fe.kind == 3 {
-                return Ok(Value::from_bool(crate::simd::find_byte_simd(r, fe.aux as u8).is_some()));
-            } else if fe.kind == 1 || fe.kind == 6 {
-                let (mut bailed, mut hit) = (false, false);
-                for &b in r {
-                    if b < 128 {
-                        let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
-                        if ((m >> (b & 63)) & 1) != 0 {
-                            hit = true;
-                            break;
-                        }
-                    } else if fe.aux != 0 {
-                        bailed = true;
-                        break;
-                    }
-                }
-                if !hit && !bailed {
-                    return Ok(Value::FALSE);
-                }
-                if hit && fe.kind == 1 {
-                    return Ok(Value::TRUE);
-                }
-            } else if fe.kind == 4 {
-                if r.is_empty() {
-                    return Ok(Value::from_bool((fe.aux & 1) == 0));
-                }
-                let bail = (fe.aux & 2) != 0;
-                let mut bailed = false;
-                for &b in r {
-                    if b < 128 {
-                        let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
-                        if ((m >> (b & 63)) & 1) == 0 {
-                            return Ok(Value::FALSE);
-                        }
-                    } else if bail {
-                        bailed = true;
-                        break;
-                    } else {
-                        return Ok(Value::FALSE);
-                    }
-                }
-                if !bailed {
-                    return Ok(Value::TRUE);
-                }
-            } else if fe.kind == 5 {
-                if crate::simd::find_byte_simd(r, fe.aux as u8).is_none() {
-                    return Ok(Value::FALSE);
-                }
-            } else if fe.kind == 2 {
-                if r.is_empty() {
-                    return Ok(Value::FALSE);
-                }
-                let b = r[0];
-                if b < 128 {
-                    let m = if b < 64 { fe.mask_lo } else { fe.mask_hi };
-                    if ((m >> (b & 63)) & 1) == 0 {
-                        return Ok(Value::FALSE);
-                    }
-                }
-            }
-        }
-    }
+    // @ref LLP 0003#2 — a prefilter can reject an input without knowing the
+    // charge. Even unlimited calls need the completed matcher's step count.
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
     let step_budget = if avail == u64::MAX {
         MAX_BACKTRACK_STEPS
@@ -318,6 +251,9 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    if host_exhausted && crate::regexp_retry::literal(vm, &live, step_budget) {
+        return Ok(Value::UNDEFINED);
+    }
     let charge = if host_exhausted {
         (steps_used as u64).saturating_add(1)
     } else {

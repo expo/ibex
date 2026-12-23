@@ -99,10 +99,11 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     // promoted and only a major GC frees it. Do not pay for one per large Buffer.
     // @ref LLP 0026.001#22-lower-only-the-external_gc_bytes-floor-cratesibex-heapsrcgcrs-gc_snapshotrs — packaged apps keep the lower floor
     vm.heap.set_external_gc_slack(4 * 1024 * 1024);
-    let entry = if crate::capabilities::restricted() {
+    // The compiler names command text after the launch directory as spelled.
+    let entry = if command || crate::capabilities::restricted() {
         std::path::absolute(entry)
     } else {
-        dunce::canonicalize(entry)
+        crate::paths::realpath(entry)
     }
     .or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

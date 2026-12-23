@@ -1,4 +1,6 @@
-#ifdef IBEX_FAST_NUMERIC_STEPS
+/* @ref LLP 0037.000#33 — a method lap replaces the individual call sites. */
+#if defined(IBEX_FAST_NUMERIC_STEPS) && !defined(IBEX_PGO_CALLS)
+#define IBEX_FAST_METHOD_LOOPS
 IBEX_ALWAYS_INLINE int method_call_op(uint8_t op) {
     static const uint8_t can[256] = {
         [OP_CALL0] = 1,      [OP_CALL1] = 1,        [OP_CALL2] = 1,        [OP_CALL3] = 1,

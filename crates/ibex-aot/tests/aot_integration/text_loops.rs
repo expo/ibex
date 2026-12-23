@@ -237,3 +237,22 @@ fn short_string_scans_preserve_boundaries_case_and_first_match() {
         "abcdefghijklmnopqréî/18/true\nabcdefgh🙂abcdefz/16/true\naaaaaaaaaaaaaaaab/0/true";
     assert_selected_fuel_parity(&ibc, &[b"scan"], &[(&[], expected)]);
 }
+
+// @ref LLP 0004#literal-initialization-and-string-addition — only
+// the non-string primitive goes through numeric formatting.
+#[test]
+fn mixed_string_operands_retain_unpaired_units() {
+    let bytes = compile_js(
+        r#"
+        function units(s, n) {
+            let result = "";
+            for (let i=0; i<s.length; ++i) result += s[i];
+            const a = result + " " + n, b = n + result;
+            print(a.charCodeAt(1), b.charCodeAt(5), a.length, b.length);
+        }
+        const hi = String.fromCharCode(0xd803), lo = String.fromCharCode(0xdf02);
+        units("a" + hi + "b" + lo, 31);
+        "#,
+    );
+    assert_selected_fuel_parity(&bytes, &[b"units"], &[(&[], "55299 57090 7 6")]);
+}

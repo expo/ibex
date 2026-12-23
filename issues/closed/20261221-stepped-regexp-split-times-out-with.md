@@ -43,5 +43,5 @@ including exact charging and hard fuel exhaustion. This receiver takes
 the general path. The plain RegExp fast split accounting change leaves
 the timeout reproducible.
 
-See also [stepped RegExp replace](../20261220-stepped-regexp-replace-retries-without-progress.md),
+See also [stepped RegExp replace](20261220-stepped-regexp-replace-retries-without-progress.md),
 a separate operation with a similar progress symptom.

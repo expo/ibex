@@ -103,7 +103,13 @@ read:
 
 #ifdef IBEX_AOT_PAIR_RESOLVE
 #define unpack_sv aot_unpack_sv
-static __attribute__((noinline,unused)) IBEX_PRESERVE AotRes ib4_read_miss(
+/* @ref LLP 0037.000#208 — avoid nested preserve_most returns in
+ * the unoptimized UBSan build on Apple silicon. This helper is private. */
+static __attribute__((noinline,unused))
+#ifndef IBEX_AOT_CHECK_FACTS
+IBEX_PRESERVE
+#endif
+AotRes ib4_read_miss(
         const VmState *vm,const uint8_t *c,uint64_t obj,uint16_t atom,const Pic4 *pic) {
     uint64_t v=ETAG_UNDEFINED;
     int hit=ibex_aot_compact_get_by_id(vm,c,obj,atom,pic,&v);

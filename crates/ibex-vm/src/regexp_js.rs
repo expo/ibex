@@ -171,7 +171,7 @@ fn exec_compiled_on_str(
     str_ptr: HeapPtr32,
     start_index: usize,
 ) -> Result<Option<RegExpMatch>, Value> {
-    exec_with_grant(vm, compiled_id, str_ptr, start_index, false)
+    exec_with_grant(vm, compiled_id, str_ptr, start_index, false, None)
 }
 
 fn exec_with_grant(
@@ -180,6 +180,7 @@ fn exec_with_grant(
     str_ptr: HeapPtr32,
     start_index: usize,
     single: bool,
+    plain: Option<HeapPtr32>,
 ) -> Result<Option<RegExpMatch>, Value> {
     let avail = vm.available_fuel();
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
@@ -189,7 +190,7 @@ fn exec_with_grant(
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used, synchronous) = {
+    let (res, steps_used, budget) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
@@ -199,39 +200,24 @@ fn exec_with_grant(
         } else {
             RegExpInput::Latin1(raw)
         };
-        // @ref LLP 0003#2 — reserve the entire scan before starting. A class
-        // that cannot bail on a high byte never enters the backtracker.
         let re = vm.regexps.get(compiled_id).unwrap();
-        let limit = raw.len().div_ceil(32);
-        let synchronous = single
-            && !is_two_byte
-            && step_budget > 0
-            && limit > step_budget
-            && limit <= crate::regexp_es2024::TRIAL_STEPS
-            && vm.allow_pause_active
-            && vm.state.fuel_slice_granted != 0
-            && !vm.overdraw_slice_active
-            && vm.runtime_charge == crate::fuel::RuntimeCharge::Ordinary
-            && vm.nested_rust_depth == 0
-            && vm.deadline.is_none()
-            && vm.preempt_check.is_none()
-            && vm.interrupt_handle().is_none()
-            && limit as u64 - avail < vm.nested_overdraw_cap.saturating_sub(vm.nested_overdraw_used)
-            && matches!(re.fast_matcher, crate::regexp_fast::FastMatcher::SingleClass {
-                non_ascii_bail: false, ..
-            });
-        let budget = if synchronous { limit } else { step_budget };
-        let (result, steps) = re.short_exec(input, start_index, budget, &mut scratch);
-        (result, steps, synchronous)
+        let budget = crate::regexp_retry::class_budget(vm, re, input, single, step_budget);
+        let (result, steps) = re.short_exec(input, start_index, budget.steps, &mut scratch);
+        (result, steps, budget)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    if host_exhausted && !budget.refused && crate::regexp_retry::read(
+        vm, plain, str_ptr, step_budget, crate::builtins::BuiltinId::RegExpExec,
+    ) {
+        return Err(Value::UNDEFINED);
+    }
     let charge = if host_exhausted {
         (steps_used as u64).saturating_add(1)
     } else {
         steps_used as u64
     };
-    let charged = if synchronous {
+    let charged = if budget.steps > step_budget {
         vm.charge_synchronous_fuel(charge)
     } else {
         vm.charge_runtime_fuel(charge)
@@ -257,6 +243,8 @@ fn exec_all_flat_on_str(
     compiled: &CompiledRegExp,
     str_ptr: HeapPtr32,
     global: bool,
+    rx: Value,
+    replacement: Option<Value>,
 ) -> Result<FlatMatches, Value> {
     let avail = vm.available_fuel();
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
@@ -266,7 +254,7 @@ fn exec_all_flat_on_str(
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used, synchronous) = {
+    let (res, steps_used, synchronous, fixed) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
@@ -280,6 +268,8 @@ fn exec_all_flat_on_str(
         // A stepped caller with less than one scan can finish it and repay
         // the difference before resuming. Do not lend to the backtracker.
         let cost = input.len().max(1);
+        let fixed = !is_two_byte && compiled.flags & FLAG_Y == 0
+            && compiled.fast_matcher.fixed_flat_cost();
         let synchronous = cost > step_budget
             && avail != 0
             && cost <= MAX_BACKTRACK_STEPS
@@ -289,16 +279,21 @@ fn exec_all_flat_on_str(
             && vm.nested_rust_depth == 0
             // Keep room to enter a nested replacer after charging the scan.
             && cost as u64 - avail < vm.nested_overdraw_cap.saturating_sub(vm.nested_overdraw_used)
-            && compiled.flags & FLAG_Y == 0
-            && matches!(input, RegExpInput::Latin1(_))
-            && compiled.fast_matcher.fixed_flat_cost();
+            && fixed;
         let limit = if synchronous { cost } else { step_budget };
         let (result, steps) =
             compiled.exec_all_flat_budgeted_with_scratch(input, global, limit, &mut scratch);
-        (result, steps, synchronous)
+        (result, steps, synchronous, fixed)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    // Preserve the fixed-cost scanner's refusal when the host capped
+    // overdraw below its known charge. Only defer an unknown match cost.
+    if host_exhausted && !fixed
+        && crate::regexp_retry::flat(vm, str_ptr, rx, replacement, step_budget)
+    {
+        return Err(Value::UNDEFINED);
+    }
     let charge = if host_exhausted {
         (steps_used as u64).saturating_add(1)
     } else {
@@ -572,7 +567,8 @@ pub fn regexp_builtin_exec(
 
     let s_live = vm.root_at(saved + 1).as_ptr().unwrap();
     let single = !global_or_sticky && props_null && sv.as_smi().is_some();
-    let res = exec_with_grant(vm, compiled_id, s_live, last_idx, single)
+    let plain = (props_null && sv.as_smi().is_some()).then_some(re_ptr);
+    let res = exec_with_grant(vm, compiled_id, s_live, last_idx, single, plain)
         .inspect_err(|_| vm.pop_roots(saved))?;
     let re_live = vm.root_at(saved).as_ptr().unwrap();
     let write_li = |vm: &mut Vm, re_p: HeapPtr32, new_li: f64| -> Result<(), Value> {
@@ -697,7 +693,7 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used) = {
+    let (res, steps_used, budget) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_live);
             (r, tb)
@@ -707,16 +703,30 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         } else {
             RegExpInput::Latin1(raw)
         };
-        vm.regexps.get(compiled_id).unwrap().short_test(input, last_idx, step_budget, &mut scratch)
+        let re = vm.regexps.get(compiled_id).unwrap();
+        let budget = crate::regexp_retry::class_budget(vm, re, input, !global_or_sticky, step_budget);
+        let (result, steps) = re.short_test(input, last_idx, budget.steps, &mut scratch);
+        (result, steps, budget)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
+    if host_exhausted && !budget.refused && crate::regexp_retry::read(
+        vm, Some(re_ptr), str_live, step_budget, crate::builtins::BuiltinId::RegExpTest,
+    ) {
+        vm.pop_roots(saved);
+        return Ok(Value::UNDEFINED);
+    }
     let charge = if host_exhausted {
         (steps_used as u64).saturating_add(1)
     } else {
         steps_used as u64
     };
-    if vm.charge_runtime_fuel(charge).is_err() || host_exhausted {
+    let charged = if budget.steps > step_budget {
+        vm.charge_synchronous_fuel(charge)
+    } else {
+        vm.charge_runtime_fuel(charge)
+    };
+    if charged.is_err() || host_exhausted {
         if host_exhausted && vm.nested_rust_depth > 0 {
             vm.overdraw_exceeded = true;
         }
@@ -826,7 +836,7 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
 
     // Global match: collect all match spans in one zero-alloc pass under VM fuel.
     let s_live = vm.root_at(saved).as_ptr().unwrap();
-    let flat = match exec_all_flat_on_str(vm, &compiled, s_live, true) {
+    let flat = match exec_all_flat_on_str(vm, &compiled, s_live, true, re_val, None) {
         Ok(f) => f,
         Err(e) => {
             vm.pop_roots(saved);
@@ -978,7 +988,13 @@ pub fn string_replace_regexp(
         }
     } else {
         let s_live = scope.get_ptr(subject);
-        match exec_all_flat_on_str(scope.vm(), &compiled, s_live, global) {
+        let rx = scope.get(regex);
+        if scope.vm_ref().allow_pause_active
+            && crate::regexp_retry::replace(scope.vm(), &compiled, compiled_id, s_live, rx, repl)
+        {
+            return Ok(Value::UNDEFINED);
+        }
+        match exec_all_flat_on_str(scope.vm(), &compiled, s_live, global, rx, Some(repl)) {
             Ok(f) => f,
             Err(e) => {
                 return finish_regexp_builtin(scope.vm_ref(), Err(e));

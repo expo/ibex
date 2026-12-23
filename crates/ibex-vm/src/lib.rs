@@ -93,6 +93,7 @@ mod regexp_exec_fast;
 mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;
+mod regexp_retry;
 mod regexp_trial;
 pub mod regexp_unicode;
 pub mod root;

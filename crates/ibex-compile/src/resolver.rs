@@ -1329,15 +1329,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
                     let line_index = lines[mod_idx].as_ref().unwrap();
                     let analysis = analyses[mod_idx].as_ref().unwrap();
-                    if retain_text && let Some(host) = resolver.as_deref_mut() {
-                        if let Some((ranges, directive, sloppy)) = crate::debug_info::function_sources(
+                    if retain_text
+                        && let Some(host) = resolver.as_deref_mut()
+                        && let Some((ranges, directive, sloppy)) = crate::debug_info::function_sources(
                             analysis,
                             node.source,
                             &node.program.unwrap().comments,
                             node.original.as_ref(),
-                        ) {
-                            host.record_function_sources(fn_base, line_index.source, ranges, directive, sloppy);
-                        }
+                        )
+                    {
+                        host.record_function_sources(fn_base, line_index.source, ranges, directive, sloppy);
                     }
                     let boundary_ctx = if self.opts.check_boundaries {
                         node.program.map(|prog| {

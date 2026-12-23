@@ -330,6 +330,62 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     }
 }
 
+// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — always
+// publish an entry index together with the storage it counts from.
+fn set_collection_cursor(vm: &mut Vm, iter: HeapPtr32, entries: HeapPtr32, index: u32) {
+    let witness = SmallValue::from_cell(entries);
+    let changed = unsafe {
+        let slots = object_inline_slots_mut(vm.heap.cage_base(), iter);
+        let changed = slots[3] != witness;
+        slots[1] = SmallValue::from_smi(index as i32).unwrap();
+        slots[3] = witness;
+        changed
+    };
+    if changed {
+        vm.heap.write_barrier_sv(iter, witness);
+    }
+}
+
+// @ref LLP 0031.017#deleted-entries — a fused lookup may already have
+// invoked a getter. Only a step with evaluated operands can retry.
+fn saved_iterator_step(vm: &Vm, iter: HeapPtr32) -> bool {
+    use ibex_bc::decode::DecodedOp;
+    let Some((op, regs, _)) = crate::fast_paths::saved_call(vm) else {
+        return false;
+    };
+    let (receiver, method) = match op {
+        DecodedOp::IterNext { iter, next, .. } => (iter, next),
+        DecodedOp::CallThis0 { callee, this_r, .. } => (this_r, callee),
+        _ => return false,
+    };
+    regs.get(receiver as usize) == Some(&Value::from_object(iter))
+        && regs.get(method as usize).is_some_and(|f| {
+            crate::collections::collections_builtins::is_intrinsic_native(vm, *f, BuiltinId::IteratorNext)
+        })
+}
+
+fn charge_deleted_block(
+    vm: &mut Vm,
+    iter: HeapPtr32,
+    entries: HeapPtr32,
+    index: u32,
+) -> Result<(), Value> {
+    if vm.may_scope_traversal() && vm.nested_rust_depth == 0 && vm.state.fuel_slice_granted != 0 {
+        if !saved_iterator_step(vm, iter) {
+            return vm.charge_synchronous_fuel(4).map_err(|_| Value::UNDEFINED);
+        }
+        if vm.defer_unpaid_charge(4) {
+            return Err(Value::UNDEFINED);
+        }
+        vm.charge_runtime_fuel(4).map_err(|_| Value::UNDEFINED)?;
+        // The next charge can pause. Re-resolve from the first unpaid
+        // slot on retry, without consuming a key or repaying this block.
+        set_collection_cursor(vm, iter, entries, index);
+        return Ok(());
+    }
+    vm.charge_runtime_fuel(4).map_err(|_| Value::UNDEFINED)
+}
+
 /// Step a built-in heap iterator without allocating a `{ value, done }` result object.
 pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Value> {
     if !this.is_object() {
@@ -520,8 +576,8 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                     }
                     i += 2;
                     skips += 1;
-                    if skips.is_multiple_of(64) && vm.charge_runtime_fuel(4).is_err() {
-                        return Err(Value::UNDEFINED);
+                    if skips.is_multiple_of(64) {
+                        charge_deleted_block(vm, iter_ptr, entries, (i / 2) as u32)?;
                     }
                 }
             }
@@ -529,15 +585,7 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                 mark_exhausted(vm, iter_ptr, kind_raw);
                 return Ok(None);
             };
-            let new_ent_sv = SmallValue::from_cell(entries);
-            unsafe {
-                let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
-                slots[1] = SmallValue::from_smi(ni as i32).unwrap();
-                slots[3] = new_ent_sv;
-            }
-            if new_ent_sv != slot3_sv {
-                vm.heap.write_barrier_sv(iter_ptr, new_ent_sv);
-            }
+            set_collection_cursor(vm, iter_ptr, entries, ni);
             let out_v = match kind {
                 IterKind::MapKeys => k,
                 IterKind::MapValues => v,
@@ -597,8 +645,8 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                     }
                     i += 1;
                     skips += 1;
-                    if skips.is_multiple_of(64) && vm.charge_runtime_fuel(4).is_err() {
-                        return Err(Value::UNDEFINED);
+                    if skips.is_multiple_of(64) {
+                        charge_deleted_block(vm, iter_ptr, entries, i as u32)?;
                     }
                 }
             }
@@ -606,15 +654,7 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                 mark_exhausted(vm, iter_ptr, kind_raw);
                 return Ok(None);
             };
-            let new_ent_sv = SmallValue::from_cell(entries);
-            unsafe {
-                let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
-                slots[1] = SmallValue::from_smi(ni as i32).unwrap();
-                slots[3] = new_ent_sv;
-            }
-            if new_ent_sv != slot3_sv {
-                vm.heap.write_barrier_sv(iter_ptr, new_ent_sv);
-            }
+            set_collection_cursor(vm, iter_ptr, entries, ni);
             let out_v = if kind == IterKind::SetEntries {
                 let vr = vm.push_root(v);
                 let pair = alloc_array(vm, 2, ElementsKind::PackedValues).map_err(|_| {

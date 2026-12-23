@@ -5,6 +5,12 @@ use super::*;
 #[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
 const FIRST_OSR_SLICE: u32 = 1024;
 
+enum Invocation {
+    Call,
+    Apply,
+    Construct,
+}
+
 impl Vm {
     /// Expose a global property on `globalThis` (used by host/tests to inject a `HostCap` or API).
     pub fn set_global(&mut self, name: &str, val: Value) -> Result<(), VmError> {
@@ -29,7 +35,18 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        self.call_value_inner(callee, this_val, args, false)
+        self.call_value_inner(callee, this_val, args, Invocation::Call)
+    }
+
+    /// @ref LLP 0001#8 — materializing the list has charged fuel and may
+    /// have invoked getters. A native target must not replay that work.
+    pub(crate) fn call_with_list(
+        &mut self,
+        callee: Value,
+        this_val: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        self.call_value_inner(callee, this_val, args, Invocation::Apply)
     }
     /// Invoke a constructor (`new` / `super()`) preserving `this_val` and allowing class constructors.
     #[inline]
@@ -39,15 +56,16 @@ impl Vm {
         this_val: Value,
         args: &[Value],
     ) -> Result<Value, Value> {
-        self.call_value_inner(callee, this_val, args, true)
+        self.call_value_inner(callee, this_val, args, Invocation::Construct)
     }
     fn call_value_inner(
         &mut self,
         callee: Value,
         this_val: Value,
         args: &[Value],
-        allow_class_ctor: bool,
+        invocation: Invocation,
     ) -> Result<Value, Value> {
+        let allow_class_ctor = matches!(invocation, Invocation::Construct);
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
@@ -147,7 +165,12 @@ impl Vm {
                     Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
                     let live_this = self.root_at(saved + 1);
-                    if matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply) {
+                    // @ref LLP 0031.017#execution-mode — a traversal cannot restart to
+                    // retry one of its calls, such as a matcher under a short grant.
+                    if self.runtime_charge == crate::fuel::RuntimeCharge::Traversal
+                        || matches!(invocation, Invocation::Apply)
+                        || matches!(bid, BuiltinId::FunctionApply | BuiltinId::ReflectApply)
+                    {
                         self.continue_after_effects(|vm| {
                             vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
                         })

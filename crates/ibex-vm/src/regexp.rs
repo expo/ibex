@@ -280,12 +280,27 @@ impl CharClass {
         }
     }
 
+    // @ref LLP 0003#2 — one byte alphabet per compiled class.
     fn fill_latin1(&mut self, icase: bool, unicode: bool) {
+        if self.ranges.is_empty()
+            && self.folded_ranges.is_empty()
+            && self.unicode_props.is_empty()
+            && !(icase && unicode)
+        {
+            self.latin1 =
+                crate::regexp_canon::byte_set(self.ascii_bits, self.specials, self.negated);
+            return;
+        }
+
         for u in 0..256u16 {
             if self.matches_mode(u, icase, unicode) {
                 self.latin1[usize::from(u >> 6)] |= 1 << (u & 63);
             }
         }
+    }
+
+    pub(crate) fn compiled_ascii(&self) -> [u64; 2] {
+        [self.latin1[0], self.latin1[1]]
     }
 
     #[inline(always)]
@@ -851,8 +866,8 @@ pub(crate) fn is_line_term_cp(cp: u32) -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn is_digit(u: u16) -> bool {
-    (b'0' as u16..=b'9' as u16).contains(&u)
+pub(crate) const fn is_digit(u: u16) -> bool {
+    u <= 127 && (u as u8).is_ascii_digit()
 }
 
 #[inline(always)]
@@ -861,15 +876,12 @@ pub(crate) fn is_digit_cp(cp: u32) -> bool {
 }
 
 #[inline(always)]
-pub(crate) fn is_word(u: u16) -> bool {
-    (b'a' as u16..=b'z' as u16).contains(&u)
-        || (b'A' as u16..=b'Z' as u16).contains(&u)
-        || (b'0' as u16..=b'9' as u16).contains(&u)
-        || u == b'_' as u16
+pub(crate) const fn is_word(u: u16) -> bool {
+    u <= 127 && ((u as u8).is_ascii_alphanumeric() || u == b'_' as u16)
 }
 
 #[inline(always)]
-pub(crate) fn is_space(u: u16) -> bool {
+pub(crate) const fn is_space(u: u16) -> bool {
     matches!(
         u,
         0x0009..=0x000D

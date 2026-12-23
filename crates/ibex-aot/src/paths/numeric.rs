@@ -16,11 +16,20 @@ pub(super) fn mode() -> Option<bool> {
 pub(super) fn lower(
     flow: &Flow<'_>,
     pgo: &PgoFeedback,
-    argc: usize,
-    slots: &mut usize,
+    site: &CallSite,
+    layout: &mut layout::Layout,
+    root: bool,
 ) -> Option<String> {
     use Op::*;
-    let verify = mode()?;
+    let verify = mode()? || layout.stable.policy == invariant::Policy::Check;
+    let argc = site.args.len();
+    let fixed = if root {
+        layout.stable.args(site)
+    } else {
+        RegSet::EMPTY
+    };
+    let slots = &mut layout.numeric;
+    let id = layout.root;
     let f = flow.body();
     let len = f.insts.len();
     if !(5..=64).contains(&len) || f.has_loops || !crate::emit::loop_fast::distinct_sites(f) {
@@ -60,6 +69,13 @@ pub(super) fn lower(
                     return None;
                 }
                 group.push(ic);
+                if fixed.contains(obj) {
+                    write!(
+                        body,
+                        "    if(ib4_hold_{id}) d{dst}=arg{obj}->values[{index}]; else "
+                    )
+                    .unwrap();
+                }
                 writeln!(body,"    if(!ib4_numeric_field(c,v{obj},group{obj}->slot[{index}],&d{dst})) goto general_fields;").unwrap();
                 if verify {
                     writeln!(body,"    if(ibex_aot_compact_get_by_id(vm,c,v{obj},{atom},ics+{ic},&tmp)!=1 || f64_to_u64(d{dst})!=tmp) __builtin_trap();").unwrap();
@@ -127,6 +143,24 @@ pub(super) fn lower(
             .map(|ic| ic.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        if fixed.contains(reg) {
+            layout.stable.projected = true;
+            writeln!(
+                out,
+                "    static const uint8_t fields{reg}[]={{{list}}};
+    const Ib4NumericLayout *group{reg}=NULL;
+    Ib4NumericParam *arg{reg}=layout->numeric+{slots};
+    if(ib4_hold_{id}) {{
+        if(!ib4_hold_values(arg{reg},c,v{reg},ics,fields{reg},{n})) goto general_fields;
+    }} else {{
+        group{reg}=ib4_numeric_shape(arg{reg},c,v{reg},ics,fields{reg},{n});
+        if(!group{reg}) goto general_fields;
+    }}"
+            )
+            .unwrap();
+            *slots += 1;
+            continue;
+        }
         writeln!(out,"    static const uint8_t fields{reg}[]={{{list}}};
     const Ib4NumericLayout *group{reg}=ib4_numeric_shape(layout->numeric+{slots},c,v{reg},ics,fields{reg},{n});
     if(!group{reg}) goto general_fields;").unwrap();

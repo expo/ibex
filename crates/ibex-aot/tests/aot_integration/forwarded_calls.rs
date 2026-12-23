@@ -289,3 +289,304 @@ fn native_static_method_observes_replacement_and_argument_order() {
         &[(&["--no-lockdown"], "a replaced 42\n17 1")],
     );
 }
+
+// @ref LLP 0001#8 — the very first body is longer than the nested-call allowance.
+#[test]
+fn cold_construct_enters_the_guest_frame_before_the_first_pause() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0;
+        function Item(box, n, mode) {
+            if (new.target !== Item) throw "wrong target";
+            visits++;
+            for (let i = 0; i < n; ++i) box.x = i + 1;
+            this.box = box;
+            if (mode === 1) return { box: box };
+            if (mode === 2) throw box;
+        }
+        function make(ctor, n, mode) { return new ctor({ x: -1 }, n, mode); }
+        const a = make(Item, 67001, 0), b = make(Item, 4, 1);
+        let caught;
+        try { make(Item, 11, 2); } catch (e) { caught = e.x; }
+        print(a.box.x, a instanceof Item, b.box.x, b instanceof Item, visits, caught);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "67001 true 4 false 3 11")];
+    assert_selected_fuel_parity(&ibc, &[b"make"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"make", b"Item"], cases);
+}
+
+// @ref LLP 0037.000#231 — the interrupted callback and the next Get
+// both unwind to the original forEach, including on an AOT return.
+#[test]
+fn for_each_resumes_nested_calls_and_throwing_index_reads() {
+    let ibc = compile_js(
+        r#"
+        let visits = 0, total = 0, reads = 0;
+        function tick(v) {
+            for (let n = 0; n < v; ++n) ++total;
+        }
+        function visit(v, i, array) {
+            ++visits;
+            [v].forEach(tick);
+            if (i === 0) {
+                Object.defineProperty(array, 1, {get() {
+                    ++reads;
+                    if (v === 2) throw 41;
+                    return 3;
+                }});
+                delete array[2];
+                array.push(8);
+            }
+            if (v === 5) throw 43;
+            return {};
+        }
+        function invoke(n, last) {
+            try {
+                const result = [n, 99, 4, last].forEach(visit);
+                return result === undefined ? 1 : 0;
+            } catch (e) { return e; }
+        }
+        print(invoke(67001, 6), invoke(2, 6), invoke(7, 5), visits, reads, total);
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 41 43 7 3 67027")];
+    assert_selected_fuel_parity(&ibc, &[b"invoke"], cases);
+    assert_selected_fuel_parity(&ibc, &[b"invoke", b"visit", b"tick"], cases);
+}
+
+// @ref LLP 0031.017#execution-mode — compare a mixed callback and an
+// empty native table where the block charge follows the first 1,023 maps.
+#[test]
+fn array_from_preserves_the_mapper_prefix_across_a_grant() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0;
+        function map(x, i) {
+            if (i !== calls++) throw "replayed mapper";
+            return i;
+        }
+        function make() {
+            const a = Array.from({get length() {
+                if (++reads !== 1) throw "replayed getter";
+                return 1024;
+            }}, map);
+            print(reads, calls, a.length, a[1023]);
+        }
+        make();
+        "#,
+    );
+    let cases: &[(&[&str], &str)] = &[(&[], "1 1024 1024 1023")];
+    assert_selected_fuel_parity(&ibc, &[b"make", b"map"], cases);
+}
+
+#[test]
+fn absent_discriminant_checks_live_labels_and_prototypes() {
+    let ibc = compile_js(r#"
+function visit(fn, x) { return fn(x); }
+function main() {
+    let target = "a", reads = 0;
+    const other = ["b"];
+    function match(x) {
+        if (x.tag === target) return 1;
+        if (x.tag === other[0]) return 2;
+    }
+    const arr = [];
+    for (let i = 0; i < 20; ++i) {
+        visit(match, "s");
+        visit(match, arr);
+    }
+    print(visit(match, "s"), visit(match, arr));
+    Object.defineProperty(String.prototype, "tag", {
+        get() { ++reads; return "a"; }, configurable: true
+    });
+    Array.prototype.tag = "b";
+    print(visit(match, "s"), visit(match, arr), reads);
+    delete String.prototype.tag;
+    delete Array.prototype.tag;
+    reads = 0;
+    target = undefined;
+    print(visit(match, "s"), visit(match, arr));
+    target = "a";
+    other[0] = undefined;
+    print(visit(match, "s"), visit(match, arr));
+    other[0] = "b";
+    arr.tag = "b";
+    print(visit(match, arr));
+    const inherited = [];
+    Object.setPrototypeOf(inherited, { tag: "a" });
+    print(visit(match, inherited));
+    const obj = { get tag() { return ++reads === 1 ? "x" : "b"; } };
+    print(visit(match, obj), reads);
+    const proxy = new Proxy([], { get() { ++reads; return "a"; } });
+    print(visit(match, proxy), reads);
+    Object.defineProperty(other, "0", { get() { ++reads; return undefined; }, configurable: true });
+    print(visit(match, "s"), visit(match, []), reads);
+    Object.defineProperty(other, "0", { get() { throw "stop"; } });
+    try { visit(match, []); } catch (e) { print(e); }
+}
+main();
+"#);
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches("/* absent discriminant */").count(), 1);
+    let expected = "undefined undefined\n1 2 1\n1 1\n2 2\n2\n1\n2 2\n1 3\n2 2 5\nstop";
+    assert_selected_fuel_parity(&ibc, &[b"visit", b"match"], &[(&["--no-lockdown"], expected)]);
+}
+
+#[test]
+fn absent_discriminant_requires_the_same_field_and_only_unequal_edges() {
+    let ibc = compile_js(r#"
+        function main() {
+            const labels = ["b"];
+            function ok(x) { if (x.kind === labels[0]) return 1; }
+            function len(x) { if (x.length === labels[0]) return 1; }
+            function index(x) { if (x["0"] === labels[0]) return 1; }
+            function different(x) {
+                if (x.kind === labels[0]) return 1;
+                if (x.next === labels[0]) return 2;
+            }
+            function inverted(x) { if (x.kind !== labels[0]) return 1; }
+            function effect(x) { if (x.kind === labels[0]) return 1; print("else"); }
+            return [ok, len, index, different, inverted, effect];
+        }
+        main();
+    "#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* absent discriminant */").count(), 1);
+}
+
+// @ref LLP 0031.017#execution-mode — a later source may owe more than
+// one grant after the first getter has made an observable change.
+#[test]
+fn wide_assign_preserves_the_first_source_on_a_short_grant() {
+    let fields = (0..96).map(|i| format!("k{i}:{i},")).collect::<String>();
+    let ibc = compile_js(
+        &r#"
+        let calls = 0;
+        function copy(wide) {
+            const first = {get a() { if (++calls !== 1) throw "replayed"; return 41; }};
+            const result = Object.assign({}, first, wide);
+            print(calls, result.a, result.k95, {...result}.k90);
+        }
+        copy({FIELDS});
+        "#
+        .replace("FIELDS", &fields),
+    );
+    assert_selected_fuel_parity(&ibc, &[b"copy"], &[(&[], "1 41 95 90")]);
+}
+
+// @ref LLP 0003#2 — retaining the unmatched scan cannot replay a
+// previous effect or a later successful replacement.
+#[test]
+fn replacement_scan_preserves_the_next_callback() {
+    let ibc = compile_js(
+        r#"
+        let calls = 0;
+        function format(s) {
+            ++calls;
+            const word = s.replace(/^([+-])?\./, "$10.").replace(/c(\d+)/, "$1");
+            return word.replaceAll(/(?=z)z/g, "?").replace(/3/, () => ++calls);
+        }
+        print(format("123"), format(".3"), format("αβγ"), format("c3z"), calls);
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"format"], &[(&[], "122 0.4 αβγ 7? 7")]);
+}
+
+// @ref LLP 0031.017#execution-mode — the 1,024th step can follow
+// both a constructor entered from compiled code and a guest getter.
+#[test]
+fn iterable_blocks_preserve_the_inserted_prefix() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, opens = 0, closes = 0;
+        const item = {0: 'x', get 1() {
+            if (++reads === 2048) throw 'stop';
+            return reads;
+        }};
+        function source() {
+            let n = 0;
+            return {
+                [Symbol.iterator]() {
+                    if (n) throw 'replayed';
+                    ++opens;
+                    return this;
+                },
+                next() { return {done: ++n > 1024, value: item}; },
+                return() { ++closes; return {}; }
+            };
+        }
+        function collect() {
+            const a = Object.fromEntries(source());
+            const set = new Set(source());
+            try { new Map(source()); }
+            catch (error) { print(a.x, set.size, error, reads, opens, closes); }
+        }
+        collect();
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"source", b"collect"],
+        &[(&[], "1024 1 stop 2048 3 1")],
+    );
+}
+
+// @ref LLP 0003#2 — the fused call has already resolved the original
+// method. Replaying a lookup after the getter changes the prototype
+// would apply the replacement to the wrong callee.
+#[test]
+fn mutable_regexp_calls_keep_the_resolved_callee() {
+    let ibc = compile_js(
+        r#"
+        let reads = 0, calls = 0;
+        const native = String.prototype.replace;
+        Object.defineProperty(String.prototype, "replace", {
+            get() {
+                if (++reads > 1) throw "repeated lookup";
+                Object.defineProperty(String.prototype, "replace", {value: () => { throw "wrong method"; }});
+                return native;
+            },
+            configurable: true
+        });
+        function upper(x) {
+            if (++calls > 2) throw "repeated callback";
+            return x.toUpperCase();
+        }
+        function format(text, re, callback) {
+            re.lastIndex = 11;
+            const result = text.replace(re, callback);
+            const matches = text.match(re);
+            return [result, matches.join("-"), re.lastIndex, reads, calls].join("/");
+        }
+        print(format("a first c", /^a|c$/gm, upper));
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"format", b"upper"],
+        &[(&["--no-lockdown"], "A first C/a-c/0/1/2")],
+    );
+}
+
+// @ref LLP 0031.017#deleted-entries — publish the witness and cursor
+// together, with the cleanup flag armed at an unpaid IterNext.
+#[test]
+fn deleted_entries_keep_the_first_live_key() {
+    let ibc = compile_js(
+        r#"
+        function first(it) {
+            for (let k of it) return k;
+        }
+        function read() {
+            const m = new Map();
+            for (let i=0; i<129; ++i) m.set(i,i+1);
+            const keys = m.keys(), values = m.values();
+            for (let i=0; i<128; ++i) m.delete(i);
+            print(first(keys), values.next().value, keys.next().done, first(values));
+        }
+        read();
+        "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"first", b"read"], &[(&[], "128 129 true undefined")]);
+}

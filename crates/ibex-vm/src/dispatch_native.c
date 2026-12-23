@@ -14,7 +14,6 @@ extern int ibex_try_str_trim_end_fast(VmState *vm, uint8_t *cage, uint64_t slow_
 extern int ibex_try_array_flat1_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_symbol_for_fast(const VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_object_create_proto_fast(VmState *vm, uint8_t *cage, uint64_t proto_v, uint64_t *out_res);
-extern int ibex_try_regexp_w23_fast(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe, uint32_t bid, uint32_t str_off, const uint8_t *sdata, uint32_t slen, uint64_t *out_res);
 extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *re, uint32_t str_off, const uint8_t *sdata, uint32_t slen, uint32_t rli, uint64_t *out_res);
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
@@ -261,7 +260,7 @@ IBEX_NATIVE_ROUTER {
     case BID_PARSE_FLOAT: case BID_GLOBAL_IS_FINITE: case BID_ARRAY_CONCAT:
     case BID_NUMBER_CTOR: case BID_BOOLEAN_CTOR: case BID_NUMBER_TO_FIXED:
     case BID_TYPED_ARRAY_FILL: case BID_TYPED_ARRAY_SUBARRAY: case BID_TYPED_ARRAY_SET:
-    case BID_STRING_SEARCH: case BID_REFLECT_APPLY: case BID_STRING_LAST_INDEX_OF:
+    case BID_REGEXP_TEST: case BID_STRING_MATCH: case BID_STRING_SEARCH: case BID_REFLECT_APPLY: case BID_STRING_LAST_INDEX_OF:
     case BID_STRING_TRIM_START: case BID_ARRAY_BUFFER_IS_VIEW: case BID_STRING_LOCALE_COMPARE:
     case BID_STRING_VALUE_OF: case BID_STRING_SUBSTR:
         return ibex_try_call_w16_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
@@ -944,8 +943,6 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
         }
     } break;
     case BID_REGEXP_EXEC:
-    case BID_REGEXP_TEST:
-    case BID_STRING_MATCH:
     case BID_STRING_REPLACE:
         return native_regexp(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     case BID_OBJECT_PROTO_TO_STRING: if (vm->obj_to_str[0] != 0u) {
@@ -1104,7 +1101,7 @@ IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
 }
 
 /* @ref LLP 0024#20-direct-regular-expression-calls-2026-12-19 — the property name at the call site chose this entry,
- * the live callee decides. The C shortcuts come first because they charge nothing. */
+ * the live callee decides. A C hit records the completed scan before returning. */
 extern int ibex_regexp_direct(VmState *vm, uint32_t bid, uint64_t receiver, const uint64_t *args, uint32_t unused, uint64_t *out);
 int ibex_aot_call_regexp(VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint32_t unused, uint64_t *out) {
     if ((cv & PTAG_MASK) != PTAG_OBJECT || vm->fuel_remaining_u64 != UINT64_MAX) return 0;

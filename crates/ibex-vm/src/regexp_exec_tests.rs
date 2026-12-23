@@ -493,7 +493,7 @@ fn trial_buckets_match_only_full_keys_across_local_ranges() {
 
 // @ref LLP 0037.000#122 — dense and sparse matches must cost the same across step sizes.
 #[test]
-fn split_class_cost_is_independent_of_match_density_and_grants() {
+fn split_scan_cost_is_independent_of_match_density_and_grants() {
     use crate::{RunOutcome, Vm, VmConfig, VmError};
 
     for (src, cost, expected) in [
@@ -501,6 +501,11 @@ fn split_class_cost_is_independent_of_match_density_and_grants() {
         (r#"globalThis.answer = "a b c d e f g h i j k l m n o p q r s t u v w x y z".split(/[ \n]/g).length"#, 6, 26.0),
         (r#"globalThis.answer = "A".repeat(2048).split(/[ ]+/g).length"#, 256, 1.0),
         (r#"globalThis.answer = /[ ,]+/g[Symbol.split]("a b, c d e f,g h i j k l m n o p q r s t u v w x y z").length"#, 6, 26.0),
+        // @ref LLP 0037.000#227 — one-pass DFA splits must keep the same price.
+        (r#"globalThis.answer = "note @blue now #45 then @gold ok".split(/(@[a-z]+|#\d+)/g).length"#, 4, 7.0),
+        (r#"globalThis.answer = "ab--cd--ef--gh--ij--kl--mn--op--qr".split(/--/).length"#, 4, 9.0),
+        (r#"globalThis.answer = "ab--cd-ef--gh--ij--kl--mn--op--qr".split(/(--)/g, 4).length"#, 4, 4.0),
+        (r#"globalThis.answer = "plain text with no marker present".split(/(@[a-z]+|#\d+)/g).length"#, 4, 1.0),
     ] {
         let bytes =
             ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script()).unwrap();
@@ -536,7 +541,6 @@ fn split_class_cost_is_independent_of_match_density_and_grants() {
 // @ref LLP 0037.000#221 — re-entering the native call would repeat the getter.
 #[test]
 fn split_species_keeps_the_first_constructor_across_small_grants() {
-    use crate::{RunOutcome, Vm, VmConfig, VmError};
     let source = r#"
         globalThis.reads = 0;
         const x = /[ ]+/;
@@ -548,12 +552,36 @@ fn split_species_keeps_the_first_constructor_across_small_grants() {
         });
         globalThis.answer = "a b c d e f g h i j k".split(x).length;
     "#;
+    assert_eq!(check_resumable_matcher(source), 23);
+}
+
+// @ref LLP 0003#2 — a global replacement may need several calls to exec.
+// The symbol lookup is observable exactly once, even on a one-tick grant.
+#[test]
+fn replace_all_preserves_the_symbol_getter_before_matching() {
+    check_resumable_matcher(r#"
+        globalThis.reads = 0;
+        const x = /(?=z)z/g;
+        Object.defineProperty(x, Symbol.replace, {
+            get() {
+                if (++globalThis.reads !== 1) throw Error("repeated lookup");
+                return RegExp.prototype[Symbol.replace];
+            }
+        });
+        const result = "3z4z5z6z7z8".replaceAll(x, () => "!");
+        if (result !== "3!4!5!6!7!8") throw Error("result");
+        globalThis.answer = result.length;
+    "#);
+}
+
+fn check_resumable_matcher(source: &str) -> u64 {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
     let bytes = ibex_compile::compile_source(source, &ibex_compile::CompileOptions::classic_script()).unwrap();
     let create = |fuel_budget| Vm::new(VmConfig { lockdown: false, fuel_budget, ..VmConfig::default() }).unwrap();
     let mut reference = create(u64::MAX);
     reference.run_module(bytes.clone()).unwrap();
     let cost = reference.fuel_spent();
-    assert_eq!(cost, 23);
+    assert!(cost > 7);
     for stress in [false, true] {
         for grant in [1, 2, 5, 7, cost - 1, cost, cost + 1, u64::MAX] {
             let mut vm = create(grant);
@@ -580,6 +608,7 @@ fn split_species_keeps_the_first_constructor_across_small_grants() {
     assert!(matches!(bounded.run_module_stepped(bytes), Err(VmError::BudgetExceeded)));
     assert_eq!(bounded.get_global("reads").as_f64(), Some(1.0));
     assert!(bounded.get_global("answer").is_undefined());
+    cost
 }
 
 #[test]
@@ -610,4 +639,433 @@ fn skipped_retries_charge_each_failed_attempt() {
             }
         }
     }
+}
+
+// @ref LLP 0003#2 — a charged scan can pause before any replacement is visible.
+#[test]
+fn stepped_regexp_replacement_keeps_the_original_operands_and_each_effect() {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
+    for (source, expected) in [
+        (
+            r#"
+            let calls = 0;
+            const re = /~([^]*?)~/g;
+            const text = "a~b~ c~~ d~ef~!";
+            const s = text.replace(re, (whole, part, start) => {
+                calls++;
+                if (calls > 3) throw Error("duplicated replacement");
+                return start + part;
+            });
+            globalThis.answer = [s, calls, re.lastIndex].join("/");
+        "#,
+            "a1b c6 d10ef!/3/0",
+        ),
+        (
+            r#"
+            let calls = 0;
+            const re = /~([^]*?)~/gm;
+            const text = "中~" + "台🎵".repeat(201) + "~文~é~";
+            const s = text.replace(re, (whole, part, start) => {
+                calls++;
+                return start + ":" + part.length;
+            });
+            globalThis.answer = [s, calls, re.lastIndex].join("/");
+        "#,
+            "中1:603文607:1/2/0",
+        ),
+        (
+            r#"
+            let reads = 0;
+            const obj = { get text() { reads++; return "abc".repeat(1024); } };
+            const r = /\r\n?/g;
+            r.lastIndex = 9;
+            globalThis.answer = [obj.text.replace(r, "!").length, reads, r.lastIndex].join("/");
+        "#,
+            "3072/1/0",
+        ),
+        (
+            r#"
+            let calls = 0, observed = "";
+            try {
+                const input = "a|x| b|y|";
+                input.replace(/\|([^]*?)\|/g, (all, item) => {
+                    calls++;
+                    if (item === "y") throw "late";
+                    observed += item;
+                    return item;
+                });
+            } catch(e) { observed += e; }
+            globalThis.answer = [calls, observed].join("/");
+        "#,
+            "2/xlate",
+        ),
+        (
+            r#"
+            const re = /([a-z]+)([0-9]+)/g;
+            const text = "one12 two34 three";
+            const a = re.exec(text), b = re.exec(text), c = re.exec(text);
+            globalThis.answer = [a[1], b[2], c, re.lastIndex].join("/");
+        "#,
+            "one/34//0",
+        ),
+        (
+            r#"
+            const re = /[^\x20-\x7f]/;
+            const text = "a".repeat(200);
+            let reads = 0;
+            const o = { get text() { reads++; return text; } };
+            globalThis.answer = [re.test(o.text), reads, re.lastIndex].join("/");
+        "#,
+            "false/1/0",
+        ),
+        (
+            r#"
+            const text = "pqqr12 pqqr34";
+            const re = /(pq+r)(\d+)/g;
+            let reads = 0;
+            const get = { get value() { reads++; return text; } };
+            const a = re.test(get.value), i = re.lastIndex;
+            const b = re.test(get.value), j = re.lastIndex;
+            const c = re.test(get.value);
+            globalThis.answer = [a,i,b,j,c,re.lastIndex,reads].join("/");
+        "#,
+            "true/6/true/13/false/0/3",
+        ),
+        (
+            r#"
+            const text = "pqqr12 pqqr34";
+            const all = text.match(/(pq+r)(\d+)/g);
+            const first = text.match(/(pq+r)(\d+)/);
+            const tested = /(pq+r)(\d+)/.test(text);
+            globalThis.answer = [all[1],first[2],tested].join("/");
+        "#,
+            "pqqr34/12/true",
+        ),
+        (
+            r#"
+            const text = "pqqr12 pqqr34";
+            let calls = 0;
+            const input = { get s() { calls++; return text; } };
+            const result = input.s.replace(/(pq+r)(\d+)/g, (m, _, digits) => {
+                calls++;
+                return digits;
+            });
+            globalThis.answer = [result,calls].join("/");
+        "#,
+            "12 34/3",
+        ),
+        (
+            r#"
+            const re = /([a-z]+)(\d+)/g;
+            const text = "red12 blue34";
+            let lengths = 0, reads = 0;
+            const list = { get length() { ++lengths; return 1; },
+                           get 0() { ++reads; return text; } };
+            const a = re.exec.apply(re, [text]);
+            const b = Reflect.apply(re.exec, re, list);
+            const c = re.exec.apply(re, list);
+            globalThis.answer = [a[1],b[2],c,re.lastIndex,lengths,reads].join("/");
+        "#,
+            "red/34//0/2/2",
+        ),
+        (
+            r#"
+            let reads = 0, calls = 0;
+            const args = { get length() { ++reads; return 2; }, 0: /(\d+)/g,
+                           1: () => { ++calls; throw "done"; } };
+            try { String.prototype.replace.apply("a12", args) }
+            catch (e) { globalThis.answer = [e,reads,calls].join("/"); }
+        "#,
+            "done/1/1",
+        ),
+        (
+            r#"
+            let calls = 0;
+            const text = "Ω & x < y";
+            const html = text.replace(/[&<>]/g, () => { ++calls; return "."; });
+            globalThis.answer = [html,calls].join("/");
+        "#,
+            "Ω . x . y/2",
+        ),
+    ] {
+        let bytes =
+            ibex_compile::compile_source(source, &ibex_compile::CompileOptions::classic_script())
+                .unwrap();
+        let create = |fuel_budget| {
+            Vm::new(VmConfig {
+                fuel_budget,
+                ..VmConfig::default()
+            })
+            .unwrap()
+        };
+        let answer = |vm: &mut Vm| {
+            let v = vm.get_global("answer");
+            vm.format_value(v)
+        };
+        let mut reference = create(1_000_000);
+        reference.run_module(bytes.clone()).unwrap();
+        let cost = reference.fuel_spent();
+        assert_eq!(answer(&mut reference), expected);
+        assert!(cost > 3);
+        let mut strict = create(1);
+        assert!(matches!(
+            strict.run_module(bytes.clone()),
+            Err(VmError::BudgetExceeded)
+        ));
+        assert!(
+            strict.get_global("answer").is_undefined(),
+            "hard grant for {expected} produced {} after {} ticks",
+            answer(&mut strict),
+            strict.fuel_spent()
+        );
+        for stress in [false, true] {
+            for grant in [1, 3, 17, 503, cost - 1, cost, cost + 1, u64::MAX] {
+                let mut vm = create(grant);
+                vm.heap.gc_stress = stress;
+                vm.state.gc_stress = u32::from(stress);
+                let mut after = vm.run_module_stepped(bytes.clone()).unwrap();
+                let mut pauses = 0;
+                while matches!(after, RunOutcome::OutOfFuel) {
+                    pauses += 1;
+                    assert!(
+                        pauses <= cost / grant + 1,
+                        "{expected}, grant={grant}, cost={cost}"
+                    );
+                    after = vm.resume_with_fuel(grant).unwrap();
+                }
+                assert!(matches!(after, RunOutcome::Completed(_)));
+                assert_eq!(answer(&mut vm), expected);
+                assert_eq!(
+                    vm.fuel_spent(),
+                    cost,
+                    "{expected}, grant={grant}, stress={stress}"
+                );
+                assert_eq!(pauses, cost / grant, "{expected}, grant={grant}");
+            }
+        }
+    }
+}
+
+// @ref LLP 0003#2 — charge only a committed class hit or miss in C.
+#[test]
+fn regexp_native_search_and_test_pay_the_same_as_the_matcher() {
+    use crate::{Vm, VmConfig};
+    for n in [0, 1, 30, 31, 32, 63, 64, 65, 95, 96, 255] {
+        let source = format!(
+            r#"
+            const s = "{}";
+            const hit = s + " ", cls = /\s/g, digit = /[0-9]/;
+            const one = hit.search(cls);
+            const two = cls.test(hit);
+            const index = cls.lastIndex;
+            const three = cls.test(hit);
+            const four = s.search(cls);
+            const five = digit.test(hit);
+            const six = digit.test(s + "7");
+            cls.lastIndex = 9999;
+            const seven = cls.test(hit);
+            const complex = /^\s*-?([0-9]+)([.][0-9]+)?\s*$/;
+            globalThis.answer = [one,two,index,three,cls.lastIndex,four,five,six,
+                complex.test("12.034"),complex.test("bad"),seven].join("/");
+        "#,
+            "x".repeat(n)
+        );
+        let bytes =
+            ibex_compile::compile_source(&source, &ibex_compile::CompileOptions::classic_script())
+                .unwrap();
+        let run = |fuel_budget| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget,
+                ..Default::default()
+            })
+            .unwrap();
+            vm.run_module(bytes.clone()).unwrap();
+            let v = vm.get_global("answer");
+            (vm.format_value(v), vm.fuel_spent())
+        };
+        let reference = run(1_000_000);
+        assert_eq!(
+            reference.0,
+            format!("{n}/true/{}/false/0/-1/false/true/true/false/false", n + 1)
+        );
+        assert_eq!(run(u64::MAX), reference, "length {n}");
+    }
+}
+
+// @ref LLP 0003#2 — include the first literal lookup, cache hits, and
+// match misses that a class or required-byte prefilter can recognize.
+#[test]
+fn regexp_literal_cache_and_match_misses_preserve_scan_costs() {
+    use crate::{RunOutcome, Vm, VmConfig};
+    for n in [0, 1, 30, 31, 32, 62, 63, 64, 65, 127, 256] {
+        let source = format!(
+            r#"
+            const s = "x".repeat({n}), hit = s + "z";
+            const whole = /^[a-z]+$/, token = /z/g, empty = /^[a-z]*$/;
+            let count = 0;
+            for (let i = 0; i < 4; i++) {{
+                if (/z/.test(hit) && !/z/.test(s)) count++;
+                if (/[yz]/.test(hit) && !/[yz]/.test(s)) count++;
+                if (/^[a-z]*$/.test(s) && !/^[a-z]+$/.test(s+"1")) count++;
+                if (/^\s+$/.test("\u00a0") && !/[0-9]/.test("é")) count++;
+                if (s.match(/z/) === null && s.match(/ab(y)?/) === null) count++;
+                if (s.match(/^\s+$/) === null && s.match(/(Z|Y)/) === null) count++;
+                if (hit.search(whole)===0 && "".search(empty)===0) count++;
+                token.lastIndex = {n};
+                if (token.test(hit) && token.lastIndex === hit.length && !token.test(hit)) count++;
+                if (s.search(token) === -1 && token.lastIndex === 0) count++;
+                if (hit.match(/[yz]/)[0] === "z" && hit.match(/z/g)[0] === "z") count++;
+            }}
+            globalThis.answer = count;
+            "#
+        );
+        let code =
+            ibex_compile::compile_source(&source, &ibex_compile::CompileOptions::classic_script())
+                .unwrap();
+        let run = |grant, stress| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: grant,
+                ..Default::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut status = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(status, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses < 100, "grant={grant}, n={n}");
+                status = vm.resume_with_fuel(grant).unwrap();
+            }
+            assert!(matches!(status, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(40.0), "n={n}");
+            vm.fuel_spent()
+        };
+        let expected = run(1_000_000, false);
+        for stress in [false, true] {
+            for grant in [503, u64::MAX] {
+                assert_eq!(
+                    run(grant, stress),
+                    expected,
+                    "grant={grant}, n={n}, stress={stress}"
+                );
+            }
+        }
+    }
+}
+
+// @ref LLP 0003#2 — distinguish a saved callee from a fused lookup that
+// can already have called a getter before entering the native method.
+#[test]
+fn stepped_mutable_regexp_calls_keep_the_original_method() {
+    use crate::{RunOutcome, Vm, VmConfig, VmError};
+    for (source, expected, opcode) in [
+        (
+            r#"
+            let reads = 0, calls = 0;
+            const native = String.prototype.replace;
+            Object.defineProperty(String.prototype, "replace", {
+                get() { ++reads; return native; }, configurable: true
+            });
+            const text = "aab,abc ,x1 22-33 bcd";
+            const changed = text.replace(/^a|c$/gm, x => { calls++; return "z"; });
+            const hits = text.match(/^a|c$/gm);
+            globalThis.answer = [changed, hits[0], reads, calls].join("/");
+            "#,
+            "zab,abc ,x1 22-33 bcd/a/1/1",
+            "CallThis2",
+        ),
+        (
+            r#"
+            let reads = 0, calls = 0;
+            const native = String.prototype.replace;
+            Object.defineProperty(String.prototype, "replace", {
+                get() {
+                    ++reads;
+                    Object.defineProperty(String.prototype, "replace", {value: native});
+                    return native;
+                }, configurable: true
+            });
+            const text = "a first c";
+            const re = /^a|c$/gm;
+            const callback = x => { ++calls; return x.toUpperCase(); };
+            const changed = text.replace(re, callback);
+            const hits = text.match(re);
+            globalThis.answer = [changed, hits.join("-"), re.lastIndex, reads, calls].join("/");
+            "#,
+            "A first C/a-c/0/1/2",
+            "CallProp2",
+        ),
+    ] {
+        let bytes =
+            ibex_compile::compile_source(source, &ibex_compile::CompileOptions::default()).unwrap();
+        let disassembly =
+            ibex_bc::disassemble_module(&ibex_bc::verify_module_header(&bytes).unwrap());
+        assert!(disassembly.contains(opcode), "{disassembly}");
+        let create = |fuel_budget| {
+            Vm::new(VmConfig {
+                lockdown: false,
+                fuel_budget,
+                ..VmConfig::default()
+            })
+            .unwrap()
+        };
+        let mut reference = create(u64::MAX);
+        reference.run_module(bytes.clone()).unwrap();
+        let cost = reference.fuel_spent();
+        let answer = |vm: &mut Vm| {
+            let value = vm.get_global("answer");
+            vm.format_value(value)
+        };
+        assert_eq!(answer(&mut reference), expected);
+        let mut hard = create(1);
+        assert!(matches!(
+            hard.run_module(bytes.clone()),
+            Err(VmError::BudgetExceeded)
+        ));
+        assert!(hard.get_global("answer").is_undefined());
+        for grant in [1, 3, 7, 25, cost - 1, cost, cost + 1] {
+            let mut vm = create(grant);
+            let mut status = vm.run_module_stepped(bytes.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(status, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= cost / grant + 1, "grant={grant}");
+                status = vm.resume_with_fuel(grant).unwrap();
+            }
+            assert!(matches!(status, RunOutcome::Completed(_)));
+            assert_eq!(answer(&mut vm), expected);
+            assert_eq!(vm.fuel_spent(), cost);
+            assert_eq!(pauses, cost / grant);
+        }
+    }
+}
+
+// @ref LLP 0003#2 — a possibly observable lookup does not lift the
+// host's ceiling on synchronous work.
+#[test]
+fn mutable_fused_replace_obeys_the_overdraw_cap() {
+    use crate::{Vm, VmConfig, VmError};
+    let bytes = ibex_compile::compile_source(
+        r#"const s = "aab,abc ,x1 22-33 bcd", r = /^a|c$/gm, z = "z";
+           globalThis.answer = s.replace(r, z);"#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .unwrap();
+    let disassembly = ibex_bc::disassemble_module(&ibex_bc::verify_module_header(&bytes).unwrap());
+    assert!(disassembly.contains("CallProp2"), "{disassembly}");
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        fuel_budget: 3,
+        nested_overdraw_cap: 2,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let status = vm.run_module_stepped(bytes);
+    assert!(
+        matches!(status, Err(VmError::BudgetExceeded)),
+        "{status:?} {disassembly}"
+    );
+    assert!(vm.get_global("answer").is_undefined());
+    assert!(vm.resume_with_fuel(128).is_err());
 }

@@ -502,7 +502,7 @@ pub(super) fn emit_function_inner(
         .and_then(|p| p.private(&ctx));
     let mut sites = module.and_then(|m| m.paths.as_ref()).and_then(|p| p.sites(&ctx));
     let region = module.and_then(|m| m.paths.as_ref())
-        .and_then(|p| p.loop_region(&ctx, &mut helpers.code));
+        .and_then(|p| p.loop_region(&ctx, &mut helpers.code, worklist.as_ref().map(|(pc, _)| *pc)));
     if let Some(r)=&region { r.declare(out); }
     #[cfg(feature="linked-regions")]
     let shared = module.and_then(|m| m.paths.as_ref()).filter(|p|p.shared())
@@ -513,11 +513,13 @@ pub(super) fn emit_function_inner(
     let mut run_end = 0;
     let mut literal_end = None;
     let mut record_resumes = BTreeSet::new();
+    let mut text_joins = BTreeSet::new();
     let typed = crate::typed_suffix::plan(fa);
     let mut pair_end = None;
     let mut dispatch = literal_dispatch::Dispatch::default();
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        if text_joins.remove(&inst_idx) { let _ = writeln!(out, "text_stop_{inst_idx}: ;"); }
         activation.resume(out, inst_idx);
         crate::transactions::resume(out, &ctx, inst_idx);
         crate::fast_leaf::projection::resume(out, fa, inst_idx);
@@ -557,11 +559,13 @@ pub(super) fn emit_function_inner(
         if matches!(inst.op, DecodedOp::GetLength { .. }) && let Some(m)=module {
             crate::encode_region::cursor::emit(out,&mut helpers.code,m,&ctx,inst_idx);
         }
-        if let Some(r) = &region { r.enter(out, &ctx, inst_idx); }
+        // @ref LLP 0037.000#232 — a loop exit resumes below both attempts.
+        // Offer the pure prefix first, then spill its remaining budget.
         if let Some((_, hook)) = worklist.as_ref().filter(|(header, _)| *header == pc) {
             out.push_str(hook);
             ctx.reset_after_region(out);
         }
+        if let Some(r) = &region { r.enter(out, &ctx, inst_idx); }
         if let Some(top) = affine_exits.get(&inst_idx) {
             let _ = writeln!(out, "    _aff_miss_{top} = 0u;");
         }
@@ -592,6 +596,7 @@ pub(super) fn emit_function_inner(
             crate::ascii_decode::compare_bytes(out, &ctx, inst_idx);
             crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::loop_opt_str::span::emit(out, &mut helpers.code, &ctx, inst_idx, &mut text_joins);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
@@ -741,7 +746,7 @@ pub(super) fn emit_function_inner(
     }
     let _ = writeln!(out, "}}\n");
     if fa.start == Start::Entry {
-        crate::entries::emit(out, prefix, fa, lazy, cold_attr);
+        crate::entries::emit(out, &ctx, cold_attr);
     }
     if !helpers.code.is_empty() {
         out.insert_str(start, &helpers.code);
@@ -1460,7 +1465,7 @@ fn emit_inst(
 
 
 #[path = "literal_dispatch.rs"]
-mod literal_dispatch;
+pub(crate) mod literal_dispatch;
 #[path = "emit_call.rs"]
 mod emit_call;
 #[path = "unit_predicate.rs"]

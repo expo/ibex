@@ -27,6 +27,7 @@ pub(super) struct Layout {
     pub methods: Vec<Method>,
     pub rows: Vec<rows::Field>,
     pub numeric: usize,
+    pub stable: invariant::Plan,
     pub shared: bool,
     pub siblings: bool,
 }
@@ -75,6 +76,7 @@ impl Layout {
             methods: vec![],
             rows: vec![],
             numeric: 0,
+            stable: invariant::Plan::default(),
             siblings,
             shared: siblings || mode.as_deref() == Some("shared"),
             fields: vec![],

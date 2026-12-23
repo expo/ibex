@@ -833,11 +833,11 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     uint32_t budget = vm->fuel_budget_left;
     uint32_t value = 0;
     /* Probe successive key slots. Only a completed character read commits
-     * the cursor, including any preceding run of at most 64 tombstones. */
+     * the cursor, including any preceding run of fewer than 64 tombstones. */
     for (const uint32_t *p = cursor; p < limit && budget > 1u; p += 2) {
         uint32_t sv = *p;
         if (__builtin_expect((sv & STAG_MASK) != STAG_STRING, 0)) {
-            if (sv != SV_EMPTY || p - cursor >= 2 * 64) break;
+            if (sv != SV_EMPTY || p - cursor >= 2 * 63) break;
             continue;
         }
         uint32_t candidate;

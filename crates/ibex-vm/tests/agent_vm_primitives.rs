@@ -454,3 +454,123 @@ fn inspect_fmt_dag_deep_promise_hostile_timelog_and_overflow_rejection_handling(
     let rep = vm.inspect_pending_exception();
     assert!(!rep.is_cap_denied(), "spoofed plain object must NOT be classified as CAP_DENIED");
 }
+
+// @ref LLP 0014.001#2.1 — a mixed dispatcher boundary is still part of the stepped guest turn.
+#[test]
+fn mixed_frame_refill_preserves_a_requested_pause() {
+    use ibex_vm::abi::{CallFrame, IBEX_AOT_ABI_VERSION, VmState};
+    use ibex_vm::aot_rt::{fnv1a64, ibex_aot_dispatch_interpreted};
+    use ibex_vm::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink};
+    use std::{any::Any, time::Instant};
+
+    struct Request(InterruptHandle, bool);
+    impl ProfilerSink for Request {
+        fn on_js_boundary(&mut self, _: &Vm, kind: JsBoundaryKind, _: Instant, _: u64) {
+            if kind == JsBoundaryKind::SliceRefill {
+                if self.1 {
+                    self.0.request_abort();
+                } else {
+                    self.0.request_pause();
+                }
+            }
+        }
+        fn on_native_enter(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn on_native_exit(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    // An AOT entry transferring its own verified frame to the interpreter
+    // moves entry_fp without entering a synchronous callback.
+    unsafe extern "C" fn transfer(state: *mut VmState, fp: *mut CallFrame, out: *mut u64) -> i32 {
+        unsafe { ibex_aot_dispatch_interpreted(state, fp, (*fp).fn_id, out) }
+    }
+    let code = compile(
+        "function run() { for (let i = 0; i < 20000; ++i) ++globalThis.count; }
+         globalThis.count = 0; run(); globalThis.done = true;",
+        "interrupt.js",
+    );
+    for grant in [7, 19_000, u64::MAX] {
+        for abort in [false, true] {
+            let mut reference = None;
+            for mixed in [false, true] {
+                let mut vm = Vm::new(VmConfig {
+                    fuel_budget: grant,
+                    ..VmConfig::default()
+                })
+                .unwrap();
+                let handle = InterruptHandle::new();
+                vm.set_interrupt_handle(Some(handle.clone()));
+                vm.set_profiler(Some(Box::new(Request(handle.clone(), abort))));
+                vm.load_module(code.clone()).unwrap();
+                vm.verify_all_modules().unwrap();
+                if mixed {
+                    vm.register_aot_functions(
+                        fnv1a64(&code),
+                        IBEX_AOT_ABI_VERSION,
+                        &[None, Some(transfer)],
+                    )
+                    .unwrap();
+                }
+                let result = vm.run_loaded_module_stepped();
+                assert!(vm.get_global("done").is_undefined());
+                assert_eq!(vm.fuel_spent(), grant.min(u64::from(ibex_vm::vm::DEFAULT_FUEL_SLICE)));
+                if abort {
+                    assert!(matches!(result, Err(VmError::BudgetExceeded)));
+                    assert!(vm.interrupted_abort());
+                    continue;
+                }
+                assert!(matches!(result, Ok(RunOutcome::OutOfFuel)));
+                assert_eq!(vm.last_pause_reason(), Some(PauseReason::Interrupt));
+                let mut frames = Vec::new();
+                vm.capture_raw_stack(&mut frames);
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[1].fn_id, 1);
+                let state = (frames, vm.get_global("count"));
+                if let Some(ref first) = reference {
+                    assert_eq!(&state, first);
+                } else {
+                    reference = Some(state);
+                }
+                handle.clear();
+                vm.take_profiler();
+                assert!(matches!(
+                    vm.resume_with_fuel(30_000),
+                    Ok(RunOutcome::Completed(_))
+                ));
+                assert_eq!(vm.get_global("count").as_f64(), Some(20_000.0));
+                assert_eq!(vm.get_global("done"), Value::TRUE);
+                assert_eq!(vm.fuel_spent(), 20_000);
+            }
+        }
+    }
+
+    // A synchronous callback cannot discard the pending map operation.
+    // Honor the request on the next ordinary guest refill.
+    let sync = compile(
+        "let count = 0;
+         globalThis.answer = [3].map(x => {
+             for (let i = 0; i < 20000; i++) ++count;
+             return count + x;
+         })[0];
+         for (let i = 0; i < 40000; i++) ++count;
+         globalThis.done = count;",
+        "callback.js",
+    );
+    let handle = InterruptHandle::new();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_interrupt_handle(Some(handle.clone()));
+    vm.set_profiler(Some(Box::new(Request(handle.clone(), false))));
+    assert!(matches!(vm.run_module_stepped(sync), Ok(RunOutcome::OutOfFuel)));
+    assert_eq!(vm.last_pause_reason(), Some(PauseReason::Interrupt));
+    assert_eq!(vm.get_global("answer").as_f64(), Some(20_003.0));
+    assert!(vm.get_global("done").is_undefined());
+    handle.clear();
+    vm.take_profiler();
+    assert!(matches!(vm.resume_with_fuel(50_000), Ok(RunOutcome::Completed(_))));
+    assert_eq!(vm.get_global("done").as_f64(), Some(60_000.0));
+}

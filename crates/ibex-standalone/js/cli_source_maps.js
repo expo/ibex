@@ -208,7 +208,7 @@ export function init(host, handle) {
 
   ctx.registerSourceMap = function register(file, initializer, info) {
     maps.delete(file);
-    if (!support.enabled || (!support.nodeModules && file.includes("/node_modules/"))) return;
+    if (!support.enabled || (!support.nodeModules && /[\\/]node_modules[\\/]/.test(file))) return;
     const directive = info(initializer);
     if (!directive) return;
     try {

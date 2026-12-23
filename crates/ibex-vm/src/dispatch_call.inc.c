@@ -106,10 +106,10 @@
 
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
-        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+        if (__builtin_expect(fp->mod_id >= CONTINUATION_FRAME, 0)) {
             if ((int32_t)fp->mod_id >= 0) {
                 slow_this = ret_v;
-                goto L_finish_proxy_get;
+                goto L_finish_continuation;
             }
             if ((ret_v & PTAG_MASK) != PTAG_OBJECT) {
                 if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
@@ -148,10 +148,10 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
-        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+        if (__builtin_expect(fp->mod_id >= CONTINUATION_FRAME, 0)) {
             if ((int32_t)fp->mod_id >= 0) {
                 slow_this = ETAG_UNDEFINED;
-                goto L_finish_proxy_get;
+                goto L_finish_continuation;
             }
             if ((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u) {
                 if (fp == vm->entry_fp) {
@@ -633,6 +633,7 @@
         int ck = ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT,
                                         dst, base, argc | ((uint64_t)budget << 8), &cnxt, &ccode);
         if (__builtin_expect(ck == 1, 1)) {
+L_enter_construct: ;
             FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
             if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
                 slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
@@ -678,9 +679,15 @@
                 }
             }
         }
-        PREP_SLOW(); vm->fuel_budget_left = budget;
-        uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
-        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        PREP_SLOW();
+        uint64_t r;
+        int ready = ibex_slow_begin_construct(vm, regs[base], &regs[base + 2], argc, dst, &r);
+        CHECK_SLOW_STATUS();
+        if (ready) {
+            cnxt = fp + 1;
+            ccode = vm->funcs[cnxt->fn_id].code;
+            goto L_enter_construct;
+        }
         regs[dst] = r; NEXT_AT(ip + OP_LEN_CONSTRUCT);
     }
 

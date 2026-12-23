@@ -170,7 +170,7 @@ fn main() {
     // Preserve the build-time compatibility marker even in stripped stubs.
     std::hint::black_box(ibex_standalone::trailer::RESTRICTED_STUB_MARKER);
     let exe_path = match env::current_exe() {
-        Ok(p) => p.canonicalize().unwrap_or(p),
+        Ok(p) => ibex_standalone::paths::realpath(&p).unwrap_or(p),
         Err(e) => {
             eprintln!("ibex-stub: cannot resolve current_exe: {e}");
             process::exit(2);
@@ -189,7 +189,7 @@ fn main() {
             } else {
                 ibex_standalone::capabilities::allow_all().expect("fresh stub thread");
                 // SAFETY: the payload reader is closed, and no host resources have been installed.
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) }
                 {
                     eprintln!("ibex-stub: {e}");

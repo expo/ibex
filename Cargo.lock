@@ -1087,6 +1087,7 @@ dependencies = [
  "ibex-value",
  "ibex-vm",
  "libc",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

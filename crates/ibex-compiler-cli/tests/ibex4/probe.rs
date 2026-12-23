@@ -10,9 +10,14 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
             .expect("unselected closure");
         let end = start + code[start..].find(" return 1;").expect("successful return");
         &code[start..end]
+    } else if code.contains("34u,0,&tmp))") && code.contains("goto general_fields;") {
+        let start = code.find("34u,0,&tmp))").unwrap();
+        &code[start..=start + code[start..].find(';').unwrap()]
     } else if code.contains("goto general_fields;") {
         let start = code.find("    *out=b").expect("numeric return");
         &code[start..=start + code[start..].find(';').unwrap()]
+    } else if mode == "scan" {
+        "if (_n) {"
     } else if mode == "check-index" {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
@@ -102,6 +107,15 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     ]);
     if cfg!(target_os = "linux") {
         cc.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    // @ref LLP 0037.000#208 — exercise the checked prologue on the
+    // same pair of helpers used by the optimized property reader.
+    if mode == "props" && cfg!(target_os = "macos") {
+        cc.args([
+            "-fsanitize=undefined",
+            "-fsanitize-trap=undefined",
+            "-DIBEX_AOT_CHECK_FACTS",
+        ]);
     }
     let build = cc.output().unwrap();
     assert!(

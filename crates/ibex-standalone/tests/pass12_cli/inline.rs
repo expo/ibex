@@ -172,7 +172,11 @@ console.log(n);
 #[test]
 fn cli_loaders_transform_virtual_entries_and_static_command_imports() {
     let dir = TempDir::new("cli-loaders");
-    let write = |file: &str, text: &str| fs::write(dir.path().join(file), text).unwrap();
+    // A Windows file URL needs a drive.
+    let virtual_url = if cfg!(windows) { "file:///C:/virtual/app.mjs" } else { "file:///virtual/app.mjs" };
+    let write = |file: &str, text: &str| {
+        fs::write(dir.path().join(file), text.replace("file:///virtual/app.mjs", virtual_url)).unwrap()
+    };
     write("setup.cjs", r#"
 const {isInternalThread} = require("node:worker_threads");
 if (globalThis.setup) throw Error("duplicate preload");
@@ -227,7 +231,7 @@ globalThis.setup += n;
         "--experimental-loader", "./b.mjs", "-r", "./setup.cjs", "-C", "custom",
     ];
     let launch = |args: &[&str], input| run(&dir, &[&flags[..], args].concat(), input);
-    assert_eq!(launch(&["missing"], None), "42 app42 true file:///virtual/app.mjs\n");
+    assert_eq!(launch(&["missing"], None), format!("42 app42 true {virtual_url}\n"));
     let text = "import n from 'calc';console.log(n, setup, import.meta.main)";
     assert_eq!(launch(&["--input-type=module", "-e", text], None), "42 app42 true\n");
     assert_eq!(launch(&["--input-type=module", "-"], Some(text)), "42 app42 true\n");
@@ -652,7 +656,7 @@ fn package_json_lookup_distinguishes_roots_from_file_scopes() {
         r#"
 import assert from "node:assert/strict";
 import Module, {createRequire, findPackageJSON as find} from "node:module";
-import {resolve} from "node:path";
+import {resolve, toNamespacedPath as long} from "node:path";
 const base = import.meta.url;
 const require = createRequire(base);
 assert.equal(require("module").findPackageJSON, find);
@@ -664,21 +668,22 @@ assert.throws(() => find("./%2fsecret", base), {code:"ERR_INVALID_MODULE_SPECIFI
 assert.throws(() => find("./broken/", base), {code:"ERR_INVALID_PACKAGE_CONFIG"});
 const root = resolve("node_modules/@scope/pkg/package.json");
 const nested = resolve("node_modules/@scope/pkg/dist/package.json");
+// As in Node, only lookups by package name return an ordinary Windows path.
 const url = new URL("./node_modules/@scope/pkg/dist/index.js?query#hash", base);
 assert.equal(find("@scope/pkg/private", base), root);
 assert.equal(find("@scope/pkg", import.meta.filename), root);
-assert.equal(find(url), nested);
-assert.equal(find(url.href), nested);
-assert.equal(find(".", url), nested);
+assert.equal(find(url), long(nested));
+assert.equal(find(url.href), long(nested));
+assert.equal(find(".", url), long(nested));
 assert.equal(find("self", base), resolve("package.json"));
 assert.equal(find("empty", base), resolve("node_modules/empty/package.json"));
-assert.equal(find("./node_modules/empty/data", base), resolve("node_modules/empty/data"));
+assert.equal(find("./node_modules/empty/data", base), long(resolve("node_modules/empty/data")));
 if (Module.registerHooks) {
-  assert.equal(find(import.meta.resolve("@scope/pkg")), nested);
+  assert.equal(find(import.meta.resolve("@scope/pkg")), long(nested));
   assert.throws(() => require.resolve("@scope/pkg/private"), {code:"ERR_PACKAGE_PATH_NOT_EXPORTED"});
   const hook = Module.registerHooks({resolve() { throw Error("entered user hook"); }});
   assert.equal(find("@scope/pkg", base), root);
-  assert.equal(find(url), nested);
+  assert.equal(find(url), long(nested));
   hook.deregister();
 }
 console.log("found");
@@ -728,11 +733,7 @@ fn package_json_main_and_conditions_match_static_and_runtime_imports() {
         "node_modules/legacy/bundle.mjs",
         "throw Error('bundler only')",
     );
-    let main = dir
-        .path()
-        .join("node_modules/legacy/node.cjs")
-        .canonicalize()
-        .unwrap();
+    let main = ibex_standalone::paths::realpath(&dir.path().join("node_modules/legacy/node.cjs")).unwrap();
     write(
         "node_modules/forward/package.json",
         &format!(r#"{{"main":{main:?}}}"#),
@@ -762,7 +763,7 @@ import legacy from "legacy";
 import forwarded from "forward";
 import condition from "conditional";
 import {createRequire,findPackageJSON} from "node:module";
-import {resolve} from "node:path";
+import {resolve,toNamespacedPath} from "node:path";
 import {pathToFileURL} from "node:url";
 const require = createRequire(import.meta.url);
 for (const [name, value] of [["legacy",legacy],["forward",forwarded],["conditional",condition]]) {
@@ -774,7 +775,7 @@ assert.equal(legacy,forwarded);
 assert.equal(legacy.name,"main");
 assert.equal(condition,"addons");
 assert.equal(findPackageJSON("forward",import.meta.url),resolve("node_modules/forward/package.json"));
-assert.equal(findPackageJSON(import.meta.resolve("forward")),resolve("node_modules/legacy/package.json"));
+assert.equal(findPackageJSON(import.meta.resolve("forward")),toNamespacedPath(resolve("node_modules/legacy/package.json")));
 console.log("shared");
 "#,
     );
@@ -1114,7 +1115,7 @@ if (isMainThread) {
 } else {
   flushCompileCache();
   const path = getCompileCacheDir();
-  console.log(path.startsWith(process.cwd()+"/worker-cache/"),require("node:fs").readdirSync(path).length);
+  console.log(path.startsWith(require("node:path").resolve("worker-cache") + require("node:path").sep),require("node:fs").readdirSync(path).length);
 }
 "#).unwrap();
     let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path())

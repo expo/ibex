@@ -11,9 +11,10 @@ mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]
 mod native_state;
-#[cfg(unix)]
+#[cfg_attr(windows, path = "ipc_windows.rs")]
+#[cfg(any(unix, windows))]
 mod ipc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use ipc::capture_parent_channel;
 mod child_ops;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -365,7 +366,7 @@ impl CliHostHandle {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             HostEvent::Ipc(id, event) => ipc::deliver(self, vm, id, event),
             HostEvent::ChildRead(id, fd, bytes) => {
                 let data = if bytes.is_empty() {
@@ -1057,7 +1058,7 @@ fn install_cli_host_inner(
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         ops.push(("ipc", ipc::IPC));
         ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
         ops.push(("heapStats", proc_ops::OP_HEAP_STATS));
@@ -1226,9 +1227,10 @@ fn install_cli_host_inner(
     let args = [vm.root_at(r_b), vm.root_at(r_h), files];
     run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_child.ibc")), &args)
         .inspect_err(|_| vm.pop_roots(r_b))?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if standalone {
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
+        #[cfg(unix)]
         install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_cluster.ibc")))?;
     }
     #[cfg(feature = "zlib")]

@@ -844,7 +844,9 @@ pub fn builtin_string_replace(
         && let Some(h) = vm.subsystems.regexp
         && (h.is_plain_fast_replace)(vm, search)
     {
-        return (h.string_replace)(vm, this_val, search, repl, false);
+        return crate::regexp_retry::after_lookup(vm, |vm| {
+            (h.string_replace)(vm, this_val, search, repl, false)
+        });
     }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);

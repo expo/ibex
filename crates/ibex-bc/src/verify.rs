@@ -488,6 +488,65 @@ struct DecodedFunction {
     handlers: Vec<(usize, usize, usize, u8)>, // (try_start, try_end, handler_idx, exc_reg)
 }
 
+// @ref LLP 0007.012#2.3 — Both passes need the opcode and length.
+// Pass 1 checks a prefix of consecutive register bytes, then the remaining
+// operands in wire order. Opcode-specific checks still see every immediate.
+#[derive(Clone, Copy)]
+struct VerifySpec {
+    op: Opcode,
+    byte_len: u8,
+    registers: u8,
+    count: u8,
+    checks: [(OperandKind, u8); 2],
+}
+
+static VERIFY_SPECS: [Option<VerifySpec>; 256] = {
+    let mut plans = [None; 256];
+    let mut i = 0;
+    while i < plans.len() {
+        let byte = i as u8;
+        i += 1;
+        let Some(spec) = crate::spec::spec_for_byte(byte) else {
+            continue;
+        };
+        let mut plan = VerifySpec {
+            op: spec.op,
+            byte_len: spec.byte_len,
+            registers: 0,
+            count: 0,
+            checks: [(OperandKind::U8, 0); 2],
+        };
+        let mut j = 0;
+        while j < spec.operands.len() {
+            let operand = &spec.operands[j];
+            if j == plan.registers as usize && operand.kind.is_single_reg() {
+                assert!(operand.byte_offset as usize == j + 1 && operand.kind.byte_width() == 1);
+                plan.registers += 1;
+            } else if !matches!(
+                operand.kind,
+                OperandKind::U8
+                    | OperandKind::U16
+                    | OperandKind::I8
+                    | OperandKind::I16
+                    | OperandKind::I32
+            ) {
+                let k = plan.count as usize;
+                assert!(k < plan.checks.len(), "Increase VerifySpec check capacity");
+                plan.checks[k] = (operand.kind, operand.byte_offset);
+                plan.count += 1;
+            }
+            j += 1;
+        }
+        plans[byte as usize] = Some(plan);
+    }
+    plans
+};
+
+#[inline]
+fn verify_spec(byte: u8) -> Option<&'static VerifySpec> {
+    VERIFY_SPECS[byte as usize].as_ref()
+}
+
 fn verify_function_structure(
     module: &ModuleView<'_>,
     func_id: u32,
@@ -560,7 +619,7 @@ fn verify_function_structure(
     while pc < code.len() {
         boundaries.insert(pc, inst_pcs.len() as u32);
         inst_pcs.push(pc as u32);
-        let spec = crate::spec::spec_for_byte(code[pc]).ok_or_else(|| {
+        let spec = verify_spec(code[pc]).ok_or_else(|| {
             VerifyError::new(
                 "inst.opcode",
                 format!("fn {func_id} pc {pc}: unknown opcode 0x{:02x}", code[pc]),
@@ -576,9 +635,12 @@ fn verify_function_structure(
         }
         let ins = &code[pc..pc + len];
         // @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-driven Pass 1 bounds checks
-        for operand in spec.operands {
-            let off = operand.byte_offset as usize;
-            match operand.kind {
+        for &r in &ins[1..1 + spec.registers as usize] {
+            chk_reg(r, pc)?;
+        }
+        for &(kind, offset) in &spec.checks[..spec.count as usize] {
+            let off = offset as usize;
+            match kind {
                 OperandKind::RegDst
                 | OperandKind::RegSrc
                 | OperandKind::RegInOut
@@ -666,7 +728,7 @@ fn verify_function_structure(
                     }
                 }
                 OperandKind::FuncU8 | OperandKind::FuncU16 => {
-                    let target_fn = if operand.kind == OperandKind::FuncU8 {
+                    let target_fn = if kind == OperandKind::FuncU8 {
                         ins[off] as u32
                     } else {
                         rd_u16(ins, off) as u32

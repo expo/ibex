@@ -3,6 +3,10 @@
 use super::{ibex_bin, Command, TempDir};
 use std::fs;
 
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod windows;
+
 fn run(dir: &TempDir, args: &[&str], status: i32) -> String {
     let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())

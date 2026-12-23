@@ -1,6 +1,7 @@
 //! @ref LLP 0003#2 — equivalent subjects visit the same matcher states.
 //! Captures and result strings always refer to the original subject.
-use super::{CompiledRegExp, FLAG_I, FLAG_U, Op, is_digit, is_space, is_word};
+use super::{CompiledRegExp, FLAG_I, Op};
+use crate::regexp_canon::{DIGITS, SPACES, WORDS};
 use crate::regexp_fast::FastMatcher;
 
 type Symbols = [u8; 128];
@@ -98,8 +99,6 @@ impl Alphabet {
 
         // Each bit mask can split an existing class into two nonempty classes.
         // At most 128 classes can partition 128 ASCII bytes.
-        // A class with no extended predicates already has the bitmap we
-        // need. Negating it leaves the partition unchanged.
         let mut groups = [0u128; 128];
         groups[0] = u128::MAX;
         let mut count = 1;
@@ -115,22 +114,13 @@ impl Alphabet {
             }
         };
         let bits = |[low, high]: [u64; 2]| u128::from(low) | (u128::from(high) << 64);
-        let membership =
-            |f: fn(u16) -> bool| (0..128).fold(0, |mask, n| mask | (u128::from(f(n)) << n));
-        refine(membership(is_digit));
-        refine(membership(is_word));
-        refine(membership(is_space));
+        for [lo, hi, _, _] in [DIGITS, WORDS, SPACES] {
+            refine(bits([lo, hi]));
+        }
         refine(bits(c.first_ascii_mask));
         refine(bits(fast_mask));
         for class in &c.classes {
-            if class.specials == 0 && class.unicode_props.is_empty() {
-                refine(bits(class.ascii_bits));
-            } else {
-                let unicode = c.flags & FLAG_U != 0;
-                refine((0..128).fold(0, |mask, n| {
-                    mask | (u128::from(class.matches_mode(n, false, unicode)) << n)
-                }));
-            }
+            refine(bits(class.compiled_ascii()));
         }
 
         // Use the first nonliteral byte of each class as its representative.
@@ -182,6 +172,60 @@ mod tests {
     use std::sync::Arc;
 
     const RECORD: &str = r"^([a-z]+):([0-9]+)(?:;([^!]{1,12}))?$";
+
+    #[test]
+    fn compiled_byte_class_agrees_with_the_wide_matcher() {
+        use crate::regexp::{CharClass, FLAG_I, FLAG_U, compile_regexp};
+
+        for specials in 0..64 {
+            for negated in [false, true] {
+                for icase in [false, true] {
+                    for unicode in [false, true] {
+                        let mut class = CharClass::new(negated);
+                        class.add_range(61, 68, icase);
+                        class.specials = specials;
+                        class.finalize_icase(icase, unicode);
+                        class.fill_latin1(icase, unicode);
+                        for byte in 0..=255u8 {
+                            assert_eq!(
+                                class.has_latin1(byte),
+                                class.matches_mode(u16::from(byte), icase, unicode),
+                                "{specials} {negated} {icase} {unicode} {byte}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (source, flags) in [
+            (r"[\W_\xA0-\xD0]", 0),
+            (r"[\dµßÿ]", FLAG_I),
+            (r"[^\wſK]", FLAG_I | FLAG_U),
+            (r"[\u{1F300}-\u{1F34F}]", FLAG_U),
+            (r"[\p{L}\s]", FLAG_U),
+            (r"[\P{Ll}]", FLAG_I | FLAG_U),
+        ] {
+            let re = compile_regexp(source, flags).unwrap();
+            let class = &re.classes[0];
+            for byte in 0..=255u8 {
+                assert_eq!(
+                    class.has_latin1(byte),
+                    class.matches_mode(u16::from(byte), flags & FLAG_I != 0, flags & FLAG_U != 0),
+                    "{source} {flags} {byte}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wide_units_do_not_alias_ascii_shorthands() {
+        use crate::regexp::{is_digit, is_word};
+
+        for unit in [0x130, 0x141, 0x15f, 0x17a, 0xff39] {
+            assert!(!is_digit(unit));
+            assert!(!is_word(unit));
+        }
+    }
 
     #[test]
     fn alphabet_keeps_literals_boundaries_and_class_decisions() {

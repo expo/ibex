@@ -19,31 +19,13 @@ use ibex_vm::{Vm, VmConfig};
 use std::env::consts::EXE_EXTENSION;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+
+#[path = "util/runtime.rs"]
+mod runtime;
 
 fn ensure_aot_rt_lib() -> PathBuf {
-    static RT_LIB: OnceLock<PathBuf> = OnceLock::new();
-    RT_LIB
-        .get_or_init(|| {
-            if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
-                let pb = PathBuf::from(p);
-                if pb.is_file() {
-                    return pb;
-                }
-            }
-            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let root = manifest_dir.parent().unwrap().parent().unwrap();
-            let status = Command::new("cargo")
-                .args(["build", "-p", "ibex-aot-rt"])
-                .current_dir(root)
-                .status()
-                .expect("failed to build ibex-aot-rt");
-            assert!(status.success(), "cargo build -p ibex-aot-rt failed");
-            let dbg = root.join("target/debug").join(ibex_aot::AOT_RT_LIB_NAME);
-            assert!(dbg.is_file(), "missing {}", dbg.display());
-            dbg
-        })
-        .clone()
+    runtime::library(true)
 }
 
 struct TempDir(PathBuf);

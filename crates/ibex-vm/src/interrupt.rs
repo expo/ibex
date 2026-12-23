@@ -175,6 +175,25 @@ impl crate::vm::Vm {
         false
     }
 
+    // @ref LLP 0014.001#2.1 — entry_fp also delimits a mixed
+    // interpreter/AOT call. Only unwind through guest return links.
+    // Verified callers have an IC table even when they use no caches.
+    // Synchronous C helpers can install a holder with no such link
+    // below an otherwise ordinary guest callback.
+    fn resumable_dispatch(&self) -> bool {
+        if !self.allow_pause_active || self.nested_rust_depth != 0 {
+            return false;
+        }
+        if self.state.entry_fp == self.state.frames_base {
+            return true;
+        }
+        let depth = self.live_stack_depth();
+        depth > 1
+            && self.roots.frames[1..depth]
+                .iter()
+                .all(|f| !f.saved_ip.is_null() && !f.saved_regs.is_null() && !f.saved_ics.is_null())
+    }
+
     /// Cold budget-refill interrupt check called from `ibex_slow_budget`.
     /// Returns `Some(0)` if dispatch must stop immediately, `Some(grant)` for an overdraw slice,
     /// or `None` to continue with normal fuel slicing.
@@ -188,13 +207,7 @@ impl crate::vm::Vm {
                 Some(0)
             }
             InterruptKind::Pause => {
-                // Only pause at top-level pausable frames: inside nested callbacks (e.g. sort
-                // comparators) or non-pausable `call_value`, leave `Pause` pending rather than
-                // escalating into `NestedOverdraw` or misreporting `out_of_fuel`.
-                if self.allow_pause_active
-                    && self.nested_rust_depth == 0
-                    && self.state.entry_fp == self.state.frames_base
-                {
+                if self.resumable_dispatch() {
                     self.last_pause_reason = Some(PauseReason::Interrupt);
                     self.state.fuel_slice_granted = 0;
                     self.state.status = crate::abi::DISPATCH_BUDGET;

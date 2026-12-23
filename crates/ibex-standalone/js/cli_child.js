@@ -80,13 +80,15 @@ export function init(host, handle, validators) {
     }
     // Keep the common three descriptors in the mask. Explicit remaps
     // and extra pipes need their full slot numbers, independently of IPC.
+    // Windows children get a message channel but no other descriptors.
+    const remaps = host.ipc && proc.platform !== "win32";
     let mask = 0;
     const count = Math.max(3, slots.length);
     const routes = [];
     let shared;
     for (let fd = 0; fd < count; fd++) {
       const entry = slots[fd];
-      if (host.ipc && modules["node:net"] && entry instanceof modules["node:net"].Socket &&
+      if (remaps && modules["node:net"] && entry instanceof modules["node:net"].Socket &&
           entry._id && !entry.encrypted && !entry.destroyed) {
         routes.push(String(fd),"socket:" + entry._id);
         continue;
@@ -94,12 +96,12 @@ export function init(host, handle, validators) {
       // @ref LLP 0019.003#44-child-processes — duplicate a live listener
       // before the parent can close it. Never pass an OS number through JS.
       const server = handle._ctx.netTransfer?.serverHandles.get(entry);
-      if (host.ipc && server?.listening && entry === server._handle) {
+      if (remaps && server?.listening && entry === server._handle) {
         routes.push(String(fd), "socket:" + server._id);
         continue;
       }
       const childStream = typeof entry === "object" && childStreams.get(entry);
-      if (childStream && host.ipc) {
+      if (childStream && remaps) {
         if (entry.destroyed) throw fsError("ERR_INVALID_ARG_VALUE", "Cannot redirect a closed pipe");
         if (entry.readable) (shared ??= []).push(entry);
         routes.push(String(fd), childStream.id + ":" + childStream.fd);
@@ -109,10 +111,10 @@ export function init(host, handle, validators) {
       if (mode === "ignore" || mode === "ipc" || (mode == null && fd >= 3)) continue;
       if (mode == null || mode === "pipe" || mode === "overlapped" || (typeof mode === "number" && mode < 0)) {
         if (fd < 3) mask |= 1 << fd;
-        else if (sync ? host.ipc : host.tcpAdopt) routes.push(String(fd), "pipe");
+        else if (sync ? remaps : host.tcpAdopt) routes.push(String(fd), "pipe");
         else throw fsError("ERR_METHOD_NOT_IMPLEMENTED", "Extra pipes require Unix and async pipes require net");
       } else if (fd < 3 && (mode === "inherit" || mode === fd)) mask |= 8 << fd;
-      else if (host.ipc && (mode === "inherit" || (Number.isInteger(mode) && mode <= 0x7fffffff)))
+      else if (remaps && (mode === "inherit" || (Number.isInteger(mode) && mode <= 0x7fffffff)))
         routes.push(String(fd), String(mode === "inherit" ? fd : mode));
       else throw Object.assign(new TypeError("Unsupported stdio entry at index " + fd), {code:"ERR_INVALID_ARG_VALUE"});
     }

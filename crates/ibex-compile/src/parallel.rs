@@ -59,9 +59,11 @@ pub(crate) fn analyze<'a>(inputs: Vec<Option<Input<'a>>>, shared: bool) -> Resul
     analyses.into_iter().map(|(_, analysis)| analysis.into()).collect()
 }
 
+type LoweredFunction = (FuncBuild, Vec<LineEntry>, ForkMark);
+
 /// Functions lowered ahead of time, in order.
 pub(crate) struct Lowered {
-    functions: std::vec::IntoIter<(usize, (FuncBuild, Vec<LineEntry>, ForkMark))>,
+    functions: std::vec::IntoIter<(usize, LoweredFunction)>,
     merges: Vec<ForkMerge>,
 }
 
