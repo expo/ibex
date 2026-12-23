@@ -59,7 +59,7 @@ struct VerifiedJob {
     code: *const u8,
     ics: *mut crate::abi::Pic4,
     nregs: u16,
-    jit: Option<crate::abi::IbexAotFn>,
+    native: Option<crate::abi::IbexAotFn>,
     #[cfg(feature = "jit")]
     count_down: bool,
 }
@@ -107,13 +107,21 @@ fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJ
     let ics = fm.ics;
     if !m.verified[i]
         || code.is_null()
-        || fm.aot_fn.is_some()
+        // @ref LLP 0007.021#2.5 — a native job must have room for
+        // the same top-level entry as the ordinary queue drain.
+        || (fm.aot_fn.is_some()
+            && (!cfg!(all(feature = "aot-jobs", not(feature = "jit")))
+                || vm.state.aot_depth >= crate::abi::AOT_MAX_DEPTH
+                // @ref LLP 0019.003#35-large-argument-lists — nested host
+                // entries must pass the ordinary native stack checks.
+                || vm.nested_rust_depth != 0
+                || vm.roots.frames.len() < 2))
         || nregs as usize > vm.roots.reg_stack.len()
     {
         return None;
     }
     #[cfg(feature = "jit")]
-    let (jit, count_down) = {
+    let (native, count_down) = {
         let jit = m.jit_fns[i];
         if vm.state.jit_depth != 0 {
             return None;
@@ -127,14 +135,14 @@ fn next_verified_job(vm: &Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJ
         (jit, count_down)
     };
     #[cfg(not(feature = "jit"))]
-    let jit = None;
+    let native = fm.aot_fn;
     Some(VerifiedJob {
         fn_id,
         mod_id,
         code,
         ics,
         nregs,
-        jit,
+        native,
         #[cfg(feature = "jit")]
         count_down,
     })
@@ -218,7 +226,7 @@ pub(super) fn drain_verified_jobs(
                 nregs,
                 code,
                 ics,
-                jit,
+                native,
                 #[cfg(feature = "jit")]
                 count_down,
                 ..
@@ -232,8 +240,8 @@ pub(super) fn drain_verified_jobs(
             // @ref LLP 0032.002#2.4 — a direct resolver with no allocation
             // or barrier can leave the preceding frame installed. Both
             // callback and argument are rooted for this job.
-            let mut resolver = if forward && nregs == 5 && jit.is_none() {
-                forward::target(vm, fn_id, job.callback)
+            let mut resolver = if forward && nregs == 5 {
+                forward::target(vm, fn_id, job.callback, native.is_some())
             } else {
                 None
             };
@@ -269,15 +277,22 @@ pub(super) fn drain_verified_jobs(
                 let cage = vm.state.cage_base;
                 // Same-module verified code and ICs. The frame and both live values
                 // are rooted before the single active C entry (LLP 0015 §4.2).
-                #[cfg(feature = "jit")]
-                let native_result = jit.map(|entry| unsafe { vm.run_jit_frame(entry) });
-                #[cfg(not(feature = "jit"))]
-                let native_result = None;
-                if let Some(status) = native_result {
-                    status
-                } else if resolver.is_some_and(|p| forward::resolve(vm, p, job.arg)) {
+                if resolver.is_some_and(|p| forward::resolve(vm, p, job.arg)) {
                     vm.state.cur_ip = code.wrapping_add(forward::RETURN_PC);
                     DISPATCH_OK
+                } else if let Some(entry) = native {
+                    // SAFETY: no guest ran since validating this closure.
+                    // A failed resolver has no visible effects.
+                    #[cfg(feature = "jit")]
+                    unsafe {
+                        vm.run_jit_frame(entry)
+                    }
+                    #[cfg(not(feature = "jit"))]
+                    unsafe {
+                        #[cfg(all(test, feature = "aot-jobs"))]
+                        native_cases::HANDOFFS.set(native_cases::HANDOFFS.get() + 1);
+                        vm.run_aot_frame(entry, vm.state.fp, mod_id, fn_id)
+                    }
                 } else {
                     unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
                 }
@@ -358,4 +373,242 @@ pub(super) fn drain_verified_jobs(
         }
     }
     Ok(None)
+}
+
+#[cfg(all(test, feature = "aot-jobs", not(feature = "jit")))]
+mod native_cases {
+    use super::*;
+    use crate::abi::{CallFrame, IbexAotFn, VmState};
+
+    thread_local! {
+        pub(super) static HANDOFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // Each bound entry has a visible effect, even on a forwarding body.
+    unsafe extern "C" fn count(state: *mut VmState, frame: *mut CallFrame, out: *mut u64) -> i32 {
+        ENTRIES.set(ENTRIES.get() + 1);
+        // SAFETY: the dispatcher installed this verified closure's frame.
+        unsafe { crate::aot_rt::ibex_aot_dispatch_interpreted(state, frame, (*frame).fn_id, out) }
+    }
+
+    #[test]
+    fn childless_throw_keeps_the_next_job_queued() {
+        let bytes = ibex_compile::compile_source(
+            r#"
+            globalThis.seen = 0;
+            globalThis.job = n => {
+                globalThis.seen = globalThis.seen * 10 + n;
+                if (n === 2) throw 37;
+            };
+        "#,
+            &Default::default(),
+        )
+        .unwrap();
+        let run = |bind, disable| {
+            let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+            vm.load_module(bytes.clone()).unwrap();
+            if bind {
+                let n = vm.current_module().unwrap().funcs.len();
+                vm.bind_verified_entries(&vec![Some(count as IbexAotFn); n])
+                    .unwrap();
+            }
+            if disable {
+                vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
+            }
+            assert!(matches!(
+                vm.run_loaded_module_stepped().unwrap(),
+                RunOutcome::Completed(_)
+            ));
+            let handles = vm.roots.handles.len();
+            for n in 1..=3 {
+                let callback = vm.get_global("job");
+                vm.enqueue_microtask(MicrotaskJob {
+                    callback,
+                    arg: Value::from_f64(f64::from(n)),
+                    child: HeapPtr32::NULL,
+                    is_reject: false,
+                })
+                .unwrap();
+            }
+            if bind && !disable && !vm.heap.gc_stress {
+                assert!(next_verified_job(&vm, false, false).is_some());
+                vm.nested_rust_depth = Vm::SPREAD_STACK_GUARD.1;
+                assert!(next_verified_job(&vm, false, false).is_none());
+                vm.nested_rust_depth = 0;
+            }
+            HANDOFFS.set(0);
+            ENTRIES.set(0);
+            let Err(VmError::Thrown(message)) = drain_microtasks_stepped(&mut vm, true) else {
+                panic!("the second callback must throw");
+            };
+            let spent = vm.fuel_spent();
+            assert_eq!(vm.roots.pending_exception.as_f64(), Some(37.0));
+            assert_eq!(vm.get_global("seen").as_f64(), Some(12.0));
+            assert_eq!(vm.roots.handles.len(), handles);
+            assert_eq!(vm.roots.microtasks.len(), 1);
+            assert_eq!(vm.roots.active_frames, 0);
+            assert_eq!(vm.state.aot_depth, 0);
+            assert_eq!(ENTRIES.get(), if bind { 2 } else { 0 });
+            if bind && !disable && !vm.heap.gc_stress {
+                assert_eq!(HANDOFFS.get(), 2);
+            }
+            clear_throw_status(&mut vm);
+            assert!(matches!(
+                drain_microtasks_stepped(&mut vm, true),
+                Ok(DrainStepOutcome::Done)
+            ));
+            assert!(!vm.has_pending_microtasks());
+            assert_eq!(vm.roots.handles.len(), handles);
+            assert_eq!(vm.get_global("seen").as_f64(), Some(123.0));
+            (message, spent, vm.fuel_spent())
+        };
+        let native = run(true, false);
+        assert_eq!(native, run(true, true));
+        assert_eq!(native, run(false, false));
+    }
+
+    #[cfg(not(feature = "aot-census"))]
+    unsafe extern "C" fn dispatch(
+        state: *mut VmState,
+        frame: *mut CallFrame,
+        out: *mut u64,
+    ) -> i32 {
+        // SAFETY: dispatch the actual verified bytecode on its active frame.
+        unsafe { crate::aot_rt::ibex_aot_dispatch_interpreted(state, frame, (*frame).fn_id, out) }
+    }
+
+    #[cfg(not(feature = "aot-census"))]
+    #[test]
+    fn host_replacement_revokes_both_await_proofs() {
+        use crate::abi::aot_kind::{AOT_AWAIT_EXECUTOR, AOT_FORWARD_JOB};
+        let bytes = ibex_compile::compile_source(
+            r#"
+            async function relay(x) { return await x; }
+            async function check() {
+                let pending, seen = 0;
+                const gate = new Promise(resolve => { pending = resolve; });
+                const p = relay(gate);
+                pending(12);
+                const a = await p;
+                const v = {};
+                const late = relay(Promise.resolve(v));
+                Object.defineProperty(v, "then", { get() { seen++; throw 7; } });
+                const b = await late.catch(e => e);
+                globalThis.answer = a + b + seen + await relay(2);
+            }
+            check();
+        "#,
+            &Default::default(),
+        )
+        .unwrap();
+        let image = crate::VerifiedModule::from_bytes(bytes).unwrap();
+        let run = |rebind: bool| {
+            let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+            vm.load_verified_module(&image).unwrap();
+            let n = vm.current_module().unwrap().funcs.len();
+            let mut selected = vec![None; n];
+            for (id, entry) in selected.iter_mut().enumerate() {
+                vm.bind_preverified_aot_func(id as u32, dispatch).unwrap();
+                let f = &vm.current_module().unwrap().funcs[id];
+                if matches!(f.pad0, AOT_FORWARD_JOB | AOT_AWAIT_EXECUTOR) {
+                    *entry = Some(count as IbexAotFn);
+                } else {
+                    *entry = Some(dispatch as IbexAotFn);
+                }
+            }
+            for kind in [AOT_FORWARD_JOB, AOT_AWAIT_EXECUTOR] {
+                assert!(
+                    vm.current_module()
+                        .unwrap()
+                        .funcs
+                        .iter()
+                        .any(|f| f.pad0 == kind)
+                );
+            }
+            if rebind {
+                vm.bind_verified_entries(&selected).unwrap();
+                assert!(
+                    vm.current_module()
+                        .unwrap()
+                        .funcs
+                        .iter()
+                        .all(|f| !matches!(f.pad0, AOT_FORWARD_JOB | AOT_AWAIT_EXECUTOR))
+                );
+            }
+            ENTRIES.set(0);
+            assert!(matches!(
+                vm.run_loaded_module_stepped().unwrap(),
+                RunOutcome::Completed(_)
+            ));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(22.0));
+            assert_eq!(vm.state.aot_depth, 0);
+            assert!(!vm.has_pending_microtasks());
+            assert_eq!(ENTRIES.get(), if rebind { 6 } else { 0 });
+            vm.fuel_spent()
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn native_jobs_keep_the_entry_and_the_queue() {
+        let source = r#"
+            async function forward(n) { return await n; }
+            async function work() {
+                let sum = 0;
+                for (let n = 1; n <= 140; n++) sum += await forward(n);
+                let order = 0;
+                let first = forward(1);
+                first.then(n => { order = 10 * order + n; });
+                Promise.resolve(2).then(n => { order = 10 * order + n; });
+                await first;
+                let v = await Promise.resolve(0).then(() => { throw 17; }).catch(e => e);
+                globalThis.answer = sum + v + order;
+            }
+            work();
+        "#;
+        let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+        for grant in [7, u64::MAX] {
+            let run = |bind, disable| {
+                let mut vm = Vm::new(crate::VmConfig {
+                    fuel_budget: grant,
+                    ..Default::default()
+                })
+                .unwrap();
+                if disable {
+                    vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
+                }
+                vm.load_module(bytes.clone()).unwrap();
+                if bind {
+                    let n = vm.current_module().unwrap().funcs.len();
+                    vm.bind_verified_entries(&vec![Some(count as IbexAotFn); n])
+                        .unwrap();
+                }
+                HANDOFFS.set(0);
+                ENTRIES.set(0);
+                let mut result = vm.run_loaded_module_stepped().unwrap();
+                let mut stops = Vec::new();
+                while matches!(result, RunOutcome::OutOfFuel) {
+                    stops.push(vm.fuel_spent());
+                    assert!(stops.len() < 4096);
+                    result = vm.resume_with_fuel(grant).unwrap();
+                }
+                assert!(matches!(result, RunOutcome::Completed(_)));
+                assert_eq!(vm.state.aot_depth, 0);
+                assert!(!vm.has_pending_microtasks());
+                assert_eq!(vm.get_global("answer").as_f64(), Some(9908.0));
+                let enabled = bind && !disable && grant == u64::MAX && !vm.heap.gc_stress;
+                if enabled {
+                    assert!(HANDOFFS.get() > 128);
+                } else {
+                    assert_eq!(HANDOFFS.get(), 0);
+                }
+                ((stops, vm.fuel_spent()), ENTRIES.get())
+            };
+            let trial = run(true, false);
+            assert!(trial.1 > 0);
+            assert_eq!(trial, run(true, true));
+            assert_eq!(trial.0, run(false, false).0);
+        }
+    }
 }

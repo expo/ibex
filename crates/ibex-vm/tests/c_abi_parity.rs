@@ -96,6 +96,8 @@ _Static_assert(IBEX_APPEND_LEAF == {APPEND_LEAF}, "IBEX_APPEND_LEAF drift");
 _Static_assert(IBEX_APPEND_LOOP == {APPEND_LOOP}, "IBEX_APPEND_LOOP drift");
 _Static_assert(IBEX_RELATIVE_GETTER == {RELATIVE_GETTER}, "IBEX_RELATIVE_GETTER drift");
 _Static_assert(IBEX_AOT_REVERSE_PUSH == {AOT_REVERSE_PUSH}, "IBEX_AOT_REVERSE_PUSH drift");
+_Static_assert(IBEX_AOT_FORWARD_JOB == {AOT_FORWARD_JOB}, "IBEX_AOT_FORWARD_JOB drift");
+_Static_assert(IBEX_AOT_AWAIT_EXECUTOR == {AOT_AWAIT_EXECUTOR}, "IBEX_AOT_AWAIT_EXECUTOR drift");
 
 /* 1. Compile-time _Static_assert parity against Verus-verified Rust value_core & ept_core. */
 _Static_assert(CANONICAL_NAN_BITS == UINT64_C({CANONICAL_NAN_BITS}), "CANONICAL_NAN_BITS drift");

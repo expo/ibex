@@ -4,7 +4,7 @@ use crate::abi::FuncExecMeta;
 use crate::builtin_ids::BuiltinId;
 use ibex_bc::decode::{DecodedOp::*, decode_all};
 
-const AWAIT_EXECUTOR: u8 = 16;
+pub(super) const AWAIT_EXECUTOR: u8 = 16;
 
 // The decoder accepts both widths of the callback function index.
 fn await_executor(code: &[u8]) -> Option<u16> {
