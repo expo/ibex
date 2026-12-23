@@ -268,8 +268,10 @@ fn exec_all_flat_on_str(
         // A stepped caller with less than one scan can finish it and repay
         // the difference before resuming. Do not lend to the backtracker.
         let cost = input.len().max(1);
-        let fixed = !is_two_byte && compiled.flags & FLAG_Y == 0
-            && compiled.fast_matcher.fixed_flat_cost();
+        let fixed = host_bounded
+            && !is_two_byte
+            && compiled.flags & FLAG_Y == 0
+            && compiled.fast_matcher.fixed_flat_cost(raw);
         let synchronous = cost > step_budget
             && avail != 0
             && cost <= MAX_BACKTRACK_STEPS
