@@ -628,8 +628,8 @@ impl ShapeTable {
         id
     }
 
-    /// Allocate a fresh shape ID with identical own properties to `id` so global-read PICs miss
-    /// after a classic script adds a realm lexical (`let`/`const`) binding.
+    /// Clone `id` into a fresh shape ID so global-read PICs miss on lexical shadowing.
+    /// @ref LLP 0005.003#classic-scripts — shape-version invalidation on lexical shadowing
     pub(crate) fn bump_shape_version(&mut self, id: u32) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         let (flags, prop_count, prop_map) = {

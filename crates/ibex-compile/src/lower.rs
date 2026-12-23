@@ -480,6 +480,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let atom = match self.named_key(name) {
             Ok(atom) => atom,
             Err(sid) => {
+                if self.analysis.realm_bindings {
+                    return self.realm_read(dst, name, false);
+                }
                 let mark = self.mark();
                 let global = self.alloc()?;
                 self.emit(Opcode::LoadGlobal, &[global]);
@@ -492,6 +495,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if let Some(ic) = self.try_ic_for(0, atom) {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
+        } else if self.analysis.realm_bindings {
+            return self.realm_read(dst, name, false);
         } else {
             let mark = self.mark();
             let global = self.alloc()?;

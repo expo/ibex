@@ -571,3 +571,105 @@ fn unicode_emoji_strings_and_script_extensions() {
         "#,
     );
 }
+
+#[test]
+fn cached_global_reads_respect_dict_megaget_tdz_active_frames_ic_overflow_and_templates() {
+    // 1. Dictionary global + globalThis.n read after `let n = 1` must NOT poison mega_get.
+    let mut vm = realm();
+    run(
+        &mut vm,
+        r#"
+        globalThis.tmp = 1;
+        delete globalThis.tmp;
+        globalThis.n = 99;
+        function early() { return n; }
+        function prop() { return globalThis.n; }
+        "#,
+    )
+    .unwrap();
+    check(&mut vm, "early() === 99 && early() === 99 && prop() === 99");
+    run(&mut vm, "let n = 1;").unwrap();
+    check(&mut vm, "prop() === 99 && early() === 1 && prop() === 99 && early() === 1");
+
+    // 2. Template captured after `let n = 1` must preserve lexical precedence across reset.
+    let post_let_tmpl = vm.capture_realm_template().unwrap();
+    check(&mut vm, "n = 42; early() === 42 && prop() === 99");
+    vm.reset_from_template(&post_let_tmpl).unwrap();
+    check(&mut vm, "prop() === 99 && early() === 1");
+
+    // 3. Plain (non-typeof) TDZ read through OP_GET_GLOBAL_BY_ID8 throws ReferenceError,
+    // even when globalThis has a property of the same name and after reading globalThis.tdzProp.
+    let mut vm_tdz = realm();
+    run(
+        &mut vm_tdz,
+        "globalThis.tmp = 1; delete globalThis.tmp; globalThis.tdzProp = 7; function readTdz(){ return tdzProp; }",
+    )
+    .unwrap();
+    check(&mut vm_tdz, "readTdz() === 7 && readTdz() === 7");
+    let err = run(&mut vm_tdz, "globalThis.tdzProp; readTdz(); let tdzProp = 123;")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ReferenceError"), "expected TDZ ReferenceError, got: {err}");
+    check(
+        &mut vm_tdz,
+        "globalThis.tdzProp === 7 && (()=>{ try { return readTdz(); } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+
+    // 4. Active-frame warm loop calling a host function that shadows `n` with `let n = 5`.
+    let mut vm_active = realm();
+    let (inject_fn, _) = vm_active
+        .mint_host_cap(
+            "injectLet",
+            Box::new(|vm, _, _| {
+                run(vm, "let n = 5;").map_err(|e| vm.make_type_error(&e.to_string()))
+            }),
+        )
+        .unwrap();
+    let a_inject = vm_active.roots.atoms.intern("injectLet");
+    let g = vm_active.roots.intrinsics.global_obj;
+    crate::object::put_own_prop_unchecked(&mut vm_active, g, a_inject, inject_fn).unwrap();
+    run(
+        &mut vm_active,
+        r#"
+        globalThis.n = 10;
+        function loopRead() {
+            let sum = 0;
+            for (let i = 0; i < 10; i++) {
+                if (i === 5) injectLet();
+                sum += n;
+            }
+            return sum;
+        }
+        "#,
+    )
+    .unwrap();
+    // First 5 iterations read globalThis.n (10), next 5 read lexical n (5): 50 + 25 = 75.
+    check(&mut vm_active, "loopRead() === 75 && globalThis.n === 10");
+
+    // 5. IC slot exhaustion (> 256 cached sites in one classic-script function) must still fall
+    // back to realm_read: see lexical bindings, throw TDZ, and throw ReferenceError on undeclared.
+    let mut vm_ic = realm();
+    run(
+        &mut vm_ic,
+        "globalThis.afterIc = 999; let afterIc = 77;",
+    )
+    .unwrap();
+    let mut body = String::from("function big(o) { let s = 0;\n");
+    for i in 0..270 {
+        body.push_str(&format!("s += (o.p{i} | 0);\n"));
+    }
+    body.push_str("return s + afterIc; }\n");
+    run(&mut vm_ic, &body).unwrap();
+    check(&mut vm_ic, "big({}) === 77 && globalThis.afterIc === 999");
+
+    let mut missing_body = String::from("function bigMissing(o) { let s = 0;\n");
+    for i in 0..270 {
+        missing_body.push_str(&format!("s += (o.q{i} | 0);\n"));
+    }
+    missing_body.push_str("return s + definitelyUndeclaredAfterIc; }\n");
+    run(&mut vm_ic, &missing_body).unwrap();
+    check(
+        &mut vm_ic,
+        "(()=>{ try { bigMissing({}); return false; } catch (e) { return e instanceof ReferenceError; } })()",
+    );
+}

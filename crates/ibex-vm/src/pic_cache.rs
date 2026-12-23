@@ -198,6 +198,20 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
 
 #[inline]
 pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
+    if let Some(atom) = vm
+        .modules
+        .get(vm.state.cur_module_id as usize)
+        .and_then(|m| m.mod_str_atoms.get(mod_str_id as usize))
+        .copied()
+        .filter(|&a| a != u32::MAX)
+        && crate::classic::has_lexical(vm, atom)
+    {
+        let g = vm.roots.intrinsics.global_obj;
+        let g_sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const ibex_heap::CellHeader)).extra };
+        if e.shape_id == g_sh {
+            return;
+        }
+    }
     let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
     record_mega_get_key_impl(vm, mkey, e);
 }

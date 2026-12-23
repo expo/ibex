@@ -94,6 +94,7 @@ impl Global {
         let (shape, cap) = header(vm, p)?;
         let prop = vm.shapes.lookup(shape, k)?;
         if k == u32::MAX
+            || (p == vm.state.global_obj && vm.has_classic_lexical(k))
             || prop.attrs & ibex_vm::shape::PROP_ACCESSOR != 0
             || prop.slot >= SLOT_LIMIT
         {
