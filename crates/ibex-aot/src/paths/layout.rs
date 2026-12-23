@@ -29,6 +29,7 @@ pub(super) struct Layout {
     pub numeric: usize,
     pub stable: invariant::Plan,
     pub shared: bool,
+    pub demand: bool,
     pub siblings: bool,
 }
 
@@ -78,6 +79,9 @@ impl Layout {
             numeric: 0,
             stable: invariant::Plan::default(),
             siblings,
+            demand: cfg!(feature = "linked-regions")
+                && level >= Level::Owners
+                && std::env::var("IBEX_AOT_IBEX4_METHOD_GUARDS").as_deref() == Ok("demand"),
             shared: siblings || mode.as_deref() == Some("shared"),
             fields: vec![],
         }

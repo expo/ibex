@@ -110,6 +110,9 @@ impl Layout {
         // operations cannot invoke JS or mutate the prototype chain, and
         // every successful write is disjoint from the protected slot.
         let mut code = String::new();
+        if self.demand {
+            write!(code, "if (!layout->methods[{k}].closure) MISS; ").unwrap();
+        }
         if !self.known_receiver(flow, i, obj, m.role) {
             write!(code, "if (v{obj}!={base}->owner) MISS; ").unwrap();
         }

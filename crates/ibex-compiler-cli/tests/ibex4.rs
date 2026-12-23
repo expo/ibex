@@ -1099,12 +1099,13 @@ try {obj.tally(4,z)} catch(e){console.log("throw",e)}
         "attest",
         "check-carry",
         "check-fixed",
+        "check-demand-fixed",
     ];
     for mode in modes {
         assert_eq!(expected["ibcSha256"], compile(&dir, mode)["ibcSha256"]);
         let c = fs::read_to_string(dir.join(format!("{mode}.c"))).unwrap();
         assert!(c.contains("ib4_borrow(vm,data)"));
-        if mode == "check-fixed" {
+        if matches!(mode, "check-fixed" | "check-demand-fixed") {
             assert!(c.contains("ib4_fixed(c,data+1,targets["));
         } else {
             assert!(c.contains("ib4_view(c,layout+"));
@@ -1112,6 +1113,7 @@ try {obj.tally(4,z)} catch(e){console.log("throw",e)}
     }
     check_entry(&dir, "inspect");
     check_entry(&dir, "check-fixed");
+    check_entry(&dir, "check-demand-fixed");
     check_entry(&dir, "check-carry");
     compare_budgets(&dir, &modes, |log| {
         assert!(
