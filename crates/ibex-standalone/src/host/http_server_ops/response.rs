@@ -16,6 +16,10 @@ pub(super) struct Fields {
     pub trailers: Option<Trailers>,
 }
 
+// Marks the reply that reached maxRequestsPerSocket.
+#[derive(Clone)]
+pub(super) struct Exhausted;
+
 // @ref LLP 0019.003#5-http-server — keep the owned bytes from the VM
 // when possible. Hyper still validates the value and needs a bare decimal
 // length. Node represents each wire byte as a Latin-1 code point.
