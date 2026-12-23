@@ -253,6 +253,19 @@ pub(crate) fn builtin_number_to_string(vm: &mut Vm, this: Value, arg0: Value) ->
             .map_err(|_| vm.make_range_error("oom"))?;
         return Ok(Value::from_string(sp));
     }
+    if x >= 0.0 && x <= f64::from(u32::MAX) && x.fract() == 0.0 {
+        let (mut rest, mut buf, mut at) = (x as u32, [0u8; 32], 32);
+        loop {
+            at -= 1;
+            buf[at] = char::from_digit(rest % radix, radix).map_or(b'0', |c| c as u8);
+            rest /= radix;
+            if rest == 0 {
+                break;
+            }
+        }
+        let sp = vm.alloc_ascii_fast(&buf[at..]).map_err(|_| vm.make_range_error("oom"))?;
+        return Ok(Value::from_string(sp));
+    }
     let s = js_f64_to_radix_string(x, radix);
     let sp = vm.alloc_str(&s).map_err(|_| vm.make_range_error("oom"))?;
     Ok(Value::from_string(sp))
