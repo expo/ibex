@@ -108,6 +108,23 @@ pub fn alloc_proxy(vm: &mut Vm, target: Value, handler: Value) -> Result<HeapPtr
     Ok(ptr)
 }
 
+/// Mark a `ProxyCell` with `FLAG_PROXY_HOST` so `[[Get]]` and `[[Set]]` dispatch directly to
+/// `Vm::host_ext.native_proxy_hooks`.
+pub fn mark_proxy_host(vm: &mut Vm, proxy_ptr: HeapPtr32) {
+    unsafe {
+        let cell = vm.heap.ptr_to_raw(proxy_ptr) as *mut ProxyCell;
+        let hdr = (*cell).header;
+        if hdr.kind() == Some(CellKind::Proxy) {
+            (*cell).header = CellHeader::new(
+                CellKind::Proxy,
+                hdr.flags() | ibex_heap::FLAG_PROXY_HOST,
+                hdr.aux(),
+                hdr.extra,
+            );
+        }
+    }
+}
+
 pub(super) fn proxy_parts(vm: &mut Vm, proxy_ptr: HeapPtr32) -> Result<(HeapPtr32, HeapPtr32), Value> {
     let (revoked, target, handler) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
@@ -218,6 +235,16 @@ pub fn proxy_get(
     atom: u32,
     receiver: Value,
 ) -> Result<Value, Value> {
+    let (meta, revoked) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
+        (c.header.meta, c.header.extra)
+    };
+    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
+        && revoked == 0
+        && let Some(hooks) = vm.host_ext.native_proxy_hooks
+    {
+        return (hooks.get)(vm, proxy_ptr, atom, receiver);
+    }
     match begin_proxy_get(vm, proxy_ptr, atom, receiver)? {
         ProxyGet::Done(v) => Ok(v),
         ProxyGet::Trap(call) => call_proxy_get(vm, atom, call),
@@ -326,6 +353,16 @@ pub fn proxy_set(
     val: Value,
     receiver: Value,
 ) -> Result<bool, Value> {
+    let (meta, revoked) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ProxyCell);
+        (c.header.meta, c.header.extra)
+    };
+    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
+        && revoked == 0
+        && let Some(hooks) = vm.host_ext.native_proxy_hooks
+    {
+        return (hooks.set)(vm, proxy_ptr, atom, val, receiver);
+    }
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));

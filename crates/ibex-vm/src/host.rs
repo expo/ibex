@@ -530,6 +530,28 @@ pub(crate) struct ExternalNativeEntry {
     pub(crate) func: ExternalNativeFn,
 }
 
+/// Native host-object property hooks invoked directly for `ProxyCell`s carrying `FLAG_PROXY_HOST`.
+#[derive(Copy, Clone)]
+pub struct NativeProxyHooks {
+    pub get: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value) -> Result<Value, Value>,
+    pub set: fn(&mut Vm, ibex_value::HeapPtr32, u32, Value, Value) -> Result<bool, Value>,
+}
+
+/// Per-VM host extension hooks.
+pub struct VmHostExt {
+    pub fast_ctx: *mut core::ffi::c_void,
+    pub native_proxy_hooks: Option<NativeProxyHooks>,
+}
+
+impl Default for VmHostExt {
+    fn default() -> Self {
+        Self {
+            fast_ctx: core::ptr::null_mut(),
+            native_proxy_hooks: None,
+        }
+    }
+}
+
 /// Register a stateless external native dispatcher function on `vm` and return its `u16` module ID.
 /// Idempotent: registering the same function pointer again returns its existing ID.
 pub fn register_external_native(vm: &mut Vm, f: ExternalNativeFn) -> u16 {
@@ -574,6 +596,38 @@ pub fn register_named_external_native(vm: &mut Vm, name: &'static str, f: Extern
         func: f,
     });
     id as u16
+}
+
+pub(crate) fn call_external_native_rooted(
+    vm: &mut Vm,
+    func: ExternalNativeFn,
+    this_val: Value,
+    raw_args: &[Value],
+    op_id: u16,
+) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let (h_this, h_args) = (scope.root(this_val), scope.root_slice(raw_args));
+    let (live_this, n) = (scope.get(h_this), raw_args.len());
+    let mut stack_args = [Value::UNDEFINED; 8];
+    let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
+    let live_args: &[Value] = if n <= 8 {
+        for (i, slot) in stack_args.iter_mut().enumerate().take(n) {
+            *slot = scope.slice_get(h_args, i);
+        }
+        &stack_args[..n]
+    } else {
+        let Ok(s) = scope.try_slice_to_scratch(h_args) else {
+            scope.vm().state.status = crate::abi::DISPATCH_OOM;
+            return Err(Value::UNDEFINED);
+        };
+        heap_args = Some(s);
+        heap_args.as_ref().unwrap().as_slice()
+    };
+    let r = func(scope.vm(), live_this, live_args, op_id);
+    if let Some(s) = heap_args {
+        s.release(&mut scope.vm().heap);
+    }
+    r
 }
 
 pub(crate) fn lookup_external_native(vm: &Vm, mod_id: usize) -> Option<ExternalNativeFn> {
@@ -703,6 +757,11 @@ pub fn alloc_external_native_method(
 impl Vm {
     /// Consume `new.target` when invoked via `new` or `Reflect.construct` on an external native
     /// constructor (`None` when invoked as an ordinary function call).
+    #[inline(always)]
+    pub fn has_construct_targets(&self) -> bool {
+        !self.construct_targets.is_empty()
+    }
+
     pub fn take_external_new_target(&mut self) -> Option<Value> {
         if let Some(&(0, root_idx)) = self.construct_targets.last() {
             self.construct_targets.pop();

@@ -190,6 +190,78 @@ unsafe extern "C" fn ibex_slow_call_native_dispatch(
     unsafe { call_native(state, callee_raw, this_raw, args_ptr, argc, true) }
 }
 
+/// Fast direct entry from `dispatch_loop.inc.c` for `BuiltinId::InvokeExternalNative`.
+/// Skips `RootScope` when neither `this` (other than `globalThis`) nor any argument is a GC pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_call_external_native(
+    state: *mut VmState,
+    bound_cap: u32,
+    this_raw: u64,
+    args_ptr: *const u64,
+    argc: u32,
+) -> u64 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    vm.slow_call_cnt += 1;
+    let mod_id = (bound_cap >> 16) as usize;
+    let op_id = (bound_cap & 0x7FFF) as u16;
+    let Some(func) = crate::host::lookup_external_native(vm, mod_id) else {
+        let exc = vm.make_type_error("unregistered external native function");
+        set_throw(vm, exc);
+        return Value::UNDEFINED.raw();
+    };
+    let n = argc as usize;
+    let raw_args: &[Value] = if n == 0 || args_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(args_ptr as *const Value, n) }
+    };
+    let this_val = Value(this_raw);
+    let this_needs_root = this_val
+        .as_ptr()
+        .is_some_and(|p| p != vm.roots.intrinsics.global_obj);
+    let any_arg_ptr = raw_args.iter().any(|v| v.as_ptr().is_some());
+    let res = if !this_needs_root && !any_arg_ptr {
+        func(vm, this_val, raw_args, op_id)
+    } else {
+        crate::host::call_external_native_rooted(vm, func, this_val, raw_args, op_id)
+    };
+    match res {
+        Ok(v) => v.raw(),
+        Err(exc) => {
+            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
+                vm.state.status = DISPATCH_BUDGET;
+            } else if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
+            Value::UNDEFINED.raw()
+        }
+    }
+}
+
+/// Fast direct entry from `dispatch_call.inc.c` for `BuiltinId::SloppySet`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_sloppy_set(
+    state: *mut VmState,
+    obj_raw: u64,
+    key_raw: u64,
+    val_raw: u64,
+) -> i32 {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    match crate::classic::sloppy_set_fast(vm, Value(obj_raw), Value(key_raw), Value(val_raw)) {
+        Ok(()) => 0,
+        Err(exc) => {
+            if vm.overdraw_exceeded || vm.timed_out || vm.state.status == DISPATCH_BUDGET {
+                vm.state.status = DISPATCH_BUDGET;
+            } else if vm.state.status != DISPATCH_OOM {
+                set_throw(vm, exc);
+            }
+            1
+        }
+    }
+}
+
 #[cfg(ibex_direct_dispatch)]
 impl Vm {
     /// Bind a finished map of the active module, as `dispatch_bias` would on entry.
@@ -645,7 +717,20 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_get(
         proxy = scope.get(saved);
         atom
     };
-    let resolved = crate::proxy::begin_proxy_get(vm, proxy.as_ptr().unwrap(), atom, proxy);
+    let proxy_ptr = proxy.as_ptr().unwrap();
+    let (meta, revoked) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(proxy_ptr) as *const ibex_heap::ProxyCell);
+        (c.header.meta, c.header.extra)
+    };
+    if (meta & ibex_heap::FLAG_PROXY_HOST) != 0
+        && revoked == 0
+        && let Some(hooks) = vm.host_ext.native_proxy_hooks
+    {
+        let result = (hooks.get)(vm, proxy_ptr, atom, proxy);
+        unsafe { *out = crate::slow::settle_slow_call(vm, result) };
+        return 0;
+    }
+    let resolved = crate::proxy::begin_proxy_get(vm, proxy_ptr, atom, proxy);
     if name >= 0 {
         crate::object_fast::sync_proxy_mod_str_cached(vm, name as u32, atom);
     }
