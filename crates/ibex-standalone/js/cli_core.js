@@ -926,6 +926,7 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
   const {envNamesEqual, envKey, rememberDrive, expandDrivePath} = createEnvNames(host, envObj, () => osInfo.platform);
   let warnedEnv = false;
   let osInfo = host.osInfo();
+  const beforeNul = text => text.includes("\0") ? text.slice(0,text.indexOf("\0")) : text;
   // @ref LLP 0019.003#45-worker-threads — keep one proxy even after sharing.
   function putEnv(target, key, value) {
     if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean" &&
@@ -937,20 +938,18 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     }
     if (typeof key === "symbol" || typeof value === "symbol")
       throw new TypeError("Cannot convert a Symbol value to a string");
-    const name = envKey(String(key).split("\0", 1)[0]);
+    const name = envKey(beforeNul(key));
     if (name && !name.includes("=")) {
-      const text = String(value).split("\0", 1)[0];
+      const text = beforeNul(String(value));
       if (name === "TZ" && standalone) host.setTimeZone(text, !!envHandler.write);
       if (envHandler.write) envHandler.write(name,text);
+      else if (Object.hasOwn(target,name)) target[name] = text;
       else Object.defineProperty(target,name,{value:text,writable:true,configurable:true,enumerable:true});
     }
     return true;
   }
   const envHandler = {__proto__:null, set:putEnv, preventExtensions() { return false; },
     clearLocal() { for (const key of Object.getOwnPropertyNames(envObj)) delete envObj[key]; },
-    get(target,key) {return Reflect.get(target,envKey(key));},
-    has(target,key) {return Reflect.has(target,envKey(key));},
-    getOwnPropertyDescriptor(target,key) {return Reflect.getOwnPropertyDescriptor(target,envKey(key));},
     deleteProperty(target, key) {
       if (key === "TZ") host.setTimeZone(undefined, !!envHandler.write);
       if (envHandler.write) {
@@ -973,8 +972,19 @@ export function init(host, standalone, buffers, createEvents, createEnvNames) {
     if (typeof key === "string" && !Object.hasOwn(target,key)) host.getEnvPairs(key);
     return Reflect.get(target,key);
   };
+  // Only Windows matches names without regard to case. Reads need no traps
+  // elsewhere, and a proxy without them costs a quarter as much.
+  const nameTraps = {
+    get(target,key) {return Reflect.get(target,envKey(key));},
+    has(target,key) {return Reflect.has(target,envKey(key));},
+    getOwnPropertyDescriptor(target,key) {return Reflect.getOwnPropertyDescriptor(target,envKey(key));},
+  };
   const environment = standalone ? new Proxy(envObj, envHandler) : envObj;
   function loadEnv() {
+    for (const [name,trap] of Object.entries(nameTraps)) {
+      if (osInfo.platform === "win32") envHandler[name] ??= trap;
+      else if (envHandler[name] === trap) delete envHandler[name];
+    }
     envHandler.clearLocal();
     const pairs = host.getEnvPairs();
     for (let i = 0; i < pairs.length; i += 2) {
