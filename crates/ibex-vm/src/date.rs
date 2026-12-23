@@ -6,10 +6,10 @@
 use crate::builtins::BuiltinId;
 use crate::host::HostEnv;
 use crate::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
-use crate::shape::PROP_ACCESSOR;
+use crate::shape::{PROP_ACCESSOR, PROP_DEFAULT};
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind};
-use ibex_value::Value;
+use ibex_heap::{BoxedDoubleCell, CellHeader, CellKind, ObjectCell, object_size};
+use ibex_value::{HeapPtr32, SmallValue, Value};
 
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_MINUTE: i64 = 60_000;
@@ -162,7 +162,19 @@ pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_ms = vm.roots.atoms.lookup_internal("\0@date_ms")?;
+    if vm.date_obj_shape != 0 && hdr.extra == vm.date_obj_shape {
+        let v = read_own_slot(vm, ptr, 0);
+        return if v.is_number() {
+            Some(v.as_f64().unwrap_or(f64::NAN))
+        } else {
+            None
+        };
+    }
+    let a_ms = if vm.wk.date_ms != 0 {
+        vm.wk.date_ms
+    } else {
+        vm.roots.atoms.lookup_internal("\0@date_ms")?
+    };
     let desc = vm.shapes.lookup(hdr.extra, a_ms)?;
     if (desc.attrs & PROP_ACCESSOR) != 0 {
         return None;
@@ -181,7 +193,11 @@ fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
 fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
     let clipped = time_clip(ms);
     let r = vm.push_root(this);
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
+    let a_ms = if vm.wk.date_ms != 0 {
+        vm.wk.date_ms
+    } else {
+        vm.roots.atoms.intern_internal("\0@date_ms")
+    };
     let ptr = vm.root_at(r).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, a_ms, Value::from_f64(clipped))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -604,36 +620,120 @@ pub fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         vm.host_env.clock.now_ms() as f64
     } else if args.len() == 1 {
         let a0 = args[0];
-        let mut scope = vm.root_scope();
-        let h_a0 = scope.root(a0);
-        if a0.is_object() {
-            if let Some(existing_ms) = read_own_date_ms(scope.vm_ref(), a0) {
-                time_clip(existing_ms)
-            } else {
-                let v = scope.get(h_a0);
-                let prim =
-                    crate::coerce::to_primitive(scope.vm(), v, crate::coerce::PrimHint::Default)?;
-                if prim.is_string() {
-                    let s = crate::coerce::to_string_val(scope.vm(), prim)?;
-                    parse_date_string(&s, &scope.vm_ref().host_env)
-                } else {
-                    time_clip(crate::coerce::to_number(scope.vm(), prim)?)
-                }
-            }
-        } else if a0.is_string() {
-            let s = crate::coerce::to_string_val(scope.vm(), a0)?;
-            parse_date_string(&s, &scope.vm_ref().host_env)
+        if a0.is_number() {
+            time_clip(a0.as_f64_unchecked())
         } else {
-            time_clip(crate::coerce::to_number(scope.vm(), a0)?)
+            let mut scope = vm.root_scope();
+            let h_a0 = scope.root(a0);
+            if a0.is_object() {
+                if let Some(existing_ms) = read_own_date_ms(scope.vm_ref(), a0) {
+                    time_clip(existing_ms)
+                } else {
+                    let v = scope.get(h_a0);
+                    let prim = crate::coerce::to_primitive(
+                        scope.vm(),
+                        v,
+                        crate::coerce::PrimHint::Default,
+                    )?;
+                    if prim.is_string() {
+                        let s = crate::coerce::to_string_val(scope.vm(), prim)?;
+                        parse_date_string(&s, &scope.vm_ref().host_env)
+                    } else {
+                        time_clip(crate::coerce::to_number(scope.vm(), prim)?)
+                    }
+                }
+            } else if a0.is_string() {
+                let s = crate::coerce::to_string_val(scope.vm(), a0)?;
+                parse_date_string(&s, &scope.vm_ref().host_env)
+            } else {
+                time_clip(crate::coerce::to_number(scope.vm(), a0)?)
+            }
         }
     } else {
         eval_date_args(vm, args, false)?
     };
+    let a_ms = if vm.wk.date_ms != 0 {
+        vm.wk.date_ms
+    } else {
+        vm.roots.atoms.intern_internal("\0@date_ms")
+    };
+    let date_shape = if vm.date_obj_shape != 0 {
+        vm.date_obj_shape
+    } else {
+        let root = vm.shapes.root_shape_id();
+        if let Some((sh, slot)) = vm.shapes.transition_add(root, a_ms, PROP_DEFAULT)
+            && slot == 0
+        {
+            vm.date_obj_shape = sh;
+            sh
+        } else {
+            0
+        }
+    };
     let dp = vm.roots.intrinsics.date_proto;
+    if date_shape != 0 && vm.can_nursery_bump() {
+        let ms_val = Value::from_f64(ms);
+        let obj_sz = object_size(2) as u32;
+        match SmallValue::try_pack_inline(ms_val) {
+            Ok(sv) => {
+                let off = vm.state.nursery_ptr;
+                if let Some(next) = off.checked_add(obj_sz)
+                    && next <= vm.state.nursery_end
+                {
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    unsafe {
+                        let obj_raw = vm.state.cage_base.add(off as usize);
+                        let cell = obj_raw as *mut ObjectCell;
+                        (*cell).header = CellHeader::new(CellKind::Object, 0, 2, date_shape);
+                        (*cell).overflow = HeapPtr32::NULL;
+                        (*cell).proto = dp;
+                        let slots = obj_raw.add(core::mem::size_of::<ObjectCell>())
+                            as *mut SmallValue;
+                        *slots = sv;
+                        *slots.add(1) = SmallValue::EMPTY;
+                    }
+                    return Ok(Value::from_object(HeapPtr32::new(off)));
+                }
+            }
+            Err(n) => {
+                let bd_sz = core::mem::size_of::<BoxedDoubleCell>() as u32;
+                let off = vm.state.nursery_ptr;
+                if let Some(obj_off) = off.checked_add(bd_sz)
+                    && let Some(next) = obj_off.checked_add(obj_sz)
+                    && next <= vm.state.nursery_end
+                {
+                    vm.state.nursery_ptr = next;
+                    vm.heap.nursery_ptr = next;
+                    let bd_ptr = HeapPtr32::new(off);
+                    let sv = SmallValue::from_boxed_double(bd_ptr);
+                    unsafe {
+                        let base = vm.state.cage_base;
+                        let bd = base.add(off as usize) as *mut BoxedDoubleCell;
+                        (*bd).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+                        (*bd).value = if n.is_nan() {
+                            f64::from_bits(ibex_value::CANONICAL_NAN_BITS)
+                        } else {
+                            n
+                        };
+                        let obj_raw = base.add(obj_off as usize);
+                        let cell = obj_raw as *mut ObjectCell;
+                        (*cell).header = CellHeader::new(CellKind::Object, 0, 2, date_shape);
+                        (*cell).overflow = HeapPtr32::NULL;
+                        (*cell).proto = dp;
+                        let slots = obj_raw.add(core::mem::size_of::<ObjectCell>())
+                            as *mut SmallValue;
+                        *slots = sv;
+                        *slots.add(1) = SmallValue::EMPTY;
+                    }
+                    return Ok(Value::from_object(HeapPtr32::new(obj_off)));
+                }
+            }
+        }
+    }
     let obj =
         alloc_object_with_proto(vm, dp, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
     let r = vm.push_root(Value::from_object(obj));
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
     put_own_prop_unchecked(
         vm,
         vm.root_at(r).as_ptr().unwrap(),

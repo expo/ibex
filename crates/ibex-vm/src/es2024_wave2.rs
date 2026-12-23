@@ -394,25 +394,22 @@ pub fn is_array_es2024(vm: &mut Vm, mut val: Value) -> Result<bool, Value> {
 
 /// ES2024 §7.3.14 `Construct(F, argumentsList)` supporting `Closure`, `NativeFn`, `BoundFn`, and `Proxy`.
 pub fn construct_value(vm: &mut Vm, ctor: Value, args: &[Value]) -> Result<Value, Value> {
-    let mut scope = vm.root_scope();
-    let h_ctor = scope.root(ctor);
-    let h_args = scope.root_slice(args);
-    let arr = crate::array::alloc_array(
-        scope.vm(),
-        args.len().max(4),
-        ibex_heap::ElementsKind::PackedValues,
-    )
-    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let h_arr = scope.root(Value::from_object(arr));
-    for i in 0..scope.slice_len(h_args) {
-        let v = scope.slice_get(h_args, i);
-        let a = scope.get_ptr(h_arr);
-        crate::array::array_push(scope.vm(), a, v)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    if vm.state.fuel_remaining_u64 == u64::MAX
+        && let Some(ptr) = ctor.as_ptr().filter(|_| ctor.is_object())
+        && ptr == vm.roots.intrinsics.date_obj
+    {
+        return vm.construct_date_hook(args);
     }
-    let c = scope.get(h_ctor);
-    let list = scope.get(h_arr);
-    crate::es2024_ops::builtin_reflect_construct(scope.vm(), &[c, list])
+    if !crate::es2024_ops::is_constructor(vm, ctor) {
+        return Err(vm.make_type_error("value is not a constructor"));
+    }
+    let len = crate::builtins::apply_arg_count(vm, args.len() as u64)?;
+    let saved = vm.push_root(ctor);
+    let arg_base = vm.roots.handles.len();
+    for &arg in &args[..len] {
+        vm.push_root(arg);
+    }
+    crate::es2024_ops::construct_rooted(vm, saved, saved, arg_base, len)
 }
 
 /// ES2024 §7.3.6 `CreateDataPropertyOrThrow(O, P, V)` for an integer index `idx`.
