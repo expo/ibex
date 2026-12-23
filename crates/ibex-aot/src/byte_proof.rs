@@ -41,7 +41,7 @@ fn unique(regs: &[u8]) -> bool {
 }
 
 pub fn select(view: &ModuleView<'_>, meta: &FunctionMeta, code: &[Inst]) -> Option<Collect> {
-    select_with_units(view, meta, code, false).map(|(collect, _)| collect)
+    select_with_units(view, meta, code, false).map(|(collect, _, _)| collect)
 }
 
 pub(crate) fn select_with_units(
@@ -49,7 +49,7 @@ pub(crate) fn select_with_units(
     meta: &FunctionMeta,
     code: &[Inst],
     wide: bool,
-) -> Option<(Collect, bool)> {
+) -> Option<(Collect, bool, Option<u32>)> {
     use Op::*;
     let mut input = code;
     let mut limit_cell = false;
@@ -82,13 +82,13 @@ pub(crate) fn select_with_units(
     if a != i || !view.arr_template(tid)?.is_empty() {
         return None;
     }
-    let (acc, rest) = if let [load, rest @ ..] = rest
+    let (acc, mut empty, rest) = if let [load, rest @ ..] = rest
         && let LoadStr { dst, sid } = load.op
         && view.string_to_rust(sid)?.is_empty()
     {
-        (Some(dst), rest)
+        (Some(dst), Some(sid), rest)
     } else {
-        (None, rest)
+        (None, None, rest)
     };
     let [jump, convert, rest @ ..] = rest else {
         return None;
@@ -283,7 +283,7 @@ pub(crate) fn select_with_units(
         return None;
     }
     let finish = if let Some(acc) = acc {
-        let [length, zero, test, _, rest @ ..] = rest else {
+        let [length, zero, test, skip, rest @ ..] = rest else {
             return None;
         };
         let GetLength { dst: n, obj } = length.op else {
@@ -300,6 +300,15 @@ pub(crate) fn select_with_units(
                 })
         {
             return None;
+        }
+        // @ref LLP 0037.000.000#3 — the positive-length proof can
+        // ignore this edge. With no iterations, require the untouched
+        // initial literal and a direct return, possibly via a forward jump.
+        let last = code.last()?;
+        if skip.op != Ret(acc)
+            && !(skip.op == (Jmp { target: last.pc }) && last.pc > skip.pc && last.op == Ret(acc))
+        {
+            empty = None;
         }
         rest
     } else {
@@ -410,6 +419,7 @@ pub(crate) fn select_with_units(
             apply,
         },
         verified,
+        empty,
     ))
 }
 
