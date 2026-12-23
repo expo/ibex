@@ -241,7 +241,19 @@ pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
         cmd.env_remove("IBEX_AOT_IBEX4_COMMON")
             .env_remove("IBEX_AOT_IBEX4_STORES");
     }
-    if matches!(mode, "check-static" | "check-leaves") {
+    cmd.env_remove("IBEX_AOT_IBEX4_LENGTHS");
+    cmd.env_remove("IBEX_AOT_IBEX4_METHOD_GUARDS");
+    if matches!(mode, "check-demand" | "check-demand-fixed") {
+        cmd.env("IBEX_AOT_IBEX4_METHOD_GUARDS", "demand");
+        if mode == "check-demand-fixed" {
+            "check-fixed"
+        } else {
+            "check-index"
+        }
+    } else if mode == "check-producer" {
+        cmd.env("IBEX_AOT_IBEX4_LENGTHS", "producer");
+        "check-index"
+    } else if matches!(mode, "check-static" | "check-leaves") {
         cmd.env("IBEX_AOT_IBEX4_REACH", "loops")
             .env("IBEX_AOT_IBEX4_LOOP_VALUES", "check")
             .env("IBEX_AOT_TRANSACTIONS", "1")

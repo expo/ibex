@@ -166,7 +166,12 @@ impl Layout {
         }
         for &(k, expected) in self.fixed.iter().collect::<BTreeSet<_>>() {
             let role = self.methods[k].role;
-            writeln!(out, "    if(!ib4_fixed(c,data+{role},targets[{k}].closure,{expected}u,groups,{n}u)) {miss}").unwrap();
+            let present = if self.demand {
+                format!("targets[{k}].closure && ")
+            } else {
+                String::new()
+            };
+            writeln!(out, "    if({present}!ib4_fixed(c,data+{role},targets[{k}].closure,{expected}u,groups,{n}u)) {miss}").unwrap();
         }
         for &(role, frames, offset, hot) in self.lengths.iter().collect::<BTreeSet<_>>() {
             if hot {
@@ -181,6 +186,11 @@ impl Layout {
                 }
                 writeln!(out, "    if (!data[{role}].index.storage || vm->aot_depth>IBEX_AOT_MAX_DEPTH-{frames}u || vm->frames_end-base<={frames}u || vm->reg_stack_end-(win+base->num_regs)<{offset}u+data[{role}].getter_regs) {miss}").unwrap();
             }
+        }
+        // @ref LLP 0037.000.000#3 — binding still runs before any
+        // effect. A missing target forces recovery only at its use.
+        if self.demand {
+            return;
         }
         for (i, _) in self.methods.iter().enumerate().filter(|(_, m)| m.hot) {
             writeln!(out, "    if(!targets[{i}].closure) {miss}").unwrap();

@@ -18,7 +18,9 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         &code[start..=start + code[start..].find(';').unwrap()]
     } else if mode == "scan" {
         "if (_n) {"
-    } else if mode == "check-index" {
+    } else if mode == "check-demand" {
+        "cv=PTAG_OBJECT|layout->methods[0].closure;"
+    } else if matches!(mode, "check-index" | "check-producer") {
         let pos = code.find("pos=layout->numbers[").expect("unboxed index");
         &code[pos..=pos + code[pos..].find(';').unwrap()]
     } else if mode == "check-cursor" {
@@ -55,7 +57,7 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         &code[pos..=pos + code[pos..].find(';').unwrap()]
     } else if mode == "check-getters" {
         "tmp=f64_to_u64((double)(((int32_t)sv>>3)+1));"
-    } else if mode == "check-fixed" {
+    } else if matches!(mode, "check-fixed" | "check-demand-fixed") {
         "int32_t result=b[0];"
     } else if mode == "check-borrows" {
         "tmp=PTAG_OBJECT|layout->methods[1].closure;"
@@ -105,7 +107,9 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
     let probe = code.replace(marker, &format!("{marker} {gate}{report}\n"));
     assert_ne!(probe.len(), code.len());
     fs::write(dir.join("probe.c"), format!("#include <stdio.h>\n{probe}")).unwrap();
-    let mut cc = Command::new("cc");
+    // Match the default AOT driver. The generated C can contain
+    // __builtin_assume even when the system cc is GCC.
+    let mut cc = Command::new("clang");
     cc.current_dir(dir).args([
         "-O0",
         "-ffp-contract=off",
