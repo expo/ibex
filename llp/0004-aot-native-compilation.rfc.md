@@ -413,6 +413,24 @@ space before writing any bytes beyond the nursery cursor and advance
 it only after the final guard. No calls into JavaScript, allocations or
 safepoints intervene. On a miss, retry with the untouched entry arguments.
 
+When exactly one operand is a string after both primitive conversions,
+[format only the other operand](../crates/ibex-vm/src/coerce.rs). The
+shared addition helper formerly converted both operands to Rust text
+on a mixed slow path. Adding a number could change an isolated UTF-16
+surrogate into U+FFFD. Preserve the original string's code units and
+width in either position. Reacquire it from its root after conversion
+and release the borrowed view before allocating. Keep the existing
+integer and narrow string path. A symbol still throws after the two
+primitive conversions in source order.
+
+The [VM tests](../crates/ibex-vm/tests/es2024_t262_regressions.rs)
+cover slices, external strings, both operand orders and coercion.
+The [linked test](../crates/ibex-aot/tests/aot_integration/text_loops.rs)
+checks code units after a loop and under short grants. A diagnostic
+on Mac arm64 and Linux x86-64 also compared all hard and stepped
+limits from 1 to 356, with and without collection stress, against
+the empty native table. All 1,424 comparisons passed per host.
+
 ### Map value filters
 
 Expanded AOT code may skip a prefix of a `Map.values()` loop when each value has the same cached own inline data slot and its flat Latin-1 string is unequal to the loop’s comparison operand. Require the builtin iterator and next method, the current entries cell, and a strict inequality branch back to the same iterator step. Enter the batch from the taken rejection branch so a matching item continues directly into the loop body. Stop at the first match, tombstone, unsupported value, changed storage or fuel boundary. Publish the last rejected item and field, advance the logical cursor, and charge one backedge per rejection. The ordinary step owns completion, getters, fallback, and pausing.

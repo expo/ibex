@@ -278,28 +278,13 @@ pub fn js_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
             vm.pop_roots(saved);
             return res.map_err(|_| vm.make_range_error("Out of memory"));
         }
-        let sa = match to_string_val(vm, pa_live) {
-            Ok(s) => s,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        let sb = match to_string_val(vm, vm.root_at(pb_root)) {
-            Ok(s) => s,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
+        let result = if pa_live.is_string() {
+            concat_primitive(vm, pa_root, pb_live, true)
+        } else {
+            concat_primitive(vm, pb_root, pa_live, false)
         };
         vm.pop_roots(saved);
-        let mut combined = String::with_capacity(sa.len() + sb.len());
-        combined.push_str(&sa);
-        combined.push_str(&sb);
-        let ptr = vm
-            .alloc_str(&combined)
-            .map_err(|_| vm.make_range_error("Out of memory"))?;
-        return Ok(Value::from_string(ptr));
+        return result;
     }
 
     let na = match to_numeric(vm, pa_live) {
@@ -588,6 +573,54 @@ pub fn js_abstract_eq_eval(vm: &mut Vm, mut a: Value, mut b: Value) -> Result<bo
         return Ok(false);
     }
     Ok(false)
+}
+
+// @ref LLP 0004#literal-initialization-and-string-addition — Rust str
+// cannot represent lone surrogates. Format only the non-string primitive.
+fn concat_primitive(
+    vm: &mut Vm,
+    text_root: usize,
+    other: Value,
+    text_first: bool,
+) -> Result<Value, Value> {
+    let mut number = crate::string::F64FmtBuffer::new();
+    let rendered;
+    let suffix = if let Some(n) = other.as_f64() {
+        crate::string::format_js_f64(n, &mut number)
+    } else {
+        rendered = to_string_val(vm, other)?;
+        &rendered
+    };
+    // Number, BigInt, Boolean, null and undefined have ASCII spellings.
+    debug_assert!(suffix.is_ascii());
+    let ptr = vm.root_at(text_root).as_ptr().unwrap();
+    let (bytes, wide, units, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+    let total = (units as usize).saturating_add(suffix.len());
+    if total > (i32::MAX as usize) / 2 {
+        vm.heap.latch_oom();
+        return Err(vm.make_range_error("Out of memory"));
+    }
+    let shift = usize::from(wide);
+    let mut out = Vec::with_capacity(total << shift);
+    let text = &bytes[..(units as usize) << shift];
+    if text_first {
+        out.extend_from_slice(text);
+    }
+    if wide {
+        out.extend(suffix.bytes().flat_map(|c| u16::from(c).to_le_bytes()));
+    } else {
+        out.extend_from_slice(suffix.as_bytes());
+    }
+    if !text_first {
+        out.extend_from_slice(text);
+    }
+    // The heap view is dead before either allocation can collect.
+    let result = if wide {
+        vm.alloc_utf16_raw(out)
+    } else {
+        vm.alloc_ascii_owned(out)
+    };
+    result.map(Value::from_string).map_err(|_| vm.make_range_error("Out of memory"))
 }
 
 #[inline]
