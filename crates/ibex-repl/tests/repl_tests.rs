@@ -49,6 +49,10 @@ fn basic_js_ts_and_object_literal_completion() {
     assert_eq!(eval_str(&mut repl, "{ a: 42 }"), "{ a: 42 }");
     assert_eq!(eval_str(&mut repl, "{ let t = 5; t + 1 }"), "6");
     assert_eq!(eval_str(&mut repl, "if (true) { 99 } else { 0 }"), "99");
+    assert_eq!(eval_str(&mut repl, "'text'"), "'text'");
+    assert_eq!(eval_str(&mut repl, "'a'; \"b\\u0063\";"), "'bc'");
+    assert_eq!(eval_str(&mut repl, "eval('\"x\"')"), "'x'");
+    assert_eq!(eval_str(&mut repl, "'use strict'; let strict = 1;"), "undefined");
 
     // TypeScript syntax: annotations, interfaces, type aliases, `as`, enums
     assert_eq!(
@@ -333,6 +337,8 @@ fn multiline_incompleteness_detection() {
     assert!(!is_incomplete("function foo(x: number) { return x; }", ts));
     assert!(!is_incomplete("const s = `hello ${1 + 2}`", ts));
     assert!(!is_incomplete("const a = [1, 2];", ts));
+    assert!(!is_incomplete("'a(b'.replace(/\\(/, '`')", ts));
+    assert!(!is_incomplete("text.split(/[`{]/)", ts));
     // Real mid-line syntax error should NOT hang waiting for more lines
     assert!(!is_incomplete("const = 1;", ts));
 }

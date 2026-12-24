@@ -77,12 +77,6 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         return false;
     }
 
-    // Quick lexical check for unclosed quotes, template literals, block comments, brackets, or
-    // explicit line-continuation backslash.
-    if has_unclosed_delimiters(source) {
-        return true;
-    }
-
     let source_type = mode.oxc_source_type();
     // If it parses cleanly as-is (or as a parenthesized object literal), it is complete!
     let alloc = Allocator::default();
@@ -100,6 +94,13 @@ pub fn is_incomplete(source: &str, mode: SyntaxMode) -> bool {
         {
             return false;
         }
+    }
+
+    // Quick lexical check for unclosed quotes, template literals, block comments, brackets, or
+    // explicit line-continuation backslash. It also counts the brackets in a regular expression,
+    // so it runs only for an input that does not parse.
+    if has_unclosed_delimiters(source) {
+        return true;
     }
 
     // Inspect Oxc parser diagnostics: if a diagnostic points at EOF or explicitly mentions
@@ -311,7 +312,7 @@ pub fn transform_repl_input(
     }
 
     let program = &parsed.program;
-    if program.body.is_empty() {
+    if program.body.is_empty() && program.directives.is_empty() {
         return Ok(TransformedInput::Empty);
     }
 
@@ -367,6 +368,15 @@ pub fn transform_repl_input(
 
     let mut body = String::with_capacity(effective_source.len() + 128);
     body.push_str("let __ibex_res;\n");
+    // The parser reports an input of only string literals as directives. Before other statements
+    // they have no value, so a file with "use strict" does not print it.
+    if let Some(directive) = program.directives.last()
+        && program.body.is_empty()
+    {
+        let span = directive.expression.span;
+        let literal = &effective_source[span.start as usize..span.end as usize];
+        body.push_str(&format!("__ibex_res = {literal};\n"));
+    }
     for name in &hoisted_fn_defs {
         body.push_str(&format!(
             "__ibex_repl_def({}, {name});\n",
