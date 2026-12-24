@@ -696,3 +696,39 @@ fn prototype_walk_shares_only_eligible_method_receivers() {
         &[(&["--no-lockdown"], "TypeError 1008 37\n4 41")],
     );
 }
+
+/// @ref LLP 0024#242-property-access — equal element kinds can have
+/// different prototype keys, and a cold site must still pay for its walk.
+#[test]
+fn fixed_view_lookups_keep_the_subclass_and_the_live_receiver() {
+    let ibc = compile_js(
+        r#"
+        class A extends Uint8Array {}
+        class B extends Uint8Array {}
+        const a = new A([2]), b = new B([3]);
+        function read(v) { return v.label; }
+        function call(v) { return v.cost(); }
+        function cold(v) { return v.cost(); }
+        let parent = { label: 5, cost() { return this[0] + 10; } };
+        for (let i = 0; i < 135; i++) parent = Object.create(parent);
+        Object.setPrototypeOf(A.prototype, parent);
+        B.prototype.label = 7;
+        B.prototype.cost = function () { return this[0] + 20; };
+        for (let i = 0; i < 6; i++) {
+            const o = { label: 0, cost() { return 0; } };
+            o["k" + i] = i;
+            read(o); call(o);
+        }
+        print(read(a), call(a), read(b), call(b), read(a), cold(a));
+        let hits = 0;
+        Object.defineProperty(a, "label", {get() { hits++; return 9; }});
+        B.prototype.cost = function () { return this[0] + 30; };
+        print(read(a), call(b), read(b), call(a), hits);
+        "#,
+    );
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"read", b"call", b"cold"],
+        &[(&["--no-lockdown"], "5 12 7 23 5 12\n9 33 7 12 1")],
+    );
+}
