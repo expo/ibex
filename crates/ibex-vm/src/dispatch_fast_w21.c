@@ -505,7 +505,7 @@ static __attribute__((noinline)) int try_array_sort_ascii_default(VmState *vm, u
 
 /*
  * Pure-C stable insertion + bottom-up merge sort trampoline for `sort` and `toSorted`.
- * Eliminates Rust<->C FFI per comparison on dense `PackedDouble`/`PackedSmi` arrays (`len <= 4096`).
+ * Eliminates Rust<->C FFI per comparison on dense `PackedDouble`/`PackedSmi` arrays (`len <= 65536`).
  * Returns: 0 = bail before running comparator, 1 = completed, 2 = threw/OOM/budget.
  */
 int ibex_try_array_sort_fast(
@@ -528,7 +528,7 @@ int ibex_try_array_sort_fast(
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
     uint32_t ek = ameta >> 16;
     if (__builtin_expect((ameta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY
-        || ek > 1u || alen > 4096u, 0)) return 0;
+        || ek > 1u || alen > 65536u, 0)) return 0;
     uint32_t aprops; memcpy(&aprops, ao + 16, 4);
     if (__builtin_expect(aprops != 0u, 0)) return 0;
 
@@ -583,10 +583,13 @@ int ibex_try_array_sort_fast(
     if (__builtin_expect(alen > st_len, 0)) return 0;
 
     /* Zero-bytecode specialized C sort for `(a, b) => a - b` and `(a, b) => a.p - b.p`. */
-    /* @ref LLP 0037.000#115 — the specialized helper commits its writes
-     * immediately. Use the metered path for a complete traversal block. */
-    if (alen < 1024u && ibex_try_array_sort_specialized_fast(vm, cage, cfm, ek, alen, st_off, arr_v, out_res)) {
-        return 1;
+    /* @ref LLP 0037.000#115 — charge every full 1024-element traversal block after the last
+     * possible bailout and before committing writes, matching the metered path. */
+    int spec = ibex_try_array_sort_specialized_fast(
+        vm, cage, fp, ret_ip, cfm, ek, alen, st_off, arr_v, io_budget, out_res
+    );
+    if (spec != 0) {
+        return spec;
     }
 
     /* Pre-scan for holes or `undefined` (ES2024 sorts undefineds to end without calling cmp). */

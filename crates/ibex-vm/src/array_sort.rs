@@ -456,3 +456,54 @@ fn sort_scratch_reclaims_dead_cells_and_keeps_live_inputs() {
         }
     }
 }
+
+#[test]
+fn specialized_sort_handles_large_arrays_and_clean_bailout() {
+    let src = r#"
+        const n = 5000;
+        const objs = new Array(n);
+        for (let i = 0; i < n; i++) {
+            objs[i] = { id: i, score: ((i * 2654435761) >>> 0) % 100000 };
+        }
+        objs.sort((a, b) => a.score - b.score);
+        for (let i = 1; i < n; i++) {
+            if (objs[i - 1].score > objs[i].score) {
+                throw new Error("object sort order broken at " + i);
+            }
+            if (objs[i - 1].score === objs[i].score && objs[i - 1].id > objs[i].id) {
+                throw new Error("object sort stability broken at " + i);
+            }
+        }
+
+        const nums = new Array(n);
+        for (let i = 0; i < n; i++) {
+            nums[i] = ((n - i) * 1.5) - 2500;
+        }
+        nums.sort((a, b) => a - b);
+        for (let i = 1; i < n; i++) {
+            if (nums[i - 1] > nums[i]) {
+                throw new Error("numeric sort order broken at " + i);
+            }
+        }
+
+        // Mixed-type element near the tail must bail out cleanly to generic sort.
+        const mixed = new Array(2000);
+        for (let i = 0; i < 1999; i++) {
+            mixed[i] = { score: 2000 - i };
+        }
+        mixed[1999] = { extra: 1, score: 0 };
+        mixed.sort((a, b) => a.score - b.score);
+        if (mixed[0].score !== 0 || mixed[1999].score !== 2000) {
+            throw new Error("mixed shape sort broken");
+        }
+        objs[0].score + ":" + objs[n - 1].score + ":" + nums[0] + ":" + mixed[0].score
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    for stress in [false, true] {
+        let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+        vm.heap.gc_stress = stress;
+        let val = vm.run_module(ibc.clone()).unwrap();
+        assert!(val.is_string(), "stress={stress}");
+    }
+}

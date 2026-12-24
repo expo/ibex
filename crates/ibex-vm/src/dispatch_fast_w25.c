@@ -15,6 +15,7 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern int32_t ibex_dispatch_enter(
@@ -26,6 +27,7 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 extern uint32_t ibex_own_data_slot(const VmState *vm, uint32_t shape, uint32_t mod_str_id);
+extern void ibex_slow_array_hof_charge(VmState *vm, uint32_t units);
 extern int32_t ibex_slow_flat_map_push_proxy(VmState *vm, uint64_t out_arr, uint64_t proxy_val) IBEX_COLD;
 
 /* ============================================================================
@@ -111,22 +113,53 @@ static inline int w25_finite_number(const uint8_t *cage, uint32_t sv, double *ou
     return isfinite(*out);
 }
 
+static int w25_charge_sort_blocks(
+    VmState *vm,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    uint32_t alen,
+    uint32_t *io_budget
+) {
+    if (alen < 1024u) return 1;
+    uint32_t budget = *io_budget;
+    const uint8_t *prev_cur_ip = vm->cur_ip;
+    for (uint32_t i = 1024u; i <= alen; i += 1024u) {
+        vm->fp = fp;
+        vm->cur_ip = ret_ip;
+        vm->fuel_budget_left = budget;
+        ibex_slow_array_hof_charge(vm, 1024u);
+        budget = vm->fuel_budget_left;
+        if (vm->status != DISPATCH_OK) {
+            vm->cur_ip = prev_cur_ip;
+            *io_budget = budget;
+            return 0;
+        }
+    }
+    vm->cur_ip = prev_cur_ip;
+    *io_budget = budget;
+    return 1;
+}
+
 /*
  * Check whether comparator bytecode `bc` is one of the verified zero-side-effect numeric
  * comparators (`a - b`, `b - a`, `a.p - b.p`, `b.p - a.p`, or `({p:a}, {p:b}) => b - a`).
- * Returns 1 if array was sorted in-place in pure C, 0 to fall through to general C trampoline.
+ * Never inline into `ibex_try_array_sort_fast`, which may nest via general JS comparators.
+ * Returns: 0 = bail with no side effects, 1 = sorted in-place in pure C, 2 = interrupted/budget.
  */
-int ibex_try_array_sort_specialized_fast(
-    const VmState *vm,
+static int __attribute__((noinline)) w25_sort_specialized_inner(
+    VmState *vm,
     uint8_t *cage,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
     const FuncExecMeta *cfm,
     uint32_t ek,
     uint32_t alen,
     uint32_t st_off,
     uint64_t arr_v,
+    uint32_t *io_budget,
     uint64_t *out_res
 ) {
-    if (__builtin_expect(alen > 4096u || cfm->code == NULL, 0)) return 0;
+    if (__builtin_expect(alen > 65536u || cfm->code == NULL, 0)) return 0;
     const uint8_t *bc = cfm->code;
 
     /* Pattern 1: `(a, b) => a - b` or `(a, b) => b - a` on `PackedDouble` (`ek == 0u`).
@@ -136,38 +169,71 @@ int ibex_try_array_sort_specialized_fast(
         if ((ra == 0u && rb == 1u) || (ra == 1u && rb == 0u)) {
             int desc = (ra == 1u);
             double stack_a[1024], stack_b[1024];
-            if (alen > 1024u) return 0;
+            double *heap_buf = NULL;
+            double *buf_a = stack_a;
+            double *buf_b = stack_b;
+            if (alen > 1024u) {
+                heap_buf = (double *)malloc((size_t)alen * 2u * sizeof(double));
+                if (!heap_buf) return 0;
+                buf_a = heap_buf;
+                buf_b = heap_buf + alen;
+            }
             const double *dp = (const double *)(cage + st_off + 16);
             for (uint32_t i = 0u; i < alen; i++) {
                 double d = dp[i];
-                if (__builtin_expect(!isfinite(d), 0)) return 0;
-                stack_a[i] = d;
+                if (__builtin_expect(!isfinite(d), 0)) {
+                    free(heap_buf);
+                    return 0;
+                }
+                buf_a[i] = d;
             }
-            w25_sort_f64_stable(stack_a, stack_b, alen, desc);
-            memcpy(cage + st_off + 16, stack_a, (size_t)alen * sizeof(double));
+            if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
+                free(heap_buf);
+                return 2;
+            }
+            w25_sort_f64_stable(buf_a, buf_b, alen, desc);
+            memcpy(cage + st_off + 16, buf_a, (size_t)alen * sizeof(double));
+            free(heap_buf);
             *out_res = arr_v;
             return 1;
         }
     }
 
     /* The same comparators on `PackedValues` holding only finite numbers. */
-    if (ek == 1u && alen <= 1024u && bc[0] == OP_SUB && bc[4] == OP_RET && bc[1] == bc[5]
+    if (ek == 1u && bc[0] == OP_SUB && bc[4] == OP_RET && bc[1] == bc[5]
         && bc[2] <= 1u && bc[3] <= 1u && bc[2] != bc[3]) {
         uint32_t *sp = (uint32_t *)(cage + st_off + 16);
-        SortKeySv buf_a[1024], buf_b[1024];
+        SortKeySv stack_a[1024], stack_b[1024];
+        SortKeySv *heap_buf = NULL;
+        SortKeySv *buf_a = stack_a;
+        SortKeySv *buf_b = stack_b;
+        if (alen > 1024u) {
+            heap_buf = (SortKeySv *)malloc((size_t)alen * 2u * sizeof(SortKeySv));
+            if (!heap_buf) return 0;
+            buf_a = heap_buf;
+            buf_b = heap_buf + alen;
+        }
         for (uint32_t i = 0u; i < alen; i++) {
-            if (!w25_finite_number(cage, sp[i], &buf_a[i].key)) return 0;
+            if (!w25_finite_number(cage, sp[i], &buf_a[i].key)) {
+                free(heap_buf);
+                return 0;
+            }
             buf_a[i].sv = sp[i];
+        }
+        if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
+            free(heap_buf);
+            return 2;
         }
         w25_sort_kv_stable(buf_a, buf_b, alen, bc[2] == 1u);
         for (uint32_t i = 0u; i < alen; i++) sp[i] = buf_a[i].sv;
+        free(heap_buf);
         *out_res = arr_v;
         return 1;
     }
 
     /* Pattern 2: `(a, b) => a.p - b.p`, `(a, b) => b.p - a.p`, or `({p: a}, {p: b}) => b - a`
      * on homogeneous-shape `PackedValues` (`ek == 1u`). */
-    if (ek == 1u && alen <= 1024u) {
+    if (ek == 1u) {
         uint32_t p = 0u;
         if (bc[p] == OP_REQUIRE_OBJECT && bc[p + 1u] == 0u) p += OP_LEN_REQUIRE_OBJECT;
         uint8_t r_a = 0xffu;
@@ -206,28 +272,69 @@ int ibex_try_array_sort_specialized_fast(
         /* @ref LLP 0019.003#34-array-sorting — look the key up once. A comparator reached only through sort may never fill its cache. */
         uint32_t slot = ibex_own_data_slot(vm, sh, atom_a);
 
-        SortKeySv buf_a[1024], buf_b[1024];
+        SortKeySv stack_a[1024], stack_b[1024];
+        SortKeySv *heap_buf = NULL;
+        SortKeySv *buf_a = stack_a;
+        SortKeySv *buf_b = stack_b;
+        if (alen > 1024u) {
+            heap_buf = (SortKeySv *)malloc((size_t)alen * 2u * sizeof(SortKeySv));
+            if (!heap_buf) return 0;
+            buf_a = heap_buf;
+            buf_b = heap_buf + alen;
+        }
         for (uint32_t i = 0u; i < alen; i++) {
             uint32_t sv = sp[i];
-            if (__builtin_expect((sv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
+            if (__builtin_expect((sv & STAG_MASK) != STAG_OBJECT, 0)) {
+                free(heap_buf);
+                return 0;
+            }
             const uint8_t *o = cage + (sv & ~7u);
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             uint32_t om = (uint32_t)ohdr;
             if (__builtin_expect((om & 0xffu) != CELL_OBJECT
                 || (uint32_t)(ohdr >> 32) != sh
-                || slot >= (om >> 16), 0)) return 0;
+                || slot >= (om >> 16), 0)) {
+                free(heap_buf);
+                return 0;
+            }
             uint32_t fsv; memcpy(&fsv, o + 16 + (size_t)slot * 4u, 4);
-            if (!w25_finite_number(cage, fsv, &buf_a[i].key)) return 0;
+            if (!w25_finite_number(cage, fsv, &buf_a[i].key)) {
+                free(heap_buf);
+                return 0;
+            }
             buf_a[i].sv = sv;
+        }
+        if (!w25_charge_sort_blocks(vm, fp, ret_ip, alen, io_budget)) {
+            free(heap_buf);
+            return 2;
         }
         w25_sort_kv_stable(buf_a, buf_b, alen, desc);
         uint32_t *dst_sp = (uint32_t *)(cage + st_off + 16);
         for (uint32_t i = 0u; i < alen; i++) dst_sp[i] = buf_a[i].sv;
+        free(heap_buf);
         *out_res = arr_v;
         return 1;
     }
 
     return 0;
+}
+
+int ibex_try_array_sort_specialized_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    const FuncExecMeta *cfm,
+    uint32_t ek,
+    uint32_t alen,
+    uint32_t st_off,
+    uint64_t arr_v,
+    uint32_t *io_budget,
+    uint64_t *out_res
+) {
+    return w25_sort_specialized_inner(
+        vm, cage, fp, ret_ip, cfm, ek, alen, st_off, arr_v, io_budget, out_res
+    );
 }
 
 /* ============================================================================
