@@ -974,21 +974,21 @@ mod tests {
         wrapper::SELECTED.set(None);
         vm.run_module(bytes).unwrap();
         let m = &vm.modules[0];
-        let id = m.func_metas.iter().position(|mta| {
+        let id = m.function_metas().position(|mta| {
             m.view().string_to_rust(mta.name_str).as_deref() == Some("match")
         }).unwrap();
-        let code = decode_all(m.view().function_code(&m.func_metas[id]).unwrap()).unwrap();
-        let ic = usize::from(wrapper_inputs(&m.func_metas[id], &code).unwrap().ic);
-        let shape = m.ics_storage[id][ic].entries[0].shape_id;
+        let code = decode_all(m.view().function_code(&m.function_meta(id).unwrap()).unwrap()).unwrap();
+        let ic = usize::from(wrapper_inputs(&m.function_meta(id).unwrap(), &code).unwrap().ic);
+        let shape = m.ics(id as u32).unwrap()[ic].entries[0].shape_id;
         assert_ne!(shape, 0);
         assert!(m.jit_fns[id].is_some());
         if indexed_wrapper_enabled() {
             assert!(wrapper::SELECTED.get().is_some());
         }
         vm.invalidate_all_pics();
-        assert_eq!(vm.modules[0].ics_storage[id][ic].entries[0].shape_id, 0);
+        assert_eq!(vm.modules[0].ics(id as u32).unwrap()[ic].entries[0].shape_id, 0);
         assert_eq!(vm.call_global("run", &[]).unwrap(), Value::TRUE);
-        assert_eq!(vm.modules[0].ics_storage[id][ic].entries[0].shape_id, shape);
+        assert_eq!(vm.modules[0].ics(id as u32).unwrap()[ic].entries[0].shape_id, shape);
     }
 
     #[test]
@@ -1019,7 +1019,7 @@ mod tests {
             vm.run_module(bytes).unwrap();
             assert_eq!(vm.get_global("hits"), Value::from_f64(30.0));
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(id, meta)| {
+            assert!(m.function_metas().enumerate().any(|(id, meta)| {
                 m.view().string_to_rust(meta.name_str).as_deref() == Some("wrapped")
                     && m.jit_fns[id].is_some()
             }));

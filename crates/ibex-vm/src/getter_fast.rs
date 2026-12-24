@@ -34,7 +34,7 @@ const NON_SIMPLE_GETTER_FLAGS: u16 = FUNC_FLAG_CLASS_CTOR | FUNC_FLAG_ASYNC | FU
 fn verified_simple_code(vm: &mut Vm, mod_id: u32, fn_id: u32) -> Option<(u16, u32, *const u8)> {
     let (flags, num_params, code_len) = {
         let m = vm.modules.get(mod_id as usize)?;
-        let fm = m.func_metas.get(fn_id as usize)?;
+        let fm = m.function_meta(fn_id as usize)?;
         (fm.flags, fm.num_params, fm.code_len)
     };
     if (flags & NON_SIMPLE_GETTER_FLAGS) != 0 {
@@ -84,7 +84,7 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
     }
     let id = hdr.extra as usize;
     let module = vm.modules.get(vm.active_module as usize)?;
-    let meta = module.func_metas.get(id)?;
+    let meta = module.function_meta(id)?;
     let func = module.funcs.get(id)?;
     let needed = usize::from(func.num_regs).max(argc);
     let prev = vm.roots.active_frames;
@@ -270,7 +270,7 @@ impl Projection<'_> {
                         return None;
                     }
                     let (value, n) = if *op == Opcode::GetById8 as u8 {
-                        let atom = *module.mod_str_atoms.get(*rest.get(1)? as usize)?;
+                        let atom = module.mod_str_atom(*rest.get(1)? as usize)?;
                         (read_own_slot(vm, obj, data_slot(vm, hdr.extra, atom)?), 3)
                     } else {
                         let key = *bank.get(*rest.get(1)? as usize)?;

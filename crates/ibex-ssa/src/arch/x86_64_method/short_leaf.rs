@@ -95,7 +95,7 @@ fn candidate(vm: &Vm, p: &Method) -> Option<Plan> {
     {
         return None;
     }
-    let pics = m.ics_storage.get(p.id as usize)?;
+    let pics = m.ics(p.id)?;
     let lookup = |ic: u8| {
         let pic = pics.get(ic as usize)?;
         let IcHint::MonoOwnInline { shape_id, slot } =

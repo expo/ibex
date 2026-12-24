@@ -320,12 +320,11 @@ impl Counter {
         {
             return None;
         }
-        let name = *reader
+        let name = reader
             .vm
             .modules
             .get(reader.module as usize)?
-            .mod_str_atoms
-            .get(atom as usize)?;
+            .mod_str_atom(atom as usize)?;
         let prop = shapes.lookup(shape, name)?;
         if prop.attrs != ibex_vm::shape::PROP_DEFAULT || prop.slot != u32::from(field.slot) {
             return None;

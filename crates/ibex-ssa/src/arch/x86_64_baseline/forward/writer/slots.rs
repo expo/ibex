@@ -41,11 +41,10 @@ impl Method {
             }
             _ => return None,
         };
-        let key = *vm
+        let key = vm
             .modules
             .get(t.module as usize)?
-            .mod_str_atoms
-            .get(atom as usize)?;
+            .mod_str_atom(atom as usize)?;
         if key == u32::MAX
             || !vm.shapes.is_valid_id(e.shape_id)
             || vm.shapes.is_dict(e.shape_id)

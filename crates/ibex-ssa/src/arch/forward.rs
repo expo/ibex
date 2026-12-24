@@ -542,7 +542,7 @@ pub(super) fn conditional(
         (x, y) if (x, y) == (peer, this) => no,
         _ => return None,
     };
-    let pics = m.ics_storage.get(wrapper as usize)?;
+    let pics = m.ics(wrapper)?;
     let lookup = |ic: u8| {
         classify_live_pic(
             vm,
@@ -1122,7 +1122,7 @@ pub(super) mod indexed {
         let lookup = |ic: u8| {
             classify_live_pic(
                 vm,
-                m.ics_storage.get(p.wrapper as usize)?.get(ic as usize)?,
+                m.ics(p.wrapper)?.get(ic as usize)?,
                 vm.shapes.proto_epoch & 0x00ff_ffff,
                 vm.shapes.proto_mutation_epoch,
             )

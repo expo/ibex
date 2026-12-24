@@ -211,9 +211,8 @@ pub(super) struct Sample<'a> {
 }
 impl Sample<'_> {
     pub(super) fn key(&self, atom: u16) -> Option<u32> {
-        let key = *self.vm.modules[self.module as usize]
-            .mod_str_atoms
-            .get(atom as usize)?;
+        let key = self.vm.modules[self.module as usize]
+            .mod_str_atom(atom as usize)?;
         (key != u32::MAX).then_some(key)
     }
     pub(super) fn stable(&self, shape: u32) -> bool {
@@ -494,8 +493,7 @@ pub(crate) struct Repeat {
 impl Sample<'_> {
     fn shapes(&self, id: u32, ic: u8) -> Option<impl Iterator<Item = u32>> {
         let pic = self.vm.modules[self.module as usize]
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?;
         Some(
             pic.entries

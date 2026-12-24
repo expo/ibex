@@ -133,7 +133,7 @@ impl Site {
             vm,
             module,
             ValId(0),
-            *m.mod_str_atoms.get(atom as usize)?,
+            m.mod_str_atom(atom as usize)?,
             &pic,
             true,
             1,

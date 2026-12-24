@@ -341,8 +341,8 @@ pub(crate) fn cache_self_iterator_shape(vm: &mut Vm, sp: ibex_value::HeapPtr32) 
             .modules
             .get(cl_mod as usize)
             .and_then(|m| {
-                let fm = m.func_metas.get(cl_fn_id as usize)?;
-                m.view().function_code(fm)
+                let fm = m.function_meta(cl_fn_id as usize)?;
+                m.view().function_code(&fm)
             })
             .is_some_and(|code| {
                 code.len() == 4

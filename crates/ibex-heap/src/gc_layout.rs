@@ -163,9 +163,46 @@ impl super::Heap {
             + self.retired.active_end.saturating_sub(self.old_ptr) as usize
     }
 
+    /// @ref LLP 0029#3.5 — bound physical growth between compactions on large JIT heaps.
+    /// Use the actual live set on both fresh and restored heaps. A zero target opts out.
+    #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+    pub fn enable_old_growth_gc(&mut self) {
+        if self.old_space_size > super::GROWTH_FLOOR && !self.cage.is_hardened_va() {
+            let live = self.old_ptr - self.active_old_start();
+            self.old_gc_target = super::GROWTH_FLOOR.max(live.saturating_mul(2));
+            self.old_reserved = 0;
+        }
+    }
+
+    /// Configure a proactive old-generation compaction floor for long-lived mobile/embedder heaps.
+    ///
+    /// At allocation safepoints, once active old-gen occupancy reaches
+    /// `max(floor_bytes, 2 * last_compacted_live_bytes)`, `alloc_gc` triggers a major collection
+    /// and releases retired semi-space pages instead of letting old space grow all the way to
+    /// `max_heap_bytes`. Passing `0` disables proactive compaction (default).
+    pub fn set_old_compact_floor(&mut self, floor_bytes: usize) {
+        let floor = (floor_bytes.min(self.old_space_size as usize) as u32) & !4095;
+        self.old_compact_floor = floor;
+        if floor == 0 {
+            self.old_compact_target = 0;
+        } else {
+            let live = self.old_ptr.saturating_sub(self.active_old_start());
+            self.old_compact_target = floor
+                .max(live.saturating_mul(2))
+                .min(self.old_space_size);
+        }
+    }
+
     pub(super) fn reset_growth_after_compaction(&mut self) {
         self.nursery_end = self.old_a_start.min(self.nursery_start + super::DEFAULT_NURSERY_BYTES);
         self.low_survival = 0;
+        if self.old_compact_floor != 0 {
+            let live = self.old_ptr.saturating_sub(self.active_old_start());
+            self.old_compact_target = self
+                .old_compact_floor
+                .max(live.saturating_mul(2))
+                .min(self.old_space_size);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         {
             self.moderate_survival = false;
@@ -331,5 +368,67 @@ mod tests {
         heap.prefault_nursery();
         assert_eq!(heap.nursery_hwm, heap.nursery_start);
         assert_eq!(heap.next_nursery_batch.get(), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod compact_floor_tests {
+    use super::super::{Heap, RootVisitor, SlotVisitor};
+    use crate::cell::{CellHeader, CellKind, DoubleArrayCell};
+    use ibex_value::HeapPtr32;
+
+    struct EmptyRoots;
+    impl RootVisitor for EmptyRoots {
+        fn visit_roots(&mut self, _visitor: &mut dyn SlotVisitor) {}
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+    }
+
+    #[test]
+    fn old_compact_floor_triggers_proactive_major_gc() {
+        let mut heap = Heap::new(32 << 20).unwrap();
+        heap.gc_stress = false;
+        heap.set_old_compact_floor(2 << 20);
+        let mut roots = EmptyRoots;
+        assert_eq!(heap.major_gcs, 0);
+
+        // Allocate dead DoubleArrayCells directly into old space until crossing the 2 MiB floor,
+        // well below the 32 MiB max_heap_bytes ceiling.
+        let cap: u32 = 8192;
+        let bytes = core::mem::size_of::<DoubleArrayCell>() + (cap as usize) * 8;
+        for _ in 0..40 {
+            let p = heap.alloc_old_raw(bytes).unwrap();
+            unsafe {
+                let cell = heap.ptr_to_raw(p).cast::<DoubleArrayCell>();
+                (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
+                (*cell).len = 0;
+                (*cell).pad = 0;
+            }
+        }
+        assert!(
+            (heap.old_ptr - heap.active_old_start()) >= (2 << 20),
+            "old space should exceed the 2 MiB floor before triggering"
+        );
+        // Trigger a nursery overflow so alloc_gc hits the compaction safepoint.
+        let small_cap: u32 = 64;
+        let small_bytes = core::mem::size_of::<DoubleArrayCell>() + (small_cap as usize) * 8;
+        for _ in 0..9000 {
+            let p = heap.alloc_gc(small_bytes, &mut roots).unwrap();
+            unsafe {
+                let cell = heap.ptr_to_raw(p).cast::<DoubleArrayCell>();
+                (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, small_cap);
+                (*cell).len = 0;
+                (*cell).pad = 0;
+            }
+            if heap.major_gcs > 0 {
+                break;
+            }
+        }
+        let old_used = heap.old_ptr.saturating_sub(heap.active_old_start());
+        assert!(heap.major_gcs >= 1, "proactive compaction should have fired");
+        assert!(
+            old_used < (1 << 20),
+            "old space should compact down after dead cells are collected (got {old_used})"
+        );
     }
 }

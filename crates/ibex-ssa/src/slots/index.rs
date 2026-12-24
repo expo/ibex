@@ -452,7 +452,7 @@ fn indexed_steps_preserve_getters_and_committed_updates() {
                 let m = &vm.modules[0];
                 for name in ["next", "prev"] {
                     assert!(
-                        m.func_metas.iter().enumerate().any(|(i, f)| {
+                        m.function_metas().enumerate().any(|(i, f)| {
                             m.jit_fns[i].is_some()
                                 && m.view().string_to_rust(f.name_str).as_deref() == Some(name)
                         }),
@@ -524,8 +524,7 @@ fn captured_lookup_retries_after_warmup_and_observes_rebound_callback() {
             if jit == Some(true) && std::env::var_os("IBEX_JIT_NO_CAPTURED_TABLES").is_none() {
                 let m = &vm.modules[0];
                 let idx = m
-                    .func_metas
-                    .iter()
+                    .function_metas()
                     .position(|f| m.view().string_to_rust(f.name_str).as_deref() == Some("lookup"))
                     .unwrap();
                 if pauses.len() == 1 {

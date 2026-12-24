@@ -194,7 +194,7 @@ impl Vm {
             && self.modules[..tmpl.modules.len()]
                 .iter()
                 .zip(tmpl.modules.iter())
-                .all(|(cur, tm)| Arc::ptr_eq(&cur.bytes, &tm.bytes));
+                .all(|(cur, tm)| cur.bytes.ptr_eq(&tm.bytes));
 
         // @ref LLP 0032.002#2.1 — a snippet can reuse a module number with
         // different argument moves even if the template kept every shape.
@@ -216,6 +216,7 @@ impl Vm {
             if self.modules.len() > tmpl.modules.len() {
                 self.modules.truncate(tmpl.modules.len());
                 self.roots.mod_strings.truncate(tmpl.modules.len());
+                self.roots.mod_strings_live.truncate(tmpl.modules.len());
                 self.roots.obj_tmpl_slots.truncate(tmpl.modules.len());
             }
             let keep_ics =
@@ -242,8 +243,8 @@ impl Vm {
                 // @ref LLP 0007.004#22-selective-pic-pruning-on-shapetablerewind_to-cratesibex-vmsrcrealm_templaters — preserve template & synth PICs
                 // @ref LLP 0007.014#22-unverified-function-pic-skip-in-realmtemplatereset-realm_templaters — skip unverified functions whose PICs are guaranteed empty
                 if prune_ics {
-                    for (fi, slice) in m.ics_storage.iter_mut().enumerate() {
-                        if !m.verified[fi] {
+                    for (&fi, slice) in m.ics_storage.iter_mut() {
+                        if !m.verified[fi as usize] {
                             continue;
                         }
                         for pic in slice.iter_mut() {
@@ -271,8 +272,8 @@ impl Vm {
                         }
                     }
                 } else if !keep_ics {
-                    for (fi, slice) in m.ics_storage.iter_mut().enumerate() {
-                        if !m.verified[fi] {
+                    for (&fi, slice) in m.ics_storage.iter_mut() {
+                        if !m.verified[fi as usize] {
                             continue;
                         }
                         slice.fill(Pic4::default());
@@ -292,11 +293,13 @@ impl Vm {
                     {
                         use ibex_bc::Opcode;
                         let view = ibex_bc::ModuleView { bytes: &tm.bytes, header: tm.header };
-                        for (region, meta) in table.iter_mut().zip(tm.func_metas.iter()) {
+                        for (fid, region) in table.iter_mut().enumerate() {
                             if region.entry.is_none() {
                                 continue;
                             }
-                            let header = view.function_code(meta)
+                            let header = view
+                                .function_meta(fid as u32)
+                                .and_then(|meta| view.function_code(&meta))
                                 .and_then(|bytes| bytes.get(region.header as usize))
                                 .and_then(|&op| Opcode::from_u8(op));
                             if matches!(header, None | Some(Opcode::LoadStr | Opcode::LoadStr8 | Opcode::LoadStr16)) {
@@ -311,15 +314,15 @@ impl Vm {
                 }
                 m.mod_str_atoms.copy_from_slice(&tm.mod_str_atoms);
                 self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
-                for (oid, slots) in tm.obj_tmpl_slots.iter().enumerate() {
-                    let (shape_id, inline_cap, slot_count, alloc_bytes, ready) =
-                        tm.obj_tmpls_meta[oid];
-                    if self.roots.obj_tmpl_slots[mid][oid].len() == slots.len() {
-                        self.roots.obj_tmpl_slots[mid][oid].copy_from_slice(slots);
-                    } else {
-                        self.roots.obj_tmpl_slots[mid][oid] = slots.clone();
-                    }
-                    let slots_ptr = self.roots.obj_tmpl_slots[mid][oid].as_ptr();
+                self.roots.mod_strings_live[mid].clear();
+                self.roots.mod_strings_live[mid].extend_from_slice(&tm.mod_strings_live);
+                self.roots.obj_tmpl_slots[mid] = tm.obj_tmpl_slots.clone();
+                for (oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready)) in
+                    tm.obj_tmpls_meta.iter().enumerate()
+                {
+                    let slots_ptr = self.roots.obj_tmpl_slots[mid]
+                        .get(&(oid as u16))
+                        .map_or(core::ptr::null(), |b| b.as_ptr());
                     m.obj_tmpls[oid] = ObjTmplEntry {
                         slots: slots_ptr,
                         shape_id,
@@ -333,25 +336,31 @@ impl Vm {
         } else {
             self.modules.clear();
             self.roots.mod_strings.clear();
+            self.roots.mod_strings_live.clear();
             self.roots.obj_tmpl_slots.clear();
             for tm in &tmpl.modules {
-                let nf = tm.func_metas.len();
+                let nf = tm.header.num_functions as usize;
+                let view = ibex_bc::ModuleView {
+                    bytes: &tm.bytes,
+                    header: tm.header,
+                };
                 let base_ptr = tm.bytes.as_ptr();
                 let mut funcs = Vec::with_capacity(nf);
-                let mut ics_storage = Vec::with_capacity(nf);
+                let mut ics_storage = std::collections::HashMap::new();
                 let mut verified = Vec::with_capacity(nf);
                 for i in 0..nf {
-                    let meta = tm.func_metas[i];
+                    let meta = view.function_meta(i as u32).expect("verified template fn meta");
                     let (code, is_ver) = match tm.verified_code_offsets[i] {
                         Some(off) => (unsafe { base_ptr.add(off) }, true),
                         None => (core::ptr::null(), false),
                     };
-                    let (ics, ics_ptr) = if is_ver || tm.aot_fns[i].is_some() {
+                    let ics_ptr = if is_ver || tm.aot_fns[i].is_some() {
                         let mut b = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
                         let p = b.as_mut_ptr();
-                        (b, p)
+                        ics_storage.insert(i as u32, b);
+                        p
                     } else {
-                        (Box::default(), core::ptr::null_mut())
+                        core::ptr::null_mut()
                     };
                     funcs.push(FuncExecMeta {
                         code,
@@ -367,7 +376,6 @@ impl Vm {
                         ctor_inline_cap: 0,
                         pad1: 0,
                     });
-                    ics_storage.push(ics);
                     verified.push(is_ver);
                 }
                 let obj_slots = tm.obj_tmpl_slots.clone();
@@ -379,7 +387,9 @@ impl Vm {
                         |(oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready))| {
                             ObjTmplEntry {
                                 slots: if ready != 0 {
-                                    obj_slots[oid].as_ptr()
+                                    obj_slots
+                                        .get(&(oid as u16))
+                                        .map_or(core::ptr::null(), |b| b.as_ptr())
                                 } else {
                                     core::ptr::null()
                                 },
@@ -400,7 +410,9 @@ impl Vm {
                     .enumerate()
                     .map(|(aid, &(elem_count, cap, da_bytes, ready))| ArrTmplEntry {
                         doubles: if ready == 1 {
-                            arr_doubles[aid].as_ptr()
+                            arr_doubles
+                                .get(&(aid as u16))
+                                .map_or(core::ptr::null(), |b| b.as_ptr())
                         } else {
                             core::ptr::null()
                         },
@@ -412,16 +424,16 @@ impl Vm {
                     .collect::<Vec<_>>()
                     .into_boxed_slice();
                 self.roots.mod_strings.push(tm.mod_strings.clone());
+                self.roots.mod_strings_live.push(tm.mod_strings_live.clone());
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
                     #[cfg(ibex_direct_dispatch)]
                     dispatch_map: Default::default(),
                     #[cfg(feature = "host-source-text")]
                     source_files: Vec::new(),
-                    bytes: Arc::clone(&tm.bytes),
+                    bytes: tm.bytes.clone(),
                     header: tm.header,
                     funcs: funcs.into_boxed_slice(),
-                    func_metas: Arc::clone(&tm.func_metas),
                     ics_storage,
                     consts: Arc::clone(&tm.consts),
                     mod_str_atoms: tm.mod_str_atoms.clone(),
@@ -495,7 +507,7 @@ impl Vm {
                 }
             }
             for mod_slots in &mut self.roots.obj_tmpl_slots {
-                for boxed in mod_slots {
+                for boxed in mod_slots.values_mut() {
                     for sv in boxed.iter_mut() {
                         reloc.visit_small_value(sv);
                     }
@@ -643,7 +655,11 @@ impl Vm {
                 intrinsics: _intrinsics_restored,
                 atoms: _atoms_restored,
                 mod_strings: _mod_strings_restored,
+                mod_strings_live: _mod_strings_live_restored,
+                mod_strings_young,
                 obj_tmpl_slots: _obj_tmpl_slots_restored,
+                obj_tmpl_slots_young,
+                in_minor_gc,
                 pending_exception,
                 microtasks,
                 rust_microtasks_len,
@@ -687,6 +703,9 @@ impl Vm {
             *active_frames = 0;
             *jit_root_active_len = 0;
             *lean_active_len = 0;
+            *in_minor_gc = false;
+            mod_strings_young.clear();
+            obj_tmpl_slots_young.clear();
             jit_root_stack.fill(Value::UNDEFINED);
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]

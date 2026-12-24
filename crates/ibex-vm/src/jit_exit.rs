@@ -377,7 +377,7 @@ fn materialize_vobj_buf(vm: &mut Vm, tid: u16) -> Result<Value, ()> {
             raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut ibex_value::SmallValue,
             entry.inline_cap as usize,
         );
-        let src = &vm.roots.obj_tmpl_slots[mid][tid as usize];
+        let src = &vm.roots.obj_tmpl_slots[mid][&tid];
         dst.copy_from_slice(src);
     }
     if !vm.heap.is_nursery(ptr) {

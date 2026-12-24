@@ -661,7 +661,7 @@ pub unsafe extern "C" fn ibex_slow_new_object_buf(state: *mut VmState, tmpl_id: 
             raw.add(core::mem::size_of::<ibex_heap::ObjectCell>()) as *mut SmallValue,
             entry.inline_cap as usize,
         );
-        let src = &vm.roots.obj_tmpl_slots[mid][tmpl_id as usize];
+        let src = &vm.roots.obj_tmpl_slots[mid][&(tmpl_id as u16)];
         dst.copy_from_slice(src);
     }
     if !vm.heap.is_nursery(ptr) {
@@ -686,10 +686,9 @@ pub unsafe extern "C" fn ibex_array_hof_allowed(state: *mut VmState, bid: u32, l
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_own_data_slot(state: *mut VmState, shape: u32, mod_str_id: u32) -> u32 {
     let vm = unsafe { vm_from_state(state) };
-    let atom = vm.modules[vm.active_module as usize].mod_str_atoms[mod_str_id as usize];
-    if atom == u32::MAX {
+    let Some(atom) = vm.modules[vm.active_module as usize].mod_str_atom(mod_str_id as usize) else {
         return u32::MAX;
-    }
+    };
     vm.shapes.lookup(shape, atom).filter(|d| d.attrs & crate::shape::PROP_ACCESSOR == 0).map_or(u32::MAX, |d| d.slot)
 }
 

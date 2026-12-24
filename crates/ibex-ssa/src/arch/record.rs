@@ -217,7 +217,7 @@ pub(crate) mod arm {
         if view.obj_template(leaf)?.len() != 2 || view.obj_template(parent)?.len() != 2 {
             return None;
         }
-        let numbers = m.arr_tmpl_doubles.get(array as usize)?;
+        let numbers = m.arr_tmpl_double(array)?;
         if !(1..=16).contains(&numbers.len())
             || numbers
                 .iter()
@@ -230,8 +230,8 @@ pub(crate) mod arm {
         let Op::GetGlobalById { atom, ic, .. } = calls[0].op else {
             return None;
         };
-        let shape = m.ics_storage.get(id as usize)?.get(ic as usize)?.entries[0].shape_id;
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let shape = m.ics(id)?.get(ic as usize)?.entries[0].shape_id;
+        let key = m.mod_str_atom(atom as usize)?;
         if key == u32::MAX
             || shape == 0
             || !vm.shapes.is_valid_id(shape)

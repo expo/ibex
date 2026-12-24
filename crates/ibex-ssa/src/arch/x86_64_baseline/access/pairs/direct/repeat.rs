@@ -58,8 +58,8 @@ pub(super) fn select(vm: &Vm, module: u32, h: &HirFunction, l: &LirFunction) -> 
         let Op::CallProp1 { atom, dst, .. } = again.op else {
             return None;
         };
-        let pic = m.ics_storage.get(id)?.get(back as usize)?;
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let pic = m.ics(id as u32)?.get(back as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let path = traversal::plan(vm, module, first.val, key, pic, true, 1)?;
         if path.method.id != h.fn_id {
             return None;

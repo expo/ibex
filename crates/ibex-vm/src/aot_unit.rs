@@ -169,7 +169,10 @@ impl Vm {
             for m in &self.modules {
                 let view = m.view();
                 if m.declared_caps.iter().any(|(name, _)| name != package)
-                    || m.func_metas.iter().any(|f| {
+                    || (0..m.num_functions()).any(|i| {
+                        let Some(f) = view.function_meta(i as u32) else {
+                            return true;
+                        };
                         f.package_str == u32::MAX
                             || view.string_to_rust(f.package_str).as_ref() != Some(package)
                     })

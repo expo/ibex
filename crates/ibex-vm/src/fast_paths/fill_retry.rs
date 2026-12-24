@@ -13,7 +13,7 @@ pub(crate) fn inputs(vm: &Vm) -> Option<(DecodedOp, &[Value], &crate::modules_rt
     let module = vm.modules.get(frame.module_id() as usize)?;
     let code = module
         .view()
-        .function_code(module.func_metas.get(frame.fn_id as usize)?)?;
+        .function_code(&module.function_meta(frame.fn_id as usize)?)?;
     let pc = (vm.state.cur_ip as usize).wrapping_sub(code.as_ptr() as usize);
     let inst = decode_inst(code, pc).ok()?;
     if frame.regs.is_null() {

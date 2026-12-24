@@ -102,7 +102,7 @@ fn save(vm: &Vm, end: usize, count: usize) -> Option<Vec<f64>> {
 
 fn is_helper(vm: &Vm, raw: RawFrame) -> bool {
     let module = &vm.modules[raw.mod_id as usize];
-    let Some(meta) = module.func_metas.get(raw.fn_id as usize) else { return true };
+    let Some(meta) = module.function_meta(raw.fn_id as usize) else { return true };
     module.view().string_entry(meta.name_str)
         .is_some_and(|name| name.raw.first() == Some(&b'<') && name.raw != b"<arrow>")
 }

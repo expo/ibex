@@ -1027,7 +1027,7 @@ pub(super) mod tests {
     fn assert_x86_compiled(vm: &Vm, name: &str) {
         if cfg!(target_arch = "x86_64") {
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+            assert!(m.function_metas().enumerate().any(|(i, meta)| {
                 m.jit_fns[i].is_some() && m.view().string_to_rust(meta.name_str).as_deref() == Some(name)
             }), "{name}");
         }
@@ -1068,7 +1068,7 @@ pub(super) mod tests {
             assert_eq!(vm.get_global("result"), interp.get_global("result"), "{input}");
             assert_eq!(vm.fuel_spent(), interp.fuel_spent(), "{input}");
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+            assert!(m.function_metas().enumerate().any(|(i, meta)| {
                 m.jit_fns[i].is_some()
                     && m.view().string_to_rust(meta.name_str).as_deref() == Some("score")
             }), "{input}");

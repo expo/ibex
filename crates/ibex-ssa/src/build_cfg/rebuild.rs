@@ -7,7 +7,7 @@ use crate::hir::HirOp;
 pub(crate) fn finalized_record(m: &ibex_vm::vm::LoadedModule, id: u32, insts: &[DecodedInst]) -> bool {
     let Some(ic) = finalizer(insts) else { return false };
     m.jit_despec_pcs.get(id as usize).is_some_and(|pcs| pcs.is_empty())
-        && m.ics_storage.get(id as usize).and_then(|pics| pics.get(ic as usize))
+        && m.ics(id).and_then(|pics| pics.get(ic as usize))
             .is_some_and(|pic| pic.entries[0].shape_id != 0)
         && std::env::var_os("IBEX_JIT_NO_FINALIZED_RECORDS").is_none()
 }
@@ -410,7 +410,7 @@ pub(crate) fn backoff(m: &mut ibex_vm::modules_rt::LoadedModule, cold: bool, pro
         if (small && !long_tail) || !(1..=32).contains(&wait) {
             continue;
         }
-        let meta = &m.func_metas[i];
+        let meta = &m.function_meta(i).unwrap();
         m.jit_hotness[i] = if linked
             && !small
             && wait < 32
@@ -483,7 +483,7 @@ fn large_module_sampling_preserves_explicit_and_partial_counts() {
         assert_eq!(m.jit_fns.iter().flatten().count(), installed);
         let limit = if delayed { 1024 } else { 32 };
         assert_eq!(m.jit_hotness.iter().filter(|&&w| w == limit).count(), untouched);
-        let id = m.func_metas.iter().position(|f| {
+        let id = m.function_metas().position(|f| {
             m.view().string_to_rust(f.name_str).as_deref() == Some("later")
         }).unwrap();
         assert_eq!(m.jit_hotness[id], limit - 1);
@@ -719,7 +719,7 @@ fn backoff_probes_only_warm_builders_in_a_productive_module() {
     driver_jit::install_adaptive_runtime_jit(&mut vm, CompileConfig::default());
     vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
     let m = &mut vm.modules[0];
-    let id = m.func_metas.iter().position(|f| {
+    let id = m.function_metas().position(|f| {
         m.view().string_to_rust(f.name_str).as_deref() == Some("build")
     }).unwrap();
     assert_eq!(m.jit_hotness[id], 31);

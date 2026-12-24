@@ -215,9 +215,8 @@ pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
         let lexical = vm
             .modules
             .get(vm.state.cur_module_id as usize)
-            .and_then(|m| m.mod_str_atoms.get(mod_str_id as usize))
-            .copied()
-            .is_some_and(|a| a != u32::MAX && crate::classic::has_lexical(vm, a));
+            .and_then(|m| m.mod_str_atom(mod_str_id as usize))
+            .is_some_and(|a| crate::classic::has_lexical(vm, a));
         if lexical || (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT {
             return;
         }
@@ -1019,11 +1018,11 @@ pub(crate) fn sync_proxy_mod_str_cached(vm: &mut Vm, mod_str_id: u32, atom: u32)
     let sid = mod_str_id as usize;
     if let Some(&sp) = vm.roots.atoms.cells.get(atom as usize)
         && !sp.is_null()
-        && let Some(ms) = vm.roots.mod_strings.get_mut(mid)
+        && let Some(ms) = vm.roots.mod_strings.get(mid)
         && sid < ms.len()
         && ms[sid].is_null()
     {
-        ms[sid] = sp;
+        vm.roots.set_mod_string(mid, sid, sp);
     }
 }
 

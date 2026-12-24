@@ -41,7 +41,7 @@ impl Appends {
         let b = &m.funcs[p.second_id as usize];
         let slots = p.lens >> 16;
         let first = (b.pad1 >> 16) as u8;
-        let tail = m.ics_storage.get(p.second_id as usize)?;
+        let tail = m.ics(p.second_id)?;
         let count = if slots > 255 { 2 } else { 1 };
         if tail.len() < usize::from(first) + 2 * count
             || slots == 0
@@ -64,7 +64,7 @@ impl Appends {
                 if callee.pad0 != APPEND_CALLS
                     || callee.pad1 <= 255
                     || callee.pad1 >> 16 != 0
-                    || m.ics_storage.get(id as usize)?.len() < 4
+                    || m.ics(id)?.len() < 4
                     || !tail[..usize::from(first) - 1]
                         .iter()
                         .all(|ic| own_site(ic.entries[0]))
@@ -175,7 +175,7 @@ pub(super) fn emit(
     let Op::CallProp0 { dst, .. } = site.op else {
         return;
     };
-    let Some(ic) = m.ics_storage.get(p.first_id as usize) else {
+    let Some(ic) = m.ics(p.first_id) else {
         return;
     };
     let Some(e) = ic.get(gi as usize).map(|p| p.entries[0]) else {
@@ -252,7 +252,7 @@ pub(super) fn emit(
     // holders are prototypes. A forwarding chain may also cross plain
     // data properties, so exclude every layout we could have written.
     let stable = repeat
-        && m.ics_storage[p.second_id as usize][..usize::from(plan.first.saturating_sub(1))]
+        && m.ics(p.second_id).unwrap()[..usize::from(plan.first.saturating_sub(1))]
             .iter()
             .all(|i| ![q.shape_id, path.shape, p.shape].contains(&i.entries[0].shape_id));
     if !stable {
@@ -262,7 +262,7 @@ pub(super) fn emit(
         forwarded(
             x,
             miss,
-            &m.ics_storage[p.second_id as usize],
+            m.ics(p.second_id).unwrap(),
             plan.first,
             p,
             head,

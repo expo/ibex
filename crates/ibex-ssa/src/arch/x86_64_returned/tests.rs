@@ -55,8 +55,7 @@ fn verify_entry(vm: &Vm) {
     let module = &vm.modules[0];
     let view = module.view();
     let id = module
-        .func_metas
-        .iter()
+        .function_metas()
         .position(|f| view.string_to_rust(f.name_str).as_deref() == Some("select"))
         .unwrap() as u32;
     let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, 0, id);
@@ -69,7 +68,7 @@ fn verify_entry(vm: &Vm) {
         live.returned_smi_add.is_some(),
         std::env::var_os("IBEX_JIT_NO_RETURNED_SMI_ADD").is_none()
     );
-    h.entry_bc_pc = module.func_metas[id as usize].code_len.saturating_sub(1);
+    h.entry_bc_pc = module.function_meta(id as usize).unwrap().code_len.saturating_sub(1);
     assert!(super::select(vm, 0, &h).is_none());
 }
 

@@ -130,7 +130,7 @@ fn candidates(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Vec
     if m.jit_fns[id as usize].is_some() || m.jit_evictions[id as usize] != 0 {
         return None;
     }
-    let pics = m.ics_storage.get(id as usize)?;
+    let pics = m.ics(id)?;
     for (end, branch) in code.iter().enumerate() {
         let Some(pc) = branch.op.jump_target().filter(|&pc| pc < branch.pc) else {
             continue;
@@ -342,8 +342,7 @@ mod tests {
                         && std::env::var_os("IBEX_JIT_NO_BASELINE").is_none();
                     let m = &vm.modules[0];
                     let id = m
-                        .func_metas
-                        .iter()
+                        .function_metas()
                         .position(|f| {
                             m.view().string_to_rust(f.name_str).as_deref() == Some("dispatch")
                         })

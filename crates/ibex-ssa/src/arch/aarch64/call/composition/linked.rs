@@ -69,7 +69,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Pair> {
             let mut shape = initial;
             let epoch = vm.state.proto_epoch;
             for index in 0..2 {
-                let e = m.ics_storage.get(id as usize)?.get(index)?.entries[0];
+                let e = m.ics(id)?.get(index)?.entries[0];
                 if shape == 0
                     || e.shape_id != shape
                     || e.kind_epoch != ((epoch << 8) | C_PIC_ADD_INLINE)
@@ -88,7 +88,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Pair> {
                 module,
                 initial,
                 shape,
-                middle: m.ics_storage[id as usize][0].entries[0].aux_u32,
+                middle: m.ics(id).unwrap()[0].entries[0].aux_u32,
                 regs: f.num_regs,
                 props,
             })

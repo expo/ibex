@@ -61,7 +61,7 @@ pub(crate) fn compile(
         && meta.code_len <= 160
         && (2..32).contains(&m.jit_hotness[id as usize])
         && m.jit_despec_pcs[id as usize].is_empty()
-        && let Some(pic) = m.ics_storage[id as usize].get(ic as usize)
+        && let Some(pic) = m.ics(id).and_then(|p| p.get(ic as usize))
         && matches!(classify_live_pic(vm, pic, vm.shapes.proto_epoch & 0x00ff_ffff,
             vm.shapes.proto_mutation_epoch), Some(IcHint::ProtoJsMethod { fn_id, .. }) if fn_id == child)
         && let Ok(body) = decode_all(caller)
@@ -229,8 +229,7 @@ fn hot_method_in_a_cursor_walk_advances_only_the_adaptive_threshold() {
             .unwrap();
         let m = &vm.modules[0];
         let id = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("walk"))
             .unwrap();
         let enabled = adaptive
@@ -815,7 +814,7 @@ fn project(
                     return None;
                 }
                 for &(atom, r) in fields {
-                    let key = *m.mod_str_atoms.get(atom as usize)?;
+                    let key = m.mod_str_atom(atom as usize)?;
                     if key == u32::MAX {
                         return None;
                     }
@@ -1052,8 +1051,7 @@ fn promoted_output_preserves_the_next_scan_and_call_ticks() {
             {
                 let module = vm.modules.last().unwrap();
                 let id = module
-                    .func_metas
-                    .iter()
+                    .function_metas()
                     .position(|f| {
                         module.view().string_to_rust(f.name_str).as_deref() == Some("split")
                     })

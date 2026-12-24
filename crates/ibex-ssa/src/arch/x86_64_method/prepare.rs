@@ -143,8 +143,7 @@ pub(crate) fn add_flag_methods(
         return;
     }
     let Some(pic) = vm.modules[module as usize]
-        .ics_storage
-        .get(hir.fn_id as usize)
+        .ics(hir.fn_id)
         .and_then(|p| p.get(ic as usize))
     else {
         return;

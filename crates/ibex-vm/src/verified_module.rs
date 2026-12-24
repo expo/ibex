@@ -10,23 +10,22 @@
 //! bytecode verification when functions execute.
 
 use crate::abi::{ArrTmplEntry, ObjTmplEntry};
-use crate::modules_rt::LoadedModule;
+use crate::modules_rt::{LoadedModule, ModuleBytes};
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
-    CapManifest, FunctionMeta, IbcHeader, VerifyCache, verify_function_cached, verify_module_header,
+    CapManifest, IbcHeader, VerifyCache, verify_function_cached, verify_module_header,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 struct VerifiedModuleInner {
-    bytes: Arc<[u8]>,
+    bytes: ModuleBytes,
     header: IbcHeader,
     cap_manifest: Option<CapManifest>,
     declared_caps: HashSet<(String, String)>,
     multi_package_caps: bool,
     consts: Arc<[f64]>,
-    func_metas: Arc<[FunctionMeta]>,
     entry_func: u32,
 }
 
@@ -48,7 +47,7 @@ impl fmt::Debug for VerifiedModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VerifiedModule")
             .field("bytes_len", &self.inner.bytes.len())
-            .field("num_functions", &self.inner.func_metas.len())
+            .field("num_functions", &(self.inner.header.num_functions as usize))
             .field("entry_func", &self.inner.entry_func)
             .field("declared_caps", &self.inner.declared_caps.len())
             .finish()
@@ -59,7 +58,13 @@ impl VerifiedModule {
     /// Validate header, capability manifest, metadata tables, and eagerly verify
     /// every function in `ibc_bytes`.
     pub fn from_bytes(ibc_bytes: impl Into<Arc<[u8]>>) -> Result<Self, VmError> {
-        Self::load(ibc_bytes.into(), true)
+        Self::load(ModuleBytes::from(ibc_bytes.into()), true)
+    }
+
+    /// Validate header, capability manifest, metadata tables, and eagerly verify
+    /// every function in a [`ModuleBytes`] buffer (owned or zero-copy external).
+    pub fn from_module_bytes(bytes: ModuleBytes) -> Result<Self, VmError> {
+        Self::load(bytes, true)
     }
 
     /// Prepare a module that was verified when this executable was built.
@@ -68,10 +73,10 @@ impl VerifiedModule {
     /// Every function in `ibc_bytes` must have passed `ibex_bc::verify_function`, and the
     /// bytes must be the ones that were checked.
     pub unsafe fn from_preverified_bytes(ibc_bytes: impl Into<Arc<[u8]>>) -> Result<Self, VmError> {
-        Self::load(ibc_bytes.into(), false)
+        Self::load(ModuleBytes::from(ibc_bytes.into()), false)
     }
 
-    fn load(bytes: Arc<[u8]>, verify: bool) -> Result<Self, VmError> {
+    fn load(bytes: ModuleBytes, verify: bool) -> Result<Self, VmError> {
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         let cap_manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
@@ -95,36 +100,35 @@ impl VerifiedModule {
         }
         let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
 
-        let mut func_metas = Vec::with_capacity(nf);
-        let mut distinct_pkgs: HashSet<String> =
-            declared_caps.iter().map(|(p, _)| p.clone()).collect();
+        let check_pkgs = !declared_caps.is_empty();
+        let mut distinct_pkgs: HashSet<String> = if check_pkgs {
+            declared_caps.iter().map(|(p, _)| p.clone()).collect()
+        } else {
+            HashSet::new()
+        };
+        let mut verify_cache = VerifyCache::new(nf);
         for i in 0..nf {
             let meta = view
                 .function_meta(i as u32)
                 .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if meta.package_str != u32::MAX
+            if check_pkgs
+                && meta.package_str != u32::MAX
                 && let Some(p) = view.string_to_rust(meta.package_str)
             {
                 distinct_pkgs.insert(p);
             }
-            func_metas.push(meta);
-        }
-        let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
-
-        let mut verify_cache = VerifyCache::new(nf);
-        for (i, meta) in func_metas.iter().enumerate() {
             // @ref LLP 0007.012#2.3 — only a complete child proof from this traversal counts.
             if verify && !verify_cache.verified_child(i as u32) {
                 verify_function_cached(&view, i as u32, &mut verify_cache)
                     .map_err(|e| VmError::Verify(e.to_string()))?;
             }
-            if view.function_code(meta).is_none() {
+            if view.function_code(&meta).is_none() {
                 return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
             }
         }
 
         let header = view.header;
-        let multi_package_caps = distinct_pkgs.len() > 1 && !declared_caps.is_empty();
+        let multi_package_caps = check_pkgs && distinct_pkgs.len() > 1;
         Ok(Self {
             inner: Arc::new(VerifiedModuleInner {
                 bytes,
@@ -133,7 +137,6 @@ impl VerifiedModule {
                 declared_caps,
                 multi_package_caps,
                 consts,
-                func_metas,
                 entry_func,
             }),
         })
@@ -154,7 +157,7 @@ impl VerifiedModule {
     /// Number of functions in this module.
     #[inline]
     pub fn num_functions(&self) -> usize {
-        self.inner.func_metas.len()
+        self.inner.header.num_functions as usize
     }
 
     /// Entry function index.
@@ -180,28 +183,31 @@ impl Vm {
             inner.multi_package_caps,
         )?;
 
-        let nf = inner.func_metas.len();
+        let nf = inner.header.num_functions as usize;
         let ns = inner.header.num_strings as usize;
         let no = inner.header.num_obj_tmpls as usize;
         let na = inner.header.num_arr_tmpls as usize;
-        let (funcs, ics_storage) = Self::build_func_exec_metas(&inner.func_metas);
-        let empty_doubles: Arc<[f64]> = Arc::from([]);
+        let view = ibex_bc::ModuleView {
+            bytes: &inner.bytes,
+            header: inner.header,
+        };
+        let mut ignored_pkgs = HashSet::new();
+        let funcs = Self::build_func_exec_metas_from_view(&view, false, &mut ignored_pkgs)?;
         let mod_id = self.install_loaded_module(
             LoadedModule {
                 #[cfg(ibex_direct_dispatch)]
                 dispatch_map: Default::default(),
                 #[cfg(feature = "host-source-text")]
                 source_files: Vec::new(),
-                bytes: Arc::clone(&inner.bytes),
+                bytes: inner.bytes.clone(),
                 header: inner.header,
                 funcs,
-                func_metas: Arc::clone(&inner.func_metas),
-                ics_storage,
+                ics_storage: HashMap::new(),
                 consts: Arc::clone(&inner.consts),
-                mod_str_atoms: vec![u32::MAX; ns],
+                mod_str_atoms: vec![0u32; ns],
                 obj_tmpls: vec![ObjTmplEntry::default(); no].into_boxed_slice(),
                 arr_tmpls: vec![ArrTmplEntry::default(); na].into_boxed_slice(),
-                arr_tmpl_doubles: vec![empty_doubles; na],
+                arr_tmpl_doubles: HashMap::new(),
                 verified: vec![false; nf],
                 verify_cache: VerifyCache::new(0),
                 preverified: true,
@@ -230,7 +236,6 @@ impl Vm {
                 edit_rows: None,
             },
             ns,
-            no,
         );
         Ok(mod_id)
     }
@@ -417,7 +422,7 @@ mod tests {
         assert!(!m.verify_cache.verified_child(parent));
         assert!(!vm.modules[b as usize].verify_cache.verified_child(child));
         assert!(m.funcs[child as usize].code.is_null());
-        assert!(m.ics_storage[child as usize].is_empty());
+        assert!(!m.ics_storage.contains_key(&child));
         let code = vm.ensure_verified_in(a, child).unwrap();
         assert!(!code.is_null());
         assert_eq!(code, vm.ensure_verified_in(a, child).unwrap());

@@ -29,7 +29,7 @@ pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction, lir: &LirFunction) -
     // A cold read need not have populated its module atom cache. Probe
     // existing string atoms only, with the same bytes as resolve_mod_atom.
     let key_for = |atom: u16| {
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         if key != u32::MAX {
             return Some(key);
         }

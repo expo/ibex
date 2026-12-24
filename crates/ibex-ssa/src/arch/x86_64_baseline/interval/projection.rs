@@ -71,7 +71,7 @@ pub(super) fn select(
         return None;
     }
     let m = vm.modules.get(module as usize)?;
-    let key = |id: u16| m.mod_str_atoms.get(id as usize).copied().filter(|k| *k != u32::MAX);
+    let key = |id: u16| m.mod_str_atom(id as usize);
     let field = lookup::object_slot(vm, this, key(atom)?)?;
     let receiver = field.sample(vm, this)?;
     let method_key = key(name)?;

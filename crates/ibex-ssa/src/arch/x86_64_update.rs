@@ -76,7 +76,7 @@ pub(crate) fn candidate(vm: &Vm, module: u32, caller: u32, code: &[DecodedInst])
 
 fn called_method(vm: &Vm, module: u32, caller: u32, ic: u8) -> Option<u32> {
     let m = &vm.modules[module as usize];
-    let pic = m.ics_storage[caller as usize].get(ic as usize)?;
+    let pic = m.ics(caller)?.get(ic as usize)?;
     let IcHint::ProtoJsMethod { fn_id, .. } = classify_live_pic(
         vm,
         pic,
@@ -240,7 +240,7 @@ fn select_site(
         return None;
     }
     let m = vm.modules.get(module as usize)?;
-    let pics = m.ics_storage.get(hir.fn_id as usize)?;
+    let pics = m.ics(hir.fn_id)?;
     let view = m.view();
     for inst in hir.insts.iter().filter(|i| !i.dead) {
         let HirOp::CallProp { ic, ref args, .. } = inst.op else {
@@ -1395,7 +1395,7 @@ for(var i=0;i<80;i++) {
             vm.run_module(code).unwrap();
             let m = &mut vm.modules[0];
             let view = m.view();
-            let id = (0..m.ics_storage.len() as u32)
+            let id = (0..m.num_functions() as u32)
                 .find(|&id| {
                     let meta = view.function_meta(id).unwrap();
                     view.string_entry(meta.name_str)
@@ -1406,7 +1406,7 @@ for(var i=0;i<80;i++) {
             let body = decode_all(view.function_code(&meta).unwrap()).unwrap();
             // Simulate movement and discard both stale pieces of location data.
             vm.shapes.bump_gc_proto_epoch();
-            let entry = &mut m.ics_storage[id as usize][0].entries[0];
+            let entry = &mut m.ics_mut(id).unwrap()[0].entries[0];
             assert_ne!(entry.shape_id, 0);
             entry.aux_u32 = 0;
             entry.slot = u32::MAX;
@@ -1434,7 +1434,7 @@ for(var i=0;i<80;i++) {
             });
             let enabled = std::env::var_os("IBEX_JIT_NO_REFRESH_UPDATE").is_none();
             assert_eq!(actual, expected.filter(|_| enabled), "{change}");
-            let entry = vm.modules[0].ics_storage[id as usize][0].entries[0];
+            let entry = vm.modules[0].ics(id).unwrap()[0].entries[0];
             assert_eq!((entry.aux_u32, entry.slot), (0, u32::MAX));
         }
     }

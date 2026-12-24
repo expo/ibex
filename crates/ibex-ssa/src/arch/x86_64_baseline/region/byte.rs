@@ -81,8 +81,7 @@ impl<'a> Reader<'a> {
             .vm
             .modules
             .get(self.module as usize)?
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?;
         classify_live_pic(
             self.vm,
@@ -97,7 +96,7 @@ impl<'a> Reader<'a> {
         let prop = self
             .vm
             .shapes
-            .lookup(self.shape, *m.mod_str_atoms.get(atom as usize)?)?;
+            .lookup(self.shape, m.mod_str_atom(atom as usize)?)?;
         match self.hint(id, ic)? {
             IcHint::MonoOwnOverflow { shape_id, ov_slot } if shape_id == self.shape => {
                 let cap = prop.slot.checked_sub(ov_slot.into())?;
@@ -325,11 +324,11 @@ impl Reader<'_> {
             ic,
         } = site;
         let m = self.vm.modules.get(self.module as usize)?;
-        let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?.entries[0];
+        let pic = m.ics(id)?.get(ic as usize)?.entries[0];
         let k = if getter {
             self.vm.wk.length
         } else {
-            *m.mod_str_atoms.get(key as usize)?
+            m.mod_str_atom(key as usize)?
         };
         if !matches!(
             self.hint(id, ic)?,

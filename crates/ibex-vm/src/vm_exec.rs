@@ -117,7 +117,7 @@ impl Vm {
                     (cl.header.extra, cl.module_id)
                 };
                 let fn_flags = self.modules.get(mod_id as usize)
-                    .and_then(|m| m.func_metas.get(fn_id as usize))
+                    .and_then(|m| m.function_meta(fn_id as usize))
                     .map_or(0, |fm| fm.flags);
                 if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                     if let Some(sc) = heap_args {
@@ -271,7 +271,7 @@ impl Vm {
         };
         let (code_ptr, num_regs, ics_ptr, flags) = {
             let m = self.modules.get(mod_id as usize)?;
-            let meta = m.func_metas.get(fn_id as usize)?;
+            let meta = m.function_meta(fn_id as usize)?;
             if (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                 return None;
             }

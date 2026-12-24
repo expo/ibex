@@ -171,11 +171,10 @@ fn packed_method_plan_requires_its_live_data_key_slot_and_target() {
     let m = &vm.modules[0];
     let view = m.view();
     let ledger = m
-        .func_metas
-        .iter()
+        .function_metas()
         .position(|f| view.string_to_rust(f.name_str).as_deref() == Some("ledger"))
         .unwrap();
-    let bytes = view.function_code(&m.func_metas[ledger]).unwrap();
+    let bytes = view.function_code(&m.function_meta(ledger).unwrap()).unwrap();
     let (atom, ic) = owned_sites(bytes)
         .unwrap()
         .iter()
@@ -184,13 +183,13 @@ fn packed_method_plan_requires_its_live_data_key_slot_and_target() {
             _ => None,
         })
         .unwrap();
-    let key = m.mod_str_atoms[atom as usize];
+    let key = m.mod_str_atom(atom as usize).unwrap();
     let alternate = vm.roots.atoms.lookup("alternate").unwrap();
     let mut plans = Vec::new();
     collect_methods(
         &vm,
         0,
-        &m.ics_storage[ledger][ic as usize],
+        &m.ics(ledger as u32).unwrap()[ic as usize],
         ValId(0),
         1,
         24,

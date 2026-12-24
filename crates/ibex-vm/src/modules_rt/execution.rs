@@ -75,8 +75,21 @@ impl Vm {
         checkpoint: bool,
         argument: Value,
     ) -> Result<Value, VmError> {
+        self.run_script_bytes(ModuleBytes::from(ibc_bytes), checkpoint, argument)
+    }
+
+    /// Execute a script backed by [`ModuleBytes`] (owned or zero-copy external buffer).
+    #[cfg(feature = "host-source-text")]
+    pub fn run_script_bytes(
+        &mut self,
+        ibc_bytes: ModuleBytes,
+        checkpoint: bool,
+        argument: Value,
+    ) -> Result<Value, VmError> {
         let root = (!argument.is_undefined()).then(|| self.push_root(argument));
-        let result = self.run_module_once(|vm| vm.run_module_stepped_with(ibc_bytes, checkpoint, root, |_| {}));
+        let result = self.run_module_once(|vm| {
+            vm.run_module_bytes_stepped_with(ibc_bytes, checkpoint, root, |_| {})
+        });
         if let Some(root) = root {
             self.pop_roots(root);
         }

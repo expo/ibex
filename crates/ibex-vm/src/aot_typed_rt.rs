@@ -174,7 +174,7 @@ pub unsafe extern "C" fn ibex_aot_ty_apply(state: *mut VmState) -> u32 {
 fn resolved_atom(vm: &crate::vm::Vm, sid: u32) -> Option<u32> {
     // Typed code runs only in the module that is active, so the two agree.
     debug_assert_eq!(vm.active_module, vm.state.cur_module_id);
-    vm.modules[vm.active_module as usize].mod_str_atoms.get(sid as usize).copied().filter(|&a| a != u32::MAX)
+    vm.modules[vm.active_module as usize].mod_str_atom(sid as usize)
 }
 
 /// Intern the atoms of module strings `sids[..n]` so later lookups never allocate. Called by

@@ -100,11 +100,11 @@ fn inline_fields(
     atom: u16,
 ) -> Option<crate::hir::InlineSlots> {
     let m = vm.modules.get(module as usize)?;
-    let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let pic = m.ics(id)?.get(ic as usize)?;
     if pic.entries[1].shape_id == 0 || std::env::var_os("IBEX_JIT_NO_WALK_FIELDS").is_some() {
         return None;
     }
-    let key = *m.mod_str_atoms.get(atom as usize)?;
+    let key = m.mod_str_atom(atom as usize)?;
     if key == u32::MAX {
         return None;
     }
@@ -337,8 +337,7 @@ fn membership_probe(
     let cache = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?
+        .ics(id)?
         .get(ic as usize)?;
     let entry = cache.entries[0];
     if entry.shape_id != C_SYNTH_SHAPE_ARRAY || entry.aux_u32 != vm.state.array_proto.raw() {

@@ -267,7 +267,7 @@ impl FeedbackSnapshot {
         let Some(m) = vm.modules.get(mod_id as usize) else {
             return snap;
         };
-        let Some(pics) = m.ics_storage.get(fn_id as usize) else {
+        let Some(pics) = m.ics(fn_id) else {
             return snap;
         };
         let cur_epoch = vm.shapes.proto_epoch & 0x00ff_ffff;
@@ -294,7 +294,7 @@ impl FeedbackSnapshot {
             if let ibex_bc::decode::DecodedOp::CallProp0 { ic, atom, .. } = inst.op
                 && !snap.ic_hints.contains_key(&ic)
                 && let Some(pic) = pics.get(ic as usize)
-                && let Some(&key) = m.mod_str_atoms.get(atom as usize)
+                && let Some(key) = m.mod_str_atom(atom as usize)
                 && let Some(hint) = refresh_method(vm, pic, key, cur_epoch)
             {
                 snap.ic_hints.insert(ic, hint);
@@ -625,7 +625,7 @@ impl FeedbackSnapshot {
             let cfid = candidate_callees[idx];
             let is_depth1 = idx < depth1_end;
             idx += 1;
-            if let Some(cpics) = m.ics_storage.get(cfid as usize)
+            if let Some(cpics) = m.ics(cfid)
                 && cpics.len() <= 24
             {
                 for (cslot, cpic) in cpics.iter().enumerate() {
@@ -674,7 +674,7 @@ fn fill_unseen_reads(
 ) {
     let Some(meta) = m.view().function_meta(child) else { return };
     if meta.code_len > 80 || meta.num_ics > 8 { return; }
-    let Some(ics) = m.ics_storage.get(child as usize) else { return };
+    let Some(ics) = m.ics(child) else { return };
     if !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) { return; }
     if !specialize && !ics.iter().any(|ic| ic.entries[0].shape_id == 0) { return; }
     let Some(code) = m.view().function_code(&meta) else { return };
@@ -691,7 +691,7 @@ fn fill_unseen_reads(
         if obj != this || ics.get(ic as usize).is_none_or(|p| !specialize && p.entries[0].shape_id != 0) {
             continue;
         }
-        let Some(&key) = m.mod_str_atoms.get(atom as usize) else { continue };
+        let Some(key) = m.mod_str_atom(atom as usize) else { continue };
         if key == u32::MAX { continue; }
         let Some(prop) = vm.shapes.lookup(shape, key) else { continue };
         if prop.slot < 512 && prop.attrs & ibex_vm::shape::PROP_ACCESSOR == 0 {
@@ -1357,7 +1357,7 @@ pub(crate) fn static_target(vm: &Vm, module: u32, global: u32, member: Option<u3
         if hdr.kind() != Some(CellKind::Object) || vm.shapes.is_dict(hdr.extra) {
             return None;
         }
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         let prop = vm.shapes.lookup(hdr.extra, key)?;
         if prop.attrs & ibex_vm::shape::PROP_ACCESSOR != 0 {
             return None;

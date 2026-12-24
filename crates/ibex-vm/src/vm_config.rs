@@ -434,6 +434,36 @@ impl VmRoots {
     }
 }
 
+impl VmRoots {
+    #[inline]
+    pub(crate) fn set_mod_string(&mut self, mid: usize, idx: usize, ptr: HeapPtr32) {
+        let was_null = self.mod_strings[mid][idx].is_null();
+        self.mod_strings[mid][idx] = ptr;
+        if !ptr.is_null() {
+            if was_null && let Some(live) = self.mod_strings_live.get_mut(mid) {
+                live.push(idx as u32);
+            }
+            self.mod_strings_young.push((mid as u32, idx as u32));
+        }
+    }
+
+    pub(crate) fn rebuild_mod_strings_live(&mut self) {
+        self.mod_strings_live.clear();
+        self.mod_strings_live.reserve(self.mod_strings.len());
+        for ms in &self.mod_strings {
+            let mut live = Vec::new();
+            for (idx, p) in ms.iter().enumerate() {
+                if !p.is_null() {
+                    live.push(idx as u32);
+                }
+            }
+            self.mod_strings_live.push(live);
+        }
+        self.mod_strings_young.clear();
+        self.obj_tmpl_slots_young.clear();
+    }
+}
+
 impl RootVisitor for VmRoots {
     fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
         // 1. Visit active call frames and the contiguous live prefix of reg_stack.
@@ -473,14 +503,45 @@ impl RootVisitor for VmRoots {
         v.visit_ptr(&mut self.host_slots);
         v.visit_ptr_slice(&mut self.ascii_chars[..]);
         // 5. Lazily materialized module string cells across all loaded modules.
-        for ms in &mut self.mod_strings {
-            v.visit_ptr_slice(ms);
+        if self.in_minor_gc && self.mod_strings_live.len() == self.mod_strings.len() {
+            for &(mid, idx) in &self.mod_strings_young {
+                if let Some(ms) = self.mod_strings.get_mut(mid as usize)
+                    && let Some(slot) = ms.get_mut(idx as usize)
+                {
+                    v.visit_ptr(slot);
+                }
+            }
+        } else if self.mod_strings_live.len() == self.mod_strings.len() {
+            for (mid, live) in self.mod_strings_live.iter().enumerate() {
+                let ms = &mut self.mod_strings[mid];
+                for &idx in live {
+                    if let Some(slot) = ms.get_mut(idx as usize) {
+                        v.visit_ptr(slot);
+                    }
+                }
+            }
+        } else {
+            for ms in &mut self.mod_strings {
+                v.visit_ptr_slice(ms);
+            }
         }
         // 6. Pre-materialized object template slots across all loaded modules.
-        for mod_tmpls in &mut self.obj_tmpl_slots {
-            for tmpl in mod_tmpls {
-                for sv in tmpl.iter_mut() {
-                    v.visit_small_value(sv);
+        if self.in_minor_gc {
+            for &(mid, tid) in &self.obj_tmpl_slots_young {
+                if let Some(mod_tmpls) = self.obj_tmpl_slots.get_mut(mid as usize)
+                    && let Some(tmpl) = mod_tmpls.get_mut(&tid)
+                {
+                    for sv in tmpl.iter_mut() {
+                        v.visit_small_value(sv);
+                    }
+                }
+            }
+        } else {
+            for mod_tmpls in &mut self.obj_tmpl_slots {
+                for tmpl in mod_tmpls.values_mut() {
+                    for sv in tmpl.iter_mut() {
+                        v.visit_small_value(sv);
+                    }
                 }
             }
         }
@@ -568,6 +629,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_minor_gc(&mut self) {
+        self.in_minor_gc = true;
         self.callback_gc.begin_minor(self.bound_callbacks.len());
     }
 
@@ -578,6 +640,9 @@ impl RootVisitor for VmRoots {
     }
 
     fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        self.in_minor_gc = false;
+        self.mod_strings_young.clear();
+        self.obj_tmpl_slots_young.clear();
         let gc = &mut self.callback_gc;
         if gc.young_count() == 0 {
             return (0, Vec::new());
@@ -614,6 +679,7 @@ impl RootVisitor for VmRoots {
     }
 
     fn begin_major_gc(&mut self) {
+        self.in_minor_gc = false;
         self.cap_table.begin_gc_mark();
         self.live_object_shapes.clear();
         self.live_object_shapes_committed = false;
@@ -652,6 +718,8 @@ impl RootVisitor for VmRoots {
 
     fn finish_major_gc(&mut self, commit: bool) {
         if commit {
+            self.mod_strings_young.clear();
+            self.obj_tmpl_slots_young.clear();
             self.cap_table.sweep_unmarked();
             self.live_object_shapes_committed = true;
         } else {

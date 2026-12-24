@@ -244,8 +244,7 @@ impl Trace<'_, '_> {
             return None;
         }
         let holder = m
-            .ics_storage
-            .get(f.id as usize)?
+            .ics(f.id)?
             .get(method as usize)?
             .entries[0]
             .aux_u32;
@@ -304,7 +303,7 @@ impl Trace<'_, '_> {
             return Some(*prior);
         }
         let m = self.vm.modules.get(self.module as usize)?;
-        let pic = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+        let pic = m.ics(id)?.get(ic as usize)?;
         let hint = classify_live_pic(
             self.vm,
             pic,

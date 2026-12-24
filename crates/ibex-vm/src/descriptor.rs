@@ -1274,7 +1274,7 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
             };
             let (num_params, flags, name_str) = {
                 let m = vm.modules.get(mod_id)?;
-                let meta = m.func_metas.get(fn_id)?;
+                let meta = m.function_meta(fn_id)?;
                 (meta.num_params, meta.flags, meta.name_str)
             };
             if atom == vm.wk.length {

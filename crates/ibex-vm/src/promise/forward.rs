@@ -53,7 +53,7 @@ pub(super) fn target(vm: &Vm, id: u32, callback: Value, native: bool) -> Option<
         {
             return None;
         }
-    } else if !is_forward(f, m.view().function_code(m.func_metas.get(i)?)?) {
+    } else if !is_forward(f, m.view().function_code(&m.function_meta(i)?)?) {
         return None;
     }
     let raw = vm.heap.ptr_to_raw(callback.as_ptr()?);

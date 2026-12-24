@@ -1088,7 +1088,7 @@ fn packed_array_loop_sample_reduces_only_adaptive_entry_delay() {
         assert_eq!(vm.get_global("sum"), Value::from_f64(280000.0));
         let m = &vm.modules[0];
         for (name, wait) in [("scan", if adaptive { 32 } else { 511 }), ("plain", 511)] {
-            let id = m.func_metas.iter()
+            let id = m.function_metas()
                 .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some(name))
                 .unwrap();
             assert!(m.jit_osr_fns.iter()

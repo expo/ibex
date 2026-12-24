@@ -253,8 +253,7 @@ fn terminal_index_defers_only_a_single_probe_and_preserves_fuel() {
         let view = module.view();
         for name in ["read", "pair", "sum"] {
             let id = module
-                .func_metas
-                .iter()
+                .function_metas()
                 .position(|f| view.string_to_rust(f.name_str).as_deref() == Some(name))
                 .unwrap() as u32;
             let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, 0, id);
@@ -450,7 +449,7 @@ fn indexed_object_writes_remember_old_storage() {
     crate::driver_jit::install_runtime_jit(&mut vm, crate::CompileConfig::default(), 4);
     vm.run_module(code).unwrap();
     let m = &vm.modules[0];
-    assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+    assert!(m.function_metas().enumerate().any(|(i, meta)| {
         m.jit_fns[i].is_some() && m.view().string_to_rust(meta.name_str).as_deref() == Some("put")
     }));
     vm.collect_minor().unwrap();

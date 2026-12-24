@@ -107,8 +107,7 @@ impl Baseline<'_> {
             .vm
             .modules
             .get(self.module as usize)?
-            .ics_storage
-            .get(id as usize)?;
+            .ics(id)?;
         let IcHint::ProtoMethod { builtin_id, .. } = classify_live_pic(
             self.vm,
             pics.get(ic as usize)?,
@@ -503,8 +502,7 @@ fn identity_test(
     let pic =
         b.vm.modules
             .get(b.module as usize)?
-            .ics_storage
-            .get(target.id as usize)?
+            .ics(target.id)?
             .get(ic as usize)?;
     // A site can also have inherited or absent hits. Only the data
     // entries with ordinary shapes can participate in the shortcut.
@@ -888,8 +886,7 @@ pub(super) fn math_builtin(
     let pic = vm
         .modules
         .get(module as usize)?
-        .ics_storage
-        .get(id as usize)?
+        .ics(id)?
         .get(ic as usize)?;
     let IcHint::OwnNativeFn { builtin_id, .. } = classify_live_pic(
         vm,

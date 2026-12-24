@@ -87,7 +87,9 @@ fn compact_frames(vm: &Vm) -> Vec<(usize, Vec<CompactSite>)> {
 /// Each position is a byte offset from the start of the module's function bodies.
 fn compact_position(module: &crate::vm::LoadedModule, site: &CompactSite) -> Option<(u32, Option<u32>, Value)> {
     let mut at = site.position;
-    for (id, meta) in module.func_metas.iter().enumerate() {
+    let view = module.view();
+    for id in 0..module.num_functions() {
+        let meta = view.function_meta(id as u32)?;
         if at < meta.code_len { return Some((id as u32, Some(at), site.closure)); }
         at -= meta.code_len;
     }
@@ -162,8 +164,7 @@ pub fn format_stack_trace(
             };
             let source_file = view.debug_func_source_text(fn_id);
             let raw_name = module
-                .func_metas
-                .get(fn_id as usize)
+                .function_meta(fn_id as usize)
                 .and_then(|meta| view.string_text(meta.name_str))
                 .unwrap_or_default();
             if matches!(
@@ -241,7 +242,7 @@ fn resolve_frame_pc(
 ) -> Option<u32> {
     let idx = fn_id as usize;
     let fm = module.funcs.get(idx)?;
-    let meta = module.func_metas.get(idx)?;
+    let meta = module.function_meta(idx)?;
     let code_base = fm.code;
     let code_len = meta.code_len as usize;
     if code_base.is_null() || code_len == 0 {

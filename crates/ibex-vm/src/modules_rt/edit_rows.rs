@@ -172,8 +172,7 @@ impl Vm {
         for &r in rows {
             let id = r.fn_id as usize;
             let meta = module
-                .func_metas
-                .get(id)
+                .function_meta(id)
                 .ok_or("invalid edit row function")?;
             if dense[id].pc != u32::MAX {
                 return Err(format!("duplicate edit row for fn#{id}"));
@@ -198,7 +197,7 @@ impl Vm {
                 dense[id] = r;
                 continue;
             }
-            let code = view.function_code(meta).ok_or("invalid edit row code")?;
+            let code = view.function_code(&meta).ok_or("invalid edit row code")?;
             let mut inner = r;
             if r.is_edit_band() {
                 inner.pc = r.pc.checked_add(u32::from(r.reserved[0])).ok_or("invalid edit band PC")?;

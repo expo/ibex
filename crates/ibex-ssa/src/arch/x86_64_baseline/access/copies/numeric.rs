@@ -157,9 +157,8 @@ fn select(vm: &Vm, module: u32, id: u32, code: &[DecodedInst]) -> Option<Plan> {
         let GetById { dst, obj, atom, .. } = ins.op else {
             return None;
         };
-        let key = *vm.modules[module as usize]
-            .mod_str_atoms
-            .get(atom as usize)?;
+        let key = vm.modules[module as usize]
+            .mod_str_atom(atom as usize)?;
         if obj != receiver || key == u32::MAX {
             return None;
         }

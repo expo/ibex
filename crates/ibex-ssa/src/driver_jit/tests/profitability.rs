@@ -59,7 +59,7 @@ fn cold_start_delays_once_and_preserves_partial_counts() {
         if dormant > 0 {
             assert!(small_wait(tiny + 1));
         }
-        let later_id = module.func_metas.iter()
+        let later_id = module.function_metas()
             .position(|meta| module.view().string_to_rust(meta.name_str).as_deref() == Some("later"))
             .unwrap();
         assert_eq!(counters[later_id], wait, "adaptive={adaptive} early={early} probes={probes}");
@@ -134,7 +134,7 @@ fn own_method_argument_mutates_the_next_call_only() {
         vm.run_module(code.clone()).unwrap();
         if jit {
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+            assert!(m.function_metas().enumerate().any(|(i, meta)| {
                 m.jit_fns[i].is_some()
                     && m.view().string_to_rust(meta.name_str).as_deref() == Some("choose")
             }));
@@ -182,8 +182,7 @@ fn adaptive_entry_rechecks_sampled_arrays_on_later_calls() {
         assert_eq!(vm.get_global("reads"), Value::from_f64(1000.0));
         let m = &vm.modules[0];
         let id = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("scan"))
             .unwrap();
         assert!(m.jit_osr_fns.iter().any(|&(fid, _, _)| fid as usize == id));
@@ -224,10 +223,10 @@ fn protected_loop_samples_only_advance_adaptive_entry() {
         vm.run_module(code.clone()).unwrap();
         assert_eq!(vm.get_global("answer"), Value::from_f64(66050.0));
         let m = &vm.modules[0];
-        let id = m.func_metas.iter()
+        let id = m.function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("scan"))
             .unwrap();
-        assert!(m.func_metas[id].exc_count > 0);
+        assert!(m.function_meta(id).unwrap().exc_count > 0);
         assert!(m.jit_osr_fns.iter().any(|&(fid, _, entry)| fid as usize == id && entry.is_none()));
         assert_eq!(m.jit_fns[id].is_some(), adaptive && enabled);
         vm.fuel_spent()
@@ -275,7 +274,7 @@ fn packed_double_writes_pay_for_calls_after_a_loop() {
         // Check admission on the ordinary path and semantics on both paths.
         if jit && !stress {
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+            assert!(m.function_metas().enumerate().any(|(i, meta)| {
                 m.jit_fns[i].is_some()
                     && m.view().string_to_rust(meta.name_str).as_deref() == Some("fill")
             }));
@@ -364,7 +363,7 @@ fn named_records_keep_the_evaluated_constructor_and_resume_after_each_call() {
             && std::env::var_os("IBEX_JIT_NO_BUILD_LOOP").is_none()
         {
             let m = &vm.modules[0];
-            assert!(m.func_metas.iter().enumerate().any(|(i, meta)| {
+            assert!(m.function_metas().enumerate().any(|(i, meta)| {
                 m.jit_fns[i].is_some() && m.view().string_to_rust(meta.name_str).as_deref() == Some("make")
             }));
         }
@@ -423,14 +422,13 @@ fn named_record_sample_shortens_only_the_adaptive_countdown() {
         assert_eq!(vm.get_global("last"), Value::from_f64(7.0));
         let m = &vm.modules[0];
         let id = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("build"))
             .unwrap();
         // A refill can land in either constructor under stress. Sample the
         // real backedge explicitly so both policies see the same header.
         let view = m.view();
-        let body = view.function_code(&m.func_metas[id]).unwrap();
+        let body = view.function_code(&m.function_meta(id).unwrap()).unwrap();
         let header = ibex_bc::decode::decode_all(body)
             .unwrap()
             .iter()
@@ -476,8 +474,7 @@ fn adaptive_record_copy_collects_layouts_once() {
             .unwrap();
         let m = &vm.modules[0];
         let id = m
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("copy"))
             .unwrap();
         assert_eq!(m.jit_hotness[id], remaining);
@@ -524,7 +521,7 @@ fn factory_waits_once_for_a_live_consumer_under_adaptive_compilation() {
         }
         vm.run_module(code).unwrap();
         let m = &vm.modules[0];
-        let id = m.func_metas.iter()
+        let id = m.function_metas()
             .position(|meta| m.view().string_to_rust(meta.name_str).as_deref() == Some("compute"))
             .unwrap();
         if adaptive && enabled && limit < 1056 {

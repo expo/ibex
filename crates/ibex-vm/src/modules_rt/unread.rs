@@ -145,10 +145,10 @@ impl LoadedModule {
     fn fill_unread(&mut self, fid: u32, ip: *const u8, argc: u8) -> bool {
         // Decode the published call, including short property-call encodings.
         let idx = fid as usize;
-        let Some(meta) = self.func_metas.get(idx) else {
+        let Some(meta) = self.function_meta(idx) else {
             return false;
         };
-        let Some(code) = self.view().function_code(meta) else {
+        let Some(code) = self.view().function_code(&meta) else {
             return false;
         };
         let pc = (ip as usize).wrapping_sub(code.as_ptr() as usize);
@@ -206,12 +206,15 @@ fn cached_and_first_native_calls_agree_on_result_use() {
     for (name, expected) in [("drop", true), ("keep", false)] {
         let m = &vm.modules[mid as usize];
         let view = m.view();
-        let id = m
-            .func_metas
-            .iter()
-            .position(|f| view.string_to_rust(f.name_str).as_deref() == Some(name))
+        let id = (0..m.num_functions())
+            .position(|i| {
+                view.function_meta(i as u32)
+                    .and_then(|f| view.string_to_rust(f.name_str))
+                    .as_deref()
+                    == Some(name)
+            })
             .unwrap();
-        let code = view.function_code(&m.func_metas[id]).unwrap();
+        let code = view.function_code(&m.function_meta(id).unwrap()).unwrap();
         let call = ibex_bc::decode::decode_all(code)
             .unwrap()
             .into_iter()

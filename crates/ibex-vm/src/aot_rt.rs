@@ -776,7 +776,7 @@ pub unsafe extern "C" fn ibex_turn_matches(
                 // @ref LLP 0037.000#113 — bind both sides of the equality. An
                 // activation or module reset cannot inherit another image.
                 if m.turn_image.get().is_some_and(|(addr, arc)| {
-                    *addr == bytes as usize && arc.len() == len && std::sync::Arc::ptr_eq(arc, &m.bytes)
+                    *addr == bytes as usize && arc.len() == len && arc.ptr_eq(&m.bytes)
                 }) {
                     true
                 } else if &m.bytes[..] == image {

@@ -32,10 +32,14 @@ impl Vm {
         }
         self.modules.truncate(keep);
         self.roots.mod_strings.truncate(keep);
+        self.roots.mod_strings_live.truncate(keep);
+        self.roots.mod_strings_young.retain(|&(m, _)| (m as usize) < keep);
         self.roots.obj_tmpl_slots.truncate(keep);
+        self.roots.obj_tmpl_slots_young.retain(|&(m, _)| (m as usize) < keep);
         if self.modules.capacity() / 4 > keep.max(64) {
             self.modules.shrink_to(keep.max(64));
             self.roots.mod_strings.shrink_to(keep.max(64));
+            self.roots.mod_strings_live.shrink_to(keep.max(64));
             self.roots.obj_tmpl_slots.shrink_to(keep.max(64));
         }
         self.state.cur_ip = core::ptr::null();

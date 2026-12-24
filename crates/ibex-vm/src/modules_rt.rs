@@ -44,14 +44,16 @@ use crate::object::{
 };
 use crate::vm::{Vm, VmError};
 use ibex_bc::{
-    ExceptionHandler, FunctionMeta, IbcHeader, LiteralConst, ModuleView, VerifyCache,
+    ExceptionHandler, IbcHeader, LiteralConst, ModuleView, VerifyCache,
     format_profile_bits, verify_module_header,
 };
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayKind};
 use ibex_value::{HeapPtr32, SmallValue, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+mod module_bytes;
+pub use module_bytes::ModuleBytes;
 mod profile;
 pub use profile::RuntimeProfile;
 
@@ -170,16 +172,17 @@ pub struct LoadedModule {
     pub(crate) dispatch_map: crate::dispatch_map::DispatchMap,
     #[cfg(feature = "host-source-text")]
     pub(crate) source_files: Vec<FunctionSourceFile>,
-    pub bytes: Arc<[u8]>,
+    pub bytes: ModuleBytes,
     pub header: IbcHeader,
     pub funcs: Box<[FuncExecMeta]>,
-    pub func_metas: Arc<[FunctionMeta]>,
-    pub ics_storage: Vec<Box<[Pic4]>>,
+    pub ics_storage: HashMap<u32, Box<[Pic4]>>,
     pub consts: Arc<[f64]>,
-    pub mod_str_atoms: Vec<u32>,
+    /// Encoded per-module atom cache (`0` = uncached, `atom + 1` = cached `AtomId`).
+    /// Zero-initialized so untouched string pages remain demand-paged zero pages.
+    pub(crate) mod_str_atoms: Vec<u32>,
     pub obj_tmpls: Box<[ObjTmplEntry]>,
     pub arr_tmpls: Box<[ArrTmplEntry]>,
-    pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
+    pub arr_tmpl_doubles: HashMap<u16, Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub verify_cache: VerifyCache,
     /// True only when an AOT standalone binary has passed compile-time whole-module
@@ -187,7 +190,7 @@ pub struct LoadedModule {
     pub preverified: bool,
     // @ref LLP 0037.000#113 — compare immutable bytes once per loaded module.
     #[cfg(feature = "aot-turns")]
-    pub(crate) turn_image: std::sync::OnceLock<(usize, Arc<[u8]>)>,
+    pub(crate) turn_image: std::sync::OnceLock<(usize, ModuleBytes)>,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
     /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
@@ -224,17 +227,7 @@ pub struct LoadedModule {
     pub(crate) batch_sample: crate::jit_rt::BatchSample,
 }
 
-impl LoadedModule {
-    /// O(1) view over an already header-verified module (avoids O(N) re-verification on every lookup).
-    #[inline]
-    pub fn view(&self) -> ModuleView<'_> {
-        ModuleView {
-            bytes: &self.bytes,
-            header: self.header,
-        }
-    }
-}
-
+mod access;
 mod execution;
 
 impl Vm {
@@ -376,14 +369,24 @@ impl Vm {
         Ok(())
     }
 
-    /// Build fresh per-VM `FuncExecMeta` and empty lazy-PIC storage for a module's functions.
-    pub(crate) fn build_func_exec_metas(
-        func_metas: &[FunctionMeta],
-    ) -> (Box<[FuncExecMeta]>, Vec<Box<[Pic4]>>) {
-        let nf = func_metas.len();
+    /// Build fresh per-VM `FuncExecMeta` directly from a verified [`ModuleView`].
+    pub(crate) fn build_func_exec_metas_from_view(
+        view: &ModuleView<'_>,
+        check_pkgs: bool,
+        distinct_pkgs: &mut HashSet<String>,
+    ) -> Result<Box<[FuncExecMeta]>, VmError> {
+        let nf = view.header.num_functions as usize;
         let mut funcs = Vec::with_capacity(nf);
-        let mut ics_storage = Vec::with_capacity(nf);
-        for meta in func_metas {
+        for i in 0..nf {
+            let meta = view
+                .function_meta(i as u32)
+                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+            if check_pkgs
+                && meta.package_str != u32::MAX
+                && let Some(p) = view.string_to_rust(meta.package_str)
+            {
+                distinct_pkgs.insert(p);
+            }
             funcs.push(FuncExecMeta {
                 num_regs: meta.num_regs,
                 num_params: meta.num_params,
@@ -392,9 +395,8 @@ impl Vm {
                 flags: meta.flags,
                 ..FuncExecMeta::default()
             });
-            ics_storage.push(Box::default());
         }
-        (funcs.into_boxed_slice(), ics_storage)
+        Ok(funcs.into_boxed_slice())
     }
 
     /// Commit a validated [`LoadedModule`] into this `Vm`'s root and module tables and activate it.
@@ -402,13 +404,11 @@ impl Vm {
         &mut self,
         loaded: LoadedModule,
         num_strings: usize,
-        num_obj_tmpls: usize,
     ) -> u32 {
         let mod_id = self.modules.len() as u32;
         self.roots.mod_strings.push(vec![HeapPtr32::NULL; num_strings]);
-        self.roots
-            .obj_tmpl_slots
-            .push(vec![Vec::new().into_boxed_slice(); num_obj_tmpls]);
+        self.roots.mod_strings_live.push(Vec::new());
+        self.roots.obj_tmpl_slots.push(HashMap::new());
         self.modules.push(loaded);
         self.activate_module(mod_id);
         mod_id
@@ -416,6 +416,12 @@ impl Vm {
 
     /// Append a new `.ibc` module, activate it, and return its stable `module_id`.
     pub fn load_module_id(&mut self, ibc_bytes: Vec<u8>) -> Result<u32, VmError> {
+        self.load_module_bytes_id(ModuleBytes::from(ibc_bytes))
+    }
+
+    /// Append a new `.ibc` module backed by [`ModuleBytes`] (owned or zero-copy external),
+    /// activate it, and return its stable `module_id`.
+    pub fn load_module_bytes_id(&mut self, bytes: ModuleBytes) -> Result<u32, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -424,7 +430,6 @@ impl Vm {
                 "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
             ));
         }
-        let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         let manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
@@ -440,20 +445,14 @@ impl Vm {
         let na = view.header.num_arr_tmpls as usize;
         let entry_func = view.header.entry_func;
 
-        let mut func_metas = Vec::with_capacity(nf);
-        let mut distinct_pkgs: HashSet<String> = declared_caps.iter().map(|(p, _)| p.clone()).collect();
-        for i in 0..nf {
-            let meta = view
-                .function_meta(i as u32)
-                .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if meta.package_str != u32::MAX
-                && let Some(p) = view.string_to_rust(meta.package_str)
-            {
-                distinct_pkgs.insert(p);
-            }
-            func_metas.push(meta);
-        }
-        let multi_package_caps = distinct_pkgs.len() > 1 && !declared_caps.is_empty();
+        let check_pkgs = !declared_caps.is_empty();
+        let mut distinct_pkgs: HashSet<String> = if check_pkgs {
+            declared_caps.iter().map(|(p, _)| p.clone()).collect()
+        } else {
+            HashSet::new()
+        };
+        let funcs = Self::build_func_exec_metas_from_view(&view, check_pkgs, &mut distinct_pkgs)?;
+        let multi_package_caps = check_pkgs && distinct_pkgs.len() > 1;
         self.admit_module_load(&bytes, manifest.as_ref(), multi_package_caps)?;
 
         let mut consts = Vec::with_capacity(nc);
@@ -461,9 +460,6 @@ impl Vm {
             consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
         }
         let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
-        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas);
-        let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
-        let empty_doubles: Arc<[f64]> = Arc::from([]);
         let header = view.header;
         let mod_id = self.install_loaded_module(
             LoadedModule {
@@ -474,13 +470,12 @@ impl Vm {
                 bytes,
                 header,
                 funcs,
-                func_metas,
-                ics_storage,
+                ics_storage: HashMap::new(),
                 consts,
-                mod_str_atoms: vec![u32::MAX; ns],
+                mod_str_atoms: vec![0u32; ns],
                 obj_tmpls: vec![ObjTmplEntry::default(); no].into_boxed_slice(),
                 arr_tmpls: vec![ArrTmplEntry::default(); na].into_boxed_slice(),
-                arr_tmpl_doubles: vec![empty_doubles; na],
+                arr_tmpl_doubles: HashMap::new(),
                 verified: vec![false; nf],
                 verify_cache: VerifyCache::new(nf),
                 preverified: false,
@@ -509,7 +504,6 @@ impl Vm {
                 edit_rows: None,
             },
             ns,
-            no,
         );
         Ok(mod_id)
     }
@@ -519,15 +513,15 @@ impl Vm {
     pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> Option<u32> {
         let mid = self.active_module as usize;
         let idx = mod_str_id as usize;
-        if self.modules[mid].mod_str_atoms[idx] != u32::MAX {
-            return Some(self.modules[mid].mod_str_atoms[idx]);
+        if let Some(atom) = self.modules[mid].mod_str_atom(idx) {
+            return Some(atom);
         }
         let (bytes, start, end, is_two_byte) = {
             let m = &self.modules[mid];
             let view = m.view();
             let se = view.string_entry(mod_str_id).expect("verified str id");
             let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
-            (Arc::clone(&m.bytes), off, off + se.raw.len(), se.is_two_byte)
+            (m.bytes.clone(), off, off + se.raw.len(), se.is_two_byte)
         };
         let raw_slice = &bytes[start..end];
         let atom = if !is_two_byte {
@@ -542,7 +536,7 @@ impl Vm {
                 .collect();
             self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
         };
-        self.modules[mid].mod_str_atoms[idx] = atom;
+        self.modules[mid].set_mod_str_atom(idx, atom);
         Some(atom)
     }
 
@@ -562,7 +556,7 @@ impl Vm {
             let view = m.view();
             let se = view.string_entry(mod_str_id).expect("verified str id");
             let off = se.raw.as_ptr() as usize - m.bytes.as_ptr() as usize;
-            (Arc::clone(&m.bytes), off, off + se.raw.len(), se.is_two_byte)
+            (m.bytes.clone(), off, off + se.raw.len(), se.is_two_byte)
         };
         let raw_slice = &bytes[start..end];
         let ptr = if !is_two_byte {
@@ -593,7 +587,7 @@ impl Vm {
                 .collect();
             self.alloc_utf16(&units)?
         };
-        self.roots.mod_strings[mid][idx] = ptr;
+        self.roots.set_mod_string(mid, idx, ptr);
         Ok(ptr)
     }
 
@@ -637,11 +631,23 @@ impl Vm {
         }
         let boxed = vec![SmallValue::EMPTY; inline_cap as usize].into_boxed_slice();
         let slots_ptr = boxed.as_ptr();
-        self.roots.obj_tmpl_slots[mid][idx] = boxed;
+        self.roots.obj_tmpl_slots[mid].insert(tmpl_id, boxed);
         for i in 0..(slot_count as usize) {
             let val = self.root_at(saved + i);
-            let sv = self.pack_small_value(val)?;
-            self.roots.obj_tmpl_slots[mid][idx][i] = sv;
+            let sv = match self.pack_small_value(val) {
+                Ok(sv) => sv,
+                Err(e) => {
+                    self.roots.obj_tmpl_slots[mid].remove(&tmpl_id);
+                    self.pop_roots(saved);
+                    return Err(e);
+                }
+            };
+            self.roots.obj_tmpl_slots[mid]
+                .get_mut(&tmpl_id)
+                .unwrap()[i] = sv;
+            if sv.is_pointer() {
+                self.roots.obj_tmpl_slots_young.push((mid as u32, tmpl_id));
+            }
         }
         self.pop_roots(saved);
         self.modules[mid].obj_tmpls[idx] = ObjTmplEntry {
@@ -679,7 +685,7 @@ impl Vm {
             let da_bytes = ((16u32 + cap * 8u32) + 7u32) & !7u32;
             let boxed: Arc<[f64]> = Arc::from(doubles.into_boxed_slice());
             let ptr = boxed.as_ptr();
-            m.arr_tmpl_doubles[idx] = boxed;
+            m.arr_tmpl_doubles.insert(tmpl_id, boxed);
             m.arr_tmpls[idx] = ArrTmplEntry {
                 doubles: ptr,
                 elem_count,
@@ -1153,7 +1159,7 @@ pub(crate) fn builtin_host_cap_resolve(vm: &mut Vm, args: &[Value]) -> Result<Va
         && let Some(m) = vm.modules.get(caller_mod)
     {
         let fn_id = unsafe { (*vm.state.fp).fn_id } as usize;
-        if let Some(meta) = m.func_metas.get(fn_id)
+        if let Some(meta) = m.function_meta(fn_id)
             && meta.package_str != u32::MAX
         {
             let expected = verify_module_header(&m.bytes)

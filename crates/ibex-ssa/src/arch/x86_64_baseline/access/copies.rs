@@ -21,11 +21,10 @@ impl Global {
 }
 
 fn own_slot(vm: &Vm, module: u32, atom: u16, shape: u32, slot: u32) -> Option<()> {
-    let key = *vm
+    let key = vm
         .modules
         .get(module as usize)?
-        .mod_str_atoms
-        .get(atom as usize)?;
+        .mod_str_atom(atom as usize)?;
     let prop = vm.shapes.lookup(shape, key)?;
     (key != u32::MAX && prop.slot == slot && prop.attrs & ibex_vm::shape::PROP_ACCESSOR == 0)
         .then_some(())

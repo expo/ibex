@@ -26,7 +26,7 @@ pub(crate) fn add(
     let Some(m) = vm.modules.get(module as usize) else {
         return;
     };
-    let Some(pics) = m.ics_storage.get(id as usize) else {
+    let Some(pics) = m.ics(id) else {
         return;
     };
     let Some(f) = m.funcs.get(id as usize) else {

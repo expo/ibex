@@ -30,7 +30,7 @@ pub(crate) fn partly_sampled_loop(
     if crate::arch::aarch64::forward::transfer::sample_visitors(ops) {
         return true;
     }
-    let Some(pics) = vm.modules[module as usize].ics_storage.get(id as usize) else {
+    let Some(pics) = vm.modules[module as usize].ics(id) else {
         return false;
     };
     let mut total = 0;
@@ -115,7 +115,7 @@ pub(crate) fn candidate(
         return false;
     }
     let m = &vm.modules[module as usize];
-    let Some(pics) = m.ics_storage.get(id as usize) else {
+    let Some(pics) = m.ics(id) else {
         return false;
     };
     let mut count = 0;
@@ -222,8 +222,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
             continue;
         }
         let Some(pic) = m
-            .ics_storage
-            .get(h.fn_id as usize)
+            .ics(h.fn_id)
             .and_then(|p| p.get(usize::from(ic)))
         else {
             continue;
@@ -413,12 +412,9 @@ impl Read {
         else {
             return None;
         };
-        let caches = m.ics_storage.get(id as usize)?;
+        let caches = m.ics(id)?;
         let key = |atom: u16| {
-            m.mod_str_atoms
-                .get(atom as usize)
-                .copied()
-                .filter(|&k| k != u32::MAX)
+            m.mod_str_atom(atom as usize)
         };
         let field = |sh, atom| {
             let p = vm.shapes.lookup(sh, key(atom)?)?;
@@ -613,7 +609,7 @@ impl Read {
     fn selector(vm: &Vm, module: u32, id: u32, ic: u8, shape: u32, result: ValId) -> Option<Self> {
         let m = &vm.modules[module as usize];
         let epoch = vm.shapes.proto_mutation_epoch;
-        let pics = m.ics_storage.get(id as usize)?;
+        let pics = m.ics(id)?;
         let mut one = ibex_vm::abi::Pic4::default();
         one.entries[0] = *pics
             .get(ic as usize)?
@@ -636,8 +632,7 @@ impl Read {
     fn slot(vm: &Vm, module: u32, id: u32, ic: u8) -> Option<(u32, u16)> {
         let m = &vm.modules[module as usize];
         let p = m
-            .ics_storage
-            .get(id as usize)?
+            .ics(id)?
             .get(ic as usize)?
             .entries
             .first()?;
@@ -687,7 +682,7 @@ impl Read {
         let DecodedOp::GetById { atom, ic: 0, .. } = field.op else {
             return None;
         };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
+        let key = m.mod_str_atom(atom as usize)?;
         if key == u32::MAX {
             return None;
         }
@@ -700,7 +695,7 @@ impl Read {
             DecodedOp::CallProp0 { atom, ic: 1, .. } if !push => atom,
             _ => return None,
         };
-        let key = *m.mod_str_atoms.get(name as usize)?;
+        let key = m.mod_str_atom(name as usize)?;
         let (method, _) = composition::Global::sample(vm, vm.state.array_proto, key)?;
         Some(Self {
             result,
@@ -769,7 +764,7 @@ impl Read {
                 DecodedOp::GetById { atom, ic: site, .. } if site == ic => Some(atom),
                 _ => None,
             })?;
-            let key = *m.mod_str_atoms.get(atom as usize)?;
+            let key = m.mod_str_atom(atom as usize)?;
             if key == u32::MAX {
                 return None;
             }
@@ -792,7 +787,7 @@ impl Read {
         if !matches!(kind, OBJECT_FIELD | Method::ARRAY_READ) {
             let key = ops.iter().find_map(|op| match op.op {
                 DecodedOp::GetGlobalById { atom, ic: 1, .. } => {
-                    m.mod_str_atoms.get(atom as usize).copied()
+                    m.mod_str_atom(atom as usize)
                 }
                 _ => None,
             })?;

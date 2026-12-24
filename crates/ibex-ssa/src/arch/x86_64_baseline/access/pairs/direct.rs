@@ -167,7 +167,7 @@ pub(crate) fn select(
     // cache operands and observed methods. No new entry is installed.
     let bytes = view.function_code(&meta)?;
     let body = decode_all(bytes).ok()?;
-    loop_methods::candidate(m.ics_storage.get(p.id as usize)?, bytes, &body, false)?;
+    loop_methods::candidate(m.ics(p.id)?, bytes, &body, false)?;
     let snap = FeedbackSnapshot::capture_with_body(vm, module, p.id, None, &body);
     let mut cfg = cfg.clone();
     cfg.build.skip_profitability = true;

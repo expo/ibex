@@ -62,7 +62,7 @@ pub(super) fn emit(
     let put = ObjectSlot::own(vm, module, id, store)?;
     let prop = vm
         .shapes
-        .lookup(shape, *m.mod_str_atoms.get(atom as usize)?)?;
+        .lookup(shape, m.mod_str_atom(atom as usize)?)?;
     // Ordinary objects acquire a new shape on promotion to a prototype.
     // The runtime shape guard therefore covers later promotion too.
     if vm.shapes.is_proto(shape)

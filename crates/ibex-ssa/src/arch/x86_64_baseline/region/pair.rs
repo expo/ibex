@@ -118,7 +118,7 @@ fn select(vm: &Vm, module: u32, id: u32, code: &[DecodedInst], pos: usize) -> Op
         return None;
     }
     // @ref LLP 0029#3.4 — retain the validated mutation epoch, never the moving holder.
-    let cache = m.ics_storage.get(id as usize)?.get(ic as usize)?;
+    let cache = m.ics(id)?.get(ic as usize)?;
     let e = cache.entries[0];
     if e.shape_id != vm.state.iter_obj_shape
         || e.aux_u32 == 0
@@ -162,7 +162,7 @@ fn select(vm: &Vm, module: u32, id: u32, code: &[DecodedInst], pos: usize) -> Op
         let (owner, slot) = (field.shape, field.slot);
         let desc = vm
             .shapes
-            .lookup(owner, *m.mod_str_atoms.get(atom as usize)?)?;
+            .lookup(owner, m.mod_str_atom(atom as usize)?)?;
         if desc.slot != u32::from(slot) || (desc.attrs & ibex_vm::shape::PROP_ACCESSOR) != 0 {
             return None;
         }

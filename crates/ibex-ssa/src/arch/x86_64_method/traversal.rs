@@ -98,13 +98,12 @@ pub(crate) fn select(
             continue;
         }
         let Some(pic) = m
-            .ics_storage
-            .get(hir.fn_id as usize)
+            .ics(hir.fn_id)
             .and_then(|pics| pics.get(*ic as usize))
         else {
             continue;
         };
-        let Some(&key) = m.mod_str_atoms.get(*atom as usize) else {
+        let Some(key) = m.mod_str_atom(*atom as usize) else {
             continue;
         };
         if let Some(path) = plan(vm, module, i.val, key, pic, paired, args.len() as u16) {

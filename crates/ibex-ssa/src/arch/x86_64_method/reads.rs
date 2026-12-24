@@ -12,7 +12,7 @@ pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> BTreeMap<ValId, u
     let Some(m) = vm.modules.get(module as usize) else {
         return reads;
     };
-    let Some(pics) = m.ics_storage.get(h.fn_id as usize) else {
+    let Some(pics) = m.ics(h.fn_id) else {
         return reads;
     };
     for inst in h.insts.iter().filter(|i| !i.dead) {

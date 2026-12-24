@@ -61,8 +61,7 @@ fn check_live_only(vm: &ibex_vm::Vm) {
         let module = &vm.modules[0];
         let view = module.view();
         let id = module
-            .func_metas
-            .iter()
+            .function_metas()
             .position(|f| view.string_to_rust(f.name_str).as_deref() == Some("wide"))
             .unwrap() as u32;
         let snap = crate::snapshot::FeedbackSnapshot::capture_live(vm, 0, id);

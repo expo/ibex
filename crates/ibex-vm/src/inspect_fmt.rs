@@ -584,11 +584,10 @@ impl Inspector<'_> {
         let Some(m) = self.vm.modules.get(mod_id) else {
             return String::new();
         };
-        let Some(fm) = m.func_metas.get(fn_id) else {
+        let Some(fm) = m.function_meta(fn_id) else {
             return String::new();
         };
-        if let Some(&atom) = m.mod_str_atoms.get(fm.name_str as usize)
-            && atom != u32::MAX
+        if let Some(atom) = m.mod_str_atom(fm.name_str as usize)
             && (atom as usize) < self.vm.roots.atoms.cells.len()
         {
             return self.vm.roots.atoms.get_str(atom).to_owned();
