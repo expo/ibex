@@ -506,6 +506,42 @@ if (cluster.isPrimary) {
 
 #[cfg(feature = "net")]
 #[test]
+fn full_worker_exits_quietly_after_its_primary() {
+    for kind in ["http", "net"] {
+        run(
+            "late.cjs",
+            &r#"
+const cluster = require("node:cluster"), http = require("node:http"), net = require("node:net");
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  worker.on("listening", ({port}) => {
+    const c = net.connect(port,"127.0.0.1",() => c.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+    c.on("error",() => {});
+    // The worker is now full. Leave while it is too busy to notice.
+    c.once("data",() => worker.send("go",() => process.exit()));
+  });
+} else {
+  let socket;
+  const s = "KIND" === "http" ? http.createServer((req,res) => res.end("ok"))
+    : net.createServer(c => { c.on("error",() => {}); c.once("data",() => c.write("ok")); });
+  s.on("connection",c => socket = c);
+  s.maxConnections = 1;
+  s.listen(0,"127.0.0.1");
+  process.on("message",() => {
+    for (const end = Date.now() + 500; Date.now() < end;);
+    console.log("freed");
+    socket.destroy();
+  });
+}
+"#
+            .replace("KIND", kind),
+            "freed\n",
+        );
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
 fn socket_to_http_restores_prefix_and_original_socket() {
     run(
         "sendapp.cjs",
