@@ -1,5 +1,6 @@
 //! Offline Laser S optimizer and recovery experiment. No plan enters the VM.
 //! @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — run and validate separately.
+mod budget;
 mod input;
 mod profile;
 mod schema;
@@ -14,9 +15,10 @@ use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !(2..=5).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify") {
+    let pricing = args.len() == 7 && (args[0] == "price" || args[0] == "choose");
+    if !pricing && (!(2..=5).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify")) {
         return Err(
-            "usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]".into(),
+            "usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
         );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
@@ -33,7 +35,12 @@ fn run() -> Result<(), String> {
         return Err("feedback does not match bytecode".into());
     }
     let mut input = Input::from_program(&program, profile.as_ref())?;
-    for (i, path) in args.iter().enumerate().skip(3) {
+    let mut sites = if pricing {
+        vec![0u64; input.ops.len()]
+    } else {
+        Vec::new()
+    };
+    for (i, path) in args.iter().enumerate().skip(3).take(2) {
         let mut data = String::new();
         std::fs::File::open(path)
             .and_then(|f| f.take(profile::MAX_BYTES + 1).read_to_string(&mut data))
@@ -42,10 +49,17 @@ fn run() -> Result<(), String> {
             return Err("observations exceed trial limit".into());
         }
         if i == 3 {
-            input.graph.votes = profile::read(&program, &input, &ibc, &data)?;
+            input.graph.votes = profile::read(&program, &input, &ibc, &data, |at, n| {
+                if pricing {
+                    sites[at] += u64::from(n)
+                }
+            })?;
         } else {
             input.graph.locals = profile::definitions(&input, &ibc, &data)?;
         }
+    }
+    if pricing {
+        return budget::run(&program, input, &ibc, &sites, &args);
     }
     let request = input.encode(&ibc);
     if args[0] == "emit" {

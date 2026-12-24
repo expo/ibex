@@ -91,7 +91,7 @@ fn every_path_must_preserve_the_source_and_its_registers() {
     }
 }
 
-fn worker(request: &[u8], ok: bool) -> Vec<u8> {
+pub(crate) fn worker(request: &[u8], ok: bool) -> Vec<u8> {
     let mut child = Command::new(std::env::var_os("IBEX_LASER_PLANNER").unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -269,7 +269,10 @@ fn observed_call(body: &str, arg: &str) -> (Vec<u8>, Program, Input, String, Str
     observed_invocation(body, &format!("return f({arg});"))
 }
 
-fn observed_invocation(body: &str, invoke: &str) -> (Vec<u8>, Program, Input, String, String) {
+pub(crate) fn observed_invocation(
+    body: &str,
+    invoke: &str,
+) -> (Vec<u8>, Program, Input, String, String) {
     let ibc = compile_source(
         &format!(
             "function invoke(f, x) {{ {invoke} }}
@@ -312,7 +315,7 @@ fn observed_invocation(body: &str, invoke: &str) -> (Vec<u8>, Program, Input, St
 #[test]
 fn count_unknown_classes_and_decline_malformed_observations() {
     let (ibc, p, input, magic, edge) = observed_case("return x");
-    let parse = |data: &str| crate::profile::read(&p, &input, &ibc, data);
+    let parse = |data: &str| crate::profile::read(&p, &input, &ibc, data, |_, _| {});
     let rows = parse(&format!("{magic}\n{edge} 995 object number\n{edge} 5 ? ?")).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][2..], [1000, 995, 0, 0, 0, 0, 0]);
@@ -335,7 +338,7 @@ fn check_once_before_entry_or_after_commit() {
     for (body, after) in [("return x", 0), ("x.mark = true; return x.value", 1)] {
         let (ibc, p, mut input, magic, edge) = observed_case(body);
         let data = format!("{magic}\n{edge} 995 object object\n{edge} 5 ? ?");
-        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data).unwrap();
+        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data, |_, _| {}).unwrap();
         let request = input.encode(&ibc);
         let mut reply = worker(&request, true);
         let check = |plan: &[u8]| validate(&p, &input, &request, plan);
@@ -380,9 +383,14 @@ fn require_entry_checks_even_when_all_known_callers_agree() {
     let (ibc, p, mut input, magic, edge) = observed_call("return x", "42");
     for sample in ["", "512 number number"] {
         if !sample.is_empty() {
-            input.graph.votes =
-                crate::profile::read(&p, &input, &ibc, &format!("{magic}\n{edge} {sample}"))
-                    .unwrap();
+            input.graph.votes = crate::profile::read(
+                &p,
+                &input,
+                &ibc,
+                &format!("{magic}\n{edge} {sample}"),
+                |_, _| {},
+            )
+            .unwrap();
         }
         let request = input.encode(&ibc);
         let mut reply = worker(&request, true);
@@ -454,7 +462,7 @@ fn method_uses_the_resolved_callee_and_invalidates_prior_reads() {
         assert_eq!(op.writes, ibex_aot::program::Locations::ALL);
         assert_eq!(effects(&input)[op.callee], 0);
         let data = format!("{magic}\n{edge} 900 ?{kinds}");
-        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data).unwrap();
+        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data, |_, _| {}).unwrap();
         let request = input.encode(&ibc);
         let mut bytes = worker(&request, true);
         let check = |plan: &[u8]| validate(&p, &input, &request, plan);
