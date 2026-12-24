@@ -10,6 +10,7 @@ mod async_gen;
 mod async_tail;
 pub mod boundary_check;
 mod boundary_types;
+pub mod bundle;
 pub mod cap_manifest;
 mod cjs;
 mod class;
@@ -68,6 +69,10 @@ pub use admit::{
 pub use boundary_check::{
     BoundaryCastScope, BoundaryField, BoundaryReport, BoundaryType, ExportedFunctionSignature,
     UncheckedBoundaryDiagnostic,
+};
+pub use bundle::{
+    IBXB_MAGIC, compile_script_bundle, compile_script_chunks, encode_ibxb,
+    split_metro_bundle_chunks,
 };
 pub use cap_manifest::PackagePolicy;
 pub use eval::compile_direct_eval;

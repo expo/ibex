@@ -21,8 +21,9 @@ use std::{
 
 use ibex_compile::{
     AdmitPolicy, BoundaryCastScope, BoundaryReport, CompileDiagnostic, CompileError, CompileLimits,
-    CompileOptions, compile_file, compile_file_with_boundary_report, compile_source,
-    compile_source_with_boundary_report, extract_module_dts_with_ts,
+    CompileOptions, IBXB_MAGIC, compile_file, compile_file_with_boundary_report,
+    compile_script_bundle, compile_source, compile_source_with_boundary_report,
+    extract_module_dts_with_ts,
 };
 
 const USAGE: &str = "Usage:
@@ -566,6 +567,13 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         },
         ..Default::default()
     };
+    let allow_ibxb = args.script
+        && !args.aot
+        && !args.ssa_aot
+        && args.emit_obj.is_none()
+        && args.emit_c.is_none()
+        && !args.boundary_report_json
+        && !args.disasm;
     let (source_for_dts, bytes, boundary_report) = if args.input == std::path::Path::new("-") {
         let mut src = String::new();
         let cap = if options.limits.max_source_bytes > 0 {
@@ -581,10 +589,18 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         if args.boundary_report_json {
             let (b, rep) = compile_source_with_boundary_report(&src, &options)?;
             (Some(src), b, Some(rep))
+        } else if allow_ibxb {
+            let compiled = compile_script_bundle(&src, &options)?;
+            (Some(src), compiled, None)
         } else {
             let compiled = compile_source(&src, &options)?;
             (Some(src), compiled, None)
         }
+    } else if allow_ibxb {
+        let src = std::fs::read_to_string(&args.input)
+            .map_err(|e| format!("{}: {e}", args.input.display()))?;
+        let compiled = compile_script_bundle(&src, &options)?;
+        (args.emit_dts.is_some().then_some(src), compiled, None)
     } else {
         let (compiled, rep) = if args.boundary_report_json {
             let (b, r) = compile_file_with_boundary_report(&args.input, &options)?;
@@ -623,6 +639,20 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         {
             return Ok(());
         }
+    }
+    if bytes.starts_with(&IBXB_MAGIC) {
+        if let Some(out_ibc) = &args.output {
+            if out_ibc == std::path::Path::new("-") {
+                std::io::stdout()
+                    .lock()
+                    .write_all(&bytes)
+                    .map_err(|e| format!("stdout: {e}"))?;
+            } else {
+                std::fs::write(out_ibc, &bytes)
+                    .map_err(|e| format!("{}: {e}", out_ibc.display()))?;
+            }
+        }
+        return Ok(());
     }
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
