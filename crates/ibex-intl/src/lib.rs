@@ -178,11 +178,14 @@ fn resolve_fraction_digits(
     Ok((min_frac, max_frac))
 }
 
-/// Multiply a finite, nonnegative number by `10^pow10` and round it half-away-from-zero
-/// (`halfExpand`) per ECMA-402 §15.5.4. Uses the shortest round-trip decimal digits, which
-/// avoids the half-to-even divergence of Rust `{:.N}`.
-fn round_to_fraction_digits(value: f64, pow10: i16, (min_f, max_f): (u8, u8)) -> Decimal {
-    let mut dec = Decimal::try_from_str(&format!("{value:e}")).unwrap_or_else(|_| Decimal::from(0));
+/// The shortest round-trip decimal digits of a finite, nonnegative number.
+fn decimal_from_f64(value: f64) -> Decimal {
+    Decimal::try_from_str(&format!("{value:e}")).unwrap_or_else(|_| Decimal::from(0))
+}
+
+/// Multiply `dec` by `10^pow10` and round it half-away-from-zero (`halfExpand`) per ECMA-402
+/// §15.5.4, which avoids the half-to-even divergence of Rust `{:.N}`.
+fn round_to_fraction_digits(mut dec: Decimal, pow10: i16, (min_f, max_f): (u8, u8)) -> Decimal {
     if pow10 != 0 && !dec.is_zero() {
         dec.multiply_pow10(pow10);
     }
@@ -361,14 +364,27 @@ impl NumberFormatter {
             return self.apply_style(sign, "∞");
         }
 
-        let neg = value.is_sign_negative();
-        let abs_val = value.abs();
+        self.format_decimal(value.is_sign_negative(), decimal_from_f64(value.abs()))
+    }
+
+    /// Format the decimal digits of a BigInt, with a `-` first if it is negative.
+    pub fn format_integer(&self, digits: &str) -> Result<String, IntlError> {
+        let magnitude = digits.trim_start_matches('-');
+        // `Decimal` has 16-bit exponents, and its `multiply_pow10` gives zero on overflow.
+        let dec = Some(magnitude)
+            .filter(|digits| digits.len() <= 32_000)
+            .and_then(|digits| Decimal::try_from_str(digits).ok())
+            .ok_or_else(|| IntlError::Range("BigInt is too large to format".into()))?;
+        Ok(self.format_decimal(magnitude.len() < digits.len(), dec))
+    }
+
+    fn format_decimal(&self, neg: bool, dec: Decimal) -> String {
         // Scale percentages in base-10 rather than binary64 `* 100.0` so decimal half-increments
         // (e.g. 0.145 -> 14.5) and large finite inputs (e.g. 1e307) are not distorted or
         // overflowed to infinity.
         let percent = self.resolved.style == NumberStyle::Percent;
         let dec = round_to_fraction_digits(
-            abs_val,
+            dec,
             if percent { 2 } else { 0 },
             (
                 self.resolved.minimum_fraction_digits,

@@ -3,13 +3,16 @@
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl bridge
 
-use crate::array::{alloc_array, array_get, array_push};
+use crate::array::{alloc_array, array_push};
+use crate::array_generic::{elem_get, to_length};
 use crate::builtins::BuiltinId;
+use crate::coerce::{NumericVal, to_number, to_numeric, to_string_val};
 use crate::intrinsics::def_prop_attrs;
 use crate::object::{
-    alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked,
-    read_own_slot, value_to_number,
+    alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, get_prop_result,
+    put_own_prop_unchecked, read_own_slot,
 };
+use crate::string::value_to_bool;
 use crate::vm::{BoundCallback, Vm};
 use ibex_heap::{CellHeader, CellKind, OutOfMemory};
 use ibex_intl::{
@@ -307,10 +310,22 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
     }
 }
 
-fn extract_locale_list(vm: &mut Vm, arg: Option<Value>) -> Result<Vec<String>, Value> {
-    let Some(v) = arg else {
-        return Ok(Vec::new());
-    };
+/// Read the `locales` argument, then the `options` argument with `parse`. Reading either one can
+/// run guest code that moves both, so each step gets a root index and not a `Value`.
+fn read_args<T>(
+    vm: &mut Vm,
+    args: &[Value],
+    parse: fn(&mut Vm, usize) -> Result<T, Value>,
+) -> Result<(Vec<String>, T), Value> {
+    let locales = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
+    let opts = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
+    let res = extract_locale_list(vm, locales).and_then(|list| Ok((list, parse(vm, opts)?)));
+    vm.pop_roots(locales);
+    res
+}
+
+fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value> {
+    let v = vm.root_at(locales);
     if v.is_undefined() {
         return Ok(Vec::new());
     }
@@ -320,93 +335,69 @@ fn extract_locale_list(vm: &mut Vm, arg: Option<Value>) -> Result<Vec<String>, V
     if !v.is_object() {
         return Err(vm.make_type_error("Locales argument must be a string or array of strings"));
     }
-    let a_len = vm.wk.length;
-    let len_v = get_prop_by_atom(vm, v, a_len);
-    let len = value_to_number(vm, len_v).max(0.0) as usize;
-    let mut out = Vec::with_capacity(len.min(32));
+    let len = to_length(vm, v)?;
+    let mut out = Vec::with_capacity(len.min(32) as usize);
     for i in 0..len {
-        let elem = read_index(vm, v, i);
-        if !elem.is_string() {
+        let elem = elem_get(vm, vm.root_at(locales), i)?;
+        if !elem.is_string() && !elem.is_object() {
             return Err(vm.make_type_error("Language ID should be string or object"));
         }
-        out.push(vm.format_value(elem));
+        out.push(to_string_val(vm, elem)?);
     }
     Ok(out)
 }
 
-fn read_index(vm: &mut Vm, receiver: Value, idx: usize) -> Value {
-    if let Some(ptr) = receiver.as_ptr().filter(|_| receiver.is_object()) {
-        let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
-        if kind == Some(CellKind::Array) {
-            return array_get(vm, ptr, idx);
-        }
+fn check_options(vm: &mut Vm, opts: usize, class: &str) -> Result<(), Value> {
+    let v = vm.root_at(opts);
+    if v.is_undefined() || v.is_object() {
+        return Ok(());
     }
-    let key = idx.to_string();
-    let atom = vm.roots.atoms.intern(&key);
-    get_prop_by_atom(vm, receiver, atom)
+    Err(vm.make_type_error(&format!("Intl.{class} options must be an object")))
 }
 
-fn opt_str_prop(vm: &mut Vm, opts: Value, name: &str) -> Option<String> {
-    if !opts.is_object() {
-        return None;
-    }
-    let atom = vm.roots.atoms.intern(name);
-    let v = get_prop_by_atom(vm, opts, atom);
-    if v.is_undefined() {
-        None
-    } else {
-        Some(vm.format_value(v))
-    }
-}
-
-fn opt_bool_prop(vm: &mut Vm, opts: Value, name: &str) -> Option<bool> {
-    if !opts.is_object() {
-        return None;
-    }
-    let atom = vm.roots.atoms.intern(name);
-    let v = get_prop_by_atom(vm, opts, atom);
-    if v.is_undefined() {
-        None
-    } else if v.is_bool() {
-        Some(v == Value::TRUE)
-    } else if v.is_null() {
-        Some(false)
-    } else if let Some(n) = v.as_f64() {
-        Some(n != 0.0 && !n.is_nan())
-    } else if v.is_string() {
-        Some(!vm.format_value(v).is_empty())
-    } else {
-        Some(true)
-    }
-}
-
-fn opt_u8_prop(vm: &mut Vm, opts: Value, name: &str) -> Result<Option<u8>, Value> {
-    if !opts.is_object() {
+/// The value of an option, or `None` if it is undefined or there is no options object.
+fn opt_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<Value>, Value> {
+    let v = vm.root_at(opts);
+    if !v.is_object() {
         return Ok(None);
     }
     let atom = vm.roots.atoms.intern(name);
-    let v = get_prop_by_atom(vm, opts, atom);
-    if v.is_undefined() {
-        return Ok(None);
+    let v = get_prop_result(vm, v, atom, None)?;
+    Ok((!v.is_undefined()).then_some(v))
+}
+
+fn opt_str_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<String>, Value> {
+    match opt_prop(vm, opts, name)? {
+        Some(v) => to_string_val(vm, v).map(Some),
+        None => Ok(None),
     }
-    let n = value_to_number(vm, v);
-    if !n.is_finite() || !(0.0..=20.0).contains(&n) {
+}
+
+fn opt_bool_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<bool>, Value> {
+    let v = opt_prop(vm, opts, name)?;
+    Ok(v.map(|v| unsafe { value_to_bool(vm.heap.cage_base(), v) }))
+}
+
+fn opt_u8_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<u8>, Value> {
+    let Some(v) = opt_prop(vm, opts, name)? else {
+        return Ok(None);
+    };
+    let n = to_number(vm, v)?;
+    if !(0.0..=20.0).contains(&n) {
         return Err(vm.make_range_error(&format!("{name} value is out of range")));
     }
     Ok(Some(n.floor() as u8))
 }
 
-fn parse_nf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<NumberFormatOptions, Value> {
-    let Some(opts) = opts_val else {
-        return Ok(NumberFormatOptions::default());
-    };
-    if opts.is_undefined() {
-        return Ok(NumberFormatOptions::default());
-    }
-    if !opts.is_object() {
-        return Err(vm.make_type_error("Intl.NumberFormat options must be an object"));
-    }
-    let style = match opt_str_prop(vm, opts, "style").as_deref() {
+fn opt_style_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<StyleLength>, Value> {
+    opt_str_prop(vm, opts, name)?
+        .map(|s| StyleLength::parse(&s).map_err(|e| vm.make_range_error(&e)))
+        .transpose()
+}
+
+fn parse_nf_options(vm: &mut Vm, opts: usize) -> Result<NumberFormatOptions, Value> {
+    check_options(vm, opts, "NumberFormat")?;
+    let style = match opt_str_prop(vm, opts, "style")?.as_deref() {
         None | Some("decimal") => NumberStyle::Decimal,
         Some("currency") => NumberStyle::Currency,
         Some("percent") => NumberStyle::Percent,
@@ -416,56 +407,35 @@ fn parse_nf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<NumberFormat
             )));
         }
     };
-    let currency = opt_str_prop(vm, opts, "currency");
-    let use_grouping = opt_bool_prop(vm, opts, "useGrouping");
-    let minimum_fraction_digits = opt_u8_prop(vm, opts, "minimumFractionDigits")?;
-    let maximum_fraction_digits = opt_u8_prop(vm, opts, "maximumFractionDigits")?;
     Ok(NumberFormatOptions {
         style,
-        currency,
-        use_grouping,
-        minimum_fraction_digits,
-        maximum_fraction_digits,
+        currency: opt_str_prop(vm, opts, "currency")?,
+        use_grouping: opt_bool_prop(vm, opts, "useGrouping")?,
+        minimum_fraction_digits: opt_u8_prop(vm, opts, "minimumFractionDigits")?,
+        maximum_fraction_digits: opt_u8_prop(vm, opts, "maximumFractionDigits")?,
     })
 }
 
-fn parse_dtf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<DateTimeFormatOptions, Value> {
-    let Some(opts) = opts_val else {
-        return Ok(DateTimeFormatOptions::default());
-    };
-    if opts.is_undefined() {
-        return Ok(DateTimeFormatOptions::default());
-    }
-    if !opts.is_object() {
-        return Err(vm.make_type_error("Intl.DateTimeFormat options must be an object"));
-    }
-    let date_style = match opt_str_prop(vm, opts, "dateStyle") {
-        Some(s) => Some(StyleLength::parse(&s).map_err(|e| vm.make_range_error(&e))?),
-        None => None,
-    };
-    let time_style = match opt_str_prop(vm, opts, "timeStyle") {
-        Some(s) => Some(StyleLength::parse(&s).map_err(|e| vm.make_range_error(&e))?),
-        None => None,
-    };
+fn parse_dtf_options(vm: &mut Vm, opts: usize) -> Result<DateTimeFormatOptions, Value> {
+    check_options(vm, opts, "DateTimeFormat")?;
     Ok(DateTimeFormatOptions {
-        date_style,
-        time_style,
-        year: opt_str_prop(vm, opts, "year"),
-        month: opt_str_prop(vm, opts, "month"),
-        day: opt_str_prop(vm, opts, "day"),
-        hour: opt_str_prop(vm, opts, "hour"),
-        minute: opt_str_prop(vm, opts, "minute"),
-        second: opt_str_prop(vm, opts, "second"),
-        time_zone: opt_str_prop(vm, opts, "timeZone"),
+        date_style: opt_style_prop(vm, opts, "dateStyle")?,
+        time_style: opt_style_prop(vm, opts, "timeStyle")?,
+        year: opt_str_prop(vm, opts, "year")?,
+        month: opt_str_prop(vm, opts, "month")?,
+        day: opt_str_prop(vm, opts, "day")?,
+        hour: opt_str_prop(vm, opts, "hour")?,
+        minute: opt_str_prop(vm, opts, "minute")?,
+        second: opt_str_prop(vm, opts, "second")?,
+        time_zone: opt_str_prop(vm, opts, "timeZone")?,
     })
 }
 
-fn parse_pr_options(vm: &mut Vm, opts_root: usize) -> Result<PluralRulesOptions, Value> {
-    if vm.root_at(opts_root).is_null() {
+fn parse_pr_options(vm: &mut Vm, opts: usize) -> Result<PluralRulesOptions, Value> {
+    if vm.root_at(opts).is_null() {
         return Err(vm.make_type_error("Intl.PluralRules options must be an object"));
     }
-    let kind = opt_str_prop(vm, vm.root_at(opts_root), "type");
-    let ordinal = match kind.as_deref() {
+    let ordinal = match opt_str_prop(vm, opts, "type")?.as_deref() {
         None | Some("cardinal") => false,
         Some("ordinal") => true,
         Some(other) => {
@@ -476,8 +446,8 @@ fn parse_pr_options(vm: &mut Vm, opts_root: usize) -> Result<PluralRulesOptions,
     };
     Ok(PluralRulesOptions {
         ordinal,
-        minimum_fraction_digits: opt_u8_prop(vm, vm.root_at(opts_root), "minimumFractionDigits")?,
-        maximum_fraction_digits: opt_u8_prop(vm, vm.root_at(opts_root), "maximumFractionDigits")?,
+        minimum_fraction_digits: opt_u8_prop(vm, opts, "minimumFractionDigits")?,
+        maximum_fraction_digits: opt_u8_prop(vm, opts, "maximumFractionDigits")?,
     })
 }
 
@@ -559,8 +529,7 @@ fn lookup_intl_proto(vm: &mut Vm, ctor_name: &str) -> HeapPtr32 {
 }
 
 pub(crate) fn format_number_locale(vm: &mut Vm, num: f64, args: &[Value]) -> Result<Value, Value> {
-    let locales = extract_locale_list(vm, args.first().copied())?;
-    let opts = parse_nf_options(vm, args.get(1).copied())?;
+    let (locales, opts) = read_args(vm, args, parse_nf_options)?;
     let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
         .map_err(|e| intl_err_to_vm(vm, e))?;
     let key = vm.intl_state.insert_nf(nf);
@@ -605,8 +574,7 @@ pub(crate) fn format_date_locale(
     args: &[Value],
     mode: LocaleDateMode,
 ) -> Result<Value, Value> {
-    let locales = extract_locale_list(vm, args.first().copied())?;
-    let mut opts = parse_dtf_options(vm, args.get(1).copied())?;
+    let (locales, mut opts) = read_args(vm, args, parse_dtf_options)?;
     #[cfg(feature = "host-time-zone")]
     let ms = match calendar_zone(vm, &mut opts) {
         Some(zone) => ms + f64::from(zone.offset_seconds(ms as i64)) * 1000.0,
@@ -722,13 +690,12 @@ pub(crate) fn dispatch_intl(
 ) -> Result<Value, Value> {
     match id {
         BuiltinId::IntlGetCanonicalLocales => {
-            let req = extract_locale_list(vm, args.first().copied())?;
+            let (req, ()) = read_args(vm, args, |_, _| Ok(()))?;
             let canonical = get_canonical_locales(&req).map_err(|e| vm.make_range_error(&e))?;
             alloc_string_array(vm, &canonical).map_err(|_| vm.make_range_error("Out of memory"))
         }
         BuiltinId::IntlNumberFormatCtor => {
-            let locales = extract_locale_list(vm, args.first().copied())?;
-            let opts = parse_nf_options(vm, args.get(1).copied())?;
+            let (locales, opts) = read_args(vm, args, parse_nf_options)?;
             let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_nf(nf);
@@ -761,11 +728,14 @@ pub(crate) fn dispatch_intl(
                 return Err(vm.make_type_error("this is not an Intl.NumberFormat object"));
             }
             let key = vm.format_value(spec_v);
-            let val = value_to_number(vm, args.first().copied().unwrap_or(Value::UNDEFINED));
-            let s = match vm.intl_state.get_or_rebuild_nf(&key) {
-                Ok(f) => f.format(val),
-                Err(e) => return Err(intl_err_to_vm(vm, e)),
-            };
+            let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let val = to_numeric(vm, arg)?;
+            let s = match (vm.intl_state.get_or_rebuild_nf(&key), val) {
+                (Ok(f), NumericVal::Number(n)) => Ok(f.format(n)),
+                (Ok(f), NumericVal::BigInt(n)) => f.format_integer(&n.to_radix_string(10)),
+                (Err(e), _) => Err(e),
+            }
+            .map_err(|e| intl_err_to_vm(vm, e))?;
             let p = vm
                 .alloc_str(&s)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -820,8 +790,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlDateTimeFormatCtor => {
-            let locales = extract_locale_list(vm, args.first().copied())?;
-            let opts = parse_dtf_options(vm, args.get(1).copied())?;
+            let (locales, opts) = read_args(vm, args, parse_dtf_options)?;
             #[cfg(feature = "host-time-zone")]
             let (opts, zone) = {
                 let mut opts = opts;
@@ -877,7 +846,7 @@ pub(crate) fn dispatch_intl(
             let ms = match args.first().copied() {
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
-                Some(v) => crate::coerce::to_number(vm, v)?,
+                Some(v) => to_number(vm, v)?,
             };
             #[cfg(feature = "host-time-zone")]
             let ms = if let Some(name) = zone_name {
@@ -951,12 +920,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlPluralRulesCtor => {
-            // Reading either argument can run guest code that moves the options object.
-            let r_opts = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let parsed = extract_locale_list(vm, args.first().copied())
-                .and_then(|locales| Ok((locales, parse_pr_options(vm, r_opts)?)));
-            vm.pop_roots(r_opts);
-            let (locales, opts) = parsed?;
+            let (locales, opts) = read_args(vm, args, parse_pr_options)?;
             let rules = PluralSelector::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_pr(rules);
@@ -972,7 +936,7 @@ pub(crate) fn dispatch_intl(
         BuiltinId::IntlPluralRulesSelect => {
             let key = plural_rules_key(vm, this)?;
             let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let val = crate::coerce::to_number(vm, arg)?;
+            let val = to_number(vm, arg)?;
             let category = match vm.intl_state.get_or_rebuild_pr(&key) {
                 Ok(rules) => rules.select(val),
                 Err(e) => return Err(intl_err_to_vm(vm, e)),
