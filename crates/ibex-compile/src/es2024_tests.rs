@@ -295,6 +295,30 @@ fn async_values_arrows_and_rejected_awaits() {
 }
 
 #[test]
+fn a_body_catches_an_await_that_fails_before_it_suspends() {
+    check(
+        r#"async function benchMain() {
+            const log = [];
+            const bad = (error) => Object.defineProperty(Promise.resolve(0), 'constructor', {
+                get() { throw error; }
+            });
+            async function first() { try { await bad(1); } catch (e) { return e; } }
+            async function later() {
+                let sum = await 1;
+                for (const error of [2, 3]) {
+                    try { await bad(error); } catch (e) { sum += e; }
+                }
+                return sum + await 4;
+            }
+            async function uncaught() { try { await bad(5); } finally { log.push('finally'); } }
+            log.push(await first(), await later(), await uncaught().catch((e) => e));
+            return log.join(',');
+        }"#,
+        "finally,1,10,5",
+    );
+}
+
+#[test]
 fn for_await_distinguishes_step_failures_and_resumes_pending_actions_after_close() {
     check(
         r#"async function run(mode) {
