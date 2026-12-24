@@ -818,7 +818,11 @@ Sites with several shapes share one table keyed by shape and name. It also holds
 
 What the sites learn is static C data that belongs to the first VM that enters it. Another VM of the process, or the same VM after a realm reset, runs ordinary code. The shared table takes no dictionaries: `delete` changes them without a new shape id, and a major collection can give the id of a dead one to an object with other slots. It takes no built-in iterators either, because they share one shape and have different prototypes.
 
-A lookup pays fuel for every 64 prototypes it passes, and each site of the interpreter pays for its own first lookup. After the first such payment the shared table takes no more inherited or absent properties, so those lookups use the same caches as the interpreter.
+A lookup [pays for each block of 64 prototypes](0031.017-stepped-array-traversals.rfc.md#execution-mode). After the first payment the compact shared table takes no more inherited or absent properties.
+
+**Local cache occupancy (24 December 2026).** For a named object read or method call, the interpreter consults its shared table only when all four local entries are occupied. A [cold AOT site](../crates/ibex-vm/src/dispatch_aot_helpers.c) that reused another site's method across 135 prototypes spent 416 ticks instead of 544. Apply the same condition before probing that table.
+
+A [compact shared hit](../crates/ibex-aot/src/lean.h) must also leave the same local entries behind. Use it only when the local cache already knows the shape or is full. Otherwise let the ordinary lookup learn it. Skipping this step on shallow objects made one later sequence of deep reads cost 8,147 ticks instead of 7,891. The [regression](../crates/ibex-aot/tests/aot_fastpaths/compact_calls.rs) fills two sites with the same sequence of shapes, then reads a deep object at both and at a third, cold site. The first and third pay for the walk.
 
 ### 24.3 Which functions and modules
 

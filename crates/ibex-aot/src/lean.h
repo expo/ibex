@@ -134,6 +134,10 @@ LN_IN uint32_t ln_shared(VmState *vm, uint32_t o, LSite *c, uint32_t *get) {
     uint64_t key = ln_key(vm, o);
     const LProp *p = ln_prop(key, atom);
     if (UNLIKELY(key != p->key) || UNLIKELY(p->atom != atom) || key == 0) return SV_EMPTY;
+    /* @ref LLP 0024#242-property-access — skipping a new local entry changes
+     * whether this site pays for a later long prototype walk. */
+    const Pic4 *ics = vm->funcs[c->fn].ics;
+    if (!ics || (!ics[c->ic].entries[3].shape_id && !ln_entry(ics + c->ic, (uint32_t)(key >> 32)))) return SV_EMPTY;
     if (p->kind == PIC_OWN_INLINE) {
         if (c->key == 0 || (++c->tries & 63u) == 0) { c->off = p->off; c->key = key; }
         return LF(o + p->off);

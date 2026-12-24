@@ -216,7 +216,8 @@ impl Graph<'_> {
                 return Some(format!(
                     "if((v[{obj}] & PTAG_MASK)!=PTAG_OBJECT || cage[(uint32_t)v[{obj}]]!=CELL_OBJECT) MISS;
                     {{ uint32_t shape=rd_u32(cage+(uint32_t)v[{obj}]+OFF_HDR_EXTRA);
-                    if(row_absent(vm,shape,{atom}u) && row_absent(vm,shape,{key}u)) {{
+                    if(row_shared_misses(vm,leaf,{ic}u,{site}u) &&
+                       row_absent(vm,shape,{atom}u) && row_absent(vm,shape,{key}u)) {{
                         v[{dst}]=v[{out}]=ETAG_UNDEFINED;
                     }} else if(ibex_aot_compact_get_by_id(vm,cage,v[{obj}],{atom}u,&leaf->ics[{ic}],&v[{dst}])!=1 ||
                                ibex_aot_compact_get_by_id(vm,cage,v[{obj}],{key}u,&leaf->ics[{site}],&v[{out}])!=1) MISS; }}

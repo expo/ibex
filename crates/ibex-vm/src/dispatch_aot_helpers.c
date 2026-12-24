@@ -441,6 +441,9 @@ int ibex_aot_cold_pic_get_extra(
             return 0;
         }
     }
+    /* @ref LLP 0024#242-property-access — like GetById and CallProp, pay for this
+     * site's own prototype walk until all four local entries are occupied. */
+    if (!pic->entries[3].shape_id) return 0;
     return aot_try_mega_get(vm, cage, o, sh, ic, atom_id, out_val);
 }
 
