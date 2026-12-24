@@ -32,6 +32,7 @@ pub struct Input {
     pub handlers: Vec<(usize, u16)>,
     pub functions: usize,
     pub graph: Schema,
+    pub demand: bool,
 }
 
 impl Input {
@@ -124,6 +125,7 @@ impl Input {
         let graph = Schema::from_program(program, &ops, profile)?;
         Ok(Self {
             graph,
+            demand: false,
             ops,
             handlers,
             functions: program.bodies.len() + 1,
@@ -135,7 +137,7 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x07525849,
+            if self.demand { 0x08525849 } else { 0x07525849 },
             self.ops.len(),
             self.handlers.len(),
             self.functions,

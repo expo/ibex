@@ -105,3 +105,68 @@ fn price_the_saved_caller_before_overwriting_the_result() {
         assert_eq!(proposal(&input), if count > 256 { full } else { base });
     }
 }
+
+// @ref LLP 0037.000.001#19-price-operations-with-all-their-operands — two checks must earn back their joint cost.
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn price_complete_local_uses_and_verify_again() {
+    use ibex_compile::{CompileOptions, compile_source};
+
+    for (expr, count, expected) in [
+        ("a+b + (a-b)", 2, 0),
+        ("a+b + (a-b) + a*b", 1, 0),
+        ("a+b + (a-b) + a*b", 2, 2),
+    ] {
+        let ibc = compile_source(
+            &format!("function pair(o) {{ const a=o.x,b=o.y; return {expr}; }} pair({{x:1,y:2}});"),
+            &CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let header = ibex_bc::verify_module_header(&ibc).unwrap();
+        let program = Program::analyze(&header, None).unwrap();
+        let mut input = Input::from_program(&program, None).unwrap();
+        let observations = input
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.reads != 0)
+            .map(|(i, op)| [i as u32, u32::from(op.dst), 512, 3])
+            .collect::<Vec<_>>();
+        assert_eq!(observations.len(), 2);
+        let solve = |x: &Input| {
+            let req = x.encode(&ibc);
+            let answer = worker(&req, true);
+            let (_, words) = validate::checked(&program, x, &req, &answer).unwrap();
+            // No call contracts are present in this fixture.
+            let producers = Tables::new(x, &words)
+                .slots
+                .iter()
+                .filter(|slot| slot[3] != 0)
+                .count();
+            (producers, words)
+        };
+        input.graph.locals.extend_from_slice(&observations[..count]);
+        assert_eq!(solve(&input).0, 0);
+        let old = worker(&input.encode(&ibc), true);
+        input.demand = true;
+        assert!(validate::checked(&program, &input, &input.encode(&ibc), &old).is_err());
+        let (producers, full) = solve(&input);
+        assert_eq!(producers, count);
+        let rows = std::mem::take(&mut input.graph.locals);
+        let (_, base) = solve(&input);
+        input.graph.locals = rows;
+        let sites = vec![0; input.ops.len()];
+        let bid = Bid::build(&input, &sites, &base, &full).unwrap();
+        let req = bid.network.encode(&ibc).unwrap();
+        let selected = bid.network.verify(&req, &worker(&req, true)).unwrap();
+        let bytes = bid.observations(&selected, &input, &ibc).unwrap();
+        input.graph.locals =
+            crate::profile::definitions(&input, &ibc, std::str::from_utf8(&bytes).unwrap())
+                .unwrap();
+        assert_eq!(input.graph.locals.len(), expected);
+        assert_eq!(solve(&input).0, expected);
+    }
+}

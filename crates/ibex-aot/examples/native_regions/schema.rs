@@ -19,7 +19,7 @@ pub const UNDEFINED: u32 = V::UNDEFINED as u32;
 // Site tags shared by the adapter and ssa.lsrr. A fact about the
 // original effect is separate from a successful guard in the load pass.
 const BRANCH: u32 = 1;
-const COPY: u32 = 2;
+pub const COPY: u32 = 2;
 const ITER: u32 = 4;
 const RETURN: u32 = 8;
 const EFFECT: u32 = 16;
