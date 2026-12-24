@@ -1298,7 +1298,8 @@ pub(crate) fn create_list_from_array_like(
             }
             Ok(out)
         }
-        Some(CellKind::TypedArray) => {
+        // Kinds 9 and 10 hold BigInts, which need the rooted path below.
+        Some(CellKind::TypedArray) if !matches!(hdr.aux(), 9 | 10) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
             let len = apply_arg_count(
                 vm,
