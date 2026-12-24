@@ -395,10 +395,7 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
 }
 
 fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
-    // @ref LLP 0037.000#95 — the optional Linux proof needs a matching runtime.
-    if std::env::var("IBEX_AOT_IBEX4_RELATIVE").as_deref() == Ok("1") {
-        out.push_str("#if defined(__linux__) && defined(__x86_64__) && !defined(IBEX_JIT)\n#define IBEX_AOT_RELATIVE 1\n#endif\n");
-    }
+    predicate_trace::emit_relative_abi(out);
     if embed_abi_header {
         out.push_str(DISPATCH_CELL_LAYOUT_H);
         // @ref LLP 0032.002#2.4 — retain a self-contained ABI in both modes.

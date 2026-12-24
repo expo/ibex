@@ -315,14 +315,24 @@ fn main() {
     // Prefer clang so we get fast computed-goto register allocation on dispatch.c.
     // @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — single C dispatch kernel with portable switch fallback
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    // @ref LLP 0037.000#95 — C and Rust must agree on the optional weak
+    // @ref LLP 0037.000#326 — C and Rust must agree on the optional weak
     // cache at the tail of the state. The JIT never carries these offsets.
     println!("cargo:rustc-check-cfg=cfg(ibex_relative_getter)");
-    let relative_linux = cfg!(all(feature = "aot-relative", not(feature = "jit")))
-        && target_arch == "x86_64"
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
-    if relative_linux || (cfg!(not(feature = "jit")) && target_arch == "aarch64"
-        && env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple"))
+    println!("cargo:rustc-check-cfg=cfg(ibex_checked_methods)");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let checked_methods = cfg!(all(feature = "aot-checked-methods", not(feature = "jit")))
+        && matches!(
+            (target_arch.as_str(), target_os.as_str()),
+            ("x86_64", "linux") | ("aarch64", "android")
+        );
+    if checked_methods {
+        println!("cargo:rustc-cfg=ibex_checked_methods");
+    }
+    let relative_linked = checked_methods && cfg!(feature = "aot-relative");
+    if relative_linked
+        || (cfg!(not(feature = "jit"))
+            && target_arch == "aarch64"
+            && env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple"))
     {
         println!("cargo:rustc-cfg=ibex_relative_getter");
     }
@@ -430,14 +440,10 @@ fn main() {
         if cfg!(feature = "aot-turns") {
             build.define("IBEX_AOT_TURNS", "1");
         }
-        // @ref LLP 0037.000#139 — only the linked, non-JIT x86-64
-        // Linux runtime opts into the portable method checks.
-        if cfg!(all(feature = "aot-checked-methods", not(feature = "jit")))
-            && target_arch == "x86_64"
-            && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        {
+        // @ref LLP 0037.000#139 — only classify linked entries.
+        if checked_methods {
             build.define("IBEX_AOT_CHECKED_METHODS", "1");
-            if relative_linux {
+            if relative_linked {
                 build.define("IBEX_AOT_RELATIVE", "1");
             }
         }

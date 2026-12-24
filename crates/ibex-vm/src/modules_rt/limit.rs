@@ -229,9 +229,9 @@ fn limit_guard_respects_growth_coercion_getters_and_fuel() {
             }
             assert!(matches!(result, RunOutcome::Completed(_)));
             assert_eq!(vm.get_global("answer").as_f64(), Some(11.0));
-            // @ref LLP 0037.000#139 — this Linux feature classifies linked
+            // @ref LLP 0037.000#139 — this feature classifies linked
             // entries only. Check both sides of the binding boundary.
-            #[cfg(all(feature = "aot-checked-methods", target_arch = "x86_64", target_os = "linux"))]
+            #[cfg(ibex_checked_methods)]
             {
                 assert!(vm.modules[0].funcs.iter().all(|f| f.pad0 != LIMIT_GUARD));
                 if classify {
