@@ -368,7 +368,7 @@ fn check_range(
 /// @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — per-module UpvalDemands cache & sparse RegState
 #[derive(Debug, Default, Clone)]
 pub struct VerifyCache {
-    demands: Vec<Option<CachedDemands>>,
+    demands: HashMap<u32, CachedDemands>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -378,9 +378,9 @@ struct CachedDemands {
 }
 
 impl VerifyCache {
-    pub fn new(num_functions: usize) -> Self {
+    pub fn new(_num_functions: usize) -> Self {
         Self {
-            demands: vec![None; num_functions],
+            demands: HashMap::new(),
         }
     }
 
@@ -388,21 +388,18 @@ impl VerifyCache {
     /// Only valid for functions of the immutable module owning this cache.
     #[inline]
     pub fn verified_child(&self, fn_id: u32) -> bool {
-        matches!(self.demands.get(fn_id as usize), Some(Some(e)) if e.verified_child)
+        self.demands.get(&fn_id).is_some_and(|e| e.verified_child)
     }
 
     #[inline]
     fn get(&self, fn_id: u32) -> Option<UpvalDemands> {
-        self.demands.get(fn_id as usize)?.map(|e| e.demands)
+        self.demands.get(&fn_id).map(|e| e.demands)
     }
 
     #[inline]
     fn set(&mut self, fn_id: u32, demands: UpvalDemands, verified_child: bool) {
-        let idx = fn_id as usize;
-        if idx >= self.demands.len() {
-            self.demands.resize(idx + 1, None);
-        }
-        self.demands[idx] = Some(CachedDemands { demands, verified_child });
+        self.demands
+            .insert(fn_id, CachedDemands { demands, verified_child });
     }
 }
 
@@ -417,8 +414,9 @@ impl VerifyCache {
 ///   receives a statically proved cell/closure/object operand and matching capture layout.
 /// - The last instruction terminates control flow (`Ret`, `RetUndef`, `Throw`, `Jmp`, `Jmp32`).
 pub fn verify_function(module: &ModuleView<'_>, func_id: u32) -> Result<(), VerifyError> {
-    let decoded = verify_function_structure(module, func_id)?;
-    verify_heap_operands(module, func_id, &decoded, None)?;
+    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
+        verify_heap_operands(module, func_id, &decoded, None)?;
+    }
     Ok(())
 }
 
@@ -440,8 +438,17 @@ pub fn verify_function_demands_cached(
     func_id: u32,
     cache: &mut VerifyCache,
 ) -> Result<UpvalDemands, VerifyError> {
-    let decoded = verify_function_structure(module, func_id)?;
-    verify_heap_operands(module, func_id, &decoded, Some(cache))
+    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
+        verify_heap_operands(module, func_id, &decoded, Some(cache))
+    } else {
+        let num_upvalues = module
+            .function_meta(func_id)
+            .map_or(0, |m| m.num_upvalues);
+        if num_upvalues > 0 {
+            cache.set(func_id, UpvalDemands::default(), false);
+        }
+        Ok(UpvalDemands::default())
+    }
 }
 
 // @ref LLP 0007.012#23-per-module-upvaldemands-cache--sparse-bitset-dataflow-verifyrs-modules_rtrs — compact instruction-boundary index
@@ -452,27 +459,51 @@ struct BoundaryBlock {
     first_index: u32,
 }
 
+#[derive(Default)]
 struct InstructionBoundaries(Vec<BoundaryBlock>);
 
 impl InstructionBoundaries {
+    #[cfg(test)]
     fn new(byte_len: usize) -> Self {
-        Self(vec![BoundaryBlock::default(); byte_len.div_ceil(64)])
+        let mut out = Self::default();
+        out.reset(byte_len);
+        out
     }
 
+    fn reset(&mut self, byte_len: usize) {
+        let blocks = byte_len.div_ceil(64);
+        self.0.clear();
+        self.0.resize(blocks, BoundaryBlock::default());
+    }
+
+    #[inline(always)]
     fn insert(&mut self, pc: usize, index: u32) {
-        let block = &mut self.0[pc / 64];
+        let block = &mut self.0[pc >> 6];
         if block.starts == 0 {
             block.first_index = index;
         }
-        block.starts |= 1u64 << (pc % 64);
+        block.starts |= 1u64 << (pc & 63);
     }
 
+    #[inline(always)]
     fn index(&self, pc: usize) -> Option<usize> {
-        let block = self.0[pc / 64];
-        let bit = 1u64 << (pc % 64);
+        let block = self.0[pc >> 6];
+        let bit = 1u64 << (pc & 63);
         (block.starts & bit != 0)
             .then(|| (block.first_index + (block.starts & (bit - 1)).count_ones()) as usize)
     }
+}
+
+#[derive(Default)]
+struct StructScratch {
+    boundaries: InstructionBoundaries,
+    jumps: Vec<(usize, isize)>,
+    inst_pcs: Vec<u32>,
+}
+
+std::thread_local! {
+    static STRUCT_SCRATCH: std::cell::RefCell<StructScratch> =
+        std::cell::RefCell::new(StructScratch::default());
 }
 
 struct DecodedFunction {
@@ -491,12 +522,16 @@ struct DecodedFunction {
 // @ref LLP 0007.012#2.3 — Both passes need the opcode and length.
 // Pass 1 checks a prefix of consecutive register bytes, then the remaining
 // operands in wire order. Opcode-specific checks still see every immediate.
+const SPEC_NEEDS_TYPES: u8 = 1;
+const SPEC_EXTRA_CHECK: u8 = 2;
+
 #[derive(Clone, Copy)]
 struct VerifySpec {
     op: Opcode,
     byte_len: u8,
     registers: u8,
     count: u8,
+    flags: u8,
     checks: [(OperandKind, u8); 2],
 }
 
@@ -509,11 +544,42 @@ static VERIFY_SPECS: [Option<VerifySpec>; 256] = {
         let Some(spec) = crate::spec::spec_for_byte(byte) else {
             continue;
         };
+        let mut flags = 0u8;
+        if matches!(
+            spec.op,
+            Opcode::PutOwnBySlot
+                | Opcode::NewCell
+                | Opcode::LoadCell
+                | Opcode::StoreCell
+                | Opcode::GetUpval
+                | Opcode::GetUpvals
+                | Opcode::NewClosure
+                | Opcode::NewClosure8
+                | Opcode::NewClosure1
+                | Opcode::NewClosure1_8
+                | Opcode::SetClosureUpval
+        ) {
+            flags |= SPEC_NEEDS_TYPES;
+        }
+        if matches!(
+            spec.op,
+            Opcode::GetUpvals
+                | Opcode::JTypeOf
+                | Opcode::JTypeOf8
+                | Opcode::ThrowError
+                | Opcode::ThrowError8
+                | Opcode::IterClose
+                | Opcode::DefineOwn
+                | Opcode::CallBuiltin
+        ) {
+            flags |= SPEC_EXTRA_CHECK;
+        }
         let mut plan = VerifySpec {
             op: spec.op,
             byte_len: spec.byte_len,
             registers: 0,
             count: 0,
+            flags,
             checks: [(OperandKind::U8, 0); 2],
         };
         let mut j = 0;
@@ -551,6 +617,46 @@ fn verify_function_structure(
     module: &ModuleView<'_>,
     func_id: u32,
 ) -> Result<DecodedFunction, VerifyError> {
+    if let Some(decoded) = verify_function_structure_opt(module, func_id)? {
+        Ok(decoded)
+    } else {
+        let meta = module
+            .function_meta(func_id)
+            .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
+        Ok(DecodedFunction {
+            num_regs: meta.num_regs as usize,
+            num_upvalues: meta.num_upvalues,
+            needs_type_analysis: false,
+            has_jumps: false,
+            num_leaders: 0,
+            inst_pcs: Vec::new(),
+            boundaries: InstructionBoundaries::default(),
+            leader_id: Vec::new(),
+            closure_targets: Vec::new(),
+            handlers: Vec::new(),
+        })
+    }
+}
+
+fn verify_function_structure_opt(
+    module: &ModuleView<'_>,
+    func_id: u32,
+) -> Result<Option<DecodedFunction>, VerifyError> {
+    STRUCT_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            verify_function_structure_with_scratch(module, func_id, &mut guard)
+        } else {
+            let mut local = StructScratch::default();
+            verify_function_structure_with_scratch(module, func_id, &mut local)
+        }
+    })
+}
+
+fn verify_function_structure_with_scratch(
+    module: &ModuleView<'_>,
+    func_id: u32,
+    scratch: &mut StructScratch,
+) -> Result<Option<DecodedFunction>, VerifyError> {
     let meta = module
         .function_meta(func_id)
         .ok_or_else(|| VerifyError::new("func.id", format!("bad function id {func_id}")))?;
@@ -600,11 +706,14 @@ fn verify_function_structure(
         return Err(VerifyError::new("func.empty", "empty function code"));
     }
 
-    // Pass 1: record valid instruction boundaries and verify operands.
-    let mut boundaries = InstructionBoundaries::new(code.len());
-    let mut inst_pcs: Vec<u32> = Vec::with_capacity(code.len() / 3 + 1);
+    // Pass 1: record valid instruction boundaries and verify operands in reusable scratch.
+    scratch.boundaries.reset(code.len());
+    scratch.inst_pcs.clear();
+    scratch.jumps.clear();
+    let boundaries = &mut scratch.boundaries;
+    let inst_pcs = &mut scratch.inst_pcs;
+    let jumps = &mut scratch.jumps;
     let mut closure_targets = Vec::new();
-    let mut jumps: Vec<(usize, isize)> = Vec::new();
     let mut pc = 0usize;
     let mut last_op = Opcode::RetUndef;
     let mut needs_type_analysis = false;
@@ -635,8 +744,23 @@ fn verify_function_structure(
         }
         let ins = &code[pc..pc + len];
         // @ref LLP 0005.002#step-1--const-rust-isa-descriptor-table--unified-decodeencode-in-cratesibex-bc — spec-driven Pass 1 bounds checks
-        for &r in &ins[1..1 + spec.registers as usize] {
-            chk_reg(r, pc)?;
+        match spec.registers {
+            0 => {}
+            1 => chk_reg(ins[1], pc)?,
+            2 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+            }
+            3 => {
+                chk_reg(ins[1], pc)?;
+                chk_reg(ins[2], pc)?;
+                chk_reg(ins[3], pc)?;
+            }
+            n => {
+                for &r in &ins[1..1 + n as usize] {
+                    chk_reg(r, pc)?;
+                }
+            }
         }
         for &(kind, offset) in &spec.checks[..spec.count as usize] {
             let off = offset as usize;
@@ -805,92 +929,79 @@ fn verify_function_structure(
                 | OperandKind::I32 => {}
             }
         }
-        // Extra immediate / range validation for fused opcodes.
-        match op {
-            Opcode::GetUpvals => {
-                let dst = ins[1] as usize;
-                let start = ins[2] as usize;
-                let count = ins[3] as usize;
-                if count == 0 || dst + count > nr {
-                    return Err(VerifyError::new(
-                        "inst.reg",
-                        format!("fn {func_id} pc {pc}: GetUpvals dst range overflows num_regs {nr}"),
-                    ));
-                }
-                if start + count > 255 || start + count > meta.num_upvalues as usize {
-                    return Err(VerifyError::new(
-                        "inst.upval",
-                        format!("fn {func_id} pc {pc}: GetUpvals overflows num_upvalues"),
-                    ));
-                }
-            }
-            Opcode::JTypeOf | Opcode::JTypeOf8 => {
-                let tag = ins[2] & !TYPEOF_TAG_NEGATE;
-                if tag > TYPEOF_TAG_IS_OBJECT {
-                    return Err(VerifyError::new(
-                        "inst.imm",
-                        format!("fn {func_id} pc {pc}: invalid JTypeOf tag {}", ins[2]),
-                    ));
-                }
-            }
-            Opcode::ThrowError | Opcode::ThrowError8 => {
-                if ins[1] >= ERROR_KIND_COUNT {
-                    return Err(VerifyError::new(
-                        "inst.imm",
-                        format!("fn {func_id} pc {pc}: invalid ThrowError kind {}", ins[1]),
-                    ));
-                }
-            }
-            Opcode::IterClose => {
-                if ins[2] > 1 {
-                    return Err(VerifyError::new(
-                        "inst.imm",
-                        format!("fn {func_id} pc {pc}: invalid IterClose flags {}", ins[2]),
-                    ));
-                }
-            }
-            Opcode::DefineOwn => {
-                let flags = ins[4];
-                if flags >= DEFINE_FLAGS_END || (flags & DEFINE_KIND_MASK) == 3 {
-                    return Err(VerifyError::new(
-                        "inst.imm",
-                        format!("fn {func_id} pc {pc}: invalid DefineOwn flags {flags}"),
-                    ));
-                }
-            }
-            _ => {}
-        }
         // @ref LLP 0007.011#23-sound-bytecode-verifier-fast-path--flat-dataflow-storage-cratesibex-bcsrcverifyrs — skip dataflow on pure leaf functions
-        if matches!(
-            op,
-            Opcode::PutOwnBySlot
-                | Opcode::NewCell
-                | Opcode::LoadCell
-                | Opcode::StoreCell
-                | Opcode::GetUpval
-                | Opcode::GetUpvals
-                | Opcode::NewClosure
-                | Opcode::NewClosure0
-                | Opcode::NewClosure0_8
-                | Opcode::NewClosure8
-                | Opcode::NewClosure1
-                | Opcode::NewClosure1_8
-                | Opcode::SetClosureUpval
-        ) {
+        if (spec.flags & SPEC_NEEDS_TYPES) != 0 {
             needs_type_analysis = true;
         }
-        // @ref LLP 0015#6-phased-execution-plan — Pass-1 CallBuiltin (bid, argc) allowlist across all decoded instructions
-        if op == Opcode::CallBuiltin {
-            let bid = rd_u16(ins, 2);
-            let argc = ins[5];
-            if !is_allowed_call_builtin(bid, argc) {
-                return Err(VerifyError::new(
-                    "inst.forbidden_builtin",
-                    format!("fn {func_id} pc {pc}: forbidden CallBuiltin id {bid} argc {argc}"),
-                ));
-            }
-            if bid == 405 {
-                needs_type_analysis = true;
+        // Extra immediate / range validation for fused opcodes and CallBuiltin allowlist.
+        if (spec.flags & SPEC_EXTRA_CHECK) != 0 {
+            match op {
+                Opcode::GetUpvals => {
+                    let dst = ins[1] as usize;
+                    let start = ins[2] as usize;
+                    let count = ins[3] as usize;
+                    if count == 0 || dst + count > nr {
+                        return Err(VerifyError::new(
+                            "inst.reg",
+                            format!("fn {func_id} pc {pc}: GetUpvals dst range overflows num_regs {nr}"),
+                        ));
+                    }
+                    if start + count > 255 || start + count > meta.num_upvalues as usize {
+                        return Err(VerifyError::new(
+                            "inst.upval",
+                            format!("fn {func_id} pc {pc}: GetUpvals overflows num_upvalues"),
+                        ));
+                    }
+                }
+                Opcode::JTypeOf | Opcode::JTypeOf8 => {
+                    let tag = ins[2] & !TYPEOF_TAG_NEGATE;
+                    if tag > TYPEOF_TAG_IS_OBJECT {
+                        return Err(VerifyError::new(
+                            "inst.imm",
+                            format!("fn {func_id} pc {pc}: invalid JTypeOf tag {}", ins[2]),
+                        ));
+                    }
+                }
+                Opcode::ThrowError | Opcode::ThrowError8 => {
+                    if ins[1] >= ERROR_KIND_COUNT {
+                        return Err(VerifyError::new(
+                            "inst.imm",
+                            format!("fn {func_id} pc {pc}: invalid ThrowError kind {}", ins[1]),
+                        ));
+                    }
+                }
+                Opcode::IterClose => {
+                    if ins[2] > 1 {
+                        return Err(VerifyError::new(
+                            "inst.imm",
+                            format!("fn {func_id} pc {pc}: invalid IterClose flags {}", ins[2]),
+                        ));
+                    }
+                }
+                Opcode::DefineOwn => {
+                    let flags = ins[4];
+                    if flags >= DEFINE_FLAGS_END || (flags & DEFINE_KIND_MASK) == 3 {
+                        return Err(VerifyError::new(
+                            "inst.imm",
+                            format!("fn {func_id} pc {pc}: invalid DefineOwn flags {flags}"),
+                        ));
+                    }
+                }
+                // @ref LLP 0015#6-phased-execution-plan — Pass-1 CallBuiltin (bid, argc) allowlist across all decoded instructions
+                Opcode::CallBuiltin => {
+                    let bid = rd_u16(ins, 2);
+                    let argc = ins[5];
+                    if !is_allowed_call_builtin(bid, argc) {
+                        return Err(VerifyError::new(
+                            "inst.forbidden_builtin",
+                            format!("fn {func_id} pc {pc}: forbidden CallBuiltin id {bid} argc {argc}"),
+                        ));
+                    }
+                    if bid == 405 {
+                        needs_type_analysis = true;
+                    }
+                }
+                _ => {}
             }
         }
         last_op = op;
@@ -905,7 +1016,62 @@ fn verify_function_structure(
         ));
     }
 
-    let mut leader_id = vec![u32::MAX; inst_pcs.len()];
+    let has_jumps = !jumps.is_empty();
+    let has_exc = meta.exc_count != 0;
+
+    // Fast path: when Pass 4 type analysis is not needed, validate jump targets and exception
+    // handlers in place using scratch buffers with zero heap allocations.
+    if !needs_type_analysis {
+        for &(src, rel) in jumps.iter() {
+            let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
+                return Err(VerifyError::new(
+                    "inst.jump_target",
+                    format!("fn {func_id} pc {src}: invalid jump target"),
+                ));
+            };
+            if boundaries.index(tgt).is_none() {
+                return Err(VerifyError::new(
+                    "inst.jump_target",
+                    format!("fn {func_id} pc {src}: invalid jump target {tgt}"),
+                ));
+            }
+        }
+        if has_exc {
+            let raw_handlers = module
+                .function_handlers(func_id)
+                .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
+            for h in raw_handlers {
+                let s = h.try_start as usize;
+                let e = h.try_end as usize;
+                let hp = h.handler_pc as usize;
+                let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
+                let Some(exc_reg) = exc_reg_u8 else {
+                    return Err(VerifyError::new(
+                        "func.exc",
+                        "exception register out of bounds",
+                    ));
+                };
+                if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
+                    || boundaries.index(s).is_none()
+                    || (e < code.len() && boundaries.index(e).is_none())
+                    || boundaries.index(hp).is_none()
+                {
+                    return Err(VerifyError::new(
+                        "func.exc",
+                        "invalid exception handler offsets",
+                    ));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
+    let single_block = !has_jumps && !has_exc;
+    let mut leader_id = if single_block {
+        Vec::new()
+    } else {
+        vec![u32::MAX; inst_pcs.len()]
+    };
     let mut num_leaders = 0usize;
     let mut mark_leader = |idx: usize| {
         if leader_id[idx] == u32::MAX {
@@ -913,13 +1079,12 @@ fn verify_function_structure(
             num_leaders += 1;
         }
     };
-    if !inst_pcs.is_empty() {
+    if !single_block && !inst_pcs.is_empty() {
         mark_leader(0);
     }
 
     // Pass 2: verify every jump target lands on an instruction boundary.
-    let has_jumps = !jumps.is_empty();
-    for (src, rel) in jumps {
+    for &(src, rel) in jumps.iter() {
         let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
             return Err(VerifyError::new(
                 "inst.jump_target",
@@ -936,48 +1101,55 @@ fn verify_function_structure(
     }
 
     // Pass 3: verify exception handlers.
-    let raw_handlers = module
-        .function_handlers(func_id)
-        .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
-    let mut handlers = Vec::with_capacity(raw_handlers.len());
-    for h in raw_handlers {
-        let s = h.try_start as usize;
-        let e = h.try_end as usize;
-        let hp = h.handler_pc as usize;
-        let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
-        let Some(exc_reg) = exc_reg_u8 else {
-            return Err(VerifyError::new(
-                "func.exc",
-                "exception register out of bounds",
-            ));
-        };
-        if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
-            || boundaries.index(s).is_none()
-            || (e < code.len() && boundaries.index(e).is_none())
-            || boundaries.index(hp).is_none()
-        {
-            return Err(VerifyError::new(
-                "func.exc",
-                "invalid exception handler offsets",
-            ));
+    let mut handlers = Vec::new();
+    if has_exc {
+        let raw_handlers = module
+            .function_handlers(func_id)
+            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
+        handlers.reserve(raw_handlers.len());
+        for h in raw_handlers {
+            let s = h.try_start as usize;
+            let e = h.try_end as usize;
+            let hp = h.handler_pc as usize;
+            let exc_reg_u8 = u8::try_from(h.exc_reg).ok().filter(|&r| (r as usize) < nr);
+            let Some(exc_reg) = exc_reg_u8 else {
+                return Err(VerifyError::new(
+                    "func.exc",
+                    "exception register out of bounds",
+                ));
+            };
+            if !check_exc_handler_bounds(s, e, hp, code.len(), exc_reg, nr)
+                || boundaries.index(s).is_none()
+                || (e < code.len() && boundaries.index(e).is_none())
+                || boundaries.index(hp).is_none()
+            {
+                return Err(VerifyError::new(
+                    "func.exc",
+                    "invalid exception handler offsets",
+                ));
+            }
+            let hidx = boundaries.index(hp).unwrap();
+            mark_leader(hidx);
+            handlers.push((s, e, hidx, exc_reg));
         }
-        let hidx = boundaries.index(hp).unwrap();
-        mark_leader(hidx);
-        handlers.push((s, e, hidx, exc_reg));
     }
 
-    Ok(DecodedFunction {
+    Ok(Some(DecodedFunction {
         num_regs: nr,
         num_upvalues: meta.num_upvalues,
         needs_type_analysis,
         has_jumps,
         num_leaders,
-        inst_pcs,
-        boundaries,
+        inst_pcs: inst_pcs.clone(),
+        boundaries: if single_block {
+            InstructionBoundaries::default()
+        } else {
+            InstructionBoundaries(boundaries.0.clone())
+        },
         leader_id,
         closure_targets,
         handlers,
-    })
+    }))
 }
 
 
