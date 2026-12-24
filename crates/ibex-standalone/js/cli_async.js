@@ -354,7 +354,7 @@ export function init(host, handle) {
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
     const enqueue = enqueueMicrotask = globalThis.queueMicrotask;
-    const {queueMicrotask} = Object.freeze({
+    const {queueMicrotask} = {
       queueMicrotask(callback) {
         validate(callback,"callback");
         if (enabled && ctx.standalone && !hooks.size && !domains.link) return queueTracked(callback);
@@ -365,12 +365,12 @@ export function init(host, handle) {
           try { run(); } catch (err) { ctx.uncaught(err); }
         } : () => { run(); });
       },
-    });
+    };
     // Outside an async context the VM queues a plain function as it is. The
     // second argument here installs what the wrapper above does on a throw.
     if (host.leaf && ctx.standalone) host.asyncContext(undefined,err => { ctx.uncaught(err); });
-    globalThis.queueMicrotask = host.leaf && ctx.standalone ?
-      host.leaf(queueMicrotask,"queueMicrotask","queueMicrotask") : queueMicrotask;
+    globalThis.queueMicrotask = Object.freeze(host.leaf && ctx.standalone ?
+      host.leaf(queueMicrotask,"queueMicrotask","queueMicrotask") : queueMicrotask);
   }
 
   // @ref LLP 0019.003#43-async-context — synchronous crypto jobs have
