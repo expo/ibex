@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — .ibc wire format and lazy per-function verification
 
+pub mod bundle;
 mod compact;
 pub mod decode;
 pub mod disasm;
@@ -158,6 +159,7 @@ pub const fn laser_bc_stage1_active() -> bool {
     cfg!(all(feature = "laser-bc-stage1", not(miri)))
 }
 
+pub use bundle::{IBXB_HEADER_SIZE, IBXB_MAGIC, IBXB_VERSION, decode_ibxb, encode_ibxb};
 pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
