@@ -8,6 +8,7 @@ use ibex_aot::program::flow::{Checkpoint, Flow, Phase};
 use ibex_aot::program::{CallSite, Program};
 use std::collections::VecDeque;
 
+mod contracts;
 mod ssa;
 
 const PLAN: usize = 21;
@@ -220,8 +221,35 @@ pub fn validate(
                 if !agrees(&row[8..16], pending.roots) || pending.resume != inst.pc + inst.len {
                     return Err(error("pending continuation"));
                 }
+                let dst = pending
+                    .call
+                    .as_ref()
+                    .ok_or_else(|| error("pending destination"))?
+                    .site
+                    .dst;
+                // In the ordinary frame the VM has already written dst.
+                // All other live values must still be in the saved frame.
+                let returned = flow
+                    .frame(Checkpoint {
+                        index: i,
+                        phase: Phase::Returned,
+                    })
+                    .ok_or_else(|| error("returned state"))?;
+                for &(r, v) in &returned.slots {
+                    if r == dst {
+                        if v.origin != ibex_aot::program::flow::Origin::Operation(inst.pc) {
+                            return Err(error("old destination after return"));
+                        }
+                    } else if !pending.slots.contains(&(r, v)) {
+                        return Err(error("missing saved value"));
+                    }
+                }
                 stats.calls += 1;
-                (1, inst.pc + inst.len, Phase::Returned)
+                (
+                    1 | (u32::from(dst) << 8),
+                    inst.pc + inst.len,
+                    Phase::Returned,
+                )
             } else {
                 if row[16] != 0 || row[17] != 0 {
                     return Err(error("unexpected continuation"));

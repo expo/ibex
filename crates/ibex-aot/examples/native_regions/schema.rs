@@ -4,7 +4,7 @@ use ibex_aot::{
     PgoFeedback,
     analyze::{
         DecodedOp::{self, *},
-        op_normal_succs,
+        FuncAnalysis, op_normal_succs,
     },
     pgo_feedback::ValueFeedback as V,
     program::{CallSite, Effects, Program},
@@ -26,6 +26,7 @@ const EFFECT: u32 = 16;
 pub struct Schema {
     pub sites: Vec<[u32; 7]>,
     pub args: Vec<u32>,
+    pub votes: Vec<[u32; 9]>,
     pub slots: usize,
     pub links: usize,
 }
@@ -85,6 +86,23 @@ fn hypothesis(op: DecodedOp, hint: Option<&V>) -> u32 {
     }
 }
 
+// Repeated uses inside a block refer directly to the defining name.
+// Flow::blocks independently determines the expected output offsets.
+pub fn parameters(f: &FuncAnalysis, i: usize) -> usize {
+    if i == 0
+        || f.cfg_label_pcs.contains(&f.insts[i].pc)
+        || f.insts[i - 1].op.jump_target().is_some()
+        || matches!(
+            f.insts[i - 1].op,
+            Ret(_) | RetUndef | Throw(_) | ThrowError { .. }
+        )
+    {
+        f.live_in[i].iter().count()
+    } else {
+        0
+    }
+}
+
 impl Schema {
     pub fn from_program(
         p: &Program,
@@ -95,6 +113,7 @@ impl Schema {
         let mut graph = Self {
             sites: vec![[0; 7]],
             args: vec![],
+            votes: vec![],
             slots: p.bodies.len() + 2,
             links: 0,
         };
@@ -119,7 +138,7 @@ impl Schema {
                 }
                 let hint = feedback.and_then(|u| u.values.get(&(f.fn_id, inst.pc as u32)));
                 let first = graph.args.len();
-                graph.slots += f.live_in[i].iter().count()
+                graph.slots += parameters(f, i)
                     + info.defs.iter().count()
                     + usize::from(matches!(op, IterNext { .. }));
                 for j in op_normal_succs(op, i, f.insts.len(), &f.pc_to_idx)
@@ -159,6 +178,6 @@ impl Schema {
         Ok(graph)
     }
     pub fn words(&self) -> usize {
-        self.sites.len() * 10 + self.slots * 3 + self.links * 2
+        self.sites.len() * 10 + self.slots * 4 + self.links * 4
     }
 }
