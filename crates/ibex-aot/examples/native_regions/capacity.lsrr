@@ -5,7 +5,7 @@ record Step:
 	kind, first, second, child, regs: u32
 
 record Room:
-	ticks, frames, slots, normal: u32
+	cost, frames, slots, normal: u32
 
 // Saturation means reject the region, never grant that much credit.
 const LIMIT = 1073741824
@@ -19,33 +19,59 @@ fn larger(a: u32, b: u32) -> u32:
 	return a if a > b else b
 
 fn stop_room() -> Room:
-	return Room(ticks: 0, frames: 0, slots: 0, normal: 0)
+	return Room(cost: 0, frames: 0, slots: 0, normal: 0)
 
 fn join_room(a: Room, b: Room) -> Room:
-	return Room(ticks: larger(a.ticks, b.ticks), frames: larger(a.frames, b.frames), slots: larger(a.slots, b.slots), normal: larger(a.normal, b.normal))
+	return Room(cost: larger(a.cost, b.cost), frames: larger(a.frames, b.frames), slots: larger(a.slots, b.slots), normal: larger(a.normal, b.normal))
 
 // normal is one plus the maximum cost of returning to the caller.
-// Zero means no successful return. Siblings reuse frames but add ticks.
-fn nest_room(child: Room, after: Room, regs: u32) -> Room:
-	var x = Room(ticks: cap_add(1, child.ticks), frames: cap_add(1, child.frames), slots: cap_add(regs, child.slots), normal: 0)
+// Zero means no successful return. Siblings reuse frames but add costs.
+// Run separately for ticks and bytes. A byte count has no call entry fee.
+// Keep a saturated returning bound unusable even when removing the bias.
+fn returning(normal: u32, entry: u32) -> u32:
+	if normal == 0: return 0
+	if normal >= LIMIT: return LIMIT
+	return cap_add(normal - 1, entry)
+
+fn nest_room(child: Room, after: Room, regs: u32, entry: u32) -> Room:
+	var x = Room(cost: cap_add(entry, child.cost), frames: cap_add(1, child.frames), slots: cap_add(regs, child.slots), normal: 0)
 	if child.normal != 0:
-		x.ticks = larger(x.ticks, cap_add(child.normal, after.ticks))
+		let used = returning(child.normal, entry)
+		x.cost = larger(x.cost, cap_add(used, after.cost))
 		x.frames = larger(x.frames, after.frames)
 		x.slots = larger(x.slots, after.slots)
-		if after.normal != 0: x.normal = cap_add(child.normal, after.normal)
+		if after.normal != 0: x.normal = cap_add(used, after.normal)
 	return x
 
-fn edge_room(i: u32, next: u32, row: u32, table: Room[]) -> Room:
+// @ref LLP 0037.000.001#25-select-children-before-entry — a declined
+// child stays outside the region. An admitted child can still exit early.
+fn select_room(child: Room, after: Room, regs: u32, entry: u32, selective: bool) -> Room:
+	if selective and child.normal == 0: return stop_room()
+	return nest_room(child, after, regs, entry)
+
+fn edge_room(i: u32, next: u32, row: u32, table: Room[], back: u32) -> Room:
 	if next == 0: return stop_room()
-	if next <= i: return Room(ticks: 1, frames: 0, slots: 0, normal: 0)
+	if next <= i: return Room(cost: back, frames: 0, slots: 0, normal: 0)
 	if row >= table.len or next >= table.len - row:
-		return Room(ticks: LIMIT, frames: LIMIT, slots: LIMIT, normal: 0)
+		return Room(cost: LIMIT, frames: LIMIT, slots: LIMIT, normal: 0)
 	return table[row + next]
+
+// @ref LLP 0037.000.001#24-bound-committed-allocations — check space before
+// entry, then advance only at the original allocation. Failure exits here.
+fn debit(x: Room, amount: u32) -> Room:
+	var out = x
+	out.cost = cap_add(x.cost, amount)
+	if x.normal != 0: out.normal = cap_add(x.normal, amount)
+	return out
 
 // Cutting the call depth makes recursive groups finite. At depth zero
 // the next call leaves before dispatch. A nonreturning child terminates
-// this region too. Never drop its cost or run its normal continuation.
-pub fn capacity(steps: Step[], levels: u32, edit table: Room[]) -> bool:
+// this region too. Either decline it before entry or include its full cost.
+// Resource 0 is the original graph. Resources 1 (ticks) and 2 (nursery
+// bytes) admit non-nullish checks, cells and a single packed rest argument.
+pub fn capacity(steps: Step[], levels: u32, resource: u32, selective: bool, edit table: Room[]) -> bool:
+	if resource > 2 or (selective and resource == 0): return false
+	let unit = 0 if resource == 2 else 1
 	let n = steps.len
 	if n < 2 or n > 1048576 or levels == 0 or levels > 8: return false
 	if table.len != n * levels: return false
@@ -57,11 +83,22 @@ pub fn capacity(steps: Step[], levels: u32, edit table: Room[]) -> bool:
 			let i = n - offset
 			if i >= n or i >= table.len - row: return false
 			let s = steps[i]
-			if s.first >= n or s.second >= n or s.child >= n or s.kind > 3: return false
+			if s.first >= n or s.second >= n or s.child >= n or s.kind > 8: return false
 			var x = stop_room()
+			if s.kind >= 4:
+				// Tags 7 and 8 are the successful no-effect branches of
+				// a verified intrinsic lookup and a cached instanceof test.
+				if s.kind >= 7 and not selective: return false
+				if resource == 0 or s.first != i + 1 or s.second != 0 or s.child != 0 or s.regs != 0: return false
+				let after = edge_room(i, s.first, row, table, unit)
+				var amount: u32 = 0
+				if resource == 2:
+					if s.kind == 5: amount = 16
+					if s.kind == 6: amount = 48
+				x = debit(after, amount)
 			if s.kind == 1:
-				let a = edge_room(i, s.first, row, table)
-				let b = edge_room(i, s.second, row, table)
+				let a = edge_room(i, s.first, row, table, unit)
+				let b = edge_room(i, s.second, row, table, unit)
 				x = join_room(a, b)
 			if s.kind == 2:
 				x.normal = 1
@@ -70,8 +107,8 @@ pub fn capacity(steps: Step[], levels: u32, edit table: Room[]) -> bool:
 				if level != 0:
 					if row < n or row - n + s.child >= table.len: return false
 					let child = table[row - n + s.child]
-					let after = edge_room(i, s.first, row, table)
-					x = nest_room(child, after, s.regs)
+					let after = edge_room(i, s.first, row, table, unit)
+					x = select_room(child, after, s.regs, unit, selective)
 			table[row + i] = x
 	return true
 
@@ -88,12 +125,12 @@ law shared_capacity(a: u32, b: u32, room: u32):
 
 law normal_suffix(grant: u32, inside: u32, normal: u32, spent: u32, tail: u32):
 	var child: Room
-	child.ticks = inside
+	child.cost = inside
 	child.normal = normal
 	var after: Room
-	after.ticks = tail
-	let room = nest_room(child, after, 0)
-	if room.ticks < LIMIT and grant > room.ticks:
+	after.cost = tail
+	let room = nest_room(child, after, 0, 1)
+	if room.cost < LIMIT and grant > room.cost:
 		assert grant > 1 and grant - 1 > inside
 		if spent < normal:
 			assert grant - 1 > spent
@@ -101,13 +138,58 @@ law normal_suffix(grant: u32, inside: u32, normal: u32, spent: u32, tail: u32):
 
 law child_exit(ticks: u32, slots: u32, regs: u32, suffix: u32):
 	var child: Room
-	child.ticks = ticks
+	child.cost = ticks
 	child.slots = slots
 	var after: Room
-	after.ticks = suffix
+	after.cost = suffix
 	after.slots = suffix
 	after.normal = suffix
-	let room = nest_room(child, after, regs)
+	let room = nest_room(child, after, regs, 1)
 	assert room.normal == 0
-	assert room.ticks == cap_add(1, ticks)
+	assert room.cost == cap_add(1, ticks)
 	assert room.slots == cap_add(regs, slots)
+
+law committed_bytes(used: u32, charge: u32, available: u32):
+	if cap_add(used, charge) < LIMIT and cap_add(used, charge) <= available:
+		assert used <= available
+		assert charge <= available - used
+		assert available - used - charge == available - (used + charge)
+
+law reserve_siblings(prefix: u32, returning_cost: u32, used: u32, tail: u32):
+	var child: Room
+	child.cost = prefix
+	child.normal = returning_cost
+	var after: Room
+	after.cost = tail
+	let bound = nest_room(child, after, 0, 0)
+	assert bound.cost >= child.cost or bound.cost == LIMIT
+	if bound.cost < LIMIT and used < returning_cost:
+		assert used <= bound.cost
+		assert tail <= bound.cost - used
+
+law debit_exit(amount: u32, prior: u32):
+	var before: Room
+	before.cost = prior
+	let after = debit(before, amount)
+	assert after.normal == 0
+	assert after.cost == cap_add(prior, amount)
+
+law skip_before_entry(body: u32, continuation: u32, regs: u32, charge: u32):
+	var child: Room
+	child.cost = body
+	var after: Room
+	after.normal = continuation
+	let x = select_room(child, after, regs, charge, true)
+	assert x.cost == 0 and x.frames == 0 and x.slots == 0 and x.normal == 0
+
+law preserve_return(body: u32, normal: u32, continuation: u32, regs: u32, charge: u32):
+	var child: Room
+	child.cost = body
+	child.normal = normal
+	var after: Room
+	after.normal = continuation
+	let x = select_room(child, after, regs, charge, true)
+	let y = nest_room(child, after, regs, charge)
+	assert x.normal == y.normal
+	if normal != 0:
+		assert x.cost == y.cost and x.frames == y.frames and x.slots == y.slots
