@@ -21,6 +21,7 @@ use tokio::net::{TcpSocket, TcpStream, lookup_host};
 
 mod listener;
 mod mailbox;
+mod transport;
 pub(super) use mailbox::InTransit;
 use mailbox::Mailbox;
 #[cfg(unix)]
@@ -442,75 +443,6 @@ impl Transport {
             return Err(io::ErrorKind::Unsupported.into());
         }
         Ok(Self::Tcp(Arc::new(options.open().await?)))
-    }
-}
-
-impl AsyncRead for Transport {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        loop {
-            let result = match &*self {
-                Self::Tcp(s) => {
-                    ready!(s.poll_read_ready(cx))?;
-                    s.try_read_buf(buf)
-                }
-                #[cfg(unix)]
-                Self::Unix(s) => {
-                    ready!(s.poll_read_ready(cx))?;
-                    s.try_read_buf(buf)
-                }
-            };
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result.map(|_| ())),
-            }
-        }
-    }
-}
-
-impl AsyncWrite for Transport {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            let result = match &*self {
-                Self::Tcp(s) => {
-                    ready!(s.poll_write_ready(cx))?;
-                    s.try_write(buf)
-                }
-                #[cfg(unix)]
-                Self::Unix(s) => {
-                    ready!(s.poll_write_ready(cx))?;
-                    s.try_write(buf)
-                }
-            };
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
-            }
-        }
-    }
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let socket = match &*self {
-            Self::Tcp(s) => SockRef::from(&**s),
-            #[cfg(unix)]
-            Self::Unix(s) => SockRef::from(&**s),
-        };
-        // @ref LLP 0019.003#51-duplex-tcp — a peer may fully disconnect after
-        // EOF, before the automatic write half-close. Node finishes normally
-        // on ENOTCONN here. Keep errors from actual writes observable.
-        Poll::Ready(match socket.shutdown(Shutdown::Write) {
-            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
-            result => result,
-        })
     }
 }
 
