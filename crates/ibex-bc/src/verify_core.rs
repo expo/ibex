@@ -470,7 +470,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 568u16 && argc == 1u8)
     || (bid == 570u16 && argc == 1u8)
     || (bid == 571u16 && argc == 3u8)
-    || (bid == 572u16 && (argc == 2u8 || argc == 3u8))
+    || (bid == 572u16 && argc >= 1u8 && argc <= 3u8)
     || (bid == 574u16 && argc == 2u8)
     || (bid == 575u16 && argc == 2u8)
     || ((bid == 586u16 || bid == 587u16 || bid == 590u16 || bid == 592u16 || bid == 594u16 || bid == 595u16) && argc == 1u8)
@@ -535,7 +535,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         568 => argc == 1,              // ForInKeys
         570 => argc == 1,              // HardenExportGraph
         571 => argc == 3,              // CreateDataProperty
-        572 => argc == 2 || argc == 3, // AwaitPromiseThen
+        572 => argc >= 1 && argc <= 3, // AwaitPromiseThen
         574 => argc == 2,              // CopyDataProperties
         575 => argc == 2,              // IterRest
         586 | 587 | 590 | 592 | 594 | 595 => argc == 1, // declarations, reads, delete, arguments

@@ -24,6 +24,7 @@ members = [
     "crates/ibex-verify",
     "crates/ibex-standalone",
     "crates/ibex-standalone-aot-rt",
+    "bench/mobile-size",
 ]
 exclude = ["bench/real-embed-bench", "bench/go-vs-ibx/track2"]
 

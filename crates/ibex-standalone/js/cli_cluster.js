@@ -254,6 +254,9 @@ export function init(host, handle) {
     }
     Worker.prototype.disconnect = function() { stop(false,false); return this; };
     Worker.prototype.destroy = function() { stop(false,true); };
+    // @ref LLP 0019.003#5-http-server — the primary can exit before the
+    // worker hears of it. Its disconnect event follows a failed send.
+    function tell(act, fields) { send(proc,act,fields,undefined,() => {}); }
     proc.once("disconnect", () => {
       worker.emit("disconnect");
       if (!worker.exitedAfterDisconnect) proc.exit(0);
@@ -282,7 +285,7 @@ export function init(host, handle) {
         // answers at once and reserves a place.
         if (accepted && entry.tcp) entry.inFlight = true;
         else if (accepted && entry.server.maxConnections != null) entry.reserve();
-        else send(proc,"ack",{id,key,accepted});
+        else tell("ack",{id,key,accepted});
       }
     });
     ctx.clusterListen = (server, transport, options, ready) => {
@@ -309,7 +312,7 @@ export function init(host, handle) {
         if (!slots.size) indexes.delete(base);
         server.off("listening", bound);
         server.off("close", release);
-        if (proc.connected) send(proc,"close",{id,key});
+        if (proc.connected) tell("close",{id,key});
       }
       let reserved = 0, expiry;
       function full() {
@@ -322,7 +325,7 @@ export function init(host, handle) {
         clearTimeout(expiry);
         expiry = setTimeout(() => { reserved = 0; capacity(false); },1000);
         expiry.unref();
-        send(proc,"ack",{id,key,accepted:true,busy:entry.busy = full()});
+        tell("ack",{id,key,accepted:true,busy:entry.busy = full()});
       }
       function counted() {
         if (!reserved) return;
@@ -333,7 +336,7 @@ export function init(host, handle) {
         if (!server.listening || !proc.connected || entry.direct) return;
         if (entry.inFlight && !accepted) return;
         const busy = full();
-        if (entry.inFlight || entry.busy !== busy) send(proc,"ack",{id,key,accepted:true,busy});
+        if (entry.inFlight || entry.busy !== busy) tell("ack",{id,key,accepted:true,busy});
         entry.inFlight = false;
         entry.busy = busy;
       }

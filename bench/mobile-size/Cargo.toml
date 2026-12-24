@@ -1,0 +1,19 @@
+[package]
+name = "ibex-mobile-size"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doc = false
+
+[features]
+# What a phone host turns on. Only `scripts/mobile-size.sh` asks for it. As a default, Cargo would
+# also build `ibex3` and the workspace tests with these features.
+phone = ["ibex-vm/web-apis", "ibex-vm/host-time-zone"]
+
+[dependencies]
+ibex-seam = { path = "../../crates/ibex-seam" }
+ibex-vm = { path = "../../crates/ibex-vm" }
