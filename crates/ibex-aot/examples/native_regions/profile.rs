@@ -1,4 +1,4 @@
-//! @ref LLP 0037.000.001#compile-connected-regions — aggregate completed direct calls by live position.
+//! @ref LLP 0037.000.001#compile-connected-regions — aggregate completed calls by live position.
 //! Feedback proposes contracts only for the predicted branch. Arity, receiver,
 //! closure identity and module still have to be established on every execution.
 use crate::input::Input;

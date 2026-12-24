@@ -153,6 +153,11 @@ fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], sl
 		if n.leader != 0:
 			clear(edit value)
 			if not bind(slots[n.first..<n.defs], edit value): return false
+		// Keep the evaluated receiver even when the method overwrites
+		// its register. A getter may invalidate every location.
+		if (op.flags & LOOKUP) != 0:
+			if (op.flags & CALL) == 0 or source(value, op.base) == 0: return false
+			if (s.tags & EFFECT) == 0 or s.writes != ALL_LOCATIONS: return false
 		// Calls read their operands before replacing the destination.
 		let old = source(value, s.operand) if (s.tags & ITER) != 0 else 0
 		if (s.tags & RETURN) != 0:

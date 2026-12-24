@@ -266,9 +266,13 @@ fn observed_case(body: &str) -> (Vec<u8>, Program, Input, String, String) {
 }
 
 fn observed_call(body: &str, arg: &str) -> (Vec<u8>, Program, Input, String, String) {
+    observed_invocation(body, &format!("return f({arg});"))
+}
+
+fn observed_invocation(body: &str, invoke: &str) -> (Vec<u8>, Program, Input, String, String) {
     let ibc = compile_source(
         &format!(
-            "function invoke(f, x) {{ return f({arg}); }}
+            "function invoke(f, x) {{ {invoke} }}
                   function target(x) {{ {body} }}
                   const pair = [invoke,target];"
         ),
@@ -426,5 +430,51 @@ fn require_the_whole_inferred_union_after_a_split() {
     for wrong in [0, u32::from(V::NUMBER), crate::schema::ANY] {
         reply[at..at + 4].copy_from_slice(&wrong.to_le_bytes());
         assert!(check(&reply).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn method_uses_the_resolved_callee_and_invalidates_prior_reads() {
+    for (args, kinds) in [("", ""), ("x", " number"), ("x,x", " number number")] {
+        let body =
+            format!("let before = f.n; let value = f.run({args}); return before + f.n + value;");
+        let (ibc, p, mut input, magic, edge) = observed_invocation("return x", &body);
+        let (i, op) = input
+            .ops
+            .iter()
+            .enumerate()
+            .find(|(_, op)| op.callee != 0)
+            .unwrap();
+        let caller = &p.bodies[op.owner - 1];
+        let site = CallSite::at(&caller.insts[caller.pc_to_idx[&op.pc]]).unwrap();
+        assert_eq!(site.receiver, Some(op.base));
+        assert_eq!(site.lookup.unwrap().0, op.key);
+        assert_eq!(site.args.len(), kinds.split_ascii_whitespace().count());
+        assert_eq!(op.writes, ibex_aot::program::Locations::ALL);
+        assert_eq!(effects(&input)[op.callee], 0);
+        let data = format!("{magic}\n{edge} 900 ?{kinds}");
+        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data).unwrap();
+        let request = input.encode(&ibc);
+        let mut bytes = worker(&request, true);
+        let check = |plan: &[u8]| validate(&p, &input, &request, plan);
+        let stats = check(&bytes).unwrap();
+        assert_eq!(
+            (stats.methods, stats.predicted, stats.across_calls),
+            (1, 1, 0)
+        );
+        assert!(stats.reads >= 2);
+        let at = HEADER + 4 * (input.functions + PLAN * i);
+        assert_eq!((bytes[at + 64], bytes[at + 65]), (3, site.dst));
+        // The target is pure, but resolving it may call a getter. A direct
+        // call phase or a summary that erases that write is not valid.
+        for j in [at + 64, at + 72] {
+            bytes[j] ^= 2;
+            assert!(check(&bytes).is_err());
+            bytes[j] ^= 2;
+        }
+        let mut unsafe_lookup = request;
+        unsafe_lookup[HEADER + 4 * (29 * i + 7)] = 0;
+        worker(&unsafe_lookup, false);
     }
 }

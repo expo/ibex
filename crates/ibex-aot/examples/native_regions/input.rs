@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 pub const CALL: u32 = 1;
 pub const ENTRY: u32 = 2;
+const LOOKUP: u32 = 4;
 const CAP: usize = 1 << 20;
 
 #[derive(Default)]
@@ -47,9 +48,7 @@ impl Input {
             }
             let mut targets = vec![0; f.insts.len()];
             for edge in &summary.calls {
-                if edge.site.target.is_some()
-                    && let Some(p) = edge.prediction
-                {
+                if let Some(p) = edge.prediction {
                     let target = p.id() as usize;
                     let flags = program.bodies[target].meta.flags;
                     if flags & (FUNC_FLAG_ASYNC | FUNC_FLAG_GENERATOR | FUNC_FLAG_CLASS_CTOR) == 0 {
@@ -74,7 +73,7 @@ impl Input {
                     }
                 }
                 // A proposal is conditional on a live own-data check for each
-                // GetById and a closure guard for each predicted direct call.
+                // GetById and a closure guard for each predicted call.
                 // Misses discard the proposal, including in nested callees.
                 let (reads, receiver, key, dst) = match inst.op {
                     GetById { obj, atom, dst, .. } => {
@@ -83,7 +82,17 @@ impl Input {
                     LoadCell { cell, dst } => (Locations::CAPTURES, cell, 0, dst),
                     _ => (0, 0, 0, 0),
                 };
-                let writes = if reads != 0 || targets[i] != 0 {
+                // @ref LLP 0037.000.001#15-check-method-targets-after-lookup — retain getter effects.
+                // A prediction on a method applies only to the actual
+                // function after property resolution. Keep all lookup
+                // effects even for a callee with an empty write set.
+                let (receiver, key, lookup) = match inst.op {
+                    CallProp0 { obj, atom, .. }
+                    | CallProp1 { obj, atom, .. }
+                    | CallProp2 { obj, atom, .. } => (obj, atom, LOOKUP),
+                    _ => (receiver, key, 0),
+                };
+                let writes = if reads != 0 || (targets[i] != 0 && lookup == 0) {
                     0
                 } else {
                     Effects::of(inst).0.writes
@@ -104,7 +113,9 @@ impl Input {
                     base: receiver,
                     key,
                     dst: call.unwrap_or(dst),
-                    flags: (u32::from(call.is_some()) * CALL) | (u32::from(i == 0) * ENTRY),
+                    flags: lookup
+                        | (u32::from(call.is_some()) * CALL)
+                        | (u32::from(i == 0) * ENTRY),
                     uses,
                     defs,
                 });
@@ -124,7 +135,7 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x04525849,
+            0x05525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,
