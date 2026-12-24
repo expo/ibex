@@ -83,7 +83,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
         // iter[Symbol.asyncIterator] = iter_self
         let sym = self.alloc()?;
-        self.get_global(sym, "Symbol")?;
+        self.get_global_prop(sym, "Symbol")?;
         let sym_ai = self.alloc()?;
         self.get_id(sym_ai, sym, "asyncIterator")?;
         let iter_self = self.alloc()?;
@@ -120,7 +120,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::SetClosureUpval, &[executor, 0, ag_state]);
                 self.emit(Opcode::SetClosureUpval, &[executor, 1, 0]);
                 self.emit(Opcode::SetClosureUpval, &[executor, 2, mode]);
-                self.get_global(base, "Promise")?;
+                self.get_global_prop(base, "Promise")?;
                 self.emit(Opcode::LoadUndef, &[base + 1]);
                 let res = self.alloc()?;
                 self.emit(Opcode::Construct, &[res, base, 1]);
@@ -497,7 +497,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.emit(Opcode::LoadNull, &[null]);
 
         let sym = self.alloc()?;
-        self.get_global(sym, "Symbol")?;
+        self.get_global_prop(sym, "Symbol")?;
         let sym_ai = self.alloc()?;
         self.get_id(sym_ai, sym, "asyncIterator")?;
         let method = self.alloc()?;
@@ -944,7 +944,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — ordinary returns share AsyncRun's synchronous completion inside the rejection handler.
     pub(crate) fn complete_async_return(&mut self, value: u8) -> Result<()> {
         let ctor = self.alloc()?;
-        self.get_global(ctor, "Promise")?;
+        self.get_global_prop(ctor, "Promise")?;
         let resolve = self.alloc()?;
         self.get_id(resolve, ctor, "resolve")?;
         let result = self.alloc()?;
@@ -992,7 +992,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::SetClosureUpval, &[executor, 0, 0]);
                 self.emit(Opcode::SetClosureUpval, &[executor, 1, state_cell]);
                 self.emit(Opcode::SetClosureUpval, &[executor, 2, val]);
-                self.get_global(base, "Promise")?;
+                self.get_global_prop(base, "Promise")?;
                 self.emit(Opcode::LoadUndef, &[base + 1]);
                 let res_pend = self.alloc()?;
                 self.emit(Opcode::Construct, &[res_pend, base, 1]);
@@ -1002,7 +1002,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.ir.handler(try_start, try_end, caught, exc);
                 self.release(after_value);
                 let p_ctor2 = self.alloc()?;
-                self.get_global(p_ctor2, "Promise")?;
+                self.get_global_prop(p_ctor2, "Promise")?;
                 let rej_fn = self.alloc()?;
                 self.get_id(rej_fn, p_ctor2, "reject")?;
                 let res_rej = self.alloc()?;

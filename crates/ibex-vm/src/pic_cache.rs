@@ -206,6 +206,22 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
 
 #[inline]
 pub(crate) fn record_mega_get_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::PicEntry) {
+    // `GetGlobalById` probes the same key, so skip global `PIC_ABSENT` and lexical-shadowed entries.
+    let g = vm.roots.intrinsics.global_obj;
+    if !g.is_null()
+        && e.shape_id
+            == unsafe { (*(vm.heap.ptr_to_raw(g) as *const ibex_heap::CellHeader)).extra }
+    {
+        let lexical = vm
+            .modules
+            .get(vm.state.cur_module_id as usize)
+            .and_then(|m| m.mod_str_atoms.get(mod_str_id as usize))
+            .copied()
+            .is_some_and(|a| a != u32::MAX && crate::classic::has_lexical(vm, a));
+        if lexical || (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT {
+            return;
+        }
+    }
     let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
     record_mega_get_key_impl(vm, mkey, e);
 }

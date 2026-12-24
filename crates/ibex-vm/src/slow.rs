@@ -921,6 +921,15 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
+    if let Some(res) = crate::classic::try_read_lexical(vm, atom) {
+        return match res {
+            Ok(v) => v.raw(),
+            Err(err) => {
+                set_throw(vm, err);
+                Value::UNDEFINED.raw()
+            }
+        };
+    }
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
         // @ref LLP 0019.003#63-script-contexts — a sandbox can supply

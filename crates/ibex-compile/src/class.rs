@@ -965,7 +965,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
-        self.get_global(reflect, "Reflect")?;
+        self.get_global_prop(reflect, "Reflect")?;
         let get_fn = self.alloc()?;
         self.get_id(get_fn, reflect, "get")?;
         self.call_registers(dst, get_fn, Some(reflect), &[target, key_reg, recv])?;
@@ -984,7 +984,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
-        self.get_global(reflect, "Reflect")?;
+        self.get_global_prop(reflect, "Reflect")?;
         let set_fn = self.alloc()?;
         self.get_id(set_fn, reflect, "set")?;
         let ign = self.alloc()?;
@@ -1012,7 +1012,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let key_reg = self.key_to_reg(key)?;
         let reflect = self.alloc()?;
-        self.get_global(reflect, "Reflect")?;
+        self.get_global_prop(reflect, "Reflect")?;
         let get_fn = self.alloc()?;
         self.get_id(get_fn, reflect, "get")?;
         let method = self.alloc()?;

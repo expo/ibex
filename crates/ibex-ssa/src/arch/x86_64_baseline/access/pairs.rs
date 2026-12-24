@@ -69,7 +69,7 @@ pub(in crate::arch) fn global_closure_id(vm: &Vm, module: u32, key: u32) -> Opti
 
 fn global_by_key(vm: &Vm, key: u32) -> Option<ibex_value::Value> {
     let global = vm.state.global_obj;
-    if key == u32::MAX || global.is_null() {
+    if key == u32::MAX || global.is_null() || vm.has_classic_lexical(key) {
         return None;
     }
     // SAFETY: the live global is rooted throughout compilation.

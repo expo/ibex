@@ -48,6 +48,51 @@ fn lexical(vm: &Vm, atom: u32) -> Option<(HeapPtr32, PropDesc)> {
     Some((env, own(vm, env, atom)?))
 }
 
+/// Returns `true` if `atom` is declared in the realm's classic-script lexical record.
+#[inline]
+pub(crate) fn has_lexical(vm: &Vm, atom: u32) -> bool {
+    lexical(vm, atom).is_some()
+}
+
+impl Vm {
+    /// Returns `true` if `atom` is declared in this realm's classic-script lexical record.
+    /// JIT/AOT global-by-name samplers must decline caching `globalThis` slots shadowed by a lexical.
+    ///
+    /// @ref LLP 0005.003#classic-scripts — classic-script lexical shadowing guard
+    #[inline]
+    pub fn has_classic_lexical(&self, atom: u32) -> bool {
+        has_lexical(self, atom)
+    }
+}
+
+pub(crate) fn try_read_lexical(vm: &mut Vm, atom: u32) -> Option<Result<Value, Value>> {
+    let (env, desc) = lexical(vm, atom)?;
+    if desc.attrs & PROP_CONFIGURABLE != 0 {
+        let name = vm.roots.atoms.get_str(atom);
+        return Some(Err(
+            vm.make_reference_error(&format!("Cannot access '{name}' before initialization")),
+        ));
+    }
+    Some(Ok(object::read_own_slot(vm, env, desc.slot)))
+}
+
+// @ref LLP 0005.003#classic-scripts — invalidate cached global reads when a lexical shadows globalThis
+fn bump_global_shape(vm: &mut Vm) {
+    let g = vm.roots.intrinsics.global_obj;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const CellHeader)).extra };
+    let new_sh = vm.shapes.bump_shape_version(sh);
+    unsafe {
+        (*(vm.heap.ptr_to_raw(g) as *mut ibex_heap::ObjectCell)).header.extra = new_sh;
+    }
+    vm.invalidate_dict_caches_for_shape(sh);
+}
+
+fn invalidate_global_mega_get(vm: &mut Vm) {
+    let g = vm.roots.intrinsics.global_obj;
+    let sh = unsafe { (*(vm.heap.ptr_to_raw(g) as *const CellHeader)).extra };
+    vm.invalidate_dict_caches_for_shape(sh);
+}
+
 pub(crate) fn sloppy_set_fast(
     vm: &mut Vm,
     receiver: Value,
@@ -121,7 +166,17 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
             entries.push((kind, atom));
         }
     }
+    let mut added_lexical = false;
+    let mut shadows_global = false;
     for (kind, atom) in entries {
+        if matches!(kind, b'l' | b'c') {
+            added_lexical = true;
+            // Installing a prior binding can trigger GC and relocate `global_obj`.
+            let global = Value::from_object(vm.roots.intrinsics.global_obj);
+            if !shadows_global && object::has_prop_by_atom(vm, global, atom) {
+                shadows_global = true;
+            }
+        }
         let (target, attrs) = match kind {
             // The configurable bit in this private record denotes the TDZ.
             // Initializing a binding clears it exactly once.
@@ -137,6 +192,12 @@ fn declare(vm: &mut Vm, source: Value) -> Result<Value, Value> {
         };
         object::put_own_prop_with_attrs(vm, target, atom, Value::UNDEFINED, attrs)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    if shadows_global {
+        bump_global_shape(vm);
+    } else if added_lexical {
+        // Clear any `PIC_ABSENT` cached by `globalThis.x` in `mega_get` without cloning a shape.
+        invalidate_global_mega_get(vm);
     }
     Ok(Value::UNDEFINED)
 }
