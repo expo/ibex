@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod module_bytes;
-pub use module_bytes::ModuleBytes;
+pub use module_bytes::{ModuleBytes, WeakModuleBytes};
 mod profile;
 pub use profile::RuntimeProfile;
 
@@ -421,6 +421,8 @@ impl Vm {
 
     /// Append a new `.ibc` module backed by [`ModuleBytes`] (owned or zero-copy external),
     /// activate it, and return its stable `module_id`.
+    ///
+    /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- zero-copy load_module_bytes_id
     pub fn load_module_bytes_id(&mut self, bytes: ModuleBytes) -> Result<u32, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
@@ -645,7 +647,9 @@ impl Vm {
             self.roots.obj_tmpl_slots[mid]
                 .get_mut(&tmpl_id)
                 .unwrap()[i] = sv;
-            if sv.is_pointer() {
+            if sv.as_ptr().is_some_and(|p| self.heap.is_nursery(p))
+                && self.roots.obj_tmpl_slots_young.last() != Some(&(mid as u32, tmpl_id))
+            {
                 self.roots.obj_tmpl_slots_young.push((mid as u32, tmpl_id));
             }
         }

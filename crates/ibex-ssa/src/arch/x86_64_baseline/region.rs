@@ -826,7 +826,7 @@ pub(super) mod tests {
         let mut vm = Vm::from_template(&tmpl, config()).unwrap();
         install_runtime_jit(&mut vm, CompileConfig::default(), 2);
         let lazy = |vm: &Vm| {
-            vm.roots.mod_strings[0]
+            vm.roots.mod_strings()[0]
                 .iter()
                 .filter(|p| p.is_null())
                 .count()

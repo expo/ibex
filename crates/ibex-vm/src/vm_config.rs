@@ -435,6 +435,13 @@ impl VmRoots {
 }
 
 impl VmRoots {
+    /// Read-only view of materialized per-module string handles (mutations must go through
+    /// `set_mod_string` so incremental minor-GC root tracking stays consistent).
+    #[inline]
+    pub fn mod_strings(&self) -> &[Vec<HeapPtr32>] {
+        &self.mod_strings
+    }
+
     #[inline]
     pub(crate) fn set_mod_string(&mut self, mid: usize, idx: usize, ptr: HeapPtr32) {
         let was_null = self.mod_strings[mid][idx].is_null();

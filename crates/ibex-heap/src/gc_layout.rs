@@ -176,12 +176,23 @@ impl super::Heap {
 
     /// Configure a proactive old-generation compaction floor for long-lived mobile/embedder heaps.
     ///
-    /// At allocation safepoints, once active old-gen occupancy reaches
+    /// At allocation safepoints (both small-cell nursery overflow and large-cell old-space
+    /// allocations), once active old-gen occupancy reaches
     /// `max(floor_bytes, 2 * last_compacted_live_bytes)`, `alloc_gc` triggers a major collection
     /// and releases retired semi-space pages instead of letting old space grow all the way to
-    /// `max_heap_bytes`. Passing `0` disables proactive compaction (default).
+    /// `max_heap_bytes`. Non-zero values are rounded up to 4 KiB pages (clamped to `old_space_size`);
+    /// passing `0` disables proactive compaction (default).
+    ///
+    /// @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc -- proactive old-gen compaction floor
     pub fn set_old_compact_floor(&mut self, floor_bytes: usize) {
-        let floor = (floor_bytes.min(self.old_space_size as usize) as u32) & !4095;
+        let floor = if floor_bytes == 0 {
+            0
+        } else {
+            (floor_bytes
+                .saturating_add(4095)
+                .min(self.old_space_size as usize) as u32)
+                & !4095
+        };
         self.old_compact_floor = floor;
         if floor == 0 {
             self.old_compact_target = 0;
@@ -384,51 +395,114 @@ mod compact_floor_tests {
         fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
     }
 
+    struct VecRoots(Vec<HeapPtr32>);
+    impl RootVisitor for VecRoots {
+        fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
+            for p in &mut self.0 {
+                visitor.visit_ptr(p);
+            }
+        }
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+    }
+
+    fn init_double_array(heap: &mut Heap, p: HeapPtr32, cap: u32) {
+        unsafe {
+            let cell = heap.ptr_to_raw(p).cast::<DoubleArrayCell>();
+            (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
+            (*cell).len = 0;
+            (*cell).pad = 0;
+        }
+    }
+
     #[test]
     fn old_compact_floor_triggers_proactive_major_gc() {
         let mut heap = Heap::new(32 << 20).unwrap();
         heap.gc_stress = false;
-        heap.set_old_compact_floor(2 << 20);
-        let mut roots = EmptyRoots;
-        assert_eq!(heap.major_gcs, 0);
+        // Sub-page non-zero floors round up to 4 KiB rather than disabling compaction.
+        heap.set_old_compact_floor(1);
+        assert_eq!(heap.old_compact_floor, 4096);
+        assert!(heap.old_compact_target >= 4096);
 
-        // Allocate dead DoubleArrayCells directly into old space until crossing the 2 MiB floor,
-        // well below the 32 MiB max_heap_bytes ceiling.
-        let cap: u32 = 8192;
-        let bytes = core::mem::size_of::<DoubleArrayCell>() + (cap as usize) * 8;
-        for _ in 0..40 {
-            let p = heap.alloc_old_raw(bytes).unwrap();
-            unsafe {
-                let cell = heap.ptr_to_raw(p).cast::<DoubleArrayCell>();
-                (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, cap);
-                (*cell).len = 0;
-                (*cell).pad = 0;
-            }
+        // Passing 0 disables proactive compaction even when large allocations exceed 2 MiB.
+        heap.set_old_compact_floor(0);
+        assert_eq!(heap.old_compact_floor, 0);
+        assert_eq!(heap.old_compact_target, 0);
+        let mut roots = EmptyRoots;
+        let large_cap = (heap.nursery_cell_limit() / 8 + 64) as u32;
+        let large_bytes = core::mem::size_of::<DoubleArrayCell>() + (large_cap as usize) * 8;
+        assert!(large_bytes > heap.nursery_cell_limit());
+        for _ in 0..3 {
+            let p = heap.alloc_gc(large_bytes, &mut roots).unwrap();
+            init_double_array(&mut heap, p, large_cap);
         }
+        assert_eq!(heap.major_gcs, 0, "floor=0 must not trigger proactive major GC");
         assert!(
             (heap.old_ptr - heap.active_old_start()) >= (2 << 20),
-            "old space should exceed the 2 MiB floor before triggering"
+            "large cells must land directly in old space"
         );
-        // Trigger a nursery overflow so alloc_gc hits the compaction safepoint.
+
+        // Re-enable at 2 MiB with target = 2 MiB: next large-cell alloc triggers major GC directly.
+        heap.set_old_compact_floor(2 << 20);
+        heap.old_compact_target = 2 << 20;
+        let p = heap.alloc_gc(large_bytes, &mut roots).unwrap();
+        init_double_array(&mut heap, p, large_cap);
+        assert_eq!(heap.major_gcs, 1, "large-cell alloc past floor should trigger major GC");
+        let old_used_after_large = heap.old_ptr.saturating_sub(heap.active_old_start());
+        assert!(
+            old_used_after_large < (2 << 20),
+            "old space should compact down after dead large cells are collected (got {old_used_after_large})"
+        );
+
+        // Also confirm the small-cell nursery-overflow safepoint triggers proactive major GC.
+        for _ in 0..2 {
+            let p = heap.alloc_old_raw(large_bytes).unwrap();
+            init_double_array(&mut heap, p, large_cap);
+        }
+        assert!((heap.old_ptr - heap.active_old_start()) >= heap.old_compact_target);
         let small_cap: u32 = 64;
         let small_bytes = core::mem::size_of::<DoubleArrayCell>() + (small_cap as usize) * 8;
         for _ in 0..9000 {
             let p = heap.alloc_gc(small_bytes, &mut roots).unwrap();
-            unsafe {
-                let cell = heap.ptr_to_raw(p).cast::<DoubleArrayCell>();
-                (*cell).header = CellHeader::new(CellKind::DoubleArray, 0, 0, small_cap);
-                (*cell).len = 0;
-                (*cell).pad = 0;
-            }
-            if heap.major_gcs > 0 {
+            init_double_array(&mut heap, p, small_cap);
+            if heap.major_gcs >= 2 {
                 break;
             }
         }
-        let old_used = heap.old_ptr.saturating_sub(heap.active_old_start());
-        assert!(heap.major_gcs >= 1, "proactive compaction should have fired");
+        assert_eq!(heap.major_gcs, 2, "nursery overflow past floor should trigger major GC");
+    }
+
+    #[test]
+    fn old_compact_floor_backs_off_to_2x_live_and_avoids_thrashing() {
+        let mut heap = Heap::new(32 << 20).unwrap();
+        heap.gc_stress = false;
+        heap.set_old_compact_floor(1 << 20);
+        let mut roots = VecRoots(Vec::new());
+        let large_cap = (heap.nursery_cell_limit() / 8 + 64) as u32;
+        let large_bytes = core::mem::size_of::<DoubleArrayCell>() + (large_cap as usize) * 8;
+        // Root 2 large cells (~2 MiB live > 1 MiB floor); then allocate a 3rd large cell
+        // which triggers major GC with both rooted cells live, backing off target to >= 2 * 2 MiB.
+        for _ in 0..2 {
+            let p = heap.alloc_gc(large_bytes, &mut roots).unwrap();
+            init_double_array(&mut heap, p, large_cap);
+            roots.0.push(p);
+        }
+        let live_rooted = heap.old_ptr.saturating_sub(heap.active_old_start());
+        let p = heap.alloc_gc(large_bytes, &mut roots).unwrap();
+        init_double_array(&mut heap, p, large_cap);
+        let gcs_after_compact = heap.major_gcs;
+        assert!(gcs_after_compact >= 1, "crossing target should have compacted");
         assert!(
-            old_used < (1 << 20),
-            "old space should compact down after dead cells are collected (got {old_used})"
+            heap.old_compact_target >= live_rooted.saturating_mul(2).min(heap.old_space_size),
+            "target {} must back off to at least 2x compacted live ({live_rooted})",
+            heap.old_compact_target
+        );
+        // Allocating one more ~1 MiB dead cell stays below 2x live (~4 MiB) without another major GC.
+        let p = heap.alloc_gc(large_bytes, &mut roots).unwrap();
+        init_double_array(&mut heap, p, large_cap);
+        assert_eq!(
+            heap.major_gcs, gcs_after_compact,
+            "2x live backoff must prevent major-GC thrashing"
         );
     }
 }

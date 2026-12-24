@@ -27,7 +27,7 @@ pub(in crate::arch) struct Entries {
 #[derive(Clone, Debug)]
 pub(crate) struct Plan {
     pub(super) module: u32,
-    pub(super) bytes: std::sync::Weak<[u8]>,
+    pub(super) bytes: ibex_vm::WeakModuleBytes,
     pub(in crate::arch) id: u32,
     roots: u16,
     global: Global,
@@ -79,10 +79,10 @@ impl Plan {
         (module == plan.module
             && h.fn_id != plan.id
             && eligible(plan.id)
-            && std::sync::Arc::ptr_eq(
-                &plan.bytes.upgrade()?,
-                &vm.modules.get(module as usize)?.bytes,
-            ))
+            && plan
+                .bytes
+                .upgrade()?
+                .ptr_eq(&vm.modules.get(module as usize)?.bytes))
         .then(|| plan.clone())
     }
 
@@ -182,7 +182,7 @@ impl Plan {
         global.cap = u16::try_from(*h.overflow_caps.get(&global.shape)?).ok()?;
         Some(Self {
             module,
-            bytes: std::sync::Arc::downgrade(&vm.modules.get(module as usize)?.bytes),
+            bytes: vm.modules.get(module as usize)?.bytes.downgrade(),
             id: h.fn_id,
             roots: lir.num_root_slots,
             global,

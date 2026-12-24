@@ -713,7 +713,7 @@ use ibex_vm::Vm;
 #[derive(Clone, Debug)]
 pub(crate) struct Predicate {
     module: u32,
-    bytes: std::sync::Weak<[u8]>,
+    bytes: ibex_vm::WeakModuleBytes,
     id: u32,
     global: Global,
     instance: InstanceSite,
@@ -795,7 +795,9 @@ impl Predicate {
         (p.module == module
             && h.fn_id != p.id
             && lir.methods.iter().any(|m| m.id == p.id)
-            && std::sync::Arc::ptr_eq(&p.bytes.upgrade()?, &vm.modules.get(module as usize)?.bytes)
+            && p.bytes
+                .upgrade()?
+                .ptr_eq(&vm.modules.get(module as usize)?.bytes)
             && std::env::var_os("IBEX_JIT_NO_INLINE_MISMATCH").is_none())
         .then(|| p.clone())
     }
@@ -841,7 +843,7 @@ impl Predicate {
         }
         Some(Self {
             module,
-            bytes: std::sync::Arc::downgrade(&vm.modules.get(module as usize)?.bytes),
+            bytes: vm.modules.get(module as usize)?.bytes.downgrade(),
             id: h.fn_id,
             global,
             instance,

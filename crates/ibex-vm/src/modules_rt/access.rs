@@ -61,6 +61,6 @@ impl LoadedModule {
     /// Record a resolved realm `AtomId` for `mod_str_id`.
     #[inline]
     pub fn set_mod_str_atom(&mut self, sid: usize, atom: u32) {
-        self.mod_str_atoms[sid] = atom.wrapping_add(1);
+        self.mod_str_atoms[sid] = atom.checked_add(1).expect("atom id overflow");
     }
 }

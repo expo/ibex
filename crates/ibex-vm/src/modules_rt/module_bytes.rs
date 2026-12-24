@@ -1,13 +1,16 @@
-//! Zero-copy immutable `.ibc` module byte backing (`ModuleBytes`).
+//! Zero-copy immutable `.ibc` module byte backing (`ModuleBytes`, `WeakModuleBytes`).
 //!
 //! Supports both Rust-owned `Arc<[u8]>` buffers and externally owned read-only
 //! buffers (such as `mmap`'d `facebook::jsi::Buffer` slices passed by React Native),
 //! with O(1) zero-copy sub-slicing so multi-chunk `IBXB` bundles share a single
 //! backing buffer without copying bytecode into dirty anonymous heap pages.
+//!
+//! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- zero-copy ModuleBytes immutability contract
 
 use std::ffi::c_void;
+use std::fmt;
 use std::ops::{Deref, Range};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 struct ExternalModuleBuffer {
     ptr: *const u8,
@@ -18,7 +21,7 @@ struct ExternalModuleBuffer {
 
 // SAFETY: External buffers backing immutable `.ibc` / `IBXB` modules are strictly
 // read-only for the lifetime of `ExternalModuleBuffer`, and callers provide a
-// thread-safe destructor (`drop_fn(drop_ctx)`).
+// thread-safe, non-unwinding destructor (`drop_fn(drop_ctx)`).
 unsafe impl Send for ExternalModuleBuffer {}
 unsafe impl Sync for ExternalModuleBuffer {}
 
@@ -42,6 +45,20 @@ enum ModuleBytesInner {
     },
 }
 
+#[derive(Clone)]
+enum WeakModuleBytesInner {
+    Owned {
+        buf: Weak<[u8]>,
+        offset: usize,
+        len: usize,
+    },
+    External {
+        owner: Weak<ExternalModuleBuffer>,
+        offset: usize,
+        len: usize,
+    },
+}
+
 /// Immutable byte slice backing a loaded or verified `.ibc` module.
 ///
 /// Cloning and sub-slicing are O(1) reference-count increments with zero copies.
@@ -50,25 +67,120 @@ pub struct ModuleBytes {
     inner: ModuleBytesInner,
 }
 
+/// Non-owning weak reference to a [`ModuleBytes`] backing slice.
+///
+/// Used by runtime JIT caches to validate module identity without extending the lifetime
+/// of unloaded or replaced bytecode buffers.
+#[derive(Clone)]
+pub struct WeakModuleBytes {
+    inner: WeakModuleBytesInner,
+}
+
+impl fmt::Debug for ModuleBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            ModuleBytesInner::Owned { offset, len, .. } => f
+                .debug_struct("ModuleBytes::Owned")
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+            ModuleBytesInner::External { offset, len, .. } => f
+                .debug_struct("ModuleBytes::External")
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for WeakModuleBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.inner {
+            WeakModuleBytesInner::Owned { buf, offset, len } => f
+                .debug_struct("WeakModuleBytes::Owned")
+                .field("strong_count", &buf.strong_count())
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+            WeakModuleBytesInner::External { owner, offset, len } => f
+                .debug_struct("WeakModuleBytes::External")
+                .field("strong_count", &owner.strong_count())
+                .field("offset", offset)
+                .field("len", len)
+                .finish(),
+        }
+    }
+}
+
+impl WeakModuleBytes {
+    /// Attempt to upgrade this weak handle back to a live [`ModuleBytes`] slice.
+    #[inline]
+    pub fn upgrade(&self) -> Option<ModuleBytes> {
+        let inner = match &self.inner {
+            WeakModuleBytesInner::Owned { buf, offset, len } => ModuleBytesInner::Owned {
+                buf: buf.upgrade()?,
+                offset: *offset,
+                len: *len,
+            },
+            WeakModuleBytesInner::External { owner, offset, len } => ModuleBytesInner::External {
+                owner: owner.upgrade()?,
+                offset: *offset,
+                len: *len,
+            },
+        };
+        Some(ModuleBytes { inner })
+    }
+
+    /// Number of live strong [`ModuleBytes`] owners sharing the underlying allocation.
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        match &self.inner {
+            WeakModuleBytesInner::Owned { buf, .. } => buf.strong_count(),
+            WeakModuleBytesInner::External { owner, .. } => owner.strong_count(),
+        }
+    }
+}
+
 impl ModuleBytes {
     /// Wrap an externally owned immutable byte buffer without copying.
     ///
     /// # Safety
-    /// - `ptr` must remain valid for immutable reads of `len` bytes until
-    ///   `drop_fn(drop_ctx)` is invoked (when the last clone/slice drops).
-    /// - `drop_fn(drop_ctx)` must be safe to call from any thread.
+    /// - When `len > 0`, `ptr` must be non-null and valid for immutable reads across
+    ///   `[ptr, ptr + len)` until `drop_fn(drop_ctx)` runs.
+    /// - `len` must not exceed `isize::MAX as usize`.
+    /// - The backing bytes (for example an `mmap`'d file) must never be mutated, truncated,
+    ///   or unmapped while any clone or slice is alive, because Ibex verifies bytecode lazily
+    ///   and executes directly out of this memory.
+    /// - `drop_fn(drop_ctx)` must be safe to invoke from any thread and must not unwind.
+    ///
+    /// # Panics
+    /// Panics (after invoking `drop_fn(drop_ctx)` so `drop_ctx` is never leaked) if
+    /// `len > 0 && ptr.is_null()` or `len > isize::MAX as usize`.
     pub unsafe fn from_external(
         ptr: *const u8,
         len: usize,
         drop_fn: unsafe extern "C" fn(*mut c_void),
         drop_ctx: *mut c_void,
     ) -> Self {
+        // Construct `owner` before validating so any panic cleanly invokes `drop_fn(drop_ctx)`.
         let owner = Arc::new(ExternalModuleBuffer {
-            ptr: if len == 0 { std::ptr::NonNull::dangling().as_ptr() } else { ptr },
+            ptr: if len == 0 {
+                std::ptr::NonNull::dangling().as_ptr()
+            } else {
+                ptr
+            },
             len,
             drop_fn,
             drop_ctx,
         });
+        assert!(
+            len == 0 || !ptr.is_null(),
+            "ModuleBytes::from_external received null pointer with non-zero length {len}"
+        );
+        assert!(
+            len <= isize::MAX as usize,
+            "ModuleBytes::from_external length {len} exceeds isize::MAX"
+        );
         Self {
             inner: ModuleBytesInner::External {
                 owner,
@@ -76,6 +188,24 @@ impl ModuleBytes {
                 len,
             },
         }
+    }
+
+    /// Create a non-owning [`WeakModuleBytes`] handle for this exact slice.
+    #[inline]
+    pub fn downgrade(&self) -> WeakModuleBytes {
+        let inner = match &self.inner {
+            ModuleBytesInner::Owned { buf, offset, len } => WeakModuleBytesInner::Owned {
+                buf: Arc::downgrade(buf),
+                offset: *offset,
+                len: *len,
+            },
+            ModuleBytesInner::External { owner, offset, len } => WeakModuleBytesInner::External {
+                owner: Arc::downgrade(owner),
+                offset: *offset,
+                len: *len,
+            },
+        };
+        WeakModuleBytes { inner }
     }
 
     /// Return an O(1) zero-copy sub-slice sharing the same backing ownership.
@@ -140,7 +270,8 @@ impl ModuleBytes {
                     &[]
                 } else {
                     debug_assert!(*offset + *len <= owner.len);
-                    // SAFETY: `owner` keeps `[owner.ptr .. owner.ptr + owner.len)` alive and immutable.
+                    // SAFETY: `owner` keeps `[owner.ptr .. owner.ptr + owner.len)` alive, non-null,
+                    // <= `isize::MAX`, and immutable.
                     unsafe { std::slice::from_raw_parts(owner.ptr.add(*offset), *len) }
                 }
             }
@@ -224,6 +355,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::{VerifiedModule, Vm, VmConfig};
+    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 
     struct DropCtx {
         buf: Box<[u8]>,
@@ -235,11 +368,31 @@ mod tests {
         unsafe { (*boxed.drops).fetch_add(1, Ordering::SeqCst) };
     }
 
+    fn build_return_42_module() -> Vec<u8> {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("main");
+        let mut e = Emitter::new();
+        e.emit_u8_i32(Opcode::LoadI32, 0, 42);
+        e.emit_u8(Opcode::Ret, 0);
+        mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(0);
+        mb.finish()
+    }
+
     #[test]
-    fn external_slice_is_zero_copy_and_drops_once() {
+    fn external_slice_and_weak_handle_are_zero_copy_and_drop_once() {
         let drops = AtomicUsize::new(0);
         let ctx = Box::new(DropCtx {
-            buf: b"IBX3_PAYLOAD_0123456789".to_vec().into_boxed_slice(),
+            buf: b"IBC0_PAYLOAD_0123456789".to_vec().into_boxed_slice(),
             drops: &drops as *const AtomicUsize,
         });
         let ptr = ctx.buf.as_ptr();
@@ -247,12 +400,14 @@ mod tests {
         let raw_ctx = Box::into_raw(ctx).cast::<c_void>();
 
         let root = unsafe { ModuleBytes::from_external(ptr, len, drop_ctx, raw_ctx) };
+        let weak_root = root.downgrade();
         let s1 = root.slice(0..4).expect("header slice");
         let s2 = root.slice(5..12).expect("payload slice");
+        let weak_s2 = s2.downgrade();
         let s3 = s2.slice(3..7).expect("nested slice");
         assert!(root.slice(len + 1..len + 1).is_none());
 
-        assert_eq!(&*s1, b"IBX3");
+        assert_eq!(&*s1, b"IBC0");
         assert_eq!(&*s2, b"PAYLOAD");
         assert_eq!(&*s3, b"LOAD");
         assert_eq!(s1.as_ptr(), ptr);
@@ -261,6 +416,9 @@ mod tests {
         assert!(root.ptr_eq(&root.clone()));
         assert!(!root.ptr_eq(&s1));
         assert!(s2.ptr_eq(&root.slice(5..12).unwrap()));
+        assert!(weak_root.upgrade().unwrap().ptr_eq(&root));
+        assert!(weak_s2.upgrade().unwrap().ptr_eq(&s2));
+        assert_eq!(weak_root.strong_count(), 4);
 
         drop(root);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -268,6 +426,70 @@ mod tests {
         drop(s2);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         drop(s3);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(weak_root.strong_count(), 0);
+        assert!(weak_root.upgrade().is_none());
+        assert!(weak_s2.upgrade().is_none());
+
+        // Owned variant weak handle round-trip.
+        let owned = ModuleBytes::from(b"0123456789".as_slice());
+        let owned_sub = owned.slice(2..7).unwrap();
+        let weak_owned = owned_sub.downgrade();
+        assert_eq!(weak_owned.strong_count(), 2);
+        assert!(weak_owned.upgrade().unwrap().ptr_eq(&owned_sub));
+        drop(owned);
+        drop(owned_sub);
+        assert_eq!(weak_owned.strong_count(), 0);
+        assert!(weak_owned.upgrade().is_none());
+    }
+
+    #[test]
+    fn external_from_null_nonempty_panics_without_leaking_ctx() {
+        let drops = AtomicUsize::new(0);
+        let ctx = Box::new(DropCtx {
+            buf: Box::new([]),
+            drops: &drops as *const AtomicUsize,
+        });
+        let raw_ctx = Box::into_raw(ctx).cast::<c_void>();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let _ = ModuleBytes::from_external(std::ptr::null(), 16, drop_ctx, raw_ctx);
+        }));
+        assert!(res.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn external_module_bytes_runs_end_to_end_and_drops_after_vm() {
+        let raw_ibc = build_return_42_module();
+        let drops = AtomicUsize::new(0);
+        let ctx = Box::new(DropCtx {
+            buf: raw_ibc.into_boxed_slice(),
+            drops: &drops as *const AtomicUsize,
+        });
+        let ptr = ctx.buf.as_ptr();
+        let len = ctx.buf.len();
+        let raw_ctx = Box::into_raw(ctx).cast::<c_void>();
+
+        let bytes = unsafe { ModuleBytes::from_external(ptr, len, drop_ctx, raw_ctx) };
+        let verified = VerifiedModule::from_module_bytes(bytes.clone()).expect("verify external");
+
+        let mut vm1 = Vm::new(VmConfig::default()).expect("vm1");
+        let v1 = vm1.run_verified_module(&verified).expect("run verified external");
+        assert_eq!(vm1.format_value(v1), "42");
+        assert_eq!(vm1.modules[0].bytes.as_ptr(), ptr);
+
+        let mut vm2 = Vm::new(VmConfig::default()).expect("vm2");
+        let v2 = vm2
+            .run_module_once(|vm| vm.run_module_bytes_stepped_with(bytes, true, None, |_| {}))
+            .expect("run external via load_module_bytes_id");
+        assert_eq!(vm2.format_value(v2), "42");
+        assert_eq!(vm2.modules[0].bytes.as_ptr(), ptr);
+
+        drop(verified);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(vm1);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(vm2);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }

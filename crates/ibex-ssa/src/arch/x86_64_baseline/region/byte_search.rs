@@ -1178,8 +1178,8 @@ mod tests {
             .function_metas()
             .position(|meta| {
                 caller::candidate(
-                    meta,
-                    &decode_all(view.function_code(meta).unwrap()).unwrap(),
+                    &meta,
+                    &decode_all(view.function_code(&meta).unwrap()).unwrap(),
                 )
             })
             .unwrap();

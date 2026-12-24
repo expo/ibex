@@ -316,7 +316,18 @@ impl Vm {
                 self.roots.mod_strings[mid].copy_from_slice(&tm.mod_strings);
                 self.roots.mod_strings_live[mid].clear();
                 self.roots.mod_strings_live[mid].extend_from_slice(&tm.mod_strings_live);
-                self.roots.obj_tmpl_slots[mid] = tm.obj_tmpl_slots.clone();
+                let dst_slots = &mut self.roots.obj_tmpl_slots[mid];
+                dst_slots.retain(|k, _| tm.obj_tmpl_slots.contains_key(k));
+                for (&oid, slots) in &tm.obj_tmpl_slots {
+                    match dst_slots.get_mut(&oid) {
+                        Some(existing) if existing.len() == slots.len() => {
+                            existing.copy_from_slice(slots);
+                        }
+                        _ => {
+                            dst_slots.insert(oid, slots.clone());
+                        }
+                    }
+                }
                 for (oid, &(shape_id, inline_cap, slot_count, alloc_bytes, ready)) in
                     tm.obj_tmpls_meta.iter().enumerate()
                 {
