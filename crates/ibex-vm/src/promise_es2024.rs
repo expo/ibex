@@ -214,15 +214,9 @@ fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
     }
 }
 
-/// Fast check: `val` is an ordinary `ObjectCell` or `ArrayCell` guaranteed to have no `.then`
-/// property on itself or its prototype chain (zero allocations, zero JS invocations).
-///
-/// @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — non-thenable plain object/array check
-#[inline]
-pub(crate) fn is_non_thenable_plain_object(vm: &Vm, val: Value) -> bool {
-    non_thenable_prototype(vm, val).is_some()
-}
-
+// Finds an ordinary `ObjectCell` or `ArrayCell` guaranteed to have no `.then`
+// property on itself or its prototype chain (zero allocations, zero JS invocations).
+// @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — non-thenable plain object/array check
 // @ref LLP 0007.022#2.1 — retain a pointer-free proof of the prototype chain.
 // Zero means Object.prototype, MAX means null, and any other value is the
 // shape of an ordinary prototype directly inheriting from Object.prototype.
@@ -278,7 +272,7 @@ fn non_thenable_prototype(vm: &Vm, val: Value) -> Option<u32> {
         .then_some(proof)
 }
 
-/// Cached wrapper around [`is_non_thenable_plain_object`]. Records verified non-dict
+/// Cached wrapper around [`non_thenable_prototype`]. Records verified non-dict
 /// `ObjectCell` shapes in `by_val_get` under sentinel key `0xFFFF_FFFD` (`PIC_ABSENT`) for C fast paths.
 ///
 /// @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — non-thenable plain object shape sentinel
@@ -1146,41 +1140,53 @@ pub fn builtin_promise_combinator_es2024(
 ///   `(on_fulfilled, on_rejected)` via `PerformPromiseThen(p, f, r, undefined)` without
 ///   invoking `SpeciesConstructor` or allocating an unused child Promise.
 /// - `argc == 2` (`(val, done)`): ES2024 §27.1.4.4 `AsyncFromSyncIteratorContinuation` —
-///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and chains
-///   `AsyncFromSyncFulfill(done)` onto a fresh result Promise returned to the caller.
+///   resolves `val` with intrinsic `PromiseResolve(%Promise%, val)` and returns a fresh Promise
+///   that one job later resolves with `{ value, done }`. Only a pending or unusual `val` needs
+///   `AsyncFromSyncFulfill(done)` as the callback of that job.
 pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — direct microtask enqueue for non-thenables & plain Promises
     if args.len() == 2 {
         let val = args[0];
         let done = unsafe { value_to_bool(vm.heap.cage_base(), args[1]) };
+        let settled = if !val.is_object() || is_non_thenable_plain_object_and_cache(vm, val) {
+            Some(val)
+        } else if is_plain_promise_cell(vm, val)
+            && crate::object_fast::is_promise_combinator_clean(vm)
+        {
+            let p = val.as_ptr().unwrap();
+            let cell = unsafe { &*(vm.heap.ptr_to_raw(p) as *const ibex_heap::PromiseCell) };
+            let is_fulfilled = cell.header.aux() == crate::promise::PROMISE_FULFILLED;
+            is_fulfilled.then(|| vm.unpack_small_value(cell.result))
+        } else {
+            None
+        };
         let mut scope = vm.root_scope();
-        let h_val = scope.root(val);
-        let out_p =
-            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        let h_out = scope.root(Value::from_object(out_p));
-        let v_live = scope.get(h_val);
-        if !v_live.is_object() || is_non_thenable_plain_object(scope.vm_ref(), v_live) {
-            let on_ful = alloc_native_fn(
-                scope.vm(),
-                BuiltinId::AsyncFromSyncFulfill as u32,
-                "",
-                if done { 1 } else { 0 },
-            )
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let v_now = scope.get(h_val);
-            let out_ptr = scope.get_ptr(h_out);
+        // No code can see the result object before its job runs, so make it now. The job then
+        // needs no callback.
+        if let Some(value) = settled {
+            let result = crate::iter_ops::make_iter_result_obj(scope.vm(), value, done)?;
+            let h_result = scope.root(result);
+            let out = alloc_promise(scope.vm())
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let h_out = scope.root(Value::from_object(out));
+            let arg = scope.get(h_result);
             scope
                 .vm()
                 .enqueue_microtask(crate::vm::MicrotaskJob {
-                    callback: Value::from_object(on_ful),
-                    arg: v_now,
-                    child: out_ptr,
+                    callback: Value::UNDEFINED,
+                    arg,
+                    child: out,
                     is_reject: false,
                     host: false,
                 })
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             return Ok(scope.get(h_out));
         }
+        let h_val = scope.root(val);
+        let out_p =
+            alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_out = scope.root(Value::from_object(out_p));
+        let v_live = scope.get(h_val);
         let promise_ctor = Value::from_object(scope.vm_ref().roots.intrinsics.promise_ctor);
         match builtin_promise_resolve_es2024(scope.vm(), promise_ctor, &[v_live]) {
             Ok(wrapper) => {
