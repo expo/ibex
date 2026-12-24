@@ -834,6 +834,16 @@ One difference remains: recursion goes deeper before the `RangeError`.
 
 ### 24.5 Stack traces
 
-A function writes its position to a root slot above its live values before each operation that can leave the generated code. The position is the offset of the instruction in the code of all functions of the module, which names the function too. `ln_enter` writes the index of its frame the same way. Both are immediates that no value uses, so the collector skips them. This costs about 1% of the two times above. `format_stack_trace` reads the slots from `lean_sp` down and puts the functions it finds in place of the frame that entered them.
+Each compact function keeps its closure in the last fixed root slot,
+including when no later instruction reads it. Before a call or slow
+operation, write the current position in the following slot and place
+any temporary roots after that. The position is the instruction offset
+in the concatenated function bodies. A separate entry mark from
+`ln_enter` names the physical frame. Both marks use reserved immediate
+encodings. Collection updates the closure and skips the marks.
 
-The slots do not hold the closure of a function. `Error.captureStackTrace(o, f)` therefore stops skipping at the first function with the code of `f`, even if it is another closure.
+Stack capture walks the same published prefix as collection, in reverse.
+`Error.captureStackTrace(o, f)` skips through the actual closure `f`.
+Two calls of the same function body can have different cutoffs. If the
+closure is absent, no caller is shown. The regression exercises both
+orders of two sibling closures and a third that was never entered.
