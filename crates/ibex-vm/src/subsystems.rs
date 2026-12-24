@@ -105,6 +105,17 @@ pub(crate) fn define_getter(
     name: &str,
     getter_id: BuiltinId,
 ) -> Result<(), OutOfMemory> {
+    define_bound_getter(vm, proto, name, getter_id, 0)
+}
+
+/// [`define_getter`] for a builtin that several getters share. `bound_cap` selects one.
+pub(crate) fn define_bound_getter(
+    vm: &mut Vm,
+    proto: HeapPtr32,
+    name: &str,
+    getter_id: BuiltinId,
+    bound_cap: u32,
+) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(proto));
     let fn_name = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
         match vm.symbols.description(sym) {
@@ -114,7 +125,7 @@ pub(crate) fn define_getter(
     } else {
         format!("get {name}")
     };
-    let getter = alloc_native_fn(vm, getter_id as u32, &fn_name, 0)?;
+    let getter = alloc_native_fn(vm, getter_id as u32, &fn_name, bound_cap)?;
     let pair = crate::descriptor::alloc_accessor_pair(vm, Value::from_object(getter), Value::UNDEFINED)?;
     let atom = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
         vm.roots.atoms.intern_symbol(sym)

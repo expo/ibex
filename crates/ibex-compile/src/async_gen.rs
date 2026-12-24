@@ -1034,7 +1034,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::SetClosureUpval, &[fulfilled, 2, rejected]);
 
                 let ign = self.alloc()?;
+                let exc = self.alloc()?;
+                let await_start = self.ir.label();
+                let await_end = self.ir.label();
+                let caught = self.ir.label();
+                self.ir.bind(await_start);
                 self.call_builtin(ign, 572, &[first_val, fulfilled, rejected])?;
+                self.emit(Opcode::RetUndef, &[]);
+                self.ir.bind(await_end);
+                // The body can catch an error from reading `constructor` of the awaited promise.
+                self.ir.bind(caught);
+                self.ir.handler(await_start, await_end, caught, exc);
+                self.emit(Opcode::Call1, &[ign, rejected, exc]);
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncStep => {
@@ -1064,6 +1075,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let try_end = self.ir.label();
                 let caught = self.ir.label();
                 let not_done = self.ir.label();
+                let await_start = self.ir.label();
+                let await_end = self.ir.label();
+                let await_caught = self.ir.label();
                 let exc = self.alloc()?;
 
                 self.ir.bind(try_start);
@@ -1079,8 +1093,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
 
                 self.ir.bind(not_done);
+                self.ir.bind(await_start);
                 self.call_builtin(ign, 572, &[val, fulfilled, rejected])?;
                 self.emit(Opcode::RetUndef, &[]);
+                self.ir.bind(await_end);
+                // The body can catch an error from reading `constructor` of the awaited promise.
+                self.ir.bind(await_caught);
+                self.ir.handler(await_start, await_end, await_caught, exc);
+                self.mov(0, exc);
+                self.emit(Opcode::LoadOne, &[1]);
+                self.emit(Opcode::GetUpval, &[driver, 0]);
+                self.ir.jump(try_start);
                 self.ir.bind(try_end);
 
                 self.ir.bind(caught);

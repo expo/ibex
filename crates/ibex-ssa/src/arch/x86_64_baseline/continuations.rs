@@ -94,8 +94,6 @@ pub(super) fn compile(
     if code.len() > 24 {
         return None;
     }
-    // Only the completion path may bypass a handler. Its guards and
-    // resolver cannot collect or throw.
     if meta.flags
         & (ibex_bc::FUNC_FLAG_CLASS_CTOR
             | ibex_bc::FUNC_FLAG_GENERATOR
@@ -105,12 +103,19 @@ pub(super) fn compile(
     {
         return None;
     }
-    if meta.exc_count > 0 {
-        return complete(vm, module, id, code);
+    // Neither path can throw in compiled code. A miss resumes in the
+    // interpreter, which finds the handler. A handler can only follow the
+    // return of the executor, so `select` ignores the code after it.
+    if meta.exc_count > 0
+        && let Some(done) = complete(vm, module, id, code)
+    {
+        return Some(done);
     }
     if meta.code_len > 96 {
         return None;
     }
+    let end = code.iter().position(|i| matches!(i.op, Op::RetUndef))?;
+    let code = &code[..=end];
     let p = select(code)?;
     if std::env::var_os("IBEX_JIT_NO_CONTINUATION").is_some() {
         return None;

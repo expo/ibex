@@ -278,6 +278,33 @@ fn coerced_keys_index_primitive_strings_once_before_prototypes() {
     assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
 }
 
+#[test]
+fn forwarded_own_property_calls_check_the_live_functions_receiver_and_key() {
+    let src = r#"
+        const has = Object.prototype.hasOwnProperty, forward = Function.prototype.call;
+        const sym = Symbol(), bound = has.bind({ b: 1 });
+        let reads = 0;
+        const key = { toString() { reads++; return "a"; } };
+        const receivers = [
+            { a: 1, 1: 2, [sym]: 3 }, Object.create({ a: 1 }), [5, , 6], "ab",
+            new Proxy({ a: 1 }, {}), Object.freeze({ a: 1 }), null,
+        ];
+        let bits = "";
+        function test(target, o, k) {
+            try { bits += Number(target.call(o, k)); } catch (e) { bits += e instanceof TypeError ? "T" : "?"; }
+        }
+        for (let i = 0; i < 2; i++) for (const o of receivers) for (const k of ["a", "b", 1, sym, key]) test(has, o, k);
+        test(bound, { a: 1 }, "a"); test(bound, { a: 1 }, "b");
+        Function.prototype.call = () => 7;
+        test(has, { a: 1 }, "a");
+        Function.prototype.call = forward;
+        test(has, { a: 1 }, "a");
+        const once = "10111" + "00000" + "00000" + "00100" + "10001" + "10001" + "TTTTT";
+        globalThis.answer = reads * 10 + Number(bits === once + once + "0171");
+    "#;
+    check_cached_calls(src, 141.0, false);
+}
+
 fn make_desc(vm: &mut Vm, pairs: &[(&str, Value)]) -> Value {
     let op = vm.roots.intrinsics.object_proto;
     let obj = alloc_object_with_proto(vm, op, 6).unwrap();
@@ -1286,6 +1313,38 @@ fn freezing_dense_and_sparse_arrays_preserves_descriptors_and_trap_entry() {
     "#;
     check_cached_calls(src, 24.0, true);
 }
+
+#[test]
+fn warm_element_writes_follow_changes_to_prototype_arrays() {
+    let src = r#"
+        let sets = 0;
+        const far = [
+            Object.freeze([1]), Object.create(null, { 0: { value: 1 } }),
+            { set 0(v) { sets++; } },
+        ];
+        const changes = [
+            p => Object.freeze(p), p => { delete p[0]; }, p => { p.length = 0; },
+            p => Array.prototype.pop.call(p),
+        ];
+        function run(proto, change, key) {
+            let own = 0, thrown = 0;
+            for (let i = 0; i < 12; i++) {
+                if (i === 6) change(proto);
+                const o = Object.create(proto);
+                try { o[key] = i; } catch (e) { thrown += Number(e instanceof TypeError); }
+                own += Number(Object.hasOwn(o, key));
+            }
+            return own * 100 + thrown;
+        }
+        let answer = 0;
+        for (const key of [0, "0"]) for (const next of far) for (const change of changes)
+            answer += run(Object.setPrototypeOf([7], next), change, key);
+        globalThis.answer = answer * 1000 + sets;
+    "#;
+    // Six own writes, then six that throw, or call the setter after a removal.
+    check_cached_calls(src, (24.0 * 600.0 + 18.0 * 6.0) * 1000.0 + 36.0, false);
+}
+
 // @ref LLP 0037.000#211 — a shared deletion arms one collection.
 // A live set above the floor must not force GC at every allocation.
 #[cfg(feature = "aot-small-dict")]

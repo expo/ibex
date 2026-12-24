@@ -49,6 +49,10 @@ fn basic_js_ts_and_object_literal_completion() {
     assert_eq!(eval_str(&mut repl, "{ a: 42 }"), "{ a: 42 }");
     assert_eq!(eval_str(&mut repl, "{ let t = 5; t + 1 }"), "6");
     assert_eq!(eval_str(&mut repl, "if (true) { 99 } else { 0 }"), "99");
+    assert_eq!(eval_str(&mut repl, "'text'"), "'text'");
+    assert_eq!(eval_str(&mut repl, "'a'; \"b\\u0063\";"), "'bc'");
+    assert_eq!(eval_str(&mut repl, "eval('\"x\"')"), "'x'");
+    assert_eq!(eval_str(&mut repl, "'use strict'; let strict = 1;"), "undefined");
 
     // TypeScript syntax: annotations, interfaces, type aliases, `as`, enums
     assert_eq!(
@@ -314,6 +318,63 @@ fn imports_live_bindings_caching_ts_json_cjs_node_modules_and_dynamic() {
 }
 
 #[test]
+fn require_returns_module_exports_and_shares_the_import_cache() {
+    let dir = make_temp_dir("require");
+    for package in ["dual", "fields"] {
+        fs::create_dir_all(dir.join("node_modules").join(package)).unwrap();
+    }
+    for (name, source) in [
+        ("add.cjs", "module.exports = (a, b) => a + b; module.exports.version = 3;"),
+        ("transpiled.cjs", "exports.__esModule = true; exports.default = require('./add.cjs').version;"),
+        ("data.json", "{\"x\": [1, 2]}"),
+        ("esm.mjs", "export default 7; export const named = 8;"),
+        ("wait.mjs", "export const late = await new Promise(done => setTimeout(done, 1, 9));"),
+        ("bad.cjs", "throw new RangeError('boom');"),
+        ("spin.cjs", "for (;;);"),
+        ("node_modules/dual/package.json", r#"{"exports": {"import": "./i.mjs", "require": "./r.cjs"}}"#),
+        ("node_modules/dual/i.mjs", "export default 'import';"),
+        ("node_modules/dual/r.cjs", "module.exports = 'require';"),
+        ("node_modules/fields/package.json", r#"{"module": "./i.mjs", "main": "./r.cjs"}"#),
+        ("node_modules/fields/i.mjs", "export default 'module';"),
+        ("node_modules/fields/r.cjs", "module.exports = 'main';"),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+    }
+
+    let mut repl = new_repl(dir.clone(), SyntaxMode::JavaScript);
+    let attempt = |call: &str| {
+        format!("try {{ {call} }} catch (e) {{ e.name + ': ' + e.message.split(/:|\\. /)[0] }}")
+    };
+    for (input, expected) in [
+        ("const add = require('./add.cjs'); add(2, 3)", "5"),
+        ("(await import('./add.cjs')).default === add && require('./add') === add", "true"),
+        ("require('./transpiled.cjs').default", "3"),
+        ("require('./data.json').x[1]", "2"),
+        ("const { default: seven, named } = require('./esm.mjs'); [seven, named].join()", "'7,8'"),
+        ("require('dual') + ' ' + (await import('dual')).default", "'require import'"),
+        ("require('fields') + ' ' + (await import('fields')).default", "'main module'"),
+        (
+            &attempt("require('./wait.mjs')"),
+            "'TypeError: require() cannot load a module that waits in top-level await'",
+        ),
+        ("(await import('./wait.mjs')).late + require('./wait.mjs').late", "18"),
+        (&attempt("require('./bad.cjs')"), "'RangeError: boom'"),
+        (&attempt("require('missing')"), r"'Error: Cannot find module \'missing\''"),
+        ("Object.keys(globalThis).includes('require')", "false"),
+    ] {
+        assert_eq!(eval_str(&mut repl, input), expected, "{input}");
+    }
+
+    repl.set_fuel_budget(1_000_000);
+    match repl.eval(&attempt("require('./spin.cjs')")) {
+        EvalOutcome::Error(message) => assert!(message.contains("fuel"), "{message}"),
+        other => panic!("the program must not catch the fuel limit: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multiline_incompleteness_detection() {
     let ts = SyntaxMode::TypeScript;
     // Incomplete snippets
@@ -333,6 +394,8 @@ fn multiline_incompleteness_detection() {
     assert!(!is_incomplete("function foo(x: number) { return x; }", ts));
     assert!(!is_incomplete("const s = `hello ${1 + 2}`", ts));
     assert!(!is_incomplete("const a = [1, 2];", ts));
+    assert!(!is_incomplete("'a(b'.replace(/\\(/, '`')", ts));
+    assert!(!is_incomplete("text.split(/[`{]/)", ts));
     // Real mid-line syntax error should NOT hang waiting for more lines
     assert!(!is_incomplete("const = 1;", ts));
 }
@@ -357,7 +420,7 @@ fn tab_completion_globals_properties_paths_and_commands() {
 
     // Dot command completion
     let c = complete(&repl, ".he", 3);
-    assert_eq!(c.candidates, vec![".help"]);
+    assert_eq!(c.candidates, vec![".heap", ".help"]);
     let c = complete(&repl, ".mode t", 7);
     assert_eq!(c.candidates, vec!["ts", "tsx"]);
 
@@ -469,6 +532,9 @@ fn cli_binary_piped_session_and_eval_flag() {
         writeln!(stdin, "  return triple(x) + 1;").unwrap();
         writeln!(stdin, "}}").unwrap();
         writeln!(stdin, "await Promise.resolve(compute(10))").unwrap();
+        writeln!(stdin, ".time on").unwrap();
+        writeln!(stdin, "await new Promise(done => setTimeout(done, 20, 'late'))").unwrap();
+        writeln!(stdin, ".time off").unwrap();
         writeln!(stdin, ".imports").unwrap();
         writeln!(stdin, ".exit").unwrap();
     }
@@ -477,7 +543,10 @@ fn cli_binary_piped_session_and_eval_flag() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}\nstdout: {stdout}");
-    assert!(stdout.contains("31"), "expected 31 in stdout:\n{stdout}");
+    assert!(stdout.contains("31\n"), "expected 31 in stdout:\n{stdout}");
+    let time = stdout.split("'late' (").nth(1).and_then(|rest| rest.split(" ms)").next());
+    let time: f64 = time.and_then(|ms| ms.parse().ok()).expect("a run time after the value");
+    assert!(time >= 20.0, "the run time must include the timer: {time}");
     assert!(stdout.contains("helper.ts"), "expected helper.ts in .imports:\n{stdout}");
 
     let _ = fs::remove_dir_all(&dir);
@@ -535,4 +604,22 @@ fn pass4_security_history_permissions_json_depth_and_uncatchable_eval_fuel() {
     }
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_compiles_hot_functions_and_survives_a_reset() {
+    let config = ReplConfig { jit: true, color: false, ..ReplConfig::default() };
+    let mut repl = Repl::new(config).unwrap();
+    for _ in 0..2 {
+        eval_str(
+            &mut repl,
+            "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; }",
+        );
+        assert_eq!(eval_str(&mut repl, "sum(100000)"), "350000");
+        assert_eq!(eval_str(&mut repl, "sum(100000) + sum('8')"), "350028");
+        let (functions, _) = ibex_ssa::driver_jit::runtime_jit_stats(&repl.vm).unwrap();
+        assert!(functions > 0, "the JIT must compile `sum`");
+        repl.reset().unwrap();
+    }
 }

@@ -303,6 +303,16 @@ pub enum BuiltinId {
     ArrayToLocaleString = 384,
     // Opt-in pure-Rust icu4x Intl (`--features intl`)
     #[cfg(feature = "intl")]
+    IntlListFormatCtor = 385,
+    #[cfg(feature = "intl")]
+    IntlListFormatFormat = 386,
+    #[cfg(feature = "intl")]
+    IntlListFormatFormatToParts = 387,
+    #[cfg(feature = "intl")]
+    IntlListFormatResolvedOptions = 388,
+    #[cfg(feature = "intl")]
+    IntlSupportedLocalesOf = 389,
+    #[cfg(feature = "intl")]
     IntlGetCanonicalLocales = 390,
     #[cfg(feature = "intl")]
     IntlNumberFormatCtor = 391,
@@ -316,6 +326,12 @@ pub enum BuiltinId {
     IntlDateTimeFormatFormat = 395,
     #[cfg(feature = "intl")]
     IntlDateTimeFormatResolvedOptions = 396,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesCtor = 397,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesSelect = 398,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesResolvedOptions = 399,
     // Internal OCap #private, HostCapResolve & asset builtins (LLP 0006.004 / 0006.005, reserved 400..=415)
     PrivateBrandNew = 400,
     PrivateBrandInit = 401,
@@ -333,6 +349,11 @@ pub enum BuiltinId {
     CallSuperSpread = 413,
     CallArgc = 414,
     CallSuperForward = 415,
+    #[cfg(feature = "intl")]
+    IntlLocaleCtor = 416,
+    /// All methods and getters of `Intl.Locale.prototype`. The bound value selects one.
+    #[cfg(feature = "intl")]
+    IntlLocaleMember = 417,
     // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459)
     DataViewCtor = 420,
     DataViewGetBuffer = 421,
@@ -800,6 +821,16 @@ impl BuiltinId {
             383 => Self::NumberToLocaleString,
             384 => Self::ArrayToLocaleString,
             #[cfg(feature = "intl")]
+            385 => Self::IntlListFormatCtor,
+            #[cfg(feature = "intl")]
+            386 => Self::IntlListFormatFormat,
+            #[cfg(feature = "intl")]
+            387 => Self::IntlListFormatFormatToParts,
+            #[cfg(feature = "intl")]
+            388 => Self::IntlListFormatResolvedOptions,
+            #[cfg(feature = "intl")]
+            389 => Self::IntlSupportedLocalesOf,
+            #[cfg(feature = "intl")]
             390 => Self::IntlGetCanonicalLocales,
             #[cfg(feature = "intl")]
             391 => Self::IntlNumberFormatCtor,
@@ -813,6 +844,12 @@ impl BuiltinId {
             395 => Self::IntlDateTimeFormatFormat,
             #[cfg(feature = "intl")]
             396 => Self::IntlDateTimeFormatResolvedOptions,
+            #[cfg(feature = "intl")]
+            397 => Self::IntlPluralRulesCtor,
+            #[cfg(feature = "intl")]
+            398 => Self::IntlPluralRulesSelect,
+            #[cfg(feature = "intl")]
+            399 => Self::IntlPluralRulesResolvedOptions,
             400 => Self::PrivateBrandNew,
             401 => Self::PrivateBrandInit,
             402 => Self::PrivateBrandGet,
@@ -829,6 +866,10 @@ impl BuiltinId {
             413 => Self::CallSuperSpread,
             414 => Self::CallArgc,
             415 => Self::CallSuperForward,
+            #[cfg(feature = "intl")]
+            416 => Self::IntlLocaleCtor,
+            #[cfg(feature = "intl")]
+            417 => Self::IntlLocaleMember,
             420 => Self::DataViewCtor,
             421 => Self::DataViewGetBuffer,
             422 => Self::DataViewGetByteLength,
@@ -1322,6 +1363,13 @@ impl BuiltinId {
             | Self::DateSetUtcFullYear => 3,
             Self::DateSetHours | Self::DateSetUtcHours => 4,
             Self::DateCtor | Self::DateUtc => 7,
+            #[cfg(feature = "intl")]
+            Self::IntlGetCanonicalLocales
+            | Self::IntlLocaleCtor
+            | Self::IntlSupportedLocalesOf
+            | Self::IntlListFormatFormat
+            | Self::IntlListFormatFormatToParts
+            | Self::IntlPluralRulesSelect => 1,
             _ => 0,
         }
     }
@@ -1376,7 +1424,11 @@ impl BuiltinId {
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
-            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
+            Self::IntlNumberFormatCtor
+            | Self::IntlDateTimeFormatCtor
+            | Self::IntlListFormatCtor
+            | Self::IntlLocaleCtor
+            | Self::IntlPluralRulesCtor => true,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,
@@ -1387,6 +1439,8 @@ impl BuiltinId {
         match self {
             #[cfg(feature = "web-apis")]
             Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
+            #[cfg(feature = "intl")]
+            Self::IntlListFormatCtor | Self::IntlLocaleCtor | Self::IntlPluralRulesCtor => true,
             _ => self.requires_new(),
         }
     }

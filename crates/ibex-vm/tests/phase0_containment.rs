@@ -532,6 +532,9 @@ fn ocap_header_freeze_lockdown_and_custom_error_override() {
         if (Error.prototype.name !== "Error") {
             throw new Error("Error.prototype.name was mutated");
         }
+        const re = /a/;
+        re.exec = () => null;
+        if (re.test("a") || !/a/.test("a")) throw new Error("RegExp exec override failed");
 
         // 6. User Object.freeze on Closure and Array sets FLAG_FROZEN
         globalThis.step = "6";

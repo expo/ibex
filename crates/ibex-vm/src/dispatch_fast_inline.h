@@ -1332,7 +1332,7 @@ IBEX_ALWAYS_INLINE uint32_t typeof_object_tag(
 
 /* `JTypeOf` test: does `typeof v` match tag `t` (`ibex_bc::spec::TYPEOF_TAG_*`, bit 7 negates)? */
 IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t t) {
-#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     /* @ref LLP 0001#3.1 — bit n accepts verified TYPEOF_TAG n. Only the
      * internal object test includes functions and excludes null. */
     enum { UNDEF = 1, OBJ = 2, BOOL_VAL = 4, NUM = 8, STR = 16, SYM = 32,

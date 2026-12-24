@@ -580,10 +580,17 @@ for (let i = 0; i < 150; i++) {
     const loc = (i % 2 === 0) ? "en-US" : "de-DE";
     new Intl.NumberFormat(loc, { minimumFractionDigits: frac, maximumFractionDigits: frac });
     new Intl.DateTimeFormat(loc, { timeZone: "+" + String(i % 24).padStart(2, "0") + ":00" });
+    for (const type of ["cardinal", "ordinal"])
+        new Intl.PluralRules(i < 75 ? "pl" : "ar", { type, maximumFractionDigits: frac });
+    const region = String.fromCharCode(65 + i % 26, 65 + i / 26);
+    new Intl.ListFormat("en-" + region, { type: "unit" });
 }
 
 globalThis.savedNf = nfUsd;
 globalThis.savedDtf = dtfFull;
+globalThis.savedPr = new Intl.PluralRules("pl", { type: "cardinal" });
+globalThis.savedLf = new Intl.ListFormat("de", { type: "disjunction", style: "short" });
+globalThis.savedLocale = new Intl.Locale("de", { region: "at" });
 globalThis.intlRegOut = [
     utf8TzErr,
     mixErr,
@@ -606,21 +613,289 @@ globalThis.intlRegOut = [
         out,
         "RangeError|TypeError|3|1.23|$0.13|$13|1/15/2025|1/15/25|25|Wednesday, January 15, 2025|January 15, 2025|2,3|1/15/2025|true"
     );
-    let (nf_len, dtf_len) = vm.intl_cache_len();
-    assert!(nf_len <= 64 && dtf_len <= 64, "Intl cache must stay bounded: ({nf_len}, {dtf_len})");
+    let [nf_len, dtf_len, pr_len, lf_len] = vm.intl_cache_len();
+    assert!(
+        nf_len <= 64 && dtf_len <= 64 && pr_len == 64 && lf_len == 64,
+        "Intl cache must stay bounded: ({nf_len}, {dtf_len}, {pr_len}, {lf_len})"
+    );
 
     // Snapshot restore into a fresh VM (empty IntlState) must rebuild formatters cleanly!
     let snap = save_snapshot(&mut vm).unwrap();
     let mut vm2 = restore_snapshot(&snap, make_cfg()).unwrap();
-    assert_eq!(vm2.intl_cache_len(), (0, 0));
+    assert_eq!(vm2.intl_cache_len(), [0; 4]);
     let post = eval_global_str(
         &mut vm2,
         r#"
 const d = new Date(1736957375000);
 const f = globalThis.savedNf.format;
-globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency;
+globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency
+  + "|" + globalThis.savedPr.select(22) + "|" + globalThis.savedPr.resolvedOptions().pluralCategories
+  + "|" + globalThis.savedLf.format(["a", "b"]) + "|" + globalThis.savedLocale.maximize();
 "#,
         "postSnap",
     );
-    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD");
+    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other|a oder b|de-Latn-AT");
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_plural_rules_follow_the_locale_options_and_receiver() {
+    let cfg = VmConfig {
+        host_env: HostEnv { default_locale: "ar".to_string(), ..HostEnv::default() },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name + ":" + e.message; } };
+const all = (locale, options, ...values) => {
+    const rules = new Intl.PluralRules(locale, options);
+    return values.map(v => rules.select(v)).join();
+};
+const ro = new Intl.PluralRules("en-us", { type: "ordinal", minimumFractionDigits: 1 }).resolvedOptions();
+class Named extends Intl.PluralRules { name(n) { return "item_" + this.select(n); } }
+const { select } = Intl.PluralRules.prototype;
+globalThis.prOut = [
+    all(["pl", "en"], undefined, 1, 22, 5, 1.5, "2", null, { valueOf: () => 3 }),
+    all("en", { type: "ordinal" }, 1, 2, 3, 11, -21, NaN, Infinity),
+    all("en", { get minimumFractionDigits() { return ({}, 1); } }, 1),
+    all(undefined, 5, 0, 2),
+    Object.entries(ro).join(";"),
+    new Named("en").name(1),
+    [Intl, Intl.NumberFormat, Intl.DateTimeFormat.prototype, Intl.PluralRules.prototype].flatMap(Object.keys).length,
+    attempt(() => Intl.PluralRules("en")),
+    attempt(() => new Intl.PluralRules("en", { type: "x" })).split(":")[0],
+    attempt(() => new Intl.PluralRules("en", { get type() { throw new EvalError("type"); } })),
+    attempt(() => new Intl.PluralRules("en", null)).split(":")[0],
+    attempt(() => new Intl.PluralRules("e_n")).split(":")[0],
+    attempt(() => new Intl.PluralRules("en", { minimumFractionDigits: 4, maximumFractionDigits: 1 })).split(":")[0],
+    attempt(() => new Intl.PluralRules("en").select(1n)).split(":")[0],
+    attempt(() => new Intl.PluralRules("en").select({ valueOf() { throw new EvalError("value"); } })),
+    attempt(() => select.call(new Intl.NumberFormat("en"), 1)).split(":")[0],
+    attempt(() => select.call(Object.create(new Intl.PluralRules("en")), 1)).split(":")[0],
+    attempt(() => select.call(new Proxy({}, { get() { throw new EvalError("trap"); } }), 1)).split(":")[0],
+    attempt(() => select.call(undefined, 1)),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "prOut"),
+        "one,few,many,other,few,many,few\
+         |one,two,few,other,one,other,other\
+         |other|zero,two\
+         |locale,en-US;type,ordinal;minimumFractionDigits,1;maximumFractionDigits,3;pluralCategories,one,two,few,other\
+         |item_one|0|TypeError:Class constructor cannot be invoked without 'new'\
+         |RangeError|EvalError:type|TypeError|RangeError|RangeError|TypeError|EvalError:value\
+         |TypeError|TypeError|TypeError\
+         |TypeError:this is not an Intl.PluralRules object"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_arguments_run_guest_code() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e instanceof Error ? e.name + ":" + e.message : e; } };
+const fail = name => { throw new EvalError(name); };
+// Each read allocates, which moves the objects that are not rooted.
+const alloc = value => ({ value, pad: [1, 2, 3] }).value;
+const locales = tag => ({ length: 1, get 0() { return alloc(tag); } });
+const euro = {
+    get style() { return alloc("currency"); },
+    get currency() { return { toString: () => alloc("EUR") }; },
+    get useGrouping() { return alloc(false); },
+    get maximumFractionDigits() { return { valueOf: () => alloc(1) }; },
+};
+const utc = { get year() { return alloc("numeric"); }, get timeZone() { return alloc("UTC"); } };
+const log = [];
+const nf = new Intl.NumberFormat("en");
+globalThis.argsOut = [
+    new Intl.NumberFormat(locales("de"), euro).format(1234.56),
+    (1234.56).toLocaleString(locales("de"), euro),
+    new Intl.DateTimeFormat(locales("en"), utc).format(0),
+    new Date(0).toLocaleDateString(locales("en"), utc),
+    new Intl.PluralRules(locales("en"), { get type() { return alloc("ordinal"); } }).select(2),
+    Intl.getCanonicalLocales([{ toString: () => alloc("en-us") }, alloc("PL")]).join(),
+    attempt(() => new Intl.NumberFormat("en", {
+        get style() { log.push("style"); fail("style"); },
+        get currency() { log.push("currency"); },
+    })),
+    log.join(),
+    attempt(() => new Intl.DateTimeFormat("en", { get year() { fail("year"); }, get day() { throw 1; } })),
+    attempt(() => new Intl.NumberFormat("en", { maximumFractionDigits: { valueOf() { fail("digits"); } } })),
+    attempt(() => new Intl.NumberFormat("en", { style: Symbol() })).split(":")[0],
+    attempt(() => Intl.getCanonicalLocales({ length: 1, get 0() { fail("locale"); } })),
+    attempt(() => nf.format({ valueOf() { fail("value"); } })),
+    attempt(() => nf.format(Symbol())).split(":")[0],
+    [{ valueOf: () => 1234.5 }, "-0", null, undefined, -12345678901234567890n, 0n].map(v => nf.format(v)).join(";"),
+    new Intl.NumberFormat("de", { style: "percent" }).format(12n),
+    new Intl.NumberFormat("en", { style: "currency", currency: "USD" }).format(-1234n),
+    attempt(() => nf.format(1n << 120000n)),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "argsOut"),
+        "1234,6\u{a0}€|1234,6\u{a0}€|1970|1970|two|en-US,pl\
+         |EvalError:style|style|EvalError:year|EvalError:digits|TypeError|EvalError:locale\
+         |EvalError:value|TypeError\
+         |1,234.5;-0;0;NaN;-12,345,678,901,234,567,890;0\
+         |1.200\u{a0}%|-$1,234.00|RangeError:BigInt is too large to format"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_list_format_joins_iterables() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name + ":" + e.message; } };
+const en = new Intl.ListFormat("en");
+const parts = list => en.formatToParts(list).map(p => p.type + "=" + p.value).join(";");
+const units = text => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16)).join();
+const long = Array.from({ length: 3000 }, (_, i) => "item" + i);
+const log = [];
+function* items(...values) {
+    try { for (const value of values) yield value; } finally { log.push("closed"); }
+}
+class Named extends Intl.ListFormat { join(...items) { return this.format(items); } }
+const { format } = Intl.ListFormat.prototype;
+globalThis.lfOut = [
+    [[], ["a"], ["a", "b"], ["a", "b", "c"], "abcd", new Set(["a", "a", "b"]), undefined].map(l => en.format(l)).join(";"),
+    parts(items("a", "", "c")),
+    parts([]),
+    units(en.format(["\ud83d", "\ude00"])),
+    en.format(["é", "漢"]),
+    en.format(long).length + "," + (en.formatToParts(long).map(p => p.value).join("") === en.format(long)),
+    new Intl.ListFormat("es").format(["Juan", "Isabel"]),
+    new Named("de", { type: "disjunction" }).join("a", "b"),
+    Object.entries(new Intl.ListFormat("en-gb", {
+        get style() { log.push("style"); return "narrow"; },
+        get type() { log.push("type"); return { toString: () => "unit" }; },
+    }).resolvedOptions()).join(";"),
+    log.join(),
+    attempt(() => en.format(items("a", 1, "b"))),
+    attempt(() => en.format({ get [Symbol.iterator]() { throw new EvalError("iterator"); } })),
+    log.join(),
+    attempt(() => en.format(null)).split(":")[0],
+    attempt(() => Intl.ListFormat("en")).split(":")[0],
+    attempt(() => new Intl.ListFormat("en", "long")),
+    attempt(() => new Intl.ListFormat("en", { type: "and" })),
+    attempt(() => new Intl.ListFormat("en", { style: null })).split(":")[0],
+    attempt(() => format.call(Object.create(en), [])),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "lfOut"),
+        ";a;a and b;a, b, and c;a, b, c, and d;a and b;\
+         |element=a;literal=, ;element=;literal=, and ;element=c||d83d,20,61,6e,64,20,de00\
+         |é and 漢|28892,true|Juan e Isabel|a oder b\
+         |locale,en-GB;type,unit;style,narrow|closed,type,style\
+         |TypeError:Intl.ListFormat items must be strings|EvalError:iterator|closed,type,style,closed\
+         |TypeError|TypeError|TypeError:Intl.ListFormat options must be an object\
+         |RangeError:Value \"and\" out of range for Intl.ListFormat options property type\
+         |RangeError|TypeError:this is not an Intl.ListFormat object"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_constructors_support_the_languages_that_have_data() {
+    let cfg = VmConfig {
+        host_env: HostEnv { default_locale: "pl".to_string(), ..HostEnv::default() },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+const tag = value => Object.prototype.toString.call(value);
+const names = ["NumberFormat", "DateTimeFormat", "PluralRules", "ListFormat"];
+const results = names.map(name => {
+    const Class = Intl[name];
+    const { supportedLocalesOf } = Class;
+    const resolved = (locales, options) => new Class(locales, options).resolvedOptions().locale;
+    const log = [];
+    const options = { get localeMatcher() { log.push("matcher"); return { toString: () => "best fit" }; } };
+    return [
+        supportedLocalesOf(["ja", "gsw", "zxx", "en-us", "ja", "sr-ME", "de-u-nu-latn"], options),
+        [undefined, "gv", [], 5, { length: 3, 1: "en" }].map(l => supportedLocalesOf(l).length).join(""),
+        [["gsw", "de-AT"], "gsw", undefined].map(l => resolved(l, options)),
+        log.length,
+        [
+            () => supportedLocalesOf(null),
+            () => supportedLocalesOf([1]),
+            () => supportedLocalesOf("e_n"),
+            () => supportedLocalesOf("en", null),
+            () => supportedLocalesOf("en", { localeMatcher: "x" }),
+            () => new Class("en", { localeMatcher: "x" }),
+        ].map(attempt),
+        tag(new Class()) === `[object Intl.${name}]`,
+    ].join(";");
+});
+globalThis.slOut = [...new Set(results), tag(Intl), Object.keys(Intl).length].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "slOut"),
+        "ja,en-US,sr-ME,de-u-nu-latn;00001;de-AT,pl,pl;4\
+         ;TypeError,TypeError,RangeError,TypeError,RangeError,RangeError;true\
+         |[object Intl]|0"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_locale_reads_builds_and_expands_tags() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const { Locale } = Intl;
+const attempt = f => { try { return String(f()); } catch (e) { return e.name; } };
+const log = [];
+const reader = values => new Proxy({}, { get: (_, name) => { log.push(name); return values[name]; } });
+const getter = name => Object.getOwnPropertyDescriptor(Locale.prototype, name).get;
+const fields = Object.getOwnPropertyNames(Locale.prototype).filter(getter).sort();
+const fake = Object.assign(new Locale("de-AT"), { toString: () => "fr" });
+class Named extends Locale { constructor(tag) { super(tag, { numeric: true }); } }
+globalThis.localeOut = [
+    fields.map(name => new Locale("sl-latn-si-rozaj-u-ca-gregory-co-phonebk-fw-mon-hc-h23-kf-upper-kn-nu-latn")[name]),
+    fields.map(name => String(new Locale("de")[name])).join(),
+    new Locale("EN", reader({
+        script: { toString: () => "latn" }, region: "gb", variants: "fonipa-1994", calendar: "buddhist",
+        firstDayOfWeek: 0, hourCycle: "h12", caseFirst: false, numeric: 1, numberingSystem: "arab",
+    })),
+    log.join(),
+    ["zh-Hant", "und", "ar"].map(tag => {
+        const locale = new Locale(tag);
+        return [locale.maximize(), locale.minimize(), locale.getTextInfo().direction].join(" ");
+    }),
+    new Locale(fake, { calendar: "gregory" }),
+    Intl.getCanonicalLocales([fake, "pl"]) + ";" + Intl.getCanonicalLocales(fake),
+    new Intl.NumberFormat(new Locale("de-DE")).format(1234.5),
+    new Named("en") + ";" + (new Named("en") instanceof Named),
+    Object.prototype.toString.call(fake),
+    [
+        () => Locale("en"),
+        () => new Locale(),
+        () => new Locale(5),
+        () => new Locale("en", null),
+        () => new Locale("e_n", { get language() { throw new EvalError(); } }),
+        () => new Locale("en", { region: "x", get calendar() { throw new EvalError(); } }),
+        () => new Locale("en", { get calendar() { throw new EvalError(); } }),
+        () => Locale.prototype.toString.call({}),
+        () => Object.create(fake).language,
+    ].map(attempt),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "localeOut"),
+        "sl-Latn-SI-rozaj,gregory,upper,phonebk,mon,h23,sl,latn,true,SI,Latn,rozaj\
+         |de,undefined,undefined,undefined,undefined,undefined,de,undefined,false,undefined,undefined,undefined\
+         |en-Latn-GB-1994-fonipa-u-ca-buddhist-fw-sun-hc-h12-kf-false-kn-nu-arab\
+         |language,script,region,variants,calendar,collation,firstDayOfWeek,hourCycle,caseFirst,numeric,numberingSystem\
+         |zh-Hant-TW zh-TW ltr,en-Latn-US en ltr,ar-Arab-EG ar rtl\
+         |de-AT-u-ca-gregory|de-AT,pl;de-AT|1.234,5|en-u-kn;true|[object Intl.Locale]\
+         |TypeError,TypeError,TypeError,TypeError,RangeError,RangeError,EvalError,TypeError,TypeError"
+    );
 }
