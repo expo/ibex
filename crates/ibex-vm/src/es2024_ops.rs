@@ -1315,33 +1315,14 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
     };
     let r_proto = vm.push_root(Value::from_object(proto_obj));
     if !is_gen {
-        let op = vm.roots.intrinsics.object_proto;
-        if let Ok(desc) = alloc_object_with_proto(vm, op, 4) {
-            let r_desc = vm.push_root(Value::from_object(desc));
-            let a_v = vm.roots.atoms.intern("value");
-            let a_w = vm.roots.atoms.intern("writable");
-            let a_e = vm.roots.atoms.intern("enumerable");
-            let a_c = vm.roots.atoms.intern("configurable");
-            let d_ptr = vm.root_at(r_desc).as_ptr().unwrap();
-            let _ = put_own_prop_unchecked(vm, d_ptr, a_v, vm.root_at(saved));
-            let _ =
-                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::TRUE);
-            let _ =
-                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::FALSE);
-            let _ =
-                put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::TRUE);
-            if let Ok(ck) = vm.alloc_ascii(b"constructor") {
-                let p_val = vm.root_at(r_proto);
-                let d_val = vm.root_at(r_desc);
-                let _ = crate::descriptor::builtin_define_property(
-                    vm,
-                    p_val,
-                    Value::from_string(ck),
-                    d_val,
-                );
-            }
-        }
-
+        let fn_val = vm.root_at(saved);
+        let _ = crate::descriptor::add_own_prop_with_attrs(
+            vm,
+            r_proto,
+            vm.wk.constructor,
+            crate::shape::PROP_WRITABLE | crate::shape::PROP_CONFIGURABLE,
+            fn_val,
+        );
     }
     if fn_locked_down {
         let p_live = vm.root_at(r_proto).as_ptr().unwrap();

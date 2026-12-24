@@ -463,7 +463,7 @@ pub(crate) fn add_own_prop_with_attrs(
 /// when forwarding to `Proxy` / `RegExp` / `TypedArray` hooks (`LLP 0007.026`).
 ///
 /// @ref LLP 0007.026#3-settled-design — lazy %Object.prototype% descriptor materialization
-fn materialize_desc_obj(
+pub(crate) fn materialize_desc_obj(
     vm: &mut Vm,
     pd: &ParsedDesc,
     val_r: usize,
