@@ -38,6 +38,7 @@ jobs:
           cargo test --workspace --all-features -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1
           cargo test -p ibex-seam --no-default-features
           cargo test -p ibex-bc --no-default-features
+          cargo test -p ibex-jsi --no-default-features --features intl,web-apis
 
       - name: Security, containment & verification suites under IBEX_GC_STRESS=1
         env:
@@ -48,6 +49,7 @@ jobs:
           cargo test -p ibex-native-abi --test handle_lifecycle_security
           cargo test -p ibex-agent --test agent_integration --test llp_0016_core --test llp_0016_regressions --test llp_0016_worker --test llp_0017 --test pass5_security
           cargo test -p ibex-verify
+          cargo test -p ibex-jsi
 
       - name: Build release CLI, compiler, agent worker & AOT runtime
         run: |
@@ -207,7 +209,7 @@ jobs:
           cargo +nightly miri test -p ibex-vm --lib miri_dispatch_reentry_single_active_context
 
   asan-ubsan:
-    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent, Verify)
+    name: C ASan + UBSan (VM, Heap, BC, Seam, WebCore, NativeABI, Agent, Verify, JSI)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -225,8 +227,10 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
           UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
         run: |
-          cargo test --all-features -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi -p ibex-agent -p ibex-verify \
+          cargo test --all-features -p ibex-vm -p ibex-seam -p ibex-bc -p ibex-heap -p ibex-web-core -p ibex-native-abi -p ibex-agent -p ibex-verify -p ibex-jsi \
             -- --skip lean_and_rust_verifiers --skip differential_ibex_vm_matches_lean4 --skip jvm_java_ibw1 --skip aot_binaries_produce_exact_error_stacks_including_overflow
+      - name: Run ibex-jsi C++ adapter tests (O2, ASan+UBSan, TSan)
+        run: ./crates/ibex-jsi/scripts/test-cpp.sh
 
   macos-arm64:
     name: Workspace Tests, GC Stress & Mach-O AOT (macOS arm64)

@@ -15,8 +15,7 @@ IbexRuntime::IbexRuntime(const IbexRuntimeConfig& config) {
   pool_ = new HandlePool(rt_);
   IbexJsiHandle globalH = ibex_jsi_global(rt_);
   uint64_t globalRaw = ibex_jsi_take_handle_raw(rt_, globalH);
-  // Allocate globalPv_ as a shared node without binding ownerThreadTag_ so constructing the
-  // runtime on a factory thread leaves HandlePool unbound until the first JS-thread call.
+  // Allocate globalPv_ as a shared node; only bind ownerThreadTag_ if explicitly requested.
   globalPv_ = pool_->takeSharedNode();
   globalPv_->rawValue = globalRaw;
   pool_->setGlobalNode(globalPv_);
@@ -24,6 +23,9 @@ IbexRuntime::IbexRuntime(const IbexRuntimeConfig& config) {
   borrowedGlobalValue_ = Value(make<Object>(pool_->borrowedGlobalNode()));
   fastExtModId_ = ibex_jsi_set_fast_ext_call(rt_, &IbexRuntime::fastExtCall, this);
   instrumentation_ = std::make_unique<IbexInstrumentation>(rt_, pool_);
+  if (config.bindToCreatingThread) {
+    pool_->bindOwnerThreadOnce();
+  }
 }
 
 IbexRuntime::~IbexRuntime() {
@@ -50,6 +52,9 @@ IbexRuntime::~IbexRuntime() {
 ICast* IbexRuntime::castInterface(const UUID& interfaceUUID) {
   if (interfaceUUID == IRuntime::uuid) {
     return static_cast<IRuntime*>(this);
+  }
+  if (interfaceUUID == kIbexRuntimeUuid) {
+    return this;
   }
   return Runtime::castInterface(interfaceUUID);
 }
@@ -1090,9 +1095,6 @@ Value IbexRuntime::createErrorKind(uint32_t kind, const String& msg) {
 
 __attribute__((noinline)) IbexPointerValue* IbexRuntime::acquireHandleNodeCold() {
   pool_->drainRemoteDropsOnJsThread();
-  if (!pool_->isOwnerThread()) {
-    pool_->tryBindOrRebindOwner();
-  }
   if (pool_->isOwnerThread()) {
     if (pool_->ownerFree_ != nullptr) {
       IbexPointerValue* pv = pool_->ownerFree_;
@@ -1116,14 +1118,6 @@ IbexPointerValue* IbexRuntime::wrapExistingHandle(IbexJsiHandle handle, uint32_t
 }
 
 __attribute__((noinline)) Runtime::PointerValue* IbexRuntime::clonePtrSlow(IbexPointerValue* ipv) {
-  if (!pool_->isOwnerThread()) {
-    pool_->drainRemoteDropsOnJsThread();
-    if (pool_->tryBindOrRebindOwner() &&
-        ipv->ownerTag.load(std::memory_order_relaxed) == detail::currentThreadTag()) {
-      ++ipv->ownerRefs;
-      return ipv;
-    }
-  }
   IbexPointerValue* copy = acquireHandleNodeNoGc();
   copy->rawValue = ipv->rawValue;
   copy->cachedAtom = ipv->cachedAtom;
@@ -1398,6 +1392,12 @@ void IbexRuntime::hostObjectKeysTrampoline(
 std::unique_ptr<facebook::jsi::Runtime> makeIbexRuntime(
     const IbexRuntimeConfig& config) {
   return std::make_unique<detail::IbexRuntime>(config);
+}
+
+void bindIbexRuntimeToCurrentThread(facebook::jsi::Runtime& runtime) noexcept {
+  if (auto* icast = runtime.castInterface(detail::IbexRuntime::kIbexRuntimeUuid)) {
+    static_cast<detail::IbexRuntime*>(icast)->bindOwnerThreadOnce();
+  }
 }
 
 } // namespace facebook::ibex

@@ -12,6 +12,16 @@ namespace facebook::react {
 
 namespace {
 
+class IbexJSRuntimeHolder final : public JSIRuntimeHolder {
+ public:
+  explicit IbexJSRuntimeHolder(std::unique_ptr<jsi::Runtime> runtime)
+      : JSIRuntimeHolder(std::move(runtime)) {}
+
+  void unstable_initializeOnJsThread() override {
+    facebook::ibex::bindIbexRuntimeToCurrentThread(getRuntime());
+  }
+};
+
 class RCTIbexInstance final : public JSRuntimeFactory {
  public:
   explicit RCTIbexInstance(size_t maxHeapBytes) : maxHeapBytes_(maxHeapBytes) {}
@@ -21,16 +31,13 @@ class RCTIbexInstance final : public JSRuntimeFactory {
     try {
       facebook::ibex::IbexRuntimeConfig cfg;
       cfg.maxHeapBytes = maxHeapBytes_;
+      cfg.bindToCreatingThread = false;
       auto runtime = facebook::ibex::makeIbexRuntime(cfg);
-      // Keep the setup handles scoped so zero external handles remain on the factory thread when
-      // returning; HandlePool then rebinds lazily to jsMessageThread on the first JS-thread call.
-      {
-        auto errorProto = runtime->global()
-                              .getPropertyAsObject(*runtime, "Error")
-                              .getPropertyAsObject(*runtime, "prototype");
-        errorProto.setProperty(*runtime, "jsEngine", "ibex");
-      }
-      return std::make_unique<JSIRuntimeHolder>(std::move(runtime));
+      auto errorProto = runtime->global()
+                            .getPropertyAsObject(*runtime, "Error")
+                            .getPropertyAsObject(*runtime, "prototype");
+      errorProto.setProperty(*runtime, "jsEngine", "ibex");
+      return std::make_unique<IbexJSRuntimeHolder>(std::move(runtime));
     } catch (...) {
       return nullptr;
     }

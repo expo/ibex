@@ -928,7 +928,7 @@ pub fn detach_runtime_backref(vm: &mut Vm) {
 
 /// Tear down in strict order: close sink, detach VM backrefs, drop VM (dropping CapTable
 /// NativeStates), then drop remaining Rust-held C++ guards (`host_fn_buckets`, `host_obj_slots`,
-/// `fallback_native_states`, `native_buffers`).
+/// `fallback_native_states`, `native_buffers_by_ext`, `native_buffers_empty`).
 ///
 /// @ref LLP 0038#3-threading-and-re-entrancy -- ordered runtime teardown and handle sink closure
 pub fn destroy_runtime(mut boxed: Box<IbexJsiRuntime>) {

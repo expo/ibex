@@ -1,12 +1,5 @@
 // Standalone C++ regression tests for the Ibex JSI adapter (HandlePool, FastView, PackedDouble NaN).
-// Build against React Native JSI headers and libibex_jsi.a:
-//   clang++ -std=c++20 -Wall -Wextra -Werror -O2 \
-//     -Icrates/ibex-jsi/cpp/include -Icrates/ibex-jsi/cpp -Icrates/ibex-jsi/include \
-//     -I<rn>/ReactCommon/jsi \
-//     crates/ibex-jsi/tests/cpp_adapter_tests.cpp \
-//     crates/ibex-jsi/cpp/IbexRuntime.cpp crates/ibex-jsi/cpp/IbexRuntimeObjects.cpp \
-//     <rn>/ReactCommon/jsi/jsi/jsi.cpp target/debug/libibex_jsi.a \
-//     -framework CoreFoundation -framework Security -o /tmp/ibex_cpp_tests && /tmp/ibex_cpp_tests
+// Run via: ./crates/ibex-jsi/scripts/test-cpp.sh
 
 #include "ibex/IbexRuntime.h"
 #include "IbexRuntimeInternal.h"
@@ -38,8 +31,21 @@ double makeForgedNan(uint64_t bits) {
   return d;
 }
 
+struct TrackingNativeState final : public jsi::NativeState {
+  std::atomic<int>* destroyed;
+  explicit TrackingNativeState(std::atomic<int>* d) : destroyed(d) {}
+  ~TrackingNativeState() override {
+    destroyed->fetch_add(1, std::memory_order_seq_cst);
+  }
+};
+
 void testNonCanonicalNanPackedDoubleArray() {
-  auto rt = ibex::makeIbexRuntime();
+  ibex::IbexRuntimeConfig cfg;
+  cfg.bindToCreatingThread = true;
+  auto rt = ibex::makeIbexRuntime(cfg);
+  auto* impl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+  assert(impl->isHandlePoolBoundToCurrentThread());
+
   const double forged = makeForgedNan(0xfffe000000000008ULL);
 
   // Create a PackedDouble array and overwrite + push in-place + push causing growth.
@@ -77,70 +83,184 @@ void testNonCanonicalNanPackedDoubleArray() {
   std::printf("[pass] testNonCanonicalNanPackedDoubleArray\n");
 }
 
-void testCrossThreadFactoryCreationAndRebind() {
-  // Case 1: Created on thread A with zero JSI calls, then executed on thread B.
+void testCrossThreadFactoryCreationAndExplicitBind() {
+  // Mirror RCTIbexInstance::createJSRuntime + JSRuntime::unstable_initializeOnJsThread:
+  // default bindToCreatingThread = false keeps HandlePool unbound on factory thread A,
+  // even after JSI calls, and explicit bindIbexRuntimeToCurrentThread permanently binds
+  // to JS thread B.
+  auto rt = ibex::makeIbexRuntime();
+  auto* impl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+  assert(!impl->isHandlePoolBoundToCurrentThread());
   {
-    auto rt = ibex::makeIbexRuntime();
-    std::thread jsThread([rt = std::move(rt)]() mutable {
-      auto* impl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
-      for (int i = 0; i < 512; ++i) {
-        auto obj = jsi::Object(*rt);
-        obj.setProperty(*rt, "k", i);
-      }
-      assert(impl->isHandlePoolBoundToCurrentThread());
-      auto v = evalJs(*rt, "1 + 2");
-      assert(v.asNumber() == 3.0);
-      rt.reset();
-    });
-    jsThread.join();
+    auto errorProto = rt->global()
+                          .getPropertyAsObject(*rt, "Error")
+                          .getPropertyAsObject(*rt, "prototype");
+    errorProto.setProperty(*rt, "jsEngine", "ibex");
   }
+  assert(!impl->isHandlePoolBoundToCurrentThread());
 
-  // Case 2: Mirror RCTIbexInstance::createJSRuntime: construct and set Error.prototype.jsEngine
-  // on thread A (dropping transient handles before returning), then run JS on thread B.
-  {
-    auto rt = ibex::makeIbexRuntime();
-    {
-      auto errorProto = rt->global()
-                            .getPropertyAsObject(*rt, "Error")
-                            .getPropertyAsObject(*rt, "prototype");
-      errorProto.setProperty(*rt, "jsEngine", "ibex");
-    }
-    std::thread jsThread([rt = std::move(rt)]() mutable {
-      auto* impl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
-      auto eng = evalJs(*rt, "Error.prototype.jsEngine");
-      assert(eng.isString() && eng.asString(*rt).utf8(*rt) == "ibex");
-      assert(impl->isHandlePoolBoundToCurrentThread());
-      for (int i = 0; i < 1024; ++i) {
-        auto obj = jsi::Object(*rt);
-        obj.setProperty(*rt, "n", i);
-      }
-      assert(impl->isHandlePoolBoundToCurrentThread());
-      rt->instrumentation().collectGarbage("");
-      rt.reset();
+  std::thread jsThread([rt = std::move(rt)]() mutable {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    assert(!rtImpl->isHandlePoolBoundToCurrentThread());
+    ibex::bindIbexRuntimeToCurrentThread(*rt);
+    assert(rtImpl->isHandlePoolBoundToCurrentThread());
+    // Pre-bind factory drops were drained during bind.
+    assert(rtImpl->handlePoolRemoteDropCount() == 0);
+
+    // Calling bind from another thread after binding must be a safe no-op.
+    std::thread other([&rt]() {
+      ibex::bindIbexRuntimeToCurrentThread(*rt);
     });
-    jsThread.join();
-  }
-  std::printf("[pass] testCrossThreadFactoryCreationAndRebind\n");
+    other.join();
+    assert(rtImpl->isHandlePoolBoundToCurrentThread());
+
+    auto eng = evalJs(*rt, "Error.prototype.jsEngine");
+    assert(eng.isString() && eng.asString(*rt).utf8(*rt) == "ibex");
+    for (int i = 0; i < 1024; ++i) {
+      auto obj = jsi::Object(*rt);
+      obj.setProperty(*rt, "n", i);
+    }
+    assert(rtImpl->handlePoolSlabCount() == 1);
+    rt->instrumentation().collectGarbage("");
+    rt.reset();
+  });
+  jsThread.join();
+  std::printf("[pass] testCrossThreadFactoryCreationAndExplicitBind\n");
 }
 
-struct TrackingNativeState final : public jsi::NativeState {
-  std::atomic<int>* destroyed;
-  explicit TrackingNativeState(std::atomic<int>* d) : destroyed(d) {}
-  ~TrackingNativeState() override {
-    destroyed->fetch_add(1, std::memory_order_seq_cst);
-  }
-};
-
-void testOffThreadHandleDropsDuringGcAndDrainMicrotasks() {
-  // Keep one handle on thread A while thread B uses the runtime so shared nodes are also tested,
-  // and drop handles from a third thread concurrently with GC on thread B.
-  auto rt = ibex::makeIbexRuntime();
-  auto pinnedOnThreadA = std::make_unique<jsi::Object>(*rt);
-
+void testFactoryHandleDroppedConcurrentlyWithJsAndGc() {
+  // Thread A creates the runtime (default unbound) and keeps live handles attached to
+  // TrackingNativeState. Thread B binds as the JS thread and runs JS + GC while Thread A
+  // drops its handles concurrently with GC on Thread B. Also tests creating a handle on A,
+  // moving it to B, and dropping it on B (must drain cleanly with zero leaks).
   std::atomic<int> stateDestroyed{0};
+  auto rt = ibex::makeIbexRuntime();
 
-  std::thread jsThread([&rt, &stateDestroyed]() {
-    // 1. Concurrent off-thread handle destruction during repeated GC collections.
+  constexpr int kThreadACount = 64;
+  std::vector<jsi::Object> heldOnThreadA;
+  heldOnThreadA.reserve(kThreadACount);
+  for (int i = 0; i < kThreadACount; ++i) {
+    auto obj = jsi::Object(*rt);
+    obj.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
+    heldOnThreadA.push_back(std::move(obj));
+  }
+
+  // Handle created on A, moved to B, and dropped on B.
+  auto movedToThreadB = jsi::Object(*rt);
+  movedToThreadB.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
+
+  std::atomic<bool> jsThreadBound{false};
+  std::atomic<bool> threadADropped{false};
+
+  std::thread jsThread([&rt,
+                        &stateDestroyed,
+                        &jsThreadBound,
+                        &threadADropped,
+                        moved = std::move(movedToThreadB)]() mutable {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    ibex::bindIbexRuntimeToCurrentThread(*rt);
+    assert(rtImpl->isHandlePoolBoundToCurrentThread());
+
+    // Drop the handle created on A while running on B; must reclaim cleanly.
+    {
+      auto local = std::move(moved);
+      (void)local;
+    }
+
+    // Signal Thread A to drop its handles concurrently with JS execution and GC.
+    jsThreadBound.store(true, std::memory_order_release);
+
+    for (int i = 0; i < 64; ++i) {
+      evalJs(*rt, "({ a: [1, 2, 3], b: 'alloc_' + Math.random() })");
+      rt->instrumentation().collectGarbage("");
+      rt->drainMicrotasks();
+    }
+
+    while (!threadADropped.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+
+    // Drain remote drops and run GC: all kThreadACount + 1 NativeStates must be reclaimed.
+    assert(rt->drainMicrotasks());
+    assert(rtImpl->handlePoolRemoteDropCount() == 0);
+    rt->instrumentation().collectGarbage("");
+    assert(stateDestroyed.load(std::memory_order_seq_cst) == kThreadACount + 1);
+    rt.reset();
+  });
+
+  while (!jsThreadBound.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  // Drop Thread A's handles one by one concurrently with JS + GC on Thread B.
+  while (!heldOnThreadA.empty()) {
+    heldOnThreadA.pop_back();
+  }
+  threadADropped.store(true, std::memory_order_release);
+
+  jsThread.join();
+  std::printf("[pass] testFactoryHandleDroppedConcurrentlyWithJsAndGc\n");
+}
+
+void testSerialQueueUnboundMultiThreadNoLeaks() {
+  // Valid jsi.h setup: serial dispatch queue where each serialized block may execute on a
+  // different OS thread. With bindToCreatingThread = false and no bind call, every handle is
+  // a shared node and drains cleanly across arbitrary threads with bounded slab count.
+  std::atomic<int> stateDestroyed{0};
+  auto rt = ibex::makeIbexRuntime();
+  auto* impl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+  assert(!impl->isHandlePoolBoundToCurrentThread());
+
+  constexpr int kRounds = 24;
+  constexpr int kPerRound = 32;
+  for (int r = 0; r < kRounds; ++r) {
+    std::vector<jsi::Object> batch;
+    std::thread producer([&rt, &batch, &stateDestroyed]() {
+      batch.reserve(kPerRound);
+      for (int i = 0; i < kPerRound; ++i) {
+        auto obj = jsi::Object(*rt);
+        obj.setProperty(*rt, "v", i);
+        obj.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
+        batch.push_back(std::move(obj));
+      }
+    });
+    producer.join();
+
+    // Drop on a different OS thread.
+    std::thread consumer([handles = std::move(batch)]() mutable {
+      handles.clear();
+    });
+    consumer.join();
+
+    // Drain and collect on yet another OS thread.
+    std::thread collector([&rt]() {
+      auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+      assert(!rtImpl->isHandlePoolBoundToCurrentThread());
+      assert(rt->drainMicrotasks());
+      assert(rtImpl->handlePoolRemoteDropCount() == 0);
+      rt->instrumentation().collectGarbage("");
+    });
+    collector.join();
+  }
+
+  assert(stateDestroyed.load(std::memory_order_seq_cst) == kRounds * kPerRound);
+  // 24 * 32 = 768 handles created and dropped across 72 threads must reuse the single 256-node slab.
+  assert(impl->handlePoolSlabCount() == 1);
+  rt.reset();
+  std::printf("[pass] testSerialQueueUnboundMultiThreadNoLeaks\n");
+}
+
+void testOffThreadHandleDropsDuringGcDrainAndTeardown() {
+  std::atomic<int> stateDestroyed{0};
+  std::unique_ptr<jsi::Object> outlivingHandle;
+
+  std::thread jsThread([&stateDestroyed, &outlivingHandle]() {
+    ibex::IbexRuntimeConfig cfg;
+    cfg.bindToCreatingThread = true;
+    auto rt = ibex::makeIbexRuntime(cfg);
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    assert(rtImpl->isHandlePoolBoundToCurrentThread());
+
+    // 1. Concurrent off-thread destruction of bound owner nodes during repeated GC collections.
     for (int round = 0; round < 10; ++round) {
       std::vector<jsi::Value> toDropOffThread;
       toDropOffThread.reserve(128);
@@ -159,8 +279,10 @@ void testOffThreadHandleDropsDuringGcAndDrainMicrotasks() {
       dropper.join();
       rt->drainMicrotasks();
     }
+    assert(rtImpl->handlePoolRemoteDropCount() == 0);
+    assert(rtImpl->handlePoolSlabCount() == 1);
 
-    // 2. drainMicrotasks() drains remoteDrops_ even when zero microtasks are pending.
+    // 2. drainMicrotasks() flushes remoteDrops_ even when zero microtasks are pending.
     {
       auto obj = jsi::Object(*rt);
       obj.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
@@ -168,28 +290,30 @@ void testOffThreadHandleDropsDuringGcAndDrainMicrotasks() {
         (void)o;
       });
       dropper.join();
-      // No microtasks pending: drainMicrotasks must still flush remoteDrops_.
       assert(rt->drainMicrotasks());
       rt->instrumentation().collectGarbage("");
       assert(stateDestroyed.load(std::memory_order_seq_cst) == 1);
     }
 
-    // 3. Destroy runtime while pinnedOnThreadA still exists on thread A.
+    // 3. Hand an owner handle to the main thread and destroy runtime before main drops it.
+    outlivingHandle = std::make_unique<jsi::Object>(*rt);
     rt.reset();
   });
 
   jsThread.join();
   // Drop handle after ~IbexRuntime() completes: must cleanly free HandlePool without UAF.
-  pinnedOnThreadA.reset();
-  std::printf("[pass] testOffThreadHandleDropsDuringGcAndDrainMicrotasks\n");
+  outlivingHandle.reset();
+  std::printf("[pass] testOffThreadHandleDropsDuringGcDrainAndTeardown\n");
 }
 
 } // namespace
 
 int main() {
   testNonCanonicalNanPackedDoubleArray();
-  testCrossThreadFactoryCreationAndRebind();
-  testOffThreadHandleDropsDuringGcAndDrainMicrotasks();
+  testCrossThreadFactoryCreationAndExplicitBind();
+  testFactoryHandleDroppedConcurrentlyWithJsAndGc();
+  testSerialQueueUnboundMultiThreadNoLeaks();
+  testOffThreadHandleDropsDuringGcDrainAndTeardown();
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }

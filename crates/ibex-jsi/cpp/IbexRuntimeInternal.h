@@ -154,8 +154,25 @@ class IbexRuntime final : public Runtime {
 
   Instrumentation& instrumentation() override;
 
+  static constexpr UUID kIbexRuntimeUuid{
+      0x8b4c92a1u, 0x3e65u, 0x4f71u, 0x9c2eu, 0x5d7a104f8e23ULL};
+
+  void bindOwnerThreadOnce() noexcept {
+    if (pool_ != nullptr) {
+      pool_->bindOwnerThreadOnce();
+    }
+  }
+
   bool isHandlePoolBoundToCurrentThread() const noexcept {
     return pool_ != nullptr && pool_->isOwnerThread();
+  }
+
+  size_t handlePoolSlabCount() const noexcept {
+    return pool_ != nullptr ? pool_->slabCount() : 0;
+  }
+
+  size_t handlePoolRemoteDropCount() const noexcept {
+    return pool_ != nullptr ? pool_->remoteDropCount() : 0;
   }
 
   Value evaluateJavaScript(
