@@ -74,6 +74,13 @@ process warms up twice and times eight iterations. Include `ibex3-jit` in the en
 middleware with in-memory requests. Each response must retain its body when
 middleware sets headers. The digest includes the total body length.
 
+`node bench/real-apps.mjs --only react-reconciler --aot` runs client-side
+React on the production `react-reconciler` with an in-memory host, as React
+Native does with a native one. It mounts the incident dashboard, updates it
+through hooks, context and keyed lists, and unmounts it. The benchmark runs
+React's scheduled work itself, on a fixed clock. The check covers the final
+tree, host operations by kind, and effects run and cleaned up.
+
 Run `node bench/v8-v7.mjs --samples 3` for the upstream V8 suite score. The
 runner fetches the sources at V8 tag 3.29.81, compiles them as a classic script,
 and runs the official warm-up, timing and scoring in fresh interpreter

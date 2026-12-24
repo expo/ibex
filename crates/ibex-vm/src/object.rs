@@ -604,8 +604,8 @@ fn get_prop_result_with_getter(
         }
         // @ref LLP 0001#3.3 — ToPropertyKey can produce an index only
         // after running guest code. The receiver has already been reloaded.
-        if let Some(index) = vm.roots.atoms.try_get_str(atom)
-            .and_then(crate::descriptor::parse_array_index_str)
+        let index = vm.roots.atoms.try_get_str(atom).and_then(crate::descriptor::parse_array_index_str);
+        if let Some(index) = index
             && let Some(unit) = crate::string_ops::string_get_index(
                 vm, receiver.as_ptr().unwrap(), index as usize,
             ).map_err(|_| vm.make_range_error("Out of memory"))?
@@ -613,7 +613,9 @@ fn get_prop_result_with_getter(
             return Ok(unit);
         }
         let sp = vm.roots.intrinsics.string_proto;
-        return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
+        // A longer string has the index itself.
+        let (pic, synth) = if index.is_none() { (pic, crate::abi::SYNTH_SHAPE_STRING) } else { (None, 0) };
+        return lookup_proto_chain(vm, receiver, sp, atom, pic, synth);
     }
     if receiver.is_number() {
         return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.number_proto, atom, pic, crate::abi::SYNTH_SHAPE_NUMBER);
@@ -920,6 +922,7 @@ fn lookup_proto_with_getter(
         hops += 1;
         if hops == 64 {
             vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            vm.state.lean_deep_chain = 1;
             hops = 0;
         }
         let raw = vm.heap.ptr_to_raw(cur);

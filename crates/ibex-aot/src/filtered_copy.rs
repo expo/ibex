@@ -1,13 +1,13 @@
 //! @ref LLP 0004#filtered-property-copies — match the filtered for-in loop
 //! recognized by the x86-64 key scanner, with AOT register and entry checks.
-use crate::analyze::{DecodedOp::*, RegSet, Start, op_normal_succs, op_use_def};
+use crate::analyze::{DecodedOp::*, FuncAnalysis, RegSet, Start, op_normal_succs, op_use_def};
 use crate::emit::EmitCtx;
+use ibex_bc::ModuleView;
 use std::fmt::Write;
 
 // Require a fresh empty literal on every path from entry. A backedge or
 // handler could carry a previously populated or escaped target.
-fn fresh(ctx: &EmitCtx<'_>, at: usize, dest: u8) -> bool {
-    let f = ctx.fa;
+fn fresh(f: &FuncAnalysis, view: &ModuleView<'_>, at: usize, dest: u8) -> bool {
     if !f.needs_budget
         || at > 256
         || f.start != Start::Entry
@@ -33,7 +33,7 @@ fn fresh(ctx: &EmitCtx<'_>, at: usize, dest: u8) -> bool {
             private = matches!(
                 k.op,
                 NewObjectWithBuffer { dst, tid }
-                    if dst == dest && ctx.view.obj_template(tid).is_some_and(|t| t.is_empty())
+                    if dst == dest && view.obj_template(tid).is_some_and(|t| t.is_empty())
             );
         }
         for j in op_normal_succs(k.op, i, f.insts.len(), &f.pc_to_idx)
@@ -51,15 +51,21 @@ fn fresh(ctx: &EmitCtx<'_>, at: usize, dest: u8) -> bool {
     incoming[at] == Some(true)
 }
 
-pub(crate) fn emit(
-    out: &mut String,
-    helpers: &mut String,
-    ctx: &EmitCtx<'_>,
-    pos: usize,
-) -> Option<()> {
-    let f = ctx.fa;
+/// A matched loop: the registers it reads, its method site, the filtered names and where it exits.
+pub(crate) struct FilteredCopy {
+    pub argument: u8,
+    pub source: u8,
+    pub dest: u8,
+    pub holder: u8,
+    pub atom: u16,
+    pub ic: u8,
+    pub excluded: Vec<u32>,
+    pub after: usize,
+    pub site: u64,
+}
+
+pub(crate) fn find(f: &FuncAnalysis, view: &ModuleView<'_>, pos: usize) -> Option<FilteredCopy> {
     let code = &f.insts;
-    let view = ctx.view;
     let [start, length, zero, less, jump, ..] = code.get(pos..)? else {
         return None;
     };
@@ -222,18 +228,28 @@ pub(crate) fn emit(
     if excluded.is_empty()
         || dest == argument
         || dest == holder
-        || !fresh(ctx, pos, dest)
-        || [source, argument, holder, dest]
-            .iter()
-            .any(|r| ctx.lazy.contains_key(r))
+        || !fresh(f, view, pos, dest)
         || view.string_to_rust(atom.into())? != "call"
     {
+        return None;
+    }
+    let site = (u64::from(f.fn_id) << 32) | start.pc as u64;
+    Some(FilteredCopy { argument, source, dest, holder, atom, ic, excluded, after, site })
+}
+
+pub(crate) fn emit(
+    out: &mut String,
+    helpers: &mut String,
+    ctx: &EmitCtx<'_>,
+    pos: usize,
+) -> Option<()> {
+    let FilteredCopy { argument, source, dest, holder, atom, ic, excluded, after, site } = find(ctx.fa, ctx.view, pos)?;
+    if [source, argument, holder, dest].iter().any(|r| ctx.lazy.contains_key(r)) {
         return None;
     }
     if !helpers.contains("static int ibex_aot_filtered_copy(") {
         helpers.push_str(include_str!("filtered_copy.c"));
     }
-    let site = (u64::from(f.fn_id) << 32) | start.pc as u64;
     let ids = excluded
         .iter()
         .map(u32::to_string)

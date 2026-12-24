@@ -799,3 +799,41 @@ in 18 blocks. An independent 72-block repeat gave −0.36%
 differed from finite grants on both builds. [LLP 0037.000 §225](0037.000-true-bun-style-aot.rfc.md#225-account-for-completed-scans-across-dispatch-and-compiled-loops)
 records the subsequent fix. The local raw data,
 diagnostics and checks are in `target/bun-aot-0038.013/`.
+
+## 24. Compact calling convention (2026-12-22)
+
+A React reconciler makes about 750,000 calls per iteration and spends no time in loops worth a special form. There the ordinary code pays for frames: each call publishes a `CallFrame`, widens values to 64 bits in `regs` and reads them back. This convention compiles whole functions again, in one C unit per module, without frames between them.
+
+### 24.1 Values and roots
+
+Values are 32-bit `SmallValue`s in C locals. The closure, the receiver and the first four arguments travel in registers. A value that lives across a call sits in a slot of a root area of the VM (`lean_base` to `lean_end`), allocated at the first entry, which the collector scans and updates up to `lean_sp`. Only slow paths write `lean_sp`. Registers are split into independent values first, so few of them need a slot. `SV_EMPTY` as a result means an exception.
+
+Each function that calls checks the root area and the native stack, of which half stays free for the runtime: it bounds nested entries by count, not by address. A property read checks them before it runs a getter. A frame exists only at the outer entry (`ln_enter`). Calls to natives, other modules and functions that stay in ordinary code go through it.
+
+### 24.2 Property access
+
+Sites that use one object share one shape check until the next call. Each group of sites learns a shape and the offsets of its fields. A static analysis finds where the check still holds. After each call the shape is checked again, and if it has changed, the function goes on in a second copy that assumes nothing. Three or more stores in a row to `this` are written at once when they add the same properties as before.
+
+Sites with several shapes share one table keyed by shape and name. It also holds inherited, absent and getter properties, and has one key each for unmodified strings, numbers, arrays, functions and collections. The runtime does not cache `prototype`, `name` and `length` for functions, because some have them without a slot and others inherit them.
+
+What the sites learn is static C data that belongs to the first VM that enters it. Another VM of the process, or the same VM after a realm reset, runs ordinary code. The shared table takes no dictionaries: `delete` changes them without a new shape id, and a major collection can give the id of a dead one to an object with other slots. It takes no built-in iterators either, because they share one shape and have different prototypes.
+
+A lookup pays fuel for every 64 prototypes it passes, and each site of the interpreter pays for its own first lookup. After the first such payment the shared table takes no more inherited or absent properties, so those lookups use the same caches as the interpreter.
+
+### 24.3 Which functions and modules
+
+Async functions, generators, derived constructors and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.
+
+Ordinary code is much faster on loops over numbers, strings and typed arrays, which have their own forms. Calls between the two kinds of code are slow, so a module uses one or the other. It takes this convention if it has at least 320 functions, less than 5% of its instructions are arithmetic or element accesses inside loops, and it does not mention `Proxy`. The interpreter charges proxy traps in a way this code cannot repeat. Executables of `ibex build` never qualify: their host always installs an interrupt handle, and their main turn can pause. `IBEX_AOT_LEAN=0` and `=1` override the choice. `=stress` also keeps the code under GC stress, to test its roots.
+
+### 24.4 Results and limits
+
+On an M4 Mac the reconciler takes 11.2 ms per iteration instead of 19.5 ms, and server rendering 8.7 ms instead of 9.2 ms (medians of 13 runs). Among the programs of `bench/real-apps.mjs` the rule also picks `graphql-engine` (18.7 ms instead of 23.6 ms for the whole process), `react-dom-ssr` (13.8 instead of 14.3) and `react-reconciler` (17.0 instead of 25.7). The other applications of both sets keep ordinary code and stay within about 1%. Results and fuel are unchanged. Binaries of these programs grow by 24–28%, because ordinary code stays for the cases above.
+
+One difference remains: recursion goes deeper before the `RangeError`.
+
+### 24.5 Stack traces
+
+A function writes its position to a root slot above its live values before each operation that can leave the generated code. The position is the offset of the instruction in the code of all functions of the module, which names the function too. `ln_enter` writes the index of its frame the same way. Both are immediates that no value uses, so the collector skips them. This costs about 1% of the two times above. `format_stack_trace` reads the slots from `lean_sp` down and puts the functions it finds in place of the frame that entered them.
+
+The slots do not hold the closure of a function. `Error.captureStackTrace(o, f)` therefore stops skipping at the first function with the code of `f`, even if it is another closure.
