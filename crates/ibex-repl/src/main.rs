@@ -77,7 +77,8 @@ fn repl_help() -> &'static str {
        Alt-Enter                Insert a newline without submitting\n\
        Ctrl-C                   Cancel current line / interrupt pending await\n\
        _ / _error               Last evaluated value / last thrown error\n\
-       Top-level await & ESM    `await expr`, `import { x } from \"./mod.ts\"`, `await import(...)`"
+       Top-level await & ESM    `await expr`, `import { x } from \"./mod.ts\"`, `await import(...)`\n\
+       CommonJS                 `require(\"./mod.cjs\")`, `require(\"package\")`"
 }
 
 struct CliArgs {

@@ -318,6 +318,63 @@ fn imports_live_bindings_caching_ts_json_cjs_node_modules_and_dynamic() {
 }
 
 #[test]
+fn require_returns_module_exports_and_shares_the_import_cache() {
+    let dir = make_temp_dir("require");
+    for package in ["dual", "fields"] {
+        fs::create_dir_all(dir.join("node_modules").join(package)).unwrap();
+    }
+    for (name, source) in [
+        ("add.cjs", "module.exports = (a, b) => a + b; module.exports.version = 3;"),
+        ("transpiled.cjs", "exports.__esModule = true; exports.default = require('./add.cjs').version;"),
+        ("data.json", "{\"x\": [1, 2]}"),
+        ("esm.mjs", "export default 7; export const named = 8;"),
+        ("wait.mjs", "export const late = await new Promise(done => setTimeout(done, 1, 9));"),
+        ("bad.cjs", "throw new RangeError('boom');"),
+        ("spin.cjs", "for (;;);"),
+        ("node_modules/dual/package.json", r#"{"exports": {"import": "./i.mjs", "require": "./r.cjs"}}"#),
+        ("node_modules/dual/i.mjs", "export default 'import';"),
+        ("node_modules/dual/r.cjs", "module.exports = 'require';"),
+        ("node_modules/fields/package.json", r#"{"module": "./i.mjs", "main": "./r.cjs"}"#),
+        ("node_modules/fields/i.mjs", "export default 'module';"),
+        ("node_modules/fields/r.cjs", "module.exports = 'main';"),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+    }
+
+    let mut repl = new_repl(dir.clone(), SyntaxMode::JavaScript);
+    let attempt = |call: &str| {
+        format!("try {{ {call} }} catch (e) {{ e.name + ': ' + e.message.split(/:|\\. /)[0] }}")
+    };
+    for (input, expected) in [
+        ("const add = require('./add.cjs'); add(2, 3)", "5"),
+        ("(await import('./add.cjs')).default === add && require('./add') === add", "true"),
+        ("require('./transpiled.cjs').default", "3"),
+        ("require('./data.json').x[1]", "2"),
+        ("const { default: seven, named } = require('./esm.mjs'); [seven, named].join()", "'7,8'"),
+        ("require('dual') + ' ' + (await import('dual')).default", "'require import'"),
+        ("require('fields') + ' ' + (await import('fields')).default", "'main module'"),
+        (
+            &attempt("require('./wait.mjs')"),
+            "'TypeError: require() cannot load a module that waits in top-level await'",
+        ),
+        ("(await import('./wait.mjs')).late + require('./wait.mjs').late", "18"),
+        (&attempt("require('./bad.cjs')"), "'RangeError: boom'"),
+        (&attempt("require('missing')"), r"'Error: Cannot find module \'missing\''"),
+        ("Object.keys(globalThis).includes('require')", "false"),
+    ] {
+        assert_eq!(eval_str(&mut repl, input), expected, "{input}");
+    }
+
+    repl.set_fuel_budget(1_000_000);
+    match repl.eval(&attempt("require('./spin.cjs')")) {
+        EvalOutcome::Error(message) => assert!(message.contains("fuel"), "{message}"),
+        other => panic!("the program must not catch the fuel limit: {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn multiline_incompleteness_detection() {
     let ts = SyntaxMode::TypeScript;
     // Incomplete snippets
