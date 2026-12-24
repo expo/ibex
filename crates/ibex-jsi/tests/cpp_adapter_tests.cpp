@@ -9,10 +9,12 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -306,6 +308,124 @@ void testOffThreadHandleDropsDuringGcDrainAndTeardown() {
   std::printf("[pass] testOffThreadHandleDropsDuringGcDrainAndTeardown\n");
 }
 
+void testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles() {
+  // Mirror React Native iOS RuntimeScheduler::executeNowOnTheSameThread:
+  // Thread B is the permanently bound JS thread, blocked while Thread A (e.g. main thread)
+  // runs serialized JS and drains remoteDrops_. Queued owner nodes belonging to Thread B
+  // must stay queued (not cleared/recycled into sharedFree_ or subtracted from
+  // sharedRefBalance_), so surviving aliases on Thread B remain intact and post-teardown
+  // shared handles do not trigger premature HandlePool deletion.
+  std::atomic<int> stateDestroyed{0};
+  auto rt = ibex::makeIbexRuntime();
+
+  // Keep a pre-bind shared handle alive past runtime teardown to verify sharedRefBalance_
+  // is never undercounted when owner nodes are requeued on Thread A.
+  auto outlivingShared = std::make_unique<jsi::Object>(*rt);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  int phase = 0; // 0: setup on B, 1: B blocked & A runs JS, 2: A done & B resumes
+
+  std::unique_ptr<jsi::Object> droppedAliasFromB;
+  std::unique_ptr<jsi::Object> singleRefFromB;
+
+  std::thread jsThread([&]() {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    ibex::bindIbexRuntimeToCurrentThread(*rt);
+    assert(rtImpl->isHandlePoolBoundToCurrentThread());
+
+    // Create an owner object with two aliases sharing one node (ownerRefs == 2).
+    auto objA = jsi::Object(*rt);
+    objA.setProperty(*rt, "tag", "live-owner-value");
+    objA.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
+    jsi::Value survivingAliasB(*rt, objA);
+    droppedAliasFromB = std::make_unique<jsi::Object>(std::move(objA));
+
+    // Also create a single-ref owner object (ownerRefs == 1) to drop on Thread A.
+    auto objC = jsi::Object(*rt);
+    objC.setProperty(*rt, "tag", "single-ref");
+    objC.setNativeState(*rt, std::make_shared<TrackingNativeState>(&stateDestroyed));
+    singleRefFromB = std::make_unique<jsi::Object>(std::move(objC));
+
+    // Hand off to Thread A and block Thread B (just like executeNowOnTheSameThread).
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      phase = 1;
+    }
+    cv.notify_one();
+
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&]() { return phase == 2; });
+    }
+
+    // Thread B resumes: survivingAliasB must still point to the exact original object.
+    assert(survivingAliasB.isObject());
+    auto survivingObj = survivingAliasB.asObject(*rt);
+    auto tag = survivingObj.getProperty(*rt, "tag");
+    assert(tag.isString() && tag.asString(*rt).utf8(*rt) == "live-owner-value");
+    assert(survivingObj.hasNativeState(*rt));
+
+    // Draining on Thread B now processes both queued owner nodes:
+    // - survivingAliasB's node decrements ownerRefs 2 -> 1 (stays live)
+    // - singleRefFromB's node decrements ownerRefs 1 -> 0 (recycled, GC reclaims NativeState)
+    assert(rt->drainMicrotasks());
+    assert(rtImpl->handlePoolRemoteDropCount() == 0);
+    rt->instrumentation().collectGarbage("");
+    assert(stateDestroyed.load(std::memory_order_seq_cst) == 1);
+
+    // Drop the last surviving reference to survivingAliasB and collect it.
+    survivingObj = jsi::Object(*rt);
+    survivingAliasB = jsi::Value::undefined();
+    rt->instrumentation().collectGarbage("");
+    assert(stateDestroyed.load(std::memory_order_seq_cst) == 2);
+
+    // Tear down runtime while outlivingShared is still held on Thread A.
+    rt.reset();
+  });
+
+  // Wait for Thread B to bind and block.
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&]() { return phase == 1; });
+  }
+
+  // Drop one alias of the shared owner node and the single-ref owner node on Thread A.
+  droppedAliasFromB.reset();
+  singleRefFromB.reset();
+
+  // Run serialized JS on Thread A (non-owner thread): allocate/drop shared handles,
+  // trigger drainRemoteDropsOnJsThread(), eval JS, and run GC.
+  {
+    auto* rtImpl = static_cast<ibex::detail::IbexRuntime*>(rt.get());
+    assert(!rtImpl->isHandlePoolBoundToCurrentThread());
+    for (int i = 0; i < 64; ++i) {
+      auto tmp = jsi::Object(*rt);
+      tmp.setProperty(*rt, "fromMain", i);
+    }
+    auto v = evalJs(*rt, "40 + 2");
+    assert(v.isNumber() && v.asNumber() == 42.0);
+    assert(rt->drainMicrotasks());
+    rt->instrumentation().collectGarbage("");
+    // Both owner drops from Thread B must remain queued for Thread B; transient shared
+    // handles created and dropped on Thread A must have drained cleanly.
+    assert(rtImpl->handlePoolRemoteDropCount() == 2);
+    assert(stateDestroyed.load(std::memory_order_seq_cst) == 0);
+  }
+
+  // Unblock Thread B.
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    phase = 2;
+  }
+  cv.notify_one();
+  jsThread.join();
+
+  // Drop outlivingShared after ~IbexRuntime() completes: must not UAF HandlePool.
+  outlivingShared.reset();
+  std::printf("[pass] testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles\n");
+}
+
 } // namespace
 
 int main() {
@@ -314,6 +434,7 @@ int main() {
   testFactoryHandleDroppedConcurrentlyWithJsAndGc();
   testSerialQueueUnboundMultiThreadNoLeaks();
   testOffThreadHandleDropsDuringGcDrainAndTeardown();
+  testSynchronousJsOnNonOwnerThreadPreservesOwnerHandles();
   std::printf("ALL C++ ADAPTER TESTS PASSED\n");
   return 0;
 }

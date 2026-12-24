@@ -11,6 +11,7 @@
 #endif
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -310,6 +311,7 @@ struct HandlePool {
       return;
     }
     size_t sharedFreed = 0;
+    size_t requeueCount = 0;
     IbexPointerValue* sharedHead = nullptr;
     IbexPointerValue* sharedTail = nullptr;
     for (IbexPointerValue* pv : drainScratch_) {
@@ -318,10 +320,10 @@ struct HandlePool {
         if (--pv->ownerRefs == 0) {
           recycleOnOwner(pv);
         }
-      } else {
-        // Every non-owner entry is a shared node (ownerTag == nullptr): owner nodes only exist
-        // after explicit permanent binding to the dedicated JS thread. Safe to clear rawValue
-        // here because we are on the JS thread (never concurrent with GC).
+      } else if (tag == nullptr) {
+        // Shared node (allocated while unbound or on a non-owner thread, e.g. main-thread
+        // synchronous JS via RuntimeScheduler::executeNowOnTheSameThread). Safe to clear
+        // rawValue here because JS execution and GC are serialized with this drain.
         pv->rawValue = fast::kEtagUndefined;
         pv->cachedAtom = 0;
         pv->icShapeId = 0;
@@ -338,16 +340,30 @@ struct HandlePool {
           sharedTail = pv;
         }
         ++sharedFreed;
+      } else {
+        // Owner node belonging to the bound JS thread while JS is running synchronously on
+        // another thread (such as iOS main-thread executeNowOnTheSameThread). Keep queued
+        // so the bound JS thread decrements ownerRefs and recycles it when it resumes.
+        drainScratch_[requeueCount++] = pv;
       }
     }
-    if (sharedFreed > 0) {
+    if (sharedFreed > 0 || requeueCount > 0) {
       lock();
-      sharedTail->nextFree = sharedFree_;
-      sharedFree_ = sharedHead;
-      if (sharedRefBalance_ >= sharedFreed) {
-        sharedRefBalance_ -= sharedFreed;
-      } else {
-        sharedRefBalance_ = 0;
+      if (sharedFreed > 0) {
+        sharedTail->nextFree = sharedFree_;
+        sharedFree_ = sharedHead;
+        if (sharedRefBalance_ >= sharedFreed) {
+          sharedRefBalance_ -= sharedFreed;
+        } else {
+          sharedRefBalance_ = 0;
+        }
+      }
+      if (requeueCount > 0) {
+        remoteDrops_.insert(
+            remoteDrops_.end(),
+            drainScratch_.begin(),
+            drainScratch_.begin() + static_cast<std::ptrdiff_t>(requeueCount));
+        remoteDropCount_.fetch_add(requeueCount, std::memory_order_release);
       }
       unlock();
     }

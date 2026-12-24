@@ -113,5 +113,6 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   run_config "asan_ubsan" -O1 -g -fno-omit-frame-pointer \
     -fsanitize=address,undefined -fno-sanitize-recover=undefined
 
+# TSan instruments only the C++ sources. Races with the Rust GC on `rawValue` are not detected.
 TSAN_OPTIONS="halt_on_error=1" \
   run_config "tsan" -O1 -g -fno-omit-frame-pointer -fsanitize=thread

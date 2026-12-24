@@ -24,9 +24,12 @@ std::unique_ptr<facebook::jsi::Runtime> makeIbexRuntime(
     const IbexRuntimeConfig& config = {});
 
 /// Permanently bind an unbound `IbexRuntime`'s lock-free handle pool to the calling JS thread.
-/// Must be called at most once, on the dedicated thread that serializes JS execution, GC, and
-/// runtime teardown (or after stopping handle drops on that thread before destroying `runtime`
-/// elsewhere). Safe no-op if already bound or not an `IbexRuntime`.
+/// Must be called at most once, on the dedicated JS thread. Serialized JS calls on another thread
+/// while the bound JS thread is blocked (such as React Native's synchronous main-thread
+/// `RuntimeScheduler::executeNowOnTheSameThread`) remain safe: they allocate shared nodes and
+/// leave queued owner-node drops for the bound JS thread to drain when it resumes. Runtime
+/// teardown must run on the bound JS thread (or after handle drops on that thread have stopped).
+/// Safe no-op if already bound or not an `IbexRuntime`.
 void bindIbexRuntimeToCurrentThread(facebook::jsi::Runtime& runtime) noexcept;
 
 } // namespace facebook::ibex
