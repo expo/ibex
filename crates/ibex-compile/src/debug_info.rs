@@ -156,18 +156,19 @@ impl<'a> LineIndex<'a> {
         (line_idx as u32 + 1, col)
     }
 
-    /// Convert a UTF-8 byte offset into 1-based `(line, col)`, remapping through any attached
-    /// Source Map v3 table or applying `self.line_offset` (clamped at 1).
+    /// Convert a UTF-8 byte offset into 1-based `(line, col)`, applying `self.line_offset`
+    /// (clamped at 1) and remapping through any attached Source Map v3 table.
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
-        let (line, col) = self.raw_line_col(offset);
+        let (raw_line, col) = self.raw_line_col(offset);
+        let line = if self.line_offset != 0 {
+            (raw_line as i64 - self.line_offset as i64).max(1) as u32
+        } else {
+            raw_line
+        };
         if let Some(sm) = &self.source_map
             && let Some((_, orig_line, orig_col)) = sm.lookup(line, col)
         {
             return (orig_line, orig_col);
-        }
-        if self.line_offset != 0 {
-            let shifted = (line as i64 - self.line_offset as i64).max(1) as u32;
-            return (shifted, col);
         }
         (line, col)
     }
@@ -175,7 +176,12 @@ impl<'a> LineIndex<'a> {
     /// Resolve the mapped original source filename at `offset` if a Source Map v3 is attached.
     pub fn source_file_at(&self, offset: u32) -> Option<&str> {
         let sm = self.source_map.as_ref()?;
-        let (line, col) = self.raw_line_col(offset);
+        let (raw_line, col) = self.raw_line_col(offset);
+        let line = if self.line_offset != 0 {
+            (raw_line as i64 - self.line_offset as i64).max(1) as u32
+        } else {
+            raw_line
+        };
         sm.lookup(line, col).map(|(f, _, _)| f)
     }
 

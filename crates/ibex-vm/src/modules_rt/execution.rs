@@ -54,6 +54,27 @@ impl Vm {
         self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
     }
 
+    /// Decode and execute an `IBXB` v1 multi-chunk bytecode bundle sequentially,
+    /// validating every chunk header up front, stopping at the first error, and running
+    /// a single microtask checkpoint after the final chunk completes.
+    ///
+    /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- IBXB sequential execution
+    pub fn run_bundle(&mut self, bytes: &[u8]) -> Result<Value, VmError> {
+        let chunks = ibex_bc::decode_ibxb(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        for chunk in &chunks {
+            ibex_bc::verify_module_header(chunk).map_err(|e| VmError::Verify(e.to_string()))?;
+        }
+        let last_idx = chunks.len() - 1;
+        let mut result = Value::UNDEFINED;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let checkpoint = idx == last_idx;
+            result = self.run_module_once(|vm| {
+                vm.run_module_stepped_with(chunk.to_vec(), checkpoint, None, |_| {})
+            })?;
+        }
+        Ok(result)
+    }
+
     /// Run a host module that was verified when this executable was built.
     ///
     /// # Safety

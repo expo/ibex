@@ -266,3 +266,50 @@ fn scalar_transfers_and_terminal_reads_charge_live_jit_pages() {
         }
     }
 }
+
+#[test]
+fn cli_runs_ibxb_multi_chunk_bundle() {
+    let dir = TempDir::new("ibxb");
+    let src = concat!(
+        "\"use strict\";\n",
+        "const base = 40;\n",
+        "var mods = {};\n",
+        "function __d(f, id) { mods[id] = f; }\n",
+        "__d(function() { return base; }, 0, []);\n",
+        "__d(function() { return 2; }, 1, []);\n",
+        "__d(function() { return typeof this; }, 2, []);\n",
+        "var f2 = mods[2];\n",
+        "console.log(mods[0]() + mods[1](), f2());\n",
+    );
+    let opts = CompileOptions {
+        is_script: true,
+        filename: "app.js".into(),
+        limits: ibex_compile::CompileLimits {
+            max_functions: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ibxb = ibex_compile::compile_script_bundle(src, &opts).unwrap();
+    assert_eq!(&ibxb[..4], &ibex_bc::IBXB_MAGIC);
+    let path = dir.write("app.ibc", &ibxb);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ibex3"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ibex3 failed on IBXB: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "42 undefined");
+
+    // Truncated IBXB must exit 2 (verify error).
+    let bad_path = dir.write("bad.ibc", &ibxb[..ibxb.len() - 4]);
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_ibex3"))
+        .arg(&bad_path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+}

@@ -71,7 +71,9 @@ pub use boundary_check::{
     UncheckedBoundaryDiagnostic,
 };
 pub use bundle::{
-    IBXB_MAGIC, compile_script_bundle, compile_script_chunks, encode_ibxb,
+    IBXB_HEADER_SIZE, IBXB_MAGIC, IBXB_VERSION, compile_script_bundle,
+    compile_script_bundle_after_overflow, compile_script_chunks,
+    compile_script_chunks_after_overflow, decode_ibxb, encode_ibxb, is_pool_overflow_error,
     split_metro_bundle_chunks,
 };
 pub use cap_manifest::PackagePolicy;
@@ -486,7 +488,9 @@ fn compile_with_report(
         ));
     }
     let mut source_type = if opts.is_script {
-        SourceType::script()
+        SourceType::from_path(&opts.filename)
+            .unwrap_or_default()
+            .with_script(true)
     } else {
         SourceType::from_path(&opts.filename)
             .unwrap_or_else(|_| SourceType::default().with_module(false))

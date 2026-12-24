@@ -4,6 +4,8 @@
 
 mod aot_inspect;
 mod aot_report;
+#[cfg(test)]
+mod bundle_tests;
 mod feedback;
 mod ssa_aot;
 mod typed_turn;
@@ -22,12 +24,12 @@ use std::{
 use ibex_compile::{
     AdmitPolicy, BoundaryCastScope, BoundaryReport, CompileDiagnostic, CompileError, CompileLimits,
     CompileOptions, IBXB_MAGIC, compile_file, compile_file_with_boundary_report,
-    compile_script_bundle, compile_source, compile_source_with_boundary_report,
-    extract_module_dts_with_ts,
+    compile_script_bundle, compile_script_bundle_after_overflow, compile_source,
+    compile_source_with_boundary_report, extract_module_dts_with_ts, is_pool_overflow_error,
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed|--aot=ssa] [--emit-obj <out.o> [--aot-inspect <new-dir>] [--aot-unit <name> --apple-target <macos|ios|ios-simulator>:<major.minor>]] [--target-cpu <cpu>] [--aot-select all|auto|observed|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed|--aot=ssa] [--emit-obj <out.o> [--aot-inspect <new-dir>] [--aot-unit <name> --apple-target <macos|ios|ios-simulator>:<major.minor>]] [--target-cpu <cpu>] [--aot-select all|auto|observed|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-profile-generate|--aot-profile-use <file.profdata>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [--bundle] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]
   ibex3c feedback <begin|note|need|checkpoint|ack|audit|preview|stage|send|delete|status|ask|local|always|never|cohort|reset-id|clear>";
 
@@ -65,6 +67,7 @@ struct Arguments {
     disasm: bool,
     typescript: bool,
     script: bool,
+    bundle: bool,
     show_version: bool,
 }
 
@@ -102,6 +105,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut disasm = false;
     let mut typescript = false;
     let mut script = false;
+    let mut bundle = false;
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -139,6 +143,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     disasm: false,
                     typescript: false,
                     script: false,
+                    bundle: false,
                     show_version: true,
                 }));
             }
@@ -309,6 +314,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
             Some("--disasm") => disasm = true,
             Some("--typescript") => typescript = true,
             Some("--script") => script = true,
+            Some("--bundle") => bundle = true,
             Some("-") => {
                 if input.is_some() {
                     return Err("expected one input file".into());
@@ -390,6 +396,27 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     {
         return Err("missing -o <output.ibc>".into());
     }
+    if bundle && !script {
+        return Err("--bundle requires --script".into());
+    }
+    if bundle
+        && (aot
+            || ssa_aot
+            || emit_obj.is_some()
+            || emit_c.is_some()
+            || emit_dts.is_some()
+            || aot_report
+            || aot_report_json
+            || aot_text_report
+            || return_exports
+            || boundary_report_json
+            || disasm)
+    {
+        return Err(
+            "--bundle cannot be combined with AOT, report, --emit-dts, --return-exports, or --disasm flags"
+                .into(),
+        );
+    }
     // `--emit-dts` on a module implies `--return-exports` so compiled prelude `.ibc` files
     // directly expose their module namespace for `ibex3-agent --prelude-ibc` (`LLP 0017.003 §2.1`).
     if emit_dts.is_some() && !script {
@@ -428,6 +455,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         disasm,
         typescript,
         script,
+        bundle,
         show_version: false,
     }))
 }
@@ -567,11 +595,17 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         },
         ..Default::default()
     };
-    let allow_ibxb = args.script
+    let allow_ibxb = args.bundle
+        && args.script
         && !args.aot
         && !args.ssa_aot
         && args.emit_obj.is_none()
         && args.emit_c.is_none()
+        && args.emit_dts.is_none()
+        && !args.aot_report
+        && !args.aot_report_json
+        && !args.aot_text_report
+        && !args.return_exports
         && !args.boundary_report_json
         && !args.disasm;
     let (source_for_dts, bytes, boundary_report) = if args.input == std::path::Path::new("-") {
@@ -596,17 +630,23 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
             let compiled = compile_source(&src, &options)?;
             (Some(src), compiled, None)
         }
-    } else if allow_ibxb {
-        let src = std::fs::read_to_string(&args.input)
-            .map_err(|e| format!("{}: {e}", args.input.display()))?;
-        let compiled = compile_script_bundle(&src, &options)?;
-        (args.emit_dts.is_some().then_some(src), compiled, None)
     } else {
         let (compiled, rep) = if args.boundary_report_json {
             let (b, r) = compile_file_with_boundary_report(&args.input, &options)?;
             (b, Some(r))
         } else {
-            (compile_file(&args.input, &options)?, None)
+            match compile_file(&args.input, &options) {
+                Ok(b) => (b, None),
+                Err(err) if allow_ibxb && is_pool_overflow_error(&err) => {
+                    let src = std::fs::read_to_string(&args.input)
+                        .map_err(|e| format!("{}: {e}", args.input.display()))?;
+                    (
+                        compile_script_bundle_after_overflow(&src, &options, err)?,
+                        None,
+                    )
+                }
+                Err(err) => return Err(err.into()),
+            }
         };
         let src = if args.emit_dts.is_some() {
             Some(
@@ -1058,6 +1098,7 @@ mod tests {
             disasm: false,
             typescript: false,
             script: false,
+            bundle: false,
             show_version: false,
         }
     }
