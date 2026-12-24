@@ -406,7 +406,6 @@ fn job_slice_renewal_matches_settlement_charge_and_fresh_grant() {
     }
 }
 
-#[cfg(not(feature = "jit"))]
 #[test]
 fn finally_keeps_both_reactions_and_the_same_pause_boundaries() {
     let source = r#"

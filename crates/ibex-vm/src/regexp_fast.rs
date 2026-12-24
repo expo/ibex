@@ -823,7 +823,6 @@ pub(crate) use analyze::{
     extract_small_start_bytes,
 };
 
-#[cfg(not(feature = "jit"))]
 impl CompiledRegExp {
     // @ref LLP 0003#2 — all paths consume a byte or a maximal nonempty run.
     // A successful arm cannot fail later, so its alternatives are never read.

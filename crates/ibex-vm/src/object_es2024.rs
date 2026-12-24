@@ -73,7 +73,7 @@ pub fn has_prop_by_atom_impl(vm: &Vm, receiver: Value, atom: u32) -> bool {
                 cur = arr.proto;
             }
             Some(CellKind::Closure | CellKind::NativeFn) => {
-                if crate::descriptor::fn_implicit_is_present(vm, cur, atom) {
+                if crate::es2024_ops::fn_has_implicit_prop(vm, cur, atom) {
                     return true;
                 }
                 let props = aux_props_of(vm, cur);
@@ -178,7 +178,7 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
                 cur = arr.proto;
             }
             Some(CellKind::Closure | CellKind::NativeFn) => {
-                if crate::descriptor::fn_implicit_is_present(vm, cur, atom) {
+                if crate::es2024_ops::fn_has_implicit_prop(vm, cur, atom) {
                     return Ok(true);
                 }
                 let props = aux_props_of(vm, cur);
@@ -829,7 +829,6 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             // can install length with its final descriptor. Existing side
             // objects and prototype arrays retain the full mutation path.
             let fresh = freeze
-                && !cfg!(feature = "jit")
                 && !scope.vm_ref().heap.gc_stress
                 && scope.vm_ref().state.gc_stress == 0
                 && !hdr.is_frozen_cell()

@@ -3,6 +3,9 @@
 // Each mask bit represents the same register or location as in Ibex.
 
 use ssa
+use guards
+use values
+use budget
 
 record Op:
 	owner, pc, first, second, handlers, limit: u32
@@ -18,7 +21,10 @@ record Plan:
 
 const CALL = 1
 const ENTRY = 2
+const LOOKUP = 4
 const BACK = 2
+const METHOD = 3
+const ALL_LOCATIONS = 31
 const VIA_CALL = 1
 const VIA_JOIN = 2
 
@@ -46,7 +52,13 @@ fn bit(reg: u32) -> u32:
 // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — a throw precedes the write to the result slot.
 // The handler supplies its exception register. It may read the old destination.
 fn before_result(normal: u32, defs: u32, exceptional: u32) -> u32:
-	return without(normal, defs) | exceptional
+	return carry(normal, defs) | exceptional
+
+// On a normal return the actual result has already been committed.
+// Keep only other live registers from the pending frame. Never read
+// the old destination, even if it was needed by a handler.
+fn carry(normal: u32, defs: u32) -> u32:
+	return without(normal, defs)
 
 fn recover(ops: Op[], edges: Catch[], edit out: Plan[]) -> bool:
 	if ops.len != out.len: return false
@@ -59,7 +71,12 @@ fn recover(ops: Op[], edges: Catch[], edit out: Plan[]) -> bool:
 			let op = ops[i]
 			if op.first >= ops.len or op.second >= ops.len: return false
 			if op.handlers > op.limit or op.limit > edges.len: return false
+			let call = (op.flags & CALL) != 0
+			if call and (op.dst >= 256 or op.first == 0 or op.second != 0): return false
 			for w in 0..<8:
+				if call:
+					let result = bit(op.dst) if (op.dst >> 5) == w else 0
+					if op.defs[w] != result: return false
 				let normal = out[op.first].live[w] | out[op.second].live[w]
 				var exceptional: u32 = 0
 				for h in edges[op.handlers..<op.limit]:
@@ -100,14 +117,21 @@ fn same_load(a: Op, b: Op) -> bool:
 
 // Calls name the post-call continuation. The pending map still has
 // the old destination. A taken backedge resumes at its target.
-fn continuation(op: Op, i: u32, writes: u32, edit plan: Plan):
+fn continuation(op: Op, i: u32, writes: u32, edit plan: Plan) -> bool:
+	if op.dst >= 256: return false
 	plan.writes = writes
 	if (op.flags & CALL) != 0:
-		plan.action = CALL
+		// A method enters only after the lookup has finished. A guard
+		// miss keeps the resolved value. No proof predates the lookup.
+		let method = (op.flags & LOOKUP) != 0
+		if method and (op.writes & ALL_LOCATIONS) != ALL_LOCATIONS: return false
+		let phase = METHOD if method else CALL
+		plan.action = phase | (op.dst << 8)
 		plan.resume = op.first
 	else if op.first > 0 and op.first <= i:
 		plan.action = BACK
 		plan.resume = op.first
+	return true
 
 fn barriers(ops: Op[], edges: Catch[], edit incoming: Fact[]) -> bool:
 	if ops.len == 0 or ops.len != incoming.len: return false
@@ -126,10 +150,10 @@ fn propagate(ops: Op[], effects: u32[], edit incoming: Fact[], edit out: Plan[])
 	let stop = Fact(source: 0, crossing: 0, seen: true)
 	for i in 1..<ops.len:
 		let op = ops[i]
-		if op.callee >= effects.len or op.base >= 256 or op.dst >= 256: return false
+		if op.callee >= effects.len or op.base >= 256: return false
 		if op.first >= ops.len or op.second >= ops.len: return false
 		let writes = op.writes | effects[op.callee]
-		continuation(op, i, writes, edit out[i])
+		if not continuation(op, i, writes, edit out[i]): return false
 		var fact = incoming[i]
 		if fact.source == 0:
 			fact = stop
@@ -177,15 +201,41 @@ law no_alias_write(reads: u32, local: u32, called: u32, base_changed: bool, dst_
 		assert (reads & local) == 0 and (reads & called) == 0
 		assert not base_changed and not dst_changed
 
-law resume_position(i: u32, successor: u32, flags: u32):
+law returned_sources(normal: u32, defs: u32, exceptional: u32):
+	let keepers = carry(normal, defs)
+	let pending = before_result(normal, defs, exceptional)
+	assert (keepers & defs) == 0
+	assert (keepers & pending) == keepers
+	assert (keepers | (defs & normal)) == normal
+
+law resume_position(i: u32, successor: u32, flags: u32, dst: u8):
 	var op: Op
 	op.first = successor
+	op.dst = u32(dst)
+	op.writes = ALL_LOCATIONS
 	op.flags = flags
 	var plan: Plan
-	continuation(op, i, 0, edit plan)
+	let ok = continuation(op, i, 0, edit plan)
+	assert ok
 	if (flags & CALL) != 0:
-		assert plan.action == CALL and plan.resume == successor
+		if (flags & LOOKUP) != 0:
+			assert (plan.action & 255) == METHOD
+		else:
+			assert (plan.action & 255) == CALL
+		assert plan.resume == successor
+		assert plan.action >> 8 == u32(dst)
 	else if successor > 0 and successor <= i:
 		assert plan.action == BACK and plan.resume == successor
 	else:
 		assert plan.action == 0 and plan.resume == 0
+
+law method_lookup(writes: u32, dst: u8):
+	var op: Op
+	op.flags = CALL | LOOKUP
+	op.writes = writes
+	op.dst = u32(dst)
+	op.first = 2
+	var plan: Plan
+	if continuation(op, 1, writes, edit plan):
+		assert (writes & ALL_LOCATIONS) == ALL_LOCATIONS
+		assert (plan.action & 255) == METHOD and plan.resume == 2

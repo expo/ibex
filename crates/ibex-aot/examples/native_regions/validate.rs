@@ -8,9 +8,10 @@ use ibex_aot::program::flow::{Checkpoint, Flow, Phase};
 use ibex_aot::program::{CallSite, Program};
 use std::collections::VecDeque;
 
+mod contracts;
 mod ssa;
 
-const PLAN: usize = 21;
+pub(crate) const PLAN: usize = 21;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -19,6 +20,7 @@ pub struct Stats {
     pub across_calls: usize,
     pub across_joins: usize,
     pub calls: usize,
+    pub methods: usize,
     pub backedges: usize,
     pub predicted: usize,
     graph: ssa::Counts,
@@ -147,6 +149,16 @@ pub fn validate(
     request: &[u8],
     bytes: &[u8],
 ) -> Result<Stats, String> {
+    checked(program, input, request, bytes).map(|(stats, _)| stats)
+}
+
+// Return tables only after checking the entire worker reply.
+pub(crate) fn checked(
+    program: &Program,
+    input: &Input,
+    request: &[u8],
+    bytes: &[u8],
+) -> Result<(Stats, Vec<u32>), String> {
     if bytes.len() != output_size(input) || bytes[..HEADER] != request[..HEADER] {
         return Err("incomplete plan, wrong version or different input".into());
     }
@@ -220,8 +232,52 @@ pub fn validate(
                 if !agrees(&row[8..16], pending.roots) || pending.resume != inst.pc + inst.len {
                     return Err(error("pending continuation"));
                 }
+                let dst = pending
+                    .call
+                    .as_ref()
+                    .ok_or_else(|| error("pending destination"))?
+                    .site
+                    .dst;
+                // In the ordinary frame the VM has already written dst.
+                // All other live values must still be in the saved frame.
+                let returned = flow
+                    .frame(Checkpoint {
+                        index: i,
+                        phase: Phase::Returned,
+                    })
+                    .ok_or_else(|| error("returned state"))?;
+                for &(r, v) in &returned.slots {
+                    if r == dst {
+                        if v.origin != ibex_aot::program::flow::Origin::Operation(inst.pc) {
+                            return Err(error("old destination after return"));
+                        }
+                    } else if !pending.slots.contains(&(r, v)) {
+                        return Err(error("missing saved value"));
+                    }
+                }
                 stats.calls += 1;
-                (1, inst.pc + inst.len, Phase::Returned)
+                let phase = if let Some(call) = CallSite::at(inst)
+                    && let Some((atom, _)) = call.lookup
+                {
+                    let receiver = call.receiver.ok_or_else(|| error("method receiver"))?;
+                    if flow.step(i).input(receiver).is_none()
+                        || op.base != receiver
+                        || op.key != atom
+                        || op.writes != ibex_aot::program::Locations::ALL
+                        || row[18] != u32::from(ibex_aot::program::Locations::ALL)
+                    {
+                        return Err(error("method lookup"));
+                    }
+                    stats.methods += 1;
+                    3
+                } else {
+                    1
+                };
+                (
+                    phase | (u32::from(dst) << 8),
+                    inst.pc + inst.len,
+                    Phase::Returned,
+                )
             } else {
                 if row[16] != 0 || row[17] != 0 {
                     return Err(error("unexpected continuation"));
@@ -241,8 +297,8 @@ pub fn validate(
         }
     }
     stats.graph = reference.finish()?;
-    Ok(stats)
+    Ok((stats, words))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

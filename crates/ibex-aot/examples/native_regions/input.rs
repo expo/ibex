@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 pub const CALL: u32 = 1;
 pub const ENTRY: u32 = 2;
+const LOOKUP: u32 = 4;
 const CAP: usize = 1 << 20;
 
 #[derive(Default)]
@@ -31,6 +32,7 @@ pub struct Input {
     pub handlers: Vec<(usize, u16)>,
     pub functions: usize,
     pub graph: Schema,
+    pub demand: bool,
 }
 
 impl Input {
@@ -47,9 +49,7 @@ impl Input {
             }
             let mut targets = vec![0; f.insts.len()];
             for edge in &summary.calls {
-                if edge.site.target.is_some()
-                    && let Some(p) = edge.prediction
-                {
+                if let Some(p) = edge.prediction {
                     let target = p.id() as usize;
                     let flags = program.bodies[target].meta.flags;
                     if flags & (FUNC_FLAG_ASYNC | FUNC_FLAG_GENERATOR | FUNC_FLAG_CLASS_CTOR) == 0 {
@@ -74,7 +74,7 @@ impl Input {
                     }
                 }
                 // A proposal is conditional on a live own-data check for each
-                // GetById and a closure guard for each predicted direct call.
+                // GetById and a closure guard for each predicted call.
                 // Misses discard the proposal, including in nested callees.
                 let (reads, receiver, key, dst) = match inst.op {
                     GetById { obj, atom, dst, .. } => {
@@ -83,14 +83,26 @@ impl Input {
                     LoadCell { cell, dst } => (Locations::CAPTURES, cell, 0, dst),
                     _ => (0, 0, 0, 0),
                 };
-                let writes = if reads != 0 || targets[i] != 0 {
+                // @ref LLP 0037.000.001#15-check-method-targets-after-lookup — retain getter effects.
+                // A prediction on a method applies only to the actual
+                // function after property resolution. Keep all lookup
+                // effects even for a callee with an empty write set.
+                let (receiver, key, lookup) = match inst.op {
+                    CallProp0 { obj, atom, .. }
+                    | CallProp1 { obj, atom, .. }
+                    | CallProp2 { obj, atom, .. } => (obj, atom, LOOKUP),
+                    _ => (receiver, key, 0),
+                };
+                let writes = if reads != 0 || (targets[i] != 0 && lookup == 0) {
                     0
                 } else {
                     Effects::of(inst).0.writes
                 };
                 let (uses, defs) = op_use_def(inst.op, f.meta.num_regs);
-                let call = CallSite::at(inst).is_some()
-                    || matches!(inst.op, GetById { .. } | GetLength { .. });
+                let call = match inst.op {
+                    GetById { dst, .. } | GetLength { dst, .. } => Some(dst),
+                    _ => CallSite::at(inst).map(|site| site.dst),
+                };
                 ops.push(Op {
                     owner: f.fn_id as usize + 1,
                     pc: inst.pc,
@@ -101,8 +113,10 @@ impl Input {
                     reads,
                     base: receiver,
                     key,
-                    dst,
-                    flags: (u32::from(call) * CALL) | (u32::from(i == 0) * ENTRY),
+                    dst: call.unwrap_or(dst),
+                    flags: lookup
+                        | (u32::from(call.is_some()) * CALL)
+                        | (u32::from(i == 0) * ENTRY),
                     uses,
                     defs,
                 });
@@ -111,6 +125,7 @@ impl Input {
         let graph = Schema::from_program(program, &ops, profile)?;
         Ok(Self {
             graph,
+            demand: false,
             ops,
             handlers,
             functions: program.bodies.len() + 1,
@@ -122,14 +137,15 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x02525849,
+            if self.demand { 0x08525849 } else { 0x07525849 },
             self.ops.len(),
             self.handlers.len(),
             self.functions,
             self.graph.args.len(),
             self.graph.slots,
             self.graph.links,
-            0,
+            self.graph.votes.len(),
+            self.graph.locals.len(),
         ];
         for n in counts {
             bytes.extend((n as u32).to_le_bytes());
@@ -169,6 +185,8 @@ impl Input {
             .iter()
             .flatten()
             .chain(self.graph.args.iter())
+            .chain(self.graph.locals.iter().flatten())
+            .chain(self.graph.votes.iter().flatten())
         {
             bytes.extend(word.to_le_bytes());
         }
@@ -176,7 +194,7 @@ impl Input {
             .chain_update(Sha256::digest(ibc))
             .chain_update(&bytes)
             .finalize();
-        bytes[32..HEADER].copy_from_slice(&hash);
+        bytes[36..HEADER].copy_from_slice(&hash);
         bytes
     }
 }

@@ -560,7 +560,15 @@ pub fn call_builtin_extra(
         | BuiltinId::IntlNumberFormatResolvedOptions
         | BuiltinId::IntlDateTimeFormatCtor
         | BuiltinId::IntlDateTimeFormatFormat
-        | BuiltinId::IntlDateTimeFormatResolvedOptions => {
+        | BuiltinId::IntlDateTimeFormatResolvedOptions
+        | BuiltinId::IntlSupportedLocalesOf
+        | BuiltinId::IntlListFormatCtor
+        | BuiltinId::IntlListFormatFormat
+        | BuiltinId::IntlListFormatFormatToParts
+        | BuiltinId::IntlListFormatResolvedOptions
+        | BuiltinId::IntlPluralRulesCtor
+        | BuiltinId::IntlPluralRulesSelect
+        | BuiltinId::IntlPluralRulesResolvedOptions => {
             crate::intl_bridge::dispatch_intl(vm, id, this, args)
         }
         // URI encoding / decoding (optional subsystem hook)

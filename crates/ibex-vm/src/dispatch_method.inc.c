@@ -331,7 +331,7 @@ L_native_prop2: ;
                     }
                 }
             } else if (__builtin_expect(nbid == BID_FUNCTION_CALL && (ov & PTAG_MASK) == PTAG_OBJECT, 0)) {
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#ifdef IBEX_ARM64_INTERP_FAST_PATHS
                 /* @ref LLP 0007.016#2.5 — both call and the saved target
                  * must be native. An unknown property still forwards. */
                 if (interp_native_id(cage, ov) == BID_OBJECT_PROTO_HAS_OWN &&

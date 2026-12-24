@@ -849,32 +849,9 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
         scope.vm_ref().shapes.lookup(ps, atom).is_some()
     };
     if !own_has {
-        // Walk RegExp prototype chain for inherited accessors or non-writable data properties.
-        let mut cur = unsafe {
-            (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).proto
-        };
-        while !cur.is_null() {
-            let raw = scope.vm_ref().heap.ptr_to_raw(cur);
-            let hdr = unsafe { *(raw as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::Object) {
-                if let Some(d) = scope.vm_ref().shapes.lookup(hdr.extra, atom) {
-                    if (d.attrs & crate::shape::PROP_ACCESSOR) != 0 {
-                        let slot_val = crate::object::read_own_slot(scope.vm_ref(), cur, d.slot);
-                        let re_v = scope.get(h_re);
-                        let vv = scope.get(h_val);
-                        return crate::descriptor::invoke_setter(scope.vm(), re_v, atom, slot_val, vv);
-                    }
-                    if (d.attrs & crate::shape::PROP_WRITABLE) == 0 {
-                        return Err(scope
-                            .vm()
-                            .make_type_error("Cannot assign to read only property"));
-                    }
-                    break;
-                }
-                cur = unsafe { (*(raw as *const ibex_heap::ObjectCell)).proto };
-            } else {
-                break;
-            }
+        let (re_v, vv) = (scope.get(h_re), scope.get(h_val));
+        if crate::es2024_ops::check_inherited_put(scope.vm(), re_v, atom, vv)? {
+            return Ok(());
         }
     }
     let re_p = scope.get_ptr(h_re);

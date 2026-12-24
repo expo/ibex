@@ -109,10 +109,22 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<OwnPropKey
             {
                 out.push(k_name);
             }
+            // `prototype` comes before the other properties, also when a later read creates it.
+            let mut has_prototype = hdr.kind() == Some(CellKind::Closure)
+                && crate::es2024_ops::closure_has_prototype(vm, ptr);
             for k in rest {
+                if has_prototype
+                    && !matches!(k, OwnPropKey::Atom(a) if a == vm.wk.length || a == vm.wk.name)
+                {
+                    out.push(OwnPropKey::Atom(vm.wk.prototype));
+                    has_prototype = false;
+                }
                 if !out.iter().any(|e| e.matches_key(&vm.roots.atoms, &k)) {
                     out.push(k);
                 }
+            }
+            if has_prototype {
+                out.push(OwnPropKey::Atom(vm.wk.prototype));
             }
         }
         Some(

@@ -1,0 +1,98 @@
+// @ref LLP 0037.000.001#17-check-values-once-at-the-producer — keep a physical encoding across links.
+record Observation:
+	index, reg, total, forms: u32
+
+const TAGGED = 0
+const DOUBLE = 1
+const UNDEF = 2
+const NIL = 3
+const SMALL = 4
+const OBJECT_OFFSET = 5
+const STRING_OFFSET = 6
+const CELL_OFFSET = 7
+
+// Exact class masks are separate. In particular an object offset is
+// neither proof of a layout nor permission to reuse a previous load.
+pub fn storage_for(forms: u32) -> u32:
+	if forms == 0: return TAGGED
+	if without(forms, 3) == 0: return DOUBLE
+	if forms == UNDEFINED_FORM: return UNDEF
+	if forms == 2048: return NIL
+	let rest = without(forms, UNDEFINED_FORM | 2048)
+	if without(rest, 8) == 0: return SMALL
+	if without(rest, 16 | 32 | 64 | 128 | 8192) == 0: return OBJECT_OFFSET
+	if rest == 4: return STRING_OFFSET
+	if rest == 256: return CELL_OFFSET
+	return TAGGED
+
+// A guard is placed after a successful definition and before the next
+// instruction. A miss has the committed result. Do not redo the operation.
+// @ref LLP 0037.000.001#19-price-operations-with-all-their-operands — include straight-line consumers in demand mode.
+// In the original mode a name needs an outgoing edge to earn anything.
+fn producers(ops: Op[], plan: Plan[], nodes: Node[], links: Link[], locals: Observation[], demand: bool, edit slots: Binding[]) -> bool:
+	if nodes.len != ops.len or plan.len != ops.len: return false
+	// Reuse storage as the outgoing bit until the last form solve.
+	for edge in links:
+		if edge.src >= slots.len: return false
+		slots[edge.src].storage = 1
+	var prev: u32 = 0
+	var last_reg: u32 = 0
+	for obs in locals:
+		let i = obs.index
+		let r = obs.reg
+		if i == 0 or i >= ops.len or r >= 256 or obs.forms == 0 or obs.forms > ANY_FORM: return false
+		if i < prev or (i == prev and r <= last_reg): return false
+		prev = i
+		last_reg = r
+		let op = ops[i]
+		if (op.defs[r >> 5] & bit(r)) == 0: return false
+		if obs.total < 512 or storage_for(obs.forms) == TAGGED: continue
+		if op.first != i + 1 or op.second != 0 or i + 1 >= nodes.len: continue
+		if nodes[i + 1].leader != 0 or (plan[i + 1].live[r >> 5] & bit(r)) == 0: continue
+		let n = nodes[i]
+		if n.defs > n.limit or n.limit > slots.len: return false
+		for j in n.defs..<n.limit:
+			let slot = slots[j]
+			if slot.reg == r and slot.name == j and slot.forms == ANY_FORM and (demand or slot.storage != 0):
+				slots[j].forms = obs.forms
+				slots[j].need = obs.forms
+	return true
+
+fn pointer_tag(kind: u32) -> u64:
+	if kind == STRING_OFFSET: return 0xfffc000000000000
+	if kind == OBJECT_OFFSET: return 0xfffe000000000000
+	return 0xffff000000000000
+
+// The VM must independently supply a live root and the checked class.
+// Reserve 0 and 1 for undefined and null. Reject extra payload bits.
+pub fn encodable(kind: u32, raw: u64) -> bool:
+	if kind == TAGGED: return true
+	if kind == DOUBLE: return raw < 0xfff9000000000000
+	if kind == UNDEF: return raw == 0xfff9800000000000
+	if kind == NIL: return raw == 0xfffa000000000000
+	if kind > CELL_OFFSET: return false
+	if raw == 0xfff9800000000000 or raw == 0xfffa000000000000: return true
+	if kind == SMALL: return raw == 0xfffa800000000000 or raw == 0xfffa800000000001
+	return (raw & 0xffffffff00000000) == pointer_tag(kind) and (raw & 0xffffffff) >= 2
+
+pub fn pack_value(kind: u32, raw: u64) -> u64:
+	if kind <= DOUBLE: return raw
+	if kind <= NIL or raw == 0xfff9800000000000: return 0
+	if raw == 0xfffa000000000000: return 1
+	if kind == SMALL: return 2 | (raw & 1)
+	return raw & 0xffffffff
+
+pub fn restore_value(kind: u32, payload: u64) -> u64:
+	if kind <= DOUBLE: return payload
+	if kind == NIL: return 0xfffa000000000000
+	if payload == 0: return 0xfff9800000000000
+	if payload == 1: return 0xfffa000000000000
+	if kind == SMALL: return 0xfffa800000000000 | (payload & 1)
+	return pointer_tag(kind) | payload
+
+law recover_word(kind: u32, raw: u64):
+	if encodable(kind, raw):
+		let saved = pack_value(kind, raw)
+		assert restore_value(kind, saved) == raw
+		if kind >= UNDEF: assert saved <= 0xffffffff
+		if kind == UNDEF or kind == NIL: assert saved == 0

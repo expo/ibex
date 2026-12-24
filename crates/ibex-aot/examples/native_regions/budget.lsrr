@@ -1,0 +1,96 @@
+// @ref LLP 0037.000.001#18-choose-producer-checks-together — select a closed set of proofs.
+// Vertex 0 pays for missed benefits. Vertex 1 collects guard costs.
+// A prerequisite costs more than every benefit combined to break.
+record Offer:
+	start, end: u32
+	capacity: u64
+
+record Residual:
+	target, next: u32
+	room: u64
+
+record Search:
+	head, epoch, parent: u32
+
+// Reverse capacity is flow. Keep a separate pair even for parallel edges.
+fn attach(at: u32, src: u32, dst: u32, room: u64, edit nodes: Search[], edit arcs: Residual[]) -> bool:
+	if at >= arcs.len or src >= nodes.len or dst >= nodes.len: return false
+	arcs[at].target = dst
+	arcs[at].next = nodes[src].head
+	arcs[at].room = room
+	nodes[src].head = at
+	return true
+
+fn augment(edit arcs: Residual[], nodes: Search[]) -> bool:
+	var delta: u64 = 0xffffffffffffffff
+	for pass_no in 0..<2:
+		var x: u32 = 1
+		var left = nodes.len
+		while x != 0:
+			if x >= nodes.len or left == 0: return false
+			left -= 1
+			let at = nodes[x].parent
+			let back = at ^ 1
+			if at < 2 or at >= arcs.len or back >= arcs.len: return false
+			let room = arcs[at].room
+			if pass_no == 0:
+				if room == 0: return false
+				if room < delta: delta = room
+			else:
+				if delta > room or delta > 0xffffffffffffffff - arcs[back].room: return false
+				arcs[at].room = room - delta
+				arcs[back].room += delta
+			x = arcs[back].target
+	return true
+
+// Shortest augmenting paths. Refuse an expensive instance instead of
+// proposing a partial selection. The reader checks optimality independently.
+pub fn budget(offers: Offer[], edit nodes: Search[], edit arcs: Residual[], edit queue: u32[], edit flow: u64[]) -> bool:
+	if nodes.len < 2 or nodes.len > 1048576 or queue.len != nodes.len: return false
+	if offers.len > 4194304 or flow.len != offers.len or arcs.len != 2 + 2 * offers.len: return false
+	for i in 0..<nodes.len:
+		nodes[i].head = 0
+		nodes[i].epoch = 0
+	for i in 0..<offers.len:
+		let edge = offers[i]
+		if not attach(2 + 2 * i, edge.start, edge.end, edge.capacity, edit nodes, edit arcs): return false
+		if not attach(3 + 2 * i, edge.end, edge.start, 0, edit nodes, edit arcs): return false
+	var work: u32 = 134217728
+	// Every successful search examines at least one residual edge.
+	for epoch in 1..<134217730:
+		if work == 0: return false
+		nodes[0].epoch = epoch
+		queue[0] = 0
+		var first: u32 = 0
+		var limit: u32 = 1
+		while first < limit and nodes[1].epoch != epoch:
+			if first >= queue.len: return false
+			let v = queue[first]
+			if v >= nodes.len: return false
+			first += 1
+			var at = nodes[v].head
+			while at != 0:
+				if at >= arcs.len or work == 0: return false
+				work -= 1
+				let y = arcs[at].target
+				if y >= nodes.len: return false
+				if arcs[at].room != 0 and nodes[y].epoch != epoch:
+					if limit >= queue.len: return false
+					nodes[y].epoch = epoch
+					nodes[y].parent = at
+					queue[limit] = y
+					limit += 1
+				at = arcs[at].next
+		if nodes[1].epoch != epoch:
+			for i in 0..<flow.len:
+				let back = 3 + 2 * i
+				if back >= arcs.len: return false
+				flow[i] = arcs[back].room
+			return true
+		if not augment(edit arcs, nodes): return false
+	return false
+
+law residual_capacity(forward: u64, reverse: u64, delta: u64):
+	if forward <= 0xffffffffffffffff - reverse and delta <= forward:
+		assert delta <= 0xffffffffffffffff - reverse
+		assert (forward - delta) + (reverse + delta) == forward + reverse

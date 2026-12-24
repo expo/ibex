@@ -816,7 +816,7 @@ L_enter_construct: ;
             }
             regs[dst] = ETAG_UNDEFINED;
             NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
-        } else if (bid == BID_AWAIT_PROMISE_THEN && argc == 3u) {
+        } else if (bid == BID_AWAIT_PROMISE_THEN) {
             uint64_t awr;
             if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {
                 regs[dst] = awr;

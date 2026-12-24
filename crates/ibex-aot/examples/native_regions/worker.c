@@ -5,20 +5,50 @@
 
 static_assert(sizeof(Op) == 29*4 && sizeof(Catch) == 2*4 && sizeof(Plan) == 21*4 &&
               sizeof(Site) == 7*4 && sizeof(Node) == 10*4 &&
-              sizeof(Binding) == 3*4 && sizeof(Link) == 2*4, "unexpected planner layout");
+              sizeof(Binding) == 5*4 && sizeof(Observation) == 4*4 && sizeof(Link) == 4*4 && sizeof(Votes) == 9*4, "unexpected planner layout");
+
+// @ref LLP 0037.000.001#18-choose-producer-checks-together — separate cost certificate.
+static int price(const uint32_t header[17]) {
+    size_t n = header[1], m = header[2];
+    if (n < 2 || n > 1048576 || m > 4194304) return 1;
+    for (size_t i = 3; i < 9; ++i) if (header[i]) return 1;
+    Offer *offers = calloc(m ? m : 1, sizeof(*offers));
+    Search *nodes = calloc(n, sizeof(*nodes));
+    Residual *arcs = calloc(2 + m * 2, sizeof(*arcs));
+    uint32_t *queue = calloc(n, sizeof(*queue));
+    uint64_t *flow = calloc(m ? m : 1, sizeof(*flow));
+    int status = 1;
+    if (offers && nodes && arcs && queue && flow &&
+        fread(offers, sizeof(*offers), m, stdin) == m &&
+        fgetc(stdin) == EOF && !ferror(stdin) &&
+        budget(offers, m, nodes, n, arcs, 2 + m * 2, queue, n, flow, m) &&
+        fwrite(header, sizeof(*header), 17, stdout) == 17 &&
+        fwrite(flow, sizeof(*flow), m, stdout) == m && !fflush(stdout)) status = 0;
+    free(flow);
+    free(queue);
+    free(arcs);
+    free(nodes);
+    free(offers);
+    return status;
+}
 
 int main(void) {
-    // Little-endian version, counts, reserved word, input digest.
-    uint32_t header[16];
-    if (fread(header, sizeof(header), 1, stdin) != 1 || header[0] != 0x02525849 || header[7]) return 1;
+    // Little-endian version, counts, input digest.
+    uint32_t header[17];
+    if (fread(header, sizeof(header), 1, stdin) != 1) return 1;
+    if (header[0] == 0x01465849) return price(header);
+    int demand = header[0] == 0x08525849;
+    if (!demand && header[0] != 0x07525849) return 1;
     size_t n = header[1], h = header[2], f = header[3];
-    size_t a = header[4], v = header[5], l = header[6];
+    size_t a = header[4], v = header[5], l = header[6], p = header[7], d = header[8];
     if (!n || n > 1048576 || h > 1048576 || !f || f > n ||
-        a > 16777216 || v <= f || v > 16777216 || l > 16777216) return 1;
+        a > 16777216 || v <= f || v > 16777216 || l > 16777216 || p > 1048576 || d > 1048576) return 1;
     Op *ops = calloc(n, sizeof(*ops));
     Catch *edges = calloc(h ? h : 1, sizeof(*edges));
     Site *sites = calloc(n, sizeof(*sites));
     uint32_t *args = calloc(a ? a : 1, sizeof(*args));
+    Observation *locals = calloc(d ? d : 1, sizeof(*locals));
+    Votes *votes = calloc(p ? p : 1, sizeof(*votes));
     Plan *out = calloc(n, sizeof(*out));
     uint32_t *effects = calloc(f, sizeof(*effects));
     Fact *scratch = calloc(n, sizeof(*scratch));
@@ -27,15 +57,18 @@ int main(void) {
     Binding *slots = calloc(v, sizeof(*slots));
     Link *links = calloc(l ? l : 1, sizeof(*links));
     int status = 1;
-    if (!ops || !edges || !sites || !args || !out || !effects || !scratch ||
+    if (!ops || !edges || !sites || !args || !locals || !votes || !out || !effects || !scratch ||
         !entries || !nodes || !slots || !links) goto done;
     if (fread(ops, sizeof(*ops), n, stdin) != n ||
         fread(edges, sizeof(*edges), h, stdin) != h ||
         fread(sites, sizeof(*sites), n, stdin) != n ||
         fread(args, sizeof(*args), a, stdin) != a ||
+        fread(locals, sizeof(*locals), d, stdin) != d ||
+        fread(votes, sizeof(*votes), p, stdin) != p ||
         fgetc(stdin) != EOF || ferror(stdin)) goto done;
     if (!propose(ops, n, edges, h, out, n, effects, f, scratch, n) ||
-        !graph(ops, n, edges, h, out, n, sites, n, args, a, entries, f, nodes, n, slots, v, links, l)) goto done;
+        !graph(ops, n, edges, h, out, n, sites, n, args, a, votes, p,
+               locals, d, demand, entries, f, nodes, n, slots, v, links, l)) goto done;
     if (fwrite(header, sizeof(header), 1, stdout) != 1 ||
         fwrite(effects, sizeof(*effects), f, stdout) != f ||
         fwrite(out, sizeof(*out), n, stdout) != n ||
@@ -51,6 +84,8 @@ done:
     free(scratch);
     free(effects);
     free(out);
+    free(votes);
+    free(locals);
     free(args);
     free(sites);
     free(edges);

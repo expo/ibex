@@ -36,7 +36,7 @@ impl JoinState {
 }
 
 const MAX_JOIN_DEPTH: usize = 512;
-const JOIN_BYTES_PER_FUEL: usize = 1024;
+pub(crate) const JOIN_BYTES_PER_FUEL: usize = 1024;
 
 #[inline]
 pub fn is_array_cell(vm: &Vm, val: Value) -> Option<HeapPtr32> {

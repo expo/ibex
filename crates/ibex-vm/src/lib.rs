@@ -61,6 +61,8 @@ pub mod inspect_hooks;
 pub mod interrupt;
 #[cfg(feature = "intl")]
 pub mod intl_bridge;
+#[cfg(feature = "intl")]
+mod intl_locale;
 pub mod intrinsics;
 pub mod iter_helpers;
 pub mod iter_ops;
