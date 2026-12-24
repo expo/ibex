@@ -49,6 +49,10 @@ fn basic_js_ts_and_object_literal_completion() {
     assert_eq!(eval_str(&mut repl, "{ a: 42 }"), "{ a: 42 }");
     assert_eq!(eval_str(&mut repl, "{ let t = 5; t + 1 }"), "6");
     assert_eq!(eval_str(&mut repl, "if (true) { 99 } else { 0 }"), "99");
+    assert_eq!(eval_str(&mut repl, "'text'"), "'text'");
+    assert_eq!(eval_str(&mut repl, "'a'; \"b\\u0063\";"), "'bc'");
+    assert_eq!(eval_str(&mut repl, "eval('\"x\"')"), "'x'");
+    assert_eq!(eval_str(&mut repl, "'use strict'; let strict = 1;"), "undefined");
 
     // TypeScript syntax: annotations, interfaces, type aliases, `as`, enums
     assert_eq!(

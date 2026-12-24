@@ -311,7 +311,7 @@ pub fn transform_repl_input(
     }
 
     let program = &parsed.program;
-    if program.body.is_empty() {
+    if program.body.is_empty() && program.directives.is_empty() {
         return Ok(TransformedInput::Empty);
     }
 
@@ -367,6 +367,15 @@ pub fn transform_repl_input(
 
     let mut body = String::with_capacity(effective_source.len() + 128);
     body.push_str("let __ibex_res;\n");
+    // The parser reports an input of only string literals as directives. Before other statements
+    // they have no value, so a file with "use strict" does not print it.
+    if let Some(directive) = program.directives.last()
+        && program.body.is_empty()
+    {
+        let span = directive.expression.span;
+        let literal = &effective_source[span.start as usize..span.end as usize];
+        body.push_str(&format!("__ibex_res = {literal};\n"));
+    }
     for name in &hoisted_fn_defs {
         body.push_str(&format!(
             "__ibex_repl_def({}, {name});\n",
