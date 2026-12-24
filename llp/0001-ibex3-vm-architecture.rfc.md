@@ -57,7 +57,7 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 | **Typed arrays (J7)** | 16 MiB `Uint8Array` fill + reduction | **≤ 1.0× Hermes** (SIMD-accelerated) |
 | **Binary size** | Stripped `arm64` core VM (without parser/`eval`/`Intl`/`RegExp`) | **< Hermes lean archive** (target ≤ 1.5 MB core; optional units link-by-use) |
 
-`scripts/mobile-size.sh <android|ios> [<base revision>]` measures a phone library that embeds only Ibex. The Mobile Size workflow compares Android on each pull request with its base, and iOS on each push to `main` with the commit before it. Growth over 32 KB adds a warning. It does not block.
+`scripts/mobile-size.sh <android|ios> [<base revision>]` measures a phone library that embeds only Ibex. The Mobile Size workflow compares Android on each pull request with its base, and iOS once a day with the commit that the last successful daily run measured. Growth over 32 KB adds a warning. It does not block.
 
 Compare the opt-in JIT with JavaScriptCore in Bun and V8 in Node using `bench/run.mjs --engines ibex3,ibex3-jit,bun,node`. Report cold boot separately from timed execution. Repeat with `--warmup 20` to check sensitivity to tiering. Use `bench/real-apps.mjs --jit --bun` for application execution and process wall time (LLP 0032 §8).
 
