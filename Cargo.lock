@@ -1195,6 +1195,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-mobile-size"
+version = "0.1.0"
+dependencies = [
+ "ibex-seam",
+ "ibex-vm",
+]
+
+[[package]]
 name = "ibex-native-abi"
 version = "0.1.0"
 dependencies = [

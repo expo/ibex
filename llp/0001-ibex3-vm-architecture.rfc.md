@@ -57,6 +57,8 @@ The product bar in [rules/RULES.md](../rules/RULES.md) is **≤ 1.0× Hermes** o
 | **Typed arrays (J7)** | 16 MiB `Uint8Array` fill + reduction | **≤ 1.0× Hermes** (SIMD-accelerated) |
 | **Binary size** | Stripped `arm64` core VM (without parser/`eval`/`Intl`/`RegExp`) | **< Hermes lean archive** (target ≤ 1.5 MB core; optional units link-by-use) |
 
+`scripts/mobile-size.sh <android|ios> [<base revision>]` measures a phone library that embeds only Ibex. The Mobile Size workflow runs it on each pull request against its base and warns when either platform grows by more than 32 KB. It does not block.
+
 Compare the opt-in JIT with JavaScriptCore in Bun and V8 in Node using `bench/run.mjs --engines ibex3,ibex3-jit,bun,node`. Report cold boot separately from timed execution. Repeat with `--warmup 20` to check sensitivity to tiering. Use `bench/real-apps.mjs --jit --bun` for application execution and process wall time (LLP 0032 §8).
 
 The separate three-application suite measures elapsed execution time on deterministic inputs. Run
