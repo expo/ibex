@@ -1,6 +1,7 @@
 //! @ref LLP 0007.021#2.5 — verified promise callbacks sharing a top-level entry.
 //! @ref LLP 0032.002#2.4 — preserve JIT entry and callback warmup across handoffs.
 use super::*;
+use crate::root::{Handle, RootScope};
 
 #[derive(Clone, Copy)]
 pub(super) struct Options {
@@ -70,7 +71,8 @@ struct VerifiedJob {
 fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<VerifiedJob> {
     let job = vm.roots.microtasks.front()?;
     let settles_child = settles_child(vm, job);
-    if (!settles_child && (!job.child.is_null() || !job.callback.is_object()))
+    let mut callback = job.callback;
+    if (!settles_child && !callback.is_object())
         || vm.roots.active_frames != usize::from(in_frame)
         || vm.roots.frames.is_empty()
         || vm.profiler.is_some()
@@ -83,20 +85,22 @@ fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<Verif
         || vm.state.fuel_remaining_u64 != u64::MAX
         || vm.heap.gc_stress
         || vm.state.funcs.is_null()
-        || (!in_frame && vm.roots.handles.len() + 2 > vm.roots.handles.capacity())
+        || (!in_frame && vm.roots.handles.len() + 3 > vm.roots.handles.capacity())
     {
         return None;
     }
-    if settles_child && !settle_children(vm, in_frame) {
-        return None;
-    }
-    let job = vm.roots.microtasks.front()?;
-    if !job.child.is_null() || !job.callback.is_object() {
-        return None;
+    if settles_child {
+        if !settle_children(vm, in_frame) {
+            return None;
+        }
+        callback = vm.roots.microtasks.front()?.callback;
+        if !callback.is_object() {
+            return None;
+        }
     }
     // The job still roots its callback. No safepoint between checking
     // the kind and reading the closure header.
-    let raw = vm.heap.ptr_to_raw(job.callback.as_ptr()?);
+    let raw = vm.heap.ptr_to_raw(callback.as_ptr()?);
     let hdr = unsafe { *(raw as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Closure) {
         return None;
@@ -114,6 +118,8 @@ fn next_verified_job(vm: &mut Vm, in_frame: bool, _warmup: bool) -> Option<Verif
     let ics = fm.ics;
     if !m.verified[i]
         || code.is_null()
+        // The ordinary drain throws for a class constructor.
+        || fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR != 0
         // @ref LLP 0007.021#2.5 — a native job must have room for
         // the same top-level entry as the ordinary queue drain.
         || (fm.aot_fn.is_some()
@@ -230,6 +236,23 @@ fn flush_reserved_jobs(vm: &mut Vm) -> Result<(), OutOfMemory> {
     Ok(())
 }
 
+// Resolve the rooted child of a callback that returned. Returns `false` without any effect if
+// only the ordinary path can do it.
+#[inline(never)]
+fn resolve_child<'a>(scope: &mut RootScope<'a>, child: Handle<'a>) -> bool {
+    let promise = scope.get_ptr(child).raw();
+    let vm = scope.vm();
+    let (state, cage) = (vm.state.as_ptr(), vm.state.cage_base);
+    // SAFETY: the scope roots the live child. The C fast path does not collect or reenter.
+    let done =
+        unsafe { ibex_try_resolve_child_fast(state, cage, promise, vm.state.return_val.raw()) };
+    vm.state.record_box_floor = 0;
+    if done != 0 {
+        scope.set(child, Value::UNDEFINED);
+    }
+    done != 0
+}
+
 #[inline(never)]
 pub(super) fn drain_verified_jobs(
     vm: &mut Vm,
@@ -264,6 +287,11 @@ pub(super) fn drain_verified_jobs(
         let mut scope = vm.root_scope();
         let callback = scope.root(job.callback);
         let arg = scope.root(job.arg);
+        // The promise that the return value of the callback resolves.
+        let child = scope.root(Value::UNDEFINED);
+        if !job.child.is_null() {
+            scope.set(child, Value::from_object(job.child));
+        }
         let vm = scope.vm();
         let depth = vm.roots.handles.len();
         let prev_entry_fp = vm.state.entry_fp;
@@ -301,7 +329,7 @@ pub(super) fn drain_verified_jobs(
             // @ref LLP 0032.002#2.4 — a direct resolver with no allocation
             // or barrier can leave the preceding frame installed. Both
             // callback and argument are rooted for this job.
-            let mut resolver = if forward && nregs == 5 {
+            let mut resolver = if forward && nregs == 5 && job.child.is_null() {
                 forward::target(vm, fn_id, job.callback, native.is_some())
             } else {
                 None
@@ -358,6 +386,13 @@ pub(super) fn drain_verified_jobs(
                     unsafe { vm.enter_c_dispatch(code, regs, cage, ics, budget) }
                 }
             };
+            if !job.child.is_null() {
+                if status != DISPATCH_OK || !resolve_child(&mut scope, child) {
+                    break status;
+                }
+                job.child = HeapPtr32::NULL;
+            }
+            let vm = scope.vm();
             left -= 1;
             // Keep the frame active only on an ordinary return. A change to
             // shape IDs must reach the lifecycle hook before the next entry.
@@ -407,6 +442,9 @@ pub(super) fn drain_verified_jobs(
             vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
             scope.set(callback, job.callback);
             scope.set(arg, job.arg);
+            if !job.child.is_null() {
+                scope.set(child, Value::from_object(job.child));
+            }
         };
         let vm = scope.vm();
         let outcome = vm.finish_entry(
@@ -420,14 +458,26 @@ pub(super) fn drain_verified_jobs(
             mod_id,
             depth,
         );
+        let has_child = !job.child.is_null();
+        let child = if has_child { scope.get_ptr(child) } else { HeapPtr32::NULL };
+        let vm = scope.vm();
         match outcome {
-            Ok(RunOutcome::Completed(_)) => (),
+            Ok(RunOutcome::Completed(v)) => {
+                if has_child {
+                    resolve_promise(vm, child, v).map_err(|_| VmError::OutOfMemory)?;
+                }
+            }
             Ok(RunOutcome::OutOfFuel) => {
-                return Ok(Some(DrainStepOutcome::PausedFrame(HeapPtr32::NULL)));
+                return Ok(Some(DrainStepOutcome::PausedFrame(child)));
             }
             Err(VmError::Thrown(msg)) => {
                 let exc = vm.roots.pending_exception;
                 clear_throw_status(vm);
+                if has_child {
+                    settle_promise(vm, child, PROMISE_REJECTED, exc)
+                        .map_err(|_| VmError::OutOfMemory)?;
+                    continue;
+                }
                 if job.host && report_failure(vm, exc).map_err(|_| VmError::OutOfMemory)? {
                     continue;
                 }
@@ -477,7 +527,8 @@ fn sync_iterator_values_keep_order_and_fuel() {
     );
 }
 
-/// Run `source` in the batched, ordinary and resumed drains. They must agree on `answer` and fuel.
+/// Run `source` in the batched, ordinary and resumed drains, which must agree on `answer` and fuel,
+/// and in the C drain of a host event.
 #[cfg(test)]
 fn run_all_drains(source: &str) -> String {
     let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
@@ -505,6 +556,25 @@ fn run_all_drains(source: &str) -> String {
     assert_eq!(batch, run(u64::MAX, true));
     assert_eq!(batch, run(500, false));
     assert_eq!(batch, run(7, false));
+    let source = format!("globalThis.event = () => {{ {source} }};");
+    let bytes = ibex_compile::compile_source(&source, &Default::default()).unwrap();
+    let after_event = |ordinary: bool| {
+        let mut vm = Vm::new(crate::VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        if ordinary {
+            vm.set_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(3600),
+            ));
+        }
+        let event = vm.get_global("event");
+        vm.call_value(event, Value::UNDEFINED, &[]).unwrap();
+        vm.drain_microtasks().unwrap();
+        let (answer, fuel) = (vm.get_global("answer"), vm.fuel_spent());
+        (crate::coerce::to_string_val(&mut vm, answer).unwrap(), fuel)
+    };
+    let in_c = after_event(false);
+    assert_eq!(in_c, after_event(true));
+    assert_eq!(in_c.0, batch.0);
     batch.0
 }
 
@@ -559,6 +629,240 @@ fn returned_promises_take_the_same_turns_as_in_node() {
         " pending return......1. throw....!10. throwing return....!1. 4950 false",
     ];
     assert_eq!(run_all_drains(source), expected.concat());
+}
+
+#[test]
+fn then_callbacks_settle_their_child_in_every_drain() {
+    // Node 26.13.1 prints the same line.
+    let source = r#"
+        let log = [];
+        const P = Promise.resolve(1);
+        const show = v => { log.push(typeof v === 'object' ? v.constructor.name : v); };
+        const run = async (name, f, onRejected) => {
+            log.push(' ' + name + '=');
+            await P.then(f, onRejected).then(show, e => { log.push('!'); show(e.name ?? e); });
+        };
+        // Only the running job holds the promise that a collection moves here.
+        const fill = v => { const all = []; for (let i = 0; i < OBJECTS; i++) all.push({ i }); return all[5].i + v; };
+        const work = async () => {
+            await run('throw', () => { throw 5; });
+            await run('class', class A {});
+            await run('getter', () => ({ get then() { throw 6; } }));
+            await run('thenable', () => ({ then(f) { f(7); } }));
+            await run('rest', function (...a) { return a.length + arguments.length; });
+            await run('missing', (a, b, c) => [a, b, c].join());
+            await run('async', async v => { await 0; return v + 1; });
+            await run('generator', function* () {});
+            await run('double', () => 0.1 + 0.2);
+            await run('string', () => 'x'.repeat(3));
+            await run('object', v => ({ v }));
+            await run('promise', () => P);
+            await run('rejected', () => Promise.reject(8));
+            await run('none', undefined, 3);
+            await run('Function.prototype', Function.prototype);
+            await new Promise((_, r) => r(0)).then(undefined, Function.prototype).then(show);
+            await run('queue', () => { queueMicrotask(() => show('job')); return P; });
+            await run('moved', fill);
+            await run('moved throw', v => { throw fill(v); });
+            await run('moved getter', v => { fill(v); return { get then() { return undefined; } }; });
+            log.push(' self=');
+            const self = P.then(() => self);
+            await self.catch(e => show(e.name));
+            await new Promise((_, r) => r(9)).then(show).catch(show).finally(() => show('finally'));
+            let fulfil;
+            const pending = new Promise(f => { fulfil = f; }), later = pending.then(v => v * 2);
+            fulfil(5);
+            show(await later);
+            let chain = P;
+            for (let i = 0; i < 200; i++) chain = chain.then(v => v + 1);
+            const many = [];
+            for (let i = 0; i < 300; i++) many.push(P.then(v => ({ v: v + i })));
+            show(await chain);
+            show((await Promise.all(many)).reduce((sum, { v }) => sum + v, 0));
+            return log.join('');
+        };
+        // The C drain only runs a callback that ran before.
+        (async () => {
+            const first = await work();
+            log = [];
+            Object.freeze(Promise);
+            Object.freeze(Promise.prototype);
+            globalThis.answer = await work() + ' ' + (log.join('') === first);
+        })();
+    "#;
+    let expected = [
+        " throw=!5 class=!TypeError getter=!6 thenable=7 rest=2 missing=1,, async=2",
+        " generator= double=0.30000000000000004 string=xxx object=Object promise=1",
+        " rejected=!8 none=1 Function.prototype= queue=job1 moved=6 moved throw=!6 moved getter=Object",
+        " self=TypeError9finally1020145150 true",
+    ];
+    // Under stress every allocation collects.
+    let stress = Vm::new(crate::VmConfig::default()).unwrap().heap.gc_stress;
+    let source = source.replace("OBJECTS", if stress { "50" } else { "90000" });
+    assert_eq!(run_all_drains(&source), expected.concat());
+}
+
+#[test]
+fn then_rejects_a_class_and_reads_a_changed_species_in_every_drain() {
+    // Node 26.13.1 prints the same line.
+    let source = r#"
+        const P = Promise.resolve(1), log = [];
+        const species = Object.getOwnPropertyDescriptor(Promise, Symbol.species);
+        const other = function (f) { log.push('other'); return new Promise(f); };
+        class A { constructor() { log.push('constructor'); } }
+        new A();
+        (async () => {
+            for (let i = 0; i < 3; i++) await P.then(v => v);
+            await P.then(A).catch(e => log.push(e.name));
+            Object.defineProperty(Promise, Symbol.species, { value: other, configurable: true });
+            P.then(v => v);
+            Object.defineProperty(Promise, Symbol.species, species);
+            globalThis.answer = log.join();
+        })();
+    "#;
+    assert_eq!(run_all_drains(source), "constructor,TypeError,other");
+}
+
+#[test]
+fn the_c_drain_takes_the_value_of_a_compiled_callback() {
+    unsafe extern "C" fn half(
+        _: *mut crate::abi::VmState,
+        _: *mut crate::abi::CallFrame,
+        ret: *mut u64,
+    ) -> i32 {
+        unsafe { *ret = Value::from_f64(0.5).raw() };
+        crate::abi::DISPATCH_OK
+    }
+    let source = r#"
+        const P = Promise.resolve(1);
+        globalThis.work = v => v;
+        globalThis.event = () => { P.then(work).then(v => { globalThis.answer = v; }); };
+        event();
+    "#;
+    let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    for jit in [false, true] {
+        let mut vm = Vm::new(crate::VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("answer").as_f64(), Some(1.0));
+        let work = vm.get_global("work").as_ptr().unwrap();
+        let work = vm.heap.ptr_to_raw(work);
+        let id = unsafe { (*(work as *const CellHeader)).extra } as usize;
+        let module = vm.current_module_mut().unwrap();
+        if !jit {
+            crate::aot_rt::bind_host_entry(&mut module.funcs[id], half);
+        } else {
+            #[cfg(not(feature = "jit"))]
+            continue;
+            #[cfg(feature = "jit")]
+            {
+                module.jit_fns[id] = Some(half);
+            }
+        }
+        let event = vm.get_global("event");
+        vm.call_value(event, Value::UNDEFINED, &[]).unwrap();
+        vm.drain_microtasks().unwrap();
+        assert_eq!(vm.get_global("answer").as_f64(), Some(0.5), "jit={jit}");
+    }
+}
+
+#[test]
+fn then_callbacks_stop_and_pause_in_the_fast_drains() {
+    let source = r#"
+        const P = Promise.resolve(1);
+        globalThis.runs = 0;
+        globalThis.answer = 0;
+        let limit = 1;
+        function work(v) {
+            runs++;
+            const all = [];
+            for (let i = 0; i < limit; i++) all.push(new Array(1000).fill(v));
+            return all.length;
+        }
+        const nested = n => n ? nested(n - 1) : work(1);
+        const event = () => { P.then(() => nested(5)).then(v => { answer = v; }); };
+        const fail = () => { if (limit > 1) throw 1; };
+        globalThis.fill = () => { limit = 1 / 0; event(); };
+        globalThis.reject = () => { limit = 2; P.then(fail); };
+        globalThis.fail = fail;
+        globalThis.event = event;
+        event();
+        P.then(fail);
+    "#;
+    let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    // The C drain runs `work`, because it ran before.
+    let queue = |name: &str| {
+        let mut vm = Vm::new(crate::VmConfig {
+            max_heap_bytes: 16 << 20,
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("answer").as_f64(), Some(1.0));
+        let event = vm.get_global(name);
+        vm.call_value(event, Value::UNDEFINED, &[]).unwrap();
+        vm
+    };
+
+    let mut vm = queue("fill");
+    let result = vm.drain_microtasks();
+    assert!(matches!(result, Err(VmError::OutOfMemory)), "{result:?}");
+    let stop = vm.last_stop_context().unwrap();
+    assert_eq!(stop.frames.last().unwrap().fn_name, "work");
+
+    let mut vm = queue("event");
+    vm.set_preempt_check(Some(Box::new(|| true)));
+    let result = vm.drain_microtasks();
+    assert!(matches!(result, Err(VmError::BudgetExceeded)), "{result:?}");
+    assert_eq!((vm.get_global("runs").as_f64(), vm.roots.active_frames), (Some(1.0), 0));
+
+    // The host can use the VM after a stop in a nested call.
+    let mut vm = queue("fill");
+    let slices = std::cell::Cell::new(0);
+    vm.set_preempt_check(Some(Box::new(move || slices.replace(slices.get() + 1) > 2)));
+    let result = vm.drain_microtasks();
+    assert!(matches!(result, Err(VmError::BudgetExceeded)), "{result:?}");
+    vm.set_preempt_check(None);
+    for name in ["reject", "event"] {
+        let callback = vm.get_global(name);
+        vm.call_value(callback, Value::UNDEFINED, &[]).unwrap();
+    }
+    vm.drain_microtasks().unwrap();
+    assert_eq!((vm.get_global("answer").as_f64(), vm.roots.active_frames), (Some(2.0), 0));
+
+    // The error of a host callback does not go to the child of an earlier job that threw.
+    let mut vm = queue("reject");
+    let fail = vm.get_global("fail");
+    assert!(queue_host_callback(&mut vm, fail).unwrap());
+    let result = vm.drain_microtasks();
+    assert!(matches!(result, Err(VmError::Thrown(_))), "{result:?}");
+
+    // Every tenth slice asks for a pause. The batch runs the second call of `add`.
+    let source = r#"
+        const add = v => { for (let i = 0; i < 1e6; i++) v++; return v; };
+        Promise.resolve(1).then(add).then(add).then(v => { globalThis.answer = v; });
+    "#;
+    let mut vm = Vm::new(crate::VmConfig { lockdown: false, ..Default::default() }).unwrap();
+    let handle = crate::interrupt::InterruptHandle::default();
+    vm.set_interrupt_handle(Some(handle.clone()));
+    let (slices, asks) = (std::cell::Cell::new(0), handle.clone());
+    vm.set_preempt_check(Some(Box::new(move || {
+        slices.set(slices.get() + 1);
+        if slices.get() % 10 == 0 {
+            asks.request_pause();
+        }
+        false
+    })));
+    vm.load_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    let mut result = vm.run_loaded_module_stepped().unwrap();
+    let mut pauses = 0;
+    while matches!(result, RunOutcome::OutOfFuel) {
+        pauses += 1;
+        handle.clear();
+        result = vm.resume_with_fuel(u64::MAX).unwrap();
+    }
+    assert!(pauses > 6, "{pauses}");
+    assert_eq!(vm.get_global("answer").as_f64(), Some(2_000_001.0));
 }
 
 #[test]

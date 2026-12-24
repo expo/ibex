@@ -253,6 +253,8 @@ IBEX_NATIVE_ROUTER {
     case BID_MAP_KEYS: case BID_MAP_VALUES: case BID_MAP_ENTRIES:
     case BID_SET_VALUES: case BID_ARRAY_VALUES:
         return ibex_try_coll_iter_create_fast(vm, cage, bid, slow_this, out_res);
+    case BID_PROMISE_THEN:
+        return ibex_try_promise_then_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_STRING_AT:
         return ibex_try_string_at_fast(vm, cage, slow_this, slow_args, slow_argc, out_res);
     case BID_ARRAY_FILL:

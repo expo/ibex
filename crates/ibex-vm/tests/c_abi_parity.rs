@@ -549,6 +549,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
     use ibex_vm::builtins::BuiltinId;
 
     let layout_checks: &[(&str, usize)] = &[
+        ("CURRENT_JOB", ibex_vm::abi::C_MICROTASKS),
         ("OFF_HDR_META", offset_of!(CellHeader, meta)),
         ("OFF_HDR_EXTRA", offset_of!(CellHeader, extra)),
         ("OFF_BD_VALUE", offset_of!(BoxedDoubleCell, value)),
@@ -723,6 +724,7 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("BID_STRING_MATCH", BuiltinId::StringMatch as u32),
         ("BID_STRING_SEARCH", BuiltinId::StringSearch as u32),
         ("BID_PROMISE_RESOLVE", BuiltinId::PromiseResolve as u32),
+        ("BID_PROMISE_THEN", BuiltinId::PromiseThen as u32),
         ("BID_MAP_CTOR", BuiltinId::MapCtor as u32),
         ("BID_MAP_GET", BuiltinId::MapGet as u32),
         ("BID_MAP_SET", BuiltinId::MapSet as u32),

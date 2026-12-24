@@ -588,6 +588,9 @@ pub struct GenProtoEntry {
     pub proto_epoch: u32,
 }
 
+/// Slots of the C staging queue. One more slot after them holds the child of the running job.
+pub const C_MICROTASKS: usize = 64;
+
 /// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)`
 /// and pure-C `BoundCallback::PromiseResolve(160)` child promise adoption (24 bytes).
 ///

@@ -265,14 +265,19 @@ int ibex_try_construct_promise_fast(
     return 1;
 }
 
+extern int ibex_try_adopt_promise_fast(VmState *vm, uint8_t *cage, uint32_t inner, uint32_t child);
+extern int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t child, uint64_t val);
+
 /*
  * Pure-C fast microtask drain loop (`drain_microtasks_stepped` fast path when
  * `!allow_pause && roots.microtasks.is_empty() && fuel_remaining_u64 == UINT64_MAX && !profiler`).
  * Resolve children directly and run at most one JS callback. Only Rust can see whether the callback
- * enqueued work ahead of the next staged job.
+ * enqueued work ahead of the next staged job. Each job costs 1 fuel, as in the other drains.
  *
  * Returns: 0 = progress, 1 = needs Rust fallback (remaining jobs left in `c_microtasks[0..len]`),
- * <0 = dispatch error `-status` (throw/OOM/budget).
+ * 2 = Rust must resolve the child in `c_microtasks[CURRENT_JOB]` with `return_val`,
+ * <0 = dispatch error `-status` (throw/OOM/budget). A throw rejects that child, if there is one.
+ * Rust restores `fp`, `entry_fp` and `cur_ip`. An error leaves its frames live for the report.
  */
 int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64_t *base_regs) {
     if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
@@ -281,10 +286,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
         return 1;
     }
     uint32_t budget = vm->fuel_budget_left;
-    if (budget == 0u) budget = 0x0fffffffu;
-    CallFrame *prev_entry_fp = vm->entry_fp;
-    CallFrame *prev_fp = vm->fp;
-    const uint8_t *prev_cur_ip = vm->cur_ip;
+    if (budget == 0u) return 1; /* no slice: the ordinary drain reports the stop */
 
     uint32_t head = 0u;
     while (head < vm->c_microtasks_len) {
@@ -314,14 +316,14 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
         /* Case A: the job resolves its child, or adopts a promise into it. */
         if (job.child != 0u) {
             if (job.callback == ETAG_UNDEFINED) {
-                if (__builtin_expect(ibex_try_resolve_child_fast(vm, cage, job.child, job.arg), 1)) continue;
+                if (__builtin_expect(ibex_try_resolve_child_fast(vm, cage, job.child, job.arg), 1)) { vm->fuel_spent++; continue; }
             } else if (cage[(uint32_t)job.callback] == CELL_PROMISE && ibex_adopts_directly(vm, job.callback)) {
-                if (ibex_try_adopt_promise_fast(vm, cage, (uint32_t)job.callback, job.child)) continue;
+                if (ibex_try_adopt_promise_fast(vm, cage, (uint32_t)job.callback, job.child)) { vm->fuel_spent++; continue; }
             }
         }
 
-        /* Case B: same-module verified ClosureCell with no child Promise (99% of async/await steps)! */
-        if (__builtin_expect((job.callback & PTAG_MASK) == PTAG_OBJECT && job.child == 0u, 1)) {
+        /* Case B: same-module verified ClosureCell. */
+        if (__builtin_expect((job.callback & PTAG_MASK) == PTAG_OBJECT, 1)) {
             const uint8_t *cl = cage + (uint32_t)job.callback;
             uint64_t cw0; memcpy(&cw0, cl, 8);
             uint32_t cmod; memcpy(&cmod, cl + OFF_CL_MOD_ID, 4);
@@ -364,6 +366,8 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                 vm->entry_fp = base_fp;
                 vm->cur_ip = cfm->code;
                 vm->status = DISPATCH_OK;
+                vm->fuel_spent++;
+                if (__builtin_expect(job.child != 0u, 0)) vm->c_microtasks[CURRENT_JOB].child = job.child;
                 int32_t st;
                 uint64_t cb_ret = ETAG_UNDEFINED;
                 if (cfm->aot_fn != NULL && vm->aot_depth < IBEX_AOT_MAX_DEPTH) {
@@ -371,6 +375,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                     vm->fuel_budget_left = budget;
                     st = IBEX_CALL_AOT(cfm->aot_fn, vm, base_fp, &cb_ret);
                     vm->aot_depth--;
+                    vm->return_val = cb_ret;
                     budget = vm->fuel_budget_left;
 #ifdef IBEX_JIT
                 } else if (vm->jit_fns != NULL && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
@@ -389,6 +394,7 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                         vm->fuel_budget_left = budget;
                         st = jf(vm, base_fp, &cb_ret);
                         vm->jit_depth--;
+                        vm->return_val = cb_ret;
                         budget = vm->fuel_budget_left;
                     } else {
                         st = ibex_dispatch_enter(vm, cfm->code, base_regs, cage, cfm->ics, budget);
@@ -399,8 +405,16 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
                     st = ibex_dispatch_enter(vm, cfm->code, base_regs, cage, cfm->ics, budget);
                     budget = vm->fuel_budget_left;
                 }
-                if (__builtin_expect(st == DISPATCH_OK, 1)) break;
-                vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
+                if (__builtin_expect(st == DISPATCH_OK, 1)) {
+                    if (__builtin_expect(job.child == 0u, 1)) break;
+                    CMicrotaskJob *current = &vm->c_microtasks[CURRENT_JOB]; /* the collector moves it */
+                    if (ibex_try_resolve_child_fast(vm, vm->cage_base, current->child, vm->return_val)) {
+                        current->child = 0u;
+                        break;
+                    }
+                    vm->fuel_budget_left = budget;
+                    return 2;
+                }
                 vm->status = st;
                 return -(st | (job.pad ? 0x100 : 0)); /* HOST_JOB in promise.rs */
             }
@@ -418,14 +432,10 @@ int32_t ibex_try_drain_c_microtasks_fast(VmState *vm, CallFrame *base_fp, uint64
         }
         vm->c_microtasks[0] = job;
         vm->c_microtasks_len = rem + 1u;
-        vm->fp = prev_fp; vm->entry_fp = prev_entry_fp; vm->cur_ip = prev_cur_ip;
         vm->fuel_budget_left = budget;
         return 1;
     }
 
-    vm->fp = prev_fp;
-    vm->entry_fp = prev_entry_fp;
-    vm->cur_ip = prev_cur_ip;
     vm->fuel_budget_left = budget;
     return 0;
 }

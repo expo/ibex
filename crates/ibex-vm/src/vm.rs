@@ -71,7 +71,7 @@ pub struct VmRoots {
     /// Counts only the Rust queue; embedders checking for pending microtasks must verify both
     /// `rust_microtasks_len == 0` and `VmState::c_microtasks_len == 0` (matching `has_pending_microtasks`).
     pub rust_microtasks_len: u32,
-    pub c_microtasks: Box<[crate::abi::CMicrotaskJob; 64]>,
+    pub c_microtasks: Box<[crate::abi::CMicrotaskJob; crate::abi::C_MICROTASKS + 1]>,
     pub bound_callbacks: Vec<BoundCallback>,
     /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
     pub bound_preset_bytes: usize,
@@ -216,6 +216,8 @@ pub struct Vm {
     pub(crate) obj_proto_desc_epoch: u32,
     pub(crate) obj_proto_desc_clean: bool,
     pub(crate) promise_then_epoch: u32,
+    /// `proto_epoch` of a clean check with a frozen `Promise` and `Promise.prototype`.
+    pub(crate) promise_frozen_epoch: u32,
     pub(crate) promise_then_slot: u32,
     pub(crate) construct_targets: Vec<(usize, usize)>,
     pub(crate) prelude_cap_invoked: bool,
@@ -308,8 +310,8 @@ impl Vm {
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
         let mut caches = crate::abi::VmCaches::new_zeroed();
-        let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); 64]);
-        let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { 64 } else { 0 };
+        let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); crate::abi::C_MICROTASKS + 1]);
+        let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { crate::abi::C_MICROTASKS as u32 } else { 0 };
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
 
         let state = StateBox::new(VmState {
@@ -635,6 +637,7 @@ impl Vm {
             obj_proto_desc_epoch: u32::MAX,
             obj_proto_desc_clean: false,
             promise_then_epoch: u32::MAX,
+            promise_frozen_epoch: u32::MAX,
             promise_then_slot: u32::MAX,
             construct_targets: Vec::new(),
             prelude_cap_invoked: false,

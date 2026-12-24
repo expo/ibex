@@ -376,10 +376,10 @@ mod tests {
             host: false,
         })
         .unwrap();
-        for (i, slot) in vm.roots.c_microtasks.iter_mut().enumerate() {
+        let count = crate::abi::C_MICROTASKS;
+        for (i, slot) in vm.roots.c_microtasks[..count].iter_mut().enumerate() {
             slot.arg = Value::from_f64((i + 1) as f64);
         }
-        let count = vm.roots.c_microtasks.len();
         vm.state.c_microtasks_len = count as u32;
         vm.flush_c_microtasks().unwrap();
         assert_eq!(vm.state.c_microtasks_len, 0);
