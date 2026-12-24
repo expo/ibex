@@ -508,8 +508,7 @@ fn direct_chain(vm: &mut Vm, this: Value) -> bool {
     if vm.state.async_context_atom != 0 {
         return false;
     }
-    !cfg!(feature = "jit")
-        && !vm.heap.gc_stress
+    !vm.heap.gc_stress
         && vm.state.gc_stress == 0
         && vm.profiler.is_none()
         && vm.deadline.is_none()
