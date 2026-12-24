@@ -303,6 +303,14 @@ pub enum BuiltinId {
     ArrayToLocaleString = 384,
     // Opt-in pure-Rust icu4x Intl (`--features intl`)
     #[cfg(feature = "intl")]
+    IntlListFormatCtor = 385,
+    #[cfg(feature = "intl")]
+    IntlListFormatFormat = 386,
+    #[cfg(feature = "intl")]
+    IntlListFormatFormatToParts = 387,
+    #[cfg(feature = "intl")]
+    IntlListFormatResolvedOptions = 388,
+    #[cfg(feature = "intl")]
     IntlGetCanonicalLocales = 390,
     #[cfg(feature = "intl")]
     IntlNumberFormatCtor = 391,
@@ -805,6 +813,14 @@ impl BuiltinId {
             382 => Self::StringLocaleCompare,
             383 => Self::NumberToLocaleString,
             384 => Self::ArrayToLocaleString,
+            #[cfg(feature = "intl")]
+            385 => Self::IntlListFormatCtor,
+            #[cfg(feature = "intl")]
+            386 => Self::IntlListFormatFormat,
+            #[cfg(feature = "intl")]
+            387 => Self::IntlListFormatFormatToParts,
+            #[cfg(feature = "intl")]
+            388 => Self::IntlListFormatResolvedOptions,
             #[cfg(feature = "intl")]
             390 => Self::IntlGetCanonicalLocales,
             #[cfg(feature = "intl")]
@@ -1335,7 +1351,9 @@ impl BuiltinId {
             Self::DateSetHours | Self::DateSetUtcHours => 4,
             Self::DateCtor | Self::DateUtc => 7,
             #[cfg(feature = "intl")]
-            Self::IntlPluralRulesSelect => 1,
+            Self::IntlListFormatFormat
+            | Self::IntlListFormatFormatToParts
+            | Self::IntlPluralRulesSelect => 1,
             _ => 0,
         }
     }
@@ -1392,6 +1410,7 @@ impl BuiltinId {
             #[cfg(feature = "intl")]
             Self::IntlNumberFormatCtor
             | Self::IntlDateTimeFormatCtor
+            | Self::IntlListFormatCtor
             | Self::IntlPluralRulesCtor => true,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
@@ -1404,7 +1423,7 @@ impl BuiltinId {
             #[cfg(feature = "web-apis")]
             Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
             #[cfg(feature = "intl")]
-            Self::IntlPluralRulesCtor => true,
+            Self::IntlListFormatCtor | Self::IntlPluralRulesCtor => true,
             _ => self.requires_new(),
         }
     }

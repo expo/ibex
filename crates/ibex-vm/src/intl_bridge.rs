@@ -4,20 +4,23 @@
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl bridge
 
 use crate::array::{alloc_array, array_push};
-use crate::array_generic::{elem_get, to_length};
+use crate::array_generic::{JOIN_BYTES_PER_FUEL, elem_get, to_length};
 use crate::builtins::BuiltinId;
 use crate::coerce::{NumericVal, to_number, to_numeric, to_string_val};
+use crate::collections::collections_builtins::for_each_iterated;
 use crate::intrinsics::def_prop_attrs;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, get_prop_result,
     put_own_prop_unchecked, read_own_slot,
 };
 use crate::string::value_to_bool;
+use crate::string_es2024::{alloc_utf16_units, append_utf16_units};
 use crate::vm::{BoundCallback, Vm};
 use ibex_heap::{CellHeader, CellKind, OutOfMemory};
 use ibex_intl::{
-    DateTimeFormatOptions, DateTimeFormatter, IntlError, NumberFormatOptions, NumberFormatter,
-    NumberStyle, PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions, StyleLength,
+    DateTimeFormatOptions, DateTimeFormatter, IntlError, ListFormatOptions, ListJoiner,
+    ListLiterals, ListStyle, ListType, NumberFormatOptions, NumberFormatter, NumberStyle,
+    PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions, StyleLength,
     get_canonical_locales,
 };
 use ibex_value::{HeapPtr32, Value};
@@ -25,6 +28,10 @@ use ibex_value::{HeapPtr32, Value};
 /// Maximum number of cached `icu4x` formatters per kind on a `Vm`. Keeps host memory
 /// strictly bounded even if guest code creates thousands of distinct formatters.
 pub const MAX_INTL_CACHE: usize = 64;
+
+/// The internal property that holds the cache key of an instance.
+const PR_SPEC: &str = "\0@intl_pr_spec";
+const LF_SPEC: &str = "\0@intl_lf_spec";
 
 /// Formatters keyed by the spec string that each JS object stores, most recently used last.
 /// An evicted or snapshot-restored formatter is rebuilt from its key.
@@ -73,15 +80,17 @@ pub struct IntlState {
     nf_cache: FormatterCache<NumberFormatter>,
     dtf_cache: FormatterCache<DateTimeFormatter>,
     pr_cache: FormatterCache<PluralSelector>,
+    lf_cache: FormatterCache<ListJoiner>,
 }
 
 impl IntlState {
-    pub fn cache_len(&self) -> (usize, usize, usize) {
-        (
+    pub fn cache_len(&self) -> [usize; 4] {
+        [
             self.nf_cache.0.len(),
             self.dtf_cache.0.len(),
             self.pr_cache.0.len(),
-        )
+            self.lf_cache.0.len(),
+        ]
     }
 
     pub fn insert_nf(&mut self, nf: NumberFormatter) -> String {
@@ -115,6 +124,17 @@ impl IntlState {
     pub fn get_or_rebuild_pr(&mut self, key: &str) -> Result<&PluralSelector, IntlError> {
         self.pr_cache
             .get_or_rebuild(key, PluralSelector::from_cache_key)
+    }
+
+    pub fn insert_lf(&mut self, list: ListJoiner) -> String {
+        let key = list.to_cache_key();
+        self.lf_cache.insert(&key, list);
+        key
+    }
+
+    pub fn get_or_rebuild_lf(&mut self, key: &str) -> Result<&ListJoiner, IntlError> {
+        self.lf_cache
+            .get_or_rebuild(key, ListJoiner::from_cache_key)
     }
 }
 
@@ -152,137 +172,93 @@ fn def_member(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<
     def_prop_attrs(vm, target, name, val, open, false, open)
 }
 
-/// Register `globalThis.Intl` (`getCanonicalLocales`, `NumberFormat`, `DateTimeFormat`,
-/// `PluralRules`).
+struct IntlClass {
+    name: &'static str,
+    ctor: BuiltinId,
+    methods: &'static [(&'static str, BuiltinId)],
+}
+
+const INTL_CLASSES: [IntlClass; 4] = [
+    IntlClass {
+        name: "NumberFormat",
+        ctor: BuiltinId::IntlNumberFormatCtor,
+        methods: &[
+            ("format", BuiltinId::IntlNumberFormatFormat),
+            (
+                "resolvedOptions",
+                BuiltinId::IntlNumberFormatResolvedOptions,
+            ),
+        ],
+    },
+    IntlClass {
+        name: "DateTimeFormat",
+        ctor: BuiltinId::IntlDateTimeFormatCtor,
+        methods: &[
+            ("format", BuiltinId::IntlDateTimeFormatFormat),
+            (
+                "resolvedOptions",
+                BuiltinId::IntlDateTimeFormatResolvedOptions,
+            ),
+        ],
+    },
+    IntlClass {
+        name: "PluralRules",
+        ctor: BuiltinId::IntlPluralRulesCtor,
+        methods: &[
+            ("select", BuiltinId::IntlPluralRulesSelect),
+            ("resolvedOptions", BuiltinId::IntlPluralRulesResolvedOptions),
+        ],
+    },
+    IntlClass {
+        name: "ListFormat",
+        ctor: BuiltinId::IntlListFormatCtor,
+        methods: &[
+            ("format", BuiltinId::IntlListFormatFormat),
+            ("formatToParts", BuiltinId::IntlListFormatFormatToParts),
+            ("resolvedOptions", BuiltinId::IntlListFormatResolvedOptions),
+        ],
+    },
+];
+
+/// Register `globalThis.Intl` with `getCanonicalLocales` and [`INTL_CLASSES`].
 pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     let intl_obj = alloc_object_with_proto(vm, op, 6)?;
     let r_intl = vm.push_root(Value::from_object(intl_obj));
-
-    let op = vm.roots.intrinsics.object_proto;
-    let nf_proto = alloc_object_with_proto(vm, op, 4)?;
-    let r_nfp = vm.push_root(Value::from_object(nf_proto));
     def_method(
         vm,
-        vm.root_at(r_nfp).as_ptr().unwrap(),
-        "format",
-        BuiltinId::IntlNumberFormatFormat,
-    )?;
-    def_method(
-        vm,
-        vm.root_at(r_nfp).as_ptr().unwrap(),
-        "resolvedOptions",
-        BuiltinId::IntlNumberFormatResolvedOptions,
-    )?;
-    let nf_ctor = alloc_native_fn(
-        vm,
-        BuiltinId::IntlNumberFormatCtor as u32,
-        "NumberFormat",
-        0,
-    )?;
-    let r_nfc = vm.push_root(Value::from_object(nf_ctor));
-    let nfp_v = vm.root_at(r_nfp);
-    def_member(vm, vm.root_at(r_nfc).as_ptr().unwrap(), "prototype", nfp_v)?;
-    let nfc_v = vm.root_at(r_nfc);
-    def_member(
-        vm,
-        vm.root_at(r_nfp).as_ptr().unwrap(),
-        "constructor",
-        nfc_v,
-    )?;
-
-    let op = vm.roots.intrinsics.object_proto;
-    let dtf_proto = alloc_object_with_proto(vm, op, 4)?;
-    let r_dtfp = vm.push_root(Value::from_object(dtf_proto));
-    def_method(
-        vm,
-        vm.root_at(r_dtfp).as_ptr().unwrap(),
-        "format",
-        BuiltinId::IntlDateTimeFormatFormat,
-    )?;
-    def_method(
-        vm,
-        vm.root_at(r_dtfp).as_ptr().unwrap(),
-        "resolvedOptions",
-        BuiltinId::IntlDateTimeFormatResolvedOptions,
-    )?;
-    let dtf_ctor = alloc_native_fn(
-        vm,
-        BuiltinId::IntlDateTimeFormatCtor as u32,
-        "DateTimeFormat",
-        0,
-    )?;
-    let r_dtfc = vm.push_root(Value::from_object(dtf_ctor));
-    let dtfp_v = vm.root_at(r_dtfp);
-    def_member(
-        vm,
-        vm.root_at(r_dtfc).as_ptr().unwrap(),
-        "prototype",
-        dtfp_v,
-    )?;
-    let dtfc_v = vm.root_at(r_dtfc);
-    def_member(
-        vm,
-        vm.root_at(r_dtfp).as_ptr().unwrap(),
-        "constructor",
-        dtfc_v,
-    )?;
-
-    let op = vm.roots.intrinsics.object_proto;
-    let pr_proto = alloc_object_with_proto(vm, op, 4)?;
-    let r_prp = vm.push_root(Value::from_object(pr_proto));
-    for (name, id) in [
-        ("select", BuiltinId::IntlPluralRulesSelect),
-        ("resolvedOptions", BuiltinId::IntlPluralRulesResolvedOptions),
-    ] {
-        def_method(vm, vm.root_at(r_prp).as_ptr().unwrap(), name, id)?;
-    }
-    let pr_ctor = alloc_native_fn(vm, BuiltinId::IntlPluralRulesCtor as u32, "PluralRules", 0)?;
-    let r_prc = vm.push_root(Value::from_object(pr_ctor));
-    let prp_v = vm.root_at(r_prp);
-    def_member(vm, vm.root_at(r_prc).as_ptr().unwrap(), "prototype", prp_v)?;
-    let prc_v = vm.root_at(r_prc);
-    def_member(
-        vm,
-        vm.root_at(r_prp).as_ptr().unwrap(),
-        "constructor",
-        prc_v,
-    )?;
-
-    let intl_ptr = vm.root_at(r_intl).as_ptr().unwrap();
-    def_method(
-        vm,
-        intl_ptr,
+        intl_obj,
         "getCanonicalLocales",
         BuiltinId::IntlGetCanonicalLocales,
     )?;
-    let nfc_v = vm.root_at(r_nfc);
-    def_member(
-        vm,
-        vm.root_at(r_intl).as_ptr().unwrap(),
-        "NumberFormat",
-        nfc_v,
-    )?;
-    let dtfc_v = vm.root_at(r_dtfc);
-    def_member(
-        vm,
-        vm.root_at(r_intl).as_ptr().unwrap(),
-        "DateTimeFormat",
-        dtfc_v,
-    )?;
-    let prc_v = vm.root_at(r_prc);
-    def_member(
-        vm,
-        vm.root_at(r_intl).as_ptr().unwrap(),
-        "PluralRules",
-        prc_v,
-    )?;
-
+    for class in &INTL_CLASSES {
+        init_intl_class(vm, r_intl, class)?;
+    }
     let intl_v = vm.root_at(r_intl);
     let g = vm.roots.intrinsics.global_obj;
     def_member(vm, g, "Intl", intl_v)?;
-
     vm.pop_roots(r_intl);
+    Ok(())
+}
+
+fn init_intl_class(vm: &mut Vm, intl: usize, class: &IntlClass) -> Result<(), OutOfMemory> {
+    let op = vm.roots.intrinsics.object_proto;
+    let proto = alloc_object_with_proto(vm, op, 4)?;
+    let r_proto = vm.push_root(Value::from_object(proto));
+    for &(name, id) in class.methods {
+        def_method(vm, vm.root_at(r_proto).as_ptr().unwrap(), name, id)?;
+    }
+    let ctor = alloc_native_fn(vm, class.ctor as u32, class.name, 0)?;
+    let r_ctor = vm.push_root(Value::from_object(ctor));
+    for (target, name, value) in [
+        (r_ctor, "prototype", r_proto),
+        (r_proto, "constructor", r_ctor),
+        (intl, class.name, r_ctor),
+    ] {
+        let value = vm.root_at(value);
+        def_member(vm, vm.root_at(target).as_ptr().unwrap(), name, value)?;
+    }
+    vm.pop_roots(r_proto);
     Ok(())
 }
 
@@ -295,8 +271,8 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
         return;
     };
     let mut targets = vec![Value::from_object(intl_p)];
-    for name in ["NumberFormat", "DateTimeFormat", "PluralRules"] {
-        let a_ctor = vm.roots.atoms.intern(name);
+    for class in &INTL_CLASSES {
+        let a_ctor = vm.roots.atoms.intern(class.name);
         let ctor = get_prop_by_atom(vm, intl_v, a_ctor);
         if ctor.is_object() {
             targets.push(ctor);
@@ -395,18 +371,32 @@ fn opt_style_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<StyleLe
         .transpose()
 }
 
+/// An option with a fixed set of values, or the default if it is undefined.
+fn opt_enum_prop<T: Default>(
+    vm: &mut Vm,
+    opts: usize,
+    class: &str,
+    name: &str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<T, Value> {
+    let Some(text) = opt_str_prop(vm, opts, name)? else {
+        return Ok(T::default());
+    };
+    parse(&text).ok_or_else(|| {
+        vm.make_range_error(&format!(
+            "Value {text:?} out of range for Intl.{class} options property {name}"
+        ))
+    })
+}
+
 fn parse_nf_options(vm: &mut Vm, opts: usize) -> Result<NumberFormatOptions, Value> {
     check_options(vm, opts, "NumberFormat")?;
-    let style = match opt_str_prop(vm, opts, "style")?.as_deref() {
-        None | Some("decimal") => NumberStyle::Decimal,
-        Some("currency") => NumberStyle::Currency,
-        Some("percent") => NumberStyle::Percent,
-        Some(other) => {
-            return Err(vm.make_range_error(&format!(
-                "Value {other:?} out of range for Intl.NumberFormat options property style"
-            )));
-        }
-    };
+    let style = opt_enum_prop(vm, opts, "NumberFormat", "style", |s| match s {
+        "decimal" => Some(NumberStyle::Decimal),
+        "currency" => Some(NumberStyle::Currency),
+        "percent" => Some(NumberStyle::Percent),
+        _ => None,
+    })?;
     Ok(NumberFormatOptions {
         style,
         currency: opt_str_prop(vm, opts, "currency")?,
@@ -435,15 +425,11 @@ fn parse_pr_options(vm: &mut Vm, opts: usize) -> Result<PluralRulesOptions, Valu
     if vm.root_at(opts).is_null() {
         return Err(vm.make_type_error("Intl.PluralRules options must be an object"));
     }
-    let ordinal = match opt_str_prop(vm, opts, "type")?.as_deref() {
-        None | Some("cardinal") => false,
-        Some("ordinal") => true,
-        Some(other) => {
-            return Err(vm.make_range_error(&format!(
-                "Value {other:?} out of range for Intl.PluralRules options property type"
-            )));
-        }
-    };
+    let ordinal = opt_enum_prop(vm, opts, "PluralRules", "type", |s| match s {
+        "cardinal" => Some(false),
+        "ordinal" => Some(true),
+        _ => None,
+    })?;
     Ok(PluralRulesOptions {
         ordinal,
         minimum_fraction_digits: opt_u8_prop(vm, opts, "minimumFractionDigits")?,
@@ -451,10 +437,30 @@ fn parse_pr_options(vm: &mut Vm, opts: usize) -> Result<PluralRulesOptions, Valu
     })
 }
 
+fn parse_lf_options(vm: &mut Vm, opts: usize) -> Result<ListFormatOptions, Value> {
+    check_options(vm, opts, "ListFormat")?;
+    Ok(ListFormatOptions {
+        kind: opt_enum_prop(vm, opts, "ListFormat", "type", ListType::parse)?,
+        style: opt_enum_prop(vm, opts, "ListFormat", "style", ListStyle::parse)?,
+    })
+}
+
+/// Create an instance of an `Intl` class with its cache key as the spec string.
+fn alloc_instance(vm: &mut Vm, class: &str, spec: &str, key: &str) -> Result<Value, Value> {
+    let proto = lookup_intl_proto(vm, class);
+    let obj =
+        alloc_object_with_proto(vm, proto, 4).map_err(|_| vm.make_range_error("Out of memory"))?;
+    let r_obj = vm.push_root(Value::from_object(obj));
+    let stored = put_str_prop(vm, r_obj, spec, key);
+    let out = vm.root_at(r_obj);
+    vm.pop_roots(r_obj);
+    stored.map(|()| out)
+}
+
 /// Read the spec string from `this` itself, as an internal slot: a Proxy or an object that
-/// inherits from a `PluralRules` instance is not a valid receiver, and no guest code runs.
-fn plural_rules_key(vm: &mut Vm, this: Value) -> Result<String, Value> {
-    let a_spec = vm.roots.atoms.intern_internal("\0@intl_pr_spec");
+/// inherits from an instance is not a valid receiver, and no guest code runs.
+fn instance_key(vm: &mut Vm, this: Value, class: &str, spec: &str) -> Result<String, Value> {
+    let a_spec = vm.roots.atoms.intern_internal(spec);
     if let Some(ptr) = this.as_ptr().filter(|_| this.is_object()) {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() == Some(CellKind::Object)
@@ -464,7 +470,7 @@ fn plural_rules_key(vm: &mut Vm, this: Value) -> Result<String, Value> {
             return Ok(vm.format_value(spec));
         }
     }
-    Err(vm.make_type_error("this is not an Intl.PluralRules object"))
+    Err(vm.make_type_error(&format!("this is not an Intl.{class} object")))
 }
 
 fn alloc_string_array<S: AsRef<str>>(vm: &mut Vm, items: &[S]) -> Result<Value, OutOfMemory> {
@@ -488,6 +494,21 @@ fn put_result(vm: &mut Vm, obj_root: usize, name: &str, value: Value) -> Result<
     let atom = vm.roots.atoms.intern(name);
     let obj = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, obj, atom, value)
+}
+
+/// Create a plain object and let `fill` add its properties through the root index.
+fn alloc_result(
+    vm: &mut Vm,
+    fill: impl FnOnce(&mut Vm, usize) -> Result<(), Value>,
+) -> Result<Value, Value> {
+    let op = vm.roots.intrinsics.object_proto;
+    let obj =
+        alloc_object_with_proto(vm, op, 6).map_err(|_| vm.make_range_error("Out of memory"))?;
+    let r_obj = vm.push_root(Value::from_object(obj));
+    let filled = fill(vm, r_obj);
+    let out = vm.root_at(r_obj);
+    vm.pop_roots(r_obj);
+    filled.map(|()| out)
 }
 
 fn fill_plural_rules_options(
@@ -679,6 +700,100 @@ fn put_str_prop(vm: &mut Vm, obj_root: usize, key: &str, val: &str) -> Result<()
     };
     let ptr = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, atom, Value::from_string(s))
+        .map_err(|_| vm.make_range_error("Out of memory"))
+}
+
+/// The items of a list as UTF-16, because a JavaScript string can hold lone surrogates.
+#[derive(Default)]
+struct ListItems {
+    units: Vec<u16>,
+    /// Where each item ends in `units`.
+    ends: Vec<usize>,
+}
+
+impl ListItems {
+    fn get(&self, index: usize) -> &[u16] {
+        let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        &self.units[start..self.ends[index]]
+    }
+}
+
+/// ECMA-402 `StringListFromIterable`.
+fn collect_list_items(vm: &mut Vm, iterable: Value) -> Result<ListItems, Value> {
+    /// The end offset of an item and the literal text after it.
+    const ITEM_BYTES: usize = 16;
+    let mut items = ListItems::default();
+    if iterable.is_undefined() {
+        return Ok(items);
+    }
+    let mut charged = 0;
+    for_each_iterated(vm, iterable, &mut |vm, item, i| {
+        if !item.is_string() {
+            return Err(vm.make_type_error("Intl.ListFormat items must be strings"));
+        }
+        append_utf16_units(vm, item, &mut items.units)?;
+        items.ends.push(items.units.len());
+        let text_bytes = items.units.len() * size_of::<u16>();
+        if text_bytes + items.ends.len() * ITEM_BYTES > vm.heap.max_heap_bytes {
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            return Err(Value::UNDEFINED);
+        }
+        // One unit for each item, and the rate of `Array.prototype.join` for the text.
+        let due = i + text_bytes / JOIN_BYTES_PER_FUEL - charged;
+        if due >= 1024 {
+            vm.charge_synchronous_fuel(due as u64)
+                .map_err(|_| Value::UNDEFINED)?;
+            charged += due;
+        }
+        Ok(())
+    })?;
+    Ok(items)
+}
+
+fn join_list(vm: &mut Vm, items: &ListItems, literals: &ListLiterals) -> Result<Value, Value> {
+    let mut out: Vec<u16> = literals.before().encode_utf16().collect();
+    for i in 0..items.ends.len() {
+        out.extend_from_slice(items.get(i));
+        out.extend(literals.after(i).encode_utf16());
+    }
+    alloc_utf16_units(vm, &out).map(Value::from_string)
+}
+
+/// The array of `{ type, value }` objects that `formatToParts` returns.
+fn list_parts(vm: &mut Vm, items: &ListItems, literals: &ListLiterals) -> Result<Value, Value> {
+    let arr = alloc_array(vm, 4, ibex_heap::ElementsKind::PackedValues)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let r_arr = vm.push_root(Value::from_object(arr));
+    let filled = push_literal(vm, r_arr, literals.before()).and_then(|()| {
+        (0..items.ends.len()).try_for_each(|i| {
+            push_part(vm, r_arr, "element", items.get(i))?;
+            push_literal(vm, r_arr, literals.after(i))
+        })
+    });
+    let out = vm.root_at(r_arr);
+    vm.pop_roots(r_arr);
+    filled.map(|()| out)
+}
+
+/// An empty literal has no part.
+fn push_literal(vm: &mut Vm, arr_root: usize, text: &str) -> Result<(), Value> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    push_part(vm, arr_root, "literal", &units)
+}
+
+fn push_part(vm: &mut Vm, arr_root: usize, kind: &str, text: &[u16]) -> Result<(), Value> {
+    let part = alloc_result(vm, |vm, r| {
+        put_str_prop(vm, r, "type", kind)?;
+        let value = alloc_utf16_units(vm, text)?;
+        put_result(vm, r, "value", Value::from_string(value))
+            .map_err(|_| vm.make_range_error("Out of memory"))
+    })?;
+    let arr = vm.root_at(arr_root).as_ptr().unwrap();
+    array_push(vm, arr, part)
+        .map(|_| ())
         .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
@@ -924,17 +1039,10 @@ pub(crate) fn dispatch_intl(
             let rules = PluralSelector::try_new(&locales, &vm.host_env.default_locale, opts)
                 .map_err(|e| intl_err_to_vm(vm, e))?;
             let key = vm.intl_state.insert_pr(rules);
-            let proto = lookup_intl_proto(vm, "PluralRules");
-            let obj = alloc_object_with_proto(vm, proto, 4)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r_obj = vm.push_root(Value::from_object(obj));
-            let stored = put_str_prop(vm, r_obj, "\0@intl_pr_spec", &key);
-            let out = vm.root_at(r_obj);
-            vm.pop_roots(r_obj);
-            stored.map(|()| out)
+            alloc_instance(vm, "PluralRules", PR_SPEC, &key)
         }
         BuiltinId::IntlPluralRulesSelect => {
-            let key = plural_rules_key(vm, this)?;
+            let key = instance_key(vm, this, "PluralRules", PR_SPEC)?;
             let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
             let val = to_number(vm, arg)?;
             let category = match vm.intl_state.get_or_rebuild_pr(&key) {
@@ -947,7 +1055,7 @@ pub(crate) fn dispatch_intl(
             Ok(Value::from_string(p))
         }
         BuiltinId::IntlPluralRulesResolvedOptions => {
-            let key = plural_rules_key(vm, this)?;
+            let key = instance_key(vm, this, "PluralRules", PR_SPEC)?;
             let (res, categories) = match vm.intl_state.get_or_rebuild_pr(&key) {
                 Ok(rules) => (
                     rules.resolved_options().clone(),
@@ -955,16 +1063,44 @@ pub(crate) fn dispatch_intl(
                 ),
                 Err(e) => return Err(intl_err_to_vm(vm, e)),
             };
-            let op = vm.roots.intrinsics.object_proto;
-            let obj = alloc_object_with_proto(vm, op, 6)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r = vm.push_root(Value::from_object(obj));
-            let filled = fill_plural_rules_options(vm, r, &res, &categories);
-            let out = vm.root_at(r);
-            vm.pop_roots(r);
-            filled
-                .map(|()| out)
-                .map_err(|_| vm.make_range_error("Out of memory"))
+            alloc_result(vm, |vm, r| {
+                fill_plural_rules_options(vm, r, &res, &categories)
+                    .map_err(|_| vm.make_range_error("Out of memory"))
+            })
+        }
+        BuiltinId::IntlListFormatCtor => {
+            let (locales, opts) = read_args(vm, args, parse_lf_options)?;
+            let list = ListJoiner::try_new(&locales, &vm.host_env.default_locale, opts)
+                .map_err(|e| intl_err_to_vm(vm, e))?;
+            let key = vm.intl_state.insert_lf(list);
+            alloc_instance(vm, "ListFormat", LF_SPEC, &key)
+        }
+        BuiltinId::IntlListFormatFormat | BuiltinId::IntlListFormatFormatToParts => {
+            let key = instance_key(vm, this, "ListFormat", LF_SPEC)?;
+            let items = collect_list_items(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
+            let count = items.ends.len();
+            let last = count.checked_sub(1).map_or(&[][..], |i| items.get(i));
+            let literals = match vm.intl_state.get_or_rebuild_lf(&key) {
+                Ok(list) => list.literals(count, &String::from_utf16_lossy(last)),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
+            };
+            if id == BuiltinId::IntlListFormatFormat {
+                join_list(vm, &items, &literals)
+            } else {
+                list_parts(vm, &items, &literals)
+            }
+        }
+        BuiltinId::IntlListFormatResolvedOptions => {
+            let key = instance_key(vm, this, "ListFormat", LF_SPEC)?;
+            let res = match vm.intl_state.get_or_rebuild_lf(&key) {
+                Ok(list) => list.resolved_options().clone(),
+                Err(e) => return Err(intl_err_to_vm(vm, e)),
+            };
+            alloc_result(vm, |vm, r| {
+                put_str_prop(vm, r, "locale", &res.locale)?;
+                put_str_prop(vm, r, "type", res.kind.as_str())?;
+                put_str_prop(vm, r, "style", res.style.as_str())
+            })
         }
         _ => Err(vm.make_type_error("unsupported Intl builtin")),
     }

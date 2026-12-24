@@ -1349,7 +1349,7 @@ impl Vm {
     }
 
     #[cfg(feature = "intl")]
-    pub fn intl_cache_len(&self) -> (usize, usize, usize) {
+    pub fn intl_cache_len(&self) -> [usize; 4] {
         self.intl_state.cache_len()
     }
 

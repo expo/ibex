@@ -582,11 +582,14 @@ for (let i = 0; i < 150; i++) {
     new Intl.DateTimeFormat(loc, { timeZone: "+" + String(i % 24).padStart(2, "0") + ":00" });
     for (const type of ["cardinal", "ordinal"])
         new Intl.PluralRules(i < 75 ? "pl" : "ar", { type, maximumFractionDigits: frac });
+    const region = String.fromCharCode(65 + i % 26, 65 + i / 26);
+    new Intl.ListFormat("en-" + region, { type: "unit" });
 }
 
 globalThis.savedNf = nfUsd;
 globalThis.savedDtf = dtfFull;
 globalThis.savedPr = new Intl.PluralRules("pl", { type: "cardinal" });
+globalThis.savedLf = new Intl.ListFormat("de", { type: "disjunction", style: "short" });
 globalThis.intlRegOut = [
     utf8TzErr,
     mixErr,
@@ -609,27 +612,28 @@ globalThis.intlRegOut = [
         out,
         "RangeError|TypeError|3|1.23|$0.13|$13|1/15/2025|1/15/25|25|Wednesday, January 15, 2025|January 15, 2025|2,3|1/15/2025|true"
     );
-    let (nf_len, dtf_len, pr_len) = vm.intl_cache_len();
+    let [nf_len, dtf_len, pr_len, lf_len] = vm.intl_cache_len();
     assert!(
-        nf_len <= 64 && dtf_len <= 64 && pr_len == 64,
-        "Intl cache must stay bounded: ({nf_len}, {dtf_len}, {pr_len})"
+        nf_len <= 64 && dtf_len <= 64 && pr_len == 64 && lf_len == 64,
+        "Intl cache must stay bounded: ({nf_len}, {dtf_len}, {pr_len}, {lf_len})"
     );
 
     // Snapshot restore into a fresh VM (empty IntlState) must rebuild formatters cleanly!
     let snap = save_snapshot(&mut vm).unwrap();
     let mut vm2 = restore_snapshot(&snap, make_cfg()).unwrap();
-    assert_eq!(vm2.intl_cache_len(), (0, 0, 0));
+    assert_eq!(vm2.intl_cache_len(), [0; 4]);
     let post = eval_global_str(
         &mut vm2,
         r#"
 const d = new Date(1736957375000);
 const f = globalThis.savedNf.format;
 globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency
-  + "|" + globalThis.savedPr.select(22) + "|" + globalThis.savedPr.resolvedOptions().pluralCategories;
+  + "|" + globalThis.savedPr.select(22) + "|" + globalThis.savedPr.resolvedOptions().pluralCategories
+  + "|" + globalThis.savedLf.format(["a", "b"]);
 "#,
         "postSnap",
     );
-    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other");
+    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other|a oder b");
 }
 
 #[cfg(feature = "intl")]
@@ -736,5 +740,60 @@ globalThis.argsOut = [
          |EvalError:value|TypeError\
          |1,234.5;-0;0;NaN;-12,345,678,901,234,567,890;0\
          |1.200\u{a0}%|-$1,234.00|RangeError:BigInt is too large to format"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_list_format_joins_iterables() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name + ":" + e.message; } };
+const en = new Intl.ListFormat("en");
+const parts = list => en.formatToParts(list).map(p => p.type + "=" + p.value).join(";");
+const units = text => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16)).join();
+const long = Array.from({ length: 3000 }, (_, i) => "item" + i);
+const log = [];
+function* items(...values) {
+    try { for (const value of values) yield value; } finally { log.push("closed"); }
+}
+class Named extends Intl.ListFormat { join(...items) { return this.format(items); } }
+const { format } = Intl.ListFormat.prototype;
+globalThis.lfOut = [
+    [[], ["a"], ["a", "b"], ["a", "b", "c"], "abcd", new Set(["a", "a", "b"]), undefined].map(l => en.format(l)).join(";"),
+    parts(items("a", "", "c")),
+    parts([]),
+    units(en.format(["\ud83d", "\ude00"])),
+    en.format(["é", "漢"]),
+    en.format(long).length + "," + (en.formatToParts(long).map(p => p.value).join("") === en.format(long)),
+    new Intl.ListFormat("es").format(["Juan", "Isabel"]),
+    new Named("de", { type: "disjunction" }).join("a", "b"),
+    Object.entries(new Intl.ListFormat("en-gb", {
+        get style() { log.push("style"); return "narrow"; },
+        get type() { log.push("type"); return { toString: () => "unit" }; },
+    }).resolvedOptions()).join(";"),
+    log.join(),
+    attempt(() => en.format(items("a", 1, "b"))),
+    attempt(() => en.format({ get [Symbol.iterator]() { throw new EvalError("iterator"); } })),
+    log.join(),
+    attempt(() => en.format(null)).split(":")[0],
+    attempt(() => Intl.ListFormat("en")).split(":")[0],
+    attempt(() => new Intl.ListFormat("en", "long")),
+    attempt(() => new Intl.ListFormat("en", { type: "and" })),
+    attempt(() => new Intl.ListFormat("en", { style: null })).split(":")[0],
+    attempt(() => format.call(Object.create(en), [])),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "lfOut"),
+        ";a;a and b;a, b, and c;a, b, c, and d;a and b;\
+         |element=a;literal=, ;element=;literal=, and ;element=c||d83d,20,61,6e,64,20,de00\
+         |é and 漢|28892,true|Juan e Isabel|a oder b\
+         |locale,en-GB;type,unit;style,narrow|closed,type,style\
+         |TypeError:Intl.ListFormat items must be strings|EvalError:iterator|closed,type,style,closed\
+         |TypeError|TypeError|TypeError:Intl.ListFormat options must be an object\
+         |RangeError:Value \"and\" out of range for Intl.ListFormat options property type\
+         |RangeError|TypeError:this is not an Intl.ListFormat object"
     );
 }
