@@ -10,6 +10,18 @@ mod clang_profile;
 #[path = "../helper_profile.rs"]
 mod helper_profile;
 
+// @ref LLP 0037.000#322 — use the target's own counters in both offline passes.
+fn aot_profile_target(target: &str) -> bool {
+    matches!(
+        target,
+        "aarch64-apple-darwin"
+            | "aarch64-apple-ios"
+            | "aarch64-apple-ios-sim"
+            | "aarch64-linux-android"
+            | "x86_64-unknown-linux-gnu"
+    )
+}
+
 // @ref LLP 0037.000#215 — Rust's profile format follows the compiler
 // that instrumented the staticlib. The final linker can be a different
 // version of Clang. Pull in rustc's own runtime in this pass only.
@@ -22,13 +34,13 @@ fn train_rust(target: &str, c_generation: bool) {
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
     assert!(
         cfg!(all(feature = "ssa-abi", not(feature = "jit")))
-            && matches!(target, "aarch64-apple-darwin" | "x86_64-unknown-linux-gnu")
+            && aot_profile_target(target)
             && !c_generation
             && flags.split('\x1f').any(|f| {
                 let name = f.strip_prefix("-C").unwrap_or(f);
                 name == "profile-generate" || name.starts_with("profile-generate=")
             }),
-        "IBEX_AOT_RUST_TRAIN needs a separate -Cprofile-generate pass for the AOT runtime on arm64 macOS or x86-64 Linux"
+        "IBEX_AOT_RUST_TRAIN needs a separate -Cprofile-generate pass for the AOT runtime on arm64 macOS, iOS or Android, or x86-64 Linux"
     );
     let output = Command::new(env::var_os("RUSTC").unwrap())
         .args(["--target", target, "--print", "target-libdir"])
@@ -476,15 +488,12 @@ fn main() {
     if let Some(path) = &program {
         assert!(
             cfg!(all(feature = "ssa-abi", not(feature = "jit")))
-                && matches!(
-                    target_triple.as_str(),
-                    "aarch64-apple-darwin" | "x86_64-unknown-linux-gnu"
-                )
+                && aot_profile_target(&target_triple)
                 && opt_level == "3"
                 && compiler.is_like_clang()
                 && env::var("IBEX_AOT_THINLTO").as_deref() != Ok("1")
                 && pgo_gen.is_none(),
-            "IBEX_AOT_HELPER_PROFILE needs a release Clang AOT runtime on arm64 macOS or x86-64 Linux"
+            "IBEX_AOT_HELPER_PROFILE needs a release Clang AOT runtime on arm64 macOS, iOS or Android, or x86-64 Linux"
         );
         if path.as_os_str() != "generate" {
             println!("cargo:rerun-if-changed={}", path.display());

@@ -143,8 +143,17 @@ impl MachineProfile {
                     .append(true)
                     .open(&files[0].0)
                     .map_err(|e| format!("cannot open AOT entry: {e}"))?;
-                writeln!(entry, "\n__attribute__((used)) void {key}(void) {{}}")
-                    .map_err(|e| format!("cannot mark AOT profile: {e}"))
+                // @ref LLP 0037.000#322 — ELF section GC can discard a compiler-used function.
+                writeln!(
+                    entry,
+                    "\n#if defined(__ELF__) && defined(__has_attribute)\n\
+                     #if __has_attribute(retain)\n\
+                     __attribute__((retain))\n\
+                     #endif\n\
+                     #endif\n\
+                     __attribute__((used)) void {key}(void) {{}}"
+                )
+                .map_err(|e| format!("cannot mark AOT profile: {e}"))
             }
             Self::Use(path) => check_identity(path, &key),
         }
@@ -287,6 +296,50 @@ mod tests {
             &format!("{valid}  ibex_aot_profile_other:\n"),
             key
         ));
+    }
+
+    // @ref LLP 0037.000#322 — check the section after profile instrumentation.
+    #[test]
+    #[ignore = "requires Clang with the AArch64 ELF target and retain attribute"]
+    fn arm64_elf_keeps_the_profile_identity() {
+        let dir = crate::create_unique_temp_dir(0).unwrap();
+        let entry = dir.0.join("shard_entry.c");
+        std::fs::write(&entry, "int main(void) { return 0; }").unwrap();
+        MachineProfile::Generate
+            .bind(
+                "clang",
+                &CompileAotOptions::default(),
+                "",
+                &[(entry.clone(), dir.0.join("shard_entry.o"))],
+            )
+            .unwrap();
+        let out = Command::new("clang")
+            .args([
+                "--target=aarch64-linux-android26",
+                "-O2",
+                "-ffunction-sections",
+                "-fprofile-generate",
+                "-S",
+                "-o",
+                "-",
+            ])
+            .arg(entry)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let asm = String::from_utf8(out.stdout).unwrap();
+        let section = format!(".text.{PREFIX}");
+        assert!(asm.lines().any(|line| {
+            line.contains(&section)
+                && line
+                    .split('"')
+                    .nth(1)
+                    .is_some_and(|flags| flags.contains('R'))
+        }));
     }
 
     #[test]
