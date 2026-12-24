@@ -278,7 +278,7 @@ fn cli_runs_ibxb_multi_chunk_bundle() {
         "__d(function() { return base; }, 0, []);\n",
         "__d(function() { return 2; }, 1, []);\n",
         "__d(function() { return typeof this; }, 2, []);\n",
-        "var f2 = mods[2];\n",
+        "const f2 = mods[2];\n",
         "console.log(mods[0]() + mods[1](), f2());\n",
     );
     let opts = CompileOptions {

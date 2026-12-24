@@ -487,7 +487,11 @@ fn compile_with_report(
             "automatic JSX runtime requires compile_with_resolver to resolve '<import_source>/jsx-runtime'",
         ));
     }
-    let mut source_type = if opts.is_script {
+    let mut source_type = if function.is_some() || origin.is_some() {
+        // Dynamic `new Function`, direct `eval`, and `node:vm` always parse JS scripts
+        // and must not infer TypeScript or JSX from a caller path or virtual label.
+        SourceType::script()
+    } else if opts.is_script {
         SourceType::from_path(&opts.filename)
             .unwrap_or_default()
             .with_script(true)

@@ -13,11 +13,17 @@
 //!   template literals, comments, regexes, or nested blocks is never split.
 //! - Split chunks are compiled with `shared_script_realm = true` so top-level `let`/`const`/`class`
 //!   declarations stay visible across chunks via the VM's `GlobalDeclarativeRecord`.
-//! - A top-level `"use strict"` directive is propagated to every chunk while preserving original
-//!   `filename` and bundle-relative line numbers via `line_offset`.
-//! - Splitting is refused before any top-level `FunctionDeclaration` (avoiding broken cross-chunk
-//!   function hoisting). Top-level `var` declarations placed after a split point are not hoisted
-//!   into earlier chunks.
+//! - A top-level `"use strict"` directive and any inline `//# sourceMappingURL=data:...` map are
+//!   propagated to every chunk while preserving original `filename` and bundle-relative line
+//!   numbers via `line_offset`.
+//! - Splitting is refused before any top-level statement introducing a script-hoisted `var` or
+//!   `FunctionDeclaration` (including inside nested blocks, branches, loops, `switch`, `try`,
+//!   `with`, or labels), and refused for scripts containing literal relative `import('./...')`
+//!   expressions that require file-graph bundling.
+//! - On line-delimited bundles (each `__d(...)` starting on its own line), line and column
+//!   numbers match the unsplit script identically. If multiple `__d(...)` statements share a
+//!   single line, line numbers are preserved across chunks while first-line columns restart at
+//!   column 1 in each mid-line chunk.
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- IBXB multi-chunk script splitting
 
@@ -25,11 +31,15 @@ use std::borrow::Cow;
 
 pub use ibex_bc::{IBXB_HEADER_SIZE, IBXB_MAGIC, IBXB_VERSION, decode_ibxb, encode_ibxb};
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{Expression, Statement};
+use oxc_ast::ast::{
+    Expression, ForStatementInit, ForStatementLeft, ImportExpression, Statement,
+    VariableDeclarationKind,
+};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 
-use crate::{CompileError, CompileOptions, compile_source};
+use crate::{CompileError, CompileOptions, compile_source, sourcemap::SourceMapV3};
 
 /// Default target byte size per Metro chunk when splitting oversized scripts.
 pub const DEFAULT_CHUNK_BYTES: usize = 3 * 1024 * 1024;
@@ -51,8 +61,79 @@ fn is_metro_define_stmt(stmt: &Statement<'_>) -> bool {
     matches!(&call.callee, Expression::Identifier(id) if id.name.as_str() == "__d")
 }
 
-fn is_runtime_fn_decl(stmt: &Statement<'_>) -> bool {
-    matches!(stmt, Statement::FunctionDeclaration(f) if !f.declare)
+/// Returns `true` if `stmt` introduces any script-hoisted `var` binding or runtime
+/// `FunctionDeclaration` (including inside nested blocks, branches, loops, `switch`, `try`,
+/// `with`, or labels, without descending into function, arrow, or class bodies).
+fn stmt_introduces_hoisted_binding(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::FunctionDeclaration(f) => !f.declare,
+        Statement::VariableDeclaration(v) => v.kind == VariableDeclarationKind::Var,
+        Statement::BlockStatement(b) => b.body.iter().any(stmt_introduces_hoisted_binding),
+        Statement::IfStatement(i) => {
+            stmt_introduces_hoisted_binding(&i.consequent)
+                || i.alternate
+                    .as_ref()
+                    .is_some_and(stmt_introduces_hoisted_binding)
+        }
+        Statement::LabeledStatement(l) => stmt_introduces_hoisted_binding(&l.body),
+        Statement::WithStatement(w) => stmt_introduces_hoisted_binding(&w.body),
+        Statement::WhileStatement(w) => stmt_introduces_hoisted_binding(&w.body),
+        Statement::DoWhileStatement(w) => stmt_introduces_hoisted_binding(&w.body),
+        Statement::ForStatement(f) => {
+            matches!(
+                &f.init,
+                Some(ForStatementInit::VariableDeclaration(v))
+                    if v.kind == VariableDeclarationKind::Var
+            ) || stmt_introduces_hoisted_binding(&f.body)
+        }
+        Statement::ForInStatement(f) => {
+            matches!(
+                &f.left,
+                ForStatementLeft::VariableDeclaration(v)
+                    if v.kind == VariableDeclarationKind::Var
+            ) || stmt_introduces_hoisted_binding(&f.body)
+        }
+        Statement::ForOfStatement(f) => {
+            matches!(
+                &f.left,
+                ForStatementLeft::VariableDeclaration(v)
+                    if v.kind == VariableDeclarationKind::Var
+            ) || stmt_introduces_hoisted_binding(&f.body)
+        }
+        Statement::SwitchStatement(s) => s
+            .cases
+            .iter()
+            .any(|c| c.consequent.iter().any(stmt_introduces_hoisted_binding)),
+        Statement::TryStatement(t) => {
+            t.block.body.iter().any(stmt_introduces_hoisted_binding)
+                || t.handler
+                    .as_ref()
+                    .is_some_and(|h| h.body.body.iter().any(stmt_introduces_hoisted_binding))
+                || t.finalizer
+                    .as_ref()
+                    .is_some_and(|f| f.body.iter().any(stmt_introduces_hoisted_binding))
+        }
+        _ => false,
+    }
+}
+
+struct RelativeDynamicImportFinder {
+    found: bool,
+}
+
+impl<'a> Visit<'a> for RelativeDynamicImportFinder {
+    fn visit_import_expression(&mut self, expr: &ImportExpression<'a>) {
+        if self.found {
+            return;
+        }
+        if let Expression::StringLiteral(lit) = &expr.source
+            && lit.value.as_str().is_some_and(|s| s.starts_with('.'))
+        {
+            self.found = true;
+            return;
+        }
+        walk::walk_import_expression(self, expr);
+    }
 }
 
 /// Parse `source` as a classic script and collect safe top-level `__d(...)` split byte offsets
@@ -73,19 +154,29 @@ fn analyze_script_splits(
     if !parsed.diagnostics.is_empty() {
         return None;
     }
+
+    // Refuse splitting when literal relative `import('./...')` expressions are present,
+    // since per-chunk `compile_source` does not run `compile_file`'s static dependency bundler.
+    let mut rel_imports = RelativeDynamicImportFinder { found: false };
+    rel_imports.visit_program(&parsed.program);
+    if rel_imports.found {
+        return None;
+    }
+
     let has_use_strict = parsed
         .program
         .directives
         .iter()
         .any(|d| d.directive.as_str() == "use strict");
 
-    // Never place a top-level FunctionDeclaration after a split boundary, since earlier
-    // chunks would lose script-level function hoisting and throw ReferenceError.
+    // Never place a script-hoisted `var` or `FunctionDeclaration` (top-level or nested inside
+    // blocks/branches/loops/switch/try/with/labels) after a split boundary, since earlier
+    // chunks would lose script-level hoisting and observe ReferenceError / missing properties.
     let min_stmt_idx = parsed
         .program
         .body
         .iter()
-        .rposition(is_runtime_fn_decl)
+        .rposition(stmt_introduces_hoisted_binding)
         .map_or(1, |idx| idx + 1);
 
     let bytes = source.as_bytes();
@@ -251,6 +342,13 @@ pub fn compile_script_chunks_after_overflow(
     if plan.boundaries.is_empty() {
         return Err(original_err);
     }
+    let mut chunk_base_options = options.clone();
+    if chunk_base_options.source_map.is_none()
+        && chunk_base_options.line_offset == 0
+        && let Some(inline_json) = SourceMapV3::extract_inline_json(source)
+    {
+        chunk_base_options.source_map = Some(inline_json);
+    }
     let ranges = split_ranges_from_boundaries(source.len(), &plan.boundaries, DEFAULT_CHUNK_BYTES)
         .unwrap_or_else(|| {
             let mid = plan.boundaries[plan.boundaries.len() / 2];
@@ -274,7 +372,7 @@ pub fn compile_script_chunks_after_overflow(
             &plan.boundaries[b_lo..b_hi],
             cursor_line,
             plan.has_use_strict,
-            options,
+            &chunk_base_options,
             &mut out,
         )?;
     }
@@ -332,9 +430,9 @@ pub fn compile_script_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CompileLimits;
+    use crate::{CompileLimits, ScriptOrigin, compile_dynamic_function, compile_vm_script};
     use ibex_bc::format::IBC_MAGIC;
-    use ibex_vm::{Vm, VmConfig};
+    use ibex_vm::{Vm, VmConfig, modules_rt::RuntimeProfile};
 
     fn global_str(vm: &mut Vm, name: &str) -> String {
         let v = vm.get_global(name);
@@ -343,13 +441,11 @@ mod tests {
 
     #[test]
     fn split_handles_tail_flush_and_single_boundary() {
-        // 1. Multi-boundary split + tail flush when final chunk would exceed max_chunk_bytes.
         let src = "var __r = 0;\n__d(function(){return 1;},0,[]);\n__d(function(){return 2;},1,[]);\n__d(function(){return 3;},2,[]);\n__r(0);\n";
         let parts = split_metro_bundle_chunks(src, 40).expect("should split");
         assert!(parts.len() >= 2);
         assert_eq!(parts.concat(), src);
 
-        // Tail-flush case: every boundary offset <= max, but source.len() > max.
         let tail_src = format!(
             "var p = 0;\n__d(function(){{}},0,[]);\n__d(function(){{return \"{}\";}},1,[]);\n",
             "x".repeat(120)
@@ -359,7 +455,6 @@ mod tests {
         assert_eq!(tail_parts.concat(), tail_src);
         assert!(tail_parts[0].len() <= 60);
 
-        // 2. Single-boundary bundle: preamble + 1 large __d(...) module.
         let single_src = format!(
             "__d(function(){{return \"{}\";}},0,[]);\n__d(function(){{return \"{}\";}},1,[]);\n",
             "a".repeat(50),
@@ -398,14 +493,13 @@ mod tests {
             "__d(function() { return acc; }, 2, []);\n",
             "__d(function() { throw new Error('boom-here'); }, 3, []);\n",
             "mods[0]();\n",
-            "var f1 = mods[1];\n",
-            "var strictThis = f1();\n",
-            "var errStack = '';\n",
+            "const f1 = mods[1];\n",
+            "const strictThis = f1();\n",
+            "let errStack = '';\n",
             "try { mods[3](); } catch (e) { errStack = String(e.stack); }\n",
             "globalThis.__res = [mods[2](), strictThis, errStack];\n",
         );
 
-        // Compile whole without hitting max_functions.
         let whole_opts = CompileOptions {
             is_script: true,
             filename: "bundle.js".into(),
@@ -416,8 +510,6 @@ mod tests {
         vm_whole.run_module(whole_ibc).expect("whole run");
         let whole_out = global_str(&mut vm_whole, "__res");
 
-        // Force overflow + recursive bisection with `max_functions = 3` and `shared_script_realm = false`
-        // (matching `ibex3c --script --bundle`).
         let split_opts = CompileOptions {
             is_script: true,
             shared_script_realm: false,
@@ -476,28 +568,68 @@ mod tests {
     }
 
     #[test]
-    fn compile_script_bundle_refuses_hoisted_function_after_split() {
-        let src = concat!(
-            "var mods = {};\n",
-            "var out = tailFn();\n",
-            "__d(function() { return 1; }, 0, []);\n",
-            "__d(function() { return 2; }, 1, []);\n",
-            "__d(function() { return 3; }, 2, []);\n",
-            "function __d(f, id) { mods[id] = f; }\n",
-            "function tailFn() { return 7; }\n",
-        );
+    fn compile_script_bundle_refuses_hoisted_var_block_fn_and_relative_dynamic_import() {
+        let limits = CompileLimits {
+            max_functions: 3,
+            ..CompileLimits::default()
+        };
         let opts = CompileOptions {
             is_script: true,
             filename: "hoist.js".into(),
-            limits: CompileLimits {
-                max_functions: 3,
-                ..CompileLimits::default()
-            },
+            limits,
             ..Default::default()
         };
-        let err = compile_script_bundle(src, &opts)
-            .expect_err("must refuse split before top-level FunctionDeclaration");
-        assert!(is_pool_overflow_error(&err));
+        let cases = [
+            // Direct top-level FunctionDeclaration after __d(...)
+            concat!(
+                "var mods = {};\n",
+                "function __d(f, id) { mods[id] = f; }\n",
+                "__d(function() { return 1; }, 0, []);\n",
+                "__d(function() { return 2; }, 1, []);\n",
+                "__d(function() { return 3; }, 2, []);\n",
+                "function tailFn() { return 7; }\n",
+            ),
+            // Top-level var after __d(...)
+            concat!(
+                "var mods = {};\n",
+                "function __d(f, id) { mods[id] = f; }\n",
+                "__d(function() { return 1; }, 0, []);\n",
+                "__d(function() { return 2; }, 1, []);\n",
+                "__d(function() { return 3; }, 2, []);\n",
+                "var late = 5;\n",
+            ),
+            // Nested var inside if/block/for after __d(...)
+            concat!(
+                "var mods = {};\n",
+                "function __d(f, id) { mods[id] = f; }\n",
+                "__d(function() { return 1; }, 0, []);\n",
+                "__d(function() { return 2; }, 1, []);\n",
+                "__d(function() { return 3; }, 2, []);\n",
+                "if (true) { for (var k = 0; k < 1; k++) {} }\n",
+            ),
+            // Block-nested sloppy FunctionDeclaration after __d(...)
+            concat!(
+                "var mods = {};\n",
+                "function __d(f, id) { mods[id] = f; }\n",
+                "__d(function() { return 1; }, 0, []);\n",
+                "__d(function() { return 2; }, 1, []);\n",
+                "__d(function() { return 3; }, 2, []);\n",
+                "{ function bf() { return 1; } }\n",
+            ),
+            // Literal relative import('./...') that would be silently dropped without compile_file
+            concat!(
+                "var mods = {};\n",
+                "function __d(f, id) { mods[id] = f; }\n",
+                "__d(function() { return import('./dep.js'); }, 0, []);\n",
+                "__d(function() { return 2; }, 1, []);\n",
+                "__d(function() { return 3; }, 2, []);\n",
+            ),
+        ];
+        for (i, src) in cases.iter().enumerate() {
+            let err = compile_script_bundle(src, &opts)
+                .expect_err(&format!("case {i} must refuse splitting"));
+            assert!(is_pool_overflow_error(&err), "case {i} unexpected err: {err}");
+        }
     }
 
     #[test]
@@ -508,7 +640,6 @@ mod tests {
             ..CompileLimits::default()
         };
 
-        // Non-script propagates overflow error without splitting.
         let non_script = CompileOptions {
             is_script: false,
             limits: limits.clone(),
@@ -516,7 +647,6 @@ mod tests {
         };
         assert!(compile_script_bundle(src, &non_script).is_err());
 
-        // return_module_namespace propagates overflow error without splitting.
         let ns_opts = CompileOptions {
             is_script: true,
             return_module_namespace: true,
@@ -525,7 +655,6 @@ mod tests {
         };
         assert!(compile_script_bundle(src, &ns_opts).is_err());
 
-        // Unsplittable script (no __d calls) propagates overflow error.
         let unsplittable = "function a(){} function b(){} function c(){}";
         let script_opts = CompileOptions {
             is_script: true,
@@ -536,8 +665,9 @@ mod tests {
     }
 
     #[test]
-    fn compile_script_bundle_preserves_ts_extension_and_source_map() {
-        let src = concat!(
+    fn compile_script_bundle_preserves_ts_extension_and_explicit_and_inline_source_maps() {
+        let sm_json = r#"{"version":3,"sources":["orig.ts"],"mappings":";;;yBAuCA"}"#;
+        let src_base = concat!(
             "var mods: Record<number, () => number> = {};\n",
             "function __d(f: () => number, id: number): void { mods[id] = f; }\n",
             "__d(function(): number { return 1; }, 0);\n",
@@ -545,21 +675,20 @@ mod tests {
             "__d(function(): number { return 3; }, 2);\n",
             "try { mods[1](); } catch (e: any) { globalThis.__stack = String(e.stack); }\n",
         );
-        // Minimal SourceMap v3 mapping generated line 4, col 25 -> orig.ts line 40, col 1.
-        // Line 1..3 empty (`;;;`), line 4 segment: genCol=25 (yB), srcIdx=0 (A), origLine=39 (uC), origCol=0 (A).
-        let sm = r#"{"version":3,"sources":["orig.ts"],"mappings":";;;yBAuCA"}"#.to_owned();
+
+        // 1. Explicit options.source_map
         let opts = CompileOptions {
             is_script: true,
-            is_typescript: false, // must be inferred from `.ts` filename
+            is_typescript: false,
             filename: "metro.ts".into(),
-            source_map: Some(sm),
+            source_map: Some(sm_json.to_owned()),
             limits: CompileLimits {
                 max_functions: 3,
                 ..CompileLimits::default()
             },
             ..Default::default()
         };
-        let ibxb = compile_script_bundle(src, &opts).expect("compile ts script bundle");
+        let ibxb = compile_script_bundle(src_base, &opts).expect("compile ts script bundle");
         assert_eq!(&ibxb[..4], &IBXB_MAGIC);
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         vm.run_bundle(&ibxb).expect("run ts bundle");
@@ -568,10 +697,54 @@ mod tests {
             stack.contains("orig.ts:40:"),
             "expected source-mapped orig.ts:40 in chunk stack, got: {stack}"
         );
+
+        // 2. Inline //# sourceMappingURL=data:application/json,...
+        let inline_src = format!(
+            "{src_base}//# sourceMappingURL=data:application/json,{}\n",
+            sm_json.replace('"', "%22").replace('{', "%7B").replace('}', "%7D")
+        );
+        let inline_opts = CompileOptions {
+            is_script: true,
+            is_typescript: false,
+            filename: "metro.ts".into(),
+            source_map: None,
+            limits: CompileLimits {
+                max_functions: 3,
+                ..CompileLimits::default()
+            },
+            ..Default::default()
+        };
+        let inline_ibxb =
+            compile_script_bundle(&inline_src, &inline_opts).expect("compile inline map bundle");
+        assert_eq!(&inline_ibxb[..4], &IBXB_MAGIC);
+        let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+        vm2.run_bundle(&inline_ibxb).expect("run inline map bundle");
+        let stack2 = global_str(&mut vm2, "__stack");
+        assert!(
+            stack2.contains("orig.ts:40:"),
+            "expected inline source-mapped orig.ts:40 in chunk stack, got: {stack2}"
+        );
     }
 
     #[test]
-    fn run_bundle_executes_in_order_stops_on_throw_and_defers_microtasks() {
+    fn dynamic_function_and_vm_script_do_not_infer_ts_or_jsx_from_filename() {
+        // Valid JS comparison `a<b>c` must not fail as JSX when caller filename ends in `.tsx`.
+        compile_dynamic_function("a, b, c", "return a<b>c;", false, false, Some(("caller.tsx", "__load")))
+            .expect("dynamic Function from .tsx caller must parse as JS");
+        // TypeScript syntax must still be rejected by `new Function` and `vm.Script` even with `.ts`.
+        assert!(
+            compile_dynamic_function("a: number", "return a as any;", false, false, Some(("caller.ts", "__load")))
+                .is_err()
+        );
+        let mut origin = ScriptOrigin::default();
+        assert!(compile_vm_script("const x: number = 1;", "x.ts", &mut origin).is_err());
+        let mut jsx_origin = ScriptOrigin::default();
+        compile_vm_script("var a = 1, b = 2, c = 0; a<b>c;", "x.tsx", &mut jsx_origin)
+            .expect("vm.Script with .tsx filename must parse as JS");
+    }
+
+    #[test]
+    fn run_bundle_executes_in_order_stops_on_throw_defers_microtasks_and_enforces_upfront_admission() {
         let opts = CompileOptions::classic_script();
         // 1. Order + deferred microtask checkpoint (runs only after final chunk).
         let c0 = compile_source(
@@ -600,9 +773,22 @@ mod tests {
         // 3. Corrupt later chunk fails verification before executing chunk 0.
         let good0 = compile_source("globalThis.__sideEffect = true;", &opts).unwrap();
         let bad1 = b"NOT_IBC".to_vec();
-        let bad_bundle = encode_ibxb(&[good0, bad1]).unwrap();
+        let bad_bundle = encode_ibxb(&[good0.clone(), bad1]).unwrap();
         let mut vm3 = Vm::new(VmConfig::default()).unwrap();
         assert!(vm3.run_bundle(&bad_bundle).is_err());
         assert_eq!(global_str(&mut vm3, "__sideEffect"), "undefined");
+
+        // 4. Denied Gate 1 runtime profile on chunk 1 rejects the bundle before executing chunk 0.
+        let mut req_opts = opts.clone();
+        req_opts.required_profiles = ibex_bc::PROFILE_FETCH;
+        let gated1 = compile_source("globalThis.__gated = true;", &req_opts).unwrap();
+        let gated_bundle = encode_ibxb(&[good0, gated1]).unwrap();
+        let mut vm4 = Vm::new(VmConfig::default()).unwrap();
+        vm4.set_runtime_profile(RuntimeProfile::CORE);
+        let err = vm4
+            .run_bundle(&gated_bundle)
+            .expect_err("missing profile on chunk 1 must fail before chunk 0 executes");
+        assert!(err.to_string().contains("profile"), "unexpected err: {err}");
+        assert_eq!(global_str(&mut vm4, "__sideEffect"), "undefined");
     }
 }

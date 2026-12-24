@@ -55,14 +55,16 @@ impl Vm {
     }
 
     /// Decode and execute an `IBXB` v1 multi-chunk bytecode bundle sequentially,
-    /// validating every chunk header up front, stopping at the first error, and running
-    /// a single microtask checkpoint after the final chunk completes.
+    /// validating every chunk header and Gate 1 admission policy up front, stopping at
+    /// the first error, and running a single microtask checkpoint after the final chunk.
     ///
     /// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch -- IBXB sequential execution
     pub fn run_bundle(&mut self, bytes: &[u8]) -> Result<Value, VmError> {
         let chunks = ibex_bc::decode_ibxb(bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         for chunk in &chunks {
-            ibex_bc::verify_module_header(chunk).map_err(|e| VmError::Verify(e.to_string()))?;
+            let view =
+                ibex_bc::verify_module_header(chunk).map_err(|e| VmError::Verify(e.to_string()))?;
+            self.admit_module_view(chunk, &view)?;
         }
         let last_idx = chunks.len() - 1;
         let mut result = Value::UNDEFINED;

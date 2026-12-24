@@ -640,8 +640,22 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
                 Err(err) if allow_ibxb && is_pool_overflow_error(&err) => {
                     let src = std::fs::read_to_string(&args.input)
                         .map_err(|e| format!("{}: {e}", args.input.display()))?;
+                    let mut split_options = options.clone();
+                    if args
+                        .input
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("ts")
+                                || e.eq_ignore_ascii_case("mts")
+                                || e.eq_ignore_ascii_case("cts")
+                                || e.eq_ignore_ascii_case("tsx")
+                        })
+                    {
+                        split_options.is_typescript = true;
+                    }
                     (
-                        compile_script_bundle_after_overflow(&src, &options, err)?,
+                        compile_script_bundle_after_overflow(&src, &split_options, err)?,
                         None,
                     )
                 }
