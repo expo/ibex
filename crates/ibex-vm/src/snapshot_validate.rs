@@ -528,8 +528,11 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 StringInline header".into()));
                     }
                     let byte_len = rd_u32_le(buf, off + 12);
+                    let cell_end = (byte_len as usize)
+                        .checked_add(core::mem::size_of::<StringInlineCell>())
+                        .ok_or_else(|| VmError::Verify("IBS0 StringInline size overflow".into()))?;
                     if (flags & FLAG_TWO_BYTE) != 0 {
-                        if (byte_len & 1) != 0 || byte_len / 2 != extra {
+                        if (flags & ibex_heap::FLAG_STR_ASCII) != 0 || (byte_len & 1) != 0 || byte_len / 2 != extra {
                             return Err(VmError::Verify(
                                 "inconsistent IBS0 UTF-16 StringInline len".into(),
                             ));
@@ -538,10 +541,15 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify(
                             "inconsistent IBS0 ASCII StringInline len".into(),
                         ));
+                    } else if (flags & ibex_heap::FLAG_STR_ASCII) != 0
+                        && off.checked_add(cell_end).is_some_and(|end| end <= buf.len())
+                        && !crate::string::is_all_ascii(&buf[off + 16..off + cell_end])
+                    {
+                        return Err(VmError::Verify(
+                            "IBS0 StringInline FLAG_STR_ASCII on non-ASCII bytes".into(),
+                        ));
                     }
-                    (byte_len as usize)
-                        .checked_add(core::mem::size_of::<StringInlineCell>())
-                        .ok_or_else(|| VmError::Verify("IBS0 StringInline size overflow".into()))?
+                    cell_end
                 }
                 CellKind::StringExternal => {
                     if off + 32 > buf.len() {
@@ -572,7 +580,7 @@ fn validate_snapshot_image(
                         ));
                     }
                     if (flags & FLAG_TWO_BYTE) != 0 {
-                        if (byte_len & 1) != 0 || byte_len / 2 != extra {
+                        if (flags & ibex_heap::FLAG_STR_ASCII) != 0 || (byte_len & 1) != 0 || byte_len / 2 != extra {
                             return Err(VmError::Verify(
                                 "inconsistent IBS0 UTF-16 StringExternal len".into(),
                             ));
@@ -580,6 +588,12 @@ fn validate_snapshot_image(
                     } else if byte_len != extra {
                         return Err(VmError::Verify(
                             "inconsistent IBS0 ASCII StringExternal len".into(),
+                        ));
+                    } else if (flags & ibex_heap::FLAG_STR_ASCII) != 0
+                        && !ext.data.as_slice().is_some_and(|s| crate::string::is_all_ascii(&s[..byte_len as usize]))
+                    {
+                        return Err(VmError::Verify(
+                            "IBS0 StringExternal FLAG_STR_ASCII on non-ASCII bytes".into(),
                         ));
                     }
                     core::mem::size_of::<StringExternalCell>()
@@ -589,11 +603,13 @@ fn validate_snapshot_image(
                         return Err(VmError::Verify("truncated IBS0 StringSlice".into()));
                     }
                     let bl = rd_u32_le(buf, off + 16);
-                    if if (flags & FLAG_TWO_BYTE) != 0 {
-                        (bl & 1) != 0 || bl / 2 != extra
-                    } else {
-                        bl != extra
-                    } {
+                    if (flags & ibex_heap::FLAG_STR_ASCII) != 0
+                        || if (flags & FLAG_TWO_BYTE) != 0 {
+                            (bl & 1) != 0 || bl / 2 != extra
+                        } else {
+                            bl != extra
+                        }
+                    {
                         return Err(VmError::Verify("inconsistent IBS0 StringSlice len".into()));
                     }
                     core::mem::size_of::<StringSliceCell>()

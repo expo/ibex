@@ -595,8 +595,11 @@ pub fn builtin_string_repeat(vm: &mut Vm, this_val: Value, arg0: Value) -> Resul
             if raw.len().checked_mul(count).is_none_or(|t| t > 16 * 1024 * 1024) {
                 return Err(scope.vm().make_range_error("Invalid string length"));
             }
+            let pure_ascii = crate::string::is_all_ascii(raw);
             let bytes = raw.repeat(count);
-            let ptr = scope.vm().alloc_ascii_owned(bytes).map_err(|_| scope.vm().make_range_error("oom"))?;
+            let flags = if pure_ascii { ibex_heap::FLAG_STR_ASCII } else { 0 };
+            let ptr = unsafe { scope.vm().alloc_1byte_owned_with_flags(bytes, flags) }
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
             return Ok(Value::from_string(ptr));
         }
         value_to_utf16_units(scope.vm(), tv)?
