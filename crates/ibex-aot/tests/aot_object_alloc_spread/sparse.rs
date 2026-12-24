@@ -163,3 +163,32 @@ try {scatter(rows,out,out,split,"item")}catch(e){print(e,log,out[0],out[1],out[2
         "17 dbx undefined 3 4 undefined",
     );
 }
+
+// @ref LLP 0037.000#99 — absent properties at a fresh site can each owe a walk.
+#[test]
+fn packed_rows_charge_cold_missing_fields() {
+    let (ibc, _dir, bin) = packed_rows_binary(
+        r#"
+function other(o,k) { return [o[k],o.one,o.two]; }
+let deep={};
+for(let i=0;i<135;i++) deep=Object.create(deep);
+let k="item", xs=[deep,deep,deep,deep];
+let out=Array(4).fill(undefined);
+print(split({x:1},k).one);
+for(let i=0;i<10;i++){let o={};o["key"+i]=i;other(o,k);}
+print(other(deep,k).length);
+print(mapRows(xs,out,out,split,k),out[3]);
+"#,
+    );
+    let expected = run_interpreted(&ibc, false, false);
+    assert_eq!(expected.0, "undefined\n3\nfalse undefined");
+    for stress in [false, true] {
+        assert_eq!(run_aot_bin(&bin, stress, None, false), expected);
+    }
+    for step in [1, 63, 128, 700, 1024] {
+        assert_eq!(
+            run_aot_bin(&bin, false, Some(step), false),
+            run_step_fuel_interp(&ibc, step, false)
+        );
+    }
+}
