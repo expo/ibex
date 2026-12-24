@@ -33,7 +33,9 @@ assert.equal(posix.join('a', '../../b/'), '../b/');
 assert.equal(posix.normalize('./'), './');
 assert.equal(posix.dirname('//a'), '//');
 assert.equal(posix.extname('..'), '');
-assert.equal(posix.resolve('a'), posix.join(process.cwd(), 'a'));
+// On Windows, Node drops the drive and turns the separators around.
+const cwd = path.sep === '/' ? process.cwd() : process.cwd().replace(/\\/g, '/').replace(/^[^/]*/, '');
+assert.equal(posix.resolve('a'), posix.join(cwd, 'a'));
 assert.equal(posix.resolve('x'.repeat(5000), '/b'), '/b');
 assert.equal(posix.dirname('/' + 'x'.repeat(5000) + '/b').length, 5001);
 for (const bad of [undefined, null, 1, {}, Symbol('s')])
