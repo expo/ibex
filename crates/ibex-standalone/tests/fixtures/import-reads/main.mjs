@@ -18,6 +18,13 @@ assert.deepStrictEqual(early, Array(12).fill("ReferenceError"));
 assert.strictEqual(seen, "first");
 for (let i = 0; i < 20; i++) assert.strictEqual(readFirst(), "first");
 
+// Long enough to spend the instruction budget at the read sites many times.
+const start = count;
+for (let i = 1; i <= 60000; i++) {
+  if (i % 3 === 0) bump();
+  if (count + counter.count !== 2 * (start + (i / 3 | 0))) assert.fail(`read ${count} at ${i}`);
+}
+
 const builtin = () => existsSync, original = existsSync;
 for (let i = 0; i < 20; i++) builtin();
 fs.existsSync = () => "patched";
@@ -31,8 +38,8 @@ assert.strictEqual(builtin(), original);
 const site = value => value.count;
 const accessor = {get count() { return this.own; }, own:5};
 for (let i = 0; i < 6; i++) {
-  for (const [value, expected] of [[counter,4],[counter,4],[{count:"data"},"data"],[accessor,5],[{},undefined],
-    [new Proxy({count:"proxy"},{}),"proxy"],["text",undefined],[counter,4]]) assert.strictEqual(site(value), expected);
+  for (const [value, expected] of [[counter,count],[counter,count],[{count:"data"},"data"],[accessor,5],[{},undefined],
+    [new Proxy({count:"proxy"},{}),"proxy"],["text",undefined],[counter,count]]) assert.strictEqual(site(value), expected);
 }
 let one = "one", two = "two";
 one += ""; two += "";

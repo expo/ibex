@@ -556,6 +556,43 @@ mod wave14_tests {
         crate::object::get_prop_by_atom(&mut vm, g, a)
     }
 
+    // @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — clearing the
+    // property caches must not forget that a live table hashes young addresses.
+    #[test]
+    fn young_object_keys_survive_a_prototype_change_before_the_next_minor_gc() {
+        let src = r#"
+            let missing = 0, extra = 0;
+            for (let round = 0; round < 6; ++round) {
+                const keys = [], map = new Map(), set = new Set(), weak = new WeakMap();
+                for (let i = 0; i < 12; ++i) keys.push({ i });
+                for (const k of keys) { map.set(k, k.i); set.add(k); weak.set(k, k.i); }
+                class A { f() { return 1; } }
+                const a = new A();
+                for (let i = 0; i < 20; ++i) a.f();
+                if (round % 3 === 0) A.prototype.f = () => 2;
+                else if (round % 3 === 1) delete A.prototype.f;
+                else Object.defineProperty(A.prototype, "f", { get() { return () => 3; } });
+                let junk;
+                for (let i = 0; i < 40000; ++i) junk = [i, { i }];
+                for (const k of keys) {
+                    if (map.get(k) !== k.i || !set.has(k) || weak.get(k) !== k.i) missing++;
+                    map.set(k, 0);
+                    set.add(k);
+                }
+                extra += map.size + set.size - 24;
+            }
+            globalThis.__out = missing + "," + extra;
+        "#;
+        let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).expect("vm");
+        vm.run_module(ibc).expect("eval");
+        assert!(vm.heap.minor_gcs > 0, "the keys must move");
+        let a = vm.roots.atoms.intern("__out");
+        let g = Value::from_object(vm.roots.intrinsics.global_obj);
+        let out = crate::object::get_prop_by_atom(&mut vm, g, a);
+        assert_eq!(vm.format_value(out), "0,0");
+    }
+
     #[test]
     fn packed_collection_keys_use_same_value_zero() {
         let src = r#"
