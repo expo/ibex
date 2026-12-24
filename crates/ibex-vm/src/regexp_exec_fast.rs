@@ -9,13 +9,9 @@ use std::sync::{Arc, Weak};
 #[path = "regexp_pairs.rs"]
 pub(crate) mod pairs;
 
-#[cfg(not(feature = "jit"))]
 #[path = "regexp_short.rs"]
 mod short;
 
-#[cfg(feature = "jit")]
-type MatchTag = u8;
-#[cfg(not(feature = "jit"))]
 type MatchTag = u16;
 
 // @ref LLP 0003#2 — cache only positions and cost. The caller still
@@ -23,6 +19,8 @@ type MatchTag = u16;
 #[derive(Default)]
 pub(crate) struct ShortMatches {
     probes: u8,
+    /// Consecutive misses by program, see `worth_probing`.
+    misses: [u8; 32],
     entries: Vec<ShortEntry>,
 }
 
@@ -37,20 +35,15 @@ struct ShortEntry {
     start: u8,
     end: u8,
     mode: MatchTag,
-    #[cfg(not(feature = "jit"))]
     life: u8,
 }
 
 const MISSING: u8 = u8::MAX;
-#[cfg(feature = "jit")]
-const SHORT_SLOTS: usize = 128;
-#[cfg(not(feature = "jit"))]
 const SHORT_SLOTS: usize = 88;
-const SHORT_LIMIT: usize = if cfg!(feature = "jit") { 32 } else { 64 };
+const SHORT_LIMIT: usize = 64;
 const _: () = assert!(MAX_BACKTRACK_STEPS <= u32::MAX as usize && SHORT_LIMIT < MISSING as usize);
 // Keep the lazy entry array inside its former footprint of 128 entries
 // with 32-byte keys. The longer keys still use one byte per code unit.
-#[cfg(not(feature = "jit"))]
 const _: () = assert!(SHORT_SLOTS * size_of::<ShortEntry>() <= 128 * (size_of::<ShortEntry>() - 32));
 
 impl ShortMatches {
@@ -73,21 +66,7 @@ impl ShortMatches {
                 hash = hash.wrapping_mul(31) ^ u32::from(b);
             }
         }
-        #[cfg(not(feature = "jit"))]
-        {
-            Some(self.select(ptr, text, mode, hash))
-        }
-        #[cfg(feature = "jit")]
-        {
-            let mixed = (hash ^ text.len() as u32).wrapping_mul(0x9e37_79b9);
-            let i = ((mixed as u64 * SHORT_SLOTS as u64) >> 32) as usize;
-            let e = &self.entries[i];
-            // The weak reference prevents address reuse. Check the complete
-            // key even when two subjects selected the same slot.
-            let hit = e.program.as_ptr() == ptr && e.mode == mode && e.length as usize == text.len()
-                && &e.text.as_flattened()[..text.len()] == text;
-            Some((i, hit))
-        }
+        Some(self.select(ptr, text, mode, hash))
     }
 }
 
@@ -101,11 +80,8 @@ impl ShortEntry {
         self.text.as_flattened_mut()[..text.len()].copy_from_slice(text);
         self.length = text.len() as u8;
         self.mode = mode;
-        #[cfg(not(feature = "jit"))]
-        {
-            // Retain expensive results longer, independently of the step count replay.
-            self.life = 1 + (cost.min(192) / 24) as u8;
-        }
+        // Retain expensive results longer, independently of the step count replay.
+        self.life = 1 + (cost.min(192) / 24) as u8;
         self.steps = cost as u32;
         self.end = end.map_or(MISSING, |e| e as u8);
     }
@@ -121,20 +97,6 @@ impl ShortEntry {
 }
 
 impl CompiledRegExp {
-    // @ref LLP 0003#2 — compare the entire key. Cached positions refer
-    // to the original input. Only the key may be normalized.
-    #[cfg(feature = "jit")]
-    #[inline]
-    fn short_key<'a>(
-        &self, input: RegExpInput<'a>, start: usize, mode: u8, _key: &'a mut [u8; SHORT_LIMIT],
-    ) -> Option<(&'a [u8], u8)> {
-        let RegExpInput::Latin1(bytes) = input else { return None };
-        if start != 0 || mode == 0 || bytes.len() > SHORT_LIMIT {
-            return None;
-        }
-        Some((bytes, mode))
-    }
-
     // Only the two exact step ceilings qualify.
     // All offsets fit in one byte, including the end of an empty match.
     pub(crate) fn short_exec(
@@ -146,7 +108,8 @@ impl CompiledRegExp {
             _ => 0,
         };
         let mut key = [0; SHORT_LIMIT];
-        if let Some((text, mode)) = self.short_key(input, start, mode, &mut key)
+        if scratch.short.worth_probing(Arc::as_ptr(self))
+            && let Some((text, mode)) = self.short_key(input, start, mode, &mut key)
             && let Some((i, hit)) = scratch.short.slot(self, text, mode)
         {
             if hit {
@@ -182,7 +145,8 @@ impl CompiledRegExp {
             _ => 0,
         };
         let mut key = [0; SHORT_LIMIT];
-        if let Some((text, mode)) = self.short_key(input, start, mode, &mut key)
+        if scratch.short.worth_probing(Arc::as_ptr(self))
+            && let Some((text, mode)) = self.short_key(input, start, mode, &mut key)
             && let Some((i, hit)) = scratch.short.slot(self, text, mode)
         {
             if hit {
@@ -553,7 +517,6 @@ impl CompiledRegExp {
             }
         }
         if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
-        #[cfg(not(feature = "jit"))]
         if let RegExpInput::Latin1(bytes) = input
             && global
             && bytes.len() >= 512

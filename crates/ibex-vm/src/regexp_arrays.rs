@@ -10,7 +10,7 @@ pub(crate) enum Fields<'a> {
     Captures(&'a RegExpMatch),
     Global(&'a FlatMatches),
     Split(&'a [(usize, usize)]),
-    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
     Delimited(&'a [u32]),
 }
 
@@ -21,7 +21,7 @@ impl Fields<'_> {
             Self::Captures(m) => m.captures[i],
             Self::Global(matches) => Some(matches.match_span(i)),
             Self::Split(spans) => Some(spans[i]),
-            #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
             Self::Delimited(ends) => {
                 let start = if i == 0 { 0 } else { ends[i - 1] as usize + 1 };
                 Some((start, ends[i] as usize))
@@ -51,7 +51,7 @@ pub(crate) fn materialize(vm: &mut Vm, str_ptr: HeapPtr32, fields: Fields<'_>) -
         }
         Fields::Global(matches) => (matches.len(), None),
         Fields::Split(spans) => (spans.len(), None),
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
         Fields::Delimited(ends) => (ends.len(), None),
     };
     if n == 0 || n > ibex_heap::LARGE_PAYLOAD_THRESHOLD / size_of::<SmallValue>() {

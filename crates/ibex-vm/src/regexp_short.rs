@@ -3,6 +3,8 @@
 use super::{CompiledRegExp, MatchTag, RegExpInput, SHORT_LIMIT, SHORT_SLOTS, ShortMatches};
 
 impl CompiledRegExp {
+    // Compare the entire key. Cached positions refer to the original input.
+    // Only the key may be normalized.
     // Low four bits distinguish test from exec, ordinary from trial budgets,
     // and Latin-1 from UTF-16. Never share a result across input encodings.
     pub(super) fn short_key<'a>(
@@ -52,7 +54,29 @@ impl CompiledRegExp {
     }
 }
 
+const COLD: u8 = 128;
+
 impl ShortMatches {
+    #[inline]
+    fn streak(&mut self, program: *const CompiledRegExp) -> &mut u8 {
+        let hash = ((program as usize >> 4) as u32).wrapping_mul(0x9e37_79b9);
+        &mut self.misses[(hash >> 27) as usize]
+    }
+
+    // Matching a fresh subject with a cheap program costs less than keying
+    // and storing it. After 128 misses in a row, probe one call in 16 until
+    // a key repeats. Programs sharing a counter only change when to probe,
+    // never a result or its charge.
+    #[inline]
+    pub(super) fn worth_probing(&mut self, program: *const CompiledRegExp) -> bool {
+        let n = self.streak(program);
+        if *n < COLD {
+            return true;
+        }
+        *n = COLD | ((*n + 1) & 15);
+        *n == COLD
+    }
+
     pub(super) fn select(
         &mut self,
         ptr: *const CompiledRegExp,
@@ -81,6 +105,7 @@ impl ShortMatches {
                 && &entry.text.as_flattened()[..text.len()] == text
             {
                 entry.life = (entry.life + 3).min(16);
+                *self.streak(ptr) = 0;
                 return (i, true);
             }
             if entry.life < score {
@@ -94,6 +119,8 @@ impl ShortMatches {
                 self.entries[i].life = self.entries[i].life.saturating_sub(1);
             }
         }
+        let n = self.streak(ptr);
+        *n = (*n + 1).min(COLD);
         (victim, false)
     }
 }
@@ -171,5 +198,34 @@ mod tests {
             active.reset_for_reuse();
             assert_eq!(Arc::weak_count(&re), 0);
         }
+    }
+
+    #[test]
+    fn fresh_subjects_stop_probing_until_a_key_repeats() {
+        let re = Arc::new(compile_regexp(r"(\w+)-(\d+)", FLAG_I).unwrap());
+        let mut active = ExecScratch::default();
+        let mut run = |text: &str| {
+            let input = RegExpInput::Latin1(text.as_bytes());
+            let got = re.short_exec(input, 0, TRIAL_STEPS, &mut active);
+            assert_eq!(format!("{got:?}"), format!("{:?}", re.exec_at_budgeted(input, 0, TRIAL_STEPS)));
+            *active.short.streak(Arc::as_ptr(&re))
+        };
+        // The first 32 calls precede the table. The next 128 all miss.
+        for i in 0..32 + 128 {
+            assert_eq!(run(&format!("a-{i}")), (i as u8 + 1).saturating_sub(32));
+        }
+        // One call in 16 still stores its subject and then finds it again.
+        for i in 0..15 {
+            assert_eq!(run(&format!("b-{i}")), COLD + 1 + i);
+        }
+        assert_eq!(run("again-1"), COLD);
+        for i in 0..15 {
+            assert_eq!(run("again-1"), COLD + 1 + i);
+        }
+        assert_eq!(run("again-1"), 0);
+        assert_eq!(run("c-1"), 1);
+        assert_eq!(run("c-1"), 0);
+        active.reset_for_reuse();
+        assert_eq!(*active.short.streak(Arc::as_ptr(&re)), 0);
     }
 }

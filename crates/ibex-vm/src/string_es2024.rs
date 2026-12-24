@@ -24,7 +24,7 @@ pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -
     if wide {
         return None;
     }
-    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
     if (1024..=512 * 1024).contains(&raw.len()) && vm.can_nursery_bump()
         && let Some(ends) = split_positions(raw, delimiter)
         && let Some(result) = crate::regexp_es2024::arrays::materialize(
@@ -35,7 +35,7 @@ pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -
     {
         return Some(Ok(result));
     }
-    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
     // SAFETY: a declined reservation neither moved the subject nor ran guest code.
     let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
     // Allocating the result and its substrings may move either input.
@@ -1252,7 +1252,6 @@ fn number_to_string_bumps_the_nursery_once_or_declines() {
 // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — store only
 // field ends, including a final empty field after a trailing separator.
 #[cfg(all(
-    not(feature = "jit"),
     target_arch = "aarch64",
     target_feature = "neon",
     target_endian = "little"
@@ -1294,7 +1293,6 @@ fn split_positions(raw: &[u8], separator: u8) -> Option<Vec<u32>> {
 }
 
 #[cfg(all(
-    not(feature = "jit"),
     target_arch = "aarch64",
     target_feature = "neon",
     target_endian = "little"
