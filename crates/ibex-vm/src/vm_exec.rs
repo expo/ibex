@@ -234,14 +234,16 @@ impl Vm {
             && self.state.nursery_ptr == self.heap.nursery_ptr
             && self.state.proto_epoch == self.shapes.proto_epoch
             && self.tables_published()
-            && self.roots.atoms.pending_bytes()
-                | self.shapes.pending_bytes()
-                | self.symbols.pending_bytes()
-                == 0
-            && self.state.nursery_end.saturating_sub(self.state.nursery_ptr) as usize
-                <= self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes())
         {
-            return self.try_call_verified_closure_fast(ptr, callee, this_val, args);
+            let prev_status = self.state.status;
+            if self.sync_atom_aux_bytes().is_ok()
+                && self.state.nursery_end.saturating_sub(self.state.nursery_ptr) as usize
+                    <= self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes())
+            {
+                return self.try_call_verified_closure_fast(ptr, callee, this_val, args);
+            }
+            self.state.status = prev_status;
+            return None;
         }
         if hdr.kind() == Some(CellKind::NativeFn)
             && let Some(ms) = crate::date::try_fast_date_call(self, hdr.extra, this_val, args)
@@ -289,6 +291,8 @@ impl Vm {
         if (flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR)) == 0
             && unsafe { *code_ptr } == ibex_bc::Opcode::RetUndef as u8
         {
+            #[cfg(test)]
+            fast_path_tests::record_fast_call_value_hit();
             self.state.status = DISPATCH_OK;
             return Some(Ok(Value::UNDEFINED));
         }
@@ -299,8 +303,6 @@ impl Vm {
         {
             return None;
         }
-        #[cfg(debug_assertions)]
-        self.assert_state_synced();
         let root_depth_before = self.roots.handles.len();
         let prev_mod = self.active_module;
         self.roots.reg_stack[..args.len()].copy_from_slice(args);
@@ -333,6 +335,10 @@ impl Vm {
         if self.active_module != mod_id || self.state.funcs.is_null() {
             self.activate_module(mod_id);
         }
+        #[cfg(debug_assertions)]
+        self.assert_state_synced();
+        #[cfg(test)]
+        fast_path_tests::record_fast_call_value_hit();
         self.allow_pause_active = false;
         self.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
         self.state.fuel_budget_left = DEFAULT_FUEL_SLICE;
@@ -896,6 +902,18 @@ mod fast_path_tests {
         fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> { self }
     }
 
+    std::thread_local! {
+        static FAST_CALL_VALUE_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record_fast_call_value_hit() {
+        FAST_CALL_VALUE_HITS.with(|c| c.set(c.get() + 1));
+    }
+
+    fn fast_call_value_hits() -> usize {
+        FAST_CALL_VALUE_HITS.with(|c| c.get())
+    }
+
     #[test]
     fn verified_closure_fast_call_ret_undef_multi_module_throw_and_guards() {
         for gc_stress in [false, true] {
@@ -933,7 +951,15 @@ mod fast_path_tests {
             let r_boom = vm.push_root(f_boom);
             let r_cls = vm.push_root(f_cls);
 
-            // 1. Verified closure fast path + prev_mod restoration.
+            // 1. Verified closure fast path + prev_mod restoration, even when prior module execution
+            // left pending shape/atom aux bytes that must be charged on entry.
+            if !gc_stress {
+                assert!(
+                    vm.shapes.pending_bytes() > 0 || vm.roots.atoms.pending_bytes() > 0,
+                    "expected pending aux bytes after module setup"
+                );
+            }
+            let hits_before = fast_call_value_hits();
             let sum = vm
                 .call_value(
                     vm.root_at(r_base),
@@ -943,21 +969,45 @@ mod fast_path_tests {
                 .unwrap();
             assert_eq!(sum.as_f64(), Some(42.0));
             assert_eq!(vm.active_module, active_before);
+            if !gc_stress {
+                assert_eq!(fast_call_value_hits() - hits_before, 1, "expected fast closure entry");
+                assert_eq!(vm.shapes.pending_bytes(), 0);
+                assert_eq!(vm.roots.atoms.pending_bytes(), 0);
+            }
 
             // 2. 1-opcode RetUndef fast path returns undefined without changing fuel_spent.
+            let hits_before = fast_call_value_hits();
             let fuel_before = vm.state.fuel_spent;
             let undef = vm
                 .call_value(vm.root_at(r_noop), Value::UNDEFINED, &[])
                 .unwrap();
             assert!(undef.is_undefined());
             assert_eq!(vm.state.fuel_spent, fuel_before);
+            if !gc_stress {
+                assert_eq!(fast_call_value_hits() - hits_before, 1, "expected RetUndef fast hit");
+            }
 
-            // 3. Thrown exception routes through finish_entry and returns the thrown Error object.
+            // 3. Thrown exception routes through finish_entry and returns the thrown Error object;
+            // a subsequent call after a stale DISPATCH_THROW state still passes assert_state_synced().
             let exc = vm
                 .call_value(vm.root_at(r_boom), Value::UNDEFINED, &[])
                 .unwrap_err();
             assert!(vm.format_value(exc).contains("fast_throw"));
             assert_eq!(vm.active_module, active_before);
+            let hits_before = fast_call_value_hits();
+            vm.state.status = crate::abi::DISPATCH_THROW;
+            vm.state.exception = Value::UNDEFINED;
+            let after_throw = vm
+                .call_value(
+                    vm.root_at(r_base),
+                    Value::UNDEFINED,
+                    &[Value::from_f64(4.0), Value::from_f64(6.0)],
+                )
+                .unwrap();
+            assert_eq!(after_throw.as_f64(), Some(10.0));
+            if !gc_stress {
+                assert_eq!(fast_call_value_hits() - hits_before, 1);
+            }
 
             // 4. Class constructor still rejects [[Call]] with TypeError.
             let cls_err = vm
@@ -972,6 +1022,7 @@ mod fast_path_tests {
                 enters: enters.clone(),
                 exits: exits.clone(),
             })));
+            let hits_before = fast_call_value_hits();
             let p_sum = vm
                 .call_value(
                     vm.root_at(r_base),
@@ -982,9 +1033,11 @@ mod fast_path_tests {
             assert_eq!(p_sum.as_f64(), Some(7.0));
             assert_eq!(*enters.borrow(), 1);
             assert_eq!(*exits.borrow(), 1);
+            assert_eq!(fast_call_value_hits(), hits_before, "profiler must bypass fast path");
             let _ = vm.take_profiler();
 
             // 6. Finite fuel and expired deadline fall back cleanly.
+            let hits_before = fast_call_value_hits();
             vm.set_fuel_budget(10_000);
             let f_sum = vm
                 .call_value(
@@ -994,6 +1047,7 @@ mod fast_path_tests {
                 )
                 .unwrap();
             assert_eq!(f_sum.as_f64(), Some(15.0));
+            assert_eq!(fast_call_value_hits(), hits_before, "finite fuel must bypass fast path");
             vm.set_fuel_budget(u64::MAX);
 
             // 6b. Host aux charges between calls tighten remaining heap headroom and must force
@@ -1005,6 +1059,7 @@ mod fast_path_tests {
                     vm.heap.charge_aux(charge).unwrap();
                     let cur_avail = vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize;
                     assert!(cur_avail > vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes()));
+                    let hits_before = fast_call_value_hits();
                     let res = vm
                         .call_value(
                             vm.root_at(r_base),
@@ -1013,6 +1068,7 @@ mod fast_path_tests {
                         )
                         .unwrap();
                     assert_eq!(res.as_f64(), Some(5.0));
+                    assert_eq!(fast_call_value_hits(), hits_before, "tight headroom must bypass fast path");
                     let post_avail = vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize;
                     assert!(
                         post_avail <= vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes()),
