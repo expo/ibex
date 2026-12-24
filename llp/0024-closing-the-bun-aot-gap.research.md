@@ -830,6 +830,8 @@ Fill two sites with six shapes and keep a third cold. Read a field across 135 pr
 
 SSA code reaches both probes through the [helper table](../crates/ibex-vm/src/jit_rt.rs), so a named call needs a slot of its own. With only the read slot, five calls on a number cost 423 ticks in an `--aot=ssa` build instead of 935. On x86-64 the JIT had the same fault, which its [test](../crates/ibex-ssa/tests/ssa_e2e.rs) covers.
 
+For fixed-length typed arrays, the subclass key depends on the live prototype as described in [LLP 0007.021](0007.021-wave19-callprop-hof-gval-iter-promise.rfc.md) §2.3. The C11 helpers delegate both operations to the corresponding VM probes. The [subclass regression](../crates/ibex-aot/tests/aot_integration/forwarded_calls.rs) warms two sites, then checks a cold call through 135 prototypes, two distinct Uint8Array subclasses, an own getter and a replaced method under collection and short grants.
+
 ### 24.3 Which functions and modules
 
 Async functions, generators, derived constructors and functions that read the frame of their caller stay in ordinary code. So does every run with a fuel limit, a deadline, an interrupt handle or a profiler, or under GC stress, because these need resumable frames or a collection at each allocation. `ln_enter` decides that at run time.
