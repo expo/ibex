@@ -1080,3 +1080,26 @@ fn assignment_finds_setters_on_any_kind_of_prototype() {
     );
     assert_eq!(result, [33; 9].map(|n| n.to_string()).join(" "));
 }
+
+#[test]
+fn typed_array_set_checks_the_bounds_of_resizable_views() {
+    let result = eval_str(
+        r#"
+        const thrown = f => { try { f(); return "none"; } catch (e) { return e.name; } };
+        const out = [];
+        for (const TA of [Uint8Array, Int32Array, Float64Array, BigInt64Array]) {
+            const n = TA.BYTES_PER_ELEMENT, one = TA === BigInt64Array ? 1n : 1;
+            const buffer = new ArrayBuffer(n * 4, { maxByteLength: n * 4 });
+            const view = new TA(buffer, 0, 4), full = new TA(4).fill(one);
+            view.set(full.subarray(1), 1);
+            out.push(view.join(""));
+            buffer.resize(n);
+            out.push(thrown(() => view.set(full)), thrown(() => full.set(view)));
+            buffer.resize(n * 4);
+            out.push(new TA(buffer).join(""));
+        }
+        return out.join(" ");
+        "#,
+    );
+    assert_eq!(result, ["0111 TypeError TypeError 0000"; 4].join(" "));
+}
