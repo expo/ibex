@@ -316,6 +316,12 @@ pub enum BuiltinId {
     IntlDateTimeFormatFormat = 395,
     #[cfg(feature = "intl")]
     IntlDateTimeFormatResolvedOptions = 396,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesCtor = 397,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesSelect = 398,
+    #[cfg(feature = "intl")]
+    IntlPluralRulesResolvedOptions = 399,
     // Internal OCap #private, HostCapResolve & asset builtins (LLP 0006.004 / 0006.005, reserved 400..=415)
     PrivateBrandNew = 400,
     PrivateBrandInit = 401,
@@ -813,6 +819,12 @@ impl BuiltinId {
             395 => Self::IntlDateTimeFormatFormat,
             #[cfg(feature = "intl")]
             396 => Self::IntlDateTimeFormatResolvedOptions,
+            #[cfg(feature = "intl")]
+            397 => Self::IntlPluralRulesCtor,
+            #[cfg(feature = "intl")]
+            398 => Self::IntlPluralRulesSelect,
+            #[cfg(feature = "intl")]
+            399 => Self::IntlPluralRulesResolvedOptions,
             400 => Self::PrivateBrandNew,
             401 => Self::PrivateBrandInit,
             402 => Self::PrivateBrandGet,
@@ -1322,6 +1334,8 @@ impl BuiltinId {
             | Self::DateSetUtcFullYear => 3,
             Self::DateSetHours | Self::DateSetUtcHours => 4,
             Self::DateCtor | Self::DateUtc => 7,
+            #[cfg(feature = "intl")]
+            Self::IntlPluralRulesSelect => 1,
             _ => 0,
         }
     }
@@ -1376,7 +1390,9 @@ impl BuiltinId {
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
-            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
+            Self::IntlNumberFormatCtor
+            | Self::IntlDateTimeFormatCtor
+            | Self::IntlPluralRulesCtor => true,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,
@@ -1387,6 +1403,8 @@ impl BuiltinId {
         match self {
             #[cfg(feature = "web-apis")]
             Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
+            #[cfg(feature = "intl")]
+            Self::IntlPluralRulesCtor => true,
             _ => self.requires_new(),
         }
     }

@@ -580,10 +580,13 @@ for (let i = 0; i < 150; i++) {
     const loc = (i % 2 === 0) ? "en-US" : "de-DE";
     new Intl.NumberFormat(loc, { minimumFractionDigits: frac, maximumFractionDigits: frac });
     new Intl.DateTimeFormat(loc, { timeZone: "+" + String(i % 24).padStart(2, "0") + ":00" });
+    for (const type of ["cardinal", "ordinal"])
+        new Intl.PluralRules(i < 75 ? "pl" : "ar", { type, maximumFractionDigits: frac });
 }
 
 globalThis.savedNf = nfUsd;
 globalThis.savedDtf = dtfFull;
+globalThis.savedPr = new Intl.PluralRules("pl", { type: "cardinal" });
 globalThis.intlRegOut = [
     utf8TzErr,
     mixErr,
@@ -606,21 +609,78 @@ globalThis.intlRegOut = [
         out,
         "RangeError|TypeError|3|1.23|$0.13|$13|1/15/2025|1/15/25|25|Wednesday, January 15, 2025|January 15, 2025|2,3|1/15/2025|true"
     );
-    let (nf_len, dtf_len) = vm.intl_cache_len();
-    assert!(nf_len <= 64 && dtf_len <= 64, "Intl cache must stay bounded: ({nf_len}, {dtf_len})");
+    let (nf_len, dtf_len, pr_len) = vm.intl_cache_len();
+    assert!(
+        nf_len <= 64 && dtf_len <= 64 && pr_len == 64,
+        "Intl cache must stay bounded: ({nf_len}, {dtf_len}, {pr_len})"
+    );
 
     // Snapshot restore into a fresh VM (empty IntlState) must rebuild formatters cleanly!
     let snap = save_snapshot(&mut vm).unwrap();
     let mut vm2 = restore_snapshot(&snap, make_cfg()).unwrap();
-    assert_eq!(vm2.intl_cache_len(), (0, 0));
+    assert_eq!(vm2.intl_cache_len(), (0, 0, 0));
     let post = eval_global_str(
         &mut vm2,
         r#"
 const d = new Date(1736957375000);
 const f = globalThis.savedNf.format;
-globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency;
+globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency
+  + "|" + globalThis.savedPr.select(22) + "|" + globalThis.savedPr.resolvedOptions().pluralCategories;
 "#,
         "postSnap",
     );
-    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD");
+    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other");
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_plural_rules_follow_the_locale_options_and_receiver() {
+    let cfg = VmConfig {
+        host_env: HostEnv { default_locale: "ar".to_string(), ..HostEnv::default() },
+        ..VmConfig::default()
+    };
+    let mut vm = Vm::new(cfg).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const attempt = f => { try { return f(); } catch (e) { return e.name + ":" + e.message; } };
+const all = (locale, options, ...values) => {
+    const rules = new Intl.PluralRules(locale, options);
+    return values.map(v => rules.select(v)).join();
+};
+const ro = new Intl.PluralRules("en-us", { type: "ordinal", minimumFractionDigits: 1 }).resolvedOptions();
+class Named extends Intl.PluralRules { name(n) { return "item_" + this.select(n); } }
+const { select } = Intl.PluralRules.prototype;
+globalThis.prOut = [
+    all(["pl", "en"], undefined, 1, 22, 5, 1.5, "2", null, { valueOf: () => 3 }),
+    all("en", { type: "ordinal" }, 1, 2, 3, 11, -21, NaN, Infinity),
+    all("en", { get minimumFractionDigits() { return ({}, 1); } }, 1),
+    all(undefined, 5, 0, 2),
+    Object.entries(ro).join(";"),
+    new Named("en").name(1),
+    [Intl, Intl.NumberFormat, Intl.DateTimeFormat.prototype, Intl.PluralRules.prototype].flatMap(Object.keys).length,
+    attempt(() => Intl.PluralRules("en")),
+    attempt(() => new Intl.PluralRules("en", { type: "x" })).split(":")[0],
+    attempt(() => new Intl.PluralRules("en", { get type() { throw new EvalError("type"); } })),
+    attempt(() => new Intl.PluralRules("en", null)).split(":")[0],
+    attempt(() => new Intl.PluralRules("e_n")).split(":")[0],
+    attempt(() => new Intl.PluralRules("en", { minimumFractionDigits: 4, maximumFractionDigits: 1 })).split(":")[0],
+    attempt(() => new Intl.PluralRules("en").select(1n)).split(":")[0],
+    attempt(() => new Intl.PluralRules("en").select({ valueOf() { throw new EvalError("value"); } })),
+    attempt(() => select.call(new Intl.NumberFormat("en"), 1)).split(":")[0],
+    attempt(() => select.call(Object.create(new Intl.PluralRules("en")), 1)).split(":")[0],
+    attempt(() => select.call(new Proxy({}, { get() { throw new EvalError("trap"); } }), 1)).split(":")[0],
+    attempt(() => select.call(undefined, 1)),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "prOut"),
+        "one,few,many,other,few,many,few\
+         |one,two,few,other,one,other,other\
+         |other|zero,two\
+         |locale,en-US;type,ordinal;minimumFractionDigits,1;maximumFractionDigits,3;pluralCategories,one,two,few,other\
+         |item_one|0|TypeError:Class constructor cannot be invoked without 'new'\
+         |RangeError|EvalError:type|TypeError|RangeError|RangeError|TypeError|EvalError:value\
+         |TypeError|TypeError|TypeError\
+         |TypeError:this is not an Intl.PluralRules object"
+    );
 }

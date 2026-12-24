@@ -21,6 +21,9 @@ use icu_time::{DateTime, Time};
 use std::fmt;
 use writeable::Writeable;
 
+mod plural_rules;
+pub use plural_rules::{PluralRulesOptions, PluralSelector, ResolvedPluralRulesOptions};
+
 /// Error kind raised by ECMA-402 option resolution (`RangeError` vs `TypeError`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntlError {
@@ -155,6 +158,46 @@ fn currency_symbol(code: &str) -> Option<&'static str> {
     }
 }
 
+/// ECMA-402 `SetNumberFormatDigitOptions` for the fraction digits. An explicit maximum also
+/// limits the default minimum (e.g. `{ style: "currency", currency: "USD", maximumFractionDigits: 0 }`).
+fn resolve_fraction_digits(
+    requested: (Option<u8>, Option<u8>),
+    (def_min, def_max): (u8, u8),
+) -> Result<(u8, u8), IntlError> {
+    let (min_frac, max_frac) = match requested {
+        (Some(min_f), Some(max_f)) => (min_f, max_f),
+        (Some(min_f), None) => (min_f, def_max.max(min_f)),
+        (None, Some(max_f)) => (def_min.min(max_f), max_f),
+        (None, None) => (def_min, def_max),
+    };
+    if min_frac > 20 || max_frac > 20 || min_frac > max_frac {
+        return Err(IntlError::Range(format!(
+            "fraction digits out of range: min={min_frac}, max={max_frac}"
+        )));
+    }
+    Ok((min_frac, max_frac))
+}
+
+/// Multiply a finite, nonnegative number by `10^pow10` and round it half-away-from-zero
+/// (`halfExpand`) per ECMA-402 §15.5.4. Uses the shortest round-trip decimal digits, which
+/// avoids the half-to-even divergence of Rust `{:.N}`.
+fn round_to_fraction_digits(value: f64, pow10: i16, (min_f, max_f): (u8, u8)) -> Decimal {
+    let mut dec = Decimal::try_from_str(&format!("{value:e}")).unwrap_or_else(|_| Decimal::from(0));
+    if pow10 != 0 && !dec.is_zero() {
+        dec.multiply_pow10(pow10);
+    }
+    dec.round_with_mode(
+        -i16::from(max_f),
+        SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+    );
+    dec.trim_start();
+    dec.trim_end();
+    if min_f > 0 {
+        dec.pad_end(-i16::from(min_f));
+    }
+    dec
+}
+
 impl NumberFormatter {
     pub fn try_new(
         requested_locales: &[String],
@@ -185,20 +228,10 @@ impl NumberFormatter {
             }
         };
 
-        // Clamp default minimumFractionDigits to explicit maximumFractionDigits per ECMA-402
-        // SetNumberFormatDigitOptions (e.g. `{ style: "currency", currency: "USD", maximumFractionDigits: 0 }`).
-        let (min_frac, max_frac) =
-            match (opts.minimum_fraction_digits, opts.maximum_fraction_digits) {
-                (Some(min_f), Some(max_f)) => (min_f, max_f),
-                (Some(min_f), None) => (min_f, def_max.max(min_f)),
-                (None, Some(max_f)) => (def_min.min(max_f), max_f),
-                (None, None) => (def_min, def_max),
-            };
-        if min_frac > 20 || max_frac > 20 || min_frac > max_frac {
-            return Err(IntlError::Range(format!(
-                "fraction digits out of range: min={min_frac}, max={max_frac}"
-            )));
-        }
+        let (min_frac, max_frac) = resolve_fraction_digits(
+            (opts.minimum_fraction_digits, opts.maximum_fraction_digits),
+            (def_min, def_max),
+        )?;
 
         let use_grouping = opts.use_grouping.unwrap_or(true);
         let mut dec_opts = DecimalFormatterOptions::default();
@@ -330,27 +363,18 @@ impl NumberFormatter {
 
         let neg = value.is_sign_negative();
         let abs_val = value.abs();
-        let max_f = self.resolved.maximum_fraction_digits as i16;
-        let min_f = self.resolved.minimum_fraction_digits as i16;
-
-        // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
-        // decimal digits (avoids Rust `{:.N}` half-to-even divergence). Scale percentages in base-10
-        // rather than binary64 `* 100.0` so decimal half-increments (e.g. 0.145 -> 14.5) and large
-        // finite inputs (e.g. 1e307) are not distorted or overflowed to infinity.
-        let mut dec =
-            Decimal::try_from_str(&format!("{abs_val:e}")).unwrap_or_else(|_| Decimal::from(0));
-        if self.resolved.style == NumberStyle::Percent && !dec.is_zero() {
-            dec.multiply_pow10(2);
-        }
-        dec.round_with_mode(
-            -max_f,
-            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+        // Scale percentages in base-10 rather than binary64 `* 100.0` so decimal half-increments
+        // (e.g. 0.145 -> 14.5) and large finite inputs (e.g. 1e307) are not distorted or
+        // overflowed to infinity.
+        let percent = self.resolved.style == NumberStyle::Percent;
+        let dec = round_to_fraction_digits(
+            abs_val,
+            if percent { 2 } else { 0 },
+            (
+                self.resolved.minimum_fraction_digits,
+                self.resolved.maximum_fraction_digits,
+            ),
         );
-        dec.trim_start();
-        dec.trim_end();
-        if min_f > 0 {
-            dec.pad_end(-min_f);
-        }
         let num_str = self.inner.format(&dec).write_to_string().into_owned();
         let sign = if neg { "-" } else { "" };
         self.apply_style(sign, &num_str)
