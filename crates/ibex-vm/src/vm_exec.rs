@@ -117,7 +117,7 @@ impl Vm {
                     (cl.header.extra, cl.module_id)
                 };
                 let fn_flags = self.modules.get(mod_id as usize)
-                    .and_then(|m| m.function_meta(fn_id as usize))
+                    .and_then(|m| m.funcs.get(fn_id as usize))
                     .map_or(0, |fm| fm.flags);
                 if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                     if let Some(sc) = heap_args {
@@ -271,11 +271,10 @@ impl Vm {
         };
         let (code_ptr, num_regs, ics_ptr, flags) = {
             let m = self.modules.get(mod_id as usize)?;
-            let meta = m.function_meta(fn_id as usize)?;
-            if (meta.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+            let fm = m.funcs.get(fn_id as usize)?;
+            if (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
                 return None;
             }
-            let fm = m.funcs.get(fn_id as usize)?;
             if fm.code.is_null() || fm.aot_fn.is_some() {
                 return None;
             }
@@ -286,7 +285,7 @@ impl Vm {
             {
                 return None;
             }
-            (fm.code, fm.num_regs as usize, fm.ics, meta.flags)
+            (fm.code, fm.num_regs as usize, fm.ics, fm.flags)
         };
         if (flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR)) == 0
             && unsafe { *code_ptr } == ibex_bc::Opcode::RetUndef as u8

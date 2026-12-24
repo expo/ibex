@@ -98,7 +98,7 @@ pub fn closure_async_gen_flags(vm: &Vm, ptr: HeapPtr32) -> (bool, bool) {
     };
     vm.modules
         .get(mod_id)
-        .and_then(|m| m.function_meta(fn_id))
+        .and_then(|m| m.funcs.get(fn_id))
         .map_or((false, false), |fm| {
             (
                 (fm.flags & ibex_bc::FUNC_FLAG_ASYNC) != 0,
@@ -1248,7 +1248,7 @@ pub fn closure_has_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
     };
     vm.modules
         .get(mod_id)
-        .and_then(|m| m.function_meta(fn_id))
+        .and_then(|m| m.funcs.get(fn_id))
         .is_none_or(|fm| {
             if (fm.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE)) != 0 {
                 return false;
