@@ -105,7 +105,7 @@ pub enum JitStubId {
     PutById = 5,
     GetByVal = 6,
     PutByVal = 7,
-    /// Shared cold `GetById` / `GetGlobalById` / `CallProp` slow wrapper (`CompactGetById` -> `CompactGetIdSlow` / `SlowGetGlobalById`).
+    /// Cold named reads use `CompactGetById`. Named calls use `CompactGetCallee` before the slow lookup.
     GetByIdSlow = 8,
     /// Cold `CompactPutById` probe. A miss returns to dispatch at the original write.
     PutByIdSlow = 9,

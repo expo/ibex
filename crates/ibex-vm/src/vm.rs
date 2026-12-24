@@ -1064,6 +1064,7 @@ impl Vm {
     /// GC-safe external payload allocation synchronized with `VmState` (syncs `fp` and `nursery_ptr`!).
     ///
     /// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — returns `(ext_id, ept_handle)`
+    #[inline]
     pub fn alloc_external_gc(
         &mut self,
         data: Box<[u8]>,
@@ -1075,8 +1076,7 @@ impl Vm {
             .heap
             .alloc_external_gc(data, kind, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        self.after_gc_caches(prev_minor, prev_major);
-        self.sync_state_from_heap();
+        self.sync_after_external(prev_minor, prev_major);
         Ok(res)
     }
 
@@ -1295,8 +1295,7 @@ impl Vm {
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        self.after_gc_caches(prev_minor, prev_major);
-        self.sync_state_from_heap();
+        self.sync_after_external(prev_minor, prev_major);
         Ok(ptr)
     }
 

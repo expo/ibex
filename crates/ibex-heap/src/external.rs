@@ -16,6 +16,13 @@ use crate::gc::{Heap, OutOfMemory, RootVisitor};
 use crate::shared_mem::SharedBacking;
 use std::sync::Arc;
 
+/// Minimum external slot GC threshold and `young_externals` post-minor-GC shrink floor.
+/// Keeping both at 4,096 slots (at most 32 KiB across the two swapped `Vec<u32>` buffers)
+/// avoids repeated reallocations in buffer-heavy workloads.
+///
+/// @ref LLP 0028.001#2.1 -- 4096 young_externals shrink floor and external slot threshold
+pub const MIN_EXTERNAL_GC_SLOTS: usize = 4096;
+
 /// Backing storage for an external heap payload.
 ///
 /// - `Owned`: mutable single-realm storage (`EPT_KIND_BUFFER` / `STRING` / `BIGINT`).
@@ -253,7 +260,32 @@ impl Heap {
         }
     }
 
-    fn prepare_external(
+    #[inline]
+    fn external_high_water(&self) -> usize {
+        self.external_gc_bytes
+            .saturating_add(self.external_gc_slack)
+            .min(self.max_heap_bytes / 2)
+    }
+
+    #[inline]
+    fn external_needs_gc(&self, len: usize, high_water: usize) -> bool {
+        let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
+        let over_hw = self.external_bytes > 0
+            && self.external_bytes.saturating_add(len) > high_water;
+        let over_slots =
+            self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
+        over_cap || over_hw || over_slots
+    }
+
+    /// Whether an external payload of `len` bytes can be registered without triggering a GC.
+    #[inline]
+    pub fn can_alloc_external_no_gc(&self, len: usize) -> bool {
+        !self.is_poisoned() && !self.external_needs_gc(len, self.external_high_water())
+    }
+
+    /// Reclaim dead external buffers (minor GC first, then major GC if needed) so an upcoming
+    /// external allocation of `len` bytes has headroom without promoting newly created cells.
+    pub fn prepare_external(
         &mut self,
         len: usize,
         roots: &mut dyn RootVisitor,
@@ -261,29 +293,15 @@ impl Heap {
         if self.is_poisoned() {
             return Err(OutOfMemory);
         }
-        let high_water = self
-            .external_gc_bytes
-            .saturating_add(self.external_gc_slack)
-            .min(self.max_heap_bytes / 2);
-        let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
-        let over_hw = self.external_bytes > 0
-            && self.external_bytes.saturating_add(len) > high_water;
-        let over_slots =
-            self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
-        if over_cap || over_hw || over_slots {
+        let high_water = self.external_high_water();
+        if self.external_needs_gc(len, high_water) {
             // Fast generational sweep first: when young external payloads exist, run a cheap
             // minor GC (O(nursery), <0.3 ms) to sweep dead nursery ArrayBuffers / HTTP chunks
             // without paying a multi-millisecond full-old-gen major GC! Fall back to major GC
             // only if the threshold or cap is still exceeded after minor reclamation.
             if !self.young_externals.is_empty() && !self.remembered_overflow {
                 self.collect_minor(roots)?;
-                let still_over = self.charged_bytes().saturating_add(len)
-                    > self.max_heap_bytes
-                    || (self.external_bytes > 0
-                        && self.external_bytes.saturating_add(len) > high_water)
-                    || (self.external_free.is_empty()
-                        && self.externals.len() >= self.external_gc_threshold);
-                if still_over {
+                if self.external_needs_gc(len, high_water) {
                     self.collect_major(roots)?;
                 }
             } else {
@@ -291,6 +309,32 @@ impl Heap {
             }
         }
         Ok(())
+    }
+
+    /// Register storage owned by a trusted native addon without running `prepare_external`.
+    /// Callers that already prepared headroom use this directly; others call
+    /// [`Self::alloc_native_external_gc`].
+    ///
+    /// # Safety
+    /// Same lifetime and mutability guarantees as [`Self::alloc_native_external_gc`].
+    #[cfg(feature = "native-buffers")]
+    pub unsafe fn alloc_native_external(
+        &mut self,
+        ptr: *mut u8,
+        len: usize,
+        kind: u32,
+    ) -> Result<(u32, u32, std::sync::Weak<usize>), OutOfMemory> {
+        if !matches!(kind, EPT_KIND_BUFFER | crate::EPT_KIND_STRING)
+            || ptr.is_null()
+            || len > u32::MAX as usize
+            || len > self.max_heap_bytes
+        {
+            return Err(OutOfMemory);
+        }
+        let bytes = Arc::new(len);
+        let token = Arc::downgrade(&bytes);
+        let (id, handle) = self.install_external(ExternalBacking::Native(bytes), ptr, kind)?;
+        Ok((id, handle, token))
     }
 
     /// Register storage owned by a trusted native addon. GC only drops the
@@ -316,12 +360,7 @@ impl Heap {
             return Err(OutOfMemory);
         }
         self.prepare_external(len, roots)?;
-        let bytes = Arc::new(len);
-        let token = Arc::downgrade(&bytes);
-        let (id, handle) = self.install_external(
-            ExternalBacking::Native(bytes), ptr, kind,
-        )?;
-        Ok((id, handle, token))
+        unsafe { self.alloc_native_external(ptr, len, kind) }
     }
 
     /// Mark an already-allocated external slot as owned by a nursery cell so minor GC can
