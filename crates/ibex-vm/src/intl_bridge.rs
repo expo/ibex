@@ -140,7 +140,7 @@ impl IntlState {
     }
 }
 
-fn intl_err_to_vm(vm: &mut Vm, err: IntlError) -> Value {
+pub(crate) fn intl_err_to_vm(vm: &mut Vm, err: IntlError) -> Value {
     match err {
         IntlError::Type(msg) => vm.make_type_error(&msg),
         IntlError::Range(msg) => vm.make_range_error(&msg),
@@ -230,7 +230,7 @@ const INTL_CLASSES: [IntlClass; 4] = [
     },
 ];
 
-/// Register `globalThis.Intl` with `getCanonicalLocales` and [`INTL_CLASSES`].
+/// Register `globalThis.Intl` with `getCanonicalLocales`, [`INTL_CLASSES`] and `Locale`.
 pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     let intl_obj = alloc_object_with_proto(vm, op, 6)?;
@@ -245,6 +245,7 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     for class in &INTL_CLASSES {
         init_intl_class(vm, r_intl, class)?;
     }
+    crate::intl_locale::init(vm, r_intl)?;
     let intl_v = vm.root_at(r_intl);
     let g = vm.roots.intrinsics.global_obj;
     def_member(vm, g, "Intl", intl_v)?;
@@ -259,17 +260,7 @@ fn init_intl_class(vm: &mut Vm, intl: usize, class: &IntlClass) -> Result<(), Ou
     for &(name, id) in class.methods {
         def_method(vm, vm.root_at(r_proto).as_ptr().unwrap(), name, id)?;
     }
-    def_tag(vm, r_proto, &format!("Intl.{}", class.name))?;
-    let ctor = alloc_native_fn(vm, class.ctor as u32, class.name, 0)?;
-    let r_ctor = vm.push_root(Value::from_object(ctor));
-    for (target, name, value) in [
-        (r_ctor, "prototype", r_proto),
-        (r_proto, "constructor", r_ctor),
-        (intl, class.name, r_ctor),
-    ] {
-        let value = vm.root_at(value);
-        def_member(vm, vm.root_at(target).as_ptr().unwrap(), name, value)?;
-    }
+    let r_ctor = link_class(vm, intl, r_proto, class.name, class.ctor)?;
     def_method(
         vm,
         vm.root_at(r_ctor).as_ptr().unwrap(),
@@ -278,6 +269,28 @@ fn init_intl_class(vm: &mut Vm, intl: usize, class: &IntlClass) -> Result<(), Ou
     )?;
     vm.pop_roots(r_proto);
     Ok(())
+}
+
+/// Create the constructor `Intl[name]` for a rooted prototype. The constructor stays rooted.
+pub(crate) fn link_class(
+    vm: &mut Vm,
+    intl: usize,
+    proto: usize,
+    name: &str,
+    ctor: BuiltinId,
+) -> Result<usize, OutOfMemory> {
+    def_tag(vm, proto, &format!("Intl.{name}"))?;
+    let ctor = alloc_native_fn(vm, ctor as u32, name, 0)?;
+    let r_ctor = vm.push_root(Value::from_object(ctor));
+    for (target, name, value) in [
+        (r_ctor, "prototype", proto),
+        (proto, "constructor", r_ctor),
+        (intl, name, r_ctor),
+    ] {
+        let value = vm.root_at(value);
+        def_member(vm, vm.root_at(target).as_ptr().unwrap(), name, value)?;
+    }
+    Ok(r_ctor)
 }
 
 /// Freeze `Intl` and its prototypes/constructors during `lockdown_intrinsics`.
@@ -289,8 +302,12 @@ pub fn lockdown_intl_intrinsics(vm: &mut Vm) {
         return;
     };
     let mut targets = vec![Value::from_object(intl_p)];
-    for class in &INTL_CLASSES {
-        let a_ctor = vm.roots.atoms.intern(class.name);
+    for name in INTL_CLASSES
+        .map(|class| class.name)
+        .into_iter()
+        .chain(["Locale"])
+    {
+        let a_ctor = vm.roots.atoms.intern(name);
         let ctor = get_prop_by_atom(vm, intl_v, a_ctor);
         if ctor.is_object() {
             targets.push(ctor);
@@ -328,7 +345,7 @@ fn read_args<T>(
 }
 
 /// `ToObject` for a rooted argument that can also be undefined.
-fn root_to_object(vm: &mut Vm, root: usize) -> Result<(), Value> {
+pub(crate) fn root_to_object(vm: &mut Vm, root: usize) -> Result<(), Value> {
     let v = vm.root_at(root);
     if !v.is_undefined() {
         let obj = to_object(vm, v)?;
@@ -346,6 +363,9 @@ fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value
     if v.is_string() {
         return Ok(vec![vm.format_value(v)]);
     }
+    if let Some(tag) = crate::intl_locale::tag_of(vm, v) {
+        return Ok(vec![tag]);
+    }
     root_to_object(vm, locales)?;
     let len = to_length(vm, vm.root_at(locales))?;
     let mut out = Vec::with_capacity(len.min(32) as usize);
@@ -358,7 +378,10 @@ fn extract_locale_list(vm: &mut Vm, locales: usize) -> Result<Vec<String>, Value
         if !elem.is_string() && !elem.is_object() {
             return Err(vm.make_type_error("Language ID should be string or object"));
         }
-        out.push(to_string_val(vm, elem)?);
+        out.push(match crate::intl_locale::tag_of(vm, elem) {
+            Some(tag) => tag,
+            None => to_string_val(vm, elem)?,
+        });
     }
     Ok(out)
 }
@@ -374,14 +397,14 @@ fn opt_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<Value>, Value
     Ok((!v.is_undefined()).then_some(v))
 }
 
-fn opt_str_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<String>, Value> {
+pub(crate) fn opt_str_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<String>, Value> {
     match opt_prop(vm, opts, name)? {
         Some(v) => to_string_val(vm, v).map(Some),
         None => Ok(None),
     }
 }
 
-fn opt_bool_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<bool>, Value> {
+pub(crate) fn opt_bool_prop(vm: &mut Vm, opts: usize, name: &str) -> Result<Option<bool>, Value> {
     let v = opt_prop(vm, opts, name)?;
     Ok(v.map(|v| unsafe { value_to_bool(vm.heap.cage_base(), v) }))
 }
@@ -472,7 +495,12 @@ fn parse_lf_options(vm: &mut Vm, opts: usize) -> Result<ListFormatOptions, Value
 }
 
 /// Create an instance of an `Intl` class with its cache key as the spec string.
-fn alloc_instance(vm: &mut Vm, class: &str, spec: &str, key: &str) -> Result<Value, Value> {
+pub(crate) fn alloc_instance(
+    vm: &mut Vm,
+    class: &str,
+    spec: &str,
+    key: &str,
+) -> Result<Value, Value> {
     let proto = lookup_intl_proto(vm, class);
     let obj =
         alloc_object_with_proto(vm, proto, 4).map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -483,20 +511,29 @@ fn alloc_instance(vm: &mut Vm, class: &str, spec: &str, key: &str) -> Result<Val
     stored.map(|()| out)
 }
 
-/// Read the spec string from `this` itself, as an internal slot: a Proxy or an object that
-/// inherits from an instance is not a valid receiver, and no guest code runs.
-fn instance_key(vm: &mut Vm, this: Value, class: &str, spec: &str) -> Result<String, Value> {
+/// Read the spec string from the object itself, as an internal slot: a Proxy or an object that
+/// inherits from an instance has none, and no guest code runs.
+pub(crate) fn instance_spec(vm: &mut Vm, value: Value, spec: &str) -> Option<String> {
+    let ptr = value.as_ptr().filter(|_| value.is_object())?;
     let a_spec = vm.roots.atoms.intern_internal(spec);
-    if let Some(ptr) = this.as_ptr().filter(|_| this.is_object()) {
-        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Object)
-            && let Some(desc) = vm.shapes.lookup(hdr.extra, a_spec)
-        {
-            let spec = read_own_slot(vm, ptr, desc.slot);
-            return Ok(vm.format_value(spec));
-        }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Object) {
+        return None;
     }
-    Err(vm.make_type_error(&format!("this is not an Intl.{class} object")))
+    let slot = vm.shapes.lookup(hdr.extra, a_spec)?.slot;
+    let spec = read_own_slot(vm, ptr, slot);
+    Some(vm.format_value(spec))
+}
+
+/// The spec string of the receiver `this`, which must be an instance of `Intl[class]`.
+pub(crate) fn instance_key(
+    vm: &mut Vm,
+    this: Value,
+    class: &str,
+    spec: &str,
+) -> Result<String, Value> {
+    instance_spec(vm, this, spec)
+        .ok_or_else(|| vm.make_type_error(&format!("this is not an Intl.{class} object")))
 }
 
 fn alloc_string_array<S: AsRef<str>>(vm: &mut Vm, items: &[S]) -> Result<Value, OutOfMemory> {
@@ -516,14 +553,19 @@ fn alloc_string_array<S: AsRef<str>>(vm: &mut Vm, items: &[S]) -> Result<Value, 
     filled.map(|()| out)
 }
 
-fn put_result(vm: &mut Vm, obj_root: usize, name: &str, value: Value) -> Result<(), OutOfMemory> {
+pub(crate) fn put_result(
+    vm: &mut Vm,
+    obj_root: usize,
+    name: &str,
+    value: Value,
+) -> Result<(), OutOfMemory> {
     let atom = vm.roots.atoms.intern(name);
     let obj = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, obj, atom, value)
 }
 
 /// Create a plain object and let `fill` add its properties through the root index.
-fn alloc_result(
+pub(crate) fn alloc_result(
     vm: &mut Vm,
     fill: impl FnOnce(&mut Vm, usize) -> Result<(), Value>,
 ) -> Result<Value, Value> {
@@ -715,7 +757,12 @@ fn attach_bound_format(
     res
 }
 
-fn put_str_prop(vm: &mut Vm, obj_root: usize, key: &str, val: &str) -> Result<(), Value> {
+pub(crate) fn put_str_prop(
+    vm: &mut Vm,
+    obj_root: usize,
+    key: &str,
+    val: &str,
+) -> Result<(), Value> {
     let s = vm
         .alloc_str(val)
         .map_err(|_| vm.make_range_error("Out of memory"))?;

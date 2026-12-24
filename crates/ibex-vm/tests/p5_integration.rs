@@ -590,6 +590,7 @@ globalThis.savedNf = nfUsd;
 globalThis.savedDtf = dtfFull;
 globalThis.savedPr = new Intl.PluralRules("pl", { type: "cardinal" });
 globalThis.savedLf = new Intl.ListFormat("de", { type: "disjunction", style: "short" });
+globalThis.savedLocale = new Intl.Locale("de", { region: "at" });
 globalThis.intlRegOut = [
     utf8TzErr,
     mixErr,
@@ -629,11 +630,11 @@ const d = new Date(1736957375000);
 const f = globalThis.savedNf.format;
 globalThis.postSnap = f(0.125) + "|" + globalThis.savedDtf.format(d) + "|" + globalThis.savedNf.resolvedOptions().currency
   + "|" + globalThis.savedPr.select(22) + "|" + globalThis.savedPr.resolvedOptions().pluralCategories
-  + "|" + globalThis.savedLf.format(["a", "b"]);
+  + "|" + globalThis.savedLf.format(["a", "b"]) + "|" + globalThis.savedLocale.maximize();
 "#,
         "postSnap",
     );
-    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other|a oder b");
+    assert_eq!(post, "$0.13|Wednesday, January 15, 2025|USD|few|one,few,many,other|a oder b|de-Latn-AT");
 }
 
 #[cfg(feature = "intl")]
@@ -840,5 +841,61 @@ globalThis.slOut = [...new Set(results), tag(Intl), Object.keys(Intl).length].jo
         "ja,en-US,sr-ME,de-u-nu-latn;00001;de-AT,pl,pl;4\
          ;TypeError,TypeError,RangeError,TypeError,RangeError,RangeError;true\
          |[object Intl]|0"
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn intl_locale_reads_builds_and_expands_tags() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = true;
+    let script = r#"
+const { Locale } = Intl;
+const attempt = f => { try { return String(f()); } catch (e) { return e.name; } };
+const log = [];
+const reader = values => new Proxy({}, { get: (_, name) => { log.push(name); return values[name]; } });
+const getter = name => Object.getOwnPropertyDescriptor(Locale.prototype, name).get;
+const fields = Object.getOwnPropertyNames(Locale.prototype).filter(getter).sort();
+const fake = Object.assign(new Locale("de-AT"), { toString: () => "fr" });
+class Named extends Locale { constructor(tag) { super(tag, { numeric: true }); } }
+globalThis.localeOut = [
+    fields.map(name => new Locale("sl-latn-si-rozaj-u-ca-gregory-co-phonebk-fw-mon-hc-h23-kf-upper-kn-nu-latn")[name]),
+    fields.map(name => String(new Locale("de")[name])).join(),
+    new Locale("EN", reader({
+        script: { toString: () => "latn" }, region: "gb", variants: "fonipa-1994", calendar: "buddhist",
+        firstDayOfWeek: 0, hourCycle: "h12", caseFirst: false, numeric: 1, numberingSystem: "arab",
+    })),
+    log.join(),
+    ["zh-Hant", "und", "ar"].map(tag => {
+        const locale = new Locale(tag);
+        return [locale.maximize(), locale.minimize(), locale.getTextInfo().direction].join(" ");
+    }),
+    new Locale(fake, { calendar: "gregory" }),
+    Intl.getCanonicalLocales([fake, "pl"]) + ";" + Intl.getCanonicalLocales(fake),
+    new Intl.NumberFormat(new Locale("de-DE")).format(1234.5),
+    new Named("en") + ";" + (new Named("en") instanceof Named),
+    Object.prototype.toString.call(fake),
+    [
+        () => Locale("en"),
+        () => new Locale(),
+        () => new Locale(5),
+        () => new Locale("en", null),
+        () => new Locale("e_n", { get language() { throw new EvalError(); } }),
+        () => new Locale("en", { region: "x", get calendar() { throw new EvalError(); } }),
+        () => new Locale("en", { get calendar() { throw new EvalError(); } }),
+        () => Locale.prototype.toString.call({}),
+        () => Object.create(fake).language,
+    ].map(attempt),
+].join("|");
+"#;
+    assert_eq!(
+        eval_global_str(&mut vm, script, "localeOut"),
+        "sl-Latn-SI-rozaj,gregory,upper,phonebk,mon,h23,sl,latn,true,SI,Latn,rozaj\
+         |de,undefined,undefined,undefined,undefined,undefined,de,undefined,false,undefined,undefined,undefined\
+         |en-Latn-GB-1994-fonipa-u-ca-buddhist-fw-sun-hc-h12-kf-false-kn-nu-arab\
+         |language,script,region,variants,calendar,collation,firstDayOfWeek,hourCycle,caseFirst,numeric,numberingSystem\
+         |zh-Hant-TW zh-TW ltr,en-Latn-US en ltr,ar-Arab-EG ar rtl\
+         |de-AT-u-ca-gregory|de-AT,pl;de-AT|1.234,5|en-u-kn;true|[object Intl.Locale]\
+         |TypeError,TypeError,TypeError,TypeError,RangeError,RangeError,EvalError,TypeError,TypeError"
     );
 }
