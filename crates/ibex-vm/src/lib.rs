@@ -476,6 +476,7 @@ pub mod uint8_encoding;
 pub mod verified_module;
 pub mod verify_hooks;
 pub mod vm;
+mod well_known;
 pub mod weakref;
 #[cfg(feature = "web-apis")]
 pub mod web_apis;
