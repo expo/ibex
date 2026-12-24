@@ -1214,6 +1214,7 @@ dependencies = [
  "ibex-compile",
  "ibex-heap",
  "ibex-inspect",
+ "ibex-ssa",
  "ibex-value",
  "ibex-vm",
  "libc",

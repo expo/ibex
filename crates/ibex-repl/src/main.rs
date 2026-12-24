@@ -46,6 +46,7 @@ fn usage() -> &'static str {
        --fuel <n>               Per-evaluation deterministic fuel budget (0 = unlimited)\n\
        --max-heap-mb <n>        Heap cap in MiB (1..=2047)\n\
        --no-lockdown            Disable intrinsic lockdown\n\
+       --jit                    Compile hot bytecode at runtime (jit feature)\n\
        --history <file>         Custom history file path (default: ~/.ibex3_history)\n\
        --no-history             Disable persistent history file\n\
        --no-color               Disable ANSI colors\n\
@@ -88,6 +89,8 @@ struct CliArgs {
     fuel_budget: u64,
     max_heap_mb: Option<usize>,
     no_lockdown: bool,
+    #[cfg(feature = "jit")]
+    jit: bool,
     history_path: Option<PathBuf>,
     no_history: bool,
     no_color: bool,
@@ -105,6 +108,8 @@ impl Default for CliArgs {
             fuel_budget: 0,
             max_heap_mb: None,
             no_lockdown: false,
+            #[cfg(feature = "jit")]
+            jit: false,
             history_path: None,
             no_history: false,
             no_color: false,
@@ -127,6 +132,12 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--tsx" => out.mode = SyntaxMode::Tsx,
             "-i" | "--interactive" => out.force_interactive = true,
             "--no-lockdown" => out.no_lockdown = true,
+            #[cfg(feature = "jit")]
+            "--jit" => out.jit = true,
+            #[cfg(not(feature = "jit"))]
+            "--jit" => {
+                return Err("--jit requires building ibex3-repl with `--features jit`".to_string());
+            }
             "--no-history" => out.no_history = true,
             "--no-color" => out.no_color = true,
             "-e" | "--eval" => {
@@ -364,6 +375,10 @@ fn handle_dot_command(
                 gs.major_gc_total_us,
                 repl.vm.fuel_spent(),
             );
+            #[cfg(feature = "jit")]
+            if let Some((functions, bytes)) = ibex_ssa::driver_jit::runtime_jit_stats(&repl.vm) {
+                println!("jit: compiled_fns={functions} code_bytes={bytes}");
+            }
         }
         ".heap" => {
             let gs = repl.vm.heap_stats();
@@ -453,6 +468,8 @@ fn main() {
         lockdown: !cli.no_lockdown,
         fuel_budget: cli.fuel_budget,
         load_snapshot: cli.load_snapshot,
+        #[cfg(feature = "jit")]
+        jit: cli.jit,
         color,
         ..ReplConfig::default()
     };

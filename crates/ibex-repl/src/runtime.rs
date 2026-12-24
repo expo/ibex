@@ -44,6 +44,9 @@ pub struct ReplConfig {
     pub fuel_budget: u64,
     pub max_heap_bytes: usize,
     pub load_snapshot: Option<PathBuf>,
+    /// Compile hot bytecode at runtime.
+    #[cfg(feature = "jit")]
+    pub jit: bool,
     pub color: bool,
 }
 
@@ -56,6 +59,8 @@ impl Default for ReplConfig {
             fuel_budget: 0,
             max_heap_bytes: VmConfig::default().max_heap_bytes,
             load_snapshot: None,
+            #[cfg(feature = "jit")]
+            jit: false,
             color: true,
         }
     }
@@ -177,6 +182,11 @@ impl Repl {
         let interrupt_handle = InterruptHandle::new();
         let mut vm = vm;
         vm.set_interrupt_handle(Some(interrupt_handle.clone()));
+        #[cfg(feature = "jit")]
+        if config.jit {
+            let config = ibex_ssa::CompileConfig::default();
+            ibex_ssa::driver_jit::install_adaptive_runtime_jit(&mut vm, config);
+        }
         let mut repl = Self {
             vm,
             config,
