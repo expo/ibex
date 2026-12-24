@@ -365,6 +365,19 @@ pub(crate) fn map_string_case<I: Iterator<Item = char>>(
             output.extend(tail.encode_utf16());
             return alloc_utf16_units(vm, &output).map(Value::from_string);
         }
+        if crate::string::is_all_ascii(raw) {
+            let mut bytes = raw.to_vec();
+            // Not a call per byte: these convert whole vectors.
+            if ascii(&b'a') == b'A' {
+                bytes.make_ascii_uppercase();
+            } else {
+                bytes.make_ascii_lowercase();
+            }
+            // SAFETY: changing the case of ASCII gives ASCII.
+            return unsafe { vm.alloc_pure_ascii_owned(bytes) }
+                .map(Value::from_string)
+                .map_err(|_| vm.make_range_error("oom"));
+        }
     }
     let text = map(&to_string_val(vm, prim)?);
     let ptr = vm.alloc_str(&text).map_err(|_| vm.make_range_error("oom"))?;
@@ -626,6 +639,36 @@ pub fn builtin_string_repeat(vm: &mut Vm, this_val: Value, arg0: Value) -> Resul
     Ok(Value::from_string(sp))
 }
 
+/// The bytes of a one-byte string. They stay valid until `heap` next allocates or collects.
+fn latin1(heap: &ibex_heap::Heap, v: Value) -> Option<&[u8]> {
+    let ptr = v.is_string().then(|| v.as_ptr()).flatten()?;
+    // SAFETY: a live string, and the borrow of `heap` rules out moving it.
+    let (raw, wide, _, _) = unsafe { crate::string::string_parts(heap, ptr) };
+    (!wide).then_some(raw)
+}
+
+/// Allocate a one-byte string of `len` bytes. Short ones need no buffer of their own.
+fn alloc_latin1_with(
+    vm: &mut Vm,
+    len: usize,
+    fill: impl FnOnce(&ibex_heap::Heap, &mut [u8]),
+) -> Result<Value, Value> {
+    if len > vm.heap.max_heap_bytes {
+        return Err(vm.make_range_error("oom"));
+    }
+    if len <= 128 {
+        let mut bytes = [0u8; 128];
+        fill(&vm.heap, &mut bytes[..len]);
+        vm.alloc_ascii_fast(&bytes[..len])
+    } else {
+        let mut bytes = vec![0u8; len];
+        fill(&vm.heap, &mut bytes);
+        vm.alloc_ascii_owned(bytes)
+    }
+    .map(Value::from_string)
+    .map_err(|_| vm.make_range_error("oom"))
+}
+
 /// ES2024 §22.1.3.15/16 `String.prototype.padStart` / `padEnd` (UTF-16 code unit length).
 pub fn builtin_string_pad(
     vm: &mut Vm,
@@ -634,6 +677,34 @@ pub fn builtin_string_pad(
     args: &[Value],
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, if is_start { "padStart" } else { "padEnd" })?;
+    let fill = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if let Some(target) = args.first().and_then(|v| v.as_f64())
+        && let Some(text) = latin1(&vm.heap, this_val)
+        && let Some(pad) = if fill.is_undefined() { Some(&b" "[..]) } else { latin1(&vm.heap, fill) }
+    {
+        let len = text.len();
+        // NaN and negative lengths convert to 0.
+        let target = target as usize;
+        if target <= len || pad.is_empty() {
+            return Ok(this_val);
+        }
+        if target > 16 * 1024 * 1024 {
+            return Err(vm.make_range_error("Invalid string length"));
+        }
+        return alloc_latin1_with(vm, target, |heap, out| {
+            let (text, padding) = if is_start {
+                let (padding, text) = out.split_at_mut(target - len);
+                (text, padding)
+            } else {
+                out.split_at_mut(len)
+            };
+            text.copy_from_slice(latin1(heap, this_val).unwrap());
+            let pad = latin1(heap, fill).unwrap_or(b" ");
+            for part in padding.chunks_mut(pad.len()) {
+                part.copy_from_slice(&pad[..part.len()]);
+            }
+        });
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_len = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
@@ -760,6 +831,20 @@ pub fn builtin_string_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result
 /// ES2024 §22.1.3.5 `String.prototype.concat(...args)`.
 pub fn builtin_string_concat(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "concat")?;
+    let parts = || core::iter::once(this_val).chain(args.iter().copied());
+    if let Some(len) = parts().try_fold(0usize, |n, v| n.checked_add(latin1(&vm.heap, v)?.len())) {
+        if len == 0 {
+            return Ok(this_val);
+        }
+        return alloc_latin1_with(vm, len, |heap, mut out| {
+            for part in parts() {
+                let part = latin1(heap, part).unwrap();
+                let (head, rest) = out.split_at_mut(part.len());
+                head.copy_from_slice(part);
+                out = rest;
+            }
+        });
+    }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
     let h_args = scope.root_slice(args);
@@ -852,6 +937,46 @@ fn get_string_substitution(matched: &[u16], full: &[u16], pos: usize, repl: &[u1
     out
 }
 
+/// Replace the first or every match without widening the text to UTF-16.
+/// Leaves anything but plain one-byte strings, a nonempty pattern and a
+/// replacement free of `$` to the general path.
+fn replace_one_byte(
+    vm: &mut Vm,
+    [subject, pattern, replacement]: [Value; 3],
+    all: bool,
+) -> Option<Result<Value, Value>> {
+    let latin1 = |v| latin1(&vm.heap, v);
+    let (text, pat, rep) = (latin1(subject)?, latin1(pattern)?, latin1(replacement)?);
+    if pat.is_empty() || rep.contains(&b'$') {
+        return None;
+    }
+    let Some(mut pos) = crate::string::find_bytes_index_of(text, pat, 0) else {
+        return Some(Ok(subject));
+    };
+    let limit = vm.heap.max_heap_bytes;
+    let mut out = Vec::with_capacity((text.len() - pat.len()).saturating_add(rep.len()).min(limit));
+    let mut end = 0;
+    loop {
+        // Guest code picks both lengths, so stop before the output outgrows the heap.
+        if out.len() + (text.len() - end) + rep.len() > limit {
+            drop(out);
+            return Some(Err(vm.make_range_error("oom")));
+        }
+        out.extend_from_slice(&text[end..pos]);
+        out.extend_from_slice(rep);
+        end = pos + pat.len();
+        match all.then(|| crate::string::find_bytes_index_of(text, pat, end)).flatten() {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    out.extend_from_slice(&text[end..]);
+    if out.is_empty() {
+        return Some(vm.get_empty_str().map(Value::from_string).map_err(|_| vm.make_range_error("oom")));
+    }
+    Some(vm.alloc_ascii_owned(out).map(Value::from_string).map_err(|_| vm.make_range_error("oom")))
+}
+
 /// ES2024 §22.1.3.18 `String.prototype.replace(searchValue, replaceValue)`.
 pub fn builtin_string_replace(
     vm: &mut Vm,
@@ -890,6 +1015,10 @@ pub fn builtin_string_replace(
         }
     }
 
+    let plain = [scope.get(h_this), scope.get(h_search), scope.get(h_repl)];
+    if let Some(result) = replace_one_byte(scope.vm(), plain, false) {
+        return result;
+    }
     let tv = scope.get(h_this);
     let su = value_to_utf16_units(scope.vm(), tv)?;
     let sv = scope.get(h_search);
@@ -978,6 +1107,10 @@ pub fn builtin_string_replace_all(
         }
     }
 
+    let plain = [scope.get(h_this), scope.get(h_search), scope.get(h_repl)];
+    if let Some(result) = replace_one_byte(scope.vm(), plain, true) {
+        return result;
+    }
     let tv = scope.get(h_this);
     let su = value_to_utf16_units(scope.vm(), tv)?;
     let sv = scope.get(h_search);

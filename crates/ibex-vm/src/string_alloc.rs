@@ -195,6 +195,49 @@ impl Vm {
         Ok(ptr)
     }
 
+    /// Take ownership of text the caller has already checked, without scanning it again.
+    ///
+    /// # Safety
+    /// Every byte in `bytes` must be pure 7-bit ASCII (`< 0x80`), as for
+    /// [`Self::alloc_pure_ascii_fast`].
+    pub unsafe fn alloc_pure_ascii_owned(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<HeapPtr32, OutOfMemory> {
+        unsafe { self.alloc_1byte_owned_with_flags(bytes, FLAG_STR_ASCII) }
+    }
+
+    /// Copy `range` (in units) of the UTF-16 string `src`. Short text that fits
+    /// one byte per unit is stored that way, like most words of a page that has
+    /// a few wide characters.
+    pub(crate) fn alloc_wide_slice(
+        &mut self,
+        src: HeapPtr32,
+        range: core::ops::Range<usize>,
+    ) -> Result<HeapPtr32, OutOfMemory> {
+        // SAFETY: a live string. The bytes are copied before anything allocates.
+        let (raw, wide, _, _) = unsafe { string_parts(&self.heap, src) };
+        debug_assert!(wide);
+        let raw = &raw[range.start * 2..range.end * 2];
+        let units = raw.as_chunks::<2>().0;
+        let mut bytes = [0u8; 128];
+        if let Some(bytes) = bytes.get_mut(..units.len()) {
+            let mut high = 0;
+            for (byte, unit) in bytes.iter_mut().zip(units) {
+                *byte = unit[0];
+                high |= unit[1];
+            }
+            if high == 0 {
+                return match bytes {
+                    [byte @ 0..128] => self.get_ascii_char_str(*byte),
+                    bytes => self.alloc_ascii_fast(bytes),
+                };
+            }
+        }
+        let raw = raw.to_vec();
+        self.alloc_utf16_raw(raw)
+    }
+
     /// Append the UTF-8 byte representation of a heap string cell into `out`.
     ///
     /// When `FLAG_STR_ASCII` is set on a 1-byte `StringInline` or `StringExternal` cell, copies

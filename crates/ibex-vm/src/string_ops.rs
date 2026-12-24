@@ -918,18 +918,9 @@ pub fn string_to_lower(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
         let ptr = this_val.as_ptr().unwrap();
         let (raw, is_two_byte, utf16_len, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
-            let mut has_upper = false;
-            let mut has_non_ascii = false;
-            for &b in raw {
-                if b >= 0x80 {
-                    has_non_ascii = true;
-                    break;
-                }
-                if b.is_ascii_uppercase() {
-                    has_upper = true;
-                }
-            }
-            if !has_non_ascii {
+            if crate::string::is_all_ascii(raw) {
+                // Without an early exit, so that the compiler can use vectors.
+                let has_upper = raw.iter().fold(false, |found, b| found | b.is_ascii_uppercase());
                 if !has_upper {
                     return Ok(this_val);
                 }
@@ -1030,18 +1021,9 @@ pub fn string_to_upper(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
         let ptr = this_val.as_ptr().unwrap();
         let (raw, is_two_byte, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_two_byte {
-            let mut has_lower = false;
-            let mut has_non_ascii = false;
-            for &b in raw {
-                if b >= 0x80 {
-                    has_non_ascii = true;
-                    break;
-                }
-                if b.is_ascii_lowercase() {
-                    has_lower = true;
-                }
-            }
-            if !has_non_ascii {
+            if crate::string::is_all_ascii(raw) {
+                // Without an early exit, so that the compiler can use vectors.
+                let has_lower = raw.iter().fold(false, |found, b| found | b.is_ascii_lowercase());
                 if !has_lower {
                     return Ok(this_val);
                 }
@@ -1135,6 +1117,7 @@ pub fn string_trim(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
                 return Ok(Value::from_string(dst_ptr));
             }
             vm.pop_roots(saved);
+            return string_slice(vm, this_val, Value::from_f64(start as f64), Value::from_f64(end as f64), true);
         } else {
             let len = raw.len() / 2;
             let mut start = 0usize;
