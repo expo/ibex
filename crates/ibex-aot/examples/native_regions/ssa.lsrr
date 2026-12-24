@@ -202,7 +202,7 @@ fn solve(links: Link[], edit slots: Binding[]) -> bool:
 		if not changed: return true
 	return false
 
-pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], locals: Observation[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
+pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], locals: Observation[], demand: bool, edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
 	if entries.len < 1 or entries.len >= slots.len: return false
 	clear(edit entries)
 	clear(edit nodes)
@@ -210,7 +210,7 @@ pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[]
 	if not mark(ops, sites, edges, edit nodes, edit entries): return false
 	if not names(ops, sites, plan, entries.len + 1, edit nodes, edit slots): return false
 	if not wire(ops, sites, args, entries, nodes, slots, edit links): return false
-	if not producers(ops, plan, nodes, links, locals, edit slots): return false
+	if not producers(ops, plan, nodes, links, locals, demand, edit slots): return false
 	if not specialize(votes, entries, nodes, edit slots): return false
 	if not solve(links, edit slots): return false
 	// Uncalled and recursively ungrounded values are not evidence of a type.

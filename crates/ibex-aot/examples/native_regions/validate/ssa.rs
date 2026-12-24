@@ -249,7 +249,7 @@ impl<'a> Reference<'a> {
         }
         let mut producers = 0;
         for (id, mask) in self.candidates {
-            if sources[id] {
+            if self.input.demand || sources[id] {
                 needed[id] = mask;
                 self.slots[id][2] = mask;
                 producers += 1;
