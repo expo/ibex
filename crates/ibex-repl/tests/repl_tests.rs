@@ -548,3 +548,21 @@ fn pass4_security_history_permissions_json_depth_and_uncatchable_eval_fuel() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_compiles_hot_functions_and_survives_a_reset() {
+    let config = ReplConfig { jit: true, color: false, ..ReplConfig::default() };
+    let mut repl = Repl::new(config).unwrap();
+    for _ in 0..2 {
+        eval_str(
+            &mut repl,
+            "function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += i & 7; return s; }",
+        );
+        assert_eq!(eval_str(&mut repl, "sum(100000)"), "350000");
+        assert_eq!(eval_str(&mut repl, "sum(100000) + sum('8')"), "350028");
+        let (functions, _) = ibex_ssa::driver_jit::runtime_jit_stats(&repl.vm).unwrap();
+        assert!(functions > 0, "the JIT must compile `sum`");
+        repl.reset().unwrap();
+    }
+}

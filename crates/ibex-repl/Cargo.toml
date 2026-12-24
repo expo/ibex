@@ -9,11 +9,15 @@ description = "Optional interactive JS/TS REPL for testing and debugging ibex3 (
 name = "ibex3-repl"
 path = "src/main.rs"
 
+[features]
+jit = ["ibex-heap/jit", "ibex-vm/jit", "dep:ibex-ssa"]
+
 [dependencies]
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-inspect = { path = "../ibex-inspect" }
+ibex-ssa = { path = "../ibex-ssa", features = ["jit"], optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-vm = { path = "../ibex-vm" }
 oxc_allocator = "0.158"
