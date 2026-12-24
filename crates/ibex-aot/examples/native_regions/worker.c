@@ -59,6 +59,25 @@ static int space(const uint32_t header[17]) {
     return status;
 }
 
+// @ref LLP 0037.000.001#27-keep-an-ordinary-continuation — one mask before each operation.
+static int publish(const uint32_t header[17]) {
+    static_assert(sizeof(Boundary) == 20*4 && sizeof(Publication) == 8*4, "unexpected slot layout");
+    size_t n = header[1];
+    if (n < 2 || n > 1048576) return 1;
+    for (size_t i = 2; i < 9; ++i) if (header[i]) return 1;
+    Boundary *rows = calloc(n, sizeof(*rows));
+    Publication *out = calloc(n, sizeof(*out));
+    int status = 1;
+    if (rows && out && fread(rows, sizeof(*rows), n, stdin) == n &&
+        fgetc(stdin) == EOF && !ferror(stdin) &&
+        publications(rows, n, out, n) &&
+        fwrite(header, sizeof(*header), 17, stdout) == 17 &&
+        fwrite(out, sizeof(*out), n, stdout) == n && !fflush(stdout)) status = 0;
+    free(out);
+    free(rows);
+    return status;
+}
+
 int main(void) {
     // Little-endian version, counts, input digest.
     uint32_t header[17];
@@ -66,6 +85,7 @@ int main(void) {
     if (header[0] == 0x01535849 || header[0] == 0x02535849 || header[0] == 0x03535849)
         return space(header);
     if (header[0] == 0x01465849) return price(header);
+    if (header[0] == 0x01505849) return publish(header);
     int demand = header[0] == 0x08525849;
     if (!demand && header[0] != 0x07525849) return 1;
     size_t n = header[1], h = header[2], f = header[3];

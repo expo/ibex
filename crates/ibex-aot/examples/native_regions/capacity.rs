@@ -107,6 +107,13 @@ fn steps(program: &Program, input: &Input, policy: Policy) -> Result<Vec<Step>, 
     Ok(out)
 }
 
+pub(super) fn selective_exits(program: &Program, input: &Input) -> Result<Vec<bool>, String> {
+    Ok(steps(program, input, Policy::Selective)?
+        .iter()
+        .map(|step| step[0] == EXIT)
+        .collect())
+}
+
 fn request(ibc: &[u8], steps: &[Step], policy: Policy) -> Vec<u8> {
     let mut bytes = b"IXS".to_vec();
     bytes.push(policy as u8);

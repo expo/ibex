@@ -4,6 +4,7 @@ mod budget;
 mod capacity;
 mod input;
 mod profile;
+mod publication;
 mod schema;
 mod validate;
 
@@ -17,18 +18,19 @@ use validate::{output_size, validate};
 fn run() -> Result<(), String> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     let policy = args.first().and_then(|arg| capacity::Policy::parse(arg));
-    let capacity = policy.is_some();
+    let publish = args.first().is_some_and(|arg| arg == "--publish");
+    let compact = policy.is_some() || publish;
     let demand = args.first().is_some_and(|arg| arg == "--demand");
-    if demand || capacity {
+    if demand || compact {
         args.remove(0);
     }
-    let max_args = if capacity { 3 } else { 5 };
+    let max_args = if compact { 3 } else { 5 };
     let planning =
         (2..=max_args).contains(&args.len()) && (args[0] == "emit" || args[0] == "verify");
-    let pricing = !capacity && args.len() == 7 && (args[0] == "price" || args[0] == "choose");
+    let pricing = !compact && args.len() == 7 && (args[0] == "price" || args[0] == "choose");
     if !planning && !pricing {
         return Err(
-            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (--capacity|--reserve|--selective) (emit|verify) MODULE.ibc [PROFILE.pgo]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
+            "usage: native_regions [--demand] (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS [VALUES]]]\n       native_regions (--capacity|--reserve|--selective|--publish) (emit|verify) MODULE.ibc [PROFILE.pgo]\n       native_regions [--demand] (price|choose) MODULE.ibc PROFILE.pgo CALLS VALUES BASE_REPLY FULL_REPLY".into(),
         );
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
@@ -51,6 +53,9 @@ fn run() -> Result<(), String> {
     let mut input = Input::from_program(&program, hints)?;
     if let Some(policy) = policy {
         return capacity::run(&program, &input, &ibc, args[0] == "emit", policy);
+    }
+    if publish {
+        return publication::run(&program, &input, &ibc, args[0] == "emit");
     }
     input.demand = demand;
     let mut sites = if pricing {
