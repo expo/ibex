@@ -9,6 +9,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 default = ["builder", "web-fetch", "zlib", "crypto", "workers"]
 workers = ["builder", "dep:ibex-shared-mem"]
 builder = [
+    "ibex-web-core/raw-shims",
     "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot",
     "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:serde", "dep:data-url",
     "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span",

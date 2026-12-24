@@ -59,7 +59,19 @@ impl VerifiedModule {
     /// Validate header, capability manifest, metadata tables, and eagerly verify
     /// every function in `ibc_bytes`.
     pub fn from_bytes(ibc_bytes: impl Into<Arc<[u8]>>) -> Result<Self, VmError> {
-        let bytes: Arc<[u8]> = ibc_bytes.into();
+        Self::load(ibc_bytes.into(), true)
+    }
+
+    /// Prepare a module that was verified when this executable was built.
+    ///
+    /// # Safety
+    /// Every function in `ibc_bytes` must have passed `ibex_bc::verify_function`, and the
+    /// bytes must be the ones that were checked.
+    pub unsafe fn from_preverified_bytes(ibc_bytes: impl Into<Arc<[u8]>>) -> Result<Self, VmError> {
+        Self::load(ibc_bytes.into(), false)
+    }
+
+    fn load(bytes: Arc<[u8]>, verify: bool) -> Result<Self, VmError> {
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         let cap_manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
@@ -102,7 +114,7 @@ impl VerifiedModule {
         let mut verify_cache = VerifyCache::new(nf);
         for (i, meta) in func_metas.iter().enumerate() {
             // @ref LLP 0007.012#2.3 — only a complete child proof from this traversal counts.
-            if !verify_cache.verified_child(i as u32) {
+            if verify && !verify_cache.verified_child(i as u32) {
                 verify_function_cached(&view, i as u32, &mut verify_cache)
                     .map_err(|e| VmError::Verify(e.to_string()))?;
             }

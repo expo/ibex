@@ -1,7 +1,7 @@
 //! Build-time AOT `.ibc` compilation for `ibex-standalone`'s modular Tier 1 CLI shims (`LLP 0019`).
 //!
-//! Compiles modular JS shims into raw-DEFLATE-compressed `$OUT_DIR/*.ibc` (with internal debug
-//! line tables stripped) at `cargo build` time so `ibex-stub` links zero Oxc / `ibex-compile`
+//! Compiles modular JS shims into `$OUT_DIR/*.ibc` (with internal debug line tables stripped,
+//! and raw-DEFLATE-compressed without the `builder` feature) at `cargo build` time so `ibex-stub` links zero Oxc / `ibex-compile`
 //! code and pays 0 bytes for disabled feature shims.
 
 use flate2::Compression;
@@ -30,6 +30,13 @@ fn compile_shim(out_dir: &Path, src_rel: &str, out_name: &str) {
     for id in 0..view.header.num_functions {
         ibex_bc::verify_function(&view, id)
             .unwrap_or_else(|e| panic!("invalid function {id} in {src_rel}: {e}"));
+    }
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — only stubs trade
+    // start time for size.
+    if env::var_os("CARGO_FEATURE_BUILDER").is_some() {
+        fs::write(out_dir.join(out_name), ibc)
+            .unwrap_or_else(|e| panic!("failed to write {out_name}: {e}"));
+        return;
     }
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
     enc.write_all(&ibc)

@@ -667,6 +667,12 @@ fn attach_restored_cli_host_inner(
     Ok(CliHostHandle::new(root_idx, http_server_root_idx,install_signals))
 }
 
+#[cfg(feature = "builder")]
+fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
+    Ok(raw.to_vec())
+}
+
+#[cfg(not(feature = "builder"))]
 fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
     use flate2::read::DeflateDecoder;
     use std::io::Read as _;
