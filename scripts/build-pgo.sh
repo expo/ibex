@@ -261,7 +261,14 @@ fi
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
 echo "==> [3/4] Building the final PGO release (Clang PGO + Rust PGO + fat LTO)..."
-PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
+PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200"
+if [[ $NAME == ibex ]]; then
+  # @ref LLP 0023#5.1 — training reaches a small part of the library. Do not
+  # shrink the rest.
+  PGO_FLAGS="$PGO_FLAGS -Cllvm-args=-pgso=false"
+else
+  PGO_FLAGS="$PGO_FLAGS -Cllvm-args=-inline-cold-callsite-threshold=0"
+fi
 if [[ "$RUST_HOST" == aarch64-apple-darwin ]]; then
   # @ref LLP 0023#5.1 — keep the profile-guided thresholds without
   # duplicating large parts of the builtin dispatcher at each native entry.

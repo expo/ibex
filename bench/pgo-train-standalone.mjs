@@ -4,7 +4,7 @@
 // Every program checks its answer. Run it with Node to check the programs themselves.
 import assert from "node:assert";
 import {spawnSync} from "node:child_process";
-import {createHash, randomUUID} from "node:crypto";
+import crypto, {createHash, randomUUID} from "node:crypto";
 import {EventEmitter, once} from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -14,7 +14,7 @@ import readline from "node:readline";
 import {Readable, Transform, Writable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 import {format, inspect, parseArgs} from "node:util";
-import {gunzipSync, gzipSync} from "node:zlib";
+import {brotliCompressSync, brotliDecompressSync, gunzipSync, gzipSync} from "node:zlib";
 import {allWorkloads} from "./workloads.mjs";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(),"ibex-pgo-"));
@@ -156,6 +156,42 @@ async function tool(rounds) {
   assert.strictEqual(log.length,rounds);
 }
 
+// Library calls that the other programs hardly make.
+function library(rounds) {
+  const text = words.join(" ").repeat(40) + " caf\u00e9 \u65e5\u672c \u{1f600}", bytes = Buffer.from(text), key = Buffer.alloc(32,1), iv = Buffer.alloc(16,2);
+  const rows = Array.from({length:200},(_, i) => row(i)), numbers = rows.map(r => r.id * 7919 % 1000 + 0.5);
+  const {publicKey, privateKey} = crypto.generateKeyPairSync("ed25519");
+  for (let i = 0; i < rounds; i++) {
+    for (const encoding of ["utf8","utf16le","base64","base64url","hex"])
+      assert.strictEqual(Buffer.from(bytes.toString(encoding),encoding).length,bytes.length & (encoding === "utf16le" ? ~1 : ~0));
+    assert.strictEqual(Buffer.from(text,"utf16le").toString("utf16le"),text);
+    assert.strictEqual(new TextDecoder().decode(new TextEncoder().encode(text)),text);
+    assert.strictEqual(text.normalize("NFD").normalize("NFC"),text);
+    assert.strictEqual(decodeURIComponent(encodeURIComponent(text)),text);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(rows,null,i % 2 * 2)),rows);
+    for (const [name, size] of [["md5",16],["sha512",64],["sha3-256",32]]) assert.strictEqual(createHash(name).update(bytes).digest().length,size);
+    assert.strictEqual(crypto.createHmac("sha256",key).update(text).digest("hex").length,64);
+    for (const name of ["aes-256-cbc","aes-256-ctr"]) {
+      const lock = crypto.createCipheriv(name,key,iv), open = crypto.createDecipheriv(name,key,iv);
+      const sealed = Buffer.concat([lock.update(bytes),lock.final()]);
+      assert.ok(Buffer.concat([open.update(sealed),open.final()]).equals(bytes));
+    }
+    assert.ok(crypto.verify(null,bytes,publicKey,crypto.sign(null,bytes,privateKey)));
+    if (i % 5 === 0) {
+      assert.strictEqual(crypto.pbkdf2Sync("password",iv,1000,32,"sha256").length,32);
+      assert.strictEqual(crypto.scryptSync("password",iv,32,{N:256}).length,32);
+      assert.ok(brotliDecompressSync(brotliCompressSync(bytes)).equals(bytes));
+    }
+    const sorted = Float64Array.from(numbers).sort();
+    assert.deepStrictEqual([...numbers].sort((a, b) => a - b),[...sorted]);
+    assert.strictEqual([...rows].sort((a, b) => a.name.localeCompare(b.name)).length,200);
+    assert.strictEqual(numbers.reduce((sum, n) => sum + parseFloat(n.toFixed(2)),0),numbers.reduce((a, b) => a + b));
+    const date = new Date(1.7e12 + i * 1e8);
+    assert.strictEqual(Date.parse(date.toISOString()),+date);
+    assert.strictEqual((3n ** 200n + BigInt(i)) % 3n,BigInt(i % 3));
+  }
+}
+
 // Starting is most of a short program's life.
 function starts(count) {
   const file = path.join(dir,"start.ts");
@@ -167,7 +203,7 @@ const row: Row = {n: readFileSync(process.argv[1],"utf8").length}; console.log(r
 }
 
 const programs = {
-  engine, server:() => jsonServer(4000), files:() => fileTree(600), streams:() => streams(20000), tool:() => tool(3000), starts:() => starts(10),
+  engine, server:() => jsonServer(4000), files:() => fileTree(600), streams:() => streams(20000), tool:() => tool(3000), library:() => library(40), starts:() => starts(10),
 };
 try {
   const only = process.argv[2];
