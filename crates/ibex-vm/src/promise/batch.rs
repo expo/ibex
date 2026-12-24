@@ -168,6 +168,7 @@ fn flush_reserved_jobs(vm: &mut Vm) -> Result<(), OutOfMemory> {
             host: job.pad != 0,
         });
     }
+    vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
     Ok(())
 }
 
@@ -201,6 +202,7 @@ pub(super) fn drain_verified_jobs(
         vm.state.vm_ptr = (vm as *mut Vm).cast();
         vm.charge_fuel(1)?;
         let mut job = vm.roots.microtasks.pop_front().unwrap();
+        vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
         let mut scope = vm.root_scope();
         let callback = scope.root(job.callback);
         let arg = scope.root(job.arg);
@@ -344,6 +346,7 @@ pub(super) fn drain_verified_jobs(
             };
             next = target;
             job = vm.roots.microtasks.pop_front().unwrap();
+            vm.roots.rust_microtasks_len = vm.roots.microtasks.len() as u32;
             scope.set(callback, job.callback);
             scope.set(arg, job.arg);
         };

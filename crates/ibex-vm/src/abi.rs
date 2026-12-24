@@ -513,19 +513,11 @@ pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x3fff_ffff;
 
 impl CallFrame {
     #[inline(always)]
-    pub const fn module_id(&self) -> u32 {
-        self.mod_id & CALL_FRAME_MOD_ID_MASK
-    }
-
+    pub const fn module_id(&self) -> u32 { self.mod_id & CALL_FRAME_MOD_ID_MASK }
     #[inline(always)]
-    pub const fn is_construct(&self) -> bool {
-        (self.mod_id & CALL_FRAME_CONSTRUCT_FLAG) != 0
-    }
-
+    pub const fn is_construct(&self) -> bool { (self.mod_id & CALL_FRAME_CONSTRUCT_FLAG) != 0 }
     #[inline(always)]
-    pub const fn is_super_call(&self) -> bool {
-        self.is_construct() && (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
-    }
+    pub const fn is_super_call(&self) -> bool { self.is_construct() && (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0 }
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]
     pub const fn zeroed() -> Self {
@@ -909,6 +901,8 @@ pub(crate) struct DecimalInputs {
     strings: [u32; 2],
 }
 
+pub use crate::ext_call::IbexFastExtFn;
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -1223,6 +1217,10 @@ pub struct VmState {
     /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
     #[cfg(ibex_direct_dispatch)]
     pub(crate) dispatch_window: [usize; 3],
+    pub fast_ext_fn: Option<IbexFastExtFn>,
+    pub fast_ext_ctx: *mut core::ffi::c_void,
+    pub fast_ext_guards: u32,
+    pub fast_ext_mod_id: u32,
 }
 
 impl VmState {

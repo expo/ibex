@@ -199,9 +199,11 @@ impl Vm {
         #[cfg(feature = "pgo-calls")]
         if sink.as_ref().is_some_and(|s| s.calls_only()) {
             self.call_observer = sink;
+            self.refresh_fast_ext_guards();
             return old;
         }
         self.profiler = sink;
+        self.refresh_fast_ext_guards();
         old
     }
 
@@ -209,9 +211,13 @@ impl Vm {
     pub fn take_profiler(&mut self) -> Option<Box<dyn ProfilerSink>> {
         #[cfg(feature = "pgo-calls")]
         if self.call_observer.is_some() {
-            return self.call_observer.take();
+            let old = self.call_observer.take();
+            self.refresh_fast_ext_guards();
+            return old;
         }
-        self.profiler.take()
+        let old = self.profiler.take();
+        self.refresh_fast_ext_guards();
+        old
     }
 
     /// Read a heap string cell safely as a Rust `String` (for inspection tools).
@@ -983,6 +989,15 @@ impl Vm {
                     format!("host_root[{idx}]")
                 };
                 emit(RootCategory::HostRoots, HeapEdgeLabel::Owned(label), ptr);
+            }
+        }
+        for (si, &(_id, base, count, stride)) in self.roots.ext_root_slabs.iter().enumerate() {
+            let mut p = base.cast::<u8>();
+            for idx in 0..count {
+                if let Some(ptr) = unsafe { (*p.cast::<Value>()).as_ptr() } {
+                    emit(RootCategory::HostRoots, HeapEdgeLabel::Owned(format!("ext_root_slab[{si}][{idx}]")), ptr);
+                }
+                p = unsafe { p.add(stride) };
             }
         }
 

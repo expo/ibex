@@ -63,6 +63,10 @@ pub struct VmRoots {
     pub pending_exception: Value,
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
+    /// Mirror of `microtasks.len()` for O(1) embedder checks without touching `VecDeque` layout.
+    /// Counts only the Rust queue; embedders checking for pending microtasks must verify both
+    /// `rust_microtasks_len == 0` and `VmState::c_microtasks_len == 0` (matching `has_pending_microtasks`).
+    pub rust_microtasks_len: u32,
     pub c_microtasks: Box<[crate::abi::CMicrotaskJob; 64]>,
     pub bound_callbacks: Vec<BoundCallback>,
     /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
@@ -76,6 +80,9 @@ pub struct VmRoots {
     pub host_roots: Vec<HostRootSlot>,
     pub host_root_free: Vec<u32>,
     pub live_host_roots: usize,
+    /// Fixed-address external host root slabs `(id, base_ptr, count, byte_stride)` traced on every GC.
+    pub ext_root_slabs: Vec<(u64, *mut Value, usize, usize)>,
+    pub(crate) next_ext_root_slab_id: u64,
     pub cap_table: CapTable,
     pub empty_str: HeapPtr32,
     pub ascii_chars: Box<[HeapPtr32; 128]>,
@@ -401,6 +408,10 @@ impl Vm {
             async_context_atom: 0,
             #[cfg(ibex_direct_dispatch)]
             dispatch_window: [0; 3],
+            fast_ext_fn: None,
+            fast_ext_ctx: core::ptr::null_mut(),
+            fast_ext_guards: 0,
+            fast_ext_mod_id: u32::MAX,
             #[cfg(feature = "ssa-abi")]
             aot_edit_rows: core::ptr::null(),
             #[cfg(ibex_relative_getter)]
@@ -506,7 +517,9 @@ impl Vm {
                 obj_tmpl_slots: Vec::new(),
                 pending_exception: Value::UNDEFINED,
                 last_throw_exc: Value::UNDEFINED,
-                microtasks: VecDeque::new(), c_microtasks,
+                microtasks: VecDeque::new(),
+                rust_microtasks_len: 0,
+                c_microtasks,
                 bound_callbacks: Vec::new(),
                 bound_preset_bytes: 0,
                 promise_settled: Vec::new(),
@@ -518,6 +531,8 @@ impl Vm {
                 host_roots: Vec::new(),
                 host_root_free: Vec::new(),
                 live_host_roots: 0,
+                ext_root_slabs: Vec::new(),
+                next_ext_root_slab_id: 1,
                 cap_table: CapTable::new(),
                 empty_str: HeapPtr32::NULL,
                 ascii_chars,
@@ -1045,6 +1060,7 @@ impl Vm {
             // Immediately release compacted `bound_callbacks` / `promise_settled` / `combinator_remaining`
             // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
             let _ = self.sync_kernel_aux_bytes();
+            self.refresh_fast_ext_guards();
         } else if self.heap.minor_gcs != prev_minor {
             // Decouple object-key Map/Set/WeakMap nursery invalidation from `proto_epoch` so
             // minor GCs preserve `Pic4`, `by_val_get`/`put`, `mega_get`/`put`, `for_in_cache`, etc.

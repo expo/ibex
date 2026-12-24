@@ -1055,3 +1055,9 @@ uint32_t ibex_init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_
     return init_triple(vm, fp, cv, args);
 }
 #endif
+
+/* Tail-layout parity probes for `tests/c_abi_parity.rs` (built with live dispatch.c cfg defines). */
+size_t ibex_vm_state_sizeof(void) { return sizeof(VmState); }
+size_t ibex_vm_state_off_fast_ext_fn(void) { return offsetof(VmState, fast_ext_fn); }
+size_t ibex_vm_state_off_fast_ext_guards(void) { return offsetof(VmState, fast_ext_guards); }
+size_t ibex_vm_state_off_fast_ext_mod_id(void) { return offsetof(VmState, fast_ext_mod_id); }

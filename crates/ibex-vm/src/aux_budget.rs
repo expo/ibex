@@ -190,6 +190,7 @@ impl Vm {
     #[inline]
     pub(crate) fn clear_all_microtasks(&mut self) {
         self.roots.microtasks.clear();
+        self.roots.rust_microtasks_len = 0;
         let len = (self.state.c_microtasks_len as usize).min(self.roots.c_microtasks.len());
         for job in &mut self.roots.c_microtasks[..len] {
             *job = crate::abi::CMicrotaskJob::default();
@@ -248,6 +249,7 @@ impl Vm {
         }
         let prev_cap = self.roots.microtasks.capacity();
         self.roots.microtasks.push_back(job);
+        self.roots.rust_microtasks_len = self.roots.microtasks.len() as u32;
         // @ref LLP 0007.010#3-fast-promiseresolve-promiseall-and-o1-enqueue_microtask-aux_budgetrs-shapers-object_fastrs-promise_es2024rs — skip aux sync when capacity unchanged
         if self.roots.microtasks.capacity() != prev_cap {
             self.sync_kernel_aux_bytes()?;
@@ -325,6 +327,7 @@ impl Vm {
         ics: *mut crate::abi::Pic4,
         budget: u32,
     ) -> i32 {
+        self.refresh_fast_ext_guards();
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();
@@ -346,6 +349,7 @@ impl Vm {
         frame_ptr: *mut crate::abi::CallFrame,
         out_ret: *mut u64,
     ) -> i32 {
+        self.refresh_fast_ext_guards();
         let vm_nn = core::ptr::NonNull::from(&mut *self);
         unsafe {
             let state_ptr = (*vm_nn.as_ptr()).state.as_ptr();

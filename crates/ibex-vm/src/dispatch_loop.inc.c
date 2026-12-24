@@ -519,6 +519,22 @@ L_call_native_slow: {
                 break;
             case BID_INVOKE_EXTERNAL_NATIVE: {
                 PREP_SLOW(); vm->fuel_budget_left = budget;
+                uint32_t bound_cap = rd_u32(nf + OFF_NF_BOUND_CAP);
+                if (__builtin_expect(
+                        vm->fast_ext_fn != NULL && vm->fast_ext_guards == 0u
+                            && (bound_cap >> 16) == vm->fast_ext_mod_id,
+                        1)) {
+                    int32_t fast_st = 0;
+                    uint64_t res = vm->fast_ext_fn(
+                        vm->fast_ext_ctx, vm, bound_cap,
+                        slow_this, slow_args, slow_argc, &fast_st);
+                    vm->record_box_floor = 0u;
+                    if (__builtin_expect(fast_st == 0, 1)) {
+                        CHECK_SLOW_STATUS();
+                        regs[slow_dst] = res;
+                        NEXT_AT(slow_ret_ip);
+                    }
+                }
                 uint64_t res = ibex_slow_call_external_native(
                     vm, slow_callee, slow_this, slow_args, slow_argc);
                 budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
