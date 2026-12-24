@@ -183,6 +183,7 @@ struct ServerConfig {
     dispatch_budget: Arc<Semaphore>,
     in_flight_reqs: Arc<AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
+    flushes: Arc<super::event_loop::Flushes>,
 }
 
 enum OutboundBody {
@@ -219,7 +220,7 @@ impl Drop for InFlight {
 struct ResponseFlushGuard {
     server_id: u64,
     req_id: u64,
-    _active: Arc<InFlight>,
+    active: Arc<InFlight>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     client_closed_sent: Arc<AtomicBool>,
     finished_normally: bool,
@@ -234,7 +235,9 @@ impl Drop for ResponseFlushGuard {
                     req_id: self.req_id,
                 }));
         }
-        let _ = self.event_tx.send(HostEvent::HttpResponseFlushed);
+        if self.active.config.flushes.finish() {
+            let _ = self.event_tx.send(HostEvent::HttpResponseFlushed);
+        }
     }
 }
 
@@ -726,7 +729,7 @@ async fn handle_hyper_request(
     let guard = ResponseFlushGuard {
         server_id: cfg.server_id,
         req_id,
-        _active: active.clone(),
+        active: active.clone(),
         event_tx: event_tx.clone(),
         client_closed_sent: client_closed_sent.clone(),
         finished_normally: false,
@@ -1092,6 +1095,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 dispatch_budget: dispatch,
                 in_flight_reqs: Arc::new(AtomicUsize::new(0)),
                 drain_notify: Arc::new(tokio::sync::Notify::new()),
+                flushes: EVENT_LOOP.with_borrow(|el| el.flushes.clone()),
             });
             let pending_map = shared_pending_map();
             net_runtime_spawn(async move {
@@ -1370,7 +1374,7 @@ pub fn handle_http_server_event(
             _body_permits,
             _dispatch_permit,
         } => {
-            EVENT_LOOP.with(|el| el.borrow_mut().in_flight_http_requests += 1);
+            EVENT_LOOP.with_borrow(|el| el.begin_http_request());
             let Some(root_idx) = server_handle_root else {
                 shared_pending_map().lock().unwrap().remove(&req_id);
                 return Ok(());

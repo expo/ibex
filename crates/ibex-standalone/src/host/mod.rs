@@ -414,14 +414,9 @@ impl CliHostHandle {
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
             HostEvent::NativeWork(id) => node_api::complete(vm, id),
             // @ref LLP 0019.003#4-scheduling — the preceding turn already
-            // drained jobs. A flush only releases the loop's liveness count.
+            // drained jobs. This only wakes the loop to count finished responses.
             #[cfg(feature = "net")]
-            HostEvent::HttpResponseFlushed => {
-                EVENT_LOOP.with_borrow_mut(|el| {
-                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
-                });
-                return Ok(());
-            }
+            HostEvent::HttpResponseFlushed => return Ok(()),
             HostEvent::Wake => Ok(()),
         }?;
         self.drain_jobs(vm)
@@ -672,6 +667,12 @@ fn attach_restored_cli_host_inner(
     Ok(CliHostHandle::new(root_idx, http_server_root_idx,install_signals))
 }
 
+#[cfg(feature = "builder")]
+fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
+    Ok(raw.to_vec())
+}
+
+#[cfg(not(feature = "builder"))]
 fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
     use flate2::read::DeflateDecoder;
     use std::io::Read as _;

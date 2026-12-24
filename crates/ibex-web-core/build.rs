@@ -2,8 +2,8 @@
 //!
 //! Compiles only the tiers enabled by Cargo features into `OUT_DIR` at `cargo build` time so
 //! runtime binaries link zero Oxc / `ibex-compile` code and pay 0 bytes for disabled tiers.
-//! Strips internal shim debug line tables, and when the `compressed-shims` feature is enabled
-//! raw-DEFLATE-compresses each `.ibc` blob (`*.ibc.deflate`).
+//! Strips internal shim debug line tables, and when `compressed-shims` is enabled without
+//! `raw-shims`, raw-DEFLATE-compresses each `.ibc` blob (`*.ibc.deflate`).
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
@@ -25,6 +25,13 @@ fn compile_tier(out_dir: &Path, src_rel: &str, out_name: &str, compress: bool) {
     };
     let ibc = compile_source(&src, &opts)
         .unwrap_or_else(|e| panic!("failed to AOT-compile {src_rel}: {e}"));
+    // The runtime loads these copies without verifying them again.
+    let view = ibex_bc::verify_module_header(&ibc)
+        .unwrap_or_else(|e| panic!("invalid header in {src_rel}: {e}"));
+    for id in 0..view.header.num_functions {
+        ibex_bc::verify_function(&view, id)
+            .unwrap_or_else(|e| panic!("invalid function {id} in {src_rel}: {e}"));
+    }
     let payload = if compress {
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
         enc.write_all(&ibc)
@@ -41,7 +48,8 @@ fn compile_tier(out_dir: &Path, src_rel: &str, out_name: &str, compress: bool) {
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
-    let compress = env::var_os("CARGO_FEATURE_COMPRESSED_SHIMS").is_some();
+    let compress = env::var_os("CARGO_FEATURE_COMPRESSED_SHIMS").is_some()
+        && env::var_os("CARGO_FEATURE_RAW_SHIMS").is_none();
 
     compile_tier(&out_dir, "js/web_core_classes.js", "web_core_classes.ibc", compress);
 

@@ -522,7 +522,7 @@ impl Pipeline {
                 && let HyperRespBody::Stream(body) = response.body()
                 && let Some(guard) = &body.done_guard
             {
-                state.streaming = Arc::downgrade(&guard._active);
+                state.streaming = Arc::downgrade(&guard.active);
             }
             state.waiting = false;
             state.admitted = None;

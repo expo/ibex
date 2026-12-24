@@ -9,6 +9,8 @@
 //!   networking thread.
 //! - Rejects `--snapshot` (`IBS0`) capture whenever any live timer/stdin/child/net handle exists.
 
+#[cfg(feature = "net")]
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read};
@@ -132,8 +134,31 @@ pub struct EventLoop {
     pub(super) http2: super::http2_ops::Handles,
     #[cfg(feature = "net")]
     pub http_servers: HashMap<u64, HttpServerControl>,
+    /// Requests whose responses this loop still waits for. `flushes` holds the
+    /// ones that have finished and are not subtracted yet.
     #[cfg(feature = "net")]
-    pub in_flight_http_requests: usize,
+    in_flight_http_requests: Cell<usize>,
+    #[cfg(feature = "net")]
+    pub(super) flushes: Arc<Flushes>,
+}
+
+/// Finished HTTP responses, counted by the network thread.
+// @ref LLP 0019.003#4-scheduling — count a flush without waking the loop.
+#[cfg(feature = "net")]
+#[derive(Default)]
+pub(super) struct Flushes {
+    finished: AtomicUsize,
+    wanted: AtomicBool,
+}
+
+#[cfg(feature = "net")]
+impl Flushes {
+    /// Whether the loop is parked for this response and needs an event. The
+    /// loop sets `wanted` before it reads `finished`, so one side sees the other.
+    pub fn finish(&self) -> bool {
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        self.wanted.load(Ordering::SeqCst)
+    }
 }
 
 // @ref LLP 0019.003#41-file-io — the four workers share a receiver, but
@@ -215,7 +240,9 @@ impl EventLoop {
             #[cfg(feature = "net")]
             http_servers: HashMap::new(),
             #[cfg(feature = "net")]
-            in_flight_http_requests: 0,
+            in_flight_http_requests: Cell::new(0),
+            #[cfg(feature = "net")]
+            flushes: Default::default(),
         }
     }
 
@@ -235,7 +262,7 @@ impl EventLoop {
             for (_, mut ctrl) in self.http_servers.drain() {
                 ctrl.trigger_shutdown(true);
             }
-            self.in_flight_http_requests = 0;
+            self.in_flight_http_requests.set(0);
         }
     }
 
@@ -427,6 +454,19 @@ impl EventLoop {
     }
 
     pub fn has_active_work(&self) -> bool {
+        #[cfg(feature = "net")]
+        if self.in_flight_http_requests.get() > 0 {
+            return true;
+        }
+        self.has_active_handles()
+    }
+
+    #[cfg(feature = "net")]
+    pub(super) fn begin_http_request(&self) {
+        self.in_flight_http_requests.update(|n| n + 1);
+    }
+
+    fn has_active_handles(&self) -> bool {
         // Matching Node.js semantics, `process.on("SIGINT"|"SIGTERM")` does NOT ref the
         // event loop on its own — it intercepts signals while timers, stdin, children,
         // or network handles are active, and exits cleanly once real work finishes.
@@ -434,8 +474,7 @@ impl EventLoop {
         let has_net_server = self.tcp.is_active()
             || self.udp.is_active()
             || self.http2.is_active()
-            || self.http_servers.values().any(|s| s.refed)
-            || self.in_flight_http_requests > 0;
+            || self.http_servers.values().any(|s| s.refed);
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
         #[cfg(any(unix, windows))]
@@ -460,7 +499,7 @@ impl EventLoop {
             || !self.udp.is_empty()
             || !self.http2.is_empty()
             || !self.http_servers.is_empty()
-            || self.in_flight_http_requests > 0;
+            || self.in_flight_http_requests.get() > 0;
         #[cfg(not(feature = "net"))]
         let has_net_server = false;
         #[cfg(feature = "crypto")]
@@ -496,7 +535,17 @@ impl EventLoop {
     pub fn try_recv_event(&self) -> Option<HostEvent> {
         #[cfg(windows)]
         if self.console.resized(){return Some(HostEvent::Signal("SIGWINCH"));}
-        self.rx.try_recv().ok()
+        #[cfg(feature = "net")]
+        let finished = self.flushes.finished.load(Ordering::SeqCst);
+        let event = self.rx.try_recv().ok();
+        // An empty queue means that every event sent before those responses
+        // finished has had its turn, so they no longer keep the loop alive.
+        #[cfg(feature = "net")]
+        if event.is_none() && finished > 0 {
+            self.flushes.finished.fetch_sub(finished, Ordering::SeqCst);
+            self.in_flight_http_requests.update(|n| n.saturating_sub(finished));
+        }
+        event
     }
 
     /// Non-blocking drain of all currently queued `HostEvent`s.
@@ -528,6 +577,17 @@ impl EventLoop {
         });
         #[cfg(windows)]
         let timeout=self.console.limit_wait(timeout);
+        #[cfg(feature = "net")]
+        {
+            let wanted = self.in_flight_http_requests.get() > 0 && !self.has_active_handles();
+            self.flushes.wanted.store(wanted, Ordering::SeqCst);
+            if wanted {
+                let event = self.try_recv_event();
+                if event.is_some() || self.in_flight_http_requests.get() == 0 {
+                    return event;
+                }
+            }
+        }
         let before = Instant::now();
         let result = self.rx.recv_timeout(timeout);
         self.idle += before.elapsed();

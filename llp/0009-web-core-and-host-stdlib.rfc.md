@@ -57,11 +57,15 @@ Five foundational issues raised by the panel and resolved in this revision:
 ## Detailed Design
 
 ### 1. Build-Time AOT `.ibc` Compilation in `crates/ibex-web-core` (`build.rs`)
-- Each embedded shim owns a process-wide `OnceLock` for its immutable `VerifiedModule`. First use inflates compressed bytes if needed and verifies all functions. Every VM still checks admission, installs fresh execution metadata and inline caches, and executes its own factory with a rooted bridge. No JS value, host handle or mutable realm data enters the shared module.
+- Each embedded shim owns a process-wide `OnceLock` for its immutable `VerifiedModule`. First use inflates compressed bytes if needed and reads the module tables. Every VM still checks admission, installs fresh execution metadata and inline caches, and executes its own factory with a rooted bridge. No JS value, host handle or mutable realm data enters the shared module.
 - Add `ibex-compile` as a **`[build-dependencies]`** of `crates/ibex-web-core` (zero runtime dependency on Oxc or `ibex-compile`; 100% compliant with `rules/RULES.md` *"Nothing is compiled, transpiled, or generated at runtime that could be built ahead of time"*).
 - `crates/ibex-web-core/build.rs` compiles `js/web_core_classes.js` (`Event`, `CustomEvent`, `EventTarget`, `AbortSignal`, `AbortController`, `Performance`/`performance`) and `js/fetch_headers.js` (`Headers`) into binary `.ibc` files in `OUT_DIR`, embedded via `include_bytes!`.
 - Each JS module wraps a factory function `(bridge) => { ... }` returning an internal bridge object (e.g. `{ isSignalAborted, getSignalId, makeImmutableHeaders, cloneHeadersPairs }`) kept strictly inside a per-VM `HostRoot` — **never** exposed on `globalThis`!
 - Because `ibex-compile` already lowers `#private` fields using unforgeable internal-builtin WeakMap brands (`LLP 0006.005`), all class brand checks, `new` enforcement, and ES subclassing (`class MyTarget extends EventTarget {}`, `class MyEvent extends Event {}`, `AbortSignal extends EventTarget`) work natively with zero manual Rust GC rooting!
+- `build.rs` runs the full bytecode verifier on each tier and fails the build on rejection. The runtime loads its embedded copy without verifying it again (`TCB.md` item 13).
+- `raw-shims` stores the tiers uncompressed. The `ibex` command line enables it for these and for its own shims. Stubs keep `compressed-shims`, because their size matters more.
+
+**Start time (2026-12-23).** A one-line program on an M1 Max went from 24.1 to 16.0 ms (median of 41 runs, development build; Node 33.8, Bun 9.8). Three costs went away: decompressing the embedded modules (about 20% of the CPU time), verifying the web tiers (8%), and asking a macOS service for the user's cache directory (28%), which [now comes from `TMPDIR`](../crates/ibex-aot/src/leaf_cache.rs) if that has the system's layout. The executable grew by 0.4 MB.
 
 ### 2. Per-VM Abort Hook Security Fix (`crates/ibex-vm` + `crates/ibex-web-core/src/abort.rs`)
 - Add a unique monotonic `vm_id: u64` field to `Vm` (assigned in `Vm::new`, exposed as `pub fn vm_id(&self) -> u64`) and a `on_vm_reset_or_drop` hook / `Vm::clear_abort_hooks` callback (or store abort hook cleanup directly via `HostEnv` / `Vm::drop` + `Vm::reset_from_template_with_root` invoking `clear_hooks_for_vm(vm.vm_id())`).
