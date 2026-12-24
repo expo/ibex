@@ -349,6 +349,9 @@ _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id o
 #  define IBEX_COLD
 #endif
 extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_COLD;
+extern uint32_t ibex_adopts_directly(VmState *vm, uint64_t inner);
+extern int ibex_try_adopt_promise_fast(VmState *vm, uint8_t *cage, uint32_t inner, uint32_t child);
+extern int ibex_try_resolve_child_fast(VmState *vm, uint8_t *cage, uint32_t child, uint64_t val);
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
 extern void ibex_slow_throw_error(VmState *vm, uint32_t kind, uint32_t str_id) IBEX_COLD;

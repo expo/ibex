@@ -1,6 +1,7 @@
 # An async function can return its input Promise and run reactions early
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** An async function returns a new promise, and a queued job adopts a returned promise, as in Node.
 **Systems:** ibex-compile, ibex-vm
 **Author:** Codex
 **Date:** 2026-12-14

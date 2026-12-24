@@ -423,7 +423,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.ir.handler(try_start, body, step_failed, exception);
         let done = self.alloc()?;
         self.load_spill(done, done_s)?;
-        self.ir.branch(Opcode::JFalse, &[done], exceptional);
+        let rethrow = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[done], rethrow);
+        // The adapter closes the sync iterator itself, without an await.
+        let failed = self.alloc()?;
+        self.load_spill(failed, iter_s)?;
+        self.iterator_close(failed, done, true)?;
+        self.ir.bind(rethrow);
         self.emit(Opcode::Throw, &[exception]);
 
         // Binding and body failures always close the iterator.
@@ -448,7 +454,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.number(tag, -1.0)?;
         self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
 
-        self.async_iterator_close(close_iter, false, statement.span.start)?;
+        self.async_iterator_close(close_iter, Some(sync_s), false, statement.span.start)?;
         // @ref LLP 0019.003#47-node-and-web-streams — awaiting return()
         // can resume in a fresh frame. Recover the pending jump or return.
         if !context.actions.is_empty() {
@@ -466,7 +472,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.ir.jump(end);
 
         self.ir.bind(on_throw);
-        self.async_iterator_close(close_iter, true, statement.span.start)?;
+        self.async_iterator_close(close_iter, Some(sync_s), true, statement.span.start)?;
         let rethrow = self.alloc()?;
         self.load_spill(rethrow, value_slot)?;
         self.emit(Opcode::Throw, &[rethrow]);
@@ -525,16 +531,22 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok((iterator, next, done, from_sync))
     }
 
+    /// AsyncIteratorClose. A true `sync_s` slot marks a sync iterator, which closes as
+    /// %AsyncFromSyncIteratorPrototype%.return does: without a `return` method, or if it
+    /// throws, the close still takes one await.
     fn async_iterator_close(
         &mut self,
         iterator: u8,
+        sync_s: Option<u32>,
         suppress_errors: bool,
         span_start: u32,
     ) -> Result<()> {
         let mark = self.mark();
         let skip = self.ir.label();
+        let missing = self.ir.label();
 
         let try_start = self.ir.label();
+        let try_await = self.ir.label();
         let try_end = self.ir.label();
         let caught = self.ir.label();
         let exc = self.alloc()?;
@@ -548,10 +560,28 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let null = self.alloc()?;
         self.emit(Opcode::LoadUndef, &[undef]);
         self.emit(Opcode::LoadNull, &[null]);
-        self.ir.branch(Opcode::JStrictEq, &[close_fn, undef], skip);
-        self.ir.branch(Opcode::JStrictEq, &[close_fn, null], skip);
+        self.ir.branch(Opcode::JStrictEq, &[close_fn, undef], missing);
+        self.ir.branch(Opcode::JStrictEq, &[close_fn, null], missing);
         let raw_closed = self.alloc()?;
         self.call_registers(raw_closed, close_fn, Some(iterator), &[])?;
+        if let Some(slot) = sync_s {
+            let adapt = self.mark();
+            let is_async = self.ir.label();
+            let is_sync = self.alloc()?;
+            self.load_spill(is_sync, slot)?;
+            self.ir.branch(Opcode::JFalse, &[is_sync], is_async);
+            self.require_object(raw_closed, "Iterator return result is not an object")?;
+            let value = self.alloc()?;
+            let done = self.alloc()?;
+            self.get_id(done, raw_closed, "done")?;
+            self.get_id(value, raw_closed, "value")?;
+            self.call_builtin(raw_closed, 572, &[value, done])?;
+            self.release(adapt);
+            self.ir.bind(is_async);
+        }
+        if suppress_errors {
+            self.ir.bind(try_await);
+        }
         let closed = self.alloc()?;
         self.emit_suspend_reg_mode(raw_closed, closed, span_start, true)?;
         if !suppress_errors {
@@ -559,9 +589,20 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
         if suppress_errors {
             self.ir.bind(try_end);
-            self.ir.jump(skip);
+            self.ir.handler(try_await, try_end, skip, exc);
+        }
+        self.ir.jump(skip);
+        if suppress_errors {
             self.ir.bind(caught);
-            self.ir.handler(try_start, try_end, caught, exc);
+            self.ir.handler(try_start, try_await, caught, exc);
+        }
+        self.ir.bind(missing);
+        if let Some(slot) = sync_s {
+            let ignored = self.alloc()?;
+            self.load_spill(ignored, slot)?;
+            self.ir.branch(Opcode::JFalse, &[ignored], skip);
+            self.emit(Opcode::LoadUndef, &[ignored]);
+            self.emit_suspend_reg_mode(ignored, ignored, span_start, true)?;
         }
         self.ir.bind(skip);
         self.release(mark);
@@ -774,7 +815,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             let close_iter = self.alloc()?;
             self.load_spill(close_iter, iter_s)?;
             if is_async_gen {
-                self.async_iterator_close(close_iter, false, span_start)?;
+                self.async_iterator_close(close_iter, None, false, span_start)?;
             } else {
                 let f_done = self.alloc()?;
                 self.emit(Opcode::LoadFalse, &[f_done]);
@@ -920,7 +961,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let exc_slot = self.spill(t_exc)?;
                 let ci = self.alloc()?;
                 self.load_spill(ci, iter_s)?;
-                self.async_iterator_close(ci, true, span_start)?;
+                self.async_iterator_close(ci, None, true, span_start)?;
                 let rethrow = self.alloc()?;
                 self.load_spill(rethrow, exc_slot)?;
                 self.emit(Opcode::Throw, &[rethrow]);
@@ -942,13 +983,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — ordinary returns share AsyncRun's synchronous completion inside the rejection handler.
+    // @ref LLP 0007.021#2.5 — the result is always a new promise, also for `return promise`.
     pub(crate) fn complete_async_return(&mut self, value: u8) -> Result<()> {
-        let ctor = self.alloc()?;
-        self.get_global_prop(ctor, "Promise")?;
-        let resolve = self.alloc()?;
-        self.get_id(resolve, ctor, "resolve")?;
         let result = self.alloc()?;
-        self.emit(Opcode::CallThis1, &[result, resolve, ctor, value]);
+        self.call_builtin(result, 572, &[value])?;
         self.emit(Opcode::Ret, &[result]);
         Ok(())
     }
