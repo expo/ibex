@@ -142,7 +142,7 @@ fn check_real_plans_and_reject_corruption() {
         // write set, load source and crossing flags must all agree.
         let nodes = row(input.ops.len());
         let slots = nodes + 40 * input.ops.len();
-        let links = slots + 12 * input.graph.slots;
+        let links = slots + 16 * input.graph.slots;
         assert_eq!(stats.predicted, stats.graph.results);
         assert!(stats.graph.edges > 0);
         for index in [
@@ -153,10 +153,13 @@ fn check_real_plans_and_reject_corruption() {
             nodes,
             nodes + call * 40 + 16,
             nodes + call * 40 + 28,
+            links - 12,
             links - 8,
             links - 4,
             links,
             links + 4,
+            links + 8,
+            links + 12,
             row(0),
             row(call) + 64,
             row(call) + 68,
@@ -235,7 +238,7 @@ fn recursion_missing_arguments_and_done_iterators() {
     assert_eq!(stats.graph.results, 2);
     let start = HEADER + 4 * (input.functions + (PLAN + 10) * input.ops.len());
     let form = |id: u32| {
-        let at = start + (id as usize + 2) * 12 + 8;
+        let at = start + (id as usize + 2) * 16 + 8;
         u32::from_le_bytes(response[at..at + 4].try_into().unwrap())
     };
     assert_eq!(form(bounce.fn_id), crate::schema::UNDEFINED);
@@ -255,4 +258,141 @@ fn recursion_missing_arguments_and_done_iterators() {
                 .iter()
                 .any(|&(r, v)| r == dst && Some(v) == step.input(dst))
     }));
+}
+
+fn observed_case(body: &str) -> (Vec<u8>, Program, Input, String, String) {
+    observed_call(body, "x")
+}
+
+fn observed_call(body: &str, arg: &str) -> (Vec<u8>, Program, Input, String, String) {
+    let ibc = compile_source(
+        &format!(
+            "function invoke(f, x) {{ return f({arg}); }}
+                  function target(x) {{ {body} }}
+                  const pair = [invoke,target];"
+        ),
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let header = ibex_bc::verify_module_header(&ibc).unwrap();
+    let original = Program::analyze(&header, None).unwrap();
+    let by_arity = |n| {
+        original
+            .bodies
+            .iter()
+            .find(|b| b.meta.num_params == n)
+            .unwrap()
+    };
+    let caller = by_arity(2);
+    let target = by_arity(1).fn_id;
+    let site = &original.functions[caller.fn_id as usize].calls[0];
+    let op = &caller.insts[site.index];
+    let key = (caller.fn_id, (op.pc + op.len - 1) as u32);
+    let pg = PgoFeedback {
+        module_hash: original.digest,
+        mono_calls: [(key, (target, 1))].into(),
+        ..Default::default()
+    };
+    let p = Program::analyze(&header, Some(&pg)).unwrap();
+    let input = Input::from_program(&p, Some(&pg)).unwrap();
+    use sha2::{Digest, Sha256};
+    let magic = format!("IXC1 {:x}", Sha256::digest(&ibc));
+    let edge = format!("{} {} {target}", caller.fn_id, op.pc);
+    (ibc, p, input, magic, edge)
+}
+
+#[test]
+fn count_unknown_classes_and_decline_malformed_observations() {
+    let (ibc, p, input, magic, edge) = observed_case("return x");
+    let parse = |data: &str| crate::profile::read(&p, &input, &ibc, data);
+    let rows = parse(&format!("{magic}\n{edge} 995 object number\n{edge} 5 ? ?")).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0][2..], [1000, 995, 0, 0, 0, 0, 0]);
+    assert_eq!(rows[1][2..], [1000, 0, 0, 0, 995, 0, 0]);
+    for data in [
+        format!("{magic}0\n{edge} 1 null null"),
+        format!("{magic}\n{edge} 3 bool"),
+        format!("{magic}\n{edge} 0 ? ?"),
+        format!("{magic}\n{edge} 512 bool integer"),
+        format!("{magic}\n{edge} 4294967295 ? ?\n{edge} 1 ? ?"),
+        format!("{magic}\n0 4294967295 0 1 null null"),
+    ] {
+        assert!(parse(&data).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn check_once_before_entry_or_after_commit() {
+    for (body, after) in [("return x", 0), ("x.mark = true; return x.value", 1)] {
+        let (ibc, p, mut input, magic, edge) = observed_case(body);
+        let data = format!("{magic}\n{edge} 995 object object\n{edge} 5 ? ?");
+        input.graph.votes = crate::profile::read(&p, &input, &ibc, &data).unwrap();
+        let request = input.encode(&ibc);
+        let mut reply = worker(&request, true);
+        let check = |plan: &[u8]| validate(&p, &input, &request, plan);
+        let counts = check(&reply).unwrap().graph.checks;
+        assert_eq!(
+            (
+                counts.contracts,
+                counts.before,
+                counts.external,
+                counts.after
+            ),
+            (2, 1, 1, after)
+        );
+        let links = reply.len() - 16 * input.graph.links;
+        let mut seen = 0;
+        for i in (links + 8..reply.len()).step_by(16) {
+            let pos = u32::from_le_bytes(reply[i..i + 4].try_into().unwrap());
+            if pos == 0 {
+                continue;
+            }
+            seen += 1;
+            // Replay of the mutating target on a returned value would
+            // duplicate its store. Reject a phase swap and a missing check.
+            for wrong in [pos ^ 1, 0] {
+                reply[i..i + 4].copy_from_slice(&wrong.to_le_bytes());
+                assert!(check(&reply).is_err());
+            }
+            reply[i..i + 4].copy_from_slice(&pos.to_le_bytes());
+        }
+        assert_eq!(seen, 1 + after);
+        let mut bad = request;
+        let start = bad.len() - 36 * input.graph.votes.len();
+        // The sum of known votes must fit in the total.
+        bad[start + 8..start + 12].fill(0);
+        worker(&bad, false);
+    }
+}
+
+#[test]
+#[ignore = "requires the compiled Laser S worker in IBEX_LASER_PLANNER"]
+fn require_entry_checks_even_when_all_known_callers_agree() {
+    let (ibc, p, mut input, magic, edge) = observed_call("return x", "42");
+    for sample in ["", "512 number number"] {
+        if !sample.is_empty() {
+            input.graph.votes =
+                crate::profile::read(&p, &input, &ibc, &format!("{magic}\n{edge} {sample}"))
+                    .unwrap();
+        }
+        let request = input.encode(&ibc);
+        let mut reply = worker(&request, true);
+        let check = |plan: &[u8]| validate(&p, &input, &request, plan);
+        let counts = check(&reply).unwrap().graph.checks;
+        assert_eq!((counts.before, counts.external, counts.after), (0, 1, 0));
+        let base = reply.len() - 16 * input.graph.links;
+        let i = (base + 12..reply.len())
+            .step_by(16)
+            .find(|&i| reply[i..i + 4] != [0; 4])
+            .unwrap();
+        assert_eq!(reply[i - 4..i], [0; 4]);
+        for wrong in [0u32, crate::schema::ANY, crate::schema::UNDEFINED] {
+            reply[i..i + 4].copy_from_slice(&wrong.to_le_bytes());
+            assert!(check(&reply).is_err());
+        }
+    }
 }

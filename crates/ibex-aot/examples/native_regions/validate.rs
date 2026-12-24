@@ -8,6 +8,7 @@ use ibex_aot::program::flow::{Checkpoint, Flow, Phase};
 use ibex_aot::program::{CallSite, Program};
 use std::collections::VecDeque;
 
+mod contracts;
 mod ssa;
 
 const PLAN: usize = 21;

@@ -3,6 +3,7 @@
 // Each mask bit represents the same register or location as in Ibex.
 
 use ssa
+use guards
 
 record Op:
 	owner, pc, first, second, handlers, limit: u32

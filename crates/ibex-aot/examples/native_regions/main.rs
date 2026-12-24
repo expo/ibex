@@ -1,6 +1,7 @@
 //! Offline Laser S optimizer and recovery experiment. No plan enters the VM.
 //! @ref LLP 0037.000.001#use-laser-s-for-the-optimizer-and-recovery-planner — run and validate separately.
 mod input;
+mod profile;
 mod schema;
 mod validate;
 
@@ -13,8 +14,8 @@ use validate::{output_size, validate};
 
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !(2..=3).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify") {
-        return Err("usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo]".into());
+    if !(2..=4).contains(&args.len()) || (args[0] != "emit" && args[0] != "verify") {
+        return Err("usage: native_regions (emit|verify) MODULE.ibc [PROFILE.pgo [CALLS]]".into());
     }
     let ibc = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
     let view = verify_module_header(&ibc).map_err(|e| format!("invalid bytecode: {e}"))?;
@@ -29,7 +30,17 @@ fn run() -> Result<(), String> {
     {
         return Err("feedback does not match bytecode".into());
     }
-    let input = Input::from_program(&program, profile.as_ref())?;
+    let mut input = Input::from_program(&program, profile.as_ref())?;
+    if let Some(path) = args.get(3) {
+        let mut data = String::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(profile::MAX_BYTES + 1).read_to_string(&mut data))
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 > profile::MAX_BYTES {
+            return Err("call observations exceed trial limit".into());
+        }
+        input.graph.votes = profile::read(&program, &input, &ibc, &data)?;
+    }
     let request = input.encode(&ibc);
     if args[0] == "emit" {
         return std::io::stdout()

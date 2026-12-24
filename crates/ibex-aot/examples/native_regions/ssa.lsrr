@@ -10,10 +10,10 @@ record Node:
 	memory: u32[5]
 
 record Binding:
-	reg, name, forms: u32
+	reg, name, forms, need: u32
 
 record Link:
-	src, dst: u32
+	src, dst, check, external: u32
 
 const ANY_FORM = 16383
 const UNDEFINED_FORM = 1024
@@ -78,7 +78,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 				if current.leader != 0:
 					value[reg] = at
 					if current.leader == 2 or ((op.flags & ENTRY) != 0 and reg >= site.params): forms = ANY_FORM
-				slots[at] = Binding(reg: reg, name: value[reg], forms:)
+				slots[at] = Binding(reg: reg, name: value[reg], forms:, need: 0)
 				at += 1
 		current.defs = at
 		if (site.tags & (ITER | COPY)) != 0 and site.operand >= 256: return false
@@ -95,7 +95,7 @@ fn names(ops: Op[], sites: Site[], plan: Plan[], base: u32, edit nodes: Node[], 
 					id = value[site.operand]
 				value[reg] = id
 				let forms = site.forms if id == at and op.callee == 0 else 0
-				slots[at] = Binding(reg: reg, name: id, forms:)
+				slots[at] = Binding(reg: reg, name: id, forms:, need: 0)
 				at += 1
 		current.limit = at
 		if not tokens(site, i, edit current): return false
@@ -111,9 +111,9 @@ fn slot(n: Node, slots: Binding[], reg: u32, after: bool) -> u32:
 		if b.reg == reg: return b.name
 	return 0
 
-fn link(src: u32, dst: u32, edit links: Link[], edit count: u32) -> bool:
+fn link(src: u32, dst: u32, check: u32, edit links: Link[], edit count: u32) -> bool:
 	if src == 0 or dst < 2 or count >= links.len: return false
-	links[count] = Link(src:, dst:)
+	links[count] = Link(src:, dst:, check:, external: 0)
 	count += 1
 	return true
 
@@ -125,18 +125,18 @@ fn transfer(n: Node, to: Node, site: Site, taken: bool, slots: Binding[], edit l
 	for b in slots[to.first..<to.defs]:
 		let old = taken and (site.tags & ITER) != 0 and b.reg == site.operand
 		let id = slot(n, slots, b.reg, not old)
-		if not link(id, b.name, edit links, edit count): return false
+		if not link(id, b.name, 0, edit links, edit count): return false
 	return true
 
-fn connect(n: Node, entry: Node, params: u32, args: u32[], result: u32, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
-	if entry.first > entry.defs or entry.defs > slots.len: return false
+fn connect(i: u32, n: Node, entry: Node, params: u32, args: u32[], result: u32, slots: Binding[], edit links: Link[], edit count: u32) -> bool:
+	if i > 2147483647 or entry.first > entry.defs or entry.defs > slots.len: return false
 	for b in slots[entry.first..<entry.defs]:
 		if b.reg >= params: continue
 		var id: u32 = 1
 		if b.reg < args.len: id = slot(n, slots, args[b.reg], false)
-		if not link(id, b.name, edit links, edit count): return false
+		if not link(id, b.name, i << 1, edit links, edit count): return false
 	if n.defs >= slots.len or n.limit != n.defs + 1: return false
-	return link(result, slots[n.defs].name, edit links, edit count)
+	return link(result, slots[n.defs].name, (i << 1) | 1, edit links, edit count)
 
 fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], slots: Binding[], edit links: Link[]) -> bool:
 	if ops.len == 0 or sites.len != ops.len or nodes.len != ops.len: return false
@@ -151,12 +151,12 @@ fn wire(ops: Op[], sites: Site[], args: u32[], entries: u32[], nodes: Node[], sl
 		if (s.tags & RETURN) != 0:
 			if op.owner >= entries.len: return false
 			let id = 1 if s.operand == 256 else slot(n, slots, s.operand, false)
-			if not link(id, op.owner + 1, edit links, edit count): return false
+			if not link(id, op.owner + 1, 0, edit links, edit count): return false
 		if op.callee != 0:
 			if op.callee >= entries.len or s.first > s.limit or s.limit > args.len: return false
 			let j = entries[op.callee]
 			if j == 0 or j >= nodes.len: return false
-			if not connect(n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, slots, edit links, edit count): return false
+			if not connect(i, n, nodes[j], sites[j].params, args[s.first..<s.limit], op.callee + 1, slots, edit links, edit count): return false
 	return count == links.len
 
 fn widen(a: u32, b: u32) -> u32:
@@ -167,6 +167,7 @@ fn solve(links: Link[], edit slots: Binding[]) -> bool:
 		var changed = false
 		for l in links:
 			if l.src >= slots.len or l.dst >= slots.len: return false
+			if slots[l.dst].need != 0: continue
 			let forms = widen(slots[l.dst].forms, slots[l.src].forms)
 			if forms != slots[l.dst].forms:
 				slots[l.dst].forms = forms
@@ -174,7 +175,7 @@ fn solve(links: Link[], edit slots: Binding[]) -> bool:
 		if not changed: return true
 	return false
 
-pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
+pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[], votes: Votes[], edit entries: u32[], edit nodes: Node[], edit slots: Binding[], edit links: Link[]) -> bool:
 	if entries.len < 1 or entries.len >= slots.len: return false
 	clear(edit entries)
 	clear(edit nodes)
@@ -182,11 +183,13 @@ pub fn graph(ops: Op[], edges: Catch[], plan: Plan[], sites: Site[], args: u32[]
 	if not mark(ops, sites, edges, edit nodes, edit entries): return false
 	if not names(ops, sites, plan, entries.len + 1, edit nodes, edit slots): return false
 	if not wire(ops, sites, args, entries, nodes, slots, edit links): return false
+	if not specialize(votes, entries, nodes, edit slots): return false
 	if not solve(links, edit slots): return false
 	// Uncalled and recursively ungrounded values are not evidence of a type.
 	for i in 0..<slots.len:
 		if slots[i].name == i and slots[i].forms == 0: slots[i].forms = ANY_FORM
-	return solve(links, edit slots)
+	if not solve(links, edit slots): return false
+	return schedule(slots, edit links, edit entries)
 
 law both_types(a: u32, b: u32, take: bool):
 	let seen = widen(a, b)

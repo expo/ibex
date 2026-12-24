@@ -1,5 +1,6 @@
 //! @ref LLP 0037.000.001#compile-connected-regions — validate names, effects, transfers and form unions.
 //! Reconstruct names from Ibex3's Flow. Never use a worker word as an index.
+use super::contracts;
 use super::{CallSite, DecodedOp, Flow, Input, Program, VecDeque};
 use crate::schema::{ANY, UNDEFINED};
 use ibex_aot::program::flow::{Origin, Value};
@@ -12,6 +13,7 @@ pub(super) struct Counts {
     pub single_parameters: usize,
     pub results: usize,
     pub single_results: usize,
+    pub checks: contracts::Checks,
 }
 
 pub(super) struct Reference<'a> {
@@ -24,6 +26,7 @@ pub(super) struct Reference<'a> {
     rest: &'a [u32],
     params: Vec<u32>,
     results: Vec<u32>,
+    calls: Vec<(usize, u32)>,
 }
 
 impl<'a> Reference<'a> {
@@ -64,6 +67,7 @@ impl<'a> Reference<'a> {
             links: Vec::with_capacity(input.graph.links),
             params: vec![],
             results: vec![],
+            calls: vec![],
         })
     }
 
@@ -176,10 +180,13 @@ impl<'a> Reference<'a> {
                             .transpose()?
                             .unwrap_or(1);
                         let param = self.starts[op.callee - 1] + k as u32;
+                        self.calls.push((self.links.len(), (index as u32) << 1));
                         self.links.push([arg, param]);
                         self.params.push(param);
                     }
                     let dst = name(step.output(call.dst).ok_or("missing SSA call result")?)?;
+                    self.calls
+                        .push((self.links.len(), ((index as u32) << 1) | 1));
                     self.links.push([target.fn_id + 2, dst]);
                     self.results.push(dst);
                 }
@@ -193,21 +200,31 @@ impl<'a> Reference<'a> {
         {
             return Err("incorrect SSA graph size".into());
         }
-        let (bindings, edges) = self.rest.split_at(self.slots.len() * 3);
-        if self.links != edges.as_chunks::<2>().0 {
-            return Err("bad SSA transfers".into());
-        }
-        solve(&mut self.slots, &self.links);
-        if let Some(i) = self
+        let (bindings, edges) = self.rest.split_at(self.slots.len() * 4);
+        let needed =
+            contracts::assumptions(self.program, self.input, &self.starts, &mut self.slots)?;
+        solve(&mut self.slots, &self.links, &needed);
+        let checks = contracts::verify(
+            &self.links,
+            &self.calls,
+            &self.slots,
+            &needed,
+            self.input.functions,
+            edges.as_chunks::<4>().0,
+        )?;
+        for (i, (ours, theirs)) in self
             .slots
             .iter()
-            .zip(bindings.as_chunks::<3>().0)
-            .position(|(a, b)| a != b)
+            .zip(bindings.as_chunks::<4>().0)
+            .enumerate()
         {
-            return Err(format!("bad SSA binding or forms at slot {i}"));
+            if ours[..] != theirs[..3] || needed[i] != theirs[3] {
+                return Err(format!("bad SSA binding or forms at slot {i}"));
+            }
         }
-        let single = |r: &&u32| self.slots[**r as usize][2].is_power_of_two();
+        let single = |r: &&u32| contracts::single(self.slots[**r as usize][2]);
         Ok(Counts {
+            checks,
             names: self
                 .slots
                 .iter()
@@ -225,11 +242,16 @@ impl<'a> Reference<'a> {
 
 // Propagate from roots with a work queue, independently of Laser S's
 // repeated dense scans. A pure cycle without a source is unconstrained.
-fn solve(slots: &mut [[u32; 3]], links: &[[u32; 2]]) {
+fn solve(slots: &mut [[u32; 3]], links: &[[u32; 2]], needed: &[u32]) {
     let mut heads = vec![u32::MAX; slots.len()];
     let mut next = Vec::with_capacity(links.len());
     for (i, &[src, _]) in links.iter().enumerate() {
-        next.push(std::mem::replace(&mut heads[src as usize], i as u32));
+        // Leave the selected seed intact even if other entry paths disagree.
+        if needed[links[i][1] as usize] == 0 {
+            next.push(std::mem::replace(&mut heads[src as usize], i as u32));
+        } else {
+            next.push(u32::MAX);
+        }
     }
     let mut todo = VecDeque::new();
     for widen in [false, true] {
@@ -276,7 +298,7 @@ fn union_unconstrained_cycles_and_keep_copy_names() {
         [1, 6, 0],
     ];
     let edges = [[2, 3], [3, 2], [4, 5], [5, 4], [1, 5], [5, 6], [3, 6]];
-    solve(&mut entries, &edges);
+    solve(&mut entries, &edges, &[0; 8]);
     assert_eq!(
         entries.map(|x| x[2]),
         [

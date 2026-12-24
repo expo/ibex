@@ -26,6 +26,7 @@ const EFFECT: u32 = 16;
 pub struct Schema {
     pub sites: Vec<[u32; 7]>,
     pub args: Vec<u32>,
+    pub votes: Vec<[u32; 9]>,
     pub slots: usize,
     pub links: usize,
 }
@@ -95,6 +96,7 @@ impl Schema {
         let mut graph = Self {
             sites: vec![[0; 7]],
             args: vec![],
+            votes: vec![],
             slots: p.bodies.len() + 2,
             links: 0,
         };
@@ -159,6 +161,6 @@ impl Schema {
         Ok(graph)
     }
     pub fn words(&self) -> usize {
-        self.sites.len() * 10 + self.slots * 3 + self.links * 2
+        self.sites.len() * 10 + self.slots * 4 + self.links * 4
     }
 }

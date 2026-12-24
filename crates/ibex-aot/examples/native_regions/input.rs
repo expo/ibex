@@ -122,14 +122,14 @@ impl Input {
     pub fn encode(&self, ibc: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let counts = [
-            0x02525849,
+            0x03525849,
             self.ops.len(),
             self.handlers.len(),
             self.functions,
             self.graph.args.len(),
             self.graph.slots,
             self.graph.links,
-            0,
+            self.graph.votes.len(),
         ];
         for n in counts {
             bytes.extend((n as u32).to_le_bytes());
@@ -169,6 +169,7 @@ impl Input {
             .iter()
             .flatten()
             .chain(self.graph.args.iter())
+            .chain(self.graph.votes.iter().flatten())
         {
             bytes.extend(word.to_le_bytes());
         }
