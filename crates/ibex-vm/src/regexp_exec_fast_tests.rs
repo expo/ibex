@@ -91,7 +91,6 @@ fn global_word_runs_match_individual_searches_including_the_final_miss() {
     }
 }
 
-#[cfg(not(feature = "jit"))]
 #[test]
 fn ordered_runs_preserve_overlaps_misses_and_budget() {
     for source in [r"[a-z]+|\d+|\s+|.", r"\d|\w+|\s", r"\S+|[\n\r]", r"\w+|\D+", r"\d+|[a-z]|[\x80-\xff]+"] {

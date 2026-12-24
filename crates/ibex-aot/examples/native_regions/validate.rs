@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 mod contracts;
 mod ssa;
 
-const PLAN: usize = 21;
+pub(crate) const PLAN: usize = 21;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -149,6 +149,16 @@ pub fn validate(
     request: &[u8],
     bytes: &[u8],
 ) -> Result<Stats, String> {
+    checked(program, input, request, bytes).map(|(stats, _)| stats)
+}
+
+// Return tables only after checking the entire worker reply.
+pub(crate) fn checked(
+    program: &Program,
+    input: &Input,
+    request: &[u8],
+    bytes: &[u8],
+) -> Result<(Stats, Vec<u32>), String> {
     if bytes.len() != output_size(input) || bytes[..HEADER] != request[..HEADER] {
         return Err("incomplete plan, wrong version or different input".into());
     }
@@ -287,8 +297,8 @@ pub fn validate(
         }
     }
     stats.graph = reference.finish()?;
-    Ok(stats)
+    Ok((stats, words))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

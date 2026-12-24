@@ -849,6 +849,10 @@ fn call_builtin_inner(
         }
         #[cfg(feature = "web-apis")]
         BuiltinId::WebApi => crate::web_apis::dispatch_web_api(vm, bound_cap, this_val, args),
+        #[cfg(feature = "intl")]
+        BuiltinId::IntlLocaleCtor => crate::intl_locale::construct(vm, args),
+        #[cfg(feature = "intl")]
+        BuiltinId::IntlLocaleMember => crate::intl_locale::call_member(vm, bound_cap, this_val),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

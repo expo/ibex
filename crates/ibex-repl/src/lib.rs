@@ -8,6 +8,7 @@ pub mod format;
 pub mod line_editor;
 pub mod module_loader;
 pub mod runtime;
+pub mod scan;
 pub mod transform;
 
 pub use complete::{CompletionResult, complete};

@@ -6,6 +6,8 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::complete::CompletionResult;
+#[cfg(unix)]
+use crate::scan::highlight;
 
 const MAX_HISTORY_ENTRIES: usize = 2000;
 const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -168,10 +170,12 @@ impl LineEditor {
         fs::write(path, out)
     }
 
-    /// Read a single line with prompt, editing, history navigation, and Tab completion.
+    /// Read a single line with prompt, editing, history navigation, and Tab completion. `context`
+    /// has the earlier lines of the same input, because they can change the colors of this line.
     pub fn read_line<F>(
         &mut self,
         prompt: &str,
+        context: &str,
         initial_indent: &str,
         mut completer: F,
     ) -> io::Result<ReadLineResult>
@@ -183,11 +187,11 @@ impl LineEditor {
         }
         #[cfg(unix)]
         {
-            self.read_line_raw(prompt, initial_indent, &mut completer)
+            self.read_line_raw(prompt, context, initial_indent, &mut completer)
         }
         #[cfg(not(unix))]
         {
-            let _ = (&prompt, &initial_indent, &mut completer);
+            let _ = (&prompt, &context, &initial_indent, &mut completer);
             read_piped_line()
         }
     }
@@ -196,6 +200,7 @@ impl LineEditor {
     fn read_line_raw<F>(
         &mut self,
         prompt: &str,
+        context: &str,
         initial_indent: &str,
         completer: &mut F,
     ) -> io::Result<ReadLineResult>
@@ -211,11 +216,13 @@ impl LineEditor {
         let mut hist_pos: Option<usize> = None;
         let mut saved_draft = String::new();
         let mut in_paste = false;
-
-        redraw_line(&mut stdout, prompt, &buf, cursor)?;
+        let mut view = LineView { cursor_row: 0, context: self.color.then_some(context) };
 
         let mut byte = [0u8; 1];
         loop {
+            if !in_paste {
+                view.draw(&mut stdout, terminal_width(), prompt, &buf, cursor)?;
+            }
             let n = stdin.read(&mut byte)?;
             if n == 0 {
                 return Ok(ReadLineResult::Eof);
@@ -228,15 +235,16 @@ impl LineEditor {
                     if in_paste {
                         buf.insert(cursor, '\n');
                         cursor += 1;
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         continue;
                     }
+                    view.draw(&mut stdout, terminal_width(), prompt, &buf, buf.len())?;
                     write!(stdout, "\r\n")?;
                     stdout.flush()?;
                     return Ok(ReadLineResult::Line(buf));
                 }
                 // Ctrl-C
                 0x03 => {
+                    view.draw(&mut stdout, terminal_width(), prompt, &buf, buf.len())?;
                     write!(stdout, "^C\r\n")?;
                     stdout.flush()?;
                     return Ok(ReadLineResult::Interrupted);
@@ -251,7 +259,6 @@ impl LineEditor {
                     if cursor < buf.len() {
                         let next = next_char_boundary(&buf, cursor);
                         buf.drain(cursor..next);
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                     }
                 }
                 // Backspace / Ctrl-H
@@ -260,7 +267,6 @@ impl LineEditor {
                         let prev = prev_char_boundary(&buf, cursor);
                         buf.drain(prev..cursor);
                         cursor = prev;
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                     }
                 }
                 // Tab -> completion (or literal spaces during paste)
@@ -268,7 +274,6 @@ impl LineEditor {
                     if in_paste {
                         buf.insert_str(cursor, "  ");
                         cursor += 2;
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         continue;
                     }
                     let res = completer(&buf, cursor);
@@ -276,86 +281,75 @@ impl LineEditor {
                         let replacement = &res.candidates[0];
                         buf.replace_range(res.replace_start..cursor, replacement);
                         cursor = res.replace_start + replacement.len();
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                     } else if res.candidates.len() > 1 {
                         let common = res.common_prefix();
                         let current_slice = &buf[res.replace_start..cursor];
                         if common.len() > current_slice.len() {
                             buf.replace_range(res.replace_start..cursor, &common);
                             cursor = res.replace_start + common.len();
-                            redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         } else {
                             // Print aligned completion table below current line
+                            view.draw(&mut stdout, terminal_width(), prompt, &buf, buf.len())?;
                             write!(stdout, "\r\n")?;
                             print_completion_columns(&mut stdout, &res.candidates, self.color)?;
-                            redraw_line(&mut stdout, prompt, &buf, cursor)?;
+                            view.cursor_row = 0;
                         }
                     }
                 }
                 // Ctrl-A (start of line)
                 0x01 => {
                     cursor = 0;
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-E (end of line)
                 0x05 => {
                     cursor = buf.len();
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-B (back one char)
                 0x02 => {
                     if cursor > 0 {
                         cursor = prev_char_boundary(&buf, cursor);
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                     }
                 }
                 // Ctrl-F (forward one char)
                 0x06 => {
                     if cursor < buf.len() {
                         cursor = next_char_boundary(&buf, cursor);
-                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                     }
                 }
                 // Ctrl-K (kill to end of line)
                 0x0b => {
                     buf.truncate(cursor);
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-U (kill to start of line)
                 0x15 => {
                     buf.drain(..cursor);
                     cursor = 0;
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-W (delete previous word)
                 0x17 => {
                     let prev = prev_word_boundary(&buf, cursor);
                     buf.drain(prev..cursor);
                     cursor = prev;
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-L (clear screen)
                 0x0c => {
                     write!(stdout, "\x1b[2J\x1b[H")?;
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
+                    view.cursor_row = 0;
                 }
                 // Ctrl-R (reverse incremental history search)
                 0x12 => {
-                    if let Some(selected) = self.reverse_search(&mut stdin, &mut stdout)? {
+                    if let Some(selected) = self.reverse_search(&mut stdin, &mut stdout, &mut view)? {
                         buf = selected;
                         cursor = buf.len();
                     }
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-P (previous history)
                 0x10 => {
                     history_prev(&self.history, &mut hist_pos, &mut saved_draft, &mut buf, &mut cursor);
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Ctrl-N (next history)
                 0x0e => {
                     history_next(&self.history, &mut hist_pos, &saved_draft, &mut buf, &mut cursor);
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 // Escape sequences (arrows, Home/End, Alt-B/F/Enter, Delete, bracketed paste)
                 0x1b => {
@@ -366,23 +360,21 @@ impl LineEditor {
                     match seq[0] {
                         b'\r' | b'\n' => {
                             // Alt-Enter -> force multiline continuation
+                            view.draw(&mut stdout, terminal_width(), prompt, &buf, buf.len())?;
                             write!(stdout, "\r\n")?;
                             stdout.flush()?;
                             return Ok(ReadLineResult::ContinueLine(buf));
                         }
                         b'b' | b'B' => {
                             cursor = prev_word_boundary(&buf, cursor);
-                            redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         }
                         b'f' | b'F' => {
                             cursor = next_word_boundary(&buf, cursor);
-                            redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         }
                         0x7f | 0x08 => {
                             let prev = prev_word_boundary(&buf, cursor);
                             buf.drain(prev..cursor);
                             cursor = prev;
-                            redraw_line(&mut stdout, prompt, &buf, cursor)?;
                         }
                         b'[' => {
                             let csi = read_csi_sequence(&mut stdin)?;
@@ -395,7 +387,6 @@ impl LineEditor {
                                         &mut buf,
                                         &mut cursor,
                                     );
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "B" => {
                                     history_next(
@@ -405,45 +396,44 @@ impl LineEditor {
                                         &mut buf,
                                         &mut cursor,
                                     );
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "C" => {
                                     if cursor < buf.len() {
                                         cursor = next_char_boundary(&buf, cursor);
-                                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                     }
                                 }
                                 "D" => {
                                     if cursor > 0 {
                                         cursor = prev_char_boundary(&buf, cursor);
-                                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                     }
                                 }
                                 "H" | "1~" => {
                                     cursor = 0;
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "F" | "4~" => {
                                     cursor = buf.len();
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "3~" => {
                                     if cursor < buf.len() {
                                         let next = next_char_boundary(&buf, cursor);
                                         buf.drain(cursor..next);
-                                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                     }
                                 }
                                 "1;5C" | "1;3C" => {
                                     cursor = next_word_boundary(&buf, cursor);
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "1;5D" | "1;3D" => {
                                     cursor = prev_word_boundary(&buf, cursor);
-                                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                 }
                                 "13;2u" | "27;2;13~" => {
                                     // Shift-Enter in Kitty/xterm-modifyOtherKeys terminals
+                                    view.draw(
+                                        &mut stdout,
+                                        terminal_width(),
+                                        prompt,
+                                        &buf,
+                                        buf.len(),
+                                    )?;
                                     write!(stdout, "\r\n")?;
                                     stdout.flush()?;
                                     return Ok(ReadLineResult::ContinueLine(buf));
@@ -463,11 +453,9 @@ impl LineEditor {
                                 match k[0] {
                                     b'H' => {
                                         cursor = 0;
-                                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                     }
                                     b'F' => {
                                         cursor = buf.len();
-                                        redraw_line(&mut stdout, prompt, &buf, cursor)?;
                                     }
                                     _ => {}
                                 }
@@ -482,7 +470,6 @@ impl LineEditor {
                     buf.insert(cursor, ch);
                     cursor += ch.len_utf8();
                     hist_pos = None;
-                    redraw_line(&mut stdout, prompt, &buf, cursor)?;
                 }
                 _ => {}
             }
@@ -494,6 +481,7 @@ impl LineEditor {
         &self,
         stdin: &mut io::Stdin,
         stdout: &mut io::Stdout,
+        view: &mut LineView,
     ) -> io::Result<Option<String>> {
         let mut query = String::new();
         let mut match_idx: Option<usize> = None;
@@ -501,12 +489,8 @@ impl LineEditor {
         loop {
             let found = self.history.search_backward(&query, match_idx);
             let matched_text = found.map(|(_, s)| s).unwrap_or("");
-            let preview = matched_text.replace('\n', " \\n ");
-            write!(
-                stdout,
-                "\r\x1b[2K(reverse-i-search)`{query}': {preview}"
-            )?;
-            stdout.flush()?;
+            let prompt = format!("(reverse-i-search)`{query}': ");
+            view.draw(stdout, terminal_width(), &prompt, matched_text, matched_text.len())?;
 
             let mut byte = [0u8; 1];
             if stdin.read(&mut byte)? == 0 {
@@ -601,20 +585,55 @@ fn history_next(
     *cursor = buf.len();
 }
 
+/// The prompt and the edited text, which can fill several rows of the terminal.
 #[cfg(unix)]
-fn redraw_line(stdout: &mut io::Stdout, prompt: &str, buf: &str, cursor: usize) -> io::Result<()> {
-    // Display single-line view cleanly (if pasted/history entry has newlines, show `↵` inline or
-    // keep cursor accurate on the last line).
-    let display = buf.replace('\n', " ↵ ");
-    let before_cursor_display = buf[..cursor].replace('\n', " ↵ ");
-    let prompt_cols = visible_char_len(prompt);
-    let cursor_cols = prompt_cols + before_cursor_display.chars().count();
+#[derive(Default)]
+struct LineView<'a> {
+    /// The row of the cursor, counted from the row of the prompt.
+    cursor_row: usize,
+    /// The input before the edited text, or `None` if the text gets no colors.
+    context: Option<&'a str>,
+}
 
-    write!(stdout, "\r\x1b[2K{prompt}{display}\r")?;
-    if cursor_cols > 0 {
-        write!(stdout, "\x1b[{cursor_cols}C")?;
+#[cfg(unix)]
+impl LineView<'_> {
+    /// Replace the rows of the last call. `cursor` is a byte offset in `text`.
+    fn draw(
+        &mut self,
+        out: &mut impl Write,
+        width: usize,
+        prompt: &str,
+        text: &str,
+        cursor: usize,
+    ) -> io::Result<()> {
+        let display = |text: &str| text.replace('\n', " ↵ ");
+        let prompt_len = visible_char_len(prompt);
+        let len = prompt_len + display(text).chars().count();
+        let cursor = prompt_len + display(&text[..cursor]).chars().count();
+        let up = |rows: usize| match rows {
+            0 => String::new(),
+            _ => format!("\x1b[{rows}A"),
+        };
+
+        let colored = match self.context {
+            // A dot command is not JavaScript.
+            Some(context) if !(context.is_empty() && text.starts_with('.')) => {
+                highlight(&format!("{context}{text}"), context.len())
+            }
+            _ => text.to_string(),
+        };
+        write!(out, "{}\r\x1b[J{prompt}{}", up(self.cursor_row), display(&colored))?;
+        // A terminal starts the next row only when it gets the next character.
+        if len > 0 && len.is_multiple_of(width) {
+            write!(out, "\r\n")?;
+        }
+        self.cursor_row = cursor / width;
+        write!(out, "{}\r", up(len / width - self.cursor_row))?;
+        if !cursor.is_multiple_of(width) {
+            write!(out, "\x1b[{}C", cursor % width)?;
+        }
+        out.flush()
     }
-    stdout.flush()
 }
 
 #[cfg(unix)]
@@ -812,5 +831,42 @@ impl Drop for RawModeGuard {
             let _ = io::stdout().flush();
             let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.orig);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_replaces_all_rows_of_a_long_line() {
+        let mut view = LineView::default();
+        let mut draw = |text: &str, cursor: usize| {
+            let mut out = Vec::new();
+            view.draw(&mut out, 10, "\x1b[32m>\x1b[0m ", text, cursor).unwrap();
+            String::from_utf8(out).unwrap().replace("\x1b[32m>\x1b[0m ", "> ")
+        };
+        assert_eq!(draw("abc", 3), "\r\x1b[J> abc\r\x1b[5C");
+        // The text fills the first row, so the cursor is at the start of the second row.
+        assert_eq!(draw("abcdefgh", 8), "\r\x1b[J> abcdefgh\r\n\r");
+        assert_eq!(draw("abcdefghi", 9), "\x1b[1A\r\x1b[J> abcdefghi\r\x1b[1C");
+        // The cursor moves back to the first row.
+        assert_eq!(draw("abcdefghi", 1), "\x1b[1A\r\x1b[J> abcdefghi\x1b[1A\r\x1b[3C");
+        assert_eq!(draw("é\nb", 3), "\r\x1b[J> é ↵ b\r\x1b[6C");
+        assert_eq!(draw("", 0), "\r\x1b[J> \r\x1b[2C");
+    }
+
+    #[test]
+    fn draw_colors_code_but_not_dot_commands() {
+        let draw = |context: &str, text: &str| {
+            let mut out = Vec::new();
+            let mut view = LineView { cursor_row: 0, context: Some(context) };
+            view.draw(&mut out, 20, "> ", text, text.len()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        // The colors do not move the cursor.
+        assert_eq!(draw("", "x = 12"), "\r\x1b[J> x = \x1b[33m12\x1b[0m\r\x1b[8C");
+        assert_eq!(draw("`a\n", "b`"), "\r\x1b[J> \x1b[32mb`\x1b[0m\r\x1b[4C");
+        assert_eq!(draw("", ".load 1.js"), "\r\x1b[J> .load 1.js\r\x1b[12C");
     }
 }

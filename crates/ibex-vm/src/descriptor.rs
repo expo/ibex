@@ -1165,7 +1165,6 @@ pub fn builtin_get_own_property_descriptor(
                 }
             }
             if atom == scope.vm_ref().wk.prototype
-                && !hdr.is_frozen_cell()
                 && crate::es2024_ops::closure_has_prototype(scope.vm_ref(), ptr)
             {
                 let obj_v = scope.get(h_obj);
@@ -1209,7 +1208,7 @@ pub fn builtin_get_own_property_descriptor(
                     let c = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
                     scope.vm_ref().unpack_small_value(c.last_index)
                 };
-                return make_data_desc_obj(scope.vm(), li, true, false, false);
+                return make_data_desc_obj(scope.vm(), li, !hdr.is_frozen_cell(), false, false);
             }
             return Ok(Value::UNDEFINED);
         }
@@ -1470,7 +1469,7 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
             .and_then(|h| (h.has_prop_numeric)(vm, ptr, atom))
             .unwrap_or(false),
         Some(CellKind::Closure | CellKind::NativeFn) => {
-            fn_implicit_is_present(vm, ptr, atom) || aux_has(vm, ptr)
+            crate::es2024_ops::fn_has_implicit_prop(vm, ptr, atom) || aux_has(vm, ptr)
         }
         Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex" || aux_has(vm, ptr),
         Some(

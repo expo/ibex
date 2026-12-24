@@ -1084,7 +1084,7 @@ uint64_t ibex_jit_call_builtin(VmState *vm, uint32_t bid, const uint64_t *args, 
         if (ibex_try_object_rest_fast(vm, cage, args, argc, &br)) return br;
     } else if (bid == BID_SET_GENERATOR_PROTO && argc == 1u && vm->fp != NULL) {
         if (ibex_try_set_generator_proto_fast(vm, cage, args[0], vm->fp->closure, &br)) return br;
-    } else if (bid == BID_AWAIT_PROMISE_THEN && argc == 3u) {
+    } else if (bid == BID_AWAIT_PROMISE_THEN) {
         if (ibex_try_await_promise_pending_fast(vm, cage, args, argc, &br)) return br;
     } else if (bid == BID_ARRAY_APPEND_ITERABLE && argc == 2u) {
         if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, args, argc, &br), 1)) return br;
