@@ -1206,3 +1206,80 @@ fn assignment_respects_inherited_array_elements() {
     let kinds = ["T0T01156"; 7].join(" ");
     assert_eq!(result, format!("{kinds} 0,length 0,length TypeError done TypeError false 2 7 x5 false"));
 }
+
+// The engine creates `prototype` on the first read. Nothing else may show that it is missing.
+#[test]
+fn function_prototype_exists_before_the_first_read() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        const describe = f => {
+            const d = Object.getOwnPropertyDescriptor(f, "prototype");
+            return d && [typeof d.value, d.writable, d.enumerable, d.configurable].join();
+        };
+        const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+        const checks = [
+            f => Object.hasOwn(f, "prototype") && f.hasOwnProperty("prototype"),
+            f => "prototype" in f && Reflect.has(f, "prototype") && "prototype" in Object.create(f),
+            f => { f.x = 1; f[0] = 1; return Reflect.ownKeys(f); },
+            f => { f.x = 1; f.prototype; return Object.getOwnPropertyNames(f); },
+            f => { f.x = 1; return Object.keys(Object.getOwnPropertyDescriptors(Object.freeze(f))); },
+            f => describe(f), f => describe(Object.freeze(f)), f => describe(Object.freeze(new Proxy(f, {}))),
+            f => delete Object.freeze(f).prototype,
+            f => [[], () => 1, new Map, /a/].every(o => Object.setPrototypeOf(o, f).prototype === f.prototype),
+            f => Object.create(new Proxy(Object.freeze(f), {})).prototype === f.prototype,
+            f => { const o = Object.create(f); o.prototype = 5; return Object.keys(o); },
+            f => { const o = Object.create(Object.freeze(f)); o.prototype = 5; return Object.keys(o); },
+            f => Reflect.set(Object.setPrototypeOf([], Object.freeze(f)), "prototype", 5),
+            f => Reflect.ownKeys(new Proxy(f, { ownKeys: () => [] })),
+        ];
+        const kinds = [() => function f() {}, () => function* f() {}, () => async function* f() {},
+                       () => (f => f), () => class { static x = 0; }];
+        return kinds.map(make => checks.map(check => String(attempt(() => check(make())))).join(" ")).join("\n");
+        "#,
+    );
+    let created = "true true 0,length,name,prototype,x length,name,prototype,x length,name,prototype,x \
+        object,true,false,false object,false,false,false object,false,false,false TypeError true true \
+        prototype TypeError false TypeError";
+    let arrow = "false false 0,length,name,x length,name,x length,name,x \
+        undefined undefined undefined true true true prototype prototype true ";
+    let class = "true true 0,length,name,prototype,x length,name,prototype,x length,name,prototype,x \
+        object,false,false,false object,false,false,false object,false,false,false TypeError true true \
+        TypeError TypeError false TypeError";
+    assert_eq!(result, [created, created, created, arrow, class].join("\n"));
+}
+
+// A prototype can be any object. Its own and inherited properties reach the derived object.
+#[test]
+fn built_in_objects_work_as_prototypes() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        const attempt = f => { try { return f(); } catch (e) { return e.name; } };
+        const out = [];
+        for (const proto of [new Map, new Set, new WeakMap, new WeakSet, new WeakRef({}), /a/g,
+                             Promise.resolve(), new ArrayBuffer(1)]) {
+            const { constructor } = proto;
+            proto.own = 1;
+            Object.defineProperty(proto, "self", { get() { return this; } });
+            out.push([Object.create(proto), Object.setPrototypeOf([], proto), Object.create(Object.create(proto))]
+                .every(o => o.own === 1 && o.self === o && o.constructor === constructor &&
+                       o.toString === proto.toString && o.missing === undefined));
+        }
+        out.push(attempt(() => Object.create(new Map).size), attempt(() => Object.create(/a/).flags));
+        for (const freeze of [r => r, Object.freeze]) {
+            const re = /a/g;
+            re.exec("ba");
+            const o = Object.create(freeze(re));
+            out.push(o.lastIndex, attempt(() => (o.lastIndex = 7)),
+                     Reflect.set(o, "lastIndex", 8), Object.hasOwn(o, "lastIndex"), re.lastIndex,
+                     Object.getOwnPropertyDescriptor(re, "lastIndex").writable);
+        }
+        const chars = Object.setPrototypeOf([], Object("ab"));
+        out.push(attempt(() => { chars[0] = 1; }), chars[0], (chars[2] = 5, chars[2]));
+        return out.join(" ");
+        "#,
+    );
+    let expected = "TypeError TypeError 2 7 true true 2 true 2 TypeError false false 2 false TypeError a 5";
+    assert_eq!(result, format!("{}{expected}", "true ".repeat(8)));
+}

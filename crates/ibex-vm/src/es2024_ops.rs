@@ -187,18 +187,23 @@ pub fn check_inherited_put(
     inherited_put(vm, receiver, atom, val, true)
 }
 
-/// Whether prototype `cell` is an array that owns `atom` as an element or as `length`, and
-/// if so whether a derived object may shadow it. Both can exist without a descriptor in the
-/// side object, where the frozen flag of the array is all that makes them read-only.
-pub(crate) fn inherited_array_prop_writable(
+/// Whether prototype `cell` owns `atom` without a descriptor in the side object, and if so
+/// whether a derived object may shadow it. This covers array elements and `length`, a
+/// function `prototype` that nothing has read yet, and `lastIndex` of a regular expression.
+/// Only the frozen flag of the cell makes these read-only.
+pub(crate) fn inherited_implicit_prop_writable(
     vm: &Vm, cell: HeapPtr32, hdr: CellHeader, atom: u32,
 ) -> Option<bool> {
-    if hdr.kind() != Some(CellKind::Array) {
-        return None;
-    }
-    let owned = atom == vm.wk.length
-        || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
-            .is_some_and(|i| crate::array::array_has(vm, cell, i as usize));
+    let owned = match hdr.kind() {
+        Some(CellKind::Array) => {
+            atom == vm.wk.length
+                || crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
+                    .is_some_and(|i| crate::array::array_has(vm, cell, i as usize))
+        }
+        Some(CellKind::Closure) => atom == vm.wk.prototype && closure_has_prototype(vm, cell),
+        Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex",
+        _ => false,
+    };
     owned.then(|| !hdr.is_frozen_cell() || hdr.has_immutable_proto())
 }
 
@@ -227,6 +232,9 @@ pub(crate) fn inherited_put(
                     return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                 }
                 return Ok(false);
+            }
+            if boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
+                return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::ObjectCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
@@ -258,7 +266,7 @@ pub(crate) fn inherited_put(
                     return Ok(false);
                 }
             }
-            match inherited_array_prop_writable(vm, cur, hdr, atom) {
+            match inherited_implicit_prop_writable(vm, cur, hdr, atom) {
                 Some(true) => return Ok(false),
                 Some(false) => {
                     return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
@@ -1256,6 +1264,16 @@ pub fn closure_has_prototype(vm: &Vm, ptr: HeapPtr32) -> bool {
 
 pub use closure_has_prototype as closure_has_implicit_prototype;
 
+/// Returns `true` if function `ptr` owns `atom` even when its side object has no descriptor for
+/// it: `name`, `length`, or the `prototype` that [`ensure_closure_prototype`] creates on demand.
+pub(crate) fn fn_has_implicit_prop(vm: &Vm, ptr: HeapPtr32, atom: u32) -> bool {
+    if atom != vm.wk.prototype {
+        return crate::descriptor::fn_implicit_is_present(vm, ptr, atom);
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    hdr.kind() == Some(CellKind::Closure) && closure_has_prototype(vm, ptr)
+}
+
 /// ES2024 §7.3.22 `GetFunctionRealm` revocation check for `GetPrototypeFromConstructor`.
 fn check_function_realm(vm: &mut Vm, mut val: Value) -> Result<(), Value> {
     for _ in 0..64 {
@@ -1350,8 +1368,16 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
         let p_live = vm.root_at(r_proto).as_ptr().unwrap();
         crate::lockdown::freeze_intrinsic(vm, p_live);
     }
-    let fn_live = vm.root_at(saved).as_ptr().unwrap();
-    if let Ok(props) = crate::object::ensure_aux_props(vm, fn_live)
+    // A frozen cell without a side object gets none, but this property is not a new one.
+    let set_frozen = |vm: &mut Vm, on: bool| unsafe {
+        let raw = vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap()) as *mut CellHeader;
+        let meta = (*raw).meta & !ibex_heap::FLAG_FROZEN;
+        (*raw).meta = if on { meta | ibex_heap::FLAG_FROZEN } else { meta };
+    };
+    set_frozen(vm, false);
+    let props = crate::object::ensure_aux_props(vm, vm.root_at(saved).as_ptr().unwrap());
+    set_frozen(vm, fn_frozen);
+    if let Ok(props) = props
         && !props.is_null()
     {
         let r_props = vm.push_root(Value::from_object(props));
@@ -1373,17 +1399,7 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
             crate::lockdown::freeze_intrinsic(vm, props_live);
         } else if fn_frozen {
             let props_live = vm.root_at(r_props).as_ptr().unwrap();
-            let ps = unsafe {
-                (*(vm.heap.ptr_to_raw(props_live) as *const ibex_heap::ObjectCell))
-                    .header
-                    .extra
-            };
-            let fsh = vm.shapes.freeze_intrinsic_shape(ps);
-            unsafe {
-                let po = vm.heap.ptr_to_raw(props_live) as *mut ibex_heap::ObjectCell;
-                (*po).header.extra = fsh;
-                (*po).header.meta |= ibex_heap::FLAG_FROZEN;
-            }
+            crate::descriptor::freeze_object(vm, props_live);
         }
     }
     let out = vm.root_at(r_proto);

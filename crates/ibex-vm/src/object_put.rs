@@ -219,7 +219,7 @@ pub(crate) fn set_property_for_dispatch(
                                 break;
                             }
                         }
-                        match crate::es2024_ops::inherited_array_prop_writable(vm, cur, chdr, atom) {
+                        match crate::es2024_ops::inherited_implicit_prop_writable(vm, cur, chdr, atom) {
                             // Removing an element can expose a setter or a read-only property
                             // without an epoch change, so a cached add would go stale.
                             Some(true) => {
