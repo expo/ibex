@@ -145,6 +145,8 @@ fn with_active_host<R>(f: impl FnOnce(&RefCell<ReplHostState>) -> R) -> Option<R
 pub struct Repl {
     pub vm: Vm,
     pub config: ReplConfig,
+    /// The time that the last evaluation ran, without compiling it and formatting its value.
+    pub run_time: Duration,
     host: Box<RefCell<ReplHostState>>,
     interrupt: Arc<AtomicBool>,
     interrupt_handle: InterruptHandle,
@@ -178,6 +180,7 @@ impl Repl {
         let mut repl = Self {
             vm,
             config,
+            run_time: Duration::ZERO,
             host,
             interrupt: Arc::new(AtomicBool::new(false)),
             interrupt_handle,
@@ -467,7 +470,9 @@ Object.defineProperty(globalThis, "_error", {
 
         let _guard = ActiveHostGuard::enter(&self.host);
 
+        let started = Instant::now();
         let run_res = self.vm.run_module(ibc);
+        self.run_time = started.elapsed();
         if let Err(err) = run_res {
             let msg = self.record_and_format_vm_error(err);
             return EvalOutcome::Error(msg);
@@ -486,6 +491,7 @@ Object.defineProperty(globalThis, "_error", {
         if is_async && is_promise(&self.vm, ret) {
             let root = self.vm.pin_host_root(ret, 0);
             let settled = self.await_promise_with_timers(&root);
+            self.run_time = started.elapsed();
             self.vm.unpin_host_root(root);
             match settled {
                 AwaitOutcome::Fulfilled(val) => {

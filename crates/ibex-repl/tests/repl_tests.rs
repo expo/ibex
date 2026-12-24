@@ -363,7 +363,7 @@ fn tab_completion_globals_properties_paths_and_commands() {
 
     // Dot command completion
     let c = complete(&repl, ".he", 3);
-    assert_eq!(c.candidates, vec![".help"]);
+    assert_eq!(c.candidates, vec![".heap", ".help"]);
     let c = complete(&repl, ".mode t", 7);
     assert_eq!(c.candidates, vec!["ts", "tsx"]);
 
@@ -475,6 +475,9 @@ fn cli_binary_piped_session_and_eval_flag() {
         writeln!(stdin, "  return triple(x) + 1;").unwrap();
         writeln!(stdin, "}}").unwrap();
         writeln!(stdin, "await Promise.resolve(compute(10))").unwrap();
+        writeln!(stdin, ".time on").unwrap();
+        writeln!(stdin, "await new Promise(done => setTimeout(done, 20, 'late'))").unwrap();
+        writeln!(stdin, ".time off").unwrap();
         writeln!(stdin, ".imports").unwrap();
         writeln!(stdin, ".exit").unwrap();
     }
@@ -483,7 +486,10 @@ fn cli_binary_piped_session_and_eval_flag() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}\nstdout: {stdout}");
-    assert!(stdout.contains("31"), "expected 31 in stdout:\n{stdout}");
+    assert!(stdout.contains("31\n"), "expected 31 in stdout:\n{stdout}");
+    let time = stdout.split("'late' (").nth(1).and_then(|rest| rest.split(" ms)").next());
+    let time: f64 = time.and_then(|ms| ms.parse().ok()).expect("a run time after the value");
+    assert!(time >= 20.0, "the run time must include the timer: {time}");
     assert!(stdout.contains("helper.ts"), "expected helper.ts in .imports:\n{stdout}");
 
     let _ = fs::remove_dir_all(&dir);
