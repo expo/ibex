@@ -3,6 +3,13 @@
 /* @ref LLP 0037.000#55 — a descriptor lives only until the next effect. */
 /* @ref LLP 0037.000#67 — a megamorphic miss is valid for this shape,
  * module key and current prototype epoch only. No hint survives an effect. */
+/* @ref LLP 0024#242-property-access — do not bypass the local lookup on
+ * cold sites or after a walk has made a cache hit observable through fuel. */
+static inline int row_shared_misses(const VmState *vm, const FuncExecMeta *leaf,
+                                    uint8_t first, uint8_t second) {
+    return !vm->lean_deep_chain && leaf->ics[first].entries[3].shape_id &&
+           leaf->ics[second].entries[3].shape_id;
+}
 static inline int row_absent(const VmState *vm, uint32_t shape, uint16_t atom) {
     if (!shape) return 0;
     uint32_t key = (vm->cur_module_id << 16) | atom;

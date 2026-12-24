@@ -322,3 +322,68 @@ fn deleted_entries_after_getter_and_hard_stop() {
     assert_eq!(vm.fuel_spent(), expected.1 - 1);
     assert!(vm.resume_with_fuel(8).is_err());
 }
+
+// @ref LLP 0031.017#execution-mode — each complete block belongs to the same lookup.
+#[test]
+fn prototype_walk_repays_each_block_once() {
+    let simple = compile_js(
+        "let o = {v:42}; for (let i = 0; i < 70; i++) o = Object.create(o); print(o.v);",
+    );
+    let own = compile_js(
+        "let o = {}; for (let i = 0; i < 70; i++) o = Object.create(o); o.v = 42; print(o.v);",
+    );
+    let expected = run_vm(&simple, false, true);
+    assert_eq!(expected.0, "42");
+    assert_eq!(expected.1, run_vm(&own, false, true).1 + 64);
+    for grant in [1, 63, 64, 65, 127, 128, 129, 135] {
+        assert_eq!(run_vm_stepped(&simple, grant, true), expected, "{grant}");
+    }
+    let ibc = compile_js(
+        r#"
+        let hits = 0, calls = 0;
+        let o = {
+            get f() { hits++; return function () { calls++; return this.x; }; },
+            get bad() { hits++; throw "caught"; }
+        };
+        for (let i = 0; i < 135; i++) o = Object.create(o);
+        o.x = 9;
+        const answer = o.f();
+        try { print(o.bad); } catch (e) { print(e, answer, hits, calls, o.absent); }
+        "#,
+    );
+    let truth = run_vm(&ibc, false, true);
+    assert_eq!(truth.0, "caught 9 2 1 undefined");
+    assert_eq!(run_vm(&ibc, true, true), truth);
+    for grant in [1, 7, 63, 64, 127, 128, 129, 503] {
+        assert_eq!(run_vm_stepped(&ibc, grant, true), truth, "{grant}");
+    }
+}
+
+#[test]
+fn prototype_walk_respects_hard_limit_and_overdraw_cap() {
+    let ibc = compile_js(
+        r#"
+        let o = {get v() { print("getter"); }};
+        for (let i = 0; i < 70; i++) o = Object.create(o);
+        try { o.v; } catch (e) { print("caught"); }
+        print("done");
+        "#,
+    );
+    for stepped in [false, true] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 80,
+            nested_overdraw_cap: if stepped { 8 } else { 65536 },
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.print_sink = Some(Box::new(|s| panic!("ran past the refused charge: {s}")));
+        let result = if stepped {
+            vm.run_module_stepped(ibc.clone()).map(|_| ())
+        } else {
+            vm.run_module(ibc.clone()).map(|_| ())
+        };
+        assert!(matches!(result, Err(VmError::BudgetExceeded)));
+        assert_eq!(vm.fuel_spent(), 80);
+        assert!(vm.resume_with_fuel(4096).is_err());
+    }
+}

@@ -56,6 +56,8 @@ IBEX_ALWAYS_INLINE int ib4_probe_value(const VmState *vm, const uint8_t *c, uint
     if (p[1].shape_id==sh) { p+=1; goto found; }
     if (p[2].shape_id==sh) { p+=2; goto found; }
     if (p[3].shape_id==sh) { p+=3; goto found; }
+    /* @ref LLP 0024#242-property-access — a cold site owes its own walk. */
+    if (!p[3].shape_id) return 0;
     {
         uint32_t key=(vm->cur_module_id<<16)|atom;
         const MegaGetEntry *m=vm->mega_get+(((sh*2654435761u)^(key*40503u))&4094u);

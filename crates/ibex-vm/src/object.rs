@@ -921,7 +921,13 @@ fn lookup_proto_with_getter(
     while !cur.is_null() {
         hops += 1;
         if hops == 64 {
-            vm.charge_runtime_fuel(64).map_err(|_| Value::UNDEFINED)?;
+            // @ref LLP 0031.017#execution-mode — do not restart a paid prefix.
+            let charge = if vm.may_scope_traversal() {
+                vm.charge_synchronous_fuel(64)
+            } else {
+                vm.charge_runtime_fuel(64)
+            };
+            charge.map_err(|_| Value::UNDEFINED)?;
             vm.state.lean_deep_chain = 1;
             hops = 0;
         }

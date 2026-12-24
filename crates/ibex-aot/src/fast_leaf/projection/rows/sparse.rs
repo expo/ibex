@@ -18,13 +18,14 @@ pub(super) fn emit(p: &mut Plan<'_>, graph: &Graph<'_>, j: usize) {
     {
         return;
     }
-    let Some((first, second, tid)) = missing_pair(graph) else {
+    let Some(([first, second], [left, right], tid)) = missing_pair(graph) else {
         return;
     };
     let _ = writeln!(
         p.probes,
         "    const ObjTmplEntry *tmpl{j}=vm->obj_tmpls+{tid}u;
     int sparse{j}=(r{a1}&PTAG_MASK)==PTAG_STRING && tmpl{j}->ready &&
+        row_shared_misses(vm,item{j},{left}u,{right}u) &&
         tmpl{j}->slot_count==2 && tmpl{j}->inline_cap>=2 &&
         (uint64_t)vm->nursery_ptr+tmpl{j}->alloc_bytes<=vm->nursery_end;
     uint32_t hash{j}=sparse{j}?inline_by_val_str_slot(vm,cage,0u,(uint32_t)r{a1}):0u;"
@@ -43,7 +44,7 @@ pub(super) fn emit(p: &mut Plan<'_>, graph: &Graph<'_>, j: usize) {
     );
 }
 
-fn missing_pair(graph: &Graph<'_>) -> Option<(u16, u16, u16)> {
+fn missing_pair(graph: &Graph<'_>) -> Option<([u16; 2], [u8; 2], u16)> {
     let f = graph.child;
     let GetByVal {
         dst,
@@ -78,7 +79,7 @@ fn missing_pair(graph: &Graph<'_>) -> Option<(u16, u16, u16)> {
         dst: x,
         obj: 0,
         atom: left,
-        ..
+        ic: left_site,
     } = one.op
     else {
         return None;
@@ -87,7 +88,7 @@ fn missing_pair(graph: &Graph<'_>) -> Option<(u16, u16, u16)> {
         dst: y,
         obj: 0,
         atom: right,
-        ..
+        ic: right_site,
     } = two.op
     else {
         return None;
@@ -116,5 +117,5 @@ fn missing_pair(graph: &Graph<'_>) -> Option<(u16, u16, u16)> {
         return None;
     }
     graph.commit(tid, [x, y])?;
-    Some((left, right, tid))
+    Some(([left, right], [left_site, right_site], tid))
 }
