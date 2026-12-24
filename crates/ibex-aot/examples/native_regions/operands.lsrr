@@ -1,0 +1,246 @@
+// @ref LLP 0037.000.001#28-pack-an-own-field-guard — one live ordinary PIC entry.
+// A descriptor belongs to one property in one module and is revocable.
+// The caller guards the receiver tag and roots. Never retain it at an
+// effect that can change that entry, the heap or the module.
+
+// Layout of the object's first eight bytes, low to high
+// kind, flags, inline capacity, shape. Reuse just the flags byte.
+// Zero means use the original lookup. Slot 255 is never represented.
+pub fn own_descriptor(shape: u32, aux: u32, slot: u32, kind_epoch: u32) -> u64:
+	ships no check, no call
+	if shape == 0 or (kind_epoch & 255) != 1: return 0
+	if (aux & 65535) != 0xff02 or slot >= 255 or slot >= (aux >> 16): return 0
+	return (u64(shape) << 32) | u64(aux & 0xffff0000) | (u64(slot + 1) << 8) | 2
+
+// Return a one-based slot on success. Even when an empty descriptor
+// compares equal to a header, its payload is the miss sentinel.
+pub fn own_location(header: u64, descriptor: u64) -> u32:
+	ships no check, no call
+	if ((header ^ descriptor) & 0xffffffffffff00ff) != 0: return 0
+	return u32((descriptor >> 8) & 255)
+
+// Reference the independent kind, exact shape, checked storage and
+// physical offset of an ordinary inline PIC hit. Never read a getter.
+fn inline_hit(header: u64, shape: u32, aux: u32, slot: u32, kind_epoch: u32) -> bool:
+	let capacity = u32((header >> 16) & 65535)
+	if (header & 255) != 2 or shape == 0 or (header >> 32) != u64(shape): return false
+	if (kind_epoch & 255) != 1 or aux != ((capacity << 16) | 0xff02): return false
+	return slot < capacity and slot < 255
+
+law equivalent_location(header: u64, shape: u32, aux: u32, slot: u32, kind_epoch: u32):
+	let descriptor = own_descriptor(shape, aux, slot, kind_epoch)
+	let result = own_location(header, descriptor)
+	assert (result != 0) == inline_hit(header, shape, aux, slot, kind_epoch)
+	assert result == 0 or result -% 1 == slot
+	assert result == 0 or slot < u32((header >> 16) & 65535)
+	assert result == 0 or (header & 255) == 2
+	assert result == 0 or descriptor != 0
+
+// Construct hits as well. Independent unconstrained words almost
+// never agree on a complete live layout during random execution.
+law populated_entry(shape: u32, size: u16, index: u8, flags: u8):
+	let id = shape | 1
+	let capacity = (u32(size) | 256) << 16
+	let slot = u32(index) if index != 255 else 254
+	let header = (u64(id) << 32) | u64(capacity) | (u64(flags) << 8) | 2
+	let descriptor = own_descriptor(id, capacity | 0xff02, slot, 1)
+	assert inline_hit(header, id, capacity | 0xff02, slot, 1)
+	assert own_location(header, descriptor) == slot + 1
+
+law ignore_only_flags(header: u64, descriptor: u64, flags: u64):
+	let changed = header ^ (flags & 0xff00)
+	assert own_location(header, descriptor) == own_location(changed, descriptor)
+	if own_location(header, descriptor) != 0:
+		if (flags & 0xffffffffffff00ff) != 0:
+			assert own_location(header ^ flags, descriptor) == 0
+
+law invalidated_location(header: u64):
+	assert own_location(header, 0) == 0
+
+// A shape describes a logical field. Two receivers with that shape
+// need not put the same number of fields in their inline storage.
+// Use a one-based required capacity in place of the observed one.
+pub fn field_descriptor(shape: u32, aux: u32, slot: u32, kind_epoch: u32) -> u64:
+	ships no check, no call
+	if shape == 0 or slot >= 65535: return 0
+	let kind = kind_epoch & 255
+	var index = slot
+	if kind == 2:
+		if aux >= 65535 - slot: return 0
+		index += aux
+	else if kind != 1:
+		return 0
+	return (u64(shape) << 32) | (u64(index + 1) << 16) | 2
+
+pub fn field_location(header: u64, descriptor: u64) -> u32:
+	ships no check, no call
+	let needed = u32((descriptor >> 16) & 65535)
+	// The low word orders capacity first. At equal capacity ordinary
+	// object flags can only raise it above the descriptor minimum.
+	if ((header ^ descriptor) & 0xffffffff000000ff) != 0 or u32(header & 0xffffffff) < u32(descriptor & 0xffffffff): return 0
+	return needed
+
+fn logical_field(header: u64, shape: u32, aux: u32, slot: u32, kind_epoch: u32) -> u32:
+	if (header & 255) != 2 or shape == 0 or (header >> 32) != u64(shape): return 0
+	let kind = kind_epoch & 255
+	if kind != 1 and kind != 2: return 0
+	let position = u64(slot) + (u64(aux) if kind == 2 else 0)
+	if position >= ((header >> 16) & 65535): return 0
+	return u32(position + 1)
+
+law logical_location(header: u64, shape: u32, aux: u32, slot: u32, kind_epoch: u32):
+	let key = field_descriptor(shape, aux, slot, kind_epoch)
+	let result = field_location(header, key)
+	assert result == logical_field(header, shape, aux, slot, kind_epoch)
+	assert result == 0 or u64(result) <= ((header >> 16) & 65535)
+	assert result == 0 or key != 0
+
+law storage_change(shape: u32, slot: u16, size: u16):
+	let id = shape | 1
+	let header = (u64(id) << 32) | (u64(size) << 16) | 2
+	let key = field_descriptor(id, 0, u32(slot), 1)
+	let result = field_location(header, key)
+	assert (result != 0) == (slot < size)
+	assert result == 0 or result == u32(slot) + 1
+	assert field_location(header, 0) == 0
+
+// @ref LLP 0001#3.3 — adapt the interpreter's promoted own read.
+// Keep a small required capacity. A wide live receiver may fall back.
+// The flag byte is irrelevant. One subtraction tests the other bits.
+pub fn limit_field(key: u64) -> u64:
+	ships no check, no call
+	if (key & 0xffffffff) > 0x80000002: return 0
+	return key
+
+pub fn small_location(header: u64, key: u64) -> u32:
+	ships no check, no call
+	if ((header -% key) & 0xffffffff800000ff) != 0: return 0
+	return u32((key >> 16) & 65535)
+
+law borrow_is_safe(header: u64, shape: u32, aux: u32, slot: u32, kind_epoch: u32):
+	let key = limit_field(field_descriptor(shape, aux, slot, kind_epoch))
+	let result = small_location(header, key)
+	let expected = logical_field(header, shape, aux, slot, kind_epoch)
+	let capacity = (header >> 16) & 65535
+	assert result == 0 or result == expected
+	assert (result != 0) == (expected != 0 and expected <= 32768 and capacity -% u64(expected) < 32768)
+	assert small_location(header, 0) == 0
+
+law first_unsafe_bit(shape: u32):
+	let id = shape | 1
+	let short = (u64(id) << 32) | 2
+	let forged = short +% 0x100000000
+	let end = limit_field(field_descriptor(id, 0, 32767, 1))
+	assert small_location(forged, end) == 0
+	assert small_location(short | 0x80000000, end) == 32768
+	assert limit_field(field_descriptor(id, 0, 32768, 1)) == 0
+
+// Model one possible PIC producer. Only a plain read installs the
+// marker. In every other case, retain the original lookup.
+pub fn read_hint(slot: u32) -> u32:
+	ships no check, no call
+	if slot >= 32768: return 0
+	return ((slot + 1) << 16) | 2
+
+law filled_hint(header: u64, shape: u32, slot: u32):
+	let hint = read_hint(slot)
+	let key = (u64(shape) << 32) | u64(hint)
+	let at = small_location(header, key)
+	assert hint == 0 or (hint & 65535) == 2
+	assert hint == 0 or (hint >> 16) == slot +% 1
+	assert at == 0 or (at == slot +% 1 and hint != 0)
+	assert shape == 0 or at == 0 or at == logical_field(header, shape, 0, slot, 1)
+
+// @ref LLP 0037.000.001#30-keep-live-arm64-operands — private operands end at effects.
+// Preserve the full value for a miss. This is a test for an aligned
+// object reference, never a proof of liveness by itself.
+pub fn reference(raw: u64) -> u32:
+	ships no check, no call
+	if (raw & 0xffff000000000007) != 0xfffe000000000000: return 1
+	let offset = u32(raw & 0xffffffff)
+	return offset if offset != 0 else 1
+
+law live_reference(raw: u64):
+	let token = reference(raw)
+	let low = u32(raw & 0xffffffff)
+	let valid = (raw >> 48) == 65534 and low != 0 and (low & 7) == 0
+	assert ((token & 1) == 0) == valid
+	assert token == (low if valid else 1)
+
+// After checking receiver and storage kind. The offset names the
+// original storage object. A zero result retains the ordinary path.
+pub fn packed_span(header: u64, storage: u32, size: u32) -> u64:
+	ships no check, no call
+	if (header & 0x20ff) != 5 or (header & 0xffff0000) == 0 or storage == 0: return 0
+	let length = u32(header >> 32)
+	let bound = length if length < size else size
+	return (u64(bound) << 32) | u64(storage)
+
+pub fn span_storage(span: u64, index: u32) -> u32:
+	ships no check, no call
+	if index >= u32(span >> 32): return 0
+	return u32(span & 0xffffffff)
+
+law indexed_read(header: u64, storage: u32, size: u32, index: u32):
+	let span = packed_span(header, storage, size)
+	let base = span_storage(span, index)
+	let plain = (header & 255) == 5 and ((header >> 16) & 65535) != 0 and (header & 8192) == 0
+	let inside = index < size and u64(index) < (header >> 32)
+	assert base == (storage if plain and inside else 0)
+	assert base == 0 or (inside and plain and storage != 0)
+	assert span_storage(0, index) == 0
+
+// A verified simple body in module zero, never a class, generator or
+// async function. Invalidate on module switch or code replacement.
+// Prediction is function index plus one. Zero always refuses.
+pub fn call_key(prediction: u32, flags: u32, ready: bool) -> u64:
+	ships no check, no call
+	if prediction == 0 or (flags & 13) != 0 or not ready: return 0
+	return (u64(prediction - 1) << 32) | 8
+
+// Only after the caller has established a live closure with readable
+// module id. Zero is a refusal, before touching the grant or frame.
+pub fn call_grant(header: u64, module: u32, key: u64, fuel: u32, frames: u32, available: u32, required: u32) -> u32:
+	ships no check, no call
+	if ((header ^ key) & 0xffffffff000000ff) != 0 or key == 0 or module != 0: return 0
+	if fuel < 2 or frames < 2 or available < required: return 0
+	return fuel - 1
+
+law entry(prefix: u64, module: u32, predicted: u32, flags: u32, ready: bool, fuel: u32, frames: u32, room: u32, regs: u32, argc: u32):
+	let key = call_key(predicted, flags, ready)
+	let need = regs if regs >= argc else argc
+	let left = call_grant(prefix, module, key, fuel, frames, room, need)
+	let target = (prefix & 255) == 8 and module == 0 and (prefix >> 32) + 1 == u64(predicted)
+	let plain = (flags & 1) == 0 and (flags & 4) == 0 and (flags & 8) == 0
+	let fits = frames > 1 and fuel > 1 and room >= argc and room >= regs
+	assert (left != 0) == (target and ready and plain and fits)
+	assert left == 0 or left +% 1 == fuel
+	assert call_grant(prefix, module, 0, fuel, frames, room, need) == 0
+
+// Each 32-bit index counts one SmallValue. Pre-bias by the storage
+// header so a successful read uses [cage, offset, uxtw #2] directly.
+// Spans come only from the guarded producer and expire on invalidation.
+pub fn word_span(span: u64) -> u64:
+	ships no check, no call
+	let off = u32(span & 0xffffffff)
+	if off == 0 or (off & 7) != 0: return 0
+	let first = (u64(off) >> 2) + 4
+	let n = span >> 32
+	if first + n > 0x40000000: return 0
+	return (n << 32) | first
+
+pub fn word_index(words: u64, index: u32) -> u32:
+	ships no check, no call
+	if index >= u32(words >> 32): return 0
+	return u32(words & 0xffffffff) +% index
+
+law access_inside_cage(span: u64, index: u32):
+	let words = word_span(span)
+	let at = word_index(words, index)
+	let storage = span & 0xffffffff
+	let n = span >> 32
+	let valid = storage != 0 and (storage & 7) == 0 and storage + 16 + (n << 2) <= 0x100000000
+	assert (at != 0) == (valid and u64(index) < n)
+	assert at == 0 or u64(at) * 4 == storage + 16 + u64(index) * 4
+	assert at < 0x40000000
+	assert word_index(0, index) == 0
