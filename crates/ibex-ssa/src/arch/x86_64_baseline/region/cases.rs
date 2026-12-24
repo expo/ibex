@@ -137,7 +137,7 @@ pub(super) fn compile(
         && target > code[2].pc
         && !vm
             .roots
-            .mod_strings
+            .mod_strings()
             .get(module as usize)?
             .get(sid as usize)?
             .is_null()

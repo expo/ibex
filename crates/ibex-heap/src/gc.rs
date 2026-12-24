@@ -795,8 +795,8 @@ impl Heap {
 
         // Large in-cage GC cells (e.g. 8K-100K element arrays) allocate directly in old gen.
         if aligned > self.nursery_cell_limit() {
-            let old_compact_due = self.old_compact_target != 0
-                && (self.old_ptr - self.active_old_start()) >= self.old_compact_target;
+            let old_compact_due =
+                self.old_compact_target != 0 && self.active_old_used() >= self.old_compact_target;
             if !self.gc_stress
                 && !old_compact_due
                 && self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
@@ -829,7 +829,7 @@ impl Heap {
         let compact = compact
             || (self.old_compact_target != 0
                 && !self.gc_stress
-                && (self.old_ptr - self.active_old_start()) >= self.old_compact_target);
+                && self.active_old_used() >= self.old_compact_target);
         if !compact {
             self.collect_minor(roots)?;
             if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)

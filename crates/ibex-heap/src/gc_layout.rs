@@ -174,6 +174,17 @@ impl super::Heap {
         }
     }
 
+    /// Active old-space bytes currently occupied, including any open adaptive-nursery direct window.
+    #[inline]
+    pub(super) fn active_old_used(&self) -> u32 {
+        let top = if self.direct.active {
+            self.nursery_ptr
+        } else {
+            self.old_ptr
+        };
+        top.saturating_sub(self.active_old_start())
+    }
+
     /// Configure a proactive old-generation compaction floor for long-lived mobile/embedder heaps.
     ///
     /// At allocation safepoints (both small-cell nursery overflow and large-cell old-space
@@ -197,7 +208,7 @@ impl super::Heap {
         if floor == 0 {
             self.old_compact_target = 0;
         } else {
-            let live = self.old_ptr.saturating_sub(self.active_old_start());
+            let live = self.active_old_used();
             self.old_compact_target = floor
                 .max(live.saturating_mul(2))
                 .min(self.old_space_size);
@@ -208,7 +219,7 @@ impl super::Heap {
         self.nursery_end = self.old_a_start.min(self.nursery_start + super::DEFAULT_NURSERY_BYTES);
         self.low_survival = 0;
         if self.old_compact_floor != 0 {
-            let live = self.old_ptr.saturating_sub(self.active_old_start());
+            let live = self.active_old_used();
             self.old_compact_target = self
                 .old_compact_floor
                 .max(live.saturating_mul(2))
