@@ -186,6 +186,13 @@ pub(super) fn selection(dir: &Path) -> &'static str {
 }
 
 pub(super) fn configure<'a>(cmd: &mut Command, mode: &'a str) -> &'a str {
+    let mode = if mode == "check-rejections" {
+        cmd.env("IBEX_AOT_IBEX4_REJECTIONS", "check");
+        "check-shared"
+    } else {
+        cmd.env_remove("IBEX_AOT_IBEX4_REJECTIONS");
+        mode
+    };
     if mode == "origins" {
         cmd.env("IBEX_AOT_IBEX4_REACH", "calls");
     } else if mode == "steps" {

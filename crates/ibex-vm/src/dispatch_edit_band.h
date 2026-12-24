@@ -27,6 +27,117 @@ static inline int band_keys(VmState *vm, uint64_t iter, uint64_t next) {
            !(rd_u32(fn) & FLAG_NF_BOUND_PTR) && !rd_u32(fn + OFF_NF_BOUND_CAP);
 }
 
+/* The tag-4 binder proves these operand positions and branches. Both
+ * ordinary iterator steps and runs of rejected rows need the same guards. */
+struct BandStep {
+    const uint8_t *op, *copy;
+    uint64_t iter, next;
+    uint32_t start;
+    uint8_t cleanup;
+};
+
+/* @ref LLP 0037.000#183 — keep the verified operands constant in a linked window. */
+#ifdef IBEX_LINK_OPERANDS
+IBEX_ALWAYS_INLINE
+#else
+static inline
+#endif
+int band_step(VmState *vm, const uint8_t *ip, const uint8_t *resume,
+              const uint64_t *regs, struct BandStep *step) {
+    const uint8_t *reject = resume + OP_LEN_GT + OP_LEN_JFALSE8;
+    const uint8_t *check = reject + (int8_t)reject[1];
+    const uint8_t *jump = check + OP_LEN_JTRUE;
+    const uint8_t *arm = jump + rd_i16(jump + 1);
+    step->op = arm + OP_LEN_LOAD_TRUE;
+    step->cleanup = arm[1];
+    const uint8_t *skip = step->op + OP_LEN_ITER_NEXT + OP_LEN_LOAD_FALSE;
+    step->copy = skip + (int8_t)skip[1];
+    const uint8_t *cmp = step->copy + OP_LEN_MOV;
+    const uint8_t *base = ip - OP_LEN_MOV - OP_LEN_LOAD_ZERO - OP_LEN_GET_LENGTH;
+    step->iter = regs[step->op[2]];
+    step->next = regs[step->op[3]];
+    const uint8_t *unused;
+    uint32_t sentinel;
+    return regs[check[1]] == ETAG_FALSE && band_keys(vm, step->iter, step->next) &&
+           prefix_bytes(vm, regs[cmp[2]], &unused, &sentinel) && !sentinel &&
+           band_integer(regs[base[2]], 32768u, &step->start) && step->start;
+}
+
+#if defined(IBEX_BAND_REJECTIONS) && !defined(IBEX_AOT_CENSUS)
+/* @ref LLP 0037.000#96 — commit only a prefix whose last key is
+ * guaranteed to overwrite the entire previous row before any exit. */
+IBEX_ALWAYS_INLINE unsigned band_rejected(VmState *vm, const uint8_t *data,
+        uint32_t row, uint32_t width, uint32_t first, uint32_t end,
+        uint32_t distance, const uint8_t *query, uint64_t iter,
+        uint64_t *value, const uint8_t **key, uint32_t *length,
+        uint32_t budget, uint32_t remaining, unsigned rows) {
+    uint32_t count = end - first;
+    if (rows >= 63 || remaining < 2 * count || budget <= 2 * count + 1 ||
+        data[row + first] < distance) return 0;
+
+    /* A deletion or insertion costs at least d + 1. Only a matching
+     * diagonal at d can tie the limit. Hash collisions decline a skip.
+     * Exclude 255 on the diagonal so no stored cost wraps to zero. */
+    const uint8_t *above = data + row - width;
+    if (above[end] < distance) return 0;
+    uint64_t risk = 0;
+    for (uint32_t j = first; j < end; ++j) {
+        if (above[j] < distance || above[j] == 255) return 0;
+        if (above[j] == distance) risk |= UINT64_C(1) << (query[j] & 63u);
+    }
+    if ((risk >> (**key & 63u)) & 1u) return 0;
+
+    /* @ref LLP 0031.017#deleted-entries — stop before the first hole.
+     * A cleared or forwarded entries array needs the ordinary step. */
+    uint8_t *cage = vm->cage_base, *slots = cage + (uint32_t)iter + OFF_OBJ_SLOTS;
+    uint32_t target = rd_u32(slots), index = rd_u32(slots + 4);
+    if (!target || (target & STAG_MASK) != STAG_OBJECT || cage[target] != CELL_MAP ||
+        (index & STAG_MASK) != STAG_SMI || (int32_t)index < 0) return 0;
+    uint32_t off = rd_u32(cage + target + OFF_COLL_ENTRIES);
+    if (!off || rd_u32(slots + 12) != (off | STAG_CELL) || cage[off] != CELL_SV_ARRAY) return 0;
+    const uint8_t *entries = cage + off;
+    uint32_t n = rd_u32(entries + OFF_SVA_LEN);
+    if (n > rd_u32(entries + OFF_HDR_EXTRA)) return 0;
+    uint32_t at = index >> 3, skipped = 0;
+    do {
+        if (at >= (n >> 1) || at >= 0x0fffffffu) break;
+        uint32_t raw = rd_u32(entries + OFF_SVA_SLOTS + (size_t)at * 8u);
+        if ((raw & STAG_MASK) != STAG_STRING) break;
+        uint64_t text = PTAG_STRING | (raw & ~STAG_MASK);
+        const uint8_t *bytes;
+        uint32_t size;
+        if (!prefix_bytes(vm, text, &bytes, &size) || !size ||
+            bytes[0] >= 128 || !vm->ascii_chars[bytes[0]] ||
+            band_alias(data + row + 1, end, bytes, size)) break;
+#if IBEX_BAND_REJECTIONS == 2
+        /* Replay only the skipped row on a private copy. The two rows
+         * together occupy at most 512 bytes and row + end was checked. */
+        uint8_t copy[512];
+        memcpy(copy, above, width + end + 1u);
+        if (ibex_edit_columns(copy, width, 0, query, **key, first, count,
+                              copy[width]) <= distance) __builtin_trap();
+#endif
+        *value = text;
+        *key = bytes;
+        *length = size;
+        ++skipped;
+        ++at;
+        budget -= count + 1;
+        remaining -= count;
+        ++rows;
+    } while (rows < 63 && remaining >= 2 * count && budget > 2 * count + 1 &&
+             !((risk >> (**key & 63u)) & 1u));
+    if (skipped) {
+        index = (at << 3) | STAG_SMI;
+        memcpy(slots + 4, &index, 4);
+#if defined(IBEX_JIT) || defined(__aarch64__)
+        vm->map_key_slot = (at - 1) * 2u;
+#endif
+    }
+    return skipped;
+}
+#endif
+
 /* @ref LLP 0037.000#183 — inline only at the linked C11 entry. */
 #ifdef IBEX_LINK_OPERANDS
 IBEX_ALWAYS_INLINE
@@ -75,6 +186,23 @@ const uint8_t *ibex_edit_band(
             band_alias(data + row + 1, end, key, kn) ||
             band_alias(data + row + 1, end, query, qn)) break;
 
+#if defined(IBEX_BAND_REJECTIONS) && !defined(IBEX_AOT_CENSUS)
+        if (r->reserved[1] == 4u && !pos && !extra && data[row] > distance) {
+            struct BandStep step;
+            if (band_step(vm, ip, resume, regs, &step) && step.start == i) {
+                unsigned dropped = band_rejected(vm, data, row, width, first, end,
+                    distance, query, step.iter, &value, &key, &kn, *budget, remaining, rows);
+                if (dropped) {
+                    *budget -= dropped * (end - first + 1);
+                    remaining -= dropped * (end - first);
+                    rows += dropped;
+                    regs[resume[1]] = ETAG_TRUE;
+                    regs[step.op[1]] = value;
+                    regs[step.cleanup] = ETAG_FALSE;
+                }
+            }
+        }
+#endif
         /* Compare the original cost even if a byte store wraps 256. */
 #ifdef IBEX_BAND_COLUMNS
         uint32_t best = IBEX_BAND_COLUMNS(
@@ -100,33 +228,21 @@ const uint8_t *ibex_edit_band(
             continue;
         }
 
-        const uint8_t *reject = resume + OP_LEN_GT + OP_LEN_JFALSE8;
-        const uint8_t *check = reject + (int8_t)reject[1];
-        const uint8_t *jump = check + OP_LEN_JTRUE;
-        const uint8_t *arm = jump + rd_i16(jump + 1);
-        const uint8_t *step = arm + OP_LEN_LOAD_TRUE;
-        const uint8_t *skip_copy = step + OP_LEN_ITER_NEXT + OP_LEN_LOAD_FALSE;
-        const uint8_t *copy = skip_copy + (int8_t)skip_copy[1];
-        const uint8_t *cmp = copy + OP_LEN_MOV;
-        const uint8_t *base = ip - OP_LEN_MOV - OP_LEN_LOAD_ZERO - OP_LEN_GET_LENGTH;
-        uint64_t iter = regs[step[2]], next = regs[step[3]];
-        const uint8_t *unused;
-        uint32_t sentinel;
-        if (regs[check[1]] != ETAG_FALSE || !band_keys(vm, iter, next) ||
-            !prefix_bytes(vm, regs[cmp[2]], &unused, &sentinel) || sentinel ||
-            !band_integer(regs[base[2]], 32768u, &i) || !i) break;
+        struct BandStep step;
+        if (!band_step(vm, ip, resume, regs, &step)) break;
+        i = step.start;
 
         /* The iterator backedge is now committed. On a miss retry IterNext
          * with cleanup armed. On success never consume this key twice. */
         --*budget;
         regs[resume[1]] = ETAG_TRUE;
-        regs[arm[1]] = ETAG_TRUE;
-        int result = ibex_dispatch_iter_next(vm, vm->cage_base, iter, next, &value);
-        if (!result) return step;
-        if (result == 2) return step + rd_i16(step + 4);
-        regs[step[1]] = value;
-        regs[arm[1]] = ETAG_FALSE;
-        fallback = copy;
+        regs[step.cleanup] = ETAG_TRUE;
+        int result = ibex_dispatch_iter_next(vm, vm->cage_base, step.iter, step.next, &value);
+        if (!result) return step.op;
+        if (result == 2) return step.op + rd_i16(step.op + 4);
+        regs[step.op[1]] = value;
+        regs[step.cleanup] = ETAG_FALSE;
+        fallback = step.copy;
         if (!prefix_bytes(vm, value, &key, &kn) || !kn) break;
         pos = extra = 0;
     }

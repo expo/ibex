@@ -68,6 +68,8 @@ pub(super) fn check_entry(dir: &Path, mode: &str) {
         "COUNT(turns);"
     } else if mode == "shared" {
         "budget-=spent-1u;"
+    } else if mode == "check-rejections" {
+        "rows += dropped;"
     } else if mode == "check-shared" {
         "window,ics,&budget);\n    if (done) {"
     } else if mode == "check-extent" {
