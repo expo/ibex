@@ -287,7 +287,7 @@ mod tests {
             let len = random(&mut seed) % 120;
             let hay: Vec<u8> = (0..len).map(|_| b'a' + (random(&mut seed) % 3) as u8).collect();
             let size = 1 + random(&mut seed) % 20;
-            let needle: Vec<u8> = if size < len && random(&mut seed) % 2 == 0 {
+            let needle: Vec<u8> = if size < len && random(&mut seed).is_multiple_of(2) {
                 let at = random(&mut seed) % (len - size);
                 hay[at..at + size].to_vec()
             } else {
