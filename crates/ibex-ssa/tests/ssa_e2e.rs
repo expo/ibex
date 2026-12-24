@@ -1292,6 +1292,75 @@ fn method_calls_do_not_take_shared_reads() {
     }
 }
 
+// Collection stress declines the native fast paths, so it serves as the reference.
+#[cfg(feature = "jit")]
+#[test]
+fn compiled_callers_see_the_same_builtin_fast_paths() {
+    let src = r#"
+    "use strict";
+    const lookup = map => key => map[key];
+    const table = { a: "x", b: "y" }, escape = lookup(table), re = /[ab]/g, lines = ["a+b", "", "baab", "none"];
+    let sum = 0, reads = 0, order = 0;
+    function read(a) { let t = a.length; for (let i = 0; i < a.length; i++) t += a[i]; return t; }
+    function write(a, v) { for (let i = 0; i < a.length; i++) a[i] = v + i; return a[1]; }
+    function append(a, n) { for (let i = 0; i < n; i++) a.push(i); return a.length; }
+    function refused(f, a) { try { f(a, 2); return 0; } catch (e) { return e instanceof TypeError ? 1 : 9; } }
+    function decimals(n) {
+        let t = 0;
+        for (let i = 1; i < n; i++) {
+            const x = i * 0.137, s = x.toString();
+            t = (t * 33 + s.length + s.charCodeAt(s.length - 1) + (x + s).length + (-x / 3e7).toString(10).length) | 0;
+        }
+        return t;
+    }
+    function scrub(n) {
+        let t = 0;
+        for (let i = 0; i < n; i++) { const s = lines[i & 3].replace(re, escape); t = (t * 33 + s.length + s.charCodeAt(0)) | 0; }
+        return t;
+    }
+    for (let i = 1; i < 60; i++) {
+        const open = [i, 2.5, 7], shut = Object.freeze([i, 2.5, 7]);
+        sum += write(open, i) + append(open, 3) + read(open) + read(shut);
+        if (i > 40) sum += refused(write, shut) * 3 + refused(append, shut) * 5 + refused(a => { a.length = 1; }, shut) * 7;
+        open.raw = shut;
+        sum += read(Object.freeze(open).raw) + refused(a => { a.raw = 1; }, open) * 11 + read(shut);
+        table.a = i % 3 ? "x" : "zz";
+        sum = (sum * 31 + decimals(20) + scrub(9)) | 0;
+    }
+    Object.defineProperty(table, "b", { get() { reads++; table.a = "q"; return "r"; } });
+    sum = (sum * 31 + scrub(9)) | 0;
+    async function settle() {
+        for (let i = 0; i < 40; i++) {
+            const p = i % 4 ? Promise.resolve(i) : Promise.reject(i);
+            order = (order * 31 + await p.finally(() => { sum++; return Promise.resolve(); }).catch(e => e + 100)) | 0;
+        }
+        globalThis.answer = [sum, reads, order].join();
+    }
+    settle();
+    "#;
+    let code = compile_source(src, &CompileOptions::default()).unwrap();
+    let run = |jit: bool, stress: bool| {
+        let mut vm = vm_with_fuel(u64::MAX);
+        vm.heap.gc_stress = stress;
+        vm.state.gc_stress = u32::from(stress);
+        if jit {
+            let mut cfg = CompileConfig { verify_always: true, clobber_dead: true, ..CompileConfig::default() };
+            cfg.build.skip_profitability = true;
+            ibex_ssa::driver_jit::install_runtime_jit(&mut vm, cfg, 6);
+        }
+        vm.run_module(code.clone()).unwrap();
+        let compiled = ibex_ssa::driver_jit::runtime_jit_stats(&vm).map_or(0, |(n, _)| n);
+        assert_eq!(jit, compiled >= 5, "compiled={compiled}");
+        let answer = vm.get_global("answer");
+        (vm.format_value(answer), vm.fuel_spent())
+    };
+    let expected = run(false, true);
+    assert_eq!(expected.0, "1984602165,7,692630828"); // as in V8
+    for (jit, stress) in [(false, false), (true, false), (true, true)] {
+        assert_eq!(run(jit, stress), expected, "jit={jit} stress={stress}");
+    }
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn direct_dispatch_templates_and_cursors_tier_up_to_jit() {

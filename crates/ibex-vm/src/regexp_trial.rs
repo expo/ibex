@@ -75,7 +75,6 @@ pub(crate) fn read(vm: &mut Vm, rx: Value, text: Value, test: bool) -> Option<Va
 
 // @ref LLP 0003#7 — no callback or match string is exposed while the
 // replacement can be derived from captured data and spans of the subject.
-#[cfg(not(feature = "jit"))]
 pub(crate) fn projected_replace(
     vm: &mut Vm,
     subject: Value,
