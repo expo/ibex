@@ -36,7 +36,7 @@ pub(super) fn capture(
         .filter(|&(index, _)| index < span.end)
         .map(|(index, raw)| {
             let (construct, toplevel) = flags(vm, index);
-            Saved { raw, construct, toplevel, index: Some(index) }
+            Saved { raw, construct, toplevel, #[cfg(feature = "builder")] index: Some(index) }
         });
     resolve(vm, frames, count, #[cfg(feature = "builder")] expression)
 }
@@ -47,6 +47,7 @@ struct Saved {
     construct: bool,
     toplevel: bool,
     /// The live frame, which a callback from another context can precede.
+    #[cfg(feature = "builder")]
     index: Option<usize>,
 }
 
@@ -111,7 +112,7 @@ fn restore(vm: &Vm, saved: &[f64]) -> Vec<Site> {
     let frames = saved.get(1..).unwrap_or_default().as_chunks::<2>().0.iter().map(|&[a, b]| {
         let (a, b) = (a as u64, b as u64);
         let raw = RawFrame { mod_id: (a >> 2) as u32, fn_id: (b >> 27) as u32, pc: b as u32 & ((1 << 27) - 1) };
-        Saved { raw, construct: a & 2 != 0, toplevel: a & 1 != 0, index: None }
+        Saved { raw, construct: a & 2 != 0, toplevel: a & 1 != 0, #[cfg(feature = "builder")] index: None }
     }).filter(|s| (s.raw.mod_id as usize) < vm.modules.len());
     let count = saved.first().map_or(0, |&n| n as usize);
     resolve(vm, frames, count, #[cfg(feature = "builder")] None)
@@ -127,7 +128,7 @@ fn resolve(
     let mut wrapper = None;
     #[cfg(feature = "builder")]
     let contexts = super::native_state::NativeState::get(vm).map(|s| &s.contexts);
-    for Saved { raw, construct, toplevel, index } in frames {
+    for Saved { raw, construct, toplevel, #[cfg(feature = "builder")] index } in frames {
         if sites.len() >= count {
             break;
         }

@@ -2,22 +2,23 @@
 // without entering the shim. Other receivers and changed values must not notice.
 import assert from "node:assert";
 import os from "node:os";
+import path from "node:path";
 import {performance as clock} from "node:perf_hooks";
 import {Worker, isMainThread, parentPort} from "node:worker_threads";
 
 if (!isMainThread) {
   parentPort.on("message",() => parentPort.postMessage(process.cwd()));
 } else {
-  const cwd = () => process.cwd(), start = cwd();
+  const cwd = () => process.cwd(), start = cwd(), {root} = path.parse(start);
   const worker = new Worker(new URL(import.meta.url));
   const ask = () => new Promise(resolve => { worker.once("message",resolve); worker.postMessage(0); });
   for (let i = 0; i < 20; i++) assert.strictEqual(cwd(),start);
   assert.strictEqual(await ask(),start);
-  process.chdir("/");
-  for (let i = 0; i < 20; i++) assert.strictEqual(cwd(),"/");
-  assert.strictEqual(await ask(),"/");
+  process.chdir(root);
+  for (let i = 0; i < 20; i++) assert.strictEqual(cwd(),root);
+  assert.strictEqual(await ask(),root);
   assert.throws(() => process.chdir("/no/such/directory"),{code:"ENOENT"});
-  assert.strictEqual(cwd(),"/");
+  assert.strictEqual(cwd(),root);
   process.chdir(start);
   assert.strictEqual(cwd(),start);
   assert.strictEqual(process.cwd.call(null,1,2),start);

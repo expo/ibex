@@ -33,6 +33,7 @@ const INDEX_OF: u16 = TEXT + 18;
 const INCLUDES: u16 = TEXT + 19;
 const FILL: u16 = TEXT + 20;
 const COPY: u16 = TEXT + 21;
+#[cfg(feature = "zlib")]
 const CRC32: u16 = TEXT + 22;
 const ALLOC: u16 = TEXT + 23;
 const ALLOC_UNSAFE: u16 = TEXT + 24;
