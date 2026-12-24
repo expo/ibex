@@ -788,7 +788,7 @@ impl Heap {
             e.young = false;
             if e.live { live_ext += 1; } else { self.external_free.push(i as u32); }
         }
-        self.external_gc_threshold = (live_ext * 2).max(4096);
+        self.external_gc_threshold = (live_ext * 2).max(crate::external::MIN_EXTERNAL_GC_SLOTS);
         self.external_gc_bytes = ext_bytes
             .saturating_mul(2)
             .max(crate::gc::MIN_EXTERNAL_GC_BYTES)

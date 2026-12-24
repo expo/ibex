@@ -1070,7 +1070,14 @@ impl Vm {
         data: Box<[u8]>,
         kind: u32,
     ) -> Result<(u32, u32), OutOfMemory> {
-        self.alloc_external_gc_fast(data, kind)
+        self.sync_heap_from_state();
+        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+        let res = self
+            .heap
+            .alloc_external_gc(data, kind, &mut self.roots)
+            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+        self.sync_after_external(prev_minor, prev_major);
+        Ok(res)
     }
 
     /// Fallible, cap-checked atom interning charged to `Heap::charge_aux`.
@@ -1288,12 +1295,7 @@ impl Vm {
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs != prev_minor || self.heap.major_gcs != prev_major {
-            self.after_gc_caches(prev_minor, prev_major);
-            self.sync_state_from_heap();
-        } else {
-            self.sync_state_after_external_no_gc();
-        }
+        self.sync_after_external(prev_minor, prev_major);
         Ok(ptr)
     }
 

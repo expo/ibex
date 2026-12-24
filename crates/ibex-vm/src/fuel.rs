@@ -1284,13 +1284,21 @@ impl Vm {
     }
 
     /// Lightweight state sync after an external allocation that did not trigger GC:
-    /// updates `nursery_ptr`, `ept_entries`/`ept_len`, and clamps `nursery_end` to remaining headroom.
+    /// publishes `ept_entries`/`ept_len`, falls back to a full sync if `proto_epoch` or any
+    /// table pointer is stale, clamps `nursery_end` to remaining headroom, and checks parity in
+    /// debug builds.
+    ///
+    /// @ref LLP 0007.011#2.4 -- no-GC external state sync
     #[inline]
     pub(crate) fn sync_state_after_external_no_gc(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
         let (ept_entries, ept_len) = self.heap.ept.gc_raw_parts();
         self.state.ept_entries = ept_entries;
         self.state.ept_len = ept_len;
+        if self.state.proto_epoch != self.shapes.proto_epoch || !self.tables_published() {
+            self.sync_state_from_heap();
+            return;
+        }
         if self.heap.is_poisoned() || self.heap.remembered_overflow {
             self.state.nursery_end = self.heap.nursery_ptr;
         } else {
@@ -1301,26 +1309,20 @@ impl Vm {
                     .saturating_add(rem.min(u32::MAX as usize) as u32),
             );
         }
+        #[cfg(debug_assertions)]
+        self.assert_state_synced();
     }
 
-    pub(crate) fn alloc_external_gc_fast(
-        &mut self,
-        data: Box<[u8]>,
-        kind: u32,
-    ) -> Result<(u32, u32), OutOfMemory> {
-        self.sync_heap_from_state();
-        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-        let res = self
-            .heap
-            .alloc_external_gc(data, kind, &mut self.roots)
-            .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
+    /// Reconcile `VmState` after an external-backed allocation, running full cache/state refresh
+    /// only when minor or major GC occurred.
+    #[inline]
+    pub(crate) fn sync_after_external(&mut self, prev_minor: u64, prev_major: u64) {
         if self.heap.minor_gcs != prev_minor || self.heap.major_gcs != prev_major {
             self.after_gc_caches(prev_minor, prev_major);
             self.sync_state_from_heap();
         } else {
             self.sync_state_after_external_no_gc();
         }
-        Ok(res)
     }
 
     /// Shared native-call epilogue enforcing heap/atom OOM, GC root balance, deadlines, and aborts.

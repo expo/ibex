@@ -16,6 +16,13 @@ use crate::gc::{Heap, OutOfMemory, RootVisitor};
 use crate::shared_mem::SharedBacking;
 use std::sync::Arc;
 
+/// Minimum external slot GC threshold and `young_externals` post-minor-GC shrink floor.
+/// Keeping both at 4,096 slots (at most 32 KiB across the two swapped `Vec<u32>` buffers)
+/// avoids repeated reallocations in buffer-heavy workloads.
+///
+/// @ref LLP 0028.001#2.1 -- 4096 young_externals shrink floor and external slot threshold
+pub const MIN_EXTERNAL_GC_SLOTS: usize = 4096;
+
 /// Backing storage for an external heap payload.
 ///
 /// - `Owned`: mutable single-realm storage (`EPT_KIND_BUFFER` / `STRING` / `BIGINT`).
@@ -304,6 +311,32 @@ impl Heap {
         Ok(())
     }
 
+    /// Register storage owned by a trusted native addon without running `prepare_external`.
+    /// Callers that already prepared headroom use this directly; others call
+    /// [`Self::alloc_native_external_gc`].
+    ///
+    /// # Safety
+    /// Same lifetime and mutability guarantees as [`Self::alloc_native_external_gc`].
+    #[cfg(feature = "native-buffers")]
+    pub unsafe fn alloc_native_external(
+        &mut self,
+        ptr: *mut u8,
+        len: usize,
+        kind: u32,
+    ) -> Result<(u32, u32, std::sync::Weak<usize>), OutOfMemory> {
+        if !matches!(kind, EPT_KIND_BUFFER | crate::EPT_KIND_STRING)
+            || ptr.is_null()
+            || len > u32::MAX as usize
+            || len > self.max_heap_bytes
+        {
+            return Err(OutOfMemory);
+        }
+        let bytes = Arc::new(len);
+        let token = Arc::downgrade(&bytes);
+        let (id, handle) = self.install_external(ExternalBacking::Native(bytes), ptr, kind)?;
+        Ok((id, handle, token))
+    }
+
     /// Register storage owned by a trusted native addon. GC only drops the
     /// length token. The caller runs any finalizer outside the collector.
     ///
@@ -327,12 +360,7 @@ impl Heap {
             return Err(OutOfMemory);
         }
         self.prepare_external(len, roots)?;
-        let bytes = Arc::new(len);
-        let token = Arc::downgrade(&bytes);
-        let (id, handle) = self.install_external(
-            ExternalBacking::Native(bytes), ptr, kind,
-        )?;
-        Ok((id, handle, token))
+        unsafe { self.alloc_native_external(ptr, len, kind) }
     }
 
     /// Mark an already-allocated external slot as owned by a nursery cell so minor GC can

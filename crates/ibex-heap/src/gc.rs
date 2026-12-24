@@ -257,7 +257,7 @@ impl Heap {
             externals: Vec::new(),
             external_free: Vec::new(),
             young_externals: Vec::new(),
-            external_gc_threshold: 4096,
+            external_gc_threshold: crate::external::MIN_EXTERNAL_GC_SLOTS,
             external_gc_bytes: (layout.max_heap_bytes / 2).min(MIN_EXTERNAL_GC_BYTES),
             external_gc_slack: 0,
             external_bytes: 0,
@@ -1053,8 +1053,8 @@ impl Heap {
                 }
             }
             young.clear();
-            if young.capacity() > 4096 {
-                young.shrink_to(4096);
+            if young.capacity() > crate::external::MIN_EXTERNAL_GC_SLOTS {
+                young.shrink_to(crate::external::MIN_EXTERNAL_GC_SLOTS);
             }
             self.young_externals_swap = young;
         }
@@ -1430,7 +1430,7 @@ impl Heap {
         {
             self.shared_atomic_bytes = new_shared_atomic_bytes;
         }
-        self.external_gc_threshold = (live_count * 2).max(4096);
+        self.external_gc_threshold = (live_count * 2).max(crate::external::MIN_EXTERNAL_GC_SLOTS);
         self.external_gc_bytes = new_ext_bytes
             .saturating_mul(2)
             .max(MIN_EXTERNAL_GC_BYTES)
